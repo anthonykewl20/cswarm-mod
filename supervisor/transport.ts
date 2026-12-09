@@ -33,6 +33,7 @@ import { compactVerifyOutput, runDeterministicCommand, swarmRelativeLogPath, too
 import { decodeText, sliceLines } from './measure-task'
 import type { AgentRole, BuiltPrompt } from './prompts'
 import { ROLE_TIER } from './prompts'
+import { partitionNoise } from './repo-noise'
 import { buildSanitizedWorkerEnv, extractJsonObject } from './scout-runner'
 import { CswarmError, loadPolicy, messageOf } from './support'
 import { TOOL_DESCRIPTIONS, fileFooter, fileHeader } from './tier-prompts'
@@ -652,7 +653,7 @@ function grep(session: Session, pattern: string, rawPrefix: unknown): string {
   const lines: string[] = []
   let unplannedBytes = 0
   let scanned = 0
-  for (const path of repoFiles(root).filter(file => underPrefix(file, prefix))) {
+  for (const path of partitionNoise(repoFiles(root).filter(file => underPrefix(file, prefix)), prefix).kept) {
     if (lines.length >= GREP_MAX_MATCHES || scanned > GREP_MAX_SCANNED_BYTES) break
     let content: string
     try {
@@ -682,9 +683,10 @@ function grep(session: Session, pattern: string, rawPrefix: unknown): string {
 
 function listFiles(session: Session, rawPrefix: unknown): string {
   const prefix = prefixOf(rawPrefix)
-  const all = repoFiles(realpathSync(session.request.cwd)).filter(file => underPrefix(file, prefix))
+  const { kept: all, skipped } = partitionNoise(repoFiles(realpathSync(session.request.cwd)).filter(file => underPrefix(file, prefix)), prefix)
   const shown = all.slice(0, LIST_MAX_FILES)
-  const body = `${shown.join('\n')}${all.length > shown.length ? `\n(${all.length - shown.length} more)` : ''}`
+  const hidden = skipped === 0 ? '' : `\n(${skipped} lockfile/minified/generated/vendor files hidden; pass their directory as path_prefix to list them)`
+  const body = `${shown.join('\n')}${all.length > shown.length ? `\n(${all.length - shown.length} more)` : ''}${shown.length === 0 && hidden !== '' ? hidden.slice(1) : hidden}`
   const meter = session.breaker.meterUnplannedRead(prefix === '' ? 'list:.' : prefix, Buffer.byteLength(body, 'utf8'))
   if (!meter.allow) throw new CswarmError(meter.code, meter.reason)
   progress(session, { current_action: `listing ${prefix === '' ? 'the repo' : prefix}` })

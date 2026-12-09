@@ -22,6 +22,8 @@ import {
 import type { AgentTokenLedgerEntry, LedgerTokenCounts, ScoutReport, SdkModelUsage } from '../shared/schemas'
 import { boardExists, upsertLedgerEntry } from './board-store'
 import { CswarmError, loadPolicy, messageOf, resolveRepoRoot } from './support'
+import { NOISE_EXCLUDE_GLOB } from './repo-noise'
+
 
 export type SdkQueryFn = typeof sdkQuery
 
@@ -94,7 +96,8 @@ export const QUIET_CHILD_ENV: Readonly<Record<string, string>> = {
 export type ToolDecision = { allow: true; updatedInput?: Record<string, unknown> } | { allow: false; reason: string }
 
 /** Appended as Grep's `glob` to a repo-root search that names none: ripgrep then never descends into either. */
-export const ROOT_GREP_EXCLUDE_GLOB = '!{.swarm,.git}/**'
+/** .swarm/ and .git/ (never reachable), plus lockfile/minified/generated/vendor noise (never worth a scan). */
+export const ROOT_GREP_EXCLUDE_GLOB = NOISE_EXCLUDE_GLOB
 
 function deny(reason: string): ToolDecision {
   return { allow: false, reason }

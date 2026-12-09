@@ -281,13 +281,23 @@ export function stagingTreeId(stagingPath: string): string {
   return mustGitText(stagingPath, ['rev-parse', 'HEAD^{tree}']).trim()
 }
 
+/** Above this many scope + changed paths, coveredFilesDigest lists the full tree once instead. */
+export const COVERED_PATHSPEC_MAX = 2_000
+
 /**
  * `files:<sha256>` over `<path>\0<blob id>\n` of every file at the staging HEAD that lies under a
  * mission scope entry or changed since `baseCommit`, sorted by path; a covered path the HEAD no
  * longer has counts as `absent`.
  */
 export function coveredFilesDigest(stagingPath: string, baseCommit: string, scope: MissionPacket['scope']): string {
-  const listing = mustGitText(stagingPath, ['ls-tree', '-r', '-z', '--full-tree', 'HEAD'])
+  const changed = mustGitText(stagingPath, ['diff', '--name-only', '-z', '--no-renames', baseCommit, 'HEAD', '--'])
+    .split('\0')
+    .filter(path => path !== '')
+  const prefixes = scope.map(entry => entry.replace(/:\d+-\d+$/, '').replace(/\/+$/, '').replace(/^\.\//, '')).filter(entry => entry !== '')
+  // Only the covered subtrees' blob OIDs: git reads them from the tree objects, never the files.
+  // A whole-repo scope ('.') or a very long path list falls back to one full-tree listing.
+  const narrow = !prefixes.includes('.') && prefixes.length + changed.length <= COVERED_PATHSPEC_MAX
+  const listing = mustGitText(stagingPath, ['ls-tree', '-r', '-z', '--full-tree', 'HEAD', ...(narrow ? ['--', ...new Set([...prefixes, ...changed])] : [])])
   const blobs = new Map<string, string>()
   for (const record of listing.split('\0')) {
     const tab = record.indexOf('\t')
@@ -295,10 +305,6 @@ export function coveredFilesDigest(stagingPath: string, baseCommit: string, scop
     const meta = record.slice(0, tab).split(' ')
     blobs.set(record.slice(tab + 1), meta[2] ?? '')
   }
-  const changed = mustGitText(stagingPath, ['diff', '--name-only', '-z', '--no-renames', baseCommit, 'HEAD', '--'])
-    .split('\0')
-    .filter(path => path !== '')
-  const prefixes = scope.map(entry => entry.replace(/:\d+-\d+$/, '').replace(/\/+$/, '').replace(/^\.\//, '')).filter(entry => entry !== '')
   const covered = new Set<string>(changed)
   for (const path of blobs.keys()) if (prefixes.some(prefix => prefix === '.' || path === prefix || path.startsWith(`${prefix}/`))) covered.add(path)
   const lines = [...covered].sort().map(path => `${path}\0${blobs.get(path) ?? 'absent'}\n`)

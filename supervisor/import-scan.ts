@@ -6,6 +6,8 @@
 // once per measurement by loadImportConfig and silently absent when the file is missing or
 // malformed: tsconfig.json / jsconfig.json `baseUrl` + `paths` aliases (JSONC, one local `extends`),
 // composer.json PSR-4 (`autoload` + `autoload-dev`) for PHP `use`, and go.mod's module path for Go.
+// In a monorepo each importer uses its nearest-ancestor config inside the repo (apps/web/tsconfig.json,
+// services/billing-go/go.mod, services/api-php/composer.json), falling back to the root config.
 // A repo with none of them (a shell, Make or Incus CLI project) gets no assumption and no warning.
 import { posix } from 'node:path'
 
@@ -238,25 +240,25 @@ function compilerOptionsOf(config: Record<string, unknown>, dir: string): Compil
  * resolve against baseUrl, else against the file that declares them). Undefined with no config,
  * no alias, or anything malformed.
  */
-export function readTsAliases(reader: RepoReader): TsAliases | undefined {
+export function readTsAliases(reader: RepoReader, dir = ''): TsAliases | undefined {
   try {
-    const name = reader.probe('tsconfig.json') === 'file' ? 'tsconfig.json' : reader.probe('jsconfig.json') === 'file' ? 'jsconfig.json' : undefined
+    const name = tsConfigNameIn(reader, dir)
     if (name === undefined) return undefined
     const config = readJsonc(reader, name)
     if (config === undefined) return undefined
-    const own = compilerOptionsOf(config, '')
+    const own = compilerOptionsOf(config, dir)
     let parent: CompilerOptions | undefined
     const extendsList = Array.isArray(config.extends) ? config.extends : [config.extends]
     const local = extendsList.find((item): item is string => typeof item === 'string' && (item.startsWith('./') || item.startsWith('../')))
     if (local !== undefined) {
-      const path = repoJoin('', local)
+      const path = repoJoin(dir, local)
       const file = path === undefined ? undefined : [path, `${path}.json`].find(candidate => reader.probe(candidate) === 'file')
       const parentConfig = file === undefined ? undefined : readJsonc(reader, file)
       if (file !== undefined && parentConfig !== undefined) parent = compilerOptionsOf(parentConfig, posix.dirname(file) === '.' ? '' : posix.dirname(file))
     }
     const baseUrl = own.baseUrl ?? parent?.baseUrl
     const declared = own.paths !== undefined ? own : parent?.paths !== undefined ? parent : undefined
-    const pathsBase = baseUrl ?? declared?.dir ?? ''
+    const pathsBase = baseUrl ?? declared?.dir ?? dir
     const paths: TsAliases['paths'] = []
     for (const [pattern, raw] of Object.entries(declared?.paths ?? {})) {
       if ((pattern.match(/\*/g) ?? []).length > 1 || !Array.isArray(raw)) continue
@@ -268,6 +270,19 @@ export function readTsAliases(reader: RepoReader): TsAliases | undefined {
   } catch {
     return undefined
   }
+}
+
+/** `tsconfig.json` (else `jsconfig.json`) directly inside `dir`, as a repo path. */
+function tsConfigNameIn(reader: RepoReader, dir: string): string | undefined {
+  for (const base of ['tsconfig.json', 'jsconfig.json']) {
+    const path = inDir(dir, base)
+    if (reader.probe(path) === 'file') return path
+  }
+  return undefined
+}
+
+function inDir(dir: string, name: string): string {
+  return dir === '' ? name : `${dir}/${name}`
 }
 
 /** The repo file a non-relative specifier names through `paths` (then `baseUrl`), if any. */
@@ -303,10 +318,11 @@ export function resolveTsAlias(reader: RepoReader, aliases: TsAliases, spec: str
 export type Psr4Map = { prefix: string; dirs: string[] }[]
 
 /** composer.json `autoload["psr-4"]` and `autoload-dev["psr-4"]`; undefined when absent or malformed. */
-export function readPsr4Map(reader: RepoReader): Psr4Map | undefined {
+export function readPsr4Map(reader: RepoReader, configDir = ''): Psr4Map | undefined {
   try {
-    if (reader.probe('composer.json') !== 'file') return undefined
-    const parsed = JSON.parse(reader.read('composer.json').toString('utf8')) as Record<string, unknown>
+    const name = inDir(configDir, 'composer.json')
+    if (reader.probe(name) !== 'file') return undefined
+    const parsed = JSON.parse(reader.read(name).toString('utf8')) as Record<string, unknown>
     const map = new Map<string, string[]>()
     for (const section of ['autoload', 'autoload-dev']) {
       const psr4 = (parsed[section] as Record<string, unknown> | undefined)?.['psr-4']
@@ -317,7 +333,7 @@ export function readPsr4Map(reader: RepoReader): Psr4Map | undefined {
         const list = map.get(normalized) ?? []
         for (const dir of dirs) {
           const clean = dir.replace(/\/+$/, '')
-          const joined = clean === '' || clean === '.' ? '' : repoJoin('', clean)
+          const joined = clean === '' || clean === '.' ? configDir : repoJoin(configDir, clean)
           if (joined !== undefined && !list.includes(joined)) list.push(joined)
         }
         if (list.length > 0) map.set(normalized, list)
@@ -421,10 +437,11 @@ function scanPython(reader: RepoReader, importer: string, stripped: string): str
   return out
 }
 
-/** The `module` line of `<repo>/go.mod`, if there is one. */
-export function readGoModule(reader: RepoReader): string | undefined {
-  if (reader.probe('go.mod') !== 'file') return undefined
-  const text = reader.read('go.mod').toString('utf8')
+/** The `module` line of `<dir>/go.mod` (default: the repo root), if there is one. */
+export function readGoModule(reader: RepoReader, dir = ''): string | undefined {
+  const name = inDir(dir, 'go.mod')
+  if (reader.probe(name) !== 'file') return undefined
+  const text = reader.read(name).toString('utf8')
   const match = /^\s*module\s+("?)([^\s"]+)\1\s*$/m.exec(stripComments(text, 'go'))
   return match?.[2]
 }
@@ -440,14 +457,14 @@ export function goImportPaths(stripped: string): string[] {
   return [...new Set(out)]
 }
 
-function scanGo(reader: RepoReader, importer: string, stripped: string, goModule: string | undefined): string[] {
+function scanGo(reader: RepoReader, importer: string, stripped: string, goModule: string | undefined, moduleDir = ''): string[] {
   if (goModule === undefined) return []
   const out: string[] = []
   const importerDir = posix.dirname(importer) === '.' ? '' : posix.dirname(importer)
   for (const path of goImportPaths(stripped)) {
     let dir: string | undefined
-    if (path === goModule) dir = ''
-    else if (path.startsWith(`${goModule}/`)) dir = repoJoin('', path.slice(goModule.length + 1))
+    if (path === goModule) dir = moduleDir
+    else if (path.startsWith(`${goModule}/`)) dir = repoJoin(moduleDir, path.slice(goModule.length + 1))
     if (dir === undefined || dir === importerDir) continue
     // A Go import names a package directory: list it, never read it.
     if (dir !== '' && reader.probe(dir) !== 'directory') continue
@@ -467,13 +484,77 @@ export function scanLocalImports(reader: RepoReader, importer: string, text: str
   if (language === undefined) return []
   const resolved: ImportConfig = typeof config === 'string' ? { goModule: config } : (config ?? {})
   const stripped = stripComments(text, language)
-  const found =
-    language === 'js'
-      ? scanJs(reader, importer, stripped, resolved.tsAliases)
-      : language === 'python'
-        ? scanPython(reader, importer, stripped)
-        : language === 'php'
-          ? scanPhp(reader, stripped, resolved.psr4)
-          : scanGo(reader, importer, stripped, resolved.goModule)
+  let found: string[]
+  if (language === 'js') {
+    const dir = nearestConfigDir(reader, importer, 'ts')
+    found = scanJs(reader, importer, stripped, dir === undefined || dir === '' ? resolved.tsAliases : (scopedConfig(reader, 'ts', dir) as TsAliases | undefined))
+  } else if (language === 'python') found = scanPython(reader, importer, stripped)
+  else if (language === 'php') {
+    const dir = nearestConfigDir(reader, importer, 'php')
+    found = scanPhp(reader, stripped, dir === undefined || dir === '' ? resolved.psr4 : (scopedConfig(reader, 'php', dir) as Psr4Map | undefined))
+  } else {
+    const dir = nearestConfigDir(reader, importer, 'go')
+    const goModule = dir === undefined || dir === '' ? resolved.goModule : (scopedConfig(reader, 'go', dir) as string | undefined)
+    found = scanGo(reader, importer, stripped, goModule, dir ?? '')
+  }
   return [...new Set(found)].filter(path => path !== importer)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Nearest-ancestor configs (monorepos)
+
+type ConfigKind = 'ts' | 'go' | 'php'
+const CONFIG_FILES: Record<ConfigKind, readonly string[]> = { ts: ['tsconfig.json', 'jsconfig.json'], go: ['go.mod'], php: ['composer.json'] }
+/** Per reader: `kind:dir` -> nearest config dir ('' is the root, null none), and `kind@dir` -> parsed config. */
+const scopeCache = new WeakMap<RepoReader, Map<string, unknown>>()
+
+function cacheOf(reader: RepoReader): Map<string, unknown> {
+  let cache = scopeCache.get(reader)
+  if (cache === undefined) {
+    cache = new Map()
+    scopeCache.set(reader, cache)
+  }
+  return cache
+}
+
+/**
+ * The directory of the importer's nearest-ancestor config of `kind` inside the repo ('' is the
+ * root), or undefined when no ancestor has one. Each directory is probed once per reader.
+ */
+export function nearestConfigDir(reader: RepoReader, importer: string, kind: ConfigKind): string | undefined {
+  const cache = cacheOf(reader)
+  const chain: string[] = []
+  let dir = posix.dirname(importer) === '.' ? '' : posix.dirname(importer)
+  let found: string | null = null
+  for (;;) {
+    const key = `${kind}:${dir}`
+    if (cache.has(key)) {
+      found = cache.get(key) as string | null
+      break
+    }
+    chain.push(key)
+    if (CONFIG_FILES[kind].some(name => reader.probe(inDir(dir, name)) === 'file')) {
+      found = dir
+      break
+    }
+    if (dir === '') break
+    dir = posix.dirname(dir) === '.' ? '' : posix.dirname(dir)
+  }
+  for (const key of chain) cache.set(key, found)
+  return found ?? undefined
+}
+
+function scopedConfig(reader: RepoReader, kind: ConfigKind, dir: string): unknown {
+  const cache = cacheOf(reader)
+  const key = `${kind}@${dir}`
+  if (!cache.has(key)) {
+    let value: unknown
+    try {
+      value = kind === 'ts' ? readTsAliases(reader, dir) : kind === 'php' ? readPsr4Map(reader, dir) : readGoModule(reader, dir)
+    } catch {
+      value = undefined
+    }
+    cache.set(key, value)
+  }
+  return cache.get(key)
 }
