@@ -416,6 +416,34 @@ export type ReviewerPromptInput = {
   max_inline_bytes?: number
   /** The wave's `<REPO_LESSONS>` block, checked on the standards axis ('' or absent for none). */
   lessons?: string
+  /** Review cycle 2+: the previous fix cycle's `<FIX_DISPOSITIONS>` block ('' or absent for none). */
+  fix_dispositions?: string
+}
+
+/** The `<FIX_DISPOSITIONS>` block a cycle-2 reviewer gets, tags included, at most. */
+export const FIX_DISPOSITIONS_MAX_BYTES = 450
+const FIX_DISPOSITION_LINE = /^- (?:(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*|STD-[1-9][0-9]*) (?:FIXED|DISPUTED|DISPUTED_UNVERIFIED|MISSING)(?: [^<>\x00-\x1f\x7f]*)?$/
+
+/**
+ * A `<FIX_DISPOSITIONS>` block as given, or '' (never more than FIX_DISPOSITIONS_MAX_BYTES): a
+ * header line, then one `- <finding id> <FIXED|DISPUTED|DISPUTED_UNVERIFIED|MISSING> ...` line per
+ * finding, between the two tags. Anything else is refused.
+ */
+export function fixDispositionsBlock(block: string | undefined): string {
+  if (block === undefined || block === '') return ''
+  const lines = block.endsWith('\n') ? block.slice(0, -1).split('\n') : []
+  const body = lines.slice(2, -1)
+  if (
+    Buffer.byteLength(block, 'utf8') > FIX_DISPOSITIONS_MAX_BYTES ||
+    lines[0] !== '<FIX_DISPOSITIONS>' ||
+    !/^Check each claim against the diff; DISPUTED_UNVERIFIED cites nothing real\.$/.test(lines[1] ?? '') ||
+    lines[lines.length - 1] !== '</FIX_DISPOSITIONS>' ||
+    body.length === 0 ||
+    !body.every(line => FIX_DISPOSITION_LINE.test(line))
+  ) {
+    throw new CswarmError('INVALID_FIX_DISPOSITIONS', `a <FIX_DISPOSITIONS> block must be one tagged block of at most ${FIX_DISPOSITIONS_MAX_BYTES} bytes`)
+  }
+  return block
 }
 
 export type ReviewerPrompt = BuiltPrompt & {
@@ -476,7 +504,13 @@ export function boundReviewDiff(currentWave: string, cumulative: string, max = R
 export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPrompt {
   const bounded = boundReviewDiff(input.current_wave_diff, input.cumulative_diff, input.max_inline_bytes ?? REVIEW_INLINE_DIFF_MAX_BYTES)
   const lessons = lessonsBlock(input.lessons)
-  const staticPart = [`MISSION: ${missionJson(input.mission)}`, `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`, ...(lessons === '' ? [] : [lessons.trimEnd()])].join('\n')
+  const dispositions = fixDispositionsBlock(input.fix_dispositions)
+  const staticPart = [
+    `MISSION: ${missionJson(input.mission)}`,
+    `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`,
+    ...(lessons === '' ? [] : [lessons.trimEnd()]),
+    ...(dispositions === '' ? [] : [dispositions.trimEnd()]),
+  ].join('\n')
   const scope = canonicalJson({
     wave: input.wave.wave_number,
     review_cycle: input.wave.review_cycle,

@@ -7,6 +7,7 @@
 //   status --repo <path> [--json]
 //   abort --repo <path> [--json]
 //   reset --repo <path> [--json]
+//   doctor [--repo <path>] [--json]
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -16,6 +17,8 @@ import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { validateBudgetPolicy } from '../shared/schemas'
 import { CSWARM_MOD_NAME, CSWARM_MOD_VERSION } from '../shared/version'
 import { archiveIfTerminal, archiveTerminalBoard } from './board-store'
+import { formatDoctorLine, formatDoctorText, runDoctor } from './doctor'
+import { writeRunReport } from './html-report'
 import { normalizeMissionInput, validateMission } from './mission-validate'
 import { runScout } from './scout-runner'
 import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support'
@@ -39,6 +42,7 @@ export const USAGE = [
   '       supervisor-cli status --repo <path> [--json]',
   '       supervisor-cli abort --repo <path> [--json]',
   '       supervisor-cli reset --repo <path> [--json]',
+  '       supervisor-cli doctor [--repo <path>] [--json]',
 ].join('\n')
 
 function checkNode(): Check {
@@ -241,9 +245,18 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       const { rest: valued } = takeSwitches(rest, ['--json'])
       const flags = parseFlags(valued, ['--repo'], ['--repo'])
       // Ends an orphaned run (partial diffs, PARTIAL_ON_ABORT) or archives a finished one; refuses a live one.
-      const result = await archiveTerminalBoard(flags['--repo'] as string, { allowOrphaned: true })
+      const result = await archiveTerminalBoard(flags['--repo'] as string, { allowOrphaned: true, onOrphanEnded: root => void writeRunReport(root) })
       write({ ok: true, ...result })
       return 0
+    }
+    if (command === 'doctor') {
+      // $0, offline, < 500 ms: the install (dist freshness, node, git, versions, policy) and, with --repo, the repo's .swarm/.
+      const { rest: valued, on } = takeSwitches(rest, ['--json'])
+      const flags = parseFlags(valued, ['--repo'], [])
+      const report = runDoctor(flags['--repo'] === undefined ? {} : { repo: flags['--repo'] })
+      if (on.has('--json')) write({ ...report, line: formatDoctorLine(report) })
+      else process.stdout.write(`${formatDoctorText(report)}\n`)
+      return report.ok ? 0 : 1
     }
     throw new CswarmError('USAGE', command === undefined ? 'a command is required' : `unknown command ${JSON.stringify(command)}`)
   } catch (error) {

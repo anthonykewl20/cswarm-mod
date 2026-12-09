@@ -2,6 +2,53 @@
 
 All notable changes to cswarm-mod are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.13] - 2026-12-10
+
+Zero-trust proof gates, a proof ledger, stalled-review triage, risk-first waves and `/swarm-doctor`. `skill_version` stays `0.1.0` and `budget-policy.json` is unchanged, so the policy hash (`9da97320…651a5b`) and existing `ADMIT` receipts stay valid. No system prompt changed. The `<FIX_DISPOSITIONS>` block (at most 450 bytes) goes only to the cycle-2 reviewer, and fixer instructions travel in the fix task's contract.
+
+### Added
+
+- **`FEAT-34` red-on-base bugfix gate** (`supervisor/mutation-gate.ts`, 0 tokens):
+  - `BUGFIX_MISSING_REGRESSION_TEST`: a `bugfix` task changed or added no test file (`*.test.*`, `*.spec.*`, `*_test.go`, `*Test.php`, `test/`, `tests/`, `spec/`, `__tests__/`) among its edit targets. Waived only when the anchor or the mission constraints waive regression tests, and negated phrasings do not count.
+  - Test files are recognized by convention: `*.test.*` / `*.spec.*`, `*_test.go` / `.py` / `.rb`, `test_*.py`, `tests.py`, `conftest.py`, `*_spec.rb`, `*Test` / `*Tests` classes, and `test/`, `tests/`, `spec/`, `__tests__/`. Rust's inline `#[cfg(test)]` modules have no file of their own, so put the regression test in `tests/`.
+  - The check runs `verify_cmd` on `.swarm/wt/_redcheck-<worker_id>` at the staging head, with only the worker's test files copied in, for at most `min(verifyTimeoutMs, 15 s)`. If it exits 0, the stop is `BUGFIX_TEST_PASSED_ON_BASE`. If it fails or times out, the check counts as red and is logged as a `RED_ON_BASE` decision. The checkout is removed in `finally`, dependency symlinks first, even when its creation failed partway. Checkouts left behind by a killed supervisor are swept on resume, abort and `/swarm-reset`.
+- **`FEAT-34` bounded micro-mutator:**
+  - Runs for `feature` and `bugfix` tasks: up to 4 single-token mutants (equality, boundary, boolean and logical operators, chosen round-robin) on added non-comment, non-string, non-logging, non-type lines of non-test edit targets. `==`/`!=` are mutated only in `.go`, `.php` and `.py`.
+  - Only source files are mutated (JS/TS, Python, Go, PHP, Ruby, JVM, C#, Rust, Swift, C/C++, Dart), never Markdown, YAML, CSS or HTML. Each file is lexed whole, so lines inside template literals, docstrings, text blocks, Go raw strings and block comments are skipped.
+  - Mutant and red-on-base runs set `PYTHONDONTWRITEBYTECODE=1` and a fresh `PYTHONPYCACHEPREFIX`, so stale bytecode can never stand in for a mutant.
+  - Every edit target is snapshotted before the first mutant and put back byte for byte afterwards. A `verify_cmd` that regenerates files therefore never leaves a mutant-built copy to be committed.
+  - Limits: 10 s in total, `clamp(3 × baseline + 1 s, 1.5 s, 8 s)` per mutant. Each file is snapshotted and restored by SHA-256, and a mismatch throws `MUTATION_RESTORE_FAILED`. It stops at the first kill.
+  - If 2 or more mutants complete and none is killed, the stop is `WEAK_TESTS_SURVIVED_ALL_MUTANTS`, listing each surviving `path:line from->to`.
+  - Every skip is recorded as a waiver: `wiring_task`, `slow_verify` (baseline over 5 s), `anchor_waiver`, `non_test_verify_cmd`, `no_baseline_duration`, and `insufficient_mutable_operators` (fewer than 2 sites, informational only).
+- **`FEAT-35` proof ledger** (`supervisor/proof-ledger.ts`):
+  - Stored in `.swarm/proof-ledger.json` (`0600`, atomic, validated on read). A file that belongs to another mission or anchor, or that git tracks, starts fresh, and `report.html` applies the same rule. Commands come only from the anchor-hash-checked board.
+  - Each entry holds `proof_id`, `command_sha256`, `status` (`VERIFIED`/`STALE`/`FAILED`), `covered_tree_or_files_hash` (`files:` over the scope plus the files changed since base, or `tree:` for `build` proofs), `last_verified_wave`, `exit_code`, `duration_ms` and `log_path`. The ledger also keeps `mutation_summary`, `waivers`, `cached_reuse_count` and the fixers' dispositions.
+  - A non-final wave reuses an unchanged `VERIFIED` row. Covered changes mark rows `STALE`.
+  - Before `DONE`, every `PR-*` must be freshly `VERIFIED` against the final staging tree. Rows that are stale or missing are re-run, and any failure blocks with `PROOF_LEDGER_UNVERIFIED`.
+  - `DONE` and `BLOCKED` events carry `proof_summary`, and the wake-up adds `Proofs: <v>/<t> PRs · Red/Mut: <r>R/<k>K · Waivers: <n> (<tags | none>)` within 97 columns.
+- **`FEAT-36` stalled-review triage:**
+  - The fix contract lists the failed finding ids (`OC`/`INV`/`PR`/`STD`), and the fixer's result packet gains `dispositions: [{finding_id, action FIXED|DISPUTED, ref, summary ≤ 100 chars}]`. The result cap bounds and cleans them.
+  - A `DISPUTED` ref must be an anchor `PR-*`, or one of the finding's fix files or the wave's own edit targets and read refs that exists in `_staging` with that many lines. Only the fixer that was handed a finding can answer it.
+  - Before the next Opus review, the supervisor blocks with `REVIEW_STALLED_NO_DIFF` (staging tree unchanged and not every finding verifiably disputed) or `REVIEW_STALLED_IDENTICAL_PROOF_FAILURE` (same exit code and sha256 of the normalized failure log).
+  - Otherwise the cycle-2 reviewer gets `<FIX_DISPOSITIONS>` (at most 450 bytes, `DISPUTED_UNVERIFIED` and `MISSING` marked) after `<REPO_LESSONS>`.
+- **`FEAT-37` risk-first waves:** `plan-waves` computes `transitive_dependents_count` and `architectural_risk_score`, and sorts ready tasks by unlocks, then risk, then admitted initial tokens (all descending), then `task_id`. Conflict rules and the 3-per-wave limit are unchanged. `execution-plan.md` task lines end with `unlocks: <N>`.
+- **`FEAT-38` `/swarm-doctor`** and `supervisor-cli doctor [--repo <path>] [--json]`:
+  - Runs offline in under 500 ms and exits 1 only on a FAIL.
+  - Install checks: missing `dist/*.mjs` (FAIL) or bundles older than `supervisor/*.ts` / `shared/*.ts` (WARN, "Run npm run build in <pluginRoot>"), Node >= 24, git >= 2.38, matching versions, measurement mode and the policy hash.
+  - With `--repo`: git repo, stale `board.json.lock` with a dead PID, board state, git-tracked `lessons.jsonl`, toolchains.
+  - The Mod registers `/swarm-doctor` (one-line reply, 0 LLM turns), and it is in the Skill block.
+- **`FEAT-38` `report.html`** (`supervisor/html-report.ts`):
+  - Written on every terminal run (`DONE`, `BLOCKED`, `FAILED`, `ABORTED`, including orphaned runs ended by abort or reset) and on `NEEDS_USER`. `0600`, under 45 KB (row caps tighten to fit), no script and no external assets (`default-src 'none'`), and `escapeHtml` on every value.
+  - Covers the mission and anchor, waves and tasks with `task_mode`, `test_seam`, `unlocks` and status, review decisions and dispositions, the proof ledger with red-on-base, mutation and waivers, and the token ledger with Warm % and Net %.
+  - `/swarm-reset` archives it with `proof-ledger.json`.
+- `npm run review:check` gains three static rows: `report.html` escaping with no http(s) or external assets, all 7 slash commands in the Skill block, and lessons built only from closed templates.
+
+### Changed
+
+- **Closed-template lessons:** `lessons-store` builds every rule from a fixed table keyed by (category, template). Its only parameters are the validated trigger code, sanitized extensions and tokens matching `/^[A-Za-z0-9_.:/-]{1,40}$/` (or a closed list). Reviewer findings only choose which standards sentence applies and are never copied. Standards lessons use the trigger `STD` (was `STD-<n>`). Stored rules that are not a template are malformed on read, so a hand-written or harvested free-text lesson never reaches a prompt or the harvest corpus.
+- `VerifyRecord` keeps `durationMs`, which the micro-mutator uses as its baseline.
+- E2E smoke: stage 5 also checks the proof ledger (every `PR-*` `VERIFIED` at `DONE`, the `DONE` event's `proof_summary`, the 97-column Proofs line), `report.html` (sections, `0600`, < 45 KB, no external references), `doctor --repo --json`, and that `/swarm-reset` archives both files. Digests stay equal under `--repeat 2`.
+
 ## [0.1.12] - 2026-12-10
 
 Production craft, verify compaction, repo lessons and polyglot calibration. `skill_version` stays `0.1.0` and `budget-policy.json` is byte-for-byte unchanged, so the policy hash (`9da97320…651a5b`) and every v0.1.10 / v0.1.11 `ADMIT` receipt remain valid.
@@ -72,6 +119,7 @@ First public release. The version is below 1.0.0, so under Semantic Versioning t
 - **$0 telemetry and evals:** `analyze-telemetry` proposes budget-policy diffs from `.swarm/telemetry/outcomes.jsonl`, and `promote-failure-to-eval` turns failed attempts into secret-scrubbed eval candidates. Neither calls a model.
 - An offline end-to-end smoke test (`npm run test:e2e`) that makes zero model calls.
 
+[0.1.13]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.13
 [0.1.12]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.12
 [0.1.11]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.11
 [0.1.10]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.10

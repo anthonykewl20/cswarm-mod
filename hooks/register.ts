@@ -43,7 +43,7 @@ const STDERR_TAIL_CHARS = 2_000
 /** Main Chat triages and asks; it never reads, edits, runs or delegates. Everything else is denied. */
 const MAIN_CHAT_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Skill', 'ToolSearch'])
 /** Slash commands only the person may run: the model may not reach them through the Skill tool. */
-const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-reset', 'swarm-status', 'swarm-tokens'])
+const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-doctor', 'swarm-reset', 'swarm-status', 'swarm-tokens'])
 const PERSON_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
 
 /**
@@ -683,6 +683,13 @@ export const register: Register = on => {
       .catch(() => undefined)
     await $.command
       .register({
+        name: 'swarm-doctor',
+        description: 'Check the cswarm install and this repo offline (0 tokens).',
+        isTerminalOnly: true,
+      })
+      .catch(() => undefined)
+    await $.command
+      .register({
         name: 'swarm',
         description: 'Fast-track a goal through cswarm triage.',
         argumentHint: '<goal>',
@@ -947,6 +954,21 @@ export const register: Register = on => {
     }
   }).catch(() => ({
     text: '/swarm-reset failed (nothing was reset).',
+    isTextDisplayOnly: true as const,
+  }))
+
+  // $0, offline: dist freshness, node, git, versions, policy, and this repo's .swarm/ state, in one line.
+  on('command.run', { command: 'swarm-doctor' }, async $ => {
+    const cwd = await cwdOf($)
+    const out = await cli($, cwd, ['doctor', '--repo', cwd, '--json'])
+    const line = out.json === null ? '' : String(out.json.line ?? '')
+    if (line === '') {
+      const { code, message } = errorOf(out.json)
+      return { text: `doctor failed: ${code}: ${message}`, isTextDisplayOnly: true as const }
+    }
+    return { text: line, isTextDisplayOnly: true as const }
+  }).catch(() => ({
+    text: '/swarm-doctor failed; run `node dist/supervisor-cli.mjs doctor` by hand.',
     isTextDisplayOnly: true as const,
   }))
 

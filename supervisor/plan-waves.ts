@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import {
   CANDIDATE_EXTRA_FIELDS,
+  DEFAULT_TASK_MODE,
   anchorHashPreimage,
   checkWaveProofGates,
   compareCodeUnits,
@@ -14,6 +15,7 @@ import {
   isSafeTaskId,
   receiptSignedPayload,
   stripLineRange,
+  transitiveDependents,
   validateBoardState,
   validateBudgetReceipt,
   validateMissionPacket,
@@ -32,6 +34,7 @@ import type {
   TaskProgressRecord,
   WaveProofGate,
 } from '../shared/schemas'
+import { isTestFilePath } from './anti-slack'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, readTaskPackets, resolveBaseBranch, withBoardLock, writeBoardAtomic, writeTaskPackets } from './board-store'
 import {
   CswarmError,
@@ -465,17 +468,66 @@ export function tasksConflict(u: Footprint, v: Footprint): boolean {
   )
 }
 
-/** Greedy deterministic packing: at wave w, ready tasks (all deps in earlier waves) in task_id order. */
-export function packWaves(tasks: readonly Candidate[], maxPerWave: number): string[][] {
+export type TaskRisk = { transitive_dependents_count: number; architectural_risk_score: number; admitted_initial_tokens: number }
+export const RISK_COVERAGE_CAP = 4
+
+/**
+ * Each task's scheduling weight (v0.1.13): how many tasks it unlocks (transitive dependents), and
+ * an architectural risk score: feature/bugfix +2 (wiring 0), +1 per OC or INV id it covers (at most
+ * +4), +2 when a downstream task reads or edits one of its non-test edit targets.
+ */
+export function taskRisks(tasks: readonly Candidate[], admitted: ReadonlyMap<string, number> = new Map()): Map<string, TaskRisk> {
+  const dependents = transitiveDependents(tasks)
+  const byId = new Map(tasks.map(task => [task.task_id, task]))
+  const out = new Map<string, TaskRisk>()
+  for (const task of tasks) {
+    const downstream = dependents.get(task.task_id) ?? new Set<string>()
+    const mode = typeof task.raw.task_mode === 'string' ? task.raw.task_mode : DEFAULT_TASK_MODE
+    const covered = task.satisfies_outcomes.filter(id => /^(?:OC|INV)-/.test(id)).length
+    const sources = task.payload.edit_targets.filter(path => !isTestFilePath(path))
+    const touched = new Set(
+      [...downstream].flatMap(id => {
+        const other = byId.get(id)
+        return other === undefined ? [] : [...other.payload.read_only_refs.map(stripLineRange), ...other.payload.edit_targets]
+      }),
+    )
+    const score = (mode === 'wiring' ? 0 : 2) + Math.min(RISK_COVERAGE_CAP, covered) + (sources.some(path => touched.has(path)) ? 2 : 0)
+    out.set(task.task_id, { transitive_dependents_count: downstream.size, architectural_risk_score: score, admitted_initial_tokens: admitted.get(task.task_id) ?? 0 })
+  }
+  return out
+}
+
+/** Risk-first order: unlocks DESC, risk DESC, admitted initial tokens DESC, task_id ASC. */
+export function compareByRisk(risks: ReadonlyMap<string, TaskRisk>): (a: string, b: string) => number {
+  const zero: TaskRisk = { transitive_dependents_count: 0, architectural_risk_score: 0, admitted_initial_tokens: 0 }
+  return (a, b) => {
+    const x = risks.get(a) ?? zero
+    const y = risks.get(b) ?? zero
+    return (
+      y.transitive_dependents_count - x.transitive_dependents_count ||
+      y.architectural_risk_score - x.architectural_risk_score ||
+      y.admitted_initial_tokens - x.admitted_initial_tokens ||
+      compareCodeUnits(a, b)
+    )
+  }
+}
+
+/**
+ * Greedy deterministic packing: at wave w, ready tasks (all deps in earlier waves) in risk-first
+ * order (compareByRisk), each admitted unless it conflicts with one already in the wave, at most
+ * maxPerWave per wave.
+ */
+export function packWaves(tasks: readonly Candidate[], maxPerWave: number, admitted: ReadonlyMap<string, number> = new Map()): string[][] {
   const footprints = new Map(tasks.map(task => [task.task_id, footprintOf(task)]))
   const byId = new Map(tasks.map(task => [task.task_id, task]))
+  const order = compareByRisk(taskRisks(tasks, admitted))
   const scheduledBefore = new Set<string>()
   const unscheduled = new Set(tasks.map(task => task.task_id))
   const waves: string[][] = []
   while (unscheduled.size > 0) {
     const ready = [...unscheduled]
       .filter(id => (byId.get(id) as Candidate).depends_on.every(dep => scheduledBefore.has(dep)))
-      .sort(compareCodeUnits)
+      .sort(order)
     if (ready.length === 0) throw new CswarmError('DEPENDENCY_CYCLE', 'no task is ready: the dependency graph has a cycle')
     const wave: string[] = []
     for (const id of ready) {
@@ -534,6 +586,7 @@ function renderPlan(
   const proofs = new Map(anchor.proof_contract.map(proof => [proof.id, proof]))
   const invariants = anchor.must_not_break.map(entry => entry.id)
   const gates = board.wave_proof_gates ?? []
+  const unlocks = transitiveDependents([...packets.values()])
   const sections = board.waves.map(wave => {
     const n = wave.wave_number
     const heading = n === 1 ? `## Wave 1 — Running next` : `## Wave ${n} — Queued, fresh workers + receipt refresh`
@@ -547,7 +600,7 @@ function renderPlan(
       lines.push(
         `- **${id}** · ${packet.title} — worker ${code(packet.worker_id)} · ${TIER_LABEL[packet.tier]} (${code(tier.model)}) · ` +
           `${groupDigits(record.measured_initial_tokens)} / ${groupDigits(tier.maxInitial)} initial tokens · ` +
-          `${tags.length > 0 ? tags.join(', ') : 'no OC/PR tags'} · after: ${packet.depends_on.length > 0 ? packet.depends_on.join(', ') : 'none'}`,
+          `${tags.length > 0 ? tags.join(', ') : 'no OC/PR tags'} · after: ${packet.depends_on.length > 0 ? packet.depends_on.join(', ') : 'none'} · unlocks: ${unlocks.get(id)?.size ?? 0}`,
       )
       const pickup = [
         ...(candidate.pickup_branch === undefined ? [] : [`branch ${code(candidate.pickup_branch)}`]),
@@ -708,7 +761,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   if (issues.length > 0) fail(issues)
 
   // Pack, stamp and validate.
-  const waveIds = packWaves(tasks, maxPerWave)
+  const waveIds = packWaves(tasks, maxPerWave, new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial])))
   const packets = new Map<string, TaskPacket>()
   const records: Record<string, TaskProgressRecord> = {}
   const waves: BoardWave[] = waveIds.map((ids, index) => {
@@ -920,7 +973,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     if (issues.length > 0) fail(issues)
 
     const packable = tasks.map(task => ({ ...task, depends_on: deps.get(task.task_id) ?? [] }))
-    const waveIds = packWaves(packable, maxPerWave)
+    const waveIds = packWaves(packable, maxPerWave, new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial])))
     const { packets: oldPackets } = readTaskPackets(root)
     const keptPackets = oldPackets.filter(packet => keptIds.has(packet.task_id))
     const usedWorkers = new Set(keptPackets.map(packet => packet.worker_id))

@@ -1,0 +1,209 @@
+// `supervisor-cli doctor [--repo <path>] [--json]`: a $0, offline, sub-500ms health check of the
+// install (and, with --repo, of a repository's `.swarm/`). It never touches the network and never
+// writes: it reads files, stats mtimes and runs `git` locally. Each check is PASS, WARN or FAIL;
+// the command exits 1 only when one FAILs.
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { CSWARM_MOD_VERSION } from '../shared/version'
+import { boardLockPath, boardPath, isPidAlive } from './board-store'
+import { lessonsFileTracked } from './lessons-store'
+import { PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
+
+export type DoctorStatus = 'PASS' | 'WARN' | 'FAIL'
+export type DoctorCheck = { id: string; status: DoctorStatus; detail: string }
+export type DoctorReport = { ok: boolean; status: DoctorStatus; version: string; plugin_root: string; repo?: string; checks: DoctorCheck[]; elapsed_ms: number }
+
+/** The bundles `npm run build` writes (scripts/build.mjs). */
+export const DIST_BUNDLES = ['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'code-review-check'] as const
+/** Shipped in the npm package; the rest are contributor-only and only checked when present. */
+const SHIPPED_BUNDLES: ReadonlySet<string> = new Set(['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry'])
+export const MIN_NODE_MAJOR = 24
+export const MIN_GIT: readonly [number, number] = [2, 38]
+
+const pass = (id: string, detail: string): DoctorCheck => ({ id, status: 'PASS', detail })
+const warn = (id: string, detail: string): DoctorCheck => ({ id, status: 'WARN', detail })
+const fail = (id: string, detail: string): DoctorCheck => ({ id, status: 'FAIL', detail })
+
+function newestSourceMtime(root: string): { mtime: number; file: string } | undefined {
+  let newest: { mtime: number; file: string } | undefined
+  for (const dir of ['supervisor', 'shared']) {
+    let names: string[]
+    try {
+      names = readdirSync(join(root, dir))
+    } catch {
+      continue
+    }
+    for (const name of names) {
+      if (!name.endsWith('.ts')) continue
+      try {
+        const mtime = statSync(join(root, dir, name)).mtimeMs
+        if (newest === undefined || mtime > newest.mtime) newest = { mtime, file: `${dir}/${name}` }
+      } catch {
+        // Raced away.
+      }
+    }
+  }
+  return newest
+}
+
+/** dist/*.mjs exist and are newer than every supervisor/*.ts and shared/*.ts (when the sources ship). */
+export function checkDist(root: string = PLUGIN_ROOT): DoctorCheck {
+  const missing: string[] = []
+  let oldest: { mtime: number; name: string } | undefined
+  for (const name of DIST_BUNDLES) {
+    const file = join(root, 'dist', `${name}.mjs`)
+    let mtime: number
+    try {
+      mtime = statSync(file).mtimeMs
+    } catch {
+      if (SHIPPED_BUNDLES.has(name) || existsSync(join(root, 'supervisor', 'code-review-check.ts'))) missing.push(`dist/${name}.mjs`)
+      continue
+    }
+    if (oldest === undefined || mtime < oldest.mtime) oldest = { mtime, name }
+  }
+  if (missing.length > 0) return fail('dist', `${missing.join(', ')} missing. Run npm run build in ${root}`)
+  const source = newestSourceMtime(root)
+  if (source === undefined || oldest === undefined) return pass('dist', `${DIST_BUNDLES.length} bundle(s) present (no sources to compare)`)
+  if (oldest.mtime < source.mtime) return warn('dist', `dist/${oldest.name}.mjs is older than ${source.file}. Run npm run build in ${root}`)
+  return pass('dist', 'bundles newer than supervisor/*.ts and shared/*.ts')
+}
+
+export function checkNodeVersion(version: string = process.versions.node): DoctorCheck {
+  const major = Number(version.split('.')[0])
+  return major >= MIN_NODE_MAJOR ? pass('node', `node ${version}`) : fail('node', `node ${version}; cswarm needs >= ${MIN_NODE_MAJOR}`)
+}
+
+export function parseGitVersion(text: string): [number, number] | undefined {
+  const match = /git version (\d+)\.(\d+)/.exec(text)
+  return match === null ? undefined : [Number(match[1]), Number(match[2])]
+}
+
+export function checkGitVersion(versionText?: string): DoctorCheck {
+  let text = versionText
+  if (text === undefined) {
+    const run = git(process.cwd(), ['--version'])
+    if (run.status !== 0) return fail('git', 'git is not runnable')
+    text = run.stdout.toString('utf8').trim()
+  }
+  const parsed = parseGitVersion(text)
+  if (parsed === undefined) return fail('git', `cannot parse ${JSON.stringify(text.slice(0, 60))}`)
+  const ok = parsed[0] > MIN_GIT[0] || (parsed[0] === MIN_GIT[0] && parsed[1] >= MIN_GIT[1])
+  return ok ? pass('git', `git ${parsed.join('.')}`) : fail('git', `git ${parsed.join('.')}; cswarm needs >= ${MIN_GIT.join('.')} (worktree and merge-tree features)`)
+}
+
+function jsonVersion(path: string): string | undefined {
+  try {
+    const value = (JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown }).version
+    return typeof value === 'string' ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** package.json, .claude-plugin/plugin.json and the bundled constant agree. */
+export function checkVersions(root: string = PLUGIN_ROOT): DoctorCheck {
+  const pkg = jsonVersion(join(root, 'package.json'))
+  const plugin = jsonVersion(join(root, '.claude-plugin', 'plugin.json'))
+  if (pkg === CSWARM_MOD_VERSION && plugin === CSWARM_MOD_VERSION) return pass('version', `${CSWARM_MOD_VERSION} (package.json, plugin.json, CLI)`)
+  return fail('version', `CLI ${CSWARM_MOD_VERSION}, package.json ${pkg ?? 'unreadable'}, plugin.json ${plugin ?? 'unreadable'}: reinstall or rebuild`)
+}
+
+/** Which measurement mode planning will use: exact count_tokens needs ANTHROPIC_API_KEY (not called here). */
+export function checkMeasurement(env: NodeJS.ProcessEnv = process.env): DoctorCheck {
+  return (env.ANTHROPIC_API_KEY ?? '') !== ''
+    ? pass('measurement', 'count_tokens (ANTHROPIC_API_KEY set; not called)')
+    : pass('measurement', 'pessimistic_fallback (ANTHROPIC_API_KEY not set): bytes-based upper bounds')
+}
+
+export function checkPolicyHash(path: string = POLICY_PATH): DoctorCheck {
+  try {
+    const loaded = loadPolicy(path)
+    return /^[0-9a-f]{64}$/.test(loaded.policyHash) ? pass('policy', `budget policy valid, policy_hash ${loaded.policyHash.slice(0, 12)}…`) : fail('policy', 'policy hash is malformed')
+  } catch (error) {
+    return fail('policy', messageOf(error))
+  }
+}
+
+/** Manifests and repo-local bin dirs a verify_cmd can rely on. */
+export function detectToolchains(repoRoot: string): string[] {
+  const out: string[] = []
+  const has = (path: string) => existsSync(join(repoRoot, path))
+  if (has('package.json')) out.push(has('node_modules/.bin') ? 'node (node_modules/.bin)' : 'node (no node_modules)')
+  if (has('composer.json')) out.push(has('vendor/bin') ? 'php (vendor/bin)' : 'php (no vendor)')
+  if (has('go.mod')) out.push('go')
+  if (has('pyproject.toml') || has('requirements.txt') || has('setup.py')) out.push('python')
+  if (has('Cargo.toml')) out.push('rust')
+  return out
+}
+
+function repoChecks(repo: string): DoctorCheck[] {
+  let root: string
+  try {
+    root = resolveRepoRoot(repo)
+  } catch (error) {
+    return [fail('repo', messageOf(error))]
+  }
+  const checks: DoctorCheck[] = [pass('repo', `git repository at ${root}`)]
+  const lock = boardLockPath(root)
+  if (existsSync(lock)) {
+    let pid: number | undefined
+    try {
+      const value = (JSON.parse(readFileSync(lock, 'utf8')) as { pid?: unknown }).pid
+      pid = typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
+    } catch {
+      pid = undefined
+    }
+    if (pid === undefined) checks.push(warn('board_lock', 'board.json.lock is unreadable; it is broken once 30s old'))
+    else if (!isPidAlive(pid)) checks.push(warn('board_lock', `stale board.json.lock: pid ${pid} is dead; the next writer breaks it`))
+    else checks.push(pass('board_lock', `board.json.lock held by live pid ${pid}`))
+  } else {
+    checks.push(pass('board_lock', 'no board lock'))
+  }
+  if (existsSync(boardPath(root))) {
+    try {
+      const board = JSON.parse(readFileSync(boardPath(root), 'utf8')) as { status?: unknown; mission?: { mission_id?: unknown } }
+      const status = typeof board.status === 'string' ? board.status : '?'
+      const mission = typeof board.mission?.mission_id === 'string' ? board.mission.mission_id : '?'
+      checks.push(pass('board', `${mission}: ${status}`))
+    } catch (error) {
+      checks.push(warn('board', `board.json is unreadable: ${messageOf(error)}`))
+    }
+  } else {
+    checks.push(pass('board', 'no board (idle)'))
+  }
+  checks.push(lessonsFileTracked(root) ? warn('lessons', '.swarm/lessons.jsonl is tracked by git: it is never injected; untrack it') : pass('lessons', 'lessons store untracked'))
+  const toolchains = detectToolchains(root)
+  checks.push(toolchains.length > 0 ? pass('toolchains', toolchains.join(', ')) : warn('toolchains', 'no package.json, composer.json, go.mod, pyproject.toml or Cargo.toml at the root'))
+  return checks
+}
+
+export function runDoctor(options: { repo?: string; now?: () => number } = {}): DoctorReport {
+  const now = options.now ?? (() => performance.now())
+  const started = now()
+  const checks = [checkDist(), checkNodeVersion(), checkGitVersion(), checkVersions(), checkMeasurement(), checkPolicyHash(), ...(options.repo === undefined ? [] : repoChecks(options.repo))]
+  const status: DoctorStatus = checks.some(check => check.status === 'FAIL') ? 'FAIL' : checks.some(check => check.status === 'WARN') ? 'WARN' : 'PASS'
+  return {
+    ok: status !== 'FAIL',
+    status,
+    version: CSWARM_MOD_VERSION,
+    plugin_root: PLUGIN_ROOT,
+    ...(options.repo === undefined ? {} : { repo: options.repo }),
+    checks,
+    elapsed_ms: Math.max(0, Math.round(now() - started)),
+  }
+}
+
+/** Human text: one line per check. */
+export function formatDoctorText(report: DoctorReport): string {
+  return [`cswarm doctor ${report.version}: ${report.status} (${report.elapsed_ms} ms)`, ...report.checks.map(check => `  ${check.status.padEnd(4)} ${check.id}: ${check.detail}`)].join('\n')
+}
+
+/** The Mod's single-line reply: verdict, counts, then the first non-PASS check (if any). */
+export function formatDoctorLine(report: DoctorReport, max = 160): string {
+  const bad = report.checks.filter(check => check.status !== 'PASS')
+  const counts = `${report.checks.length - bad.length}/${report.checks.length} pass`
+  const first = bad.find(check => check.status === 'FAIL') ?? bad[0]
+  const line = `Doctor ${report.status} · ${counts} · ${report.elapsed_ms} ms${first === undefined ? '' : ` · ${first.status} ${first.id}: ${first.detail}`}`
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`
+}

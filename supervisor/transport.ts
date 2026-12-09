@@ -113,7 +113,7 @@ export type ProgressPatch = {
 }
 
 /** `passed` is exit 0 with real tests: a vacuous test run (`vacuous`) exits 0 yet never passes. */
-export type VerifyRecord = { cmd: string; exitCode: number; passed: boolean; excerpt: string; logPath: string; fingerprint: string; vacuous?: boolean }
+export type VerifyRecord = { cmd: string; exitCode: number; passed: boolean; excerpt: string; logPath: string; fingerprint: string; vacuous?: boolean; /** Wall-clock ms of the run (the micro-mutator's baseline). */ durationMs?: number }
 
 /** In-process planning hooks the orchestrator's measure_task / plan_waves call (no shell, no skill dir). */
 export type OrchestratorTools = {
@@ -704,7 +704,7 @@ async function runVerify(session: Session): Promise<string> {
   const raw = readLogForScan(logPath)
   const vacuous = run.exitCode === 0 ? detectVacuousVerify({ cmd: task.verify_cmd, output: raw, taskMode: taskModeOf(task) }) : { vacuous: false as const }
   const passed = run.exitCode === 0 && !vacuous.vacuous
-  session.verifyRuns.push({ cmd: task.verify_cmd, exitCode: run.exitCode, passed, excerpt: run.excerpt, logPath, fingerprint, ...(vacuous.vacuous ? { vacuous: true } : {}) })
+  session.verifyRuns.push({ cmd: task.verify_cmd, exitCode: run.exitCode, passed, excerpt: run.excerpt, logPath, fingerprint, durationMs: run.durationMs, ...(vacuous.vacuous ? { vacuous: true } : {}) })
   session.editVerify.noteVerify(passed)
   const answer = compactVerifyOutput({ exitCode: run.exitCode, durationMs: run.durationMs, timedOut: run.timedOut, raw, logPath: swarmRelativeLogPath(logPath) })
   const note = vacuous.vacuous

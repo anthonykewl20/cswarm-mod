@@ -21,7 +21,7 @@ import type {
 } from '../types'
 import { computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
 import { addTokenCounts, estimateTokens, ledgerCountsFromModelUsage, sumTokenCounts, zeroTokenCounts } from './schemas'
-import type { AgentUsageEvent, BoardState, MissionPacket, ProgressEvent, SwarmEvent, SwarmEventType } from './schemas'
+import type { AgentUsageEvent, BoardState, MissionPacket, ProgressEvent, ProofSummaryFacts, SwarmEvent, SwarmEventType } from './schemas'
 
 export { WARN_AT, computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
 export type {
@@ -1703,6 +1703,22 @@ export function wakeMarker(nonce: string): string {
  * The one Main Chat prompt a finished, blocked or waiting run sends: what happened, the Outcome
  * & Proof Audit Matrix, any blocker with its log and partial diff, and the whole-run token ledger.
  */
+/**
+ * The proof ledger in one line of at most WAKE_PROMPT_MAX_COLUMNS (v0.1.13):
+ * `Proofs: <verified>/<total> PRs · Red/Mut: <red>R/<killed>K · Waivers: <n> (<tags | none>)`.
+ * Tags are dropped from the end (then cut) until the line fits.
+ */
+export function formatProofsLine(summary: ProofSummaryFacts): string {
+  const head = `Proofs: ${summary.verified}/${summary.total} PRs · Red/Mut: ${summary.red}R/${summary.killed}K · Waivers: ${summary.waivers}`
+  const tags = summary.tags.filter(tag => /^[a-z0-9_-]{1,12}$/.test(tag))
+  for (let n = tags.length; n >= 0; n--) {
+    const shown = n === 0 ? (summary.waivers === 0 ? 'none' : '…') : `${tags.slice(0, n).join(',')}${n < tags.length ? ',…' : ''}`
+    const line = `${head} (${shown})`
+    if (line.length <= WAKE_PROMPT_MAX_COLUMNS) return line
+  }
+  return head.slice(0, WAKE_PROMPT_MAX_COLUMNS)
+}
+
 export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BLOCKED' | 'NEEDS_USER' }> | { type: 'SUPERVISOR_UNEXPECTED_EXIT'; reason: string }, state: SwarmUiState, nonce: string): string {
   const mission = state.missionId ?? 'mission'
   const { oc, inv, pr } = state.anchorProgress
@@ -1734,6 +1750,8 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
       break
     }
   }
+  const proofs = event.type === 'DONE' || event.type === 'BLOCKED' ? event.proof_summary : undefined
+  if (proofs !== undefined) lines.push(formatProofsLine(proofs))
   lines.push(
     '',
     formatTokenLedgerReport(state),

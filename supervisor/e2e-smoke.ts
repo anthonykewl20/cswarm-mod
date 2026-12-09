@@ -45,6 +45,7 @@ import {
   LEDGER_REPORT_MAX_COLUMNS,
   PANE_TEXT_WIDTH,
   computeRunTokenSummary,
+  formatProofsLine,
   formatTokenLedgerReport,
   formatWakePrompt,
   initialUiState,
@@ -71,6 +72,8 @@ import type { AgentTransport, AgentTransportRequest, AgentTransportResult } from
 import { initStagingWorktree, stagingWorktreePath } from './worktree-manager'
 import { compactVerifyOutput, swarmRelativeLogPath } from './deterministic-runner'
 import { lessonsPath, readLessons } from './lessons-store'
+import { REPORT_MAX_BYTES, reportPath } from './html-report'
+import { commandSha256, proofLedgerPath, readProofLedgerFile, summarizeProofLedger } from './proof-ledger'
 
 export const SANDBOX_NAME = 'swarm-sandbox'
 export const MISSION_ID = 'clamp-percent'
@@ -1163,6 +1166,41 @@ export async function dryRun(root: string): Promise<void> {
     const placeholders = (promoted.stdout.match(/<REPO_ROOT>|<TMP_PATH>/g) ?? []).length
     note(`promote-failure-to-eval: scanned ${String(promoted.json.scanned)}, promoted ${promotedCount} (${Object.keys(suites).join(', ') || 'none'}); 0 raw absolute paths, ${placeholders} <REPO_ROOT>/<TMP_PATH> placeholders; every suite validates`)
 
+    // v0.1.13 proof ledger: every automated PR-* freshly VERIFIED against the final staging tree, 0600.
+    const ledger = readProofLedgerFile(root, MISSION_ID, readBoard(root).outcome_anchor.anchor_hash)
+    expect(ledger !== null, 'the proof ledger was written and validates')
+    const anchorProofs = readBoard(root).outcome_anchor.proof_contract.filter(proof => proof.type !== 'manual_check')
+    expectEqual([ledger.mission_id, ledger.anchor_hash, statSync(proofLedgerPath(root)).mode & 0o777], [MISSION_ID, readBoard(root).outcome_anchor.anchor_hash, 0o600], 'proof ledger mission, anchor hash and mode')
+    for (const proof of anchorProofs) {
+      const row = ledger.entries.find(item => item.proof_id === proof.id)
+      expectEqual([row?.status, row?.command_sha256, row?.exit_code], ['VERIFIED', commandSha256(proof.cmd), 0], `${proof.id} ledger row (command from the anchor, VERIFIED at DONE)`)
+    }
+    expectEqual(ledger.entries.filter(item => item.status !== 'VERIFIED').length, 0, 'STALE or FAILED ledger rows at DONE')
+    const doneEvent = events.find(event => event.type === 'DONE')
+    const proofSummary = summarizeProofLedger(ledger, anchorProofs)
+    expectEqual(doneEvent?.type === 'DONE' ? doneEvent.proof_summary : undefined, proofSummary, 'the DONE event carries the ledger summary')
+    const proofsLine = formatProofsLine(proofSummary)
+    expect(proofsLine.length <= 97, `the Proofs wake-up line is ${proofsLine.length} <= 97 columns`)
+    const ms = ledger.mutation_summary
+    note(`proof ledger: ${proofsLine}; ${ms.tasks_checked} task(s) mutation-checked, ${ms.mutants_killed}/${ms.mutants_tested} mutants killed, ${ledger.cached_reuse_count} cached reuse(s); waivers ${ledger.waivers.map(item => `${item.scope_id}:${item.gate}:${item.reason}`).join(', ') || 'none'}`)
+
+    // report.html: self-contained, escaped, 0600, < 45 KB.
+    const html = readFileSync(reportPath(root), 'utf8')
+    expectEqual(statSync(reportPath(root)).mode & 0o777, 0o600, 'report.html mode')
+    expect(Buffer.byteLength(html, 'utf8') < REPORT_MAX_BYTES, `report.html is ${Buffer.byteLength(html, 'utf8')} < 45 KB`)
+    expect(!/https?:\/\/|<script\b|<link\b|\bsrc=/i.test(html), 'report.html loads nothing external')
+    for (const section of ['Mission &amp; Outcome Anchor', 'Waves &amp; Tasks', 'Dual-Axis Review &amp; Dispositions', 'Proof Ledger', 'Whole-Run Token &amp; Cache Ledger', 'Warm %', 'Net %', 'unlocks']) expect(html.includes(section), `report.html has ${section}`)
+
+    // supervisor-cli doctor --repo: $0, offline, one line for the Mod.
+    const doctor = runNode(SUPERVISOR_CLI, ['doctor', '--repo', root, '--json'], root)
+    const doctorChecks = (doctor.json.checks ?? []) as { id: string; status: string }[]
+    expect(doctor.code === 0 && doctor.json.ok === true, `doctor exited ${doctor.code}: ${doctor.stdout.slice(0, 400)}`)
+    expect(Number(doctor.json.elapsed_ms) < 500, `doctor ran its checks in ${String(doctor.json.elapsed_ms)} < 500 ms`)
+    expectEqual(doctorChecks.map(check => check.id), ['dist', 'node', 'git', 'version', 'measurement', 'policy', 'repo', 'board_lock', 'board', 'lessons', 'toolchains'], 'doctor check ids')
+    expectEqual(doctorChecks.filter(check => ['dist', 'node', 'version', 'policy', 'repo', 'board_lock', 'lessons'].includes(check.id)).map(check => check.status), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS'], 'doctor install and repo checks')
+    expect(typeof doctor.json.line === 'string' && !String(doctor.json.line).includes('\n'), 'doctor --json carries the Mod one-liner')
+    note(`doctor --repo: ${doctorChecks.length} checks, ${doctorChecks.filter(check => check.status === 'PASS').length} PASS (dist, node, version, policy, repo, lock, lessons PASS), < 500 ms, 0 network`)
+
     // /swarm-reset (the supervisor's `reset`) archives the finished board; mission 2 then validates on the same repo.
     const outcomesBefore = sha256Hex(readFileSync(outcomes, 'utf8'))
     const reset = runNode(SUPERVISOR_CLI, ['reset', '--repo', root, '--json'], root)
@@ -1172,6 +1210,9 @@ export async function dryRun(root: string): Promise<void> {
     const archivedBoard = JSON.parse(readFileSync(join(root, archived, 'board.json'), 'utf8')) as BoardState
     expectEqual([archivedBoard.mission.mission_id, archivedBoard.status], [MISSION_ID, 'DONE'], 'the archived board')
     expect(!existsSync(boardPath(root)) && !existsSync(stagingWorktreePath(root)), 'the live board and _staging are gone')
+    for (const file of ['proof-ledger.json', 'report.html']) {
+      expect(existsSync(join(root, archived, file)) && !existsSync(join(root, '.swarm', file)), `${file} moved into the archive`)
+    }
     expectEqual(sha256Hex(readFileSync(outcomes, 'utf8')), outcomesBefore, 'outcomes.jsonl after reset')
     writeFile(root, '.swarm/inbox/mission-2.json', `${JSON.stringify(missionTwo(), null, 2)}\n`)
     const validated = runNode(SUPERVISOR_CLI, ['validate-mission', '--repo', root, '--mission', '.swarm/inbox/mission-2.json'], root)

@@ -41,7 +41,7 @@ import type {
   WaveProofGate,
 } from '../shared/schemas'
 import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, resolveRepoRoot, sha256Hex } from './support'
-import { abortAndCleanupWorker, listWorkerWorktreeIds, partialDiffPath, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
+import { abortAndCleanupWorker, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000
 /** A lockfile nobody can parse is broken only once it is this old (its writer may still be mid-write). */
@@ -567,13 +567,18 @@ export function finalizeActiveLedger(ledger: readonly AgentTokenLedgerEntry[], l
 /** Board statuses no supervisor resumes: such a board is archived before the next mission starts. */
 export const ARCHIVABLE_BOARD_STATUSES: readonly BoardStatus[] = ['DONE', 'BLOCKED', 'FAILED', 'ABORTED']
 /** The run files that move into `.swarm/archive/<mission_id>-<ts>/` (telemetry, cache, lessons.jsonl and the key stay). */
-export const ARCHIVED_RUN_FILES = ['board.json', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal'] as const
+export const ARCHIVED_RUN_FILES = ['board.json', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html'] as const
 
 export function archiveRoot(repoRoot: string): string {
   return join(repoRoot, '.swarm', 'archive')
 }
 
-export type ArchiveOptions = { allowOrphaned?: boolean; now?: Date }
+export type ArchiveOptions = {
+  allowOrphaned?: boolean
+  now?: Date
+  /** Called after an orphaned board was ended ABORTED, before its files move (the CLI writes report.html here). */
+  onOrphanEnded?: (repoRoot: string) => void
+}
 
 export type ArchiveResult =
   | { archived: false; reason: 'NO_BOARD' }
@@ -614,7 +619,8 @@ function relativeTo(root: string, path: string): string {
 
 /**
  * Moves a finished run out of the way so the next mission can start: `board.json`,
- * `task-packets.json`, `execution-plan.md`, its own `proposed-mission.json` and `abort.signal` go
+ * `task-packets.json`, `execution-plan.md`, `proof-ledger.json`, `report.html`, its own
+ * `proposed-mission.json` and `abort.signal` go
  * into `.swarm/archive/<mission_id>-<compact_utc_ts>/`, and `.swarm/wt/_staging` is removed while
  * the `swarm/<mission_id>` branch stays. `.swarm/telemetry/`, `.swarm/cache/`, `.swarm/lessons.jsonl`
  * and the receipt key are never touched.
@@ -641,6 +647,7 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
       if (alive) throw new CswarmError('SWARM_ALREADY_RUNNING', `mission ${missionId} is ${board.status} under live supervisor pid ${pid}; /swarm-abort it first`)
       if (options.allowOrphaned !== true) throw new CswarmError('ORPHANED_RUN', `mission ${missionId} was left ${board.status} with no live supervisor: run /swarm-reset or /swarm-abort first`)
       // Orphaned: nobody else will clean up. Save every worker's work, close the ledger, end the board.
+      sweepRedCheckWorktrees(repoRoot)
       const byWorker = new Map(Object.values(board.tasks).map(task => [task.worker_id, task] as const))
       for (const workerId of listWorkerWorktreeIds(repoRoot)) {
         const task = byWorker.get(workerId)
@@ -673,6 +680,11 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
       next.updated_at = Date.parse(at) < Date.parse(board.updated_at) ? board.updated_at : at
       writeBoardAtomic(repoRoot, next)
       board = next
+      try {
+        options.onOrphanEnded?.(repoRoot)
+      } catch {
+        // The report is a convenience; archiving goes on.
+      }
     }
 
     const root = archiveRoot(repoRoot)

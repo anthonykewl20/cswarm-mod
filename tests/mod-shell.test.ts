@@ -198,7 +198,7 @@ describe('session start', () => {
     const h = harness(on)
     await start($)
     expect(h.tools).toEqual(['scout_repo', 'propose_mission', 'dispatch_swarm'])
-    expect(h.commands).toEqual(['approve', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm'])
+    expect(h.commands).toEqual(['approve', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm'])
     expect(cliOf(h.runs)).toEqual(['status'])
     expect(h.runs[0]?.slice(3)).toEqual(['--repo', CWD, '--json'])
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
@@ -249,7 +249,7 @@ describe('Main Chat lockdown', () => {
     harness(on)
     on('tool.call', () => ({ result: 'reached the engine' }))
     await start($)
-    for (const skill of ['approve', '/approve', 'cswarm-mod:approve', 'swarm', 'swarm-abort', 'swarm-reset', 'cswarm-mod:swarm-reset']) {
+    for (const skill of ['approve', '/approve', 'cswarm-mod:approve', 'swarm', 'swarm-abort', 'swarm-reset', 'cswarm-mod:swarm-reset', 'swarm-status', 'swarm-tokens', 'swarm-doctor', '/swarm-doctor', 'cswarm-mod:swarm-doctor']) {
       expect((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').toContain("user's to run")
     }
     expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'a1' } as never)).deny ?? '').toContain('Blocked by cswarm-mod')
@@ -496,6 +496,22 @@ describe('event pump and wake-ups', () => {
     expect(wake).toContain('cswarm token ledger')
   })
 
+  test('DONE and BLOCKED wake-ups carry the one-line proof ledger summary (at most 97 columns)', async ($, on) => {
+    const h = await launched($, on)
+    const proof_summary = { verified: 2, total: 3, red: 1, killed: 2, waivers: 2, tags: ['few-ops', 'wiring'] }
+    await h.feed({ ...doneEvent, proof_summary } as SwarmEvent, { exit: { code: 0, signal: null } })
+    const wake = h.prompts[1]?.text ?? ''
+    const line = wake.split('\n').find(item => item.startsWith('Proofs: ')) ?? ''
+    expect(line).toBe('Proofs: 2/3 PRs · Red/Mut: 1R/2K · Waivers: 2 (few-ops,wiring)')
+    expect(line.length).toBeLessThanOrEqual(97)
+  })
+
+  test('a BLOCKED wake-up with no waivers says none', async ($, on) => {
+    const h = await launched($, on)
+    await h.feed({ ...blockedEvent, proof_summary: { verified: 0, total: 1, red: 0, killed: 0, waivers: 0, tags: [] } } as SwarmEvent, { exit: { code: 1, signal: null } })
+    expect(h.prompts[1]?.text ?? '').toContain('Proofs: 0/1 PRs · Red/Mut: 0R/0K · Waivers: 0 (none)')
+  })
+
   test('the DONE wake-up ledger fits a split Main Chat: no line over 98 columns', async ($, on) => {
     const h = await launched($, on)
     const long = { ...usageEvent, agent_run_id: 'w1-fix-w1-c1-1', task_title: 'A very long fix task title that would have wrapped the old table' }
@@ -724,5 +740,37 @@ describe('/swarm-reset and idle disk hydration', () => {
     await start($)
     expect((await slash($, 'swarm-status')).text).toContain('no swarm is running')
     expect((await slash($, 'swarm-tokens')).text).not.toContain(ARCHIVE_DIR)
+  })
+})
+
+describe('/swarm-doctor', () => {
+  const doctorLine = 'Doctor WARN · 10/11 pass · 41 ms · WARN board_lock: stale board.json.lock: pid 999 is dead; the next writer breaks it'
+
+  test('answers in one line from the CLI at 0 LLM turns, scoped to the session repo', async ($, on) => {
+    const h = harness(on, { doctor: { json: { ok: true, status: 'WARN', checks: [], line: doctorLine } } })
+    await start($)
+    const reply = await slash($, 'swarm-doctor')
+    expect(reply).toEqual({ text: doctorLine, isTextDisplayOnly: true })
+    expect(reply.text ?? '').not.toContain('\n')
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['doctor', '--repo', CWD, '--json'])
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('a FAIL still answers with its line; an unreadable answer names the error', async ($, on) => {
+    const h = harness(on, { doctor: { exitCode: 1, json: { ok: false, status: 'FAIL', checks: [], line: 'Doctor FAIL · 5/6 pass · 12 ms · FAIL dist: dist/supervisor-cli.mjs missing. Run npm run build in /p' } } })
+    await start($)
+    expect((await slash($, 'swarm-doctor')).text).toContain('FAIL dist')
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('works while a swarm is running (read-only)', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, doctor: { json: { ok: true, status: 'PASS', checks: [], line: 'Doctor PASS · 11/11 pass · 30 ms' } } })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    expect((await slash($, 'swarm-doctor')).text).toBe('Doctor PASS · 11/11 pass · 30 ms')
+    expect(h.prompts).toHaveLength(1)
   })
 })

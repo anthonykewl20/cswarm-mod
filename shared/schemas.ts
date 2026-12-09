@@ -722,6 +722,15 @@ export type VerifyOutcome = {
   summary: string
 }
 
+/**
+ * A fixer's one-line answer to one review finding it was handed (v0.1.13): FIXED, or DISPUTED with
+ * a citation the supervisor checks mechanically (`<relPath>:<line>` inside `_staging`, or a PR-* id).
+ */
+export type FixDisposition = { finding_id: string; action: 'FIXED' | 'DISPUTED'; ref: string; summary: string }
+export const FIX_DISPOSITION_SUMMARY_MAX_CHARS = 100
+export const FIX_DISPOSITION_REF_MAX_CHARS = 200
+export const FIX_DISPOSITIONS_MAX = 12
+
 export type ResultPacket = {
   task_id: string
   status: ResultStatus
@@ -732,6 +741,8 @@ export type ResultPacket = {
   notes: string
   missing_files?: string[]
   log_ref: string
+  /** Fix tasks only: one disposition per finding id the fixer was handed. */
+  dispositions?: FixDisposition[]
 }
 
 export const RESULT_STATUSES: readonly ResultStatus[] = ['DONE', 'NEED_CONTEXT', 'SOFT_CAPPED', 'HARD_CAPPED', 'FAILED']
@@ -742,9 +753,25 @@ function checkResultPacket(value: unknown, path: string, errors: Errors): void {
     path,
     errors,
     ['task_id', 'status', 'files_changed', 'verify', 'notes', 'log_ref'],
-    ['commit', 'missing_files'],
+    ['commit', 'missing_files', 'dispositions'],
   )
   if (packet === undefined) return
+  if (packet.dispositions !== undefined) {
+    const list = readArray(packet.dispositions, child(path, 'dispositions'), errors)
+    if (list !== undefined && list.length > FIX_DISPOSITIONS_MAX) errors.push(`${path}.dispositions: at most ${FIX_DISPOSITIONS_MAX} items`)
+    list?.forEach((item, index) => {
+      const at = `${path}.dispositions[${index}]`
+      const entry = readObject(item, at, errors, ['finding_id', 'action', 'ref', 'summary'])
+      if (entry === undefined) return
+      readString(entry.finding_id, `${at}.finding_id`, errors, { pattern: FIX_REF_ID, patternName: 'OC-*/INV-*/PR-* or STD-<n> id' })
+      readEnum(entry.action, `${at}.action`, errors, ['FIXED', 'DISPUTED'] as const)
+      const ref = readString(entry.ref, `${at}.ref`, errors, { nonEmpty: true, maxLength: FIX_DISPOSITION_REF_MAX_CHARS })
+      const summary = readString(entry.summary, `${at}.summary`, errors, { maxLength: FIX_DISPOSITION_SUMMARY_MAX_CHARS })
+      for (const [name, text] of [['ref', ref], ['summary', summary]] as const) {
+        if (text !== undefined && /[\x00-\x1f\x7f<>]/.test(text)) errors.push(`${at}.${name}: one line without < or >`)
+      }
+    })
+  }
   readString(packet.task_id, child(path, 'task_id'), errors, { pattern: TOKEN_ID, patternName: 'task id' })
   const status = readEnum(packet.status, child(path, 'status'), errors, RESULT_STATUSES)
   const commit = readString(packet.commit, child(path, 'commit'), errors, {
@@ -1887,6 +1914,28 @@ export function compareCodeUnits(a: string, b: string): number {
 }
 
 /**
+ * How many tasks each task unlocks: its distinct transitive dependents through the reverse
+ * `depends_on` edges (dependencies outside the list are ignored). Pure and deterministic.
+ */
+export function transitiveDependents(tasks: readonly { task_id: string; depends_on: readonly string[] }[]): Map<string, Set<string>> {
+  const direct = new Map<string, string[]>()
+  for (const task of tasks) for (const dep of task.depends_on) direct.set(dep, [...(direct.get(dep) ?? []), task.task_id])
+  const out = new Map<string, Set<string>>()
+  for (const task of tasks) {
+    const seen = new Set<string>()
+    const stack = [...(direct.get(task.task_id) ?? [])]
+    while (stack.length > 0) {
+      const next = stack.pop() as string
+      if (seen.has(next) || next === task.task_id) continue
+      seen.add(next)
+      stack.push(...(direct.get(next) ?? []))
+    }
+    out.set(task.task_id, seen)
+  }
+  return out
+}
+
+/**
  * Extracts and validates `{ tier, read_only_refs, edit_targets, contract, verify_cmd }` from a
  * candidate manifest or a TaskPacket (other fields are ignored here). Paths are normalized to
  * their canonical spec, sorted, and must be unique after normalization; Haiku may not edit.
@@ -2375,6 +2424,7 @@ export type SwarmEvent =
       log_path?: string
       /** Repo-relative `.swarm/logs/<task>.partial.diff` saved for the failing task, when one exists. */
       partial_diff_path?: string
+      proof_summary?: ProofSummaryFacts
     })
   | (EventBase & { type: 'NEEDS_USER'; question: string })
   | (EventBase & {
@@ -2384,7 +2434,25 @@ export type SwarmEvent =
       summary: string
       outcomes_proven: number
       outcomes_total: number
+      proof_summary?: ProofSummaryFacts
     })
+
+/**
+ * The proof ledger's headline (v0.1.13), carried by DONE and BLOCKED for the one-line wake-up
+ * summary: PR-* rows VERIFIED of all, red-on-base checks passed, mutants killed, and the waivers.
+ */
+export type ProofSummaryFacts = { verified: number; total: number; red: number; killed: number; waivers: number; tags: string[] }
+
+function checkProofSummary(value: unknown, path: string, errors: Errors): void {
+  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'])
+  if (summary === undefined) return
+  const verified = readInt(summary.verified, `${path}.verified`, errors, { min: 0 })
+  const total = readInt(summary.total, `${path}.total`, errors, { min: 0 })
+  for (const key of ['red', 'killed', 'waivers'] as const) readInt(summary[key], `${path}.${key}`, errors, { min: 0 })
+  const tags = readStringArray(summary.tags, `${path}.tags`, errors, { unique: true, item: { pattern: /^[a-z0-9_-]{1,12}$/, patternName: 'short waiver tag' } })
+  if (tags !== undefined && tags.length > 6) errors.push(`${path}.tags: at most 6 tags`)
+  if (verified !== undefined && total !== undefined && verified > total) errors.push(`${path}.verified: ${verified} exceeds total ${total}`)
+}
 
 export const SWARM_EVENT_TYPES: readonly SwarmEventType[] = [
   'PROGRESS',
@@ -2838,9 +2906,9 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
       ],
       ['task_id', 'max_turns', 'delta', 'model_usage', 'current_action', 'current_file'],
     ],
-    BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path']],
+    BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path', 'proof_summary']],
     NEEDS_USER: [['question'], []],
-    DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], []],
+    DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], ['proof_summary']],
   }
   const [required, optional] = shapes[type]
   const event = readObject(value, '$', errors, [...base, ...required], optional)
@@ -2874,6 +2942,7 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
       readEnum(event.board_status, '$.board_status', errors, BOARD_STATUSES)
       if (event.log_path !== undefined) readRepoPath(event.log_path, '$.log_path', errors, { allowLineRange: false, allowGlobs: false })
       if (event.partial_diff_path !== undefined) readRepoPath(event.partial_diff_path, '$.partial_diff_path', errors, { allowLineRange: false, allowGlobs: false })
+      if (event.proof_summary !== undefined) checkProofSummary(event.proof_summary, '$.proof_summary', errors)
       break
     case 'NEEDS_USER':
       readString(event.question, '$.question', errors, { nonEmpty: true })
@@ -2887,6 +2956,7 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
       if (proven !== undefined && total !== undefined && proven > total) {
         errors.push(`$.outcomes_proven: ${proven} exceeds outcomes_total ${total}`)
       }
+      if (event.proof_summary !== undefined) checkProofSummary(event.proof_summary, '$.proof_summary', errors)
       break
     }
   }

@@ -19,6 +19,7 @@ import {
   computeEffectiveReviewVerdict,
   requiredAnchorIds,
   reviewFailureReasons,
+  stripLineRange,
   taskModeOf,
   telemetryArtifactDir,
   telemetryRecordId,
@@ -29,6 +30,7 @@ import {
 import type {
   AgentTokenLedgerEntry,
   AnchorProgress,
+  FixDisposition,
   BoardState,
   BoardStatus,
   BudgetMeasurement,
@@ -37,6 +39,7 @@ import type {
   MatrixStatus,
   MissionPacket,
   ProofContract,
+  ProofSummaryFacts,
   ReviewFix,
   ReviewPacket,
   SwarmEvent,
@@ -64,17 +67,45 @@ import {
   writeBoardAtomic,
   writeTaskPackets,
 } from './board-store'
-import { ANTI_SLACK_CODES, addedLinesOfDiff, addedLinesOfNewFile, anchorPermitsPlaceholders, detectVacuousVerify, isUnverifiedFinalEdit, readLogForScan, scanStubMarkers } from './anti-slack'
+import {
+  ANTI_SLACK_CODES,
+  addedLinesOfDiff,
+  addedLinesOfNewFile,
+  anchorPermitsPlaceholders,
+  anchorWaivesGate,
+  detectVacuousVerify,
+  isTestFilePath,
+  isTestRunnerCommand,
+  isUnverifiedFinalEdit,
+  readLogForScan,
+  scanStubMarkers,
+} from './anti-slack'
 import type { AddedLine } from './anti-slack'
 import { capResultPacket, truncateDeterministic } from './circuit-breaker'
-import { runDeterministicCommand, stripVerifyNoise, toolchainBinDirs } from './deterministic-runner'
+import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainBinDirs } from './deterministic-runner'
+import { writeRunReport } from './html-report'
 import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, repoLessonsBlock, specReviewLesson, standardsReviewLesson } from './lessons-store'
 import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask } from './measure-task'
 import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
+import { MUTATION_SLOW_VERIFY_MS, changedEditTargets, findMutationSites, opaqueLinesOf, runMicroMutation, runRedOnBaseCheck, testFilesOf } from './mutation-gate'
+import {
+  addWaiver,
+  commandSha256,
+  coveredHashOf,
+  loadProofLedger,
+  markStale,
+  recordProofRun,
+  reusableEntry,
+  saveProofLedger,
+  stagingTreeId,
+  summarizeProofLedger,
+} from './proof-ledger'
+import type { ProofGate, ProofLedger } from './proof-ledger'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
 import {
+  FIX_DISPOSITIONS_MAX_BYTES,
   buildHaikuGruntPrompt,
   buildOpusReviewerPrompt,
   buildOrchestratorPrompt,
@@ -85,7 +116,7 @@ import {
 import type { MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt } from './prompts'
 import { SpawnGate } from './spawn-gate'
 import type { SpawnLease } from './spawn-gate'
-import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, resolveRepoRoot } from './support'
+import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, resolveRepoRoot, sha256Hex } from './support'
 import { TelemetryRecorder, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
 import { buildLedgerEntry, cleanTitle } from './transport'
@@ -100,6 +131,7 @@ import {
   mergeWorkerIntoStaging,
   partialDiffPath,
   stagingWorktreePath,
+  sweepRedCheckWorktrees,
   workerForkPoint,
 } from './worktree-manager'
 
@@ -120,8 +152,30 @@ const PROGRESS_MESSAGE_MAX = 200
 const CONTRACT_MAX_CHARS = 4_000
 /** At most this many lessons are recorded from one failed review. */
 const REVIEW_LESSONS_MAX = 6
-/** Gate stops charged to the verify step in telemetry: a failing verify, and the three anti-slacking checks. */
-const VERIFY_GATE_CODES: ReadonlySet<string> = new Set(['VERIFY_FAILED', ...ANTI_SLACK_CODES])
+/** v0.1.13 zero-trust proof-gate stops (red-on-base and the micro-mutator). */
+export const PROOF_GATE_CODES = ['BUGFIX_MISSING_REGRESSION_TEST', 'BUGFIX_TEST_PASSED_ON_BASE', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS'] as const
+/** Gate stops charged to the verify step in telemetry: a failing verify, the anti-slacking checks and the proof gates. */
+const VERIFY_GATE_CODES: ReadonlySet<string> = new Set(['VERIFY_FAILED', ...ANTI_SLACK_CODES, ...PROOF_GATE_CODES])
+/** A cycle-2 review is skipped when the fix cycle left `_staging` unchanged without verified disputes, or a proof failed identically. */
+export const REVIEW_STALLED_CODES = ['REVIEW_STALLED_NO_DIFF', 'REVIEW_STALLED_IDENTICAL_PROOF_FAILURE'] as const
+
+/** What the supervisor snapshots before a fix cycle, to triage it at $0 before the next Opus review. */
+type ReviewTriage = {
+  wave: number
+  cycle: number
+  /** `git -C _staging rev-parse HEAD^{tree}` before the fix cycle. */
+  preFixTree: string
+  /** Every finding id (OC-*, INV-*, PR-*, STD-<n>) the fix cycle was handed. */
+  findings: string[]
+  /** PR-* proofs that failed before the fix cycle: exit code and normalized failure digest. */
+  failedProofs: Map<string, ProofFailure>
+  /** Which finding ids each fix task was handed: a disposition counts only from its own fixer. */
+  handed: Map<string, Set<string>>
+  /** The files a DISPUTED citation for each finding may name: its fix files and the wave's own files. */
+  citable: Map<string, Set<string>>
+}
+type ProofFailure = { exit: number | null; digest: string }
+export type DispositionVerdict = { finding_id: string; disposition?: FixDisposition; verified: boolean }
 
 export function abortSignalPath(repoRoot: string): string {
   return join(repoRoot, '.swarm', ABORT_SIGNAL_FILE)
@@ -233,6 +287,14 @@ export class SwarmEngine {
   private readonly splits = new Map<string, number>()
   /** The `<REPO_LESSONS>` block snapshotted once per wave: every agent of the wave gets the same bytes. */
   private lessonsSnapshot: { wave: number; block: string } | undefined
+  /** `.swarm/proof-ledger.json`, loaded once the board exists (v0.1.13). */
+  private proofLedger: ProofLedger | undefined
+  /** Dispositions of the current fix cycle's fixers, by fix task id. */
+  private readonly fixDispositions = new Map<string, FixDisposition[]>()
+  /** Set when a fix cycle runs: checked before the next review. */
+  private triage: ReviewTriage | undefined
+  /** Failed PR-* proofs of the latest runProofs: exit code and failure digest. */
+  private lastProofFailures = new Map<string, ProofFailure>()
 
   constructor(options: SwarmEngineOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
@@ -292,6 +354,7 @@ export class SwarmEngine {
     checkAnchorIntegrity(board)
     this.missionId = board.mission.mission_id
     this.telemetry = new TelemetryRecorder(this.repoRoot, this.missionId)
+    sweepRedCheckWorktrees(this.repoRoot)
     await this.guardSetup(async () => {
       if (board.total_waves < 1) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
       if (board.status !== 'APPROVED' && board.status !== 'WAVE_ROLLOVER') {
@@ -422,10 +485,14 @@ export class SwarmEngine {
         },
       }),
     )
+    this.saveLedger()
+    if (board !== undefined) this.writeReport()
+    const proofSummary = board === undefined ? undefined : this.proofSummary()
     this.emitTerminalBlocked({
       reason: stop.reason,
       code: failureCodeOf(stop.reason),
       board_status: board?.status ?? status,
+      ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }),
       ...(stop.taskId === undefined ? {} : { task_id: stop.taskId }),
       ...(stop.logPath === undefined ? {} : { log_path: stop.logPath }),
       ...(diffPath === undefined ? {} : { partial_diff_path: diffPath }),
@@ -625,6 +692,50 @@ export class SwarmEngine {
       await recordLesson(this.repoRoot, input, { now: this.now() })
     } catch {
       // recordLesson never throws; this guard keeps it that way.
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // The proof ledger (v0.1.13)
+
+  /** The run's proof ledger: loaded on first use from `.swarm/proof-ledger.json` when it is this mission's and untracked, else fresh. */
+  private ledger(): ProofLedger {
+    if (this.proofLedger === undefined) {
+      const board = readBoard(this.repoRoot)
+      this.proofLedger = loadProofLedger(this.repoRoot, board.mission.mission_id, board.outcome_anchor.anchor_hash)
+    }
+    return this.proofLedger
+  }
+
+  /** Writes the ledger (0600, atomic). A failed write keeps the in-memory ledger authoritative for this run. */
+  private saveLedger(): void {
+    if (this.proofLedger === undefined) return
+    try {
+      saveProofLedger(this.repoRoot, this.proofLedger)
+    } catch {
+      // Evidence, never a gate.
+    }
+  }
+
+  private waive(scopeId: string, gate: ProofGate, reason: string): void {
+    addWaiver(this.ledger(), { scope_id: scopeId, gate, reason })
+  }
+
+  /** The ledger's headline for the DONE / BLOCKED event, or undefined before a board exists. */
+  private proofSummary(): ProofSummaryFacts | undefined {
+    try {
+      return summarizeProofLedger(this.ledger(), readBoard(this.repoRoot).outcome_anchor.proof_contract.filter(proof => proof.type !== 'manual_check'))
+    } catch {
+      return undefined
+    }
+  }
+
+  /** `.swarm/report.html` for a run that just ended (0600, self-contained). Best effort. */
+  private writeReport(): void {
+    try {
+      writeRunReport(this.repoRoot)
+    } catch {
+      // The report is a convenience; the board is the record.
     }
   }
 
@@ -844,10 +955,15 @@ export class SwarmEngine {
     await this.runAndMerge(wave, entry.task_ids, 'worker')
 
     const reviewPolicy = loadPolicy(this.policyPath).policy.opus_reviewer
+    this.triage = undefined
     for (let cycle = 1; ; cycle++) {
       this.throwIfAborted()
+      const triage = this.takeTriage(wave)
+      // $0 STALLED triage of the previous fix cycle, before another Opus review is paid for.
+      const dispositions = triage === undefined ? undefined : await this.triageNoDiff(triage, cycle)
       const proofs = await this.runProofs(wave)
-      const passed = await this.review(wave, cycle, waveBase, proofs)
+      if (triage !== undefined) this.triageIdenticalProofs(triage, cycle)
+      const passed = await this.review(wave, cycle, waveBase, proofs, dispositions)
       if (passed) break
       if (cycle >= reviewPolicy.maxReviewCycles) {
         throw new Stop('BLOCKED', `REVIEW_FAILED: wave ${wave} failed ${cycle} review(s); the review cycle limit is ${reviewPolicy.maxReviewCycles}`)
@@ -1058,7 +1174,7 @@ export class SwarmEngine {
       })
       peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
       await this.recordLedger(result.ledgerEntry)
-      verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe)
+      verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe, role)
       keepWorktree = verdict.kind === 'READY'
       return verdict
     } catch (error) {
@@ -1119,12 +1235,15 @@ export class SwarmEngine {
     result: AgentTransportResult,
     peak: { turn: number; step_context_tokens: number; peak_step_context_tokens: number },
     probe: GateProbe = { verifyExit: null },
+    role: LedgerRole = 'worker',
   ): Promise<WorkerOutcome> {
     const taskId = lease.taskId
     const packet = lease.packet
     const logRef = `.swarm/results/${runId}.json`
     const capped = capResultPacket(result.packet ?? result.finalText, taskId, logRef)
     this.writeResult(runId, { outcome: result.outcome, packet: capped.ok ? capped.packet : null, rejected: capped.ok ? null : capped.reason, breaker: result.breaker ?? null })
+    // A fixer's dispositions are claims, checked mechanically before the next review.
+    if (role === 'fix_worker') this.fixDispositions.set(taskId, capped.ok ? (capped.packet.dispositions ?? []) : [])
 
     if (result.outcome === 'ABORTED' || this.controller.signal.aborted) {
       await this.setTask(taskId, { status: 'ABORTED', current_action: '', ...peak }, `${taskId}: aborted`)
@@ -1173,6 +1292,7 @@ export class SwarmEngine {
     const reused = unverified ? undefined : (result.verifyRuns ?? []).filter(run => run.passed && run.fingerprint === fingerprint).pop()
     let exitCode = reused?.exitCode ?? -1
     let logPath = reused?.logPath
+    let baselineMs = reused?.durationMs
     if (reused === undefined) {
       logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-gate-verify.log`)
       const verifyStarted = Date.now()
@@ -1185,6 +1305,7 @@ export class SwarmEngine {
         onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
       })
       probe.verifyDurationMs = Math.max(0, Date.now() - verifyStarted)
+      baselineMs = probe.verifyDurationMs
       if (run.aborted || this.controller.signal.aborted) {
         await this.setTask(taskId, { status: 'ABORTED', current_action: '' }, `${taskId}: aborted during verify`)
         return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
@@ -1222,6 +1343,10 @@ export class SwarmEngine {
         return { kind: 'STOP', stop: new Stop('FAILED', `UNFINISHED_STUB_MARKER: ${taskId}: added lines still hold ${stubs.length} unfinished marker(s): ${oneLine(where, 300)}; nothing was merged`, taskId, logRef) }
       }
     }
+    if (role !== 'fix_worker') {
+      const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs, logRel })
+      if (stopped !== undefined) return stopped
+    }
     if (unverified) {
       await this.transact(draft => {
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`UNVERIFIED_FINAL_EDIT: ${runId} edited after its last passing run_verify; the gate verified the final bytes itself (exit 0)`, 600) })
@@ -1230,6 +1355,129 @@ export class SwarmEngine {
     const commit = commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`)
     await this.setTask(taskId, { status: 'VERIFYING', current_action: commit.committed ? 'verified; awaiting merge' : 'verified; no changes' }, `${taskId}: verified`)
     return { kind: 'READY', taskId, lease }
+  }
+
+  /**
+   * The v0.1.13 zero-trust proof gates, after verify_cmd passed on the final bytes (0 tokens):
+   * red-on-base for bugfix tasks, then the bounded micro-mutator for feature and bugfix tasks.
+   * Every skip is recorded as an explicit waiver in the proof ledger. Fix tasks never get here.
+   */
+  private async proofGates(input: {
+    wave: number
+    lease: SpawnLease
+    runId: string
+    worktree: string
+    board: BoardState
+    baselineMs: number | undefined
+    logRel: string | undefined
+  }): Promise<WorkerOutcome | undefined> {
+    const { lease, runId, worktree, board } = input
+    const taskId = lease.taskId
+    const packet = lease.packet
+    const mode = taskModeOf(packet)
+    const texts = anchorTexts(board)
+    const ledger = this.ledger()
+    const fail = async (code: string, detail: string, logRel: string | undefined, lesson: { operator?: string } = {}): Promise<WorkerOutcome> => {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${code}`)
+      await this.learn(gateStopLesson(code, { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...lesson }))
+      this.saveLedger()
+      return { kind: 'STOP', stop: new Stop('FAILED', `${code}: ${taskId}: ${oneLine(detail, 400)}; nothing was merged`, taskId, logRel) }
+    }
+    const aborted = async (): Promise<WorkerOutcome> => {
+      await this.setTask(taskId, { status: 'ABORTED', current_action: '' }, `${taskId}: aborted during a proof gate`)
+      return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+    }
+    const zeroTokenStep = () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined)
+    if (mode === 'wiring' && isTestRunnerCommand(packet.verify_cmd)) this.waive(taskId, 'vacuous_test', 'wiring_task')
+
+    // 1. Red-on-base: the bugfix's own test must fail without the production fix.
+    if (mode === 'bugfix') {
+      if (anchorWaivesGate(texts, 'regression_test')) {
+        this.waive(taskId, 'red_on_base', 'anchor_waiver')
+      } else {
+        const tests = testFilesOf(changedEditTargets(worktree, lease.stagingHead, packet.edit_targets))
+        if (tests.length === 0) {
+          return fail('BUGFIX_MISSING_REGRESSION_TEST', `the bugfix changed or added no test file (*.test.*, *.spec.*, *_test.go, *Test.php, test/, tests/, spec/, __tests__/) among its edit targets`, input.logRel)
+        }
+        await this.setTask(taskId, { status: 'VERIFYING', current_action: `red-on-base: ${tests.length} test file(s) on the staging base` }, `${taskId}: red-on-base check`)
+        const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-redcheck.log`)
+        const red = await runRedOnBaseCheck({
+          repoRoot: this.repoRoot,
+          workerId: lease.workerId,
+          base: lease.stagingHead,
+          worktree,
+          testFiles: tests,
+          verifyCmd: packet.verify_cmd,
+          logPath,
+          verifyTimeoutMs: DEFAULT_TIMEOUT_MS,
+          signal: this.controller.signal,
+          onZeroTokenStep: zeroTokenStep,
+        })
+        if (red.aborted || this.controller.signal.aborted) return aborted()
+        const logRel = relative(this.repoRoot, logPath)
+        if (red.passedOnBase) {
+          return fail('BUGFIX_TEST_PASSED_ON_BASE', `\`${packet.verify_cmd}\` exited 0 on the staging base with only ${tests.join(', ')} overlaid, so the test does not catch the bug (log ${logRel})`, logRel)
+        }
+        ledger.mutation_summary.red_on_base_verified += 1
+        await this.transact(draft => {
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`RED_ON_BASE ${runId}: ${tests.join(', ')} ${red.timedOut ? 'timed out' : `exited ${red.exitCode}`} on the staging base without the fix (log ${logRel})`, 600) })
+        })
+      }
+    }
+
+    // 2. The bounded single-site micro-mutator.
+    if (mode === 'wiring') {
+      this.waive(taskId, 'micro_mutation', 'wiring_task')
+    } else if (mode === 'feature' || mode === 'bugfix') {
+      const waiver = anchorWaivesGate(texts, 'mutation')
+        ? 'anchor_waiver'
+        : !isTestRunnerCommand(packet.verify_cmd)
+          ? 'non_test_verify_cmd'
+          : input.baselineMs === undefined
+            ? 'no_baseline_duration'
+            : input.baselineMs > MUTATION_SLOW_VERIFY_MS
+              ? 'slow_verify'
+              : undefined
+      if (waiver !== undefined) {
+        this.waive(taskId, 'micro_mutation', waiver)
+      } else {
+        const sources = packet.edit_targets.filter(target => !isTestFilePath(target))
+        const sites = findMutationSites(addedLinesOfTargets(worktree, lease.stagingHead, sources), opaqueLinesOf(worktree, sources))
+        if (sites.length < 2) this.waive(taskId, 'micro_mutation', 'insufficient_mutable_operators')
+        if (sites.length > 0) {
+          await this.setTask(taskId, { status: 'VERIFYING', current_action: `micro-mutation: ${Math.min(4, sites.length)} of ${sites.length} site(s)` }, `${taskId}: micro-mutation`)
+          const report = await runMicroMutation({
+            repoRoot: this.repoRoot,
+            worktree,
+            sites,
+            verifyCmd: packet.verify_cmd,
+            baselineMs: input.baselineMs ?? 0,
+            logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${runId}-mutant-${n}.log`),
+            // A verify_cmd that regenerates an edit target under a mutant must not leave that copy behind.
+            restoreTargets: packet.edit_targets,
+            signal: this.controller.signal,
+            onZeroTokenStep: zeroTokenStep,
+          })
+          if (this.controller.signal.aborted) return aborted()
+          ledger.mutation_summary.tasks_checked += 1
+          ledger.mutation_summary.mutants_tested += report.tested
+          ledger.mutation_summary.mutants_killed += report.killed
+          await this.transact(draft => {
+            draft.decisions.push({
+              at: this.now().toISOString(),
+              by: 'supervisor',
+              decision: oneLine(`MICRO_MUTATION ${runId}: ${report.killed} killed of ${report.tested} tested (${report.candidates} site(s)${report.timedOut > 0 ? `, ${report.timedOut} timed out` : ''}${report.earlyExit ? ', stopped at the first kill' : ''})${report.restored.length > 0 ? `; restored ${report.restored.join(', ')} to the verified bytes` : ''}`, 600),
+            })
+          })
+          if (report.weak) {
+            const operator = report.mutants[0]?.operator
+            return fail('WEAK_TESTS_SURVIVED_ALL_MUTANTS', `\`${packet.verify_cmd}\` still passed with each of ${report.tested} single-token mutants: ${report.survivors.join(', ')}`, input.logRel, operator === undefined ? {} : { operator })
+          }
+        }
+      }
+    }
+    this.saveLedger()
+    return undefined
   }
 
   /**
@@ -1365,12 +1613,22 @@ export class SwarmEngine {
     return board.outcome_anchor.proof_contract.filter(proof => ids.has(proof.id))
   }
 
+  /**
+   * Runs the wave's due proofs in `_staging`, through the proof ledger: VERIFIED rows whose covered
+   * files changed are marked STALE first; on a non-final wave a VERIFIED row with the same command
+   * and covered digest is reused instead of re-run. Every run is recorded (VERIFIED or FAILED).
+   */
   private async runProofs(wave: number): Promise<ProofLogExcerpt[]> {
     await this.setWavePhase(wave, 'VERIFYING', 'RUNNING')
     this.emitWave(wave, 'VERIFYING', `wave ${wave}: running proofs`)
     const board = readBoard(this.repoRoot)
     const out: ProofLogExcerpt[] = []
     let allPassed = true
+    const ledger = this.ledger()
+    const covered = this.coveredHashes(board)
+    markStale(ledger, id => covered(id))
+    const last = wave === board.total_waves
+    this.lastProofFailures = new Map()
     for (const proof of this.proofsDue(board, wave)) {
       this.throwIfAborted()
       const log = `.swarm/proofs/${this.missionId}/wave-${wave}/${proof.id}.log`
@@ -1378,24 +1636,99 @@ export class SwarmEngine {
         out.push({ id: proof.id, type: proof.type, cmd: proof.cmd, exit_code: null, excerpt: `manual check, not run: ${proof.expected}`, log })
         continue
       }
-      const run = await runDeterministicCommand({
-        cmd: proof.cmd,
-        cwd: stagingWorktreePath(this.repoRoot),
-        logPath: join(this.repoRoot, ...log.split('/')),
-        signal: this.controller.signal,
-        prependPath: toolchainBinDirs(stagingWorktreePath(this.repoRoot), this.repoRoot),
-        onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
-      })
-      this.throwIfAborted()
+      const hash = covered(proof.id) as string
+      const cached = last ? undefined : reusableEntry(ledger, proof, hash)
+      if (cached !== undefined) {
+        ledger.cached_reuse_count += 1
+        out.push({ id: proof.id, type: proof.type, cmd: proof.cmd, exit_code: 0, excerpt: `cached: VERIFIED in wave ${cached.last_verified_wave}; command and covered files (${hash.slice(0, 18)}…) unchanged, not re-run`, log: cached.log_path })
+        continue
+      }
+      const run = await this.runProofCommand(proof, log, wave, hash)
       if (run.exitCode !== 0) allPassed = false
       out.push({ id: proof.id, type: proof.type, cmd: proof.cmd, exit_code: run.exitCode, excerpt: run.excerpt, log })
     }
+    this.saveLedger()
     this.cleanStaging()
     await this.transact(draft => {
       const entry = draft.waves[wave - 1]
       if (entry !== undefined) entry.verify_passed = allPassed
     })
     return out
+  }
+
+  /** Each anchor proof's covered digest at the current staging HEAD (memoized per call site). */
+  private coveredHashes(board: BoardState): (proofId: string) => string | undefined {
+    const staging = stagingWorktreePath(this.repoRoot)
+    const memo = new Map<string, string>()
+    return proofId => {
+      const proof = board.outcome_anchor.proof_contract.find(item => item.id === proofId)
+      if (proof === undefined || proof.type === 'manual_check') return undefined
+      const key = proof.type === 'build' ? 'tree' : 'files'
+      let hash = memo.get(key)
+      if (hash === undefined) {
+        hash = coveredHashOf(proof, staging, board.base_commit, board.mission.scope)
+        memo.set(key, hash)
+      }
+      return hash
+    }
+  }
+
+  /**
+   * Runs one anchor proof (its command comes from the anchor-hash-checked board, never from the
+   * ledger) and records the result; a failure also keeps its normalized failure digest.
+   */
+  private async runProofCommand(proof: ProofContract, log: string, wave: number, coveredHash: string): Promise<{ exitCode: number; excerpt: string }> {
+    const logPath = join(this.repoRoot, ...log.split('/'))
+    const run = await runDeterministicCommand({
+      cmd: proof.cmd,
+      cwd: stagingWorktreePath(this.repoRoot),
+      logPath,
+      signal: this.controller.signal,
+      prependPath: toolchainBinDirs(stagingWorktreePath(this.repoRoot), this.repoRoot),
+      onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+    })
+    this.throwIfAborted()
+    recordProofRun(this.ledger(), {
+      proof_id: proof.id,
+      command_sha256: commandSha256(proof.cmd),
+      status: run.exitCode === 0 ? 'VERIFIED' : 'FAILED',
+      covered_tree_or_files_hash: coveredHash,
+      last_verified_wave: wave,
+      exit_code: run.exitCode,
+      duration_ms: Math.max(0, Math.round(run.durationMs)),
+      log_path: log,
+    })
+    if (run.exitCode !== 0) this.lastProofFailures.set(proof.id, { exit: run.exitCode, digest: failureDigestOf(readLogForScan(logPath, 512 * 1024)) })
+    return { exitCode: run.exitCode, excerpt: run.excerpt }
+  }
+
+  /**
+   * Before DONE: every automated PR-* of the anchor must hold a VERIFIED row matching the final
+   * staging digests. A row that is missing, STALE or FAILED is run once more now; any that still
+   * fails blocks the run (PROOF_LEDGER_UNVERIFIED). No STALE or FAILED row survives to DONE.
+   */
+  private async verifyFinalProofs(): Promise<void> {
+    const board = readBoard(this.repoRoot)
+    const ledger = this.ledger()
+    const covered = this.coveredHashes(board)
+    markStale(ledger, id => covered(id))
+    const failed: string[] = []
+    let ran = false
+    for (const proof of board.outcome_anchor.proof_contract) {
+      if (proof.type === 'manual_check') continue
+      this.throwIfAborted()
+      const hash = covered(proof.id) as string
+      if (reusableEntry(ledger, proof, hash) !== undefined) continue
+      ran = true
+      const run = await this.runProofCommand(proof, `.swarm/proofs/${this.missionId}/final/${proof.id}.log`, board.total_waves, hash)
+      if (run.exitCode !== 0) failed.push(`${proof.id} exited ${run.exitCode}`)
+    }
+    this.saveLedger()
+    if (ran) this.cleanStaging()
+    const unverified = board.outcome_anchor.proof_contract.filter(proof => proof.type !== 'manual_check' && ledger.entries.find(entry => entry.proof_id === proof.id)?.status !== 'VERIFIED')
+    if (failed.length > 0 || unverified.length > 0) {
+      throw new Stop('BLOCKED', `PROOF_LEDGER_UNVERIFIED: ${oneLine([...failed, ...unverified.filter(proof => !failed.some(item => item.startsWith(`${proof.id} `))).map(proof => `${proof.id} not VERIFIED`)].join(', '), 300)} against the final staging tree`)
+    }
   }
 
   /** Proof commands run in `_staging`; whatever they leave behind (not ignored) is dropped so merges stay clean. */
@@ -1414,8 +1747,65 @@ export class SwarmEngine {
     return [...[...ocs].sort(), ...invs, ...prs]
   }
 
+  /** The pending triage of this wave's last fix cycle, consumed (undefined when no fix cycle ran). */
+  private takeTriage(wave: number): ReviewTriage | undefined {
+    const triage = this.triage
+    this.triage = undefined
+    return triage?.wave === wave ? triage : undefined
+  }
+
+  /**
+   * Stall check 1, before the cycle's proofs and review: a fix cycle that left `_staging`'s tree
+   * exactly as it was may go on to the reviewer only when every finding it was handed carries a
+   * DISPUTED disposition whose citation checks out. Returns the `<FIX_DISPOSITIONS>` block.
+   */
+  private async triageNoDiff(triage: ReviewTriage, cycle: number): Promise<string> {
+    const staging = stagingWorktreePath(this.repoRoot)
+    const anchor = readBoard(this.repoRoot).outcome_anchor
+    // Only a fixer's answers to the findings it was handed count, in fix-task order.
+    const given = [...this.fixDispositions]
+      .sort(([a], [b]) => compareIds(a, b))
+      .flatMap(([taskId, list]) => list.filter(item => triage.handed.get(taskId)?.has(item.finding_id) === true))
+    const proofIds = anchor.proof_contract.map(proof => proof.id)
+    const verdicts: DispositionVerdict[] = triage.findings.map(id => {
+      const disposition = given.find(item => item.finding_id === id)
+      if (disposition === undefined) return { finding_id: id, verified: false }
+      return { finding_id: id, disposition, verified: verifyCitation(disposition.ref, staging, proofIds, triage.citable.get(id)) }
+    })
+    const ledger = this.ledger()
+    for (const verdict of verdicts) {
+      if (verdict.disposition === undefined || ledger.dispositions.length >= 100) continue
+      ledger.dispositions.push({ wave: triage.wave, cycle: triage.cycle, finding_id: verdict.finding_id, action: verdict.disposition.action, ref: verdict.disposition.ref, summary: verdict.disposition.summary, verified: verdict.verified })
+    }
+    this.saveLedger()
+    const unchanged = stagingTreeId(staging) === triage.preFixTree
+    const disputed = verdicts.every(verdict => verdict.disposition?.action === 'DISPUTED' && verdict.verified)
+    if (unchanged && !disputed) {
+      const open = verdicts.filter(verdict => !(verdict.disposition?.action === 'DISPUTED' && verdict.verified)).map(verdict => verdict.finding_id)
+      throw new Stop(
+        'BLOCKED',
+        `REVIEW_STALLED_NO_DIFF: wave ${triage.wave} fix cycle ${triage.cycle} left _staging unchanged and ${open.length} of ${verdicts.length} finding(s) have no verified DISPUTED citation (${open.join(', ')}); review cycle ${cycle} was not run`,
+      )
+    }
+    this.fixDispositions.clear()
+    return renderFixDispositions(verdicts)
+  }
+
+  /** Stall check 2, after the cycle's proofs: a PR-* failing with the same exit code and failure digest as before the fix. */
+  private triageIdenticalProofs(triage: ReviewTriage, cycle: number): void {
+    const same = [...triage.failedProofs].filter(([id, before]) => {
+      const now = this.lastProofFailures.get(id)
+      return now !== undefined && now.exit === before.exit && now.digest === before.digest
+    })
+    if (same.length === 0) return
+    throw new Stop(
+      'BLOCKED',
+      `REVIEW_STALLED_IDENTICAL_PROOF_FAILURE: after wave ${triage.wave} fix cycle ${triage.cycle}, ${same.map(([id, failure]) => `${id} (exit ${failure.exit ?? 'none'}, digest ${failure.digest.slice(0, 12)})`).join(', ')} failed exactly as before; review cycle ${cycle} was not run`,
+    )
+  }
+
   /** Returns true when the wave passed; false when a fix cycle ran and the wave needs another review. */
-  private async review(wave: number, cycle: number, waveBase: string, proofs: ProofLogExcerpt[]): Promise<boolean> {
+  private async review(wave: number, cycle: number, waveBase: string, proofs: ProofLogExcerpt[], fixDispositions?: string): Promise<boolean> {
     await this.setWavePhase(wave, 'REVIEWING', 'REVIEWING')
     this.emitWave(wave, 'REVIEWING', `wave ${wave}: Opus review, cycle ${cycle}`, { review_cycle: cycle })
     const board = readBoard(this.repoRoot)
@@ -1444,6 +1834,7 @@ export class SwarmEngine {
       current_wave_diff: diff(`${waveBase}...${board.staging_branch}`),
       cumulative_diff: diff(`${board.base_commit}...${board.staging_branch}`),
       lessons: this.lessonsForWave(wave),
+      ...(fixDispositions === undefined || fixDispositions === '' ? {} : { fix_dispositions: fixDispositions }),
     })
     if (prompt.current_wave_too_large) {
       throw new Stop('BLOCKED', `REVIEW_DIFF_TOO_LARGE: wave ${wave}'s own diff is ${prompt.current_wave_diff_bytes} bytes, over the reviewer's 160,000-byte inline limit`)
@@ -1496,6 +1887,32 @@ export class SwarmEngine {
     const policy = loadPolicy(this.policyPath).policy.opus_reviewer
     if (cycle >= policy.maxReviewCycles) return false
     if (effective.fixes.length === 0) throw new Stop('BLOCKED', `REVIEW_FAILED: wave ${wave} failed review with no actionable fix (${oneLine(reasons.join('; '), 300)})`)
+    // Snapshot for the $0 STALLED triage the next cycle runs before its Opus review.
+    const failedProofs = new Map<string, ProofFailure>()
+    for (const proof of proofs) {
+      if (proof.type === 'manual_check' || proof.exit_code === 0) continue
+      failedProofs.set(proof.id, this.lastProofFailures.get(proof.id) ?? { exit: proof.exit_code, digest: '' })
+    }
+    this.fixDispositions.clear()
+    const waveFiles = entry.task_ids.flatMap(id => {
+      const packet = packets.find(item => item.task_id === id)
+      return packet === undefined ? [] : [...packet.edit_targets, ...packet.read_only_refs.map(stripLineRange)]
+    })
+    const citable = new Map<string, Set<string>>()
+    for (const fix of effective.fixes) {
+      const files = citable.get(fix.outcome_id) ?? new Set<string>(waveFiles)
+      files.add(fix.file.trim().replace(/^\.\//, ''))
+      citable.set(fix.outcome_id, files)
+    }
+    this.triage = {
+      wave,
+      cycle,
+      preFixTree: stagingTreeId(stagingWorktreePath(this.repoRoot)),
+      findings: [...new Set(effective.fixes.map(fix => fix.outcome_id))].sort(compareIds),
+      failedProofs,
+      handed: new Map(),
+      citable,
+    }
     await this.runFixCycle(wave, cycle, effective.fixes)
     return false
   }
@@ -1535,8 +1952,14 @@ export class SwarmEngine {
         const owner = owners.get(file) as TaskPacket
         const items = byFile.get(file) ?? []
         const taskId = `fix-w${wave}-c${cycle}-${start + offset + 1}`
+        const findingIds = [...new Set(items.map(fix => fix.outcome_id))].sort(compareIds)
+        if (this.triage?.wave === wave) this.triage.handed.set(taskId, new Set(findingIds))
         const contract = truncateDeterministic(
-          [`Apply the reviewer's required fixes to ${file} (wave ${wave}, review cycle ${cycle}). Change nothing else.`, ...items.map(fix => `- [${fix.outcome_id}]${fix.line === undefined ? '' : ` line ${fix.line}`}: ${fix.issue} -> ${fix.required_fix}`)].join('\n'),
+          [
+            `Apply the reviewer's required fixes to ${file} (wave ${wave}, review cycle ${cycle}). Change nothing else.`,
+            `FINDINGS: ${findingIds.join(', ')}. Your final JSON must add "dispositions":[{"finding_id":"<id>","action":"FIXED|DISPUTED","ref":"<path>:<line> or <PR-id>","summary":"<=100 chars, one line"}], one per finding. DISPUTED only with a ref that shows the finding is wrong; the supervisor checks every ref.`,
+            ...items.map(fix => `- [${fix.outcome_id}]${fix.line === undefined ? '' : ` line ${fix.line}`}: ${fix.issue} -> ${fix.required_fix}`),
+          ].join('\n'),
           CONTRACT_MAX_CHARS,
         )
         const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: [file], contract, verify_cmd: owner.verify_cmd }
@@ -1620,6 +2043,7 @@ export class SwarmEngine {
   }
 
   private async finish(): Promise<void> {
+    await this.verifyFinalProofs()
     const board = readBoard(this.repoRoot)
     const manual = board.outcome_anchor.proof_contract.filter(proof => proof.type === 'manual_check')
     if (manual.length > 0) {
@@ -1631,6 +2055,7 @@ export class SwarmEngine {
         draft.status = 'NEEDS_USER'
         draft.escalation = { at: this.now().toISOString(), reason: 'MANUAL_CHECKS', question }
       })
+      this.writeReport()
       this.emit({ type: 'NEEDS_USER', question })
       return
     }
@@ -1649,6 +2074,9 @@ export class SwarmEngine {
     const done = await this.transact(draft => {
       draft.status = 'DONE'
     })
+    this.saveLedger()
+    this.writeReport()
+    const proofSummary = this.proofSummary()
     const anchor = done.outcome_anchor
     const ids = requiredAnchorIds(anchor)
     const matrixLines = ids.map(id => {
@@ -1672,6 +2100,7 @@ export class SwarmEngine {
       summary,
       outcomes_proven: anchor.must_be_true.filter(item => this.matrix.get(item.id)?.status === 'PASS').length,
       outcomes_total: Math.max(1, anchor.must_be_true.length),
+      ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }),
     })
   }
 }
@@ -1733,8 +2162,9 @@ function relative(root: string, path: string): string {
 
 /**
  * The lessons a failed review teaches, at most REVIEW_LESSONS_MAX: each spec id (OC-*, INV-*, PR-*)
- * that is required and not PASS when spec_verdict is not PASS, worded from its fix (else its
- * matrix evidence), then each standards finding (STD-<n>) when standards_verdict is FAIL.
+ * that is required and not PASS when spec_verdict is not PASS, then each standards finding
+ * (STD-<n>) when standards_verdict is FAIL. Every rule is a closed template: the reviewer's own
+ * words only choose which standards sentence applies, and are never copied into it.
  */
 export function reviewLessons(packet: ReviewPacket, requiredIds: readonly string[], waveTargets: readonly string[], missionId: string): LessonInput[] {
   const out: LessonInput[] = []
@@ -1747,13 +2177,12 @@ export function reviewLessons(packet: ReviewPacket, requiredIds: readonly string
     for (const id of requiredIds) {
       const entry = entries.find(item => item.id === id)
       if (entry !== undefined && entry.status === 'PASS') continue
-      const issue = packet.fixes.find(fix => fix.outcome_id === id)?.issue ?? entry?.evidence ?? `${id} has no PASS evidence`
-      out.push(specReviewLesson({ id, issue, edit_targets: targetsOf(id), mission_id: missionId }))
+      out.push(specReviewLesson({ id, edit_targets: targetsOf(id), mission_id: missionId }))
     }
   }
   if (packet.standards_verdict === 'FAIL') {
     for (const [index, finding] of (packet.standards_findings ?? []).entries()) {
-      out.push(standardsReviewLesson({ index: index + 1, finding, edit_targets: targetsOf(`STD-${index + 1}`), mission_id: missionId }))
+      out.push(standardsReviewLesson({ finding, edit_targets: targetsOf(`STD-${index + 1}`), mission_id: missionId }))
     }
   }
   return out.slice(0, REVIEW_LESSONS_MAX)
@@ -1780,6 +2209,71 @@ export function addedLinesOfTargets(worktree: string, base: string, targets: rea
     out.push(...addedLinesOfDiff(diff.stdout.toString('utf8')))
   }
   return out
+}
+
+const compareIds = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+/**
+ * A failure's identity for the STALLED check: SHA-256 of its log with ANSI codes, spinners, framework
+ * frames, durations, timestamps, hex addresses and absolute temp paths normalized away, so the same
+ * failure twice has the same digest and a different failure a different one.
+ */
+export function failureDigestOf(raw: string): string {
+  const normalized = stripVerifyNoise(raw)
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<ts>')
+    .replace(/\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds|µs|us|ns)\b/g, '<dur>')
+    .replace(/\b0x[0-9a-fA-F]+\b/g, '<hex>')
+    .replace(/(?:\/tmp|\/var\/folders|\/private\/var)\/[^\s:'"]+/g, '<tmp>')
+    .replace(/[ \t]+/g, ' ')
+    .trim()
+  return sha256Hex(normalized)
+}
+
+/**
+ * Does a disposition's `ref` cite something real and relevant? `<relPath>:<line>` must name a file
+ * in `_staging`'s HEAD (no `.swarm/`, no `..`) with at least that many lines and, when `citable` is
+ * given, one of those files (the finding's fix files and the wave's own files); `<PR-id>` must be
+ * an anchor proof.
+ */
+export function verifyCitation(ref: string, stagingPath: string, proofIds: readonly string[], citable?: ReadonlySet<string>): boolean {
+  const text = ref.trim()
+  if (/^PR-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(text)) return proofIds.includes(text)
+  const match = /^(.+):([1-9][0-9]{0,6})$/.exec(text)
+  if (match === null) return false
+  const parsed = normalizeRepoPath((match[1] as string).replace(/^\.\//, ''), { allowLineRange: false, allowGlobs: false })
+  if (!parsed.ok || parsed.filePath === '.swarm' || parsed.filePath.startsWith('.swarm/') || parsed.filePath.split('/').includes('.git')) return false
+  if (citable !== undefined && !citable.has(parsed.filePath)) return false
+  const blob = git(stagingPath, ['cat-file', 'blob', `HEAD:${parsed.filePath}`])
+  if (blob.status !== 0) return false
+  const lines = blob.stdout.toString('utf8').split('\n')
+  if (lines.at(-1) === '') lines.pop()
+  return Number(match[2]) <= lines.length
+}
+
+/** The `<FIX_DISPOSITIONS>` block (<= 450 bytes): summaries shortened, then dropped, then lines, until it fits. */
+export function renderFixDispositions(verdicts: readonly DispositionVerdict[]): string {
+  if (verdicts.length === 0) return ''
+  const head = '<FIX_DISPOSITIONS>\nCheck each claim against the diff; DISPUTED_UNVERIFIED cites nothing real.\n'
+  const tail = '</FIX_DISPOSITIONS>\n'
+  const clean = (text: string, max: number) => truncateDeterministic(text.replace(/[<>\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim(), max)
+  const lineOf = (verdict: DispositionVerdict, summaryMax: number, refMax: number): string => {
+    const d = verdict.disposition
+    if (d === undefined) return `- ${verdict.finding_id} MISSING`
+    const action = d.action === 'DISPUTED' && !verdict.verified ? 'DISPUTED_UNVERIFIED' : d.action
+    const summary = summaryMax > 0 ? clean(d.summary, summaryMax) : ''
+    return [`- ${verdict.finding_id} ${action}`, clean(d.ref, refMax), summary].filter(part => part !== '').join(' ')
+  }
+  for (const [summaryMax, refMax] of [[100, 80], [48, 60], [0, 60], [0, 0]] as const) {
+    const block = `${head}${verdicts.map(verdict => `${lineOf(verdict, summaryMax, refMax)}\n`).join('')}${tail}`
+    if (Buffer.byteLength(block, 'utf8') <= FIX_DISPOSITIONS_MAX_BYTES) return block
+  }
+  let body = ''
+  for (const verdict of verdicts) {
+    const line = `${lineOf(verdict, 0, 0)}\n`
+    if (Buffer.byteLength(head + body + line + tail, 'utf8') > FIX_DISPOSITIONS_MAX_BYTES) break
+    body += line
+  }
+  return body === '' ? '' : `${head}${body}${tail}`
 }
 
 /**
@@ -1894,6 +2388,8 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
   const byWorker = new Map(Object.values(board.tasks).map(task => [task.worker_id, task] as const))
   const cleaned: string[] = []
   const diffs: string[] = []
+  // A red-on-base checkout a killed supervisor left behind: registered worktree plus dependency links.
+  sweepRedCheckWorktrees(repoRoot)
   for (const workerId of listWorkerWorktreeIds(repoRoot)) {
     const task = byWorker.get(workerId)
     try {
@@ -1928,5 +2424,10 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
     options.now === undefined ? {} : { now: options.now },
   )
   rmSync(abortSignalPath(repoRoot), { force: true })
+  try {
+    writeRunReport(repoRoot)
+  } catch {
+    // The report is a convenience.
+  }
   return { status: next.status, signalled: false, supervisor_pid: pid ?? null, cleaned_workers: cleaned, partial_diffs: diffs, finalized_ledger_entries: finalized }
 }

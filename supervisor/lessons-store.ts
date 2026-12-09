@@ -80,6 +80,8 @@ export function lessonRecordErrors(value: unknown): string[] {
   // carry tag characters or a second line into a prompt.
   const rule = text('rule', LESSON_RULE_MAX_CHARS)
   if (rule !== undefined && (/[<>]/.test(rule) || rule !== oneLineRule(rule))) errors.push('rule: one normalized line without < or >')
+  // v0.1.13: a rule must be one of the closed template sentences for its category and trigger.
+  else if (rule !== undefined && trigger !== undefined && !isTemplateRule(String(record.category), trigger, rule)) errors.push('rule: not a closed lesson template')
   text('last_mission_id', 64)
   const exts = record.file_extensions
   if (!Array.isArray(exts) || exts.length > LESSON_MAX_EXTENSIONS || exts.some(ext => typeof ext !== 'string' || !/^\.[a-z0-9]{1,16}$/.test(ext))) {
@@ -120,7 +122,7 @@ export function normalizeRuleKey(text: string): string {
   const words = text
     .toLowerCase()
     .replace(/\d+/g, '#')
-    .split(/[^a-z#]+/)
+    .split(/[^a-z#_]+/)
     .filter(word => word !== '')
     .slice(0, 10)
   return (words.join('-') || 'none').slice(0, RULE_KEY_MAX_CHARS).replace(/-+$/, '')
@@ -135,27 +137,162 @@ export function oneLineRule(text: string): string {
   return `${(space > LESSON_RULE_MAX_CHARS / 2 ? cut.slice(0, space) : cut).replace(/[\s,;:.-]+$/, '')}…`
 }
 
+// ---------------------------------------------------------------------------------------------
+// The closed template table (v0.1.13): a rule is NEVER built from reviewer prose, a worker's notes
+// or raw test output. It is one of the fixed sentences below, keyed by (category, template), whose
+// only parameters are the validated trigger code, sanitized file extensions and strict code tokens
+// (`/^[A-Za-z0-9_.:/-]{1,40}$/`, `<` and `>` stripped) or a value from a closed list. The same
+// table checks every stored rule on read, so a hand-edited or harvested line that is not one of
+// these sentences is malformed and never reaches a prompt.
+
+/** A strict identifier / code token: letters, digits and `_ . : / -`, 1..40 chars. */
+export const LESSON_TOKEN = /^[A-Za-z0-9_.:/-]{1,40}$/
+
+/** Test-runner tokens a verify_cmd may name (a closed list), else `verify_cmd`. */
+const RUNNER_TOKENS: readonly [RegExp, string][] = [
+  [/\bvitest\b/, 'vitest'],
+  [/\bjest\b/, 'jest'],
+  [/\bmocha\b/, 'mocha'],
+  [/\bava\b/, 'ava'],
+  [/\bpy\.?test\b/, 'pytest'],
+  [/\bphpunit\b/, 'phpunit'],
+  [/\bpest\b/, 'pest'],
+  [/\brspec\b/, 'rspec'],
+  [/\bgo\s+test\b/, 'go-test'],
+  [/\bcargo\s+(?:test|nextest)\b/, 'cargo-test'],
+  [/\bnode\s+(?:[^;&|]*\s)?--test\b/, 'node-test'],
+  [/\bartisan\s+test\b/, 'artisan-test'],
+  [/\bdotnet\s+test\b/, 'dotnet-test'],
+  [/\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b/, 'npm-test'],
+]
+const RUNNER_SLOT = ['verify_cmd', ...new Set(RUNNER_TOKENS.map(([, token]) => token))]
+const MARKER_SLOT = ['TODO', 'FIXME', 'XXX', 'not-implemented']
+const NEED_SLOT: Readonly<Record<string, string>> = {
+  alias_or_config: 'alias-or-config',
+  barrel_or_reexport: 'barrel-or-reexport',
+  test_fixture: 'test-fixture',
+  relative_import: 'relative-import',
+  other: 'other',
+}
+export const MUTATION_OPERATORS = ['equality', 'boundary', 'boolean', 'logical'] as const
+export type MutationOperatorName = (typeof MUTATION_OPERATORS)[number]
+
+type SlotSpec = { pattern: RegExp; max: number } | { values: readonly string[] }
+const token = (max: number): SlotSpec => ({ pattern: LESSON_TOKEN, max })
+const SLOTS: Readonly<Record<string, SlotSpec>> = {
+  ext: token(20),
+  runner: { values: RUNNER_SLOT },
+  kind: token(24),
+  marker: { values: MARKER_SLOT },
+  need: { values: Object.values(NEED_SLOT) },
+  dir: token(30),
+  id: token(40),
+  op: { values: MUTATION_OPERATORS },
+}
+
+/** Every sentence a lesson's rule may be. `{slot}` is filled from SLOTS only. */
+export const LESSON_TEMPLATES = {
+  unverified_final_edit: { category: 'anti_slack', trigger: /^UNVERIFIED_FINAL_EDIT$/, text: 'Call run_verify after your LAST edit; DONE needs a passing verify on the final bytes.' },
+  vacuous_verify: { category: 'anti_slack', trigger: /^VACUOUS_VERIFY_NO_TESTS$/, text: "{runner} ran 0 tests: add a test at the task's test_seam that verify_cmd really runs before DONE." },
+  stub_marker: { category: 'anti_slack', trigger: /^UNFINISHED_STUB_MARKER$/, text: 'Never deliver {marker} stubs in {ext} files: finish the code or report NEED_CONTEXT.' },
+  bugfix_missing_test: { category: 'anti_slack', trigger: /^BUGFIX_MISSING_REGRESSION_TEST$/, text: 'Bugfix tasks on {ext} files must add a regression test to edit_targets that fails before the fix.' },
+  bugfix_passed_on_base: { category: 'anti_slack', trigger: /^BUGFIX_TEST_PASSED_ON_BASE$/, text: 'The {ext} bugfix test passed without the fix: assert the buggy behavior so the test fails on base.' },
+  weak_tests: { category: 'anti_slack', trigger: /^WEAK_TESTS_SURVIVED_ALL_MUTANTS$/, text: 'Tests on {ext} code survived {op} mutants: assert exact results and boundaries, not only that code runs.' },
+  verify_failed: { category: 'verify_failure', trigger: /^VERIFY_EXIT_NONZERO$/, text: '{runner} failed ({kind}) on {ext} edits: run_verify after each edit, fix every failure before DONE.' },
+  need_context: { category: 'need_context', trigger: /^NEED_CONTEXT$/, text: '{ext} tasks needed {need} files under {dir}: list them in read_only_refs when planning.' },
+  spec_miss: { category: 'spec_review', trigger: /^(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*$/, text: 'Spec miss on {id} in {ext} edits: prove it with a test at the test_seam before DONE.' },
+  std_mocks: { category: 'standards_review', trigger: /^STD$/, text: "Standards (mocks) on {ext} edits: mock only external boundaries, never the repo's own modules." },
+  std_tautology: { category: 'standards_review', trigger: /^STD$/, text: 'Standards (tautology) on {ext} edits: compute expected values independently of the code under test.' },
+  std_seam: { category: 'standards_review', trigger: /^STD$/, text: 'Standards (test_seam) on {ext} edits: tests cross only the agreed test_seam.' },
+  std_errors: { category: 'standards_review', trigger: /^STD$/, text: 'Standards (errors) on {ext} edits: never swallow an error; handle it or rethrow it.' },
+  std_shallow: { category: 'standards_review', trigger: /^STD$/, text: 'Standards (shallow) on {ext} edits: no pass-through wrappers or speculative extras.' },
+  std_dead_code: { category: 'standards_review', trigger: /^STD$/, text: 'Standards (dead-code) on {ext} edits: delete dead or unused code.' },
+  std_general: { category: 'standards_review', trigger: /^STD$/, text: 'Standards on {ext} edits: follow engineering-craft; the reviewer flagged a violation.' },
+} as const satisfies Record<string, { category: LessonCategory; trigger: RegExp; text: string }>
+
+export type LessonTemplateKey = keyof typeof LESSON_TEMPLATES
+export const LESSON_TEMPLATE_KEYS = Object.keys(LESSON_TEMPLATES) as LessonTemplateKey[]
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** The template's rule as an anchored regex (each slot as its allowed values). */
+function templatePattern(key: LessonTemplateKey): RegExp {
+  const text = LESSON_TEMPLATES[key].text
+  let source = ''
+  let at = 0
+  for (const match of text.matchAll(/\{([a-z]+)\}/g)) {
+    source += escapeRegExp(text.slice(at, match.index))
+    const slot = SLOTS[match[1] as string]
+    if (slot === undefined) throw new Error(`template ${key} names an unknown slot {${match[1]}}`)
+    source += 'values' in slot ? `(?:${slot.values.map(escapeRegExp).join('|')})` : `[A-Za-z0-9_.:/-]{1,${slot.max}}`
+    at = (match.index ?? 0) + match[0].length
+  }
+  return new RegExp(`^${source}${escapeRegExp(text.slice(at))}$`)
+}
+const TEMPLATE_PATTERNS = new Map(LESSON_TEMPLATE_KEYS.map(key => [key, templatePattern(key)] as const))
+
+/** Is `rule` exactly one of the closed sentences for this category and trigger? */
+export function isTemplateRule(category: string, triggerCode: string, rule: string): boolean {
+  return LESSON_TEMPLATE_KEYS.some(key => {
+    const template = LESSON_TEMPLATES[key]
+    return template.category === category && template.trigger.test(triggerCode) && (TEMPLATE_PATTERNS.get(key) as RegExp).test(rule)
+  })
+}
+
+/**
+ * A value fit for a slot, or the slot's fallback: closed slots keep only listed values; token
+ * slots keep a strict code token (tag characters stripped first) within the slot's length.
+ */
+export function slotValue(slot: string, raw: string | undefined, fallback: string): string {
+  const spec = SLOTS[slot]
+  if (spec === undefined) return fallback
+  if ('values' in spec) return raw !== undefined && spec.values.includes(raw) ? raw : fallback
+  const cleaned = (raw ?? '').replace(/[<>]/g, '').trim()
+  return LESSON_TOKEN.test(cleaned) && cleaned.length <= spec.max ? cleaned : fallback
+}
+
+/** Renders a template; every slot value is re-checked here, so a caller can never widen a slot. */
+export function renderLessonTemplate(key: LessonTemplateKey, params: Readonly<Record<string, string>>): string {
+  const fallbacks: Record<string, string> = { ext: 'these', runner: 'verify_cmd', kind: 'error', marker: 'TODO', need: 'other', dir: 'repo', id: 'OC-1', op: 'equality' }
+  return LESSON_TEMPLATES[key].text.replace(/\{([a-z]+)\}/g, (_, slot: string) => slotValue(slot, params[slot], fallbacks[slot] ?? 'x'))
+}
+
 export type LessonInput = {
   category: LessonCategory
   trigger_code: string
   edit_targets: readonly string[]
-  /** What identifies this kind of mistake (a runner, a marker, an error kind, the issue text): normalized into the signature. */
-  rule_key: string
-  /** The directive, before scrubbing and the 140-char cut. */
-  rule: string
+  /** Which closed sentence the rule is; its slots come from `params` only. */
+  template: LessonTemplateKey
+  params: Readonly<Record<string, string>>
   mission_id: string
 }
 
+/** The `{ext}` slot: the edit targets' extensions joined by `/`, or `mixed` when they do not fit. */
+export function extSlotOf(editTargets: readonly string[], none = 'these'): string {
+  const joined = lessonExtensionsOf(editTargets).join('/')
+  if (joined === '') return none
+  return slotValue('ext', joined, 'mixed')
+}
+
 /**
- * The signature, rule and extensions a lesson input yields, scrubbed of secrets, paths, emails and
- * the username. Undefined when something still leaks after scrubbing (the lesson is dropped).
+ * The signature, rule and extensions a lesson input yields. The rule is the rendered template,
+ * the signature keys on (category, trigger, extensions, template, params): no prose reaches
+ * either. Undefined when the trigger or the template does not fit the category, or something
+ * still leaks after scrubbing (the lesson is dropped).
  */
 export function synthesizeLesson(input: LessonInput, scrub: (text: string) => string): Pick<LessonRecord, 'lesson_id' | 'signature' | 'category' | 'trigger_code' | 'file_extensions' | 'rule'> | undefined {
-  const trigger = input.trigger_code.replace(/[^A-Za-z0-9_-]/g, '').slice(0, TRIGGER_MAX_CHARS) || 'UNKNOWN'
+  const template = LESSON_TEMPLATES[input.template]
+  if (template === undefined || template.category !== input.category) return undefined
+  const trigger = input.trigger_code.replace(/[^A-Za-z0-9_-]/g, '').slice(0, TRIGGER_MAX_CHARS)
+  if (trigger === '' || !template.trigger.test(trigger)) return undefined
   const extensions = lessonExtensionsOf(input.edit_targets)
-  const rule = oneLineRule(scrub(input.rule))
-  const key = normalizeRuleKey(scrub(input.rule_key))
-  if (rule === '' || findLeaks(rule).length > 0 || findLeaks(key).length > 0) return undefined
+  const rule = oneLineRule(scrub(renderLessonTemplate(input.template, input.params)))
+  if (rule === '' || !isTemplateRule(input.category, trigger, rule) || findLeaks(rule).length > 0) return undefined
+  const params = Object.keys(input.params)
+    .sort()
+    .map(slot => slotValue(slot, input.params[slot], '-'))
+  const key = normalizeRuleKey(scrub([input.template, ...params].join(' ')))
+  if (findLeaks(key).length > 0) return undefined
   const signature = `${input.category}:${trigger}:${extensions.length === 0 ? '-' : extensions.join(',')}:${key}`
   return { lesson_id: lessonIdOf(signature), signature, category: input.category, trigger_code: trigger, file_extensions: extensions, rule }
 }
@@ -301,27 +438,40 @@ export function repoLessonsBlock(repoRoot: string, waveExtensions: readonly stri
 }
 
 // ---------------------------------------------------------------------------------------------
-// Rules for each capture point (pure, deterministic)
+// Rules for each capture point (pure, deterministic, template-only)
 
-const RUNNER = /\b(vitest|jest|mocha|ava|pytest|phpunit|pest|rspec|go test|cargo test|node --test|npm (?:run )?test|artisan test|dotnet test)\b/
+/** The closed runner token a verify_cmd names, else `verify_cmd`. */
+export function runnerTokenOf(verifyCmd: string): string {
+  return RUNNER_TOKENS.find(([pattern]) => pattern.test(verifyCmd))?.[1] ?? 'verify_cmd'
+}
 
-/** The anti-slack and verify stops, as lesson inputs. */
-export function gateStopLesson(code: string, input: { verify_cmd: string; edit_targets: readonly string[]; mission_id: string; marker?: string; log_text?: string; exit_code?: number }): LessonInput | undefined {
-  const ext = lessonExtensionsOf(input.edit_targets).join('/') || 'these'
-  const runner = RUNNER.exec(input.verify_cmd)?.[1] ?? 'verify_cmd'
+/** The anti-slack, verify and v0.1.13 proof-gate stops, as lesson inputs. */
+export function gateStopLesson(
+  code: string,
+  input: { verify_cmd: string; edit_targets: readonly string[]; mission_id: string; marker?: string; log_text?: string; exit_code?: number; operator?: string },
+): LessonInput | undefined {
+  const ext = extSlotOf(input.edit_targets)
+  const runner = runnerTokenOf(input.verify_cmd)
   const base = { edit_targets: input.edit_targets, mission_id: input.mission_id }
   switch (code) {
     case 'UNVERIFIED_FINAL_EDIT':
-      return { ...base, category: 'anti_slack', trigger_code: code, rule_key: 'edit-after-verify', rule: 'Call run_verify after your LAST edit; DONE needs a passing verify on the final bytes.' }
+      return { ...base, category: 'anti_slack', trigger_code: code, template: 'unverified_final_edit', params: {} }
     case 'VACUOUS_VERIFY_NO_TESTS':
-      return { ...base, category: 'anti_slack', trigger_code: code, rule_key: runner, rule: `${runner} ran 0 tests: add a test at the task's test_seam that verify_cmd really runs before DONE.` }
+      return { ...base, category: 'anti_slack', trigger_code: code, template: 'vacuous_verify', params: { runner } }
     case 'UNFINISHED_STUB_MARKER': {
-      const marker = (input.marker ?? 'TODO').replace(/[^A-Za-z ]/g, '').trim() || 'TODO'
-      return { ...base, category: 'anti_slack', trigger_code: code, rule_key: marker, rule: `Never deliver ${marker} stubs in ${ext} files: finish the code or report NEED_CONTEXT.` }
+      const raw = (input.marker ?? 'TODO').toUpperCase()
+      const marker = /NOT.?IMPLEMENTED/.test(raw) ? 'not-implemented' : (MARKER_SLOT.find(item => raw.includes(item)) ?? 'TODO')
+      return { ...base, category: 'anti_slack', trigger_code: code, template: 'stub_marker', params: { marker, ext } }
     }
+    case 'BUGFIX_MISSING_REGRESSION_TEST':
+      return { ...base, category: 'anti_slack', trigger_code: code, template: 'bugfix_missing_test', params: { ext } }
+    case 'BUGFIX_TEST_PASSED_ON_BASE':
+      return { ...base, category: 'anti_slack', trigger_code: code, template: 'bugfix_passed_on_base', params: { ext } }
+    case 'WEAK_TESTS_SURVIVED_ALL_MUTANTS':
+      return { ...base, category: 'anti_slack', trigger_code: code, template: 'weak_tests', params: { ext, op: slotValue('op', input.operator, 'equality') } }
     case 'VERIFY_FAILED': {
-      const kind = errorKindOf(input.log_text ?? '') ?? `exit ${input.exit_code ?? 1}`
-      return { ...base, category: 'verify_failure', trigger_code: 'VERIFY_EXIT_NONZERO', rule_key: `${runner} ${kind}`, rule: `${runner} failed (${kind}) on ${ext} edits: run_verify after each edit and fix every failure before DONE.` }
+      const kind = slotValue('kind', (errorKindOf(input.log_text ?? '') ?? `exit-${input.exit_code ?? 1}`).replace(/\s+/g, '-'), 'error')
+      return { ...base, category: 'verify_failure', trigger_code: 'VERIFY_EXIT_NONZERO', template: 'verify_failed', params: { runner, kind, ext } }
     }
     default:
       return undefined
@@ -334,50 +484,67 @@ export function errorKindOf(text: string): string | undefined {
   return hit?.[1]?.replace(/^undefined: \w+$/, 'undefined name')
 }
 
-/** A NEED_CONTEXT escalation: which kind of file the plan left out, and where such files live. */
+/** A NEED_CONTEXT escalation: which kind of file the plan left out, and the directory it lives in. */
 export function needContextLesson(input: { category: string; missing: readonly string[]; edit_targets: readonly string[]; mission_id: string }): LessonInput {
   const first = input.missing.map(spec => stripLineRange(spec.trim())).find(spec => spec !== '')
-  const pattern = first === undefined ? 'unnamed files' : globOf(first)
-  const ext = lessonExtensionsOf(input.edit_targets).join('/') || 'such'
   return {
     category: 'need_context',
     trigger_code: 'NEED_CONTEXT',
     edit_targets: input.edit_targets,
     mission_id: input.mission_id,
-    rule_key: `${input.category} ${pattern}`,
-    rule: `Workers on ${ext} tasks needed ${input.category.replace(/_/g, ' ')} files (${pattern}): list them in read_only_refs when planning.`,
+    template: 'need_context',
+    params: { ext: extSlotOf(input.edit_targets, 'such'), need: NEED_SLOT[input.category] ?? 'other', dir: dirSlotOf(first) },
   }
 }
 
-/** `src/types/user.ts` -> `src/types/*.ts`; `config.json` -> `*.json`. */
-function globOf(path: string): string {
-  const parts = path.split('/')
-  const base = parts.pop() ?? path
-  const dot = base.lastIndexOf('.')
-  const ext = dot <= 0 ? '' : base.slice(dot)
-  return `${parts.length === 0 ? '' : `${parts.slice(-2).join('/')}/`}*${ext}`
+/** `src/types/user.ts` -> `src/types`; a root file -> `.`; anything that is not a short code token -> `repo`. */
+function dirSlotOf(path: string | undefined): string {
+  if (path === undefined) return 'repo'
+  const parts = path.split('/').filter(part => part !== '' && part !== '.')
+  parts.pop()
+  if (parts.length === 0) return '.'
+  for (let keep = Math.min(2, parts.length); keep >= 1; keep--) {
+    const dir = parts.slice(-keep).join('/')
+    if (slotValue('dir', dir, '') !== '') return dir
+  }
+  return 'repo'
 }
 
-/** One failed spec id (OC-*, INV-*, PR-*) of a review, from its fix (or matrix evidence). */
-export function specReviewLesson(input: { id: string; issue: string; edit_targets: readonly string[]; mission_id: string }): LessonInput {
+/** One failed spec id (OC-*, INV-*, PR-*) of a review. The reviewer's issue text is never used. */
+export function specReviewLesson(input: { id: string; edit_targets: readonly string[]; mission_id: string }): LessonInput {
   return {
     category: 'spec_review',
     trigger_code: input.id,
     edit_targets: input.edit_targets,
     mission_id: input.mission_id,
-    rule_key: input.issue,
-    rule: `Spec miss: ${input.issue.replace(/\s+/g, ' ').trim()}`,
+    template: 'spec_miss',
+    params: { id: slotValue('id', input.id, 'OC-1'), ext: extSlotOf(input.edit_targets) },
   }
 }
 
-/** One standards finding of a review (`STD-<n>`). */
-export function standardsReviewLesson(input: { index: number; finding: string; edit_targets: readonly string[]; mission_id: string }): LessonInput {
+/** Closed keyword table: a standards finding only selects which fixed sentence applies. */
+const STANDARDS_TOPICS: readonly [RegExp, LessonTemplateKey][] = [
+  [/\bmock(?:s|ed|ing)?\b|\bstub(?:s|bed)?\b|\bspy\b/i, 'std_mocks'],
+  [/tautolog|computed by the code under test|same (?:function|code) (?:to|as)/i, 'std_tautology'],
+  [/test[_ ]?seam|internal|private (?:function|method)/i, 'std_seam'],
+  [/swallow|silent(?:ly)? (?:catch|ignore)|empty catch|ignor(?:es|ed|ing) (?:the )?error/i, 'std_errors'],
+  [/pass-?through|shallow|wrapper|speculative|over-?engineer/i, 'std_shallow'],
+  [/dead code|unused|unreachable/i, 'std_dead_code'],
+]
+
+/** The fixed sentence a standards finding selects (the finding's own words never reach the rule). */
+export function standardsTemplateOf(finding: string): LessonTemplateKey {
+  return STANDARDS_TOPICS.find(([pattern]) => pattern.test(finding))?.[1] ?? 'std_general'
+}
+
+/** One standards finding of a review (`STD-<n>`), recorded under the trigger `STD`. */
+export function standardsReviewLesson(input: { finding: string; edit_targets: readonly string[]; mission_id: string }): LessonInput {
   return {
     category: 'standards_review',
-    trigger_code: `STD-${input.index}`,
+    trigger_code: 'STD',
     edit_targets: input.edit_targets,
     mission_id: input.mission_id,
-    rule_key: input.finding,
-    rule: `Standards: ${input.finding.replace(/\s+/g, ' ').trim()}`,
+    template: standardsTemplateOf(input.finding),
+    params: { ext: extSlotOf(input.edit_targets) },
   }
 }

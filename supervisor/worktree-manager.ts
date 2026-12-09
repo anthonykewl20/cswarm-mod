@@ -338,6 +338,69 @@ export function createWorkerWorktree(repoRootInput: string, missionId: string, w
   return { worktreePath: path, branchName: branch, baseCommit: stagingHead }
 }
 
+/** `.swarm/wt/_redcheck-<worker_id>`: a throwaway detached checkout for the bugfix red-on-base check. */
+export function redCheckWorktreePath(repoRoot: string, workerId: string): string {
+  return join(worktreesDir(repoRoot), `_redcheck-${workerId}`)
+}
+
+/**
+ * Opens `.swarm/wt/_redcheck-<worker_id>` detached at `commit` (the staging HEAD the worker forked
+ * from), with the same `node_modules` / `vendor` links as every worker, so verify_cmd runs exactly
+ * as it does there. No branch is created, and `_staging` and the other workers are never touched.
+ * A leftover from a killed supervisor is removed first.
+ */
+export function createRedCheckWorktree(repoRootInput: string, workerId: string, commit: string): string {
+  checkWorkerId(workerId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const base = revParse(repoRoot, commit)
+  if (base === undefined) throw new CswarmError('INVALID_GIT_COMMIT', `${commit} does not name a commit`)
+  ensureLayout(repoRoot)
+  const path = redCheckWorktreePath(repoRoot, workerId)
+  if (existsSync(path)) removeRedCheckWorktree(repoRoot, workerId)
+  pruneWorktrees(repoRoot)
+  mustGit(repoRoot, ['worktree', 'add', '--quiet', '--detach', path, base], 'REDCHECK_WORKTREE_FAILED')
+  linkWorktreeDependencies(repoRoot, path)
+  return path
+}
+
+/** Removes `_redcheck-<worker_id>` (dependency links first, never through them). Never throws. */
+export function removeRedCheckWorktree(repoRootInput: string, workerId: string): boolean {
+  try {
+    checkWorkerId(workerId)
+    const repoRoot = resolveRepoRoot(repoRootInput)
+    const path = redCheckWorktreePath(repoRoot, workerId)
+    if (!existsSync(path)) return false
+    unlinkWorktreeDependencies(path)
+    const out = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
+    if (out.status !== 0 || existsSync(path)) rmSync(path, { recursive: true, force: true })
+    pruneWorktrees(repoRoot)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Removes every `.swarm/wt/_redcheck-*` checkout (a supervisor killed mid-check leaves one behind:
+ * a registered worktree plus dependency links). Links are unlinked first. Never throws; returns the
+ * worker ids it removed.
+ */
+export function sweepRedCheckWorktrees(repoRootInput: string): string[] {
+  try {
+    const repoRoot = resolveRepoRoot(repoRootInput)
+    const dir = worktreesDir(repoRoot)
+    if (!existsSync(dir)) return []
+    const ids = readdirSync(dir)
+      .filter(name => name.startsWith('_redcheck-'))
+      .map(name => name.slice('_redcheck-'.length))
+      .filter(id => WORKER_ID.test(id))
+      .sort()
+    return ids.filter(id => removeRedCheckWorktree(repoRoot, id))
+  } catch {
+    return []
+  }
+}
+
 export type PartialDiff = { diffPath: string; bytes: number; hasChanges: boolean }
 
 /**

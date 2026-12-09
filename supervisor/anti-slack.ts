@@ -187,6 +187,65 @@ export function scanStubMarkers(lines: readonly AddedLine[]): StubHit[] {
   return hits
 }
 
+// ---------------------------------------------------------------------------------------------
+// v0.1.13 zero-trust proof gates: test files and explicit waivers
+
+const TEST_DIRS: ReadonlySet<string> = new Set(['test', 'tests', 'spec', '__tests__'])
+/**
+ * Test file names by convention: `*.test.*` / `*.spec.*` (JS/TS), `*_test.go`, `test_*.py`,
+ * `*_test.py`, Django's `tests.py`, `conftest.py`, `*_spec.rb` / `*_test.rb`, and `*Test` / `*Tests`
+ * classes (PHP, Java, Kotlin, C#, Swift, Scala). Rust's inline `#[cfg(test)]` modules have no
+ * file of their own: put the regression test in `tests/` for the red-on-base gate.
+ */
+const TEST_FILE_NAMES: readonly RegExp[] = [
+  /\.(?:test|spec)\.[A-Za-z0-9]+$/,
+  /_test\.(?:go|py|rb|exs)$/,
+  /^test_[^/]*\.py$/,
+  /^(?:tests|conftest)\.py$/,
+  /_spec\.rb$/,
+  /Tests?\.(?:php|java|kt|kts|cs|swift|scala)$/,
+]
+
+/** `*.test.*`, `*.spec.*`, `*_test.go`, `*Test.php`, or a path under `test/`, `tests/`, `spec/` or `__tests__/`. */
+export function isTestFilePath(path: string): boolean {
+  const parts = path.replace(/:\d+-\d+$/, '').split('/')
+  const base = parts[parts.length - 1] ?? ''
+  if (TEST_FILE_NAMES.some(pattern => pattern.test(base))) return true
+  return parts.slice(0, -1).some(dir => TEST_DIRS.has(dir))
+}
+
+export type WaivableGate = 'regression_test' | 'mutation'
+
+const WAIVER_PHRASES: Readonly<Record<WaivableGate, readonly RegExp[]>> = {
+  regression_test: [
+    /\bwaive[sd]?\s+(?:the\s+)?(?:regression|unit)[- ]tests?(?:\s+additions?)?\b/gi,
+    /\bno\s+(?:new\s+|additional\s+|added\s+)?(?:regression|unit)[- ]tests?\s+(?:are\s+|is\s+)?(?:required|needed)\b/gi,
+    /\b(?:regression|unit)[- ]tests?(?:\s+additions?)?\s+(?:is\s+|are\s+)?(?:waived|not\s+required|not\s+needed|exempt(?:ed)?)\b/gi,
+  ],
+  mutation: [
+    /\b(?:waive[sd]?|skip(?:s|ped)?|disable[sd]?|no)\s+(?:the\s+)?mutation(?:[- ]test(?:ing|s)?)?\b/gi,
+    /\bmutation(?:[- ]test(?:ing|s)?)?\s+(?:is\s+|are\s+)?(?:waived|skipped|disabled|not\s+required|not\s+needed|exempt(?:ed)?|off)\b/gi,
+  ],
+}
+
+/**
+ * Does the anchor or a mission constraint EXPLICITLY waive a proof gate ("regression tests are
+ * waived", "no new unit tests required", "skip mutation testing")? A phrase negated earlier in its
+ * own clause ("must not skip mutation testing", "never waive regression tests") does not count.
+ */
+export function anchorWaivesGate(texts: readonly string[], gate: WaivableGate): boolean {
+  const negated = /\b(?:no|not|never|without|nor)\b|n't\b/i
+  for (const text of texts) {
+    for (const phrase of WAIVER_PHRASES[gate]) {
+      for (const hit of text.matchAll(phrase)) {
+        const before = text.slice(0, hit.index).split(/[.;\n]/).pop()?.slice(-24) ?? ''
+        if (!negated.test(before)) return true
+      }
+    }
+  }
+  return false
+}
+
 /**
  * Does the mission anchor explicitly allow placeholders? Only a phrase that pairs a permission word
  * with placeholders / stubs / TODOs counts ("placeholders are allowed", "may leave TODO stubs"),

@@ -146,6 +146,64 @@ export function scanCurrentActionSinks(files: Record<string, string>): Finding[]
   return required.flatMap(([file, pattern, message]) => (pattern.test(files[file] ?? '') ? [] : [{ check: 'current-action', file, line: 1, message }]))
 }
 
+/** Raw values an HTML interpolation may carry: escaped calls, or fragments built from them. */
+const HTML_SAFE_INTERPOLATION = /^(?:(?:esc|escapeHtml|table|more)\(|(?:css|cell)\}|(?:head|rows|row|reviews)\.map\()/
+
+/**
+ * `supervisor/html-report.ts` (v0.1.13): escapeHtml maps all of `& < > " '`; every interpolation
+ * that sits next to markup is escaped (or a fragment built only from escaped values); and the page
+ * names no http(s) URL, script, external stylesheet or `src=` asset.
+ */
+export function scanHtmlReport(file: string, text: string): Finding[] {
+  const findings: Finding[] = []
+  if (text === '') return [{ check: 'html-report', file, line: 1, message: 'html-report.ts is missing' }]
+  for (const [ch, entity] of [['&', '&amp;'], ['<', '&lt;'], ['>', '&gt;'], ['"', '&quot;'], ["'", '&#39;']] as const) {
+    const key = ch === "'" ? `"'": '${entity}'` : `'${ch}': '${entity}'`
+    if (!text.includes(key)) findings.push({ check: 'html-report', file, line: 1, message: `escapeHtml does not map ${ch} to ${entity}` })
+  }
+  for (const match of text.matchAll(/https?:\/\/|<script\b|<link\b|\bsrc=|@import\b|url\(/gi)) {
+    findings.push({ check: 'html-report', file, line: lineOf(text, match.index ?? 0), message: `external reference ${JSON.stringify(match[0])} in the report` })
+  }
+  for (const match of text.matchAll(/\$\{/g)) {
+    const at = match.index ?? 0
+    let start = at
+    while (start > 0 && text[start - 1] !== '`' && text[start - 1] !== '}' && text[start - 1] !== '\n') start--
+    if (!/[<>]/.test(text.slice(start, at))) continue
+    const expr = text.slice(at + 2, at + 40)
+    if (!HTML_SAFE_INTERPOLATION.test(expr)) findings.push({ check: 'html-report', file, line: lineOf(text, at), message: `unescaped interpolation \${${expr.split(/[\s,)]/)[0]}…} next to markup` })
+  }
+  return findings
+}
+
+/** Every slash command the Mod registers is in PERSON_ONLY_COMMANDS (the Skill block), and there are 7. */
+export function scanSkillBlock(file: string, text: string): Finding[] {
+  const registered = [...text.matchAll(/\.register\(\{\s*name:\s*'([a-z-]+)'/g)].map(match => match[1] as string)
+  const set = /PERSON_ONLY_COMMANDS[^=]*=\s*new Set\(\[([^\]]*)\]\)/.exec(text)
+  const blocked = set === null ? [] : [...(set[1] as string).matchAll(/'([a-z-]+)'/g)].map(match => match[1] as string)
+  const findings: Finding[] = []
+  if (set === null) findings.push({ check: 'skill-block', file, line: 1, message: 'PERSON_ONLY_COMMANDS not found' })
+  for (const name of registered) if (!blocked.includes(name)) findings.push({ check: 'skill-block', file, line: lineOf(text, text.indexOf(`name: '${name}'`)), message: `/${name} is registered but the model may run it through Skill` })
+  if (registered.length !== 7) findings.push({ check: 'skill-block', file, line: 1, message: `expected 7 slash commands, found ${registered.length}` })
+  return findings
+}
+
+/**
+ * lessons-store builds a rule only from its closed template table: no interpolation of reviewer,
+ * worker or log prose, the rule rendered by renderLessonTemplate, every stored rule re-checked.
+ */
+export function scanLessonsStore(file: string, text: string): Finding[] {
+  const findings: Finding[] = []
+  if (text === '') return [{ check: 'lessons-templates', file, line: 1, message: 'lessons-store.ts is missing' }]
+  for (const match of text.matchAll(/\$\{[^}]*\b(?:finding|issue|notes|log_text|evidence|required_fix|summary|marker|missing)\b/g)) {
+    findings.push({ check: 'lessons-templates', file, line: lineOf(text, match.index ?? 0), message: `raw prose interpolated: ${match[0].slice(0, 40)}` })
+  }
+  if (!/const rule = oneLineRule\(scrub\(renderLessonTemplate\(/.test(text)) findings.push({ check: 'lessons-templates', file, line: 1, message: 'synthesizeLesson does not render the rule from renderLessonTemplate' })
+  if (!/isTemplateRule\((?:String\()?record\.category/.test(text)) findings.push({ check: 'lessons-templates', file, line: 1, message: 'lessonRecordErrors does not check stored rules against the template table' })
+  const table = /export const LESSON_TEMPLATES = \{([\s\S]*?)\n\} as const/.exec(text)
+  if (table === null || (table[1] as string).includes('${')) findings.push({ check: 'lessons-templates', file, line: 1, message: 'LESSON_TEMPLATES is missing or interpolates' })
+  return findings
+}
+
 /** `.eval-staging/` is gitignored and can never enter the npm package. */
 export function scanPackaging(gitignore: string, packageJson: string): Finding[] {
   const findings: Finding[] = []
@@ -202,6 +260,9 @@ export function staticAudit(root: string): StaticAudit {
   actionFindings.push(...scanCurrentActionSinks(texts))
   const read = (name: string) => (existsSync(join(root, name)) ? readFileSync(join(root, name), 'utf8') : '')
   const packaging = scanPackaging(read('.gitignore'), read('package.json'))
+  const htmlReport = scanHtmlReport('supervisor/html-report.ts', read('supervisor/html-report.ts'))
+  const skillBlock = scanSkillBlock('hooks/register.ts', read('hooks/register.ts'))
+  const lessonTemplates = scanLessonsStore('supervisor/lessons-store.ts', read('supervisor/lessons-store.ts'))
   const byCheck = (ids: string[]) => modFindings.filter(item => ids.includes(item.check))
   return {
     rows: [
@@ -211,6 +272,9 @@ export function staticAudit(root: string): StaticAudit {
       { label: 'SKILL.md < 60 lines + visibility', findings: skillFindings, detail: `${skills.length} skills` },
       { label: 'current_action via clampCurrentAction', findings: actionFindings, detail: `${sites} sites, 3 sinks` },
       { label: '.eval-staging gitignored + unpacked', findings: packaging, detail: '.gitignore + files' },
+      { label: 'report.html escaped, no http(s)/assets', findings: htmlReport, detail: 'escapeHtml & < > " \'' },
+      { label: 'All 7 slash commands Skill-blocked', findings: skillBlock, detail: 'PERSON_ONLY_COMMANDS' },
+      { label: 'Lessons from closed templates only', findings: lessonTemplates, detail: 'no raw prose' },
     ],
   }
 }

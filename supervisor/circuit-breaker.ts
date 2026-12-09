@@ -16,8 +16,8 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
-import { RESULT_NOTES_MAX_CHARS, RESULT_NOTES_MAX_TOKENS, RESULT_STATUSES, estimateTokens } from '../shared/schemas'
-import type { BudgetPolicy, ResultPacket, ResultStatus } from '../shared/schemas'
+import { FIX_DISPOSITIONS_MAX, FIX_DISPOSITION_REF_MAX_CHARS, FIX_DISPOSITION_SUMMARY_MAX_CHARS, RESULT_NOTES_MAX_CHARS, RESULT_NOTES_MAX_TOKENS, RESULT_STATUSES, estimateTokens } from '../shared/schemas'
+import type { BudgetPolicy, FixDisposition, ResultPacket, ResultStatus } from '../shared/schemas'
 import { extractJsonObject } from './scout-runner'
 import { CswarmError, ensureSwarmRoot } from './support'
 
@@ -389,11 +389,37 @@ export function capResultPacket(output: unknown, taskId: string, logRef: string)
     ...(missing.length > 0 ? { missing_files: missing } : {}),
     log_ref: logRef,
   }
+  const dispositions = dispositionsOf(record.dispositions)
   const notesRaw = typeof record.notes === 'string' ? clean(record.notes) : ''
   // The model-authored part (everything but task_id and log_ref, which the supervisor fills in).
   const { task_id: _t, log_ref: _l, ...authored } = base
   const room = Math.max(0, Math.min(RESULT_NOTES_MAX_CHARS, RESULT_PACKET_MAX_CHARS - JSON.stringify(authored).length))
   let notes = truncateDeterministic(notesRaw, room)
   while (estimateTokens(notes) > RESULT_NOTES_MAX_TOKENS) notes = truncateDeterministic(notes, notes.length - 4)
-  return { ok: true, packet: { ...base, notes }, notesTruncated: notes !== notesRaw }
+  return { ok: true, packet: { ...base, notes, ...(dispositions.length > 0 ? { dispositions } : {}) }, notesTruncated: notes !== notesRaw }
+}
+
+const DISPOSITION_ID = /^(?:(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*|STD-[1-9][0-9]*)$/
+
+/**
+ * A fixer's dispositions, bounded: at most 12, the first per finding id, each a known id, FIXED or
+ * DISPUTED, a one-line ref (<= 200 chars) and a one-line summary cut to 100 chars, `<` and `>`
+ * stripped. Anything else is dropped. They are claims: the engine checks every DISPUTED citation.
+ */
+export function dispositionsOf(value: unknown): FixDisposition[] {
+  if (!Array.isArray(value)) return []
+  const out: FixDisposition[] = []
+  for (const item of value) {
+    if (out.length >= FIX_DISPOSITIONS_MAX) break
+    if (typeof item !== 'object' || item === null) continue
+    const raw = item as Record<string, unknown>
+    const id = typeof raw.finding_id === 'string' ? raw.finding_id.trim() : ''
+    if (!DISPOSITION_ID.test(id) || out.some(entry => entry.finding_id === id)) continue
+    if (raw.action !== 'FIXED' && raw.action !== 'DISPUTED') continue
+    const ref = typeof raw.ref === 'string' ? clean(raw.ref).replace(/[<>]/g, '') : ''
+    if (ref === '' || ref.length > FIX_DISPOSITION_REF_MAX_CHARS) continue
+    const summary = truncateDeterministic(typeof raw.summary === 'string' ? clean(raw.summary).replace(/[<>]/g, '') : '', FIX_DISPOSITION_SUMMARY_MAX_CHARS)
+    out.push({ finding_id: id, action: raw.action, ref, summary })
+  }
+  return out
 }

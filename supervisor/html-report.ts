@@ -1,0 +1,176 @@
+// The deterministic run report: `<repo>/.swarm/report.html` (0600, < 45 KB), written whenever a run
+// ends (DONE, BLOCKED, FAILED, ABORTED, NEEDS_USER) and moved into `.swarm/archive/<run>/` by
+// /swarm-reset. 0 tokens, no network: one self-contained file with inline CSS, no script, no
+// external asset, and a Content-Security-Policy that forbids loading anything. Every interpolated
+// string goes through escapeHtml (`&`, `<`, `>`, `"`, `'`). The only clock it reads is the board's
+// own `updated_at`, so the same board renders the same bytes.
+import { join } from 'node:path'
+
+import type { AgentTokenLedgerEntry, BoardState, TaskPacket } from '../shared/schemas'
+import { taskModeOf, transitiveDependents } from '../shared/schemas'
+import { computeRunTokenSummary, formatPercent, formatTokensK } from '../shared/ui-state'
+import { readBoard, readTaskPackets } from './board-store'
+import { readProofLedgerFile } from './proof-ledger'
+import type { ProofLedger } from './proof-ledger'
+import { writeFileAtomic } from './support'
+
+export const REPORT_FILE = 'report.html'
+export const REPORT_MAX_BYTES = 45 * 1024
+
+const ENTITIES: Readonly<Record<string, string>> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+
+/** HTML-entity escaping of `&`, `<`, `>`, `"` and `'`: the only way any value reaches the page. */
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ENTITIES[ch] as string)
+}
+
+export function reportPath(repoRoot: string): string {
+  return join(repoRoot, '.swarm', REPORT_FILE)
+}
+
+const cut = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max - 1)}…`)
+const esc = (value: unknown, max = 200): string => escapeHtml(cut(String(value ?? ''), max))
+
+function table(head: readonly string[], rows: readonly (readonly string[])[], empty: string): string {
+  if (rows.length === 0) return `<p class="muted">${esc(empty)}</p>`
+  return `<table><thead><tr>${head.map(cell => `<th>${esc(cell)}</th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(cell => `<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+}
+
+/** Distinct downstream tasks of each task, through the reverse depends_on edges. */
+export function unlocksOf(packets: readonly Pick<TaskPacket, 'task_id' | 'depends_on'>[]): Map<string, number> {
+  return new Map([...transitiveDependents(packets)].map(([id, set]) => [id, set.size]))
+}
+
+export type ReportLimits = { tasks: number; decisions: number; agents: number }
+const FULL: ReportLimits = { tasks: 60, decisions: 16, agents: 40 }
+const TIGHT: ReportLimits = { tasks: 24, decisions: 6, agents: 12 }
+
+/** The report's HTML for a board (and, when given, its task packets and proof ledger). Pure. */
+export function renderRunReport(board: BoardState, packets: readonly TaskPacket[], ledger: ProofLedger | null, limits: ReportLimits = FULL): string {
+  const m = board.mission
+  const a = board.outcome_anchor
+  const packetOf = new Map(packets.map(packet => [packet.task_id, packet]))
+  const unlocks = unlocksOf(packets)
+  const anchorRows = [
+    ...a.must_be_true.map(item => [esc(item.id), esc(item.assertion, 240)]),
+    ...a.must_not_break.map(item => [esc(item.id), esc(item.invariant, 240)]),
+    ...a.proof_contract.map(item => [esc(item.id), `${esc(item.type)} · <code>${esc(item.cmd, 160)}</code> → ${esc(item.expected, 120)}`]),
+  ]
+  const taskRows = board.waves
+    .flatMap(wave => wave.task_ids.map(id => [wave.wave_number, id] as const))
+    .slice(0, limits.tasks)
+    .map(([wave, id]) => {
+      const task = board.tasks[id]
+      const packet = packetOf.get(id)
+      return [
+        esc(wave),
+        `<code>${esc(id, 64)}</code>`,
+        esc(task?.title ?? '', 90),
+        esc(task?.tier ?? ''),
+        esc(packet === undefined ? '-' : taskModeOf(packet)),
+        esc(packet?.test_seam ?? '-', 160),
+        esc(unlocks.get(id) ?? 0),
+        esc(task?.status ?? '?'),
+      ]
+    })
+  const taskTotal = board.waves.reduce((sum, wave) => sum + wave.task_ids.length, 0)
+  const waveRows = board.waves.map(wave => [esc(wave.wave_number), esc(wave.phase), esc(wave.review_verdict ?? '-'), esc(wave.review_cycles), esc(wave.verify_passed === undefined ? '-' : wave.verify_passed ? 'pass' : 'fail'), `<code>${esc((wave.merged_commit ?? '-').slice(0, 12))}</code>`])
+  const reviews = board.decisions.filter(item => item.by === 'reviewer' || /^(?:RED_ON_BASE|MICRO_MUTATION)\b/.test(item.decision)).slice(-limits.decisions)
+  const dispositions = (ledger?.dispositions ?? []).slice(-limits.decisions).map(item => [esc(`w${item.wave} c${item.cycle}`), esc(item.finding_id), esc(item.action), esc(item.verified ? 'verified' : 'unverified'), `<code>${esc(item.ref, 80)}</code>`, esc(item.summary, 100)])
+  const proofRows = a.proof_contract.map(proof => {
+    const entry = ledger?.entries.find(item => item.proof_id === proof.id)
+    return [
+      esc(proof.id),
+      esc(entry?.status ?? (proof.type === 'manual_check' ? 'MANUAL' : 'NOT RUN')),
+      `<code>${esc(entry === undefined ? '-' : entry.command_sha256.slice(0, 16))}</code>`,
+      `<code>${esc(entry === undefined ? '-' : entry.covered_tree_or_files_hash.slice(0, 24))}</code>`,
+      esc(entry?.last_verified_wave ?? '-'),
+      esc(entry === undefined || entry.exit_code === null ? '-' : entry.exit_code),
+      esc(entry === undefined ? '-' : `${entry.duration_ms} ms`),
+    ]
+  })
+  const ms = ledger?.mutation_summary
+  const waiverRows = (ledger?.waivers ?? []).slice(0, limits.tasks).map(item => [esc(item.scope_id, 64), esc(item.gate), esc(item.reason)])
+  const summary = computeRunTokenSummary(board.agent_ledger, board.deterministic_zero_token_steps)
+  const agentRows = board.agent_ledger.slice(0, limits.agents).map((entry: AgentTokenLedgerEntry) => [
+    `<code>${esc(entry.agent_run_id, 48)}</code>`,
+    esc(entry.tier),
+    esc(entry.lifecycle_status),
+    esc(formatTokensK(entry.fresh_input_tokens)),
+    esc(formatTokensK(entry.cache_read_input_tokens)),
+    esc(formatTokensK(entry.cache_creation_input_tokens)),
+    esc(formatTokensK(entry.output_tokens)),
+    esc(formatTokensK(entry.total_tokens)),
+  ])
+  const more = (shown: number, total: number) => (total > shown ? `<p class="muted">${esc(total - shown)} more not shown.</p>` : '')
+  const css = [
+    'body{font:14px/1.45 system-ui,sans-serif;margin:24px;max-width:1100px;color:#1d1d1f}',
+    'h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:24px 0 8px;border-bottom:1px solid #ddd;padding-bottom:4px}',
+    'table{border-collapse:collapse;width:100%;margin:4px 0}th,td{border:1px solid #ddd;padding:3px 6px;text-align:left;vertical-align:top}',
+    'th{background:#f4f4f5}code{font:12px ui-monospace,monospace}.muted{color:#666}dl{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px}dt{font-weight:600}',
+  ].join('')
+  return [
+    '<!DOCTYPE html>',
+    '<html lang="en"><head><meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">`,
+    `<title>cswarm report · ${esc(m.mission_id, 64)}</title>`,
+    `<style>${css}</style></head><body>`,
+    `<h1>cswarm run report · ${esc(m.mission_id, 64)} · ${esc(board.status)}</h1>`,
+    `<p class="muted">Board updated ${esc(board.updated_at)} · ${esc(board.total_waves)} wave(s) · generated by the supervisor at 0 tokens</p>`,
+    '<h2>Mission &amp; Outcome Anchor</h2>',
+    '<dl>',
+    `<dt>Goal</dt><dd>${esc(m.goal, 400)}</dd>`,
+    `<dt>Outcome</dt><dd>${esc(a.final_outcome_summary, 400)}</dd>`,
+    `<dt>anchor_hash</dt><dd><code>${esc(a.anchor_hash)}</code></dd>`,
+    `<dt>base_commit</dt><dd><code>${esc(board.base_commit)}</code> on <code>${esc(board.base_branch)}</code></dd>`,
+    `<dt>Staging branch</dt><dd><code>${esc(board.staging_branch)}</code></dd>`,
+    ...(board.escalation === undefined ? [] : [`<dt>Escalation</dt><dd>${esc(board.escalation.reason, 600)}</dd>`]),
+    '</dl>',
+    table(['Id', 'Statement'], anchorRows, 'No anchor items.'),
+    '<h2>Waves &amp; Tasks</h2>',
+    table(['Wave', 'Phase', 'Review', 'Cycles', 'Proofs', 'Merged'], waveRows, 'No wave was planned.'),
+    table(['Wave', 'Task', 'Title', 'Tier', 'task_mode', 'test_seam', 'unlocks', 'Status'], taskRows, 'No task was planned.'),
+    more(taskRows.length, taskTotal),
+    '<h2>Dual-Axis Review &amp; Dispositions</h2>',
+    reviews.length === 0 ? '<p class="muted">No review or proof-gate decision was recorded.</p>' : `<ul>${reviews.map(item => `<li><code>${esc(item.at)}</code> ${esc(item.by)}: ${esc(item.decision, 600)}</li>`).join('')}</ul>`,
+    table(['Cycle', 'Finding', 'Action', 'Citation', 'Ref', 'Summary'], dispositions, 'No fix disposition was recorded.'),
+    '<h2>Proof Ledger</h2>',
+    table(['Proof', 'Status', 'command sha256', 'Covered hash', 'Wave', 'Exit', 'Duration'], proofRows, 'No PR-* proof.'),
+    `<p>Red-on-base verified: <b>${esc(ms?.red_on_base_verified ?? 0)}</b> · micro-mutation: <b>${esc(ms?.mutants_killed ?? 0)}</b> killed of <b>${esc(ms?.mutants_tested ?? 0)}</b> tested over <b>${esc(ms?.tasks_checked ?? 0)}</b> task(s) · cached proof reuse: <b>${esc(ledger?.cached_reuse_count ?? 0)}</b></p>`,
+    table(['Scope', 'Gate', 'Waiver reason'], waiverRows, 'No waiver: every gate ran.'),
+    '<h2>Whole-Run Token &amp; Cache Ledger</h2>',
+    `<p>Total <b>${esc(formatTokensK(summary.grandTotal))}</b> over ${esc(summary.agents)} agent run(s) · in ${esc(formatTokensK(summary.freshInput))} · hit ${esc(formatTokensK(summary.cacheRead))} · write ${esc(formatTokensK(summary.cacheWrite))} · out ${esc(formatTokensK(summary.output))} · Warm % <b>${esc(formatPercent(summary.warmReuseRatio * 100))}</b> · Net % <b>${esc(formatPercent(summary.netCacheRatio * 100))}</b> · zero-token steps ${esc(summary.deterministicSteps)}</p>`,
+    table(['Agent', 'Tier', 'Lifecycle', 'In', 'Hit', 'Write', 'Out', 'Total'], agentRows, 'No agent ran.'),
+    more(agentRows.length, board.agent_ledger.length),
+    '</body></html>',
+    '',
+  ].join('\n')
+}
+
+/** The report under REPORT_MAX_BYTES: full row caps, then tighter ones; the last resort cuts the page and closes it. */
+export function fitRunReport(board: BoardState, packets: readonly TaskPacket[], ledger: ProofLedger | null): string {
+  for (const limits of [FULL, TIGHT, { tasks: 8, decisions: 2, agents: 4 }]) {
+    const html = renderRunReport(board, packets, ledger, limits)
+    if (Buffer.byteLength(html, 'utf8') < REPORT_MAX_BYTES) return html
+  }
+  const html = renderRunReport(board, packets, ledger, { tasks: 0, decisions: 0, agents: 0 })
+  const tail = '\n<p class="muted">Report truncated at 45 KB.</p></body></html>\n'
+  if (Buffer.byteLength(html, 'utf8') < REPORT_MAX_BYTES) return html
+  const body = Buffer.from(html, 'utf8').subarray(0, REPORT_MAX_BYTES - 1024).toString('utf8').replace(/<[^>]*$/, '').replace(/&[a-z#0-9]*$/i, '')
+  return `${body}${tail}`
+}
+
+/** Renders the board on disk into `.swarm/report.html` (0600), tightening the row caps if needed to stay under 45 KB. */
+export function writeRunReport(repoRoot: string): { path: string; bytes: number } {
+  const board = readBoard(repoRoot)
+  let packets: TaskPacket[] = []
+  try {
+    packets = readTaskPackets(repoRoot).packets
+  } catch {
+    packets = []
+  }
+  const html = fitRunReport(board, packets, readProofLedgerFile(repoRoot, board.mission.mission_id, board.outcome_anchor.anchor_hash))
+  const path = reportPath(repoRoot)
+  writeFileAtomic(path, html, 0o600)
+  return { path, bytes: Buffer.byteLength(html, 'utf8') }
+}

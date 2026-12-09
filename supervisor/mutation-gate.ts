@@ -1,0 +1,500 @@
+// Zero-trust proof gates after a worker's verify passes (0 model tokens):
+//
+// 1. Red-on-base (bugfix tasks): the worker's changed or added test files are overlaid on a
+//    throwaway detached checkout of the staging HEAD it forked from (`.swarm/wt/_redcheck-<id>`),
+//    with every production file left as it was, and verify_cmd runs there. A regression test that
+//    already passes without the fix proves nothing: BUGFIX_TEST_PASSED_ON_BASE. A bugfix with no
+//    test file at all is BUGFIX_MISSING_REGRESSION_TEST.
+// 2. A bounded single-site micro-mutator (feature and bugfix tasks): up to 4 one-token mutants of
+//    the worker's own added lines (equality, boundary, boolean literal, logical connective), run
+//    one at a time under a 10 s wall budget. The first mutant verify_cmd kills ends the check;
+//    when at least 2 completed and none was killed, the tests are too weak to pin the change:
+//    WEAK_TESTS_SURVIVED_ALL_MUTANTS. Every mutated file gets its exact original bytes back, and the
+//    SHA-256 of what is on disk is checked against the snapshot (MUTATION_RESTORE_FAILED).
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+import { normalizeRepoPath } from '../shared/canonical'
+import type { AddedLine } from './anti-slack'
+import { isTestFilePath } from './anti-slack'
+import { runDeterministicCommand, toolchainBinDirs } from './deterministic-runner'
+import type { DeterministicRunResult } from './deterministic-runner'
+import { CswarmError, git, sha256Hex } from './support'
+import { createRedCheckWorktree, redCheckWorktreePath, removeRedCheckWorktree } from './worktree-manager'
+
+/** The red-on-base run gets at most this long (or the verify timeout, if shorter). */
+export const REDCHECK_TIMEOUT_MS = 15_000
+/** A baseline verify slower than this skips the micro-mutator (slow integration suites never stall a wave). */
+export const MUTATION_SLOW_VERIFY_MS = 5_000
+/** Hard wall budget of all mutants of one task together. */
+export const MUTATION_TOTAL_BUDGET_MS = 10_000
+export const MUTATION_MAX_MUTANTS = 4
+export const MUTANT_TIMEOUT_MIN_MS = 1_500
+export const MUTANT_TIMEOUT_MAX_MS = 8_000
+
+export type MutationOperator = 'equality' | 'boundary' | 'boolean' | 'logical'
+export const MUTATION_OPERATOR_ORDER: readonly MutationOperator[] = ['equality', 'boundary', 'boolean', 'logical']
+
+// ---------------------------------------------------------------------------------------------
+// Changed files
+
+export type ChangedTarget = { path: string; added: boolean }
+
+/** Edit targets whose bytes in the worktree differ from `base` (or that `base` lacks). Deletions are left out. */
+export function changedEditTargets(worktree: string, base: string, targets: readonly string[]): ChangedTarget[] {
+  const out: ChangedTarget[] = []
+  const seen = new Set<string>()
+  for (const spec of targets) {
+    const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
+    if (!parsed.ok || seen.has(parsed.filePath)) continue
+    seen.add(parsed.filePath)
+    const abs = join(worktree, ...parsed.filePath.split('/'))
+    if (!existsSync(abs)) continue
+    const before = git(worktree, ['cat-file', 'blob', `${base}:${parsed.filePath}`])
+    if (before.status !== 0) {
+      out.push({ path: parsed.filePath, added: true })
+      continue
+    }
+    if (!before.stdout.equals(readFileSync(abs))) out.push({ path: parsed.filePath, added: false })
+  }
+  return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+}
+
+export function testFilesOf(changed: readonly ChangedTarget[]): string[] {
+  return changed.filter(item => isTestFilePath(item.path)).map(item => item.path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Red-on-base
+
+export type RedCheckResult = {
+  /** verify_cmd's exit on the base with only the test files overlaid (null: it never ran). */
+  exitCode: number | null
+  timedOut: boolean
+  aborted: boolean
+  durationMs: number
+  /** The test passed without the production fix. */
+  passedOnBase: boolean
+  logPath: string
+  overlaid: string[]
+  /** `_redcheck-<worker_id>` was removed afterwards. */
+  cleanedUp: boolean
+}
+
+/**
+ * Runs `verifyCmd` on `.swarm/wt/_redcheck-<workerId>` (detached at `base`) with ONLY `testFiles`
+ * copied in from the worker's worktree. The checkout is removed in `finally`, whatever happened.
+ */
+export async function runRedOnBaseCheck(input: {
+  repoRoot: string
+  workerId: string
+  base: string
+  worktree: string
+  testFiles: readonly string[]
+  verifyCmd: string
+  logPath: string
+  verifyTimeoutMs?: number
+  signal?: AbortSignal
+  onZeroTokenStep?: () => Promise<void> | void
+}): Promise<RedCheckResult> {
+  const path = redCheckWorktreePath(input.repoRoot, input.workerId)
+  let run: DeterministicRunResult | undefined
+  let cleanedUp = false
+  try {
+    createRedCheckWorktree(input.repoRoot, input.workerId, input.base)
+    for (const file of input.testFiles) {
+      const from = join(input.worktree, ...file.split('/'))
+      const to = join(path, ...file.split('/'))
+      mkdirSync(dirname(to), { recursive: true })
+      writeFileSync(to, readFileSync(from))
+    }
+    run = await runDeterministicCommand({
+      cmd: input.verifyCmd,
+      cwd: path,
+      logPath: input.logPath,
+      timeoutMs: Math.min(input.verifyTimeoutMs ?? REDCHECK_TIMEOUT_MS, REDCHECK_TIMEOUT_MS),
+      env: GATE_ENV(),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      prependPath: toolchainBinDirs(path, input.repoRoot),
+      ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
+    })
+  } finally {
+    // Also when createRedCheckWorktree threw after `git worktree add`: removal is a no-op otherwise.
+    removeRedCheckWorktree(input.repoRoot, input.workerId)
+    cleanedUp = !existsSync(path)
+  }
+  return {
+    exitCode: run.exitCode,
+    timedOut: run.timedOut,
+    aborted: run.aborted,
+    durationMs: run.durationMs,
+    passedOnBase: run.exitCode === 0 && !run.timedOut && !run.aborted,
+    logPath: input.logPath,
+    overlaid: [...input.testFiles],
+    cleanedUp,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mutation sites
+
+/**
+ * The gate runs' environment: no bytecode cache is read or written. CPython trusts a `.pyc` whose
+ * source has the same whole-second mtime and size, so a mutant written within a second of the
+ * baseline run (or of a same-length mutant) would otherwise run stale bytecode. A fresh, never
+ * created PYTHONPYCACHEPREFIX hides every existing `__pycache__`; PYTHONDONTWRITEBYTECODE keeps it empty.
+ */
+const GATE_ENV = (): NodeJS.ProcessEnv => ({ ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONPYCACHEPREFIX: join(tmpdir(), `cswarm-nopyc-${randomBytes(8).toString('hex')}`) })
+
+export type MutationSite = {
+  file: string
+  line: number
+  /** Index of `from` in the line's text. */
+  col: number
+  from: string
+  to: string
+  operator: MutationOperator
+  /** The line as the diff showed it: a mutant is applied only when the file still holds it. */
+  lineText: string
+}
+
+const extOf = (file: string): string => {
+  const base = file.split('/').pop() ?? ''
+  const dot = base.lastIndexOf('.')
+  return dot <= 0 ? '' : base.slice(dot + 1).toLowerCase()
+}
+
+const HASH_COMMENT_LANGS = new Set(['py', 'php', 'rb', 'sh', 'bash', 'pl', 'r', 'yaml', 'yml', 'toml'])
+const LOOSE_EQUALITY_LANGS = new Set(['go', 'php', 'py'])
+const STRICT_EQUALITY_LANGS = new Set(['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'php'])
+
+/**
+ * The line with string-literal contents and trailing comments blanked (same length, so indices
+ * still point into the original). Undefined for a line that is all comment.
+ */
+export function maskCode(text: string, lang: string): string | undefined {
+  const out = text.split('')
+  let quote: string | null = null
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] as string
+    if (quote !== null) {
+      if (ch === '\\') {
+        out[i] = ' '
+        if (i + 1 < text.length) out[i + 1] = ' '
+        i++
+        continue
+      }
+      if (ch === quote) quote = null
+      else out[i] = ' '
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch
+      continue
+    }
+    const rest = text.slice(i)
+    if (rest.startsWith('//') || rest.startsWith('/*') || (HASH_COMMENT_LANGS.has(lang) && ch === '#')) {
+      for (let j = i; j < text.length; j++) out[j] = ' '
+      break
+    }
+  }
+  const masked = out.join('')
+  return masked.trim() === '' ? undefined : masked
+}
+
+/** Lines that never get a mutant: comments, logging, imports and type-only declarations. */
+const SKIP_LINE: readonly RegExp[] = [
+  /^\s*(?:\/\/|\/\*|\*|#|--|<!--)/,
+  /\b(?:console\.\w+|logger\.\w+|log\.\w+|Log\.\w+|fmt\.(?:Print|Fprint|Sprint)\w*|print\s*\(|println!?\s*\(|printf\s*\(|echo\b|error_log|var_dump|logging\.\w+)/,
+  /^\s*(?:export\s+)?(?:declare\s+)?(?:type|interface)\s+\w/,
+  /^\s*(?:import|from|use|require|package|namespace)\b/,
+  /^\s*(?:export\s+)?(?:abstract\s+)?(?:function|func|def)\b[^{]*;\s*$/,
+]
+
+type Pattern = { operator: MutationOperator; re: RegExp; flip: (from: string) => string; langs?: ReadonlySet<string> }
+
+const PATTERNS: readonly Pattern[] = [
+  { operator: 'equality', re: /===|!==/g, flip: from => (from === '===' ? '!==' : '==='), langs: STRICT_EQUALITY_LANGS },
+  { operator: 'equality', re: /(?<![=!<>])(?:==|!=)(?!=)/g, flip: from => (from === '==' ? '!=' : '=='), langs: LOOSE_EQUALITY_LANGS },
+  { operator: 'boundary', re: /(?<![<>=!-])>=(?!=)|(?<![<=!])<=(?![=>])/g, flip: from => (from === '>=' ? '>' : '<') },
+  { operator: 'boundary', re: /(?<=\s)[<>](?=\s)/g, flip: from => `${from}=` },
+  { operator: 'boolean', re: /(?<=\breturn\s+)(?:true|false|True|False)\b/g, flip: from => ({ true: 'false', false: 'true', True: 'False', False: 'True' })[from] as string },
+  { operator: 'logical', re: /&&|\|\|/g, flip: from => (from === '&&' ? '||' : '&&') },
+]
+
+/** Source languages the mutator touches. Markdown, YAML, CSS, HTML, JSON and the like never get a mutant. */
+export const MUTABLE_CODE_EXTS: ReadonlySet<string> = new Set(['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'py', 'go', 'php', 'rb', 'java', 'kt', 'kts', 'cs', 'rs', 'swift', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'scala', 'dart'])
+const C_COMMENT_LANGS = new Set(['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'go', 'php', 'java', 'kt', 'kts', 'cs', 'rs', 'swift', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'scala', 'dart'])
+const BACKTICK_STRING_LANGS = new Set(['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'go'])
+const TEXT_BLOCK_LANGS = new Set(['java', 'kt', 'kts', 'swift', 'scala', 'dart', 'cs'])
+/** Quote characters whose ordinary strings may span lines. */
+const MULTILINE_QUOTES: Readonly<Record<string, string>> = { php: `'"`, rb: `'"`, rs: '"', dart: '' }
+
+type LexState = { kind: 'line' } | { kind: 'block' } | { kind: 'str'; close: string; multi: boolean; raw: boolean } | null
+
+/**
+ * The 1-based lines of a whole source file that start inside, or run into, a multi-line string or
+ * block comment (template literals, docstrings, text blocks, Go raw strings, `/* ... *\/`). maskCode
+ * sees one line at a time and cannot tell; these lines never get a mutant.
+ */
+export function opaqueLines(text: string, lang: string): Set<number> {
+  const out = new Set<number>()
+  const slashes = C_COMMENT_LANGS.has(lang)
+  const hash = HASH_COMMENT_LANGS.has(lang)
+  const multiQuotes = MULTILINE_QUOTES[lang] ?? ''
+  let state: LexState = null
+  let line = 1
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] as string
+    if (ch === '\n') {
+      if (state?.kind === 'line' || (state?.kind === 'str' && !state.multi)) state = null
+      if (state !== null) out.add(line).add(line + 1)
+      line++
+      continue
+    }
+    if (state?.kind === 'line') continue
+    if (state?.kind === 'block') {
+      if (text.startsWith('*/', i)) {
+        state = null
+        i++
+      }
+      continue
+    }
+    if (state?.kind === 'str') {
+      if (ch === '\\' && !state.raw) i++
+      else if (text.startsWith(state.close, i)) {
+        i += state.close.length - 1
+        state = null
+      }
+      continue
+    }
+    if (slashes && text.startsWith('//', i)) state = { kind: 'line' }
+    else if (slashes && text.startsWith('/*', i)) {
+      state = { kind: 'block' }
+      i++
+    } else if (hash && ch === '#') state = { kind: 'line' }
+    else if ((lang === 'py' && (text.startsWith('"""', i) || text.startsWith("'''", i))) || (TEXT_BLOCK_LANGS.has(lang) && text.startsWith('"""', i))) {
+      state = { kind: 'str', close: text.slice(i, i + 3), multi: true, raw: false }
+      i += 2
+    } else if (ch === '`' && BACKTICK_STRING_LANGS.has(lang)) state = { kind: 'str', close: '`', multi: true, raw: lang === 'go' }
+    else if (ch === '"' || ch === "'") state = { kind: 'str', close: ch, multi: multiQuotes.includes(ch), raw: false }
+  }
+  return out
+}
+
+/** opaqueLines for each file as it is in `worktree` now (a file that cannot be read is all opaque). */
+export function opaqueLinesOf(worktree: string, files: readonly string[]): Map<string, ReadonlySet<number> | 'all'> {
+  const out = new Map<string, ReadonlySet<number> | 'all'>()
+  for (const file of new Set(files)) {
+    try {
+      out.set(file, opaqueLines(readFileSync(join(worktree, ...file.split('/')), 'utf8'), extOf(file)))
+    } catch {
+      out.set(file, 'all')
+    }
+  }
+  return out
+}
+
+/**
+ * Every single-token mutation site in the added lines: code files only (MUTABLE_CODE_EXTS), never a
+ * line `opaque` marks (inside a multi-line string or comment), and only the code part of each line.
+ */
+export function findMutationSites(lines: readonly AddedLine[], opaque: ReadonlyMap<string, ReadonlySet<number> | 'all'> = new Map()): MutationSite[] {
+  const sites: MutationSite[] = []
+  for (const line of lines) {
+    if (SKIP_LINE.some(pattern => pattern.test(line.text))) continue
+    const lang = extOf(line.file)
+    if (!MUTABLE_CODE_EXTS.has(lang)) continue
+    const hidden = opaque.get(line.file)
+    if (hidden === 'all' || hidden?.has(line.line) === true) continue
+    const masked = maskCode(line.text, lang)
+    if (masked === undefined) continue
+    const taken = new Set<number>()
+    for (const pattern of PATTERNS) {
+      if (pattern.langs !== undefined && !pattern.langs.has(lang)) continue
+      for (const hit of masked.matchAll(pattern.re)) {
+        const col = hit.index ?? 0
+        if (taken.has(col)) continue
+        taken.add(col)
+        sites.push({ file: line.file, line: line.line, col, from: hit[0], to: pattern.flip(hit[0]), operator: pattern.operator, lineText: line.text })
+      }
+    }
+  }
+  return sites.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.col - b.col))
+}
+
+/** Up to `max` sites, one operator family at a time (equality, boundary, boolean, logical), in file order. */
+export function selectMutants(sites: readonly MutationSite[], max = MUTATION_MAX_MUTANTS): MutationSite[] {
+  const queues = MUTATION_OPERATOR_ORDER.map(operator => sites.filter(site => site.operator === operator))
+  const out: MutationSite[] = []
+  for (let round = 0; out.length < max && queues.some(queue => queue.length > round); round++) {
+    for (const queue of queues) {
+      const site = queue[round]
+      if (site !== undefined && out.length < max) out.push(site)
+    }
+  }
+  return out
+}
+
+export function mutantTimeoutMs(verifyDurationMs: number): number {
+  return Math.min(MUTANT_TIMEOUT_MAX_MS, Math.max(MUTANT_TIMEOUT_MIN_MS, verifyDurationMs * 3 + 1_000))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running mutants
+
+/**
+ * Writes the one-token mutant of `site` into `<worktree>/<file>`, runs `fn`, then restores the
+ * exact original bytes and checks their SHA-256 against the snapshot taken before mutating.
+ * Undefined (nothing written) when the file no longer holds the line the diff showed.
+ */
+export type MutantIo = { read: (path: string) => Buffer; write: (path: string, data: string | Uint8Array) => void }
+const FS_IO: MutantIo = { read: path => readFileSync(path), write: (path, data) => writeFileSync(path, data) }
+
+export async function withMutant<T>(worktree: string, site: MutationSite, fn: () => Promise<T>, io: MutantIo = FS_IO): Promise<T | undefined> {
+  const abs = join(worktree, ...site.file.split('/'))
+  const original = io.read(abs)
+  const before = sha256Hex(original)
+  const lines = original.toString('utf8').split('\n')
+  const index = site.line - 1
+  if (lines[index] !== site.lineText || lines[index].slice(site.col, site.col + site.from.length) !== site.from) return undefined
+  lines[index] = `${site.lineText.slice(0, site.col)}${site.to}${site.lineText.slice(site.col + site.from.length)}`
+  io.write(abs, lines.join('\n'))
+  try {
+    return await fn()
+  } finally {
+    io.write(abs, original)
+    const after = sha256Hex(io.read(abs))
+    if (after !== before) throw new CswarmError('MUTATION_RESTORE_FAILED', `${site.file} did not get its original bytes back after a mutant (sha256 ${after} != ${before})`)
+  }
+}
+
+export type MutantRecord = { site: string; operator: MutationOperator; exitCode: number; timedOut: boolean; killed: boolean; durationMs: number }
+
+export type MutationReport = {
+  candidates: number
+  tested: number
+  killed: number
+  timedOut: number
+  survivors: string[]
+  mutants: MutantRecord[]
+  /** Stopped at the first killed mutant. */
+  earlyExit: boolean
+  /** The wall budget ran out before every selected mutant ran. */
+  budgetExhausted: boolean
+  /** >= 2 mutants completed (no timeout) and none was killed. */
+  weak: boolean
+  /** Edit targets a mutant run changed (beyond the mutated token), put back to their verified bytes. */
+  restored: string[]
+}
+
+export const siteLabel = (site: MutationSite): string => `${site.file}:${site.line} ${site.from}->${site.to}`
+
+/**
+ * Tests the selected mutants one at a time. With fewer than 2 candidate sites the result is
+ * informational only (never weak). `now` is injectable for specs.
+ */
+export async function runMicroMutation(input: {
+  repoRoot: string
+  worktree: string
+  sites: readonly MutationSite[]
+  verifyCmd: string
+  baselineMs: number
+  logPathOf: (n: number) => string
+  signal?: AbortSignal
+  now?: () => number
+  onZeroTokenStep?: () => Promise<void> | void
+  /** Files snapshotted before the first mutant and put back byte for byte after the last (the edit targets). */
+  restoreTargets?: readonly string[]
+}): Promise<MutationReport> {
+  const snapshot = snapshotFiles(input.worktree, input.restoreTargets ?? [])
+  const report: MutationReport = { candidates: input.sites.length, tested: 0, killed: 0, timedOut: 0, survivors: [], mutants: [], earlyExit: false, budgetExhausted: false, weak: false, restored: [] }
+  try {
+    await mutate(input, report)
+  } finally {
+    report.restored = restoreFiles(input.worktree, snapshot)
+  }
+  report.weak = input.sites.length >= 2 && report.tested - report.timedOut >= 2 && report.killed === 0
+  return report
+}
+
+type MutateInput = Parameters<typeof runMicroMutation>[0]
+
+async function mutate(input: MutateInput, report: MutationReport): Promise<void> {
+  const now = input.now ?? (() => Date.now())
+  const chosen = selectMutants(input.sites)
+  const started = now()
+  const perMutant = mutantTimeoutMs(input.baselineMs)
+  for (const [n, site] of chosen.entries()) {
+    if (input.signal?.aborted === true) break
+    const remaining = MUTATION_TOTAL_BUDGET_MS - (now() - started)
+    if (remaining < MUTANT_TIMEOUT_MIN_MS) {
+      report.budgetExhausted = true
+      break
+    }
+    const run = await withMutant(input.worktree, site, () =>
+      runDeterministicCommand({
+        cmd: input.verifyCmd,
+        cwd: input.worktree,
+        logPath: input.logPathOf(n + 1),
+        timeoutMs: Math.min(perMutant, remaining),
+        env: GATE_ENV(),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        prependPath: toolchainBinDirs(input.worktree, input.repoRoot),
+        ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
+      }),
+    )
+    if (run === undefined) continue
+    if (run.aborted) break
+    report.tested += 1
+    const killed = run.exitCode !== 0 && !run.timedOut
+    report.mutants.push({ site: siteLabel(site), operator: site.operator, exitCode: run.exitCode, timedOut: run.timedOut, killed, durationMs: run.durationMs })
+    if (run.timedOut) {
+      report.timedOut += 1
+      continue
+    }
+    if (killed) {
+      report.killed += 1
+      report.earlyExit = n + 1 < chosen.length
+      break
+    }
+    report.survivors.push(siteLabel(site))
+  }
+}
+
+/** Each file's bytes now (null: absent), keyed by its repo path. */
+export function snapshotFiles(root: string, files: readonly string[]): Map<string, Buffer | null> {
+  const out = new Map<string, Buffer | null>()
+  for (const file of new Set(files)) {
+    try {
+      out.set(file, readFileSync(join(root, ...file.split('/'))))
+    } catch {
+      out.set(file, null)
+    }
+  }
+  return out
+}
+
+/** Puts every snapshotted file back (an absent one is deleted again); returns the paths that had changed. */
+export function restoreFiles(root: string, snapshot: ReadonlyMap<string, Buffer | null>): string[] {
+  const changed: string[] = []
+  for (const [file, bytes] of snapshot) {
+    const abs = join(root, ...file.split('/'))
+    let now: Buffer | null = null
+    try {
+      now = readFileSync(abs)
+    } catch {
+      now = null
+    }
+    if (bytes === null ? now === null : now !== null && now.equals(bytes)) continue
+    changed.push(file)
+    if (bytes === null) rmSync(abs, { force: true })
+    else {
+      mkdirSync(dirname(abs), { recursive: true })
+      writeFileSync(abs, bytes)
+    }
+  }
+  return changed.sort()
+}
