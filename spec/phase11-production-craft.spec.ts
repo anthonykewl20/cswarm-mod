@@ -53,7 +53,7 @@ import { ReadLedger, SdkAgentTransport, alreadyInContextNotice, checkDependencyW
 import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
 import { DEPS_EXCLUDE_MARKER, abortAndCleanupWorker, createWorkerWorktree, initStagingWorktree, linkWorktreeDependencies, teardownStagingWorktree, unlinkWorktreeDependencies } from '../supervisor/worktree-manager'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, reviewPacket, runMission } from './engine-fixtures'
-import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
+import { cleanupTemp, forbidNetwork, stripClock, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(() => forbidNetwork())
@@ -177,7 +177,7 @@ function fakeSdk(script: (call: (name: string, args: Record<string, unknown>) =>
       await iterator.next()
       const call = async (name: string, input: Record<string, unknown>) => {
         const tool = tools.find(item => item.name === name) as FakeTool
-        return (await tool.handler(input, {})).content.map(part => part.text).join('')
+        return stripClock((await tool.handler(input, {})).content.map(part => part.text).join(''))
       }
       await script(call)
       yield { type: 'result', subtype: 'success', is_error: false, result: '{"status":"DONE","files_changed":["src/a.ts"],"verify":{"cmd":"x","exit_code":0,"passed":true,"summary":"ok"},"notes":"n"}', modelUsage: {} }

@@ -11,11 +11,22 @@
 // tree for build proofs (`tree:<id>`). A row whose covered digest changed is STALE; on a non-final
 // wave a VERIFIED row whose command and covered digest are unchanged is reused, not re-run. Before
 // DONE every automated PR-* must be VERIFIED against the final staging digests.
-import { chmodSync, existsSync, readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+//
+// v0.1.14 epistemic tiers: every row says how much its pass proves (assurance_level): exhaustive
+// (a property receipt that visited every reachable state), bounded (a truncated state search, or a
+// sampled test that also went red on base or killed a mutant), sampled (a test or check command:
+// silent outside the cases it ran), waived, or unverified (the brief said "no verification"). Task
+// checks record which changed files each passing worker verify covered, and waivers name the exact
+// files they excuse (excused_files), so the DONE gate can name any changed non-test file that no
+// check and no waiver accounts for (UNCOVERED_CODE_NO_RULE). v0.1.13 ledgers still parse.
+import { chmodSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { join, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
-import type { MissionPacket, ProofContract } from '../shared/schemas'
+import { ASSURANCE_LEVELS, VERIFICATION_MODES } from '../shared/schemas'
+import type { AssuranceLevel, MissionPacket, ProofContract, VerificationMode } from '../shared/schemas'
+import { isTestFilePath } from './anti-slack'
+import { parsePropertyReceipts } from './property-checker'
 import { ensureSwarmRoot, errnoOf, git, sha256Hex, writeFileAtomic } from './support'
 
 export const PROOF_LEDGER_FILE = 'proof-ledger.json'
@@ -33,12 +44,27 @@ export type ProofLedgerEntry = {
   exit_code: number | null
   duration_ms: number
   log_path: string
+  /** v0.1.14: how much the pass proves (absent on v0.1.13 rows). */
+  assurance_level?: AssuranceLevel
+  /** v0.1.14: a property receipt's liveness verdict. */
+  liveness_verdict?: LivenessVerdict
+  /** v0.1.14: repo files a property receipt bound to (its real target exports). */
+  target_files?: string[]
 }
 
-export type ProofGate = 'vacuous_test' | 'red_on_base' | 'micro_mutation'
-export const PROOF_GATES: readonly ProofGate[] = ['vacuous_test', 'red_on_base', 'micro_mutation']
+export type LivenessVerdict = 'proved' | 'violated' | 'undecided_on_bounded' | 'none'
+export const LIVENESS_VERDICTS: readonly LivenessVerdict[] = ['proved', 'violated', 'undecided_on_bounded', 'none']
 
-export type ProofWaiver = { scope_id: string; gate: ProofGate; reason: string }
+export type ProofGate = 'vacuous_test' | 'red_on_base' | 'micro_mutation' | 'layout_or_copy' | 'wiring'
+export const PROOF_GATES: readonly ProofGate[] = ['vacuous_test', 'red_on_base', 'micro_mutation', 'layout_or_copy', 'wiring']
+
+/** `excused_files` (v0.1.14): the exact repo paths a waiver excuses from the coverage gate. */
+export type ProofWaiver = { scope_id: string; gate: ProofGate; reason: string; excused_files?: string[] }
+
+/** A passing worker verify (v0.1.14): the changed non-test files it covered, at what tier. */
+export type TaskCheck = { task_id: string; assurance_level: 'exhaustive' | 'bounded' | 'sampled'; files: string[]; red_on_base: boolean; mutants_killed: number }
+export const TASK_CHECKS_MAX = 200
+export const EXCUSED_FILES_MAX = 50
 
 export type MutationSummary = { tasks_checked: number; mutants_tested: number; mutants_killed: number; red_on_base_verified: number }
 
@@ -55,6 +81,14 @@ export type ProofLedger = {
   cached_reuse_count: number
   /** Fixer dispositions of the run's review cycles, for the report. */
   dispositions: FixDispositionRecord[]
+  /** v0.1.14: 'disabled' when the brief said "no verification". */
+  verification_mode?: VerificationMode
+  /** v0.1.14: 'NOTHING_WAS_VERIFIED' on a run with verification disabled. */
+  summary_verdict?: 'NOTHING_WAS_VERIFIED'
+  /** v0.1.14: passing worker verifies and the files they cover (absent on v0.1.13 ledgers: no coverage gate). */
+  task_checks?: TaskCheck[]
+  /** v0.1.14: the last coverage gate: changed non-test files checked, and any left uncovered. */
+  coverage?: { checked_files: number; uncovered: string[] }
 }
 
 export const WAIVERS_MAX = 200
@@ -74,6 +108,7 @@ export function emptyProofLedger(missionId: string, anchorHash: string): ProofLe
     waivers: [],
     cached_reuse_count: 0,
     dispositions: [],
+    task_checks: [],
   }
 }
 
@@ -86,6 +121,8 @@ const HEX64 = /^[0-9a-f]{64}$/
 const COVERED = /^(?:files:[0-9a-f]{64}|tree:[0-9a-f]{40,64})$/
 const SCOPE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const REASON = /^[a-z0-9_]{1,48}$/
+const REPO_FILE = (value: unknown): boolean => typeof value === 'string' && value.length > 0 && value.length <= 300 && !/[\x00-\x1f\x7f<>\\]/.test(value) && !value.startsWith('/') && !value.split('/').some(part => part === '' || part === '.' || part === '..')
+const fileList = (value: unknown, max: number): boolean => Array.isArray(value) && value.length <= max && value.every(REPO_FILE)
 const isInt = (value: unknown, min = 0): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= min
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const oneLine = (value: unknown, max: number): value is string => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f<>]/.test(value)
@@ -110,6 +147,9 @@ export function proofLedgerErrors(value: unknown): string[] {
       if (entry.exit_code !== null && !isInt(entry.exit_code)) errors.push(`${at}.exit_code: an integer or null`)
       if (!isInt(entry.duration_ms)) errors.push(`${at}.duration_ms: an integer >= 0`)
       if (!oneLine(entry.log_path, 300) || !entry.log_path.startsWith('.swarm/')) errors.push(`${at}.log_path: a .swarm/ path`)
+      if (entry.assurance_level !== undefined && !ASSURANCE_LEVELS.includes(entry.assurance_level as AssuranceLevel)) errors.push(`${at}.assurance_level: one of ${ASSURANCE_LEVELS.join(', ')}`)
+      if (entry.liveness_verdict !== undefined && !LIVENESS_VERDICTS.includes(entry.liveness_verdict as LivenessVerdict)) errors.push(`${at}.liveness_verdict: one of ${LIVENESS_VERDICTS.join(', ')}`)
+      if (entry.target_files !== undefined && !fileList(entry.target_files, EXCUSED_FILES_MAX)) errors.push(`${at}.target_files: at most ${EXCUSED_FILES_MAX} repo paths`)
     })
   const summary = value.mutation_summary
   if (!isObject(summary) || !['tasks_checked', 'mutants_tested', 'mutants_killed', 'red_on_base_verified'].every(key => isInt(summary[key]))) errors.push('mutation_summary: four integers >= 0')
@@ -118,8 +158,33 @@ export function proofLedgerErrors(value: unknown): string[] {
     value.waivers.forEach((waiver, index) => {
       if (!isObject(waiver) || typeof waiver.scope_id !== 'string' || !SCOPE_ID.test(waiver.scope_id) || !PROOF_GATES.includes(waiver.gate as ProofGate) || typeof waiver.reason !== 'string' || !REASON.test(waiver.reason)) {
         errors.push(`waivers[${index}]: { scope_id, gate, reason }`)
+      } else if (waiver.excused_files !== undefined && !fileList(waiver.excused_files, EXCUSED_FILES_MAX)) {
+        errors.push(`waivers[${index}].excused_files: at most ${EXCUSED_FILES_MAX} repo paths`)
       }
     })
+  if (value.verification_mode !== undefined && !VERIFICATION_MODES.includes(value.verification_mode as VerificationMode)) errors.push('verification_mode: standard or disabled')
+  if (value.summary_verdict !== undefined && value.summary_verdict !== 'NOTHING_WAS_VERIFIED') errors.push('summary_verdict: NOTHING_WAS_VERIFIED')
+  if (value.task_checks !== undefined) {
+    if (!Array.isArray(value.task_checks) || value.task_checks.length > TASK_CHECKS_MAX) errors.push(`task_checks: an array of at most ${TASK_CHECKS_MAX}`)
+    else
+      value.task_checks.forEach((item, index) => {
+        if (
+          !isObject(item) ||
+          typeof item.task_id !== 'string' ||
+          !SCOPE_ID.test(item.task_id) ||
+          !['exhaustive', 'bounded', 'sampled'].includes(item.assurance_level as string) ||
+          !fileList(item.files, EXCUSED_FILES_MAX) ||
+          typeof item.red_on_base !== 'boolean' ||
+          !isInt(item.mutants_killed)
+        ) {
+          errors.push(`task_checks[${index}]: { task_id, assurance_level, files, red_on_base, mutants_killed }`)
+        }
+      })
+  }
+  if (value.coverage !== undefined) {
+    const coverage = value.coverage
+    if (!isObject(coverage) || !isInt(coverage.checked_files) || !fileList(coverage.uncovered, EXCUSED_FILES_MAX)) errors.push('coverage: { checked_files, uncovered }')
+  }
   if (!isInt(value.cached_reuse_count)) errors.push('cached_reuse_count: an integer >= 0')
   if (!Array.isArray(value.dispositions) || value.dispositions.length > DISPOSITIONS_MAX) errors.push(`dispositions: an array of at most ${DISPOSITIONS_MAX}`)
   else
@@ -178,7 +243,15 @@ export function loadProofLedger(repoRoot: string, missionId: string, anchorHash:
 export function readProofLedgerFile(repoRoot: string, missionId: string, anchorHash: string): ProofLedger | null {
   if (!existsSync(proofLedgerPath(repoRoot))) return null
   const ledger = loadProofLedger(repoRoot, missionId, anchorHash)
-  return ledger.entries.length === 0 && ledger.waivers.length === 0 && ledger.dispositions.length === 0 && ledger.mutation_summary.tasks_checked === 0 && ledger.mutation_summary.red_on_base_verified === 0 ? null : ledger
+  const empty =
+    ledger.entries.length === 0 &&
+    ledger.waivers.length === 0 &&
+    ledger.dispositions.length === 0 &&
+    ledger.mutation_summary.tasks_checked === 0 &&
+    ledger.mutation_summary.red_on_base_verified === 0 &&
+    (ledger.task_checks ?? []).length === 0 &&
+    ledger.verification_mode === undefined
+  return empty ? null : ledger
 }
 
 export function saveProofLedger(repoRoot: string, ledger: ProofLedger): void {
@@ -265,10 +338,124 @@ export function recordProofRun(ledger: ProofLedger, entry: ProofLedgerEntry): vo
   ledger.entries.sort((a, b) => (a.proof_id < b.proof_id ? -1 : a.proof_id > b.proof_id ? 1 : 0))
 }
 
+/** Adds a waiver once per (scope, gate, reason); a repeat only merges its excused_files. */
 export function addWaiver(ledger: ProofLedger, waiver: ProofWaiver): void {
+  const same = ledger.waivers.find(item => item.scope_id === waiver.scope_id && item.gate === waiver.gate && item.reason === waiver.reason)
+  if (same !== undefined) {
+    if (waiver.excused_files !== undefined && waiver.excused_files.length > 0) same.excused_files = [...new Set([...(same.excused_files ?? []), ...waiver.excused_files])].sort().slice(0, EXCUSED_FILES_MAX)
+    return
+  }
   if (ledger.waivers.length >= WAIVERS_MAX) return
-  if (ledger.waivers.some(item => item.scope_id === waiver.scope_id && item.gate === waiver.gate && item.reason === waiver.reason)) return
-  ledger.waivers.push(waiver)
+  const files = waiver.excused_files === undefined ? undefined : [...new Set(waiver.excused_files)].sort().slice(0, EXCUSED_FILES_MAX)
+  ledger.waivers.push({ scope_id: waiver.scope_id, gate: waiver.gate, reason: waiver.reason, ...(files === undefined || files.length === 0 ? {} : { excused_files: files }) })
+}
+
+/** Records (or replaces) a task's passing verify and the files it covered. */
+export function recordTaskCheck(ledger: ProofLedger, check: TaskCheck): void {
+  const list = ledger.task_checks ?? (ledger.task_checks = [])
+  const at = list.findIndex(item => item.task_id === check.task_id)
+  const row = { ...check, files: [...new Set(check.files)].sort().slice(0, EXCUSED_FILES_MAX) }
+  if (at !== -1) list[at] = row
+  else if (list.length < TASK_CHECKS_MAX) list.push(row)
+  list.sort((a, b) => (a.task_id < b.task_id ? -1 : a.task_id > b.task_id ? 1 : 0))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Assurance tiers (v0.1.14)
+
+export type RunAssurance = {
+  level: 'exhaustive' | 'bounded' | 'sampled'
+  liveness_verdict?: LivenessVerdict
+  target_files: string[]
+  receipt: boolean
+  /** The models whose ok receipts gave `level` (the mutant cross-check attributes kills to them). */
+  models?: string[]
+}
+
+/**
+ * What a passing command's log proves: its strongest ok property receipt (exhaustive when every
+ * reachable state was visited, bounded when the search was cut), else sampled. A receipt is only
+ * a claim: an exhaustive one is cross-checked against production mutants before it counts.
+ */
+export function assuranceOfLog(logText: string): RunAssurance {
+  const receipts = parsePropertyReceipts(logText).filter(receipt => receipt.ok)
+  const best = receipts.find(receipt => receipt.assurance_level === 'exhaustive') ?? receipts.find(receipt => receipt.assurance_level === 'bounded')
+  if (best === undefined) return { level: 'sampled', target_files: [], receipt: false }
+  const files = [...new Set(receipts.filter(receipt => receipt.assurance_level === best.assurance_level).flatMap(receipt => receipt.target_files))].filter(REPO_FILE).sort().slice(0, EXCUSED_FILES_MAX)
+  const models = [...new Set(receipts.filter(receipt => receipt.assurance_level === best.assurance_level).map(receipt => receipt.model))].sort()
+  return { level: best.assurance_level === 'exhaustive' ? 'exhaustive' : 'bounded', liveness_verdict: best.liveness_verdict as LivenessVerdict, target_files: files, receipt: true, models }
+}
+
+/** No receipt evidence: what a log without a usable receipt proves. */
+export const SAMPLED_ONLY: RunAssurance = { level: 'sampled', target_files: [], receipt: false }
+
+const RESERVED_TARGET = /(?:^|\/)(?:node_modules|\.swarm|\.git|vendor)(?:\/|$)/
+
+/**
+ * A receipt's target files are only a claim printed by a command the worker may have written. A
+ * file counts only if it is one of `allowed` (the changed non-test code the receipt may speak
+ * for), is not a test or dependency path, and resolves to a regular file inside `cwd`.
+ */
+export function propertyTargets(cwd: string, files: readonly string[], allowed: readonly string[]): string[] {
+  const allow = new Set(allowed)
+  let root: string
+  try {
+    root = realpathSync(cwd)
+  } catch {
+    return []
+  }
+  return files.filter(path => {
+    if (!allow.has(path) || RESERVED_TARGET.test(path) || isTestFilePath(path)) return false
+    try {
+      const real = realpathSync(join(cwd, ...path.split('/')))
+      return real.startsWith(root + sep) && statSync(real).isFile()
+    } catch {
+      return false
+    }
+  })
+}
+
+/** A sampled check that also went red on base or killed a mutant is bounded evidence, not only sampled. */
+export function taskAssurance(run: RunAssurance, redOnBase: boolean, mutantsKilled: number): TaskCheck['assurance_level'] {
+  if (run.level !== 'sampled') return run.level
+  return redOnBase || mutantsKilled >= 1 ? 'bounded' : 'sampled'
+}
+
+const LAYOUT_OR_COPY_EXTS: ReadonlySet<string> = new Set(['css', 'scss', 'sass', 'less', 'md', 'mdx', 'markdown', 'txt', 'rst', 'svg', 'html', 'htm'])
+
+/**
+ * Layout, copy, static and doc files (`.css`, `.scss`, `.md`, `.txt`, `.svg`, static `.html`):
+ * nothing a test could pin. An `.html` file is static only when `read` shows no `<script`.
+ */
+export function isLayoutOrCopyFile(path: string, read?: (path: string) => string | undefined): boolean {
+  const base = path.split('/').pop() ?? ''
+  const dot = base.lastIndexOf('.')
+  const ext = dot <= 0 ? '' : base.slice(dot + 1).toLowerCase()
+  if (!LAYOUT_OR_COPY_EXTS.has(ext)) return false
+  if (ext !== 'html' && ext !== 'htm') return true
+  const text = read?.(path)
+  return text !== undefined && !/<script\b/i.test(text)
+}
+
+/** Changed or added files of `_staging` since `baseCommit` (deletions left out), test files excluded. */
+export function changedNonTestFiles(stagingPath: string, baseCommit: string): string[] {
+  return mustGitText(stagingPath, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=d', baseCommit, 'HEAD', '--'])
+    .split('\0')
+    .filter(path => path !== '' && !isTestFilePath(path))
+    .sort()
+}
+
+/**
+ * The changed non-test files nothing accounts for: not covered by a passing task verify, not a
+ * VERIFIED PR-* receipt's target, and not in any waiver's excused_files.
+ */
+export function uncoveredFiles(changed: readonly string[], ledger: ProofLedger): string[] {
+  const covered = new Set<string>([
+    ...(ledger.task_checks ?? []).flatMap(check => check.files),
+    ...ledger.entries.filter(entry => entry.status === 'VERIFIED').flatMap(entry => entry.target_files ?? []),
+    ...ledger.waivers.flatMap(waiver => waiver.excused_files ?? []),
+  ])
+  return changed.filter(path => !covered.has(path))
 }
 
 /** Waiver reasons as short tags for the one-line wake-up summary. */
@@ -280,22 +467,29 @@ export function waiverTag(reason: string): string {
     insufficient_mutable_operators: 'few-ops',
     non_test_verify_cmd: 'no-runner',
     no_baseline_duration: 'no-baseline',
+    layout_or_copy_target: 'layout',
+    verification_disabled: 'disabled',
   }
   return tags[reason] ?? (reason.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 12) || 'other')
 }
 
 /** The compact proof facts the DONE / BLOCKED event carries to the Mod's wake-up line. */
-export type ProofSummary = { verified: number; total: number; red: number; killed: number; waivers: number; tags: string[] }
+
+export type ProofSummary = ProofSummaryBase & { tiers: { exhaustive: number; bounded: number; sampled: number }; verification_disabled?: true }
+type ProofSummaryBase = { verified: number; total: number; red: number; killed: number; waivers: number; tags: string[] }
 
 export function summarizeProofLedger(ledger: ProofLedger, proofs: readonly Pick<ProofContract, 'id'>[]): ProofSummary {
-  const verified = proofs.filter(proof => ledger.entries.some(entry => entry.proof_id === proof.id && entry.status === 'VERIFIED')).length
+  const rows = proofs.map(proof => ledger.entries.find(entry => entry.proof_id === proof.id && entry.status === 'VERIFIED')).filter(entry => entry !== undefined)
   const tags = [...new Set(ledger.waivers.map(waiver => waiverTag(waiver.reason)))].sort().slice(0, 6)
+  const level = (entry: ProofLedgerEntry): AssuranceLevel => entry.assurance_level ?? 'sampled'
   return {
-    verified,
+    verified: rows.length,
     total: proofs.length,
     red: ledger.mutation_summary.red_on_base_verified,
     killed: ledger.mutation_summary.mutants_killed,
     waivers: ledger.waivers.length,
     tags,
+    tiers: { exhaustive: rows.filter(row => level(row) === 'exhaustive').length, bounded: rows.filter(row => level(row) === 'bounded').length, sampled: rows.filter(row => level(row) === 'sampled').length },
+    ...(ledger.verification_mode === 'disabled' ? { verification_disabled: true as const } : {}),
   }
 }

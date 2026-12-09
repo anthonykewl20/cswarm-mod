@@ -26,6 +26,7 @@ import {
   validateMissionPacket,
   validateReviewPacket,
   validateSwarmEvent,
+  verificationModeOf,
 } from '../shared/schemas'
 import type {
   AgentTokenLedgerEntry,
@@ -48,6 +49,7 @@ import type {
   TelemetryOutcome,
   TelemetryTaskStatus,
   WavePhase,
+  WorkerBlockerKind,
 } from '../shared/schemas'
 import { formatTokenLedgerReport, initialUiState } from '../shared/ui-state'
 import {
@@ -84,25 +86,34 @@ import type { AddedLine } from './anti-slack'
 import { capResultPacket, truncateDeterministic } from './circuit-breaker'
 import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainBinDirs } from './deterministic-runner'
 import { writeRunReport } from './html-report'
-import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, repoLessonsBlock, specReviewLesson, standardsReviewLesson } from './lessons-store'
+import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, repoLessonsBlock, specReviewLesson, standardsReviewLesson, workerBlockerLesson } from './lessons-store'
 import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask } from './measure-task'
 import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
-import { MUTATION_SLOW_VERIFY_MS, changedEditTargets, findMutationSites, opaqueLinesOf, runMicroMutation, runRedOnBaseCheck, testFilesOf } from './mutation-gate'
+import { MUTATION_SLOW_VERIFY_MS, changedEditTargets, findMutationSites, opaqueLinesOf, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, testFilesOf } from './mutation-gate'
+import { DIRECT_PLANNER_DECISION, directPlanTask } from './direct-planner'
 import {
   addWaiver,
+  SAMPLED_ONLY,
+  assuranceOfLog,
+  propertyTargets,
+  changedNonTestFiles,
   commandSha256,
   coveredHashOf,
   loadProofLedger,
   markStale,
   recordProofRun,
   reusableEntry,
+  isLayoutOrCopyFile,
+  recordTaskCheck,
   saveProofLedger,
   stagingTreeId,
   summarizeProofLedger,
+  taskAssurance,
+  uncoveredFiles,
 } from './proof-ledger'
-import type { ProofGate, ProofLedger } from './proof-ledger'
+import type { ProofGate, ProofLedger, RunAssurance } from './proof-ledger'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
 import {
   FIX_DISPOSITIONS_MAX_BYTES,
@@ -153,7 +164,7 @@ const CONTRACT_MAX_CHARS = 4_000
 /** At most this many lessons are recorded from one failed review. */
 const REVIEW_LESSONS_MAX = 6
 /** v0.1.13 zero-trust proof-gate stops (red-on-base and the micro-mutator). */
-export const PROOF_GATE_CODES = ['BUGFIX_MISSING_REGRESSION_TEST', 'BUGFIX_TEST_PASSED_ON_BASE', 'BUGFIX_RED_CHECK_INCONCLUSIVE', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS'] as const
+export const PROOF_GATE_CODES = ['BUGFIX_MISSING_REGRESSION_TEST', 'BUGFIX_TEST_PASSED_ON_BASE', 'BUGFIX_RED_CHECK_INCONCLUSIVE', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS'] as const
 /** Gate stops charged to the verify step in telemetry: a failing verify, the anti-slacking checks and the proof gates. */
 const VERIFY_GATE_CODES: ReadonlySet<string> = new Set(['VERIFY_FAILED', ...ANTI_SLACK_CODES, ...PROOF_GATE_CODES])
 /** A cycle-2 review is skipped when the fix cycle left `_staging` unchanged without verified disputes, or a proof failed identically. */
@@ -289,6 +300,7 @@ export class SwarmEngine {
   private lessonsSnapshot: { wave: number; block: string } | undefined
   /** `.swarm/proof-ledger.json`, loaded once the board exists (v0.1.13). */
   private proofLedger: ProofLedger | undefined
+  private verificationMode: 'standard' | 'disabled' = 'standard'
   /** Dispositions of the current fix cycle's fixers, by fix task id. */
   private readonly fixDispositions = new Map<string, FixDisposition[]>()
   /** Set when a fix cycle runs: checked before the next review. */
@@ -341,7 +353,7 @@ export class SwarmEngine {
       initStagingWorktree(this.repoRoot, mission.mission_id, board.base_commit)
     })
     return this.supervise(async () => {
-      const planned = await this.runOrchestrator(1, { kind: 'INITIAL' })
+      const planned = (await this.directPlan(mission)) ? 'PLANNED' : await this.runOrchestrator(1, { kind: 'INITIAL' })
       if (planned !== 'PLANNED') throw planned
       this.emitPlanReady()
       await this.runWaves()
@@ -702,9 +714,28 @@ export class SwarmEngine {
   private ledger(): ProofLedger {
     if (this.proofLedger === undefined) {
       const board = readBoard(this.repoRoot)
-      this.proofLedger = loadProofLedger(this.repoRoot, board.mission.mission_id, board.outcome_anchor.anchor_hash)
+      const ledger = loadProofLedger(this.repoRoot, board.mission.mission_id, board.outcome_anchor.anchor_hash)
+      // v0.1.14: the mode comes only from the anchor-checked mission, never from the file on disk
+      // (code a worker wrote may have run before this load). "no verification" is stamped, never hidden.
+      this.verificationMode = verificationModeOf(board.mission)
+      if (this.verificationMode === 'disabled') {
+        ledger.verification_mode = 'disabled'
+        ledger.summary_verdict = 'NOTHING_WAS_VERIFIED'
+      } else {
+        delete ledger.verification_mode
+        delete ledger.summary_verdict
+      }
+      // Coverage is judged from this run's task checks: a file that dropped them gets an empty list.
+      ledger.task_checks ??= []
+      this.proofLedger = ledger
     }
     return this.proofLedger
+  }
+
+  /** Was verification turned off in the brief ("no verification")? */
+  private verificationDisabled(): boolean {
+    this.ledger()
+    return this.verificationMode === 'disabled'
   }
 
   /** Writes the ledger (0600, atomic). A failed write keeps the in-memory ledger authoritative for this run. */
@@ -717,8 +748,8 @@ export class SwarmEngine {
     }
   }
 
-  private waive(scopeId: string, gate: ProofGate, reason: string): void {
-    addWaiver(this.ledger(), { scope_id: scopeId, gate, reason })
+  private waive(scopeId: string, gate: ProofGate, reason: string, excusedFiles?: readonly string[]): void {
+    addWaiver(this.ledger(), { scope_id: scopeId, gate, reason, ...(excusedFiles === undefined || excusedFiles.length === 0 ? {} : { excused_files: [...excusedFiles] }) })
   }
 
   /** The ledger's headline for the DONE / BLOCKED event, or undefined before a board exists. */
@@ -841,6 +872,32 @@ export class SwarmEngine {
       this.emit({ type: 'PROGRESS', wave_number: 0, message: oneLine(`${runId} reached its soft cap; a fresh orchestrator continues from its checkpoint`) })
     }
     return new Stop('BLOCKED', `ORCHESTRATOR_ROLLOVER_LIMIT: planning needed more than ${MAX_ORCHESTRATOR_ROLLOVERS} orchestrator rollovers`)
+  }
+
+  /**
+   * The $0 direct single-wave planner (v0.1.14): a 1-2 file scope ADMITted under the Sonnet budget
+   * is planned as one task without an Opus orchestrator. False (nothing written) falls back to it.
+   */
+  private async directPlan(mission: MissionPacket): Promise<boolean> {
+    this.throwIfAborted()
+    let verdict: Awaited<ReturnType<typeof directPlanTask>>
+    const head = this.stagingHead()
+    try {
+      verdict = await directPlanTask({ repoRoot: this.repoRoot, mission, commit: head, measure: candidate => this.measure(candidate, head) })
+    } catch {
+      return false
+    }
+    if (!verdict.ok) return false
+    try {
+      await this.planInitial('direct-w1', [verdict.task])
+    } catch {
+      return false
+    }
+    await recordZeroTokenStep(this.repoRoot, { now: this.now() })
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${DIRECT_PLANNER_DECISION} (${verdict.mode}, ${verdict.measured} tokens, 0 LLM tokens)`, 600) })
+    })
+    return true
   }
 
   private async planInitial(runId: string, tasks: Record<string, unknown>[]): Promise<unknown> {
@@ -1253,9 +1310,18 @@ export class SwarmEngine {
       await this.setTask(taskId, { status: 'HARD_CAPPED', current_action: '', ...peak }, `${taskId}: hard cap reached`)
       return { kind: 'STOP', stop: new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached the ${lease.hardCap}-token hard cap; resume is blocked`, taskId, logRef) }
     }
-    const needContext = result.outcome === 'NEED_CONTEXT' || (capped.ok && capped.packet.status === 'NEED_CONTEXT')
+    // v0.1.14: a worker's report_blocker ends its turn at once. A missing slice takes the bounded
+    // NEED_CONTEXT retry; a broken toolchain, a missing credential or a contradictory spec halts the wave.
+    const blocker = result.blocker
+    if (blocker !== undefined && blocker.kind !== 'missing_slice') {
+      const code = workerBlockerCode(blocker.kind)
+      await this.setTask(taskId, { status: 'FAILED', current_action: `blocked: ${blocker.kind}: ${blocker.summary}`, ...peak }, `${taskId}: ${code}`)
+      await this.learn(workerBlockerLesson({ kind: blocker.kind, edit_targets: packet.edit_targets, mission_id: this.missionId }))
+      return { kind: 'STOP', stop: new Stop('BLOCKED', `${code}: ${taskId}: ${oneLine(blocker.summary, 300)}; the worker stopped and nothing was merged`, taskId, logRef) }
+    }
+    const needContext = result.outcome === 'NEED_CONTEXT' || blocker?.kind === 'missing_slice' || (capped.ok && capped.packet.status === 'NEED_CONTEXT')
     if (needContext) {
-      const missing = [...new Set([...(result.missingFiles ?? []), ...(capped.ok ? (capped.packet.missing_files ?? []) : [])])]
+      const missing = [...new Set([...(result.missingFiles ?? []), ...(blocker?.requested_paths ?? []), ...(capped.ok ? (capped.packet.missing_files ?? []) : [])])]
       await this.setTask(taskId, { status: 'NEED_CONTEXT', current_action: '', ...peak }, `${taskId}: needs ${missing.join(', ') || 'more context'}`)
       await this.learn(needContextLesson({ category: classifyNeedContext(missing), missing, edit_targets: packet.edit_targets, mission_id: this.missionId }))
       return { kind: 'NEED_CONTEXT', taskId, missing }
@@ -1324,7 +1390,8 @@ export class SwarmEngine {
       await this.learn(gateStopLesson(unverified ? 'UNVERIFIED_FINAL_EDIT' : 'VERIFY_FAILED', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, log_text: logText, exit_code: exitCode }))
       return { kind: 'STOP', stop: new Stop('FAILED', reason, taskId, logRel) }
     }
-    const vacuous = reused === undefined && logPath !== undefined ? detectVacuousVerify({ cmd: packet.verify_cmd, output: readLogForScan(logPath), taskMode: taskModeOf(packet) }) : { vacuous: false as const }
+    const disabled = this.verificationDisabled()
+    const vacuous = !disabled && reused === undefined && logPath !== undefined ? detectVacuousVerify({ cmd: packet.verify_cmd, output: readLogForScan(logPath), taskMode: taskModeOf(packet) }) : { vacuous: false as const }
     if (vacuous.vacuous) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify ran no test`)
       await this.learn(gateStopLesson('VACUOUS_VERIFY_NO_TESTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }))
@@ -1343,8 +1410,14 @@ export class SwarmEngine {
         return { kind: 'STOP', stop: new Stop('FAILED', `UNFINISHED_STUB_MARKER: ${taskId}: added lines still hold ${stubs.length} unfinished marker(s): ${oneLine(where, 300)}; nothing was merged`, taskId, logRef) }
       }
     }
-    if (role !== 'fix_worker') {
-      const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs, logRel })
+    // "no verification" in the brief skips every proof gate (red-on-base, the micro-mutator, coverage).
+    if (!disabled) {
+      const facts = { red: false, killed: 0 }
+      if (role !== 'fix_worker') {
+        const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs, logRel, facts })
+        if (stopped !== undefined) return stopped
+      }
+      const stopped = await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel })
       if (stopped !== undefined) return stopped
     }
     if (unverified) {
@@ -1370,6 +1443,8 @@ export class SwarmEngine {
     board: BoardState
     baselineMs: number | undefined
     logRel: string | undefined
+    /** Filled in for the task's coverage row: red-on-base went RED, mutants killed. */
+    facts: { red: boolean; killed: number }
   }): Promise<WorkerOutcome | undefined> {
     const { lease, runId, worktree, board } = input
     const taskId = lease.taskId
@@ -1423,6 +1498,7 @@ export class SwarmEngine {
           return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` ${why} on the staging base with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})`, logRel)
         }
         ledger.mutation_summary.red_on_base_verified += 1
+        input.facts.red = true
         await this.transact(draft => {
           draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`RED_ON_BASE ${runId}: ${tests.join(', ')} exited ${red.exitCode} on the staging base without the fix (log ${logRel})`, 600) })
         })
@@ -1466,6 +1542,7 @@ export class SwarmEngine {
           ledger.mutation_summary.tasks_checked += 1
           ledger.mutation_summary.mutants_tested += report.tested
           ledger.mutation_summary.mutants_killed += report.killed
+          input.facts.killed += report.killed
           await this.transact(draft => {
             draft.decisions.push({
               at: this.now().toISOString(),
@@ -1482,6 +1559,125 @@ export class SwarmEngine {
     }
     this.saveLedger()
     return undefined
+  }
+
+  /**
+   * v0.1.14 per-file coverage of one passing worker (0 model tokens): its changed non-test edit
+   * targets are covered by its verify (sampled; bounded when it also went red on base or killed a
+   * mutant; exhaustive / bounded from a property receipt), excused by a wiring waiver (wiring tasks),
+   * or excused as layout / copy files. An exhaustive receipt first has to kill a production mutant
+   * of the files it bound to (PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS).
+   */
+  private async recordTaskCoverage(input: {
+    lease: SpawnLease
+    runId: string
+    worktree: string
+    logPath: string | undefined
+    baselineMs: number | undefined
+    facts: { red: boolean; killed: number }
+    logRel: string | undefined
+  }): Promise<WorkerOutcome | undefined> {
+    const { lease, worktree } = input
+    const taskId = lease.taskId
+    const packet = lease.packet
+    const changed = changedEditTargets(worktree, lease.stagingHead, packet.edit_targets)
+      .map(item => item.path)
+      .filter(path => !isTestFilePath(path))
+    if (taskModeOf(packet) === 'wiring') {
+      this.waive(taskId, 'wiring', 'wiring_task', changed)
+      this.saveLedger()
+      return undefined
+    }
+    const read = (path: string): string | undefined => {
+      try {
+        return readFileSync(join(worktree, ...path.split('/')), 'utf8')
+      } catch {
+        return undefined
+      }
+    }
+    const layout = changed.filter(path => isLayoutOrCopyFile(path, read))
+    if (layout.length > 0) this.waive(taskId, 'layout_or_copy', 'layout_or_copy_target', layout)
+    const logic = changed.filter(path => !layout.includes(path))
+    const claimed: RunAssurance = input.logPath === undefined ? SAMPLED_ONLY : assuranceOfLog(readLogForScan(input.logPath, 512 * 1024))
+    const { run, stopped } = await this.confirmReceipt({ scope: taskId, cwd: worktree, base: lease.stagingHead, run: claimed, allowed: logic, restore: packet.edit_targets, cmd: packet.verify_cmd, baselineMs: input.baselineMs ?? 0, logPrefix: input.runId })
+    if (stopped !== undefined) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS`)
+      await this.learn(gateStopLesson('PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }))
+      this.saveLedger()
+      return { kind: 'STOP', stop: new Stop('FAILED', `PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: ${taskId}: ${stopped}; nothing was merged`, taskId, input.logRel) }
+    }
+    // run.target_files is a subset of logic (propertyTargets), so logic is the covered set.
+    if (logic.length > 0) {
+      recordTaskCheck(this.ledger(), { task_id: taskId, assurance_level: taskAssurance(run, input.facts.red, input.facts.killed), files: logic, red_on_base: input.facts.red, mutants_killed: input.facts.killed })
+    }
+    this.saveLedger()
+    return undefined
+  }
+
+  /**
+   * What a passing command's receipt really proves. Its target files count only when they are
+   * `allowed` changed code inside `cwd` (else the receipt is no evidence: sampled). An exhaustive
+   * receipt stays exhaustive only when a mutant of those files makes the same model fail; with no
+   * such kill it is bounded, and a conclusive survivor stops the task (PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS).
+   */
+  private async confirmReceipt(input: {
+    scope: string
+    cwd: string
+    base: string
+    run: RunAssurance
+    allowed: readonly string[]
+    restore: readonly string[]
+    cmd: string
+    baselineMs: number
+    logPrefix: string
+  }): Promise<{ run: RunAssurance; stopped?: string }> {
+    if (!input.run.receipt) return { run: input.run }
+    const targets = propertyTargets(input.cwd, input.run.target_files, input.allowed)
+    if (targets.length === 0) return { run: SAMPLED_ONLY }
+    const run: RunAssurance = { ...input.run, target_files: targets }
+    if (run.level !== 'exhaustive') return { run }
+    const check = await this.checkPropertySensitivity({ ...input, files: targets, models: run.models ?? [] })
+    if (check.stopped !== undefined) return { run, stopped: check.stopped }
+    if (check.confirmed) return { run }
+    return { run: { ...run, level: 'bounded', ...(run.liveness_verdict === 'proved' ? { liveness_verdict: 'undecided_on_bounded' as const } : {}) } }
+  }
+
+  /** The property-vs-mutant cross-check of an exhaustive receipt over `files` in `cwd`. */
+  private async checkPropertySensitivity(input: {
+    scope: string
+    cwd: string
+    base: string
+    files: readonly string[]
+    models: readonly string[]
+    restore: readonly string[]
+    cmd: string
+    baselineMs: number
+    logPrefix: string
+  }): Promise<{ confirmed: boolean; stopped?: string }> {
+    const changedSites = findMutationSites(addedLinesOfTargets(input.cwd, input.base, input.files), opaqueLinesOf(input.cwd, input.files))
+    const check = await runPropertySensitivityCheck({
+      repoRoot: this.repoRoot,
+      worktree: input.cwd,
+      files: input.files,
+      models: input.models,
+      changedSites,
+      restoreTargets: input.restore,
+      cmd: input.cmd,
+      baselineMs: input.baselineMs,
+      logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${input.logPrefix}-property-mutant-${n}.log`),
+      signal: this.controller.signal,
+      onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+    })
+    this.throwIfAborted()
+    if (!check.ran) return { confirmed: false }
+    const ledger = this.ledger()
+    ledger.mutation_summary.mutants_tested += check.tested
+    ledger.mutation_summary.mutants_killed += check.killed
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`PROPERTY_MUTANTS ${input.scope}: ${check.killed} killed of ${check.tested} tested (${check.sites} ${check.scoped ? 'changed-line' : 'whole-file'} site(s) in ${input.files.join(', ')})`, 600) })
+    })
+    if (check.insensitive) return { confirmed: false, stopped: `the exhaustive property check \`${oneLine(input.cmd, 120)}\` still passed with ${check.survivors.join(', ')} mutated in the files it claims to prove` }
+    return { confirmed: check.confirmed }
   }
 
   /**
@@ -1573,6 +1769,7 @@ export class SwarmEngine {
       verify_duration_ms: probe.verifyDurationMs ?? null,
       need_context_category: verdict.kind === 'NEED_CONTEXT' ? classifyNeedContext(missing) : null,
       file_extensions: fileExtensionsOf(packet.edit_targets),
+      ...(result.blocker === undefined ? {} : { blocker_kind: result.blocker.kind }),
     }
     await recorder.recordAttempt(row, {
       manifest: {
@@ -1692,18 +1889,38 @@ export class SwarmEngine {
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
     })
     this.throwIfAborted()
+    // v0.1.14: what the pass proves. An exhaustive property receipt must also kill a production
+    // mutant of the files it bound to, or the proof fails (PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS).
+    const disabled = this.verificationDisabled()
+    const claimed: RunAssurance = run.exitCode === 0 && !disabled ? assuranceOfLog(readLogForScan(logPath, 512 * 1024)) : SAMPLED_ONLY
+    let exitCode = run.exitCode
+    let excerpt = run.excerpt
+    let assurance = claimed
+    if (exitCode === 0 && claimed.receipt) {
+      const staging = stagingWorktreePath(this.repoRoot)
+      const base = readBoard(this.repoRoot).base_commit
+      const confirmed = await this.confirmReceipt({ scope: proof.id, cwd: staging, base, run: claimed, allowed: changedNonTestFiles(staging, base), restore: [], cmd: proof.cmd, baselineMs: run.durationMs, logPrefix: `proof-${this.missionId}-w${wave}-${proof.id}` })
+      assurance = confirmed.run
+      if (confirmed.stopped !== undefined) {
+        exitCode = 1
+        excerpt = `PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: ${confirmed.stopped}`
+      }
+    }
     recordProofRun(this.ledger(), {
       proof_id: proof.id,
       command_sha256: commandSha256(proof.cmd),
-      status: run.exitCode === 0 ? 'VERIFIED' : 'FAILED',
+      status: exitCode === 0 ? 'VERIFIED' : 'FAILED',
       covered_tree_or_files_hash: coveredHash,
       last_verified_wave: wave,
-      exit_code: run.exitCode,
+      exit_code: exitCode,
       duration_ms: Math.max(0, Math.round(run.durationMs)),
       log_path: log,
+      assurance_level: disabled ? 'unverified' : assurance.level,
+      ...(assurance.liveness_verdict === undefined ? {} : { liveness_verdict: assurance.liveness_verdict }),
+      ...(assurance.target_files.length === 0 ? {} : { target_files: assurance.target_files }),
     })
-    if (run.exitCode !== 0) this.lastProofFailures.set(proof.id, { exit: run.exitCode, digest: failureDigestOf(readLogForScan(logPath, 512 * 1024)) })
-    return { exitCode: run.exitCode, excerpt: run.excerpt }
+    if (exitCode !== 0) this.lastProofFailures.set(proof.id, { exit: exitCode, digest: exitCode === run.exitCode ? failureDigestOf(readLogForScan(logPath, 512 * 1024)) : 'property-insensitive' })
+    return { exitCode, excerpt }
   }
 
   /**
@@ -1732,6 +1949,24 @@ export class SwarmEngine {
     const unverified = board.outcome_anchor.proof_contract.filter(proof => proof.type !== 'manual_check' && ledger.entries.find(entry => entry.proof_id === proof.id)?.status !== 'VERIFIED')
     if (failed.length > 0 || unverified.length > 0) {
       throw new Stop('BLOCKED', `PROOF_LEDGER_UNVERIFIED: ${oneLine([...failed, ...unverified.filter(proof => !failed.some(item => item.startsWith(`${proof.id} `))).map(proof => `${proof.id} not VERIFIED`)].join(', '), 300)} against the final staging tree`)
+    }
+  }
+
+  /**
+   * v0.1.14 per-file coverage before DONE: every changed or added non-test file of `_staging` must
+   * be covered by a passing task verify or a VERIFIED PR-* property receipt, or be named in a
+   * waiver's excused_files. Skipped only when the brief said "no verification".
+   */
+  private coverageGate(): void {
+    const ledger = this.ledger()
+    if (this.verificationDisabled()) return
+    const board = readBoard(this.repoRoot)
+    const changed = changedNonTestFiles(stagingWorktreePath(this.repoRoot), board.base_commit)
+    const uncovered = uncoveredFiles(changed, ledger)
+    ledger.coverage = { checked_files: changed.length, uncovered: uncovered.slice(0, 50) }
+    this.saveLedger()
+    if (uncovered.length > 0) {
+      throw new Stop('BLOCKED', `UNCOVERED_CODE_NO_RULE: ${oneLine(uncovered.join(', '), 300)} changed with no passing test or proof and no wiring / layout_or_copy waiver`)
     }
   }
 
@@ -2048,6 +2283,7 @@ export class SwarmEngine {
 
   private async finish(): Promise<void> {
     await this.verifyFinalProofs()
+    this.coverageGate()
     const board = readBoard(this.repoRoot)
     const manual = board.outcome_anchor.proof_contract.filter(proof => proof.type === 'manual_check')
     if (manual.length > 0) {
@@ -2154,6 +2390,11 @@ function readReceiptPrediction(repoRoot: string, receiptHash: string): ReceiptPr
   } catch {
     return undefined
   }
+}
+
+/** The stop code of a worker's report_blocker that halts the wave. */
+export function workerBlockerCode(kind: Exclude<WorkerBlockerKind, 'missing_slice'>): string {
+  return `WORKER_BLOCKER_${kind.toUpperCase()}`
 }
 
 function manifestOf(packet: TaskPacket): Record<string, unknown> {

@@ -111,7 +111,7 @@ export type BreakerSnapshot = {
   terminal_status?: 'HARD_CAPPED'
 }
 
-export const SOFT_CAP_WRAP_UP_MESSAGE = 'SOFT_CAP_REACHED: Tools are locked. Output ONLY your final JSON packet now.'
+export const SOFT_CAP_WRAP_UP_MESSAGE = 'SOFT_CAP_REACHED: Tools are locked. Output only your final JSON packet now.'
 export const HARD_CAP_ABORT_REASON = 'HARD_CAP_BREACH'
 export const NEED_CONTEXT_ABORT_REASON = 'NEED_CONTEXT_FAST_FAIL'
 export const WRAP_UP_EXCEEDED_ABORT_REASON = 'SOFT_CAP_WRAP_UP_EXCEEDED'

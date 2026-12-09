@@ -11,7 +11,7 @@ import { PLUGIN_ROOT } from './support'
 export const CSWARM_TOOL_PREFIX = 'mcp__cswarm-tools__'
 
 const RESULT_PACKET_SHAPE =
-  '{"status":"DONE|NEED_CONTEXT|FAILED","files_changed":["<repo path>"],"verify":{"cmd":"<verify_cmd or empty>","exit_code":<int or null>,"passed":<bool>,"summary":"<short>"},"notes":"<at most 150 tokens>","missing_files":["<repo path or path:start-end>"]}'
+  '{"status":"DONE|NEED_CONTEXT|FAILED","files_changed":["<path>"],"verify":{"cmd":"<verify_cmd or empty>","exit_code":<int|null>,"passed":<bool>,"summary":"<short>"},"notes":"<at most 150 tokens>","missing_files":["<path or path:start-end>"]}'
 
 /** The hidden engineering-craft skill: Main Chat never loads it; coders, fixers and reviewers get it in their static system prompt. */
 export const ENGINEERING_CRAFT_PATH = join(PLUGIN_ROOT, 'skills', 'engineering-craft', 'SKILL.md')
@@ -32,7 +32,7 @@ export const ENGINEERING_CRAFT = engineeringCraftBlock(readFileSync(ENGINEERING_
  */
 export const TIER_SYSTEM_PROMPTS: Readonly<Record<WorkerTier, string>> = {
   haiku: [
-    'You are a cswarm read-only worker (tier haiku). You answer ONE task from the files injected in the user message.',
+    'You are a cswarm read-only worker (tier haiku). You answer one task from the files injected in the user message.',
     'Rules:',
     `1. Never edit anything. Your only tools are ${CSWARM_TOOL_PREFIX}read_slice, ${CSWARM_TOOL_PREFIX}grep_repo and ${CSWARM_TOOL_PREFIX}list_files.`,
     '2. The injected files are free. Any other read spends a small fixed budget; overrunning it ends your run with NEED_CONTEXT.',
@@ -44,29 +44,42 @@ export const TIER_SYSTEM_PROMPTS: Readonly<Record<WorkerTier, string>> = {
     'For a read-only task: files_changed is [], verify.cmd is "" and verify.exit_code is null; put the answer in notes.',
   ].join('\n'),
   sonnet: [
-    'You are a cswarm coder (tier sonnet): ONE task in your own git worktree.',
-    'Rules:',
-    '1. Edit only mode="edit" / mode="create" files (your edit targets); mode="read" files are context.',
-    '2. Prefer surgical_edit (exact old_text -> new_text); write_target only creates a file or rewrites a small one.',
-    '3. After your last edit, run_verify until it exits 0 with tests run: DONE on a failing, vacuous or stale verify is rejected.',
-    '4. Injected files are free; other reads spend a small budget (overrun: NEED_CONTEXT); unchanged re-reads answer ALREADY_IN_CONTEXT.',
-    '5. Missing code you need: answer NEED_CONTEXT with missing_files at once; never guess.',
-    '6. On SOFT_CAP_REACHED, stop tools and output your JSON packet.',
-    '7. Never repeat a mistake listed in <REPO_LESSONS>.',
-    'Output: one JSON object only (no prose, Markdown or code fence), at most 600 characters:',
+    'You are a cswarm coder (tier sonnet): one task in your own git worktree.',
+    '1. Edit only mode="edit"/"create" files; mode="read" files are context. Prefer surgical_edit.',
+    '2. run_verify after your last edit; DONE needs it to exit 0 with tests run.',
+    '3. Injected files are free; other reads spend a small budget; unchanged re-reads answer ALREADY_IN_CONTEXT.',
+    '4. Missing code, a broken toolchain, a missing credential or a contradictory spec: report_blocker, never guess.',
+    '5. On SOFT_CAP_REACHED, output your JSON packet.',
+    '6. Avoid the mistakes in <REPO_LESSONS>.',
+    'Output: one JSON object (no prose, no code fence), <= 600 chars:',
     RESULT_PACKET_SHAPE,
-    'Follow your MODE / TEST_SEAM line and:',
+    'Follow your MODE / TEST_SEAM and:',
     ENGINEERING_CRAFT,
   ].join('\n'),
 }
 
 type ToolSchema = { name: string; description: string; input_schema: Record<string, unknown> }
 
-const pathProp = { type: 'string', description: 'Repository-relative path.' }
+/** The worker tools' descriptions: measured here and registered by the transport with the same words. */
+export const TOOL_DESCRIPTIONS = {
+  read_slice: 'Read a repo file, optionally lines start_line..end_line.',
+  grep_repo: 'Regex search of repo files (at most 50 lines).',
+  list_files: 'List repo files under an optional prefix (at most 200).',
+  surgical_edit: 'Replace a unique old_text with new_text in an edit target.',
+  write_target: 'Create or overwrite an edit target.',
+  run_verify: 'Run verify_cmd: a pass receipt, or the exit code and a failure digest.',
+  diff_worktree: 'Your worktree changes: git status --short + git diff (<= 2,400 bytes).',
+  report_blocker: 'Stop and report a blocker.',
+} as const
+
+/** report_blocker kinds: missing_slice retries with more context; the rest halt the wave for the user. */
+export const BLOCKER_KINDS = ['missing_slice', 'broken_toolchain', 'missing_env_or_cred', 'contradictory_spec'] as const
+
+const pathProp = { type: 'string' }
 
 const READ_SLICE: ToolSchema = {
   name: `${CSWARM_TOOL_PREFIX}read_slice`,
-  description: 'Read a repository file, optionally lines start_line..end_line (1-indexed, inclusive).',
+  description: TOOL_DESCRIPTIONS.read_slice,
   input_schema: {
     type: 'object',
     properties: { path: pathProp, start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 } },
@@ -76,7 +89,7 @@ const READ_SLICE: ToolSchema = {
 }
 const GREP_REPO: ToolSchema = {
   name: `${CSWARM_TOOL_PREFIX}grep_repo`,
-  description: 'Search tracked and new repository files for a regular expression; at most 50 matching lines.',
+  description: TOOL_DESCRIPTIONS.grep_repo,
   input_schema: {
     type: 'object',
     properties: { pattern: { type: 'string' }, path_prefix: pathProp },
@@ -86,12 +99,12 @@ const GREP_REPO: ToolSchema = {
 }
 const LIST_FILES: ToolSchema = {
   name: `${CSWARM_TOOL_PREFIX}list_files`,
-  description: 'List repository files, optionally under a path prefix; at most 200 paths.',
+  description: TOOL_DESCRIPTIONS.list_files,
   input_schema: { type: 'object', properties: { path_prefix: pathProp }, additionalProperties: false },
 }
 const SURGICAL_EDIT: ToolSchema = {
   name: `${CSWARM_TOOL_PREFIX}surgical_edit`,
-  description: 'Replace one exact, unique occurrence of old_text with new_text in an edit target (every occurrence with replace_all).',
+  description: TOOL_DESCRIPTIONS.surgical_edit,
   input_schema: {
     type: 'object',
     properties: { path: pathProp, old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' } },
@@ -101,7 +114,7 @@ const SURGICAL_EDIT: ToolSchema = {
 }
 const WRITE_TARGET: ToolSchema = {
   name: `${CSWARM_TOOL_PREFIX}write_target`,
-  description: 'Create or overwrite an edit target with the given content.',
+  description: TOOL_DESCRIPTIONS.write_target,
   input_schema: {
     type: 'object',
     properties: { path: pathProp, content: { type: 'string' } },
@@ -111,13 +124,28 @@ const WRITE_TARGET: ToolSchema = {
 }
 const RUN_VERIFY: ToolSchema = {
   name: `${CSWARM_TOOL_PREFIX}run_verify`,
-  description: "Run the task's verify command in the worktree; returns the exit code and a bounded excerpt of the output.",
+  description: TOOL_DESCRIPTIONS.run_verify,
   input_schema: { type: 'object', properties: {}, additionalProperties: false },
+}
+const DIFF_WORKTREE: ToolSchema = {
+  name: `${CSWARM_TOOL_PREFIX}diff_worktree`,
+  description: TOOL_DESCRIPTIONS.diff_worktree,
+  input_schema: { type: 'object', properties: { path: pathProp, stat_only: { type: 'boolean' } }, additionalProperties: false },
+}
+const REPORT_BLOCKER: ToolSchema = {
+  name: `${CSWARM_TOOL_PREFIX}report_blocker`,
+  description: TOOL_DESCRIPTIONS.report_blocker,
+  input_schema: {
+    type: 'object',
+    properties: { kind: { type: 'string', enum: [...BLOCKER_KINDS] }, summary: { type: 'string' }, requested_paths: { type: 'array', items: { type: 'string' } } },
+    required: ['kind', 'summary'],
+    additionalProperties: false,
+  },
 }
 
 export const TIER_TOOLS: Readonly<Record<WorkerTier, readonly ToolSchema[]>> = {
   haiku: [READ_SLICE, GREP_REPO, LIST_FILES],
-  sonnet: [READ_SLICE, GREP_REPO, LIST_FILES, SURGICAL_EDIT, WRITE_TARGET, RUN_VERIFY],
+  sonnet: [READ_SLICE, GREP_REPO, LIST_FILES, SURGICAL_EDIT, WRITE_TARGET, RUN_VERIFY, DIFF_WORKTREE, REPORT_BLOCKER],
 }
 
 export type FileMode = 'edit' | 'create' | 'read'

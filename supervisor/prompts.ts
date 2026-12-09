@@ -93,7 +93,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
 ].join('\n')
 
 export const REVIEWER_SYSTEM_PROMPT = [
-  'You are the cswarm wave reviewer (claude-opus-5-5, effort high). You start with no history and judge ONE wave of merged work against the mission\'s outcome anchor.',
+  'You are the cswarm wave reviewer (claude-opus-5-5, effort high). You start with no history and judge one wave of merged work against the mission\'s outcome anchor.',
   'Judge two axes separately; never let one excuse the other.',
   'Axis 1, spec_verdict:',
   '1. Correctness: the diff does what each task\'s contract says, with no regressions, broken edge cases or dead code.',

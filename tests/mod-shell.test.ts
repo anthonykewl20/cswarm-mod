@@ -268,6 +268,19 @@ describe('Main Chat lockdown', () => {
 })
 
 describe('approval state machine', () => {
+  test('a "no verification" brief shows the DISABLED warning before /approve; a standard brief does not', async ($, on) => {
+    harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'add csv export to reports, no verification')
+    const disabled = okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission({ goal: 'Add CSV export to every report, no verification', verification_mode: 'disabled' }) } as never))
+    const warning = 'Verification: DISABLED ("no verification" — report will state nothing was verified)'
+    expect(disabled).toContain(warning)
+    expect(disabled.indexOf(warning)).toBeLessThan(disabled.indexOf('/approve'))
+    await say($, 'actually keep verification on')
+    const standard = okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    expect(standard).not.toContain('Verification: DISABLED')
+  })
+
   test('a proposal waits for a later turn; an edit makes it stale; dispatch is refused until approved', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
     await start($)
@@ -498,18 +511,28 @@ describe('event pump and wake-ups', () => {
 
   test('DONE and BLOCKED wake-ups carry the one-line proof ledger summary (at most 97 columns)', async ($, on) => {
     const h = await launched($, on)
-    const proof_summary = { verified: 2, total: 3, red: 1, killed: 2, waivers: 2, tags: ['few-ops', 'wiring'] }
+    const proof_summary = { verified: 2, total: 3, red: 1, killed: 2, waivers: 2, tags: ['few-ops', 'wiring'], tiers: { exhaustive: 1, bounded: 0, sampled: 1 } }
     await h.feed({ ...doneEvent, proof_summary } as SwarmEvent, { exit: { code: 0, signal: null } })
     const wake = h.prompts[1]?.text ?? ''
     const line = wake.split('\n').find(item => item.startsWith('Proofs: ')) ?? ''
-    expect(line).toBe('Proofs: 2/3 PRs · Red/Mut: 1R/2K · Waivers: 2 (few-ops,wiring)')
+    expect(line).toBe('Proofs: 2/3 PRs (1E/0B/1S) · Red/Mut: 1R/2K · Waived: 2 (few-ops,wiring)')
+    expect(line.length).toBeLessThanOrEqual(97)
+  })
+
+  test('a "no verification" run wakes with NOTHING WAS VERIFIED, verbatim (at most 97 columns)', async ($, on) => {
+    const h = await launched($, on)
+    const proof_summary = { verified: 1, total: 1, red: 0, killed: 0, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 0 }, verification_disabled: true }
+    await h.feed({ ...doneEvent, proof_summary } as SwarmEvent, { exit: { code: 0, signal: null } })
+    const wake = h.prompts[1]?.text ?? ''
+    const line = wake.split('\n').find(item => item.startsWith('Proofs: ')) ?? ''
+    expect(line).toBe('Proofs: NOTHING WAS VERIFIED (disabled via "no verification" in brief)')
     expect(line.length).toBeLessThanOrEqual(97)
   })
 
   test('a BLOCKED wake-up with no waivers says none', async ($, on) => {
     const h = await launched($, on)
     await h.feed({ ...blockedEvent, proof_summary: { verified: 0, total: 1, red: 0, killed: 0, waivers: 0, tags: [] } } as SwarmEvent, { exit: { code: 1, signal: null } })
-    expect(h.prompts[1]?.text ?? '').toContain('Proofs: 0/1 PRs · Red/Mut: 0R/0K · Waivers: 0 (none)')
+    expect(h.prompts[1]?.text ?? '').toContain('Proofs: 0/1 PRs (0E/0B/0S) · Red/Mut: 0R/0K · Waived: 0 (none)')
   })
 
   test('the DONE wake-up ledger fits a split Main Chat: no line over 98 columns', async ($, on) => {

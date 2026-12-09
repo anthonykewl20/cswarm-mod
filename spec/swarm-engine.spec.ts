@@ -23,7 +23,7 @@ import type { EngineResult } from '../supervisor/swarm-engine'
 import { DISALLOWED_BUILTIN_TOOLS, SdkAgentTransport, buildLedgerEntry, checkAgentToolName } from '../supervisor/transport'
 import type { AgentOutcome, AgentTransport, AgentTransportRequest, AgentTransportResult, SdkQueryFn } from '../supervisor/transport'
 import { stagingWorktreePath } from '../supervisor/worktree-manager'
-import { cleanupTemp, forbidNetwork, PLUGIN_ROOT, runCli, tempRepo, textOfBytes } from './helpers'
+import { cleanupTemp, forbidNetwork, PLUGIN_ROOT, runCli, stripClock, tempRepo, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -430,7 +430,7 @@ function fakeSdk(script: (ctx: { tools: FakeTool[]; options: Record<string, unkn
       const tool = tools.find(item => item.name === name)
       if (tool === undefined) throw new Error(`tool ${name} not registered`)
       const out = await tool.handler(input, {})
-      return { text: out.content.map(part => part.text).join(''), isError: out.isError === true }
+      return { text: stripClock(out.content.map(part => part.text).join('')), isError: out.isError === true }
     }
     return script({ tools, options: args.options, next, call })
   }) as unknown as SdkQueryFn
@@ -502,7 +502,7 @@ describe('SdkAgentTransport (fake SDK)', () => {
     const options = fake.seen[0]?.options as Record<string, unknown>
     expect(options).toMatchObject({ settingSources: [], strictMcpConfig: true, persistSession: false, includePartialMessages: true, tools: [], model: 'claude-sonnet-5-5', effort: 'high', maxTurns: 8 })
     expect(options.disallowedTools).toEqual([...DISALLOWED_BUILTIN_TOOLS])
-    expect(options.allowedTools).toEqual(['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify'].map(name => `mcp__cswarm-tools__${name}`))
+    expect(options.allowedTools).toEqual(['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify', 'diff_worktree', 'report_blocker'].map(name => `mcp__cswarm-tools__${name}`))
     expect(Object.keys(options.mcpServers as object)).toEqual(['cswarm-tools'])
     expect((options.env as Record<string, string>).CLAUDECODE).toBeUndefined()
     expect(checkAgentToolName(['read_slice'], 'mcp__other__read_slice').allow).toBe(false)

@@ -567,6 +567,7 @@ const MISSION_SCHEMA = {
     },
     merge_cmd: { type: 'string', minLength: 1, description: 'Optional command the user runs to merge the result.' },
     fast_track_slash_swarm: { type: 'boolean', description: 'Optional: true only when the goal came from /swarm in this same turn.' },
+    verification_mode: { type: 'string', enum: ['standard', 'disabled'], description: 'Optional, default "standard". "disabled" only when the user wrote "no verification" in the goal or a constraint.' },
   },
   required: ['mission_id', 'goal', 'scope', 'non_goals', 'constraints', 'open_questions', 'outcome_anchor'],
   additionalProperties: false,

@@ -74,10 +74,14 @@ import { compactVerifyOutput, swarmRelativeLogPath } from './deterministic-runne
 import { lessonsPath, readLessons } from './lessons-store'
 import { REPORT_MAX_BYTES, reportPath } from './html-report'
 import { commandSha256, proofLedgerPath, readProofLedgerFile, summarizeProofLedger } from './proof-ledger'
+import { DIRECT_PLANNER_DECISION } from './direct-planner'
+import { parsePropertyReceipts } from './property-checker'
+import type { SdkQueryFn } from './transport'
 
 export const SANDBOX_NAME = 'swarm-sandbox'
 export const MISSION_ID = 'clamp-percent'
 export const SECOND_MISSION_ID = 'service-labels'
+export const THIRD_MISSION_ID = 'bank-withdraw'
 export const E2E_USAGE = 'usage: e2e-smoke [--dry-run | --live-smoke] [--keep-sandbox] [--repeat <1..10>] [--compact]'
 
 const MEASURE_CLI = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'scripts', 'measure-task.mjs')
@@ -86,6 +90,7 @@ const ANALYZE_CLI = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'scripts', 'an
 const PROMOTE_CLI = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'scripts', 'promote-failure-to-eval.mjs')
 const SUPERVISOR_CLI = join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs')
 const HARVEST_CLI = join(PLUGIN_ROOT, 'scripts', 'harvest-telemetry.mjs')
+const PROPERTY_CLI = join(PLUGIN_ROOT, 'scripts', 'property-check.mjs')
 
 /** Temp directories this process made (besides the sandbox): always removed in main's finally. */
 const tempDirs: string[] = []
@@ -1265,8 +1270,197 @@ export async function dryRun(root: string): Promise<void> {
     note(`mission 2: T-05 ADMIT ${String(measured.measured_initial)}/${String(measured.max_initial_allowed)}, 1 wave, reviewer PASS, DONE on swarm/${SECOND_MISSION_ID}; telemetry ${rowsBefore.size} -> ${rows.size} rows; reset archived it`)
   })
 
+  await directPlannerStage(root)
   await harvestStage(root)
   await geometryStage(finalUi, events)
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Mission 3 (v0.1.14): the $0 direct planner, the real worker tools (clock footer, diff_worktree)
+// through SdkAgentTransport with a scripted SDK, a property-check receipt and a real mutant kill.
+
+/** The fixed withdraw: refuses a non-positive or overdrawn amount, else returns the new balance. */
+export const BANK_FIXED = 'export function withdraw(balance, amount) {\n  if (amount < 1 || amount > balance) return { refused: true }\n  return balance - amount\n}\n'
+const BANK_BASE = 'export function withdraw(balance, amount) {\n  if (amount > balance) return { refused: true }\n  return balance - amount\n}\n'
+/** A BFS model of withdraw: every transition is a real call of the export in src/bank.mjs. */
+export const BANK_MODEL = [
+  'let bank',
+  'export default {',
+  "  name: 'bank-withdraw',",
+  "  targetExports: [{ modulePath: 'src/bank.mjs', symbols: ['withdraw'] }],",
+  "  bind(e) { bank = e['src/bank.mjs'] },",
+  '  initialStates: [6],',
+  '  actions: {',
+  '    withdraw: {',
+  "      inputs: { kind: 'integer', values: [2, 3], min: 1, max: 6 },",
+  '      precondition: (b, a) => Number.isInteger(a) && a >= 1 && a <= b,',
+  '      step: (b, a) => bank.withdraw(b, a),',
+  '      postcondition: (before, a, after) => after === before - a,',
+  '    },',
+  '  },',
+  '  invariants: { nonNegative: b => b >= 0 },',
+  '}',
+  '',
+].join('\n')
+const PROPERTY_CMD = `node ${PROPERTY_CLI} --model proofs/bank.model.mjs --repo .`
+const CLOCK_FOOTER = /\n\[clock: \d+s\/\d+s \| turn \d+\/\d+\]$/
+
+export function missionThree(): MissionPacket {
+  const anchor = anchorOf({
+    final_outcome_summary: 'withdraw refuses every non-positive or overdrawn amount and never goes negative',
+    must_be_true: [{ id: 'OC-1', assertion: 'withdraw(balance, amount) in src/bank.mjs refuses amount < 1 or amount > balance and otherwise returns balance - amount' }],
+    must_not_break: [{ id: 'INV-1', invariant: 'A valid withdrawal returns the same balance as before' }],
+    proof_contract: [{ id: 'PR-1', type: 'automated_test', cmd: PROPERTY_CMD, expected: 'the bank-withdraw model is proved exhaustively against the real export' }],
+  })
+  return {
+    mission_id: THIRD_MISSION_ID,
+    goal: 'Make withdraw refuse non-positive amounts',
+    scope: ['src/bank.mjs'],
+    non_goals: ['Deposits'],
+    constraints: ['No new dependencies'],
+    acceptance: ['The bank-withdraw property model passes exhaustively'],
+    open_questions: [],
+    outcome_anchor: anchor,
+  }
+}
+
+type ToolCall = { name: string; text: string }
+
+/**
+ * Mission 3's transport: no orchestrator may run (the direct planner plans at $0), the worker is the
+ * real SdkAgentTransport whose scripted SDK calls the real cswarm tools, and the reviewer probes
+ * withdraw in the staging worktree.
+ */
+export class DirectPlannerTransport implements AgentTransport {
+  orchestratorCalls = 0
+  readonly roles: string[] = []
+  readonly toolCalls: ToolCall[] = []
+  readonly verdicts = new Map<string, ReviewPacket>()
+
+  async runAgent(request: AgentTransportRequest): Promise<AgentTransportResult> {
+    this.roles.push(request.agentRunId)
+    if (request.role === 'opus_orchestrator') {
+      this.orchestratorCalls += 1
+      throw new CswarmError('E2E_UNEXPECTED_AGENT', 'the direct planner must not spawn opus_orchestrator')
+    }
+    if (request.role === 'opus_reviewer') return this.review(request)
+    return new SdkAgentTransport({ sdkQueryFn: this.scriptedSdk(request), mcpServerFactory: (_name, list) => ((this.tools = list as typeof this.tools), { type: 'sdk', name: 'cswarm-tools', instance: {} }) as never }).runAgent(request)
+  }
+
+  private tools: { name: string; handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[] }> }[] = []
+
+  private scriptedSdk(request: AgentTransportRequest): SdkQueryFn {
+    const task = request.task as TaskPacket
+    const call = async (name: string, args: Record<string, unknown>): Promise<string> => {
+      const tool = this.tools.find(item => item.name === name)
+      if (tool === undefined) throw new CswarmError('E2E_UNEXPECTED_AGENT', `the worker has no ${name} tool`)
+      const text = (await tool.handler(args, {})).content.map(part => part.text).join('')
+      this.toolCalls.push({ name, text })
+      return text
+    }
+    const final = JSON.stringify({ status: 'DONE', files_changed: task.edit_targets, verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'property receipt ok' }, notes: 'withdraw refuses amount < 1' })
+    return ((args: { prompt: AsyncIterable<unknown> }) =>
+      (async function* () {
+        await args.prompt[Symbol.asyncIterator]().next()
+        await call('read_slice', { path: 'src/bank.mjs' })
+        await call('write_target', { path: 'src/bank.mjs', content: BANK_FIXED })
+        await call('diff_worktree', {})
+        await call('run_verify', {})
+        yield { type: 'result', subtype: 'success', is_error: false, result: final, num_turns: 4, modelUsage: {} }
+      })()) as unknown as SdkQueryFn
+  }
+
+  private review(request: AgentTransportRequest): AgentTransportResult {
+    const match = /"required_ids":(\[[^\]]*\])/.exec(request.prompt.userMessage)
+    const required = match === null ? [] : (JSON.parse(match[1] as string) as string[])
+    const facts = probe({ bank: join(request.cwd, 'src', 'bank.mjs') }, ["out.zero = JSON.stringify(fn(bank, 'withdraw')?.(6, 0))", "out.over = JSON.stringify(fn(bank, 'withdraw')?.(6, 7))", "out.ok = fn(bank, 'withdraw')?.(6, 2) ?? null"].join('\n'))
+    const pass = facts.zero === '{"refused":true}' && facts.over === '{"refused":true}' && facts.ok === 4
+    const evidence = `withdraw(6,0)=${String(facts.zero)}, withdraw(6,7)=${String(facts.over)}, withdraw(6,2)=${String(facts.ok)}`
+    const entry = (id: string) => ({ id, status: pass ? ('PASS' as const) : ('FAIL' as const), evidence: id.startsWith('PR-') ? `${id} receipt read (the supervisor enforces its exit code)` : evidence })
+    const packet: ReviewPacket = {
+      verdict: pass ? 'PASS' : 'FAIL',
+      spec_verdict: pass ? 'PASS' : 'FAIL',
+      standards_verdict: 'PASS',
+      standards_findings: [],
+      outcome_matrix: required.filter(id => id.startsWith('OC-')).map(entry),
+      invariant_matrix: required.filter(id => id.startsWith('INV-')).map(entry),
+      proof_matrix: required.filter(id => id.startsWith('PR-')).map(entry),
+      fixes: [],
+      summary: pass ? `Wave ${request.wave} meets ${required.join(', ')}.` : `Wave ${request.wave} misses OC-1.`,
+    }
+    this.verdicts.set(request.agentRunId, packet)
+    const usage = { fresh_input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 }
+    const { softCap, hardCap } = capsOf(request.prompt.tier)
+    const at = new Date().toISOString()
+    const ledgerEntry = buildLedgerEntry({ request, counts: usage, source: 'RECONCILED_MODEL_USAGE', lifecycle: 'DONE', turns: 1, peak: 0, softCap, hardCap, startedAt: at, finishedAt: at })
+    return { outcome: 'COMPLETED', finalText: JSON.stringify(packet), packet, ledgerEntry }
+  }
+}
+
+export async function directPlannerStage(root: string): Promise<void> {
+  await stage(`Mission 3 (${THIRD_MISSION_ID}): $0 direct planner, real worker tools, property receipt and a mutant kill`, async note => {
+    writeFile(root, 'src/bank.mjs', BANK_BASE)
+    writeFile(root, 'proofs/bank.model.mjs', BANK_MODEL)
+    git(root, 'add', 'src/bank.mjs', 'proofs/bank.model.mjs')
+    git(root, 'commit', '-q', '-m', 'Add the bank module and its property model')
+    // On the base, the model already catches the bug: a refused amount of 0 silently withdrew nothing.
+    const red = runShell(PROPERTY_CMD, root)
+    expect(red.code === 1 && red.output.includes('SILENT_NOOP_OR_MUTATION_ON_REFUSED_PRECONDITION'), `the base fails the model with a refusal violation (exit ${red.code})`)
+    const transport = new DirectPlannerTransport()
+    const events: SwarmEvent[] = []
+    const engine = new SwarmEngine({
+      repoRoot: root,
+      transport,
+      cacheStaggerMs: 0,
+      measure: { offlineFallback: true },
+      onEvent: event => {
+        const check = validateSwarmEvent(event)
+        if (!check.ok) throw new Error(`invalid event: ${check.errors.join('; ')}`)
+        events.push(event)
+      },
+    })
+    const result = await engine.runMission(missionThree())
+    expect(result.status === 'DONE', `mission 3 ends DONE (got ${result.status}${result.reason === undefined ? '' : `: ${result.reason}`})`)
+    expectEqual(transport.orchestratorCalls, 0, 'opus_orchestrator calls (direct planner)')
+    expectEqual(transport.roles, ['w1-T-01', 'reviewer-w1'], 'mission 3 agent runs')
+    const board = readBoard(root)
+    expectEqual(board.total_waves, 1, 'mission 3 waves')
+    expect(board.decisions.some(item => item.decision.startsWith(DIRECT_PLANNER_DECISION)), 'the board records the direct-planner decision')
+    expect(!board.agent_ledger.some(entry => entry.role === 'orchestrator'), 'no orchestrator row in the agent ledger')
+
+    // The real tools: every executed result ends with the clock footer; diff_worktree shows the edit.
+    expectEqual(transport.toolCalls.map(item => item.name), ['read_slice', 'write_target', 'diff_worktree', 'run_verify'], 'worker tool calls')
+    for (const item of transport.toolCalls) expect(CLOCK_FOOTER.test(item.text), `${item.name} result ends with [clock: ...]`)
+    const diff = transport.toolCalls.find(item => item.name === 'diff_worktree')?.text ?? ''
+    expect(diff.includes(' M src/bank.mjs') && diff.includes('+  if (amount < 1 || amount > balance)'), 'diff_worktree shows the uncommitted withdraw edit')
+    const verify = transport.toolCalls.find(item => item.name === 'run_verify')?.text ?? ''
+    expect(/exit 0|passed|ok/i.test(verify), 'run_verify passes')
+
+    // The ledger: PR-1 exhaustive from its receipt, a real kill by the property-vs-mutant check.
+    const ledger = readProofLedgerFile(root, THIRD_MISSION_ID, board.outcome_anchor.anchor_hash)
+    expect(ledger !== null, 'mission 3 proof ledger validates')
+    const row = ledger.entries.find(item => item.proof_id === 'PR-1')
+    expectEqual([row?.status, row?.assurance_level, row?.target_files], ['VERIFIED', 'exhaustive', ['src/bank.mjs']], 'PR-1 ledger row')
+    const log = readFileSync(join(root, row?.log_path ?? ''), 'utf8')
+    const receipt = parsePropertyReceipts(log)[0]
+    expect(receipt !== undefined && receipt.ok && receipt.assurance_level === 'exhaustive' && receipt.truncated === false, 'PR-1 log holds an exhaustive [CSWARM_PROPERTY_RECEIPT]')
+    const calls = Object.values(receipt.target_calls).reduce((a, b) => a + b, 0)
+    expect(calls >= 1, `the receipt counts ${calls} real withdraw calls`)
+    expect(ledger.mutation_summary.mutants_killed >= 1, `the property model killed ${ledger.mutation_summary.mutants_killed} >= 1 mutant`)
+    expectEqual(ledger.coverage, { checked_files: 1, uncovered: [] }, 'mission 3 coverage')
+    const done = events.find(event => event.type === 'DONE')
+    const summary = done?.type === 'DONE' ? done.proof_summary : undefined
+    expect(summary !== undefined && summary.tiers?.exhaustive === 1, 'the DONE summary counts 1 exhaustive proof')
+    const line = formatProofsLine(summary)
+    expect(line.length <= 97, `the Proofs line is ${line.length} <= 97 columns`)
+    expect(readFileSync(reportPath(root), 'utf8').includes('<h2>Assurance Tiers</h2>'), 'report.html has Assurance Tiers')
+    const reset = runNode(SUPERVISOR_CLI, ['reset', '--repo', root, '--json'], root)
+    expect(reset.code === 0 && reset.json.archived === true, `third reset exited ${reset.code}: ${reset.stdout}`)
+    note(`mission 3: direct planner, 0 orchestrator calls, 1 wave, ${transport.toolCalls.length} real tool results with [clock: ...], diff_worktree shows the edit`)
+    note(`receipt: exhaustive, ${receipt.states_visited} states, ${receipt.transitions_checked} transitions, ${calls} real calls; ${ledger.mutation_summary.mutants_killed}/${ledger.mutation_summary.mutants_tested} mutants killed`)
+    note(`E2E ${line}`)
+  })
 }
 
 // ---------------------------------------------------------------------------------------------

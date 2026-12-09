@@ -29,8 +29,10 @@ Ask only about axes the scout and the conversation have not settled. Zero questi
 ## 3. Propose, then stop
 Call `mcp__cswarm-mod__propose_mission` with a full MissionPacket: `mission_id`, `goal`,
 `outcome_anchor` (OC-/INV-/PR- items, PR with a real `cmd` and `expected`), `scope`,
-`non_goals`, `constraints`, `open_questions: []`. Show the user the returned brief, then STOP.
+`non_goals`, `constraints`, `open_questions: []`. Show the user the returned brief, then stop.
 
+- Add `verification_mode: "disabled"` only when the user's own words say "no verification" (keep
+  them in `goal` or `constraints`); otherwise leave it out. The brief then warns before `/approve`.
 - The user approves with `/approve` (it launches at once) or an unambiguous reply in a later
   turn ("approve", "lgtm", "ship it"). Only then call `dispatch_swarm` with the mission hash.
 - Any other reply (a change, "but", a question) makes the proposal stale: apply it and propose again.

@@ -25,8 +25,8 @@ export const REPO_LESSONS_MAX = 6
 const RULE_KEY_MAX_CHARS = 60
 const TRIGGER_MAX_CHARS = 40
 
-export type LessonCategory = 'verify_failure' | 'anti_slack' | 'need_context' | 'spec_review' | 'standards_review'
-export const LESSON_CATEGORIES: readonly LessonCategory[] = ['verify_failure', 'anti_slack', 'need_context', 'spec_review', 'standards_review']
+export type LessonCategory = 'verify_failure' | 'anti_slack' | 'need_context' | 'spec_review' | 'standards_review' | 'worker_blocker'
+export const LESSON_CATEGORIES: readonly LessonCategory[] = ['verify_failure', 'anti_slack', 'need_context', 'spec_review', 'standards_review', 'worker_blocker']
 
 export type LessonRecord = {
   /** `L-` + the first 8 hex of sha256(signature). */
@@ -175,6 +175,8 @@ const NEED_SLOT: Readonly<Record<string, string>> = {
   other: 'other',
 }
 export const MUTATION_OPERATORS = ['equality', 'boundary', 'boolean', 'logical'] as const
+/** report_blocker kinds that halt a wave (v0.1.14), as lesson slot values. */
+const BLOCKER_SLOT = ['broken-toolchain', 'missing-env-or-cred', 'contradictory-spec'] as const
 export type MutationOperatorName = (typeof MUTATION_OPERATORS)[number]
 
 type SlotSpec = { pattern: RegExp; max: number } | { values: readonly string[] }
@@ -188,6 +190,7 @@ const SLOTS: Readonly<Record<string, SlotSpec>> = {
   dir: token(30),
   id: token(40),
   op: { values: MUTATION_OPERATORS },
+  blocker: { values: BLOCKER_SLOT },
 }
 
 /** Every sentence a lesson's rule may be. `{slot}` is filled from SLOTS only. */
@@ -198,6 +201,8 @@ export const LESSON_TEMPLATES = {
   bugfix_missing_test: { category: 'anti_slack', trigger: /^BUGFIX_MISSING_REGRESSION_TEST$/, text: 'Bugfix tasks on {ext} files must add a regression test to edit_targets that fails before the fix.' },
   bugfix_passed_on_base: { category: 'anti_slack', trigger: /^BUGFIX_TEST_PASSED_ON_BASE$/, text: 'The {ext} bugfix test passed without the fix: assert the buggy behavior so the test fails on base.' },
   weak_tests: { category: 'anti_slack', trigger: /^WEAK_TESTS_SURVIVED_ALL_MUTANTS$/, text: 'Tests on {ext} code survived {op} mutants: assert exact results and boundaries, not only that code runs.' },
+  property_insensitive: { category: 'anti_slack', trigger: /^PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS$/, text: 'A property model of {ext} code passed with the code mutated: bind it to the real exports and assert results.' },
+  worker_blocker: { category: 'worker_blocker', trigger: /^WORKER_BLOCKER_[A-Z_]{1,40}$/, text: '{ext} tasks stopped on a {blocker} blocker: fix it in the repo or brief before the next run.' },
   verify_failed: { category: 'verify_failure', trigger: /^VERIFY_EXIT_NONZERO$/, text: '{runner} failed ({kind}) on {ext} edits: run_verify after each edit, fix every failure before DONE.' },
   need_context: { category: 'need_context', trigger: /^NEED_CONTEXT$/, text: '{ext} tasks needed {need} files under {dir}: list them in read_only_refs when planning.' },
   spec_miss: { category: 'spec_review', trigger: /^(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*$/, text: 'Spec miss on {id} in {ext} edits: prove it with a test at the test_seam before DONE.' },
@@ -469,12 +474,26 @@ export function gateStopLesson(
       return { ...base, category: 'anti_slack', trigger_code: code, template: 'bugfix_passed_on_base', params: { ext } }
     case 'WEAK_TESTS_SURVIVED_ALL_MUTANTS':
       return { ...base, category: 'anti_slack', trigger_code: code, template: 'weak_tests', params: { ext, op: slotValue('op', input.operator, 'equality') } }
+    case 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS':
+      return { ...base, category: 'anti_slack', trigger_code: code, template: 'property_insensitive', params: { ext } }
     case 'VERIFY_FAILED': {
       const kind = slotValue('kind', (errorKindOf(input.log_text ?? '') ?? `exit-${input.exit_code ?? 1}`).replace(/\s+/g, '-'), 'error')
       return { ...base, category: 'verify_failure', trigger_code: 'VERIFY_EXIT_NONZERO', template: 'verify_failed', params: { runner, kind, ext } }
     }
     default:
       return undefined
+  }
+}
+
+/** A worker's report_blocker that halted the wave (v0.1.14): the kind only, never the worker's summary. */
+export function workerBlockerLesson(input: { kind: 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'; edit_targets: readonly string[]; mission_id: string }): LessonInput {
+  return {
+    category: 'worker_blocker',
+    trigger_code: `WORKER_BLOCKER_${input.kind.toUpperCase()}`,
+    edit_targets: input.edit_targets,
+    mission_id: input.mission_id,
+    template: 'worker_blocker',
+    params: { ext: extSlotOf(input.edit_targets), blocker: input.kind.replace(/_/g, '-') },
   }
 }
 

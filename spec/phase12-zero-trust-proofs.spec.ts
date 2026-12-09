@@ -129,11 +129,11 @@ describe('invariants', () => {
     expect(tokens).toBeLessThanOrEqual(policy.opus_reviewer.basePromptFallbackTokens)
   })
 
-  it('version 0.1.13 everywhere', () => {
+  it('version 0.1.14 everywhere', () => {
     const read = (path: string) => (JSON.parse(readFileSync(join(PLUGIN_ROOT, path), 'utf8')) as { version?: string; plugins?: { version?: string }[] })
-    expect(read('package.json').version).toBe('0.1.13')
-    expect(read('.claude-plugin/plugin.json').version).toBe('0.1.13')
-    expect(read('.claude-plugin/marketplace.json').plugins?.[0]?.version).toBe('0.1.13')
+    expect(read('package.json').version).toBe('0.1.14')
+    expect(read('.claude-plugin/plugin.json').version).toBe('0.1.14')
+    expect(read('.claude-plugin/marketplace.json').plugins?.[0]?.version).toBe('0.1.14')
     expect(checkVersions().status).toBe('PASS')
   })
 })
@@ -349,8 +349,8 @@ describe('red-on-base bugfix gate', () => {
     expect(ledger.entries).toEqual([expect.objectContaining({ proof_id: 'PR-1', status: 'VERIFIED', command_sha256: commandSha256('true'), exit_code: 0 })])
     expect(ledger.entries[0]?.covered_tree_or_files_hash).toMatch(/^files:[0-9a-f]{64}$/)
     const done = ofType(run.events, 'DONE')[0]
-    expect(done?.proof_summary).toEqual({ verified: 1, total: 1, red: 1, killed: 1, waivers: 0, tags: [] })
-    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 PRs · Red/Mut: 1R/1K · Waivers: 0 (none)')
+    expect(done?.proof_summary).toEqual({ verified: 1, total: 1, red: 1, killed: 1, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 } })
+    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 PRs (0E/0B/1S) · Red/Mut: 1R/1K · Waived: 0 (none)')
     const html = readFileSync(reportPath(repo.root), 'utf8')
     expect(statSync(reportPath(repo.root)).mode & 0o777).toBe(0o600)
     expect(bytes(html)).toBeLessThan(REPORT_MAX_BYTES)
@@ -424,6 +424,8 @@ describe('micro-mutator', () => {
     expect(ledgerOf(repo.root).waivers).toEqual([
       { scope_id: 'T1', gate: 'vacuous_test', reason: 'wiring_task' },
       { scope_id: 'T1', gate: 'micro_mutation', reason: 'wiring_task' },
+      // v0.1.14: the wiring task's changed code is excused from the coverage gate by name.
+      { scope_id: 'T1', gate: 'wiring', reason: 'wiring_task', excused_files: ['src/vote.mjs'] },
     ])
   })
 
@@ -467,7 +469,7 @@ describe('proof ledger', () => {
     expect(reusableEntry(ledger, { id: 'PR-2', cmd: 'npm run build' }, TREE_C)).toBeUndefined()
     addWaiver(ledger, { scope_id: 'T1', gate: 'micro_mutation', reason: 'slow_verify' })
     addWaiver(ledger, { scope_id: 'T1', gate: 'micro_mutation', reason: 'slow_verify' })
-    expect(summarizeProofLedger(ledger, anchor.proof_contract)).toEqual({ verified: 1, total: 2, red: 0, killed: 0, waivers: 1, tags: ['slow'] })
+    expect(summarizeProofLedger(ledger, anchor.proof_contract)).toEqual({ verified: 1, total: 2, red: 0, killed: 0, waivers: 1, tags: ['slow'], tiers: { exhaustive: 0, bounded: 0, sampled: 1 } })
   })
 
   it('is 0600 and atomic; a foreign, malformed or git-tracked file is never trusted', () => {
@@ -502,7 +504,7 @@ describe('proof ledger', () => {
     const line = formatProofsLine({ verified: 12, total: 12, red: 10, killed: 40, waivers: 120, tags })
     expect(line.length).toBeLessThanOrEqual(WAKE_PROMPT_MAX_COLUMNS)
     expect(WAKE_PROMPT_MAX_COLUMNS).toBe(97)
-    expect(line.startsWith('Proofs: 12/12 PRs · Red/Mut: 10R/40K · Waivers: 120 (')).toBe(true)
+    expect(line.startsWith('Proofs: 12/12 PRs (0E/0B/12S) · Red/Mut: 10R/40K · Waived: 120 (')).toBe(true)
   })
 
   it('DONE and BLOCKED events accept a proof_summary and reject a malformed one', () => {
@@ -777,7 +779,7 @@ describe('swarm-doctor', () => {
     writeFileSync(join(root, 'supervisor', 'cli.ts'), '')
     expect(checkDist(root)).toMatchObject({ status: 'FAIL' })
     expect(checkDist(root).detail).toContain(`Run npm run build in ${root}`)
-    for (const name of ['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry']) writeFileSync(join(root, 'dist', `${name}.mjs`), '')
+    for (const name of ['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'property-check']) writeFileSync(join(root, 'dist', `${name}.mjs`), '')
     const old = new Date('2020-01-01T00:00:00Z')
     for (const name of readdirSync(join(root, 'dist'))) utimesSync(join(root, 'dist', name), old, old)
     expect(checkDist(root)).toMatchObject({ status: 'WARN', detail: expect.stringContaining('Run npm run build in') })

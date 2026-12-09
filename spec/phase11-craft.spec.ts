@@ -26,7 +26,7 @@ import { ENGINEERING_CRAFT, TIER_SYSTEM_PROMPTS, engineeringCraftBlock, taskMode
 import { SdkAgentTransport } from '../supervisor/transport'
 import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, ofType, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
-import { PLUGIN_ROOT, cleanupTemp, forbidNetwork } from './helpers'
+import { cleanupTemp, forbidNetwork, PLUGIN_ROOT, stripClock } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(() => forbidNetwork())
@@ -289,7 +289,7 @@ function fakeSdk(script: (call: (name: string, args: Record<string, unknown>) =>
       await iterator.next()
       const call = async (name: string, input: Record<string, unknown>) => {
         const tool = tools.find(item => item.name === name) as FakeTool
-        return (await tool.handler(input, {})).content.map(part => part.text).join('')
+        return stripClock((await tool.handler(input, {})).content.map(part => part.text).join(''))
       }
       await script(call)
       yield { type: 'result', subtype: 'success', is_error: false, result: '{"status":"DONE","files_changed":["src/a.ts"],"verify":{"cmd":"x","exit_code":0,"passed":true,"summary":"ok"},"notes":"n"}', modelUsage: {} }

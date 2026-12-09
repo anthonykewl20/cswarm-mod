@@ -2,6 +2,43 @@
 
 All notable changes to cswarm-mod are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.14] - 2026-12-10
+
+Epistemic verification tiers, a zero-trust BFS property checker and an unhobbled worker harness. `skill_version` stays `0.1.0` and `budget-policy.json` is unchanged, so the policy hash (`9da97320…651a5b`) and existing `ADMIT` receipts stay valid. The Sonnet base prompt (system + tools + worst-case header) is 4,650 of 5,000 tokens, with 350 spare.
+
+### Added
+
+- **`FEAT-39` assurance tiers:**
+  - Ledger rows gain `assurance_level` (`exhaustive`, `bounded`, `sampled`, `waived`, `unverified`), `liveness_verdict` and `target_files`.
+  - The ledger gains `task_checks` (at most 200), `verification_mode`, `summary_verdict` and `coverage`. v0.1.13 ledgers still load, and their rows count as sampled.
+  - `proof_summary` gains `tiers` and `verification_disabled`.
+- **`FEAT-39` property checker** (`supervisor/property-checker.ts`, `dist/property-check.mjs`, `scripts/property-check.mjs`, 0 tokens):
+  - BFS over a model's states, with boundary-value injection and real-export binding (`SHADOW_MODEL_NO_TARGET_CALL`).
+  - Refusal immutability (`SILENT_NOOP_OR_MUTATION_ON_REFUSED_PRECONDITION`) and the `VACUOUS_*` non-vacuity gates.
+  - Tarjan-SCC liveness (`LIVENESS_DEAD_END_OR_TRAP_SCC`, `BOUNDED_CANNOT_DECIDE_LIVENESS` with `undecided_on_bounded`).
+  - A strict canonical `[CSWARM_PROPERTY_RECEIPT]` line.
+- **`FEAT-39` receipts are claims:**
+  - Target files count only if they are changed non-test code inside the worktree. Test, dependency, `.swarm/` and `.git/` paths and out-of-tree symlinks are dropped, and a receipt left with no target is ignored.
+  - An exhaustive receipt runs up to 2 single-site mutants of its targets (changed lines first) in at most 6,000 ms. A kill counts only when the same model's receipt turns `ok:false`, so another failing test in the command does not count.
+  - With no kill the tier is downgraded to `bounded`. A survivor on a changed line with budget left stops with `PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS`, recorded with a closed-template lesson.
+- **`FEAT-40` coverage gate:** `UNCOVERED_CODE_NO_RULE` names every changed non-test file that no passing check covers and no waiver excuses. New waiver gates `wiring` and `layout_or_copy` carry `excused_files` (at most 50).
+- **`FEAT-40` report sections:** `report.html` gains "Assurance Tiers", "Waivers & Excused Code" and an Assurance column.
+- **`FEAT-40` `verification_mode`** (`standard` | `disabled`):
+  - `disabled` is allowed only when the goal or a constraint says "no verification" as an instruction (not negated, questioned or descriptive); otherwise `INVALID_VERIFICATION_OPTOUT`. The engine reads the mode from the anchor-checked mission, never from the ledger file.
+  - When disabled: the brief shows a warning line before `/approve`, the ledger is stamped `NOTHING_WAS_VERIFIED`, `report.html` opens with a banner, and the wake-up line reads `Proofs: NOTHING WAS VERIFIED (disabled via "no verification" in brief)`.
+- **`FEAT-41` direct planner** (`supervisor/direct-planner.ts`): a 1–2 explicit-file scope with an automated test proof is planned as a single `ADMIT` wave at $0, with 0 orchestrator turns.
+- **`FEAT-41` worker tools:**
+  - A `[clock: <elapsed>s/<budget>s | turn <n>/<max>]` footer on every executed tool result.
+  - Sonnet `diff_worktree`, at most 2,400 bytes.
+  - Sonnet `report_blocker`, with kinds `missing_slice`, `broken_toolchain`, `missing_env_or_cred` and `contradictory_spec`. `WORKER_BLOCKER_<KIND>` stops the wave, and telemetry records `blocker_kind`.
+- **`FEAT-41` review check #20 `prompt-audit`:** flags ALL-CAPS boosters, `<thinking>` tags, token countdowns, and skills of 60 lines or more.
+- **E2E:** a third mission runs the direct planner, real worker tools, a property receipt that is red on base and exhaustive after the fix, and a real mutant kill.
+
+### Changed
+
+- The wake-up line is now `Proofs: <ok>/<total> PRs (<E>E/<B>B/<S>S) · Red/Mut: <R>R/<K>K · Waived: <W>` (at most 97 columns).
+- Prompts lost their ALL-CAPS boosters, and the Sonnet rules and result shape are shorter. `engineering-craft` was trimmed.
+
 ## [0.1.13] - 2026-12-10
 
 Zero-trust proof gates, a proof ledger, stalled-review triage, risk-first waves and `/swarm-doctor`. `skill_version` stays `0.1.0` and `budget-policy.json` is unchanged, so the policy hash (`9da97320…651a5b`) and existing `ADMIT` receipts stay valid. No system prompt changed. The `<FIX_DISPOSITIONS>` block (at most 450 bytes) goes only to the cycle-2 reviewer, and fixer instructions travel in the fix task's contract.
@@ -119,6 +156,7 @@ First public release. The version is below 1.0.0, so under Semantic Versioning t
 - **$0 telemetry and evals:** `analyze-telemetry` proposes budget-policy diffs from `.swarm/telemetry/outcomes.jsonl`, and `promote-failure-to-eval` turns failed attempts into secret-scrubbed eval candidates. Neither calls a model.
 - An offline end-to-end smoke test (`npm run test:e2e`) that makes zero model calls.
 
+[0.1.14]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.14
 [0.1.13]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.13
 [0.1.12]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.12
 [0.1.11]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.11

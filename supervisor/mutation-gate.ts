@@ -22,6 +22,7 @@ import { isTestFilePath } from './anti-slack'
 import { runDeterministicCommand, toolchainBinDirs } from './deterministic-runner'
 import type { DeterministicRunResult } from './deterministic-runner'
 import { CswarmError, git, sha256Hex } from './support'
+import { parsePropertyReceipts } from './property-checker'
 import { createRedCheckWorktree, redCheckWorktreePath, removeRedCheckWorktree } from './worktree-manager'
 
 /** The red-on-base run gets at most this long (or the verify timeout, if shorter). */
@@ -428,6 +429,12 @@ export async function runMicroMutation(input: {
   onZeroTokenStep?: () => Promise<void> | void
   /** Files snapshotted before the first mutant and put back byte for byte after the last (the edit targets). */
   restoreTargets?: readonly string[]
+  /** Mutants to try (default MUTATION_MAX_MUTANTS). */
+  maxMutants?: number
+  /** Wall budget of all mutants together (default MUTATION_TOTAL_BUDGET_MS). */
+  budgetMs?: number
+  /** A completed non-zero run counts as a kill only if this accepts its log (default: any). */
+  isKill?: (logPath: string) => boolean
 }): Promise<MutationReport> {
   const snapshot = snapshotFiles(input.worktree, input.restoreTargets ?? [])
   const report: MutationReport = { candidates: input.sites.length, tested: 0, killed: 0, timedOut: 0, survivors: [], mutants: [], earlyExit: false, budgetExhausted: false, weak: false, restored: [] }
@@ -444,12 +451,13 @@ type MutateInput = Parameters<typeof runMicroMutation>[0]
 
 async function mutate(input: MutateInput, report: MutationReport): Promise<void> {
   const now = input.now ?? (() => Date.now())
-  const chosen = selectMutants(input.sites)
+  const chosen = selectMutants(input.sites, input.maxMutants ?? MUTATION_MAX_MUTANTS)
+  const budget = input.budgetMs ?? MUTATION_TOTAL_BUDGET_MS
   const started = now()
   const perMutant = mutantTimeoutMs(input.baselineMs)
   for (const [n, site] of chosen.entries()) {
     if (input.signal?.aborted === true) break
-    const remaining = MUTATION_TOTAL_BUDGET_MS - (now() - started)
+    const remaining = budget - (now() - started)
     if (remaining < MUTANT_TIMEOUT_MIN_MS) {
       report.budgetExhausted = true
       break
@@ -469,7 +477,7 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
     if (run === undefined) continue
     if (run.aborted) break
     report.tested += 1
-    const killed = run.exitCode !== 0 && !run.timedOut
+    const killed = run.exitCode !== 0 && !run.timedOut && (input.isKill?.(input.logPathOf(n + 1)) ?? true)
     report.mutants.push({ site: siteLabel(site), operator: site.operator, exitCode: run.exitCode, timedOut: run.timedOut, killed, durationMs: run.durationMs })
     if (run.timedOut) {
       report.timedOut += 1
@@ -517,4 +525,104 @@ export function restoreFiles(root: string, snapshot: ReadonlyMap<string, Buffer 
     }
   }
   return changed.sort()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Property-vs-mutant sensitivity (v0.1.14)
+//
+// An exhaustive property receipt is a claim about the production files it bound to. Before it
+// counts, up to PROPERTY_MUTANT_MAX single-site mutants of those files are run against the same
+// command under a PROPERTY_MUTANT_BUDGET_MS wall budget, stopping at the first kill. Sites come
+// from the changed lines of those files when there are enough, else from the whole files. A kill
+// counts only when the same model's own receipt turns ok:false (another test in the command
+// failing proves nothing about the model). No kill means the receipt stays unconfirmed (bounded,
+// not exhaustive); on changed-line sites with a completed survivor and budget left it is
+// insensitive: PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS. Every file gets its exact bytes back.
+
+export const PROPERTY_MUTANT_MAX = 2
+export const PROPERTY_MUTANT_BUDGET_MS = 6_000
+/** A receipt's target files need at least this many mutable sites before the cross-check runs. */
+export const PROPERTY_MIN_SITES = 2
+
+/** Every mutation site of whole source files as they are in `root` now (unreadable files give none). */
+export function wholeFileSites(root: string, files: readonly string[]): MutationSite[] {
+  const lines: AddedLine[] = []
+  const sources = [...new Set(files)].filter(file => !isTestFilePath(file))
+  for (const file of sources) {
+    let text: string
+    try {
+      text = readFileSync(join(root, ...file.split('/')), 'utf8')
+    } catch {
+      continue
+    }
+    text.split('\n').forEach((line, index) => lines.push({ file, line: index + 1, text: line }))
+  }
+  return findMutationSites(lines, opaqueLinesOf(root, sources))
+}
+
+export type PropertySensitivity = MutationReport & {
+  sites: number
+  ran: boolean
+  /** Sites were the changed lines of the bound files (a survivor there is conclusive). */
+  scoped: boolean
+  /** A mutant made one of `models` report ok:false. */
+  confirmed: boolean
+  insensitive: boolean
+}
+
+/** Did this mutant run's log hold a failing receipt of one of `models`? */
+export function modelFailedIn(logPath: string, models: readonly string[]): boolean {
+  let text: string
+  try {
+    text = readFileSync(logPath, 'utf8')
+  } catch {
+    return false
+  }
+  return parsePropertyReceipts(text).some(receipt => !receipt.ok && models.includes(receipt.model))
+}
+
+/**
+ * The cross-check of an exhaustive receipt of `models` over `files` in `worktree` (`cmd` is the
+ * command that emitted it). `changedSites` are the sites on the files' changed lines; with fewer
+ * than PROPERTY_MIN_SITES of them the whole files are used, and survivors are then inconclusive.
+ * Skipped (ran: false) below PROPERTY_MIN_SITES sites in all.
+ */
+export async function runPropertySensitivityCheck(input: {
+  repoRoot: string
+  worktree: string
+  files: readonly string[]
+  models: readonly string[]
+  changedSites?: readonly MutationSite[]
+  /** More files to snapshot and put back (the task's edit targets). */
+  restoreTargets?: readonly string[]
+  cmd: string
+  baselineMs: number
+  logPathOf: (n: number) => string
+  signal?: AbortSignal
+  now?: () => number
+  onZeroTokenStep?: () => Promise<void> | void
+}): Promise<PropertySensitivity> {
+  const changed = (input.changedSites ?? []).filter(site => input.files.includes(site.file))
+  const scoped = changed.length >= PROPERTY_MIN_SITES
+  const sites = scoped ? changed : wholeFileSites(input.worktree, input.files)
+  const empty: MutationReport = { candidates: sites.length, tested: 0, killed: 0, timedOut: 0, survivors: [], mutants: [], earlyExit: false, budgetExhausted: false, weak: false, restored: [] }
+  if (sites.length < PROPERTY_MIN_SITES || input.models.length === 0) return { ...empty, sites: sites.length, ran: false, scoped, confirmed: false, insensitive: false }
+  const report = await runMicroMutation({
+    repoRoot: input.repoRoot,
+    worktree: input.worktree,
+    sites,
+    verifyCmd: input.cmd,
+    baselineMs: input.baselineMs,
+    logPathOf: input.logPathOf,
+    restoreTargets: [...new Set([...input.files, ...(input.restoreTargets ?? [])])],
+    isKill: logPath => modelFailedIn(logPath, input.models),
+    maxMutants: PROPERTY_MUTANT_MAX,
+    budgetMs: PROPERTY_MUTANT_BUDGET_MS,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...(input.now === undefined ? {} : { now: input.now }),
+    ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
+  })
+  const completed = report.tested - report.timedOut
+  const confirmed = report.killed >= 1
+  return { ...report, sites: sites.length, ran: true, scoped, confirmed, insensitive: scoped && !confirmed && completed >= 1 && !report.budgetExhausted }
 }

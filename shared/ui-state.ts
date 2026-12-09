@@ -1611,6 +1611,7 @@ export function formatMissionBrief(mission: MissionPacket, facts: ProposalFacts,
     `Base \`${facts.base_branch}\` @ \`${facts.base_commit.slice(0, 12)}\` · mission hash \`${facts.mission_hash.slice(0, 12)}\` · anchor \`${facts.anchor_hash.slice(0, 12)}\``,
     '',
   ]
+  if (mission.verification_mode === 'disabled') lines.push(VERIFICATION_DISABLED_BRIEF_LINE, '')
   if (approved) {
     lines.push(`**Fast track (/swarm):** approved as proposed. Call \`mcp__cswarm-mod__dispatch_swarm\` with mission_hash \`${facts.mission_hash}\` now.`)
   } else {
@@ -1703,13 +1704,21 @@ export function wakeMarker(nonce: string): string {
  * The one Main Chat prompt a finished, blocked or waiting run sends: what happened, the Outcome
  * & Proof Audit Matrix, any blocker with its log and partial diff, and the whole-run token ledger.
  */
+/** The Brief's warning line before /approve when the user turned verification off (v0.1.14). */
+export const VERIFICATION_DISABLED_BRIEF_LINE = 'Verification: DISABLED ("no verification" — report will state nothing was verified)'
+/** The wake-up proof line of a run whose verification was turned off in the brief (v0.1.14), verbatim. */
+export const NOTHING_VERIFIED_PROOFS_LINE = 'Proofs: NOTHING WAS VERIFIED (disabled via "no verification" in brief)'
+
 /**
- * The proof ledger in one line of at most WAKE_PROMPT_MAX_COLUMNS (v0.1.13):
- * `Proofs: <verified>/<total> PRs · Red/Mut: <red>R/<killed>K · Waivers: <n> (<tags | none>)`.
- * Tags are dropped from the end (then cut) until the line fits.
+ * The proof ledger in one line of at most WAKE_PROMPT_MAX_COLUMNS (v0.1.14):
+ * `Proofs: <ok>/<total> PRs (<E>E/<B>B/<S>S) · Red/Mut: <R>R/<K>K · Waived: <W> (<tags | none>)`.
+ * Tags are dropped from the end (then cut) until the line fits. A run whose brief said
+ * "no verification" gets NOTHING_VERIFIED_PROOFS_LINE instead.
  */
 export function formatProofsLine(summary: ProofSummaryFacts): string {
-  const head = `Proofs: ${summary.verified}/${summary.total} PRs · Red/Mut: ${summary.red}R/${summary.killed}K · Waivers: ${summary.waivers}`
+  if (summary.verification_disabled === true) return NOTHING_VERIFIED_PROOFS_LINE
+  const t = summary.tiers ?? { exhaustive: 0, bounded: 0, sampled: summary.verified }
+  const head = `Proofs: ${summary.verified}/${summary.total} PRs (${t.exhaustive}E/${t.bounded}B/${t.sampled}S) · Red/Mut: ${summary.red}R/${summary.killed}K · Waived: ${summary.waivers}`
   const tags = summary.tags.filter(tag => /^[a-z0-9_-]{1,12}$/.test(tag))
   for (let n = tags.length; n >= 0; n--) {
     const shown = n === 0 ? (summary.waivers === 0 ? 'none' : '…') : `${tags.slice(0, n).join(',')}${n < tags.length ? ',…' : ''}`

@@ -6,8 +6,10 @@
 //      built-ins, no npm imports, extensionless relative imports, no `h` / `Fragment` imports, no
 //      `$.theme.set/clear`, no `backgroundColor`, a `next.called` guard in every block-bodied
 //      `.catch`), skills/*/SKILL.md (< 60 lines, frontmatter, visibility flags), every
-//      `current_action` assignment in supervisor/*.ts clamped, and `.eval-staging/` gitignored and
-//      out of the package.
+//      `current_action` assignment in supervisor/*.ts clamped, `.eval-staging/` gitignored and
+//      out of the package, and (check #20, v0.1.14) the prompt audit: skills/*/SKILL.md and the
+//      base prompts (supervisor/prompts.ts, supervisor/tier-prompts.ts) hold no ALL-CAPS prose
+//      booster, no <thinking> tag and no anxious remaining-token countdown.
 //   2. Build, validator and double-pass test gate: npm run build, both tsc --noEmit, claude plugin
 //      validate --strict (0 errors / 0 warnings / 0 advice) for the plugin and the standalone
 //      marketplace.json, the Vitest suite, claude plugin test, the E2E dry run twice with digest
@@ -204,6 +206,43 @@ export function scanLessonsStore(file: string, text: string): Finding[] {
   return findings
 }
 
+/** Prose boosters: always flagged when they stand as words (an identifier like `IMPORTANT_X` does not). */
+const BOOSTER_WORDS = /(?<![A-Za-z0-9_`'"])(?:CRITICAL|MANDATORY|IMPORTANT)(?![A-Za-z0-9_`'"])/g
+/** Shouted rules: `MUST NOT` and `NEVER ` (an error code, a quoted token or an identifier does not count). */
+const SHOUTED_RULES = /(?<![A-Za-z0-9_`'"])(?:MUST NOT|NEVER )/g
+/** Anxious countdowns: a remaining-token count in a base prompt (warnings belong only in the soft-cap wrap-up). */
+const COUNTDOWN = /\b\d[\d,_]*\s*tokens?\s+(?:left|remaining)\b|\bremaining[- ]tokens?\b|\btokens? (?:left|remaining)\b|\byou have \d[\d,_]*\s*tokens?\b/gi
+
+/**
+ * Check #20, prompt-audit (v0.1.14): a SKILL.md under SKILL_MAX_LINES lines, and in it or a base
+ * prompt source no `<thinking>` tag, no anxious token countdown and no ALL-CAPS prose booster.
+ * Markdown code spans are skipped; in a prompt source, comments are skipped.
+ */
+export function scanPromptAudit(file: string, text: string): Finding[] {
+  const findings: Finding[] = []
+  const add = (line: number, message: string) => findings.push({ check: 'prompt-audit', file, line, message })
+  const markdown = file.endsWith('.md')
+  const lines = text.replace(/\n$/, '').split('\n')
+  if (markdown && lines.length >= SKILL_MAX_LINES) add(lines.length, `${lines.length} lines (must stay under ${SKILL_MAX_LINES})`)
+  let fenced = false
+  lines.forEach((raw, index) => {
+    if (markdown && /^\s*```/.test(raw)) {
+      fenced = !fenced
+      return
+    }
+    if (fenced || (!markdown && /^\s*(?:\/\/|\*|\/\*)/.test(raw))) return
+    const line = markdown ? raw.replace(/`[^`]*`/g, '``') : raw
+    if (/<\/?thinking>/i.test(line)) add(index + 1, '<thinking> tag in a prompt')
+    for (const hit of line.matchAll(COUNTDOWN)) add(index + 1, `anxious token countdown: ${hit[0]}`)
+    for (const hit of line.matchAll(BOOSTER_WORDS)) add(index + 1, `ALL-CAPS booster: ${hit[0]}`)
+    for (const hit of line.matchAll(SHOUTED_RULES)) add(index + 1, `ALL-CAPS booster: ${hit[0].trim()}`)
+  })
+  return findings
+}
+
+/** The base prompt sources check #20 audits besides skills/*\/SKILL.md. */
+export const PROMPT_AUDIT_SOURCES = ['supervisor/prompts.ts', 'supervisor/tier-prompts.ts'] as const
+
 /** `.eval-staging/` is gitignored and can never enter the npm package. */
 export function scanPackaging(gitignore: string, packageJson: string): Finding[] {
   const findings: Finding[] = []
@@ -263,6 +302,7 @@ export function staticAudit(root: string): StaticAudit {
   const htmlReport = scanHtmlReport('supervisor/html-report.ts', read('supervisor/html-report.ts'))
   const skillBlock = scanSkillBlock('hooks/register.ts', read('hooks/register.ts'))
   const lessonTemplates = scanLessonsStore('supervisor/lessons-store.ts', read('supervisor/lessons-store.ts'))
+  const promptAudit = [...skills.flatMap(path => scanPromptAudit(rel(path), readFileSync(path, 'utf8'))), ...PROMPT_AUDIT_SOURCES.flatMap(name => scanPromptAudit(name, read(name)))]
   const byCheck = (ids: string[]) => modFindings.filter(item => ids.includes(item.check))
   return {
     rows: [
@@ -275,6 +315,7 @@ export function staticAudit(root: string): StaticAudit {
       { label: 'report.html escaped, no http(s)/assets', findings: htmlReport, detail: 'escapeHtml & < > " \'' },
       { label: 'All 7 slash commands Skill-blocked', findings: skillBlock, detail: 'PERSON_ONLY_COMMANDS' },
       { label: 'Lessons from closed templates only', findings: lessonTemplates, detail: 'no raw prose' },
+      { label: '#20 prompt-audit (caps/thinking/countdown)', findings: promptAudit, detail: `${skills.length + PROMPT_AUDIT_SOURCES.length} prompt files` },
     ],
   }
 }

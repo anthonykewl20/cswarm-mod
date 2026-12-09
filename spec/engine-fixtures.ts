@@ -102,6 +102,8 @@ export type Partial_ = {
   admitted?: Record<string, unknown>[]
   /** Workers: the run's edit / verify order (absent: the worker made no tracked call). */
   editVerify?: EditVerifyLedger
+  /** Workers (v0.1.14): what report_blocker named. */
+  blocker?: AgentTransportResult['blocker']
 }
 export type Handler = (request: AgentTransportRequest, nth: number) => Promise<Partial_> | Partial_
 
@@ -135,6 +137,7 @@ export function finalize(request: AgentTransportRequest, partial: Partial_): Age
     ledgerEntry,
     ...(request.role === 'sonnet_coder' ? { verifyRuns: [], ...(partial.editVerify === undefined ? {} : { editVerify: partial.editVerify }) } : {}),
     ...(partial.missingFiles === undefined ? {} : { missingFiles: partial.missingFiles }),
+    ...(partial.blocker === undefined ? {} : { blocker: partial.blocker }),
     ...(request.role === 'opus_orchestrator' ? { admitted: partial.admitted ?? [], planned: partial.planned ?? false } : {}),
   }
 }

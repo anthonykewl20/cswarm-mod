@@ -5,7 +5,7 @@ import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
-import { anchorHashPreimage, validateMissionForProposal, validateOutcomeAnchor } from '../shared/schemas'
+import { anchorHashPreimage, briefSaysNoVerification, validateMissionForProposal, validateOutcomeAnchor } from '../shared/schemas'
 import type { MissionPacket } from '../shared/schemas'
 import { resolveBaseBranch } from './board-store'
 import { errnoOf, messageOf, resolveCommit, resolveRepoRoot, sha256Hex } from './support'
@@ -154,6 +154,10 @@ export function validateMission(repo: string, raw: unknown): MissionValidation {
     } else {
       anchorHash = expected
     }
+  }
+  // v0.1.14: verification may be turned off only by a person, in the brief's own words.
+  if (typeof mission === 'object' && mission !== null && mission.verification_mode === 'disabled' && !briefSaysNoVerification(mission)) {
+    errors.push('INVALID_VERIFICATION_OPTOUT: $.verification_mode "disabled" needs the words "no verification" in the goal or a constraint; only the user can turn verification off')
   }
   if (Array.isArray(mission?.scope)) {
     const scopeErrors = checkScope(repoRoot, mission.scope.filter((item): item is string => typeof item === 'string'))

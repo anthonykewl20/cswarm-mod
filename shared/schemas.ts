@@ -475,6 +475,50 @@ export type MissionPacket = {
   outcome_anchor: OutcomeAnchor
   merge_cmd?: string
   fast_track_slash_swarm?: boolean
+  /**
+   * v0.1.14: 'standard' (the default) runs every proof gate; 'disabled' is the human opt-out, valid
+   * only when "no verification" appears in the goal or a constraint (INVALID_VERIFICATION_OPTOUT).
+   */
+  verification_mode?: VerificationMode
+}
+
+export type VerificationMode = 'standard' | 'disabled'
+export const VERIFICATION_MODES: readonly VerificationMode[] = ['standard', 'disabled']
+/** The phrase a human must write in the brief to turn verification off. */
+
+/** A mission's verification mode ('standard' when left out). */
+export function verificationModeOf(mission: Pick<MissionPacket, 'verification_mode'>): VerificationMode {
+  return mission.verification_mode ?? 'standard'
+}
+
+const CLAUSE_MARKS = ['.', ';', '!', '?', '\n']
+/** Another negation in the same clause ("must not skip ... unless", "doesn't want ...") voids the opt-out. */
+const OTHER_NEGATION = /\b(?:not|never|without|nor|unless|except|cannot)\b|n't\b/i
+/** "no verification of the token", "no verification is done": a description of the code, not an instruction. */
+const DESCRIPTIVE_TAIL = /^\s+(?:of|for|on|in|at|by|from|that|which|is|was|are|were|happens|occurs|exists|step|logic|code|check)\b/i
+
+/**
+ * Does this one text say "no verification" as an instruction? Fail-closed like the v0.1.13 gate
+ * waivers: a question, another negation in the clause, or a descriptive tail
+ * ("login does no verification of the token") does not count.
+ */
+export function saysNoVerification(text: string): boolean {
+  for (const hit of text.matchAll(/\bno verification\b/gi)) {
+    const at = hit.index ?? 0
+    const after = at + hit[0].length
+    const start = Math.max(...CLAUSE_MARKS.map(mark => text.lastIndexOf(mark, at - 1))) + 1
+    const ends = CLAUSE_MARKS.map(mark => text.indexOf(mark, after)).filter(index => index !== -1)
+    const end = ends.length === 0 ? text.length : Math.min(...ends)
+    if (text[end] === '?' || DESCRIPTIVE_TAIL.test(text.slice(after, end))) continue
+    if (OTHER_NEGATION.test(`${text.slice(start, at)} ${text.slice(after, end)}`)) continue
+    return true
+  }
+  return false
+}
+
+/** Does the human-written brief (goal or a constraint) say "no verification" as an instruction? */
+export function briefSaysNoVerification(mission: { goal?: unknown; constraints?: unknown }): boolean {
+  return (typeof mission.goal === 'string' && saysNoVerification(mission.goal)) || (Array.isArray(mission.constraints) && mission.constraints.some(item => typeof item === 'string' && saysNoVerification(item)))
 }
 
 const MISSION_FIELDS = [
@@ -489,7 +533,7 @@ const MISSION_FIELDS = [
 ] as const
 
 function checkMissionPacket(value: unknown, path: string, errors: Errors): Record<string, unknown> | undefined {
-  const mission = readObject(value, path, errors, MISSION_FIELDS, ['merge_cmd', 'fast_track_slash_swarm'])
+  const mission = readObject(value, path, errors, MISSION_FIELDS, ['merge_cmd', 'fast_track_slash_swarm', 'verification_mode'])
   if (mission === undefined) return undefined
   readString(mission.mission_id, child(path, 'mission_id'), errors, {
     pattern: MISSION_SLUG,
@@ -505,6 +549,7 @@ function checkMissionPacket(value: unknown, path: string, errors: Errors): Recor
   checkOutcomeAnchor(mission.outcome_anchor, child(path, 'outcome_anchor'), errors)
   readString(mission.merge_cmd, child(path, 'merge_cmd'), errors, { nonEmpty: true })
   readBoolean(mission.fast_track_slash_swarm, child(path, 'fast_track_slash_swarm'), errors)
+  if (mission.verification_mode !== undefined) readEnum(mission.verification_mode, child(path, 'verification_mode'), errors, VERIFICATION_MODES)
   return mission
 }
 
@@ -2441,11 +2486,31 @@ export type SwarmEvent =
  * The proof ledger's headline (v0.1.13), carried by DONE and BLOCKED for the one-line wake-up
  * summary: PR-* rows VERIFIED of all, red-on-base checks passed, mutants killed, and the waivers.
  */
-export type ProofSummaryFacts = { verified: number; total: number; red: number; killed: number; waivers: number; tags: string[] }
+export type ProofSummaryFacts = {
+  verified: number
+  total: number
+  red: number
+  killed: number
+  waivers: number
+  tags: string[]
+  /** v0.1.14: PR-* rows VERIFIED at each assurance tier (exhaustive, bounded, sampled). */
+  tiers?: { exhaustive: number; bounded: number; sampled: number }
+  /** v0.1.14: the mission ran with verification_mode 'disabled' ("no verification"). */
+  verification_disabled?: boolean
+}
+
+/** How much a passing check actually proves (v0.1.14), strongest first. */
+export type AssuranceLevel = 'exhaustive' | 'bounded' | 'sampled' | 'waived' | 'unverified'
+export const ASSURANCE_LEVELS: readonly AssuranceLevel[] = ['exhaustive', 'bounded', 'sampled', 'waived', 'unverified']
 
 function checkProofSummary(value: unknown, path: string, errors: Errors): void {
-  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'])
+  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'], ['tiers', 'verification_disabled'])
   if (summary === undefined) return
+  if (summary.tiers !== undefined) {
+    const tiers = readObject(summary.tiers, `${path}.tiers`, errors, ['exhaustive', 'bounded', 'sampled'])
+    if (tiers !== undefined) for (const key of ['exhaustive', 'bounded', 'sampled'] as const) readInt(tiers[key], `${path}.tiers.${key}`, errors, { min: 0 })
+  }
+  readBoolean(summary.verification_disabled, `${path}.verification_disabled`, errors)
   const verified = readInt(summary.verified, `${path}.verified`, errors, { min: 0 })
   const total = readInt(summary.total, `${path}.total`, errors, { min: 0 })
   for (const key of ['red', 'killed', 'waivers'] as const) readInt(summary[key], `${path}.${key}`, errors, { min: 0 })
@@ -2503,7 +2568,11 @@ export const TELEMETRY_NEED_CONTEXT_CATEGORIES: readonly TelemetryNeedContextCat
 export const TELEMETRY_MAX_FILE_EXTENSIONS = 8
 const FILE_EXTENSION = /^\.[a-z0-9]{1,16}$/
 /** Optional on every row: v0.1.10 rows have none of them and still validate. */
-const TELEMETRY_CALIBRATION_FIELDS = ['estimate_mode', 'admitted_initial_tokens', 'admitted_slice_bytes', 'turn1_actual_tokens', 'verify_duration_ms', 'need_context_category', 'file_extensions'] as const
+const TELEMETRY_CALIBRATION_FIELDS = ['estimate_mode', 'admitted_initial_tokens', 'admitted_slice_bytes', 'turn1_actual_tokens', 'verify_duration_ms', 'need_context_category', 'file_extensions', 'blocker_kind'] as const
+
+/** What a worker's report_blocker named (v0.1.14). */
+export type WorkerBlockerKind = 'missing_slice' | 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'
+export const WORKER_BLOCKER_KINDS: readonly WorkerBlockerKind[] = ['missing_slice', 'broken_toolchain', 'missing_env_or_cred', 'contradictory_spec']
 
 function checkTelemetry(value: unknown, errors: Errors): void {
   const row = readObject(value, '$', errors, [
@@ -2629,6 +2698,7 @@ function checkTelemetryCalibration(row: Record<string, unknown>, errors: Errors)
   if (row.turn1_actual_tokens !== undefined && row.turn1_actual_tokens !== null) readInt(row.turn1_actual_tokens, '$.turn1_actual_tokens', errors, { min: 0 })
   if (row.verify_duration_ms !== undefined && row.verify_duration_ms !== null) readInt(row.verify_duration_ms, '$.verify_duration_ms', errors, { min: 0 })
   if (row.need_context_category !== undefined && row.need_context_category !== null) readEnum(row.need_context_category, '$.need_context_category', errors, TELEMETRY_NEED_CONTEXT_CATEGORIES)
+  if (row.blocker_kind !== undefined) readEnum(row.blocker_kind, '$.blocker_kind', errors, WORKER_BLOCKER_KINDS)
   if (row.file_extensions !== undefined) {
     const list = readStringArray(row.file_extensions, '$.file_extensions', errors, { unique: true, item: { pattern: FILE_EXTENSION, patternName: 'lowercase file extension' } })
     if (list !== undefined && list.length > TELEMETRY_MAX_FILE_EXTENSIONS) errors.push(`$.file_extensions: at most ${TELEMETRY_MAX_FILE_EXTENSIONS} items, got ${list.length}`)

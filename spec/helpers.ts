@@ -101,3 +101,8 @@ export function textOfBytes(bytes: number): string {
   const rest = bytes - full * 100
   return `${'a'.repeat(99)}\n`.repeat(full) + `${'b'.repeat(rest - 1)}\n`
 }
+
+/** A cswarm tool result without its `[clock: ...]` footer (v0.1.14), for specs that parse the body. */
+export function stripClock(text: string): string {
+  return text.replace(/\n\[clock: \d+s\/\d+s \| turn \d+\/(?:\d+|-)\]$/, '')
+}

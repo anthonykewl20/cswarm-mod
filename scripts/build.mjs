@@ -10,6 +10,7 @@ const entries = {
   'e2e-smoke': 'supervisor/e2e-smoke.ts',
   'harvest-telemetry': 'supervisor/harvest-telemetry.ts',
   'code-review-check': 'supervisor/code-review-check.ts',
+  'property-check': 'supervisor/property-checker.ts',
 }
 
 for (const [name, entry] of Object.entries(entries)) {

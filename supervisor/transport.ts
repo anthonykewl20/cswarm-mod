@@ -15,8 +15,8 @@ import { z } from 'zod'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { deriveCapStatus } from '../shared/context-zone'
-import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
-import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket } from '../shared/schemas'
+import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
+import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket, WorkerBlockerKind } from '../shared/schemas'
 import { EditVerifyTracker, detectVacuousVerify, readLogForScan } from './anti-slack'
 import type { EditVerifyLedger } from './anti-slack'
 import {
@@ -35,7 +35,7 @@ import type { AgentRole, BuiltPrompt } from './prompts'
 import { ROLE_TIER } from './prompts'
 import { buildSanitizedWorkerEnv, extractJsonObject } from './scout-runner'
 import { CswarmError, loadPolicy, messageOf } from './support'
-import { fileFooter, fileHeader } from './tier-prompts'
+import { TOOL_DESCRIPTIONS, fileFooter, fileHeader } from './tier-prompts'
 import { editTargetsFingerprint } from './worktree-manager'
 
 export type SdkQueryFn = typeof sdkQuery
@@ -79,12 +79,12 @@ export function buildAgentChildEnv(repoRoot: string, baseEnv: NodeJS.ProcessEnv 
   return { ...buildSanitizedWorkerEnv(baseEnv), GIT_CEILING_DIRECTORIES: join(repoRoot, '.swarm', 'cache') }
 }
 
-export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'measure_task' | 'plan_waves' | 'read_staging_slice'
+export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'plan_waves' | 'read_staging_slice'
 
 /** The tools each role is given (read_staging_slice only when the reviewer's diff was truncated). */
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
   haiku_grunt: ['read_slice', 'grep_repo', 'list_files'],
-  sonnet_coder: ['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify'],
+  sonnet_coder: ['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify', 'diff_worktree', 'report_blocker'],
   opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves'],
   opus_reviewer: ['read_staging_slice'],
 }
@@ -97,6 +97,8 @@ const TOOL_KIND: Readonly<Record<ToolName, ToolKind>> = {
   surgical_edit: 'mutate',
   write_target: 'mutate',
   run_verify: 'verify',
+  diff_worktree: 'read',
+  report_blocker: 'verify',
   measure_task: 'plan',
   plan_waves: 'plan',
 }
@@ -163,11 +165,30 @@ export type AgentTransportResult = {
   /** Workers: where the last edit and the last passing verify fall in the run's call order. */
   editVerify?: EditVerifyLedger
   missingFiles?: string[]
+  /** Workers (v0.1.14): the blocker report_blocker named; the run stopped right after it. */
+  blocker?: WorkerBlocker
   /** Orchestrator: candidates measured ADMIT during this run, with their receipt_hash. */
   admitted?: Record<string, unknown>[]
   /** Orchestrator: plan_waves answered ok during this run. */
   planned?: boolean
   error?: string
+}
+
+export type WorkerBlocker = { kind: WorkerBlockerKind; summary: string; requested_paths: string[] }
+
+/**
+ * The wall-clock pacing budget each role is shown in the `[clock: ...]` tool footer, in seconds.
+ * A pace reference for the model only: the supervisor's hard limits stay the token caps and turns.
+ */
+export const AGENT_CLOCK_BUDGET_SEC: Readonly<Record<AgentRole, number>> = { haiku_grunt: 300, sonnet_coder: 900, opus_orchestrator: 900, opus_reviewer: 600 }
+export const DIFF_WORKTREE_MAX_BYTES = 2_400
+export const BLOCKER_SUMMARY_MAX_CHARS = 300
+export const BLOCKER_PATHS_MAX = 10
+export const WORKER_BLOCKER_ABORT_REASON = 'WORKER_BLOCKER'
+
+/** `\n[clock: <elapsed>s/<budget>s | turn <n>/<max>]`: appended to every executed cswarm tool result. */
+export function clockFooter(elapsedSec: number, budgetSec: number, turn: number, maxTurns: number | undefined): string {
+  return `\n[clock: ${Math.max(0, Math.floor(elapsedSec))}s/${budgetSec}s | turn ${turn}/${maxTurns ?? '-'}]`
 }
 
 export interface AgentTransport {
@@ -525,6 +546,21 @@ type Session = {
   reads: ReadLedger
   admitted: Map<string, Record<string, unknown>>
   planned: boolean
+  /** Wall-clock ms the run started at (the clock footer). */
+  startedMs?: number
+  /** The run's turn limit (the clock footer). */
+  maxTurns?: number
+  /** Set by report_blocker: the run stops right after the call. */
+  blocker?: WorkerBlocker
+  /** For specs: the clock the footer reads. */
+  nowMs?: () => number
+}
+
+/** The footer of one executed tool call: elapsed and budget seconds, turn and turn limit. */
+function sessionClock(session: Session): string {
+  const now = session.nowMs?.() ?? Date.now()
+  const turn = Math.max(1, session.breaker.currentTurn)
+  return clockFooter((now - (session.startedMs ?? now)) / 1000, AGENT_CLOCK_BUDGET_SEC[session.request.role], session.maxTurns === undefined ? turn : Math.min(turn, session.maxTurns), session.maxTurns)
 }
 
 function text(body: string, isError = false): CallToolResult {
@@ -551,9 +587,10 @@ async function guarded(session: Session, name: ToolName, run: () => Promise<stri
     const code = error instanceof CswarmError ? error.code : 'TOOL_ERROR'
     const bounded = session.breaker.boundToolOutput(`${code}: ${messageOf(error)}`)
     if (session.breaker.isFastFailed) failFast(session)
-    return text(bounded.text, true)
+    return text(`${bounded.text}${sessionClock(session)}`, true)
   }
-  return text(session.breaker.boundToolOutput(body).text)
+  // The clock rides on tool results only, so the turn-1 system and user prefix stays cacheable.
+  return text(`${session.breaker.boundToolOutput(body).text}${sessionClock(session)}`)
 }
 
 /** A blocked unplanned read ends the run now: the denial reaches the model, then the query is aborted. */
@@ -713,6 +750,54 @@ async function runVerify(session: Session): Promise<string> {
   return `${answer}${note}`
 }
 
+/**
+ * diff_worktree (read-only): `git status --short` and `git diff` of the worker's worktree, under an
+ * optional path (confined like every other path argument), as a stat with `stat_only`. Linked
+ * dependencies stay out (they are in the worktree's info/exclude). Bounded to DIFF_WORKTREE_MAX_BYTES.
+ */
+function diffWorktree(session: Session, rawPath: unknown, statOnly: boolean): string {
+  const prefix = prefixOf(rawPath)
+  const cwd = session.request.cwd
+  const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
+  const run = (args: string[]): string => {
+    const out = spawnSync('git', ['-C', cwd, ...args, '--', ...(prefix === '' ? [] : [prefix])], { maxBuffer: 16 * 1024 * 1024, env })
+    if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ${args[0]} failed: ${out.stderr.toString('utf8').trim().slice(0, 200)}`)
+    return out.stdout.toString('utf8')
+  }
+  const status = run(['status', '--short', '--untracked-files=all'])
+    .split('\n')
+    .filter(line => line !== '' && !reservedPath(line.slice(3)))
+    .join('\n')
+  const diff = run(statOnly ? ['diff', '--stat', '--no-color'] : ['diff', '--no-color', '--no-ext-diff'])
+  progress(session, { current_action: prefix === '' ? 'reviewing its diff' : `reviewing its diff of ${prefix}` })
+  const body = `## status\n${status === '' ? '(clean)' : status}\n## ${statOnly ? 'diff --stat' : 'diff'}\n${diff === '' ? '(no tracked changes)' : diff}`
+  if (Buffer.byteLength(body, 'utf8') <= DIFF_WORKTREE_MAX_BYTES) return body
+  const hint = `\n[truncated at ${DIFF_WORKTREE_MAX_BYTES} bytes: call diff_worktree with path or stat_only]`
+  return `${Buffer.from(body, 'utf8').subarray(0, DIFF_WORKTREE_MAX_BYTES - Buffer.byteLength(hint, 'utf8')).toString('utf8').replace(/\uFFFD+$/, '')}${hint}`
+}
+
+/**
+ * report_blocker: records the blocker and ends the run right after this call answers, so a worker
+ * that cannot go on never thrashes through more turns. The engine routes missing_slice to the
+ * bounded NEED_CONTEXT retry and every other kind to a wave halt.
+ */
+function reportBlocker(session: Session, args: { kind: string; summary: string; requested_paths?: string[] }): string {
+  if (!(WORKER_BLOCKER_KINDS as readonly string[]).includes(args.kind)) throw new CswarmError('INVALID_BLOCKER', `kind must be one of ${WORKER_BLOCKER_KINDS.join(', ')}`)
+  const summary = args.summary.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, BLOCKER_SUMMARY_MAX_CHARS)
+  if (summary === '') throw new CswarmError('INVALID_BLOCKER', 'summary must say what blocks the task')
+  const paths: string[] = []
+  for (const raw of (args.requested_paths ?? []).slice(0, BLOCKER_PATHS_MAX)) {
+    const parsed = normalizeRepoPath(typeof raw === 'string' ? raw.trim() : raw, { allowLineRange: true, allowGlobs: false })
+    if (parsed.ok && !reservedPath(parsed.filePath)) paths.push(parsed.canonicalSpec)
+  }
+  if (session.blocker === undefined) {
+    session.blocker = { kind: args.kind as WorkerBlockerKind, summary, requested_paths: [...new Set(paths)] }
+    progress(session, { current_action: `blocked: ${args.kind}` })
+    setImmediate(() => session.abortController.abort(WORKER_BLOCKER_ABORT_REASON))
+  }
+  return `BLOCKER_RECORDED: ${args.kind}. Your run ends now; the supervisor takes it from here.`
+}
+
 /** `<repo>/.swarm/logs/verify-<agent_run_id>-<seq>.log`: the raw, uncompacted output of one run_verify. */
 export function verifyLogPath(repoRoot: string, agentRunId: string, seq: number): string {
   return join(repoRoot, '.swarm', 'logs', `verify-${agentRunId}-${seq}.log`)
@@ -803,21 +888,31 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
   const names = ROLE_TOOLS[role].filter(name => name !== 'read_staging_slice' || session.request.allowStagingSlices === true)
   const defs: Record<ToolName, () => SdkMcpToolDefinition> = {
     read_slice: () =>
-      defineTool('read_slice', 'Read a repository file, optionally lines start_line..end_line (1-indexed, inclusive).', { path: pathArg, start_line: lineArg('First').optional(), end_line: lineArg('Last').optional() }, async (args: { path: string; start_line?: number; end_line?: number }) =>
+      defineTool('read_slice', TOOL_DESCRIPTIONS.read_slice, { path: pathArg, start_line: lineArg('First').optional(), end_line: lineArg('Last').optional() }, async (args: { path: string; start_line?: number; end_line?: number }) =>
         guarded(session, 'read_slice', () => sliceFor(session, resolveForRead(session.request.cwd, args.path), args.start_line, args.end_line))),
     read_staging_slice: () =>
       defineTool('read_staging_slice', 'Read lines start_line..end_line (1-indexed, inclusive) of a file in the staging tree.', { path: pathArg, start_line: lineArg('First'), end_line: lineArg('Last') }, async (args: { path: string; start_line: number; end_line: number }) =>
         guarded(session, 'read_staging_slice', () => sliceFor(session, resolveForRead(session.request.cwd, args.path), args.start_line, args.end_line))),
     grep_repo: () =>
-      defineTool('grep_repo', `Search repository files for a regular expression; at most ${GREP_MAX_MATCHES} matching lines.`, { pattern: z.string().min(1).describe('JavaScript regular expression.'), path_prefix: pathArg.optional() }, async (args: { pattern: string; path_prefix?: string }) => guarded(session, 'grep_repo', () => grep(session, args.pattern, args.path_prefix))),
+      defineTool('grep_repo', TOOL_DESCRIPTIONS.grep_repo, { pattern: z.string().min(1).describe('JavaScript regular expression.'), path_prefix: pathArg.optional() }, async (args: { pattern: string; path_prefix?: string }) => guarded(session, 'grep_repo', () => grep(session, args.pattern, args.path_prefix))),
     list_files: () =>
-      defineTool('list_files', `List repository files, optionally under a path prefix; at most ${LIST_MAX_FILES} paths.`, { path_prefix: pathArg.optional() }, async (args: { path_prefix?: string }) => guarded(session, 'list_files', () => listFiles(session, args.path_prefix))),
+      defineTool('list_files', TOOL_DESCRIPTIONS.list_files, { path_prefix: pathArg.optional() }, async (args: { path_prefix?: string }) => guarded(session, 'list_files', () => listFiles(session, args.path_prefix))),
     surgical_edit: () =>
-      defineTool('surgical_edit', 'Replace one exact, unique occurrence of old_text with new_text in an edit target (every occurrence with replace_all).', { path: pathArg, old_text: z.string().min(1).describe('The exact text to replace.'), new_text: z.string().describe('The replacement text.'), replace_all: z.boolean().describe('Replace every occurrence (default false).').optional() }, async (args: { path: string; old_text: string; new_text: string; replace_all?: boolean }) => guarded(session, 'surgical_edit', () => surgicalEdit(session, args))),
+      defineTool('surgical_edit', TOOL_DESCRIPTIONS.surgical_edit, { path: pathArg, old_text: z.string().min(1).describe('The exact text to replace.'), new_text: z.string().describe('The replacement text.'), replace_all: z.boolean().describe('Replace every occurrence (default false).').optional() }, async (args: { path: string; old_text: string; new_text: string; replace_all?: boolean }) => guarded(session, 'surgical_edit', () => surgicalEdit(session, args))),
     write_target: () =>
-      defineTool('write_target', 'Create or overwrite an edit target with the given content.', { path: pathArg, content: z.string().describe('The whole new file content.') }, async (args: { path: string; content: string }) => guarded(session, 'write_target', () => writeTarget(session, args))),
+      defineTool('write_target', TOOL_DESCRIPTIONS.write_target, { path: pathArg, content: z.string().describe('The whole new file content.') }, async (args: { path: string; content: string }) => guarded(session, 'write_target', () => writeTarget(session, args))),
     run_verify: () =>
-      defineTool('run_verify', "Run the task's verify command in the worktree; returns a one-line pass receipt, or the exit code and a compact failure digest (full output in raw_log).", {}, async () => guarded(session, 'run_verify', () => runVerify(session))),
+      defineTool('run_verify', TOOL_DESCRIPTIONS.run_verify, {}, async () => guarded(session, 'run_verify', () => runVerify(session))),
+    diff_worktree: () =>
+      defineTool('diff_worktree', TOOL_DESCRIPTIONS.diff_worktree, { path: pathArg.optional(), stat_only: z.boolean().optional() }, async (args: { path?: string; stat_only?: boolean }) =>
+        guarded(session, 'diff_worktree', () => diffWorktree(session, args.path, args.stat_only === true))),
+    report_blocker: () =>
+      defineTool(
+        'report_blocker',
+        TOOL_DESCRIPTIONS.report_blocker,
+        { kind: z.enum(WORKER_BLOCKER_KINDS as unknown as [string, ...string[]]), summary: z.string().min(1).max(2_000), requested_paths: z.array(z.string()).max(50).optional() },
+        async (args: { kind: string; summary: string; requested_paths?: string[] }) => guarded(session, 'report_blocker', () => reportBlocker(session, args)),
+      ),
     measure_task: () =>
       defineTool('measure_task', "Measure a candidate task's exact turn-1 context at the staging head: ADMIT with receipt_hash, or MUST_SPLIT with over_by and the largest pieces.", { candidate: candidateArg.describe('One candidate task.') }, async (args: { candidate: Record<string, unknown> }) => guarded(session, 'measure_task', () => measure(session, args.candidate))),
     plan_waves: () =>
@@ -929,7 +1024,7 @@ export class SdkAgentTransport implements AgentTransport {
     if (ROLE_TIER[request.role] !== request.prompt.tier) throw new CswarmError('USAGE', `role ${request.role} runs at tier ${ROLE_TIER[request.role]}, not ${request.prompt.tier}`)
     const breaker = new CircuitBreaker({ policy, tier: request.prompt.tier, agentRunId: request.agentRunId, repoRoot: request.repoRoot, abortController })
     const maxTurns = request.maxTurns ?? breaker.limits.maxTurns
-    const session: Session = { request, breaker, abortController, verifyRuns: [], editVerify: new EditVerifyTracker(), reads: new ReadLedger(), admitted: new Map(), planned: false }
+    const session: Session = { request, breaker, abortController, verifyRuns: [], editVerify: new EditVerifyTracker(), reads: new ReadLedger(), admitted: new Map(), planned: false, startedMs: Date.parse(startedAt), ...(maxTurns === undefined ? {} : { maxTurns }) }
     const tools = buildSessionTools(session)
     const registered = tools.map(tool => tool.name)
     const factory: McpServerFactory =
@@ -1057,6 +1152,7 @@ export class SdkAgentTransport implements AgentTransport {
     let outcome: AgentOutcome
     if (breaker.isHardCapped || reason === HARD_CAP_ABORT_REASON) outcome = 'HARD_CAPPED'
     else if (breaker.isFastFailed) outcome = 'NEED_CONTEXT'
+    else if (session.blocker !== undefined) outcome = session.blocker.kind === 'missing_slice' ? 'NEED_CONTEXT' : 'FAILED'
     else if (wrapUpExceeded) outcome = 'SOFT_CAPPED'
     else if (abortController.signal.aborted) outcome = 'ABORTED'
     else if (failure !== undefined || lastResult === undefined) outcome = 'FAILED'
@@ -1090,7 +1186,8 @@ export class SdkAgentTransport implements AgentTransport {
 
     let packet: unknown = extractJsonObject(finalText)
     if (outcome === 'NEED_CONTEXT' && (request.role === 'haiku_grunt' || request.role === 'sonnet_coder')) {
-      packet = { status: 'NEED_CONTEXT', files_changed: [], verify: { cmd: '', exit_code: null, passed: false, summary: '' }, notes: 'unplanned-read budget exhausted', missing_files: snapshot.missing_files }
+      const missing = session.blocker === undefined ? snapshot.missing_files : [...new Set([...snapshot.missing_files, ...session.blocker.requested_paths])]
+      packet = { status: 'NEED_CONTEXT', files_changed: [], verify: { cmd: '', exit_code: null, passed: false, summary: '' }, notes: session.blocker === undefined ? 'unplanned-read budget exhausted' : 'report_blocker: missing_slice', missing_files: missing }
     }
     return {
       outcome,
@@ -1100,6 +1197,7 @@ export class SdkAgentTransport implements AgentTransport {
       breaker: snapshot,
       ...(request.role === 'sonnet_coder' ? { verifyRuns: session.verifyRuns, editVerify: session.editVerify.ledger() } : {}),
       ...(snapshot.missing_files.length > 0 ? { missingFiles: snapshot.missing_files } : {}),
+      ...(session.blocker === undefined ? {} : { blocker: session.blocker }),
       ...(request.role === 'opus_orchestrator' ? { admitted: [...session.admitted.values()], planned: session.planned } : {}),
       ...(failure === undefined ? {} : { error: failure }),
     }

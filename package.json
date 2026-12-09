@@ -1,6 +1,6 @@
 {
   "name": "cswarm-mod",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "private": true,
   "type": "module",
   "description": "Mission-anchored agent swarm for Claude Code.",
@@ -33,8 +33,10 @@
     "dist/promote-failure-to-eval.mjs",
     "dist/e2e-smoke.mjs",
     "dist/harvest-telemetry.mjs",
+    "dist/property-check.mjs",
     "scripts/e2e-smoke.mjs",
     "scripts/harvest-telemetry.mjs",
+    "scripts/property-check.mjs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
