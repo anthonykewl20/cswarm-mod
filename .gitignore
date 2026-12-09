@@ -1,5 +1,9 @@
 node_modules/
 dist/
 .swarm/
+coverage/
+*.tsbuildinfo
 *.tgz
+*.log
 .DS_Store
+.env*

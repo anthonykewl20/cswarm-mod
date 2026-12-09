@@ -1,0 +1,16 @@
+{
+  "name": "cswarm-mod",
+  "description": "Single-plugin marketplace for cswarm-mod, a mission-anchored agent swarm for Claude Code.",
+  "owner": {
+    "name": "anthonykewl20",
+    "url": "https://github.com/anthonykewl20"
+  },
+  "plugins": [
+    {
+      "name": "cswarm-mod",
+      "source": "./",
+      "description": "Mission-anchored agent swarm for Claude Code: scouts, proposes a mission you approve, runs budgeted Haiku/Sonnet workers in waves, and shows progress in a pane and the status line.",
+      "version": "0.1.10"
+    }
+  ]
+}

@@ -1,11 +1,37 @@
 {
   "name": "cswarm-mod",
-  "version": "0.1.0",
+  "version": "0.1.10",
   "private": true,
   "type": "module",
   "description": "Mission-anchored agent swarm for Claude Code.",
   "license": "MIT",
-  "engines": { "node": ">=24" },
+  "author": "anthonykewl20",
+  "homepage": "https://github.com/anthonykewl20/cswarm-mod#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anthonykewl20/cswarm-mod.git"
+  },
+  "bugs": {
+    "url": "https://github.com/anthonykewl20/cswarm-mod/issues"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    ".claude-plugin/marketplace.json",
+    ".claude-plugin/icon.png",
+    "agents/",
+    "hooks/",
+    "shared/",
+    "types/",
+    "skills/",
+    "dist/*.mjs",
+    "scripts/e2e-smoke.mjs",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && node scripts/build.mjs",
     "test:unit": "vitest run",

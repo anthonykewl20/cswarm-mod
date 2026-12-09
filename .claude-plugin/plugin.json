@@ -1,8 +1,13 @@
 {
   "name": "cswarm-mod",
-  "version": "0.1.0",
+  "version": "0.1.10",
   "description": "Mission-anchored agent swarm for Claude Code: scouts, proposes a mission you approve, runs budgeted Haiku/Sonnet workers in waves, and shows progress in a pane and the status line.",
-  "author": { "name": "cswarm" },
+  "author": {
+    "name": "anthonykewl20",
+    "url": "https://github.com/anthonykewl20"
+  },
+  "homepage": "https://github.com/anthonykewl20/cswarm-mod#readme",
+  "repository": "https://github.com/anthonykewl20/cswarm-mod",
   "license": "MIT",
   "types": "./types/index.d.ts"
 }

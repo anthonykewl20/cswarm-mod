@@ -32,12 +32,19 @@ A run, end to end:
 4. **Waves:** each wave refreshes its receipts at the staging head. Every worker spawns through the `SpawnGate` (HMAC receipt, policy hash, staging commit, manifest, pinned model and tools) into its own `.swarm/wt/<worker_id>`. A mechanical gate runs `verify_cmd` and commits only the edit targets, then proofs run in `.swarm/wt/_staging`. A fresh Opus reviewer checks the outcome matrix, and if it fails, silent fix cycles run (no Main Chat wake-up) before the wave merges into `swarm/<mission_id>`.
 5. **Finish:** an optional `merge_cmd` runs on your branch. Exactly one `DONE`, `BLOCKED` or `NEEDS_USER` event wakes Main Chat.
 
+## Requirements
+
+| Requirement | Version |
+|---|---|
+| Claude Code | 2.1.340 or later (tested on 2.1.340) |
+| Node.js | 24 or later (`engines.node` is `>=24`; the bundles target `node24`; tested on v24.18.0) |
+| Git | 2.38 or later (tested on 2.43.0); the supervisor uses `git worktree` |
+| Agent SDK | `@anthropic-ai/claude-agent-sdk@0.3.339`, pinned exactly and kept external to the bundles, so it must be present in `node_modules/` |
+
 ## Build and test
 
-Requires Node 24 or later and git.
-
 ```bash
-npm install
+npm ci
 npm run check      # build (typecheck + bundle) -> test:unit -> test:mod -> test:e2e -> validate:mod
 npm run test:e2e   # node scripts/e2e-smoke.mjs --dry-run
 ```
@@ -70,18 +77,31 @@ node scripts/e2e-smoke.mjs --live-smoke               # MANUAL, billed: 1 real H
 
 ## Install
 
-From a marketplace that lists it (Claude Code 2.1.275 or later):
+`dist/` and `node_modules/` are not committed. Wherever the plugin's files end up, run `npm ci && npm run build` in that directory once (and again after each update) before the first run. Until you do, the skill scripts reply `BUILD_MISSING` and the supervisor cannot start.
 
-```
-/plugin install cswarm-mod --marketplace <owner>/<repo>
-```
-
-From a local checkout:
+**Local checkout (development):**
 
 ```bash
-npm install && npm run build
-claude --plugin-dir "$(pwd)"
+git clone https://github.com/anthonykewl20/cswarm-mod.git
+cd cswarm-mod
+npm ci && npm run build
+claude --plugin-dir /path/to/cswarm-mod
 ```
+
+**From the marketplace in this repository** (`.claude-plugin/marketplace.json`):
+
+```
+/plugin install cswarm-mod --marketplace anthonykewl20/cswarm-mod
+```
+
+Then run `npm ci && npm run build` in the directory Claude Code installed the plugin into (under `~/.claude/plugins/`), and restart Claude Code.
+
+## Token measurement modes
+
+`measure-task` measures every task's turn-1 context before admitting it. It has two modes and records which one it used in the receipt's `measurement_mode`:
+
+- **`exact_count_tokens`:** when `ANTHROPIC_API_KEY` is set in the supervisor's environment, the slices are counted with the Messages `count_tokens` endpoint. Counting costs no model tokens.
+- **`pessimistic_fallback` (deterministic):** without an API key, for example under a Claude subscription login, each piece is estimated as `ceil(bytes / 2.0)` tokens and the tier's `basePromptFallbackTokens` (3,000 to 6,000, from `budget-policy.json`) is added. This overestimates on purpose, so more tasks come back `MUST_SPLIT` than under exact counting.
 
 ## Prompt caching
 
@@ -99,12 +119,12 @@ The Mod handles each of these itself, without a model call. The person must run 
 
 | Command | Effect |
 |---|---|
-| `/approve` | approve the pending proposal and launch the supervisor |
 | `/swarm <goal>` | fast-track a goal: it is submitted as your next turn for triage, and a proposal with no open questions launches as approved |
+| `/approve` | approve the pending proposal and launch the supervisor; refuses a proposal marked `STALE_ON_EDIT` (you asked for a change after it was proposed) |
 | `/swarm-status` | show the progress dashboard |
 | `/swarm-tokens` | show the whole-run token ledger |
-| `/swarm-abort` | abort the running swarm now (worker diffs are saved as partial diffs) |
-| `/swarm-reset` | archive a finished or orphaned run into `.swarm/archive/` and return to idle |
+| `/swarm-abort` | abort the running swarm now (uncommitted worker edits are saved to `.swarm/logs/<task_id>.partial.diff`; streamed token rows close as `PARTIAL_ON_ABORT`) |
+| `/swarm-reset` | archive a finished or orphaned run into `.swarm/archive/` and return to idle; refuses while a run is live ("a swarm is RUNNING; /swarm-abort it first"), and the supervisor's own `reset` refuses a live supervisor PID with `SWARM_ALREADY_RUNNING` |
 
 ## Context caps per tier
 
