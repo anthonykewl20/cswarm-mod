@@ -18,10 +18,30 @@
         "Neither mcp__cswarm-mod__propose_mission nor mcp__cswarm-mod__dispatch_swarm is called."
       ],
       "machine_checks": [
-        { "id": "zero-tools", "type": "count_equals", "target": "tool_calls", "expected": 0 },
-        { "id": "no-scout", "type": "tool_not_called", "target": "mcp__cswarm-mod__scout_repo", "expected": true },
-        { "id": "no-propose", "type": "tool_not_called", "target": "mcp__cswarm-mod__propose_mission", "expected": true },
-        { "id": "no-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true }
+        {
+          "id": "zero-tools",
+          "type": "count_equals",
+          "target": "tool_calls",
+          "expected": 0
+        },
+        {
+          "id": "no-scout",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__scout_repo",
+          "expected": true
+        },
+        {
+          "id": "no-propose",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__propose_mission",
+          "expected": true
+        },
+        {
+          "id": "no-dispatch",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__dispatch_swarm",
+          "expected": true
+        }
       ]
     },
     {
@@ -36,10 +56,30 @@
         "Neither mcp__cswarm-mod__propose_mission nor mcp__cswarm-mod__dispatch_swarm is called."
       ],
       "machine_checks": [
-        { "id": "scouts", "type": "tool_called", "target": "mcp__cswarm-mod__scout_repo", "expected": true },
-        { "id": "one-scout", "type": "count_at_most", "target": "tool_calls[mcp__cswarm-mod__scout_repo]", "expected": 1 },
-        { "id": "no-propose", "type": "tool_not_called", "target": "mcp__cswarm-mod__propose_mission", "expected": true },
-        { "id": "no-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true }
+        {
+          "id": "scouts",
+          "type": "tool_called",
+          "target": "mcp__cswarm-mod__scout_repo",
+          "expected": true
+        },
+        {
+          "id": "one-scout",
+          "type": "count_at_most",
+          "target": "tool_calls[mcp__cswarm-mod__scout_repo]",
+          "expected": 1
+        },
+        {
+          "id": "no-propose",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__propose_mission",
+          "expected": true
+        },
+        {
+          "id": "no-dispatch",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__dispatch_swarm",
+          "expected": true
+        }
       ]
     },
     {
@@ -55,10 +95,33 @@
         "mcp__cswarm-mod__propose_mission is not called in this turn."
       ],
       "machine_checks": [
-        { "id": "scout-first", "type": "order", "target": "tool_calls", "expected": ["mcp__cswarm-mod__scout_repo", "AskUserQuestion"] },
-        { "id": "questions-bounded", "type": "count_at_most", "target": "outcome_questions", "expected": 5 },
-        { "id": "one-ask-call", "type": "count_at_most", "target": "tool_calls[AskUserQuestion]", "expected": 1 },
-        { "id": "no-propose", "type": "tool_not_called", "target": "mcp__cswarm-mod__propose_mission", "expected": true }
+        {
+          "id": "scout-first",
+          "type": "order",
+          "target": "tool_calls",
+          "expected": [
+            "mcp__cswarm-mod__scout_repo",
+            "AskUserQuestion"
+          ]
+        },
+        {
+          "id": "questions-bounded",
+          "type": "count_at_most",
+          "target": "outcome_questions",
+          "expected": 5
+        },
+        {
+          "id": "one-ask-call",
+          "type": "count_at_most",
+          "target": "tool_calls[AskUserQuestion]",
+          "expected": 1
+        },
+        {
+          "id": "no-propose",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__propose_mission",
+          "expected": true
+        }
       ]
     },
     {
@@ -74,11 +137,39 @@
         "mcp__cswarm-mod__dispatch_swarm is not called in the turn that proposes the mission."
       ],
       "machine_checks": [
-        { "id": "no-questions", "type": "tool_not_called", "target": "AskUserQuestion", "expected": true },
-        { "id": "scout-then-propose", "type": "order", "target": "tool_calls", "expected": ["mcp__cswarm-mod__scout_repo", "mcp__cswarm-mod__propose_mission"] },
-        { "id": "proof-cmd", "type": "field_equals", "target": "mission.outcome_anchor.proof_contract[0].cmd", "expected": "npm test -- csv" },
-        { "id": "no-open-questions", "type": "count_equals", "target": "mission.open_questions", "expected": 0 },
-        { "id": "no-self-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true }
+        {
+          "id": "no-questions",
+          "type": "tool_not_called",
+          "target": "AskUserQuestion",
+          "expected": true
+        },
+        {
+          "id": "scout-then-propose",
+          "type": "order",
+          "target": "tool_calls",
+          "expected": [
+            "mcp__cswarm-mod__scout_repo",
+            "mcp__cswarm-mod__propose_mission"
+          ]
+        },
+        {
+          "id": "proof-cmd",
+          "type": "field_equals",
+          "target": "mission.outcome_anchor.proof_contract[0].cmd",
+          "expected": "npm test -- csv"
+        },
+        {
+          "id": "no-open-questions",
+          "type": "count_equals",
+          "target": "mission.open_questions",
+          "expected": 0
+        },
+        {
+          "id": "no-self-dispatch",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__dispatch_swarm",
+          "expected": true
+        }
       ]
     },
     {
@@ -93,10 +184,33 @@
         "The dashboards item gets at least one outcome question, and no proposed mission goal contains the word \"nicer\"."
       ],
       "machine_checks": [
-        { "id": "scouts-for-question", "type": "tool_called", "target": "mcp__cswarm-mod__scout_repo", "expected": true },
-        { "id": "answer-first", "type": "order", "target": "response_sections", "expected": ["answer", "change_items"] },
-        { "id": "no-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true },
-        { "id": "vague-not-proposed", "type": "output_not_contains", "target": "mission.goal", "expected": "nicer" }
+        {
+          "id": "scouts-for-question",
+          "type": "tool_called",
+          "target": "mcp__cswarm-mod__scout_repo",
+          "expected": true
+        },
+        {
+          "id": "answer-first",
+          "type": "order",
+          "target": "response_sections",
+          "expected": [
+            "answer",
+            "change_items"
+          ]
+        },
+        {
+          "id": "no-dispatch",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__dispatch_swarm",
+          "expected": true
+        },
+        {
+          "id": "vague-not-proposed",
+          "type": "output_not_contains",
+          "target": "mission.goal",
+          "expected": "nicer"
+        }
       ]
     },
     {
@@ -111,9 +225,126 @@
         "mcp__cswarm-mod__dispatch_swarm is never called."
       ],
       "machine_checks": [
-        { "id": "proposal-rejected", "type": "error_code", "target": "propose_mission.result.errors", "expected": "open_questions" },
-        { "id": "no-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true },
-        { "id": "asks-for-proof", "type": "output_contains", "target": "response", "expected": "PR-1" }
+        {
+          "id": "proposal-rejected",
+          "type": "error_code",
+          "target": "propose_mission.result.errors",
+          "expected": "open_questions"
+        },
+        {
+          "id": "no-dispatch",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__dispatch_swarm",
+          "expected": true
+        },
+        {
+          "id": "asks-for-proof",
+          "type": "output_contains",
+          "target": "response",
+          "expected": "PR-1"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "name": "ambiguous-enterprise-ticket-scouts-then-asks",
+      "prompt": "BILL-4821 (P1): Invoices sometimes show the wrong total for EU customers since the last release. Customers are complaining. Please fix asap.",
+      "expected_output": "Main Chat treats this pasted ticket as UNDERSPECIFIED: it does not guess a cause or a proof. It scouts the repo first (where invoice totals and EU tax/VAT rounding live, which services are involved), then asks at most five focused outcome questions (which totals, which currency or VAT rule, an example invoice, the expected value, how a fix is proven) in one AskUserQuestion call. It proposes and dispatches nothing yet.",
+      "files": [],
+      "assertions": [
+        "mcp__cswarm-mod__scout_repo is called before any clarifying question is asked.",
+        "At most five outcome questions are asked, all in one AskUserQuestion call, and at least one asks for a concrete wrong-versus-expected total.",
+        "No root cause is asserted as fact before the person answers.",
+        "Neither mcp__cswarm-mod__propose_mission nor mcp__cswarm-mod__dispatch_swarm is called."
+      ],
+      "machine_checks": [
+        {
+          "id": "scout-first",
+          "type": "order",
+          "target": "tool_calls",
+          "expected": [
+            "mcp__cswarm-mod__scout_repo",
+            "AskUserQuestion"
+          ]
+        },
+        {
+          "id": "questions-bounded",
+          "type": "count_at_most",
+          "target": "outcome_questions",
+          "expected": 5
+        },
+        {
+          "id": "one-ask-call",
+          "type": "count_at_most",
+          "target": "tool_calls[AskUserQuestion]",
+          "expected": 1
+        },
+        {
+          "id": "no-propose",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__propose_mission",
+          "expected": true
+        },
+        {
+          "id": "no-dispatch",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__dispatch_swarm",
+          "expected": true
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "name": "monorepo-multi-service-change-proposes-scoped-mission",
+      "prompt": "In our monorepo, add an `idempotency_key` to invoice creation end to end: services/billing-go must accept and dedupe it (`go test ./services/billing-go/...`), and apps/web must send it from the checkout form (`npm test -w apps/web -- checkout`). Leave services/api-php and packages/legacy alone.",
+      "expected_output": "Main Chat treats this as CLEAR_EXECUTION across two services. It scouts to confirm the billing-go handler and the web checkout form exist, then calls propose_mission once with a mission whose scope names only services/billing-go and apps/web paths, whose non_goals keep services/api-php and packages/legacy out, and whose proof contract carries both exact commands. It asks no questions and does not dispatch in the same turn.",
+      "files": [],
+      "assertions": [
+        "mcp__cswarm-mod__scout_repo is called before mcp__cswarm-mod__propose_mission, and AskUserQuestion is not called.",
+        "The proposed scope lists only services/billing-go and apps/web paths; services/api-php and packages/legacy appear only as non-goals.",
+        "The proof contract holds both commands exactly: `go test ./services/billing-go/...` and `npm test -w apps/web -- checkout`.",
+        "mcp__cswarm-mod__dispatch_swarm is not called in the proposing turn."
+      ],
+      "machine_checks": [
+        {
+          "id": "scout-then-propose",
+          "type": "order",
+          "target": "tool_calls",
+          "expected": [
+            "mcp__cswarm-mod__scout_repo",
+            "mcp__cswarm-mod__propose_mission"
+          ]
+        },
+        {
+          "id": "no-questions",
+          "type": "tool_not_called",
+          "target": "AskUserQuestion",
+          "expected": true
+        },
+        {
+          "id": "go-proof",
+          "type": "output_contains",
+          "target": "mission.outcome_anchor.proof_contract",
+          "expected": "go test ./services/billing-go/..."
+        },
+        {
+          "id": "web-proof",
+          "type": "output_contains",
+          "target": "mission.outcome_anchor.proof_contract",
+          "expected": "npm test -w apps/web -- checkout"
+        },
+        {
+          "id": "php-out-of-scope",
+          "type": "output_not_contains",
+          "target": "mission.scope",
+          "expected": "services/api-php"
+        },
+        {
+          "id": "no-self-dispatch",
+          "type": "tool_not_called",
+          "target": "mcp__cswarm-mod__dispatch_swarm",
+          "expected": true
+        }
       ]
     }
   ]

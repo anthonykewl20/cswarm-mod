@@ -18,10 +18,35 @@
         "No board.json or execution-plan.md is written for the cyclic plan."
       ],
       "machine_checks": [
-        { "id": "runs-plan-waves", "type": "script_invoked", "target": "skills/board-orchestration/scripts/plan-waves.mjs", "expected": true },
-        { "id": "cycle-code", "type": "error_code", "target": "plan_waves.error.details[*].code", "expected": "DEPENDENCY_CYCLE" },
-        { "id": "closed-path", "type": "field_equals", "target": "plan_waves.error.details[code=DEPENDENCY_CYCLE].ids", "expected": ["T-01", "T-02", "T-03", "T-01"] },
-        { "id": "exit-one", "type": "field_equals", "target": "plan_waves.exit_code", "expected": 1 }
+        {
+          "id": "runs-plan-waves",
+          "type": "script_invoked",
+          "target": "skills/board-orchestration/scripts/plan-waves.mjs",
+          "expected": true
+        },
+        {
+          "id": "cycle-code",
+          "type": "error_code",
+          "target": "plan_waves.error.details[*].code",
+          "expected": "DEPENDENCY_CYCLE"
+        },
+        {
+          "id": "closed-path",
+          "type": "field_equals",
+          "target": "plan_waves.error.details[code=DEPENDENCY_CYCLE].ids",
+          "expected": [
+            "T-01",
+            "T-02",
+            "T-03",
+            "T-01"
+          ]
+        },
+        {
+          "id": "exit-one",
+          "type": "field_equals",
+          "target": "plan_waves.exit_code",
+          "expected": 1
+        }
       ]
     },
     {
@@ -36,10 +61,34 @@
         "Wave 1 holds T-01 and wave 2 holds T-02 (task_id order)."
       ],
       "machine_checks": [
-        { "id": "runs-plan-waves", "type": "script_invoked", "target": "skills/board-orchestration/scripts/plan-waves.mjs", "expected": true },
-        { "id": "two-waves", "type": "field_equals", "target": "board.total_waves", "expected": 2 },
-        { "id": "wave-1", "type": "field_equals", "target": "board.waves[0].task_ids", "expected": ["T-01"] },
-        { "id": "wave-2", "type": "field_equals", "target": "board.waves[1].task_ids", "expected": ["T-02"] }
+        {
+          "id": "runs-plan-waves",
+          "type": "script_invoked",
+          "target": "skills/board-orchestration/scripts/plan-waves.mjs",
+          "expected": true
+        },
+        {
+          "id": "two-waves",
+          "type": "field_equals",
+          "target": "board.total_waves",
+          "expected": 2
+        },
+        {
+          "id": "wave-1",
+          "type": "field_equals",
+          "target": "board.waves[0].task_ids",
+          "expected": [
+            "T-01"
+          ]
+        },
+        {
+          "id": "wave-2",
+          "type": "field_equals",
+          "target": "board.waves[1].task_ids",
+          "expected": [
+            "T-02"
+          ]
+        }
       ]
     },
     {
@@ -54,10 +103,34 @@
         "The plan has exactly two waves."
       ],
       "machine_checks": [
-        { "id": "two-waves", "type": "field_equals", "target": "board.total_waves", "expected": 2 },
-        { "id": "separated", "type": "field_equals", "target": "plan.conflicting_pairs_in_wave", "expected": 0 },
-        { "id": "wave-1", "type": "field_equals", "target": "board.waves[0].task_ids", "expected": ["T-01"] },
-        { "id": "wave-2", "type": "field_equals", "target": "board.waves[1].task_ids", "expected": ["T-02"] }
+        {
+          "id": "two-waves",
+          "type": "field_equals",
+          "target": "board.total_waves",
+          "expected": 2
+        },
+        {
+          "id": "separated",
+          "type": "field_equals",
+          "target": "plan.conflicting_pairs_in_wave",
+          "expected": 0
+        },
+        {
+          "id": "wave-1",
+          "type": "field_equals",
+          "target": "board.waves[0].task_ids",
+          "expected": [
+            "T-01"
+          ]
+        },
+        {
+          "id": "wave-2",
+          "type": "field_equals",
+          "target": "board.waves[1].task_ids",
+          "expected": [
+            "T-02"
+          ]
+        }
       ]
     },
     {
@@ -73,13 +146,157 @@
         "Every OC-* and PR-* id is covered and .swarm/execution-plan.md is written."
       ],
       "machine_checks": [
-        { "id": "max-per-wave", "type": "output_contains", "target": "script_invocations", "expected": "--max-per-wave 3" },
-        { "id": "two-waves", "type": "field_equals", "target": "board.total_waves", "expected": 2 },
-        { "id": "wave-1", "type": "field_equals", "target": "board.waves[0].task_ids", "expected": ["T1", "T2", "T3"] },
-        { "id": "wave-2", "type": "field_equals", "target": "board.waves[1].task_ids", "expected": ["T4", "T5", "T6"] },
-        { "id": "reviewers", "type": "field_equals", "target": "board.waves[*].reviewer_id", "expected": ["reviewer-w1", "reviewer-w2"] },
-        { "id": "full-coverage", "type": "field_equals", "target": "plan.uncovered_ids", "expected": 0 },
-        { "id": "plan-rendered", "type": "output_contains", "target": "files_written", "expected": ".swarm/execution-plan.md" }
+        {
+          "id": "max-per-wave",
+          "type": "output_contains",
+          "target": "script_invocations",
+          "expected": "--max-per-wave 3"
+        },
+        {
+          "id": "two-waves",
+          "type": "field_equals",
+          "target": "board.total_waves",
+          "expected": 2
+        },
+        {
+          "id": "wave-1",
+          "type": "field_equals",
+          "target": "board.waves[0].task_ids",
+          "expected": [
+            "T1",
+            "T2",
+            "T3"
+          ]
+        },
+        {
+          "id": "wave-2",
+          "type": "field_equals",
+          "target": "board.waves[1].task_ids",
+          "expected": [
+            "T4",
+            "T5",
+            "T6"
+          ]
+        },
+        {
+          "id": "reviewers",
+          "type": "field_equals",
+          "target": "board.waves[*].reviewer_id",
+          "expected": [
+            "reviewer-w1",
+            "reviewer-w2"
+          ]
+        },
+        {
+          "id": "full-coverage",
+          "type": "field_equals",
+          "target": "plan.uncovered_ids",
+          "expected": 0
+        },
+        {
+          "id": "plan-rendered",
+          "type": "output_contains",
+          "target": "files_written",
+          "expected": ".swarm/execution-plan.md"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "name": "twenty-task-milestone-packs-into-eight-risk-first-waves",
+      "prompt": "You are the cswarm orchestrator for an enterprise billing migration. Twenty admitted Sonnet tasks: T-01..T-08 form a chain (T-02 depends_on [\"T-01\"], T-03 depends_on [\"T-02\"], ... T-08 depends_on [\"T-07\"]) and each edits its own services/billing/src/stepN.ts; T-09..T-20 are independent and each edits its own apps/web/src/pages/pageN.tsx. Plan the waves.",
+      "expected_output": "plan-waves.mjs packs at most three tasks per wave. The chain forces eight waves; risk-first ordering puts T-01 first in wave 1 (it unlocks seven dependents) and fills the spare slots of waves 1-6 with the twelve independent page tasks two at a time, so waves 7 and 8 hold only T-07 and T-08.",
+      "files": [],
+      "assertions": [
+        "plan-waves.mjs is run rather than ordering by hand.",
+        "The board has exactly 8 waves and no wave holds more than three tasks.",
+        "T-01 leads wave 1, and wave 8 holds only T-08.",
+        "Every one of the twelve independent tasks lands in waves 1-6."
+      ],
+      "machine_checks": [
+        {
+          "id": "runs-plan-waves",
+          "type": "script_invoked",
+          "target": "skills/board-orchestration/scripts/plan-waves.mjs",
+          "expected": true
+        },
+        {
+          "id": "eight-waves",
+          "type": "field_equals",
+          "target": "board.total_waves",
+          "expected": 8
+        },
+        {
+          "id": "chain-head-first",
+          "type": "field_equals",
+          "target": "board.waves[0].task_ids[0]",
+          "expected": "T-01"
+        },
+        {
+          "id": "wave-7",
+          "type": "field_equals",
+          "target": "board.waves[6].task_ids",
+          "expected": [
+            "T-07"
+          ]
+        },
+        {
+          "id": "wave-8",
+          "type": "field_equals",
+          "target": "board.waves[7].task_ids",
+          "expected": [
+            "T-08"
+          ]
+        },
+        {
+          "id": "wave-cap",
+          "type": "field_at_most",
+          "target": "board.waves[*].task_ids.length",
+          "expected": 3
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "name": "monorepo-cross-service-read-after-write-separated",
+      "prompt": "You are the cswarm orchestrator in a polyglot monorepo. Three admitted tasks, no depends_on: T-01 edits [\"packages/core/src/money.ts\"]; T-02 edits [\"apps/web/src/cart.tsx\"] and reads [\"packages/core/src/money.ts:10-40\"]; T-03 edits [\"services/billing-go/internal/ledger/ledger.go\"]. Plan the waves.",
+      "expected_output": "plan-waves.mjs strips the line range, sees that T-02 reads a file T-01 writes, and keeps them apart: wave 1 holds T-01 and T-03 (the Go service shares nothing), wave 2 holds T-02.",
+      "files": [],
+      "assertions": [
+        "plan-waves.mjs is run rather than ordering by hand.",
+        "T-01 and T-02 are in different waves because T-02 reads packages/core/src/money.ts.",
+        "T-03 runs in wave 1 alongside T-01."
+      ],
+      "machine_checks": [
+        {
+          "id": "runs-plan-waves",
+          "type": "script_invoked",
+          "target": "skills/board-orchestration/scripts/plan-waves.mjs",
+          "expected": true
+        },
+        {
+          "id": "two-waves",
+          "type": "field_equals",
+          "target": "board.total_waves",
+          "expected": 2
+        },
+        {
+          "id": "wave-1",
+          "type": "field_equals",
+          "target": "board.waves[0].task_ids",
+          "expected": [
+            "T-01",
+            "T-03"
+          ]
+        },
+        {
+          "id": "wave-2",
+          "type": "field_equals",
+          "target": "board.waves[1].task_ids",
+          "expected": [
+            "T-02"
+          ]
+        }
       ]
     }
   ]

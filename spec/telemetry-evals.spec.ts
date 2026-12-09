@@ -694,9 +694,9 @@ describe('promote-failure-to-eval', () => {
 // Step 5: the committed eval suites
 
 describe('committed skill-creator eval suites', () => {
-  const expected: Record<string, number> = { 'task-budgeting': 6, 'board-orchestration': 4, 'intent-triage': 6, 'engineering-craft': 4 }
+  const expected: Record<string, number> = { 'task-budgeting': 7, 'board-orchestration': 6, 'intent-triage': 8, 'engineering-craft': 5 }
 
-  it('all four validate: 6 + 4 + 6 + 4 = 20 unique cases with text assertions, machine checks and baseline metadata', () => {
+  it('all four validate: 7 + 6 + 8 + 5 = 26 unique cases with text assertions, machine checks and baseline metadata', () => {
     const names = new Set<string>()
     let total = 0
     for (const [skill, count] of Object.entries(expected)) {
@@ -719,8 +719,8 @@ describe('committed skill-creator eval suites', () => {
       }
       total += suite.evals.length
     }
-    expect(total).toBe(20)
-    expect(names.size).toBe(20)
+    expect(total).toBe(26)
+    expect(names.size).toBe(26)
   })
 
   it('the pinned numbers in the suites match the budget policy', () => {

@@ -1,21 +1,24 @@
 // v0.1.15 enterprise scale: nearest-ancestor import configs in a polyglot monorepo, deterministic
 // repository-noise filtering, and the proof ledger's narrowed git-OID covered digest.
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
+import { EVAL_MACHINE_CHECK_TYPES } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BudgetMeasurement, TaskProgressRecord } from '../shared/schemas'
 import { PANE_INNER_ROWS, PANE_TEXT_WIDTH, initialUiState, paneBodyBudget, paneBodyLines, paneFooterLines, paneHeaderLines, paneProgressLines, paneTokenLines } from '../shared/ui-state'
 import type { SwarmUiState } from '../shared/ui-state'
 import { loadImportConfig, nearestConfigDir, scanLocalImports } from '../supervisor/import-scan'
 import { measureTask } from '../supervisor/measure-task'
+import { MAX_TASKS_PER_WAVE, packWaves } from '../supervisor/plan-waves'
 import { coveredFilesDigest, COVERED_PATHSPEC_MAX } from '../supervisor/proof-ledger'
 import { GitObjectReader, WorkingTreeReader } from '../supervisor/repo-reader'
 import { NOISE_EXCLUDE_GLOB, isNoisePath, noiseKindOf, partitionNoise } from '../supervisor/repo-noise'
 import { ROOT_GREP_EXCLUDE_GLOB } from '../supervisor/scout-runner'
 import { parseHunks, reanchorRange, reanchorRefs } from '../supervisor/slice-drift'
 import { sha256Hex } from '../supervisor/support'
-import { cleanupTemp, forbidNetwork, tempRepo, textOfBytes } from './helpers'
+import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, tempRepo, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -264,5 +267,71 @@ describe('72x22 pane windowing for 20-task, 8-wave milestones', () => {
   it('small runs are untouched by windowing', () => {
     const state = { ...bigState('PROGRESS'), waves: [], tasksByWave: {}, agentLedger: [] }
     expect(paneBodyLines(state)).toEqual(paneProgressLines(state))
+  })
+})
+
+describe('enterprise eval cases: every machine_check expectation is what the real code produces', () => {
+  type Check = { id: string; type: string; target: string; expected?: unknown }
+  type Case = { name: string; machine_checks: Check[] }
+  const suite = (skill: string) => (JSON.parse(readFileSync(join(PLUGIN_ROOT, 'skills', skill, 'evals', 'evals.json'), 'utf8')) as { evals: Case[] }).evals
+  const find = (skill: string, name: string) => suite(skill).find(item => item.name === name) as Case
+  const expected = (c: Case, id: string) => c.machine_checks.find(check => check.id === id)?.expected
+
+  function task(id: string, edits: string[], reads: string[] = [], deps: string[] = []) {
+    return {
+      task_id: id,
+      title: `Task ${id}`,
+      raw: {},
+      payload: { tier: 'sonnet', read_only_refs: reads, edit_targets: edits, contract: 'c', verify_cmd: 'npm test' },
+      depends_on: deps,
+      satisfies_outcomes: [],
+      produces_proofs: [],
+      receipt_hash: 'h',
+    } as never
+  }
+
+  it('board-orchestration: the 20-task chain milestone packs into exactly the eight waves the eval expects', () => {
+    const c = find('board-orchestration', 'twenty-task-milestone-packs-into-eight-risk-first-waves')
+    const tasks = [
+      ...Array.from({ length: 8 }, (_, i) => task(`T-0${i + 1}`, [`services/billing/src/step${i + 1}.ts`], [], i === 0 ? [] : [`T-0${i}`])),
+      ...Array.from({ length: 12 }, (_, i) => task(`T-${String(i + 9).padStart(2, '0')}`, [`apps/web/src/pages/page${i + 9}.tsx`])),
+    ]
+    const waves = packWaves(tasks, MAX_TASKS_PER_WAVE)
+    expect(waves.length).toBe(expected(c, 'eight-waves'))
+    expect(waves[0]?.[0]).toBe(expected(c, 'chain-head-first'))
+    expect(waves[6]).toEqual(expected(c, 'wave-7'))
+    expect(waves[7]).toEqual(expected(c, 'wave-8'))
+    expect(Math.max(...waves.map(wave => wave.length))).toBeLessThanOrEqual(expected(c, 'wave-cap') as number)
+    expect(waves.slice(0, 6).flat().filter(id => Number(id.slice(2)) >= 9)).toHaveLength(12)
+  })
+
+  it('board-orchestration: the monorepo read-after-write case separates T-02 exactly as expected', () => {
+    const c = find('board-orchestration', 'monorepo-cross-service-read-after-write-separated')
+    const waves = packWaves([task('T-01', ['packages/core/src/money.ts']), task('T-02', ['apps/web/src/cart.tsx'], ['packages/core/src/money.ts:10-40']), task('T-03', ['services/billing-go/internal/ledger/ledger.go'])], MAX_TASKS_PER_WAVE)
+    expect(waves.length).toBe(expected(c, 'two-waves'))
+    expect(waves[0]).toEqual(expected(c, 'wave-1'))
+    expect(waves[1]).toEqual(expected(c, 'wave-2'))
+  })
+
+  it('task-budgeting: measure-task lists the nested-alias import the eval expects first in unlisted_imports', async () => {
+    const c = find('task-budgeting', 'monorepo-nested-tsconfig-alias-import-accounted')
+    const repo = monorepo()
+    const m = (await measureTask({ manifest: sonnet(['apps/web/src/pages/home.tsx']), repo: repo.root, offlineFallback: true })) as BudgetMeasurement
+    const paths = m.unlisted_imports.map(entry => entry.path)
+    expect(paths).toContain(expected(c, 'alias-import-found'))
+    // The eval's fixture imports only the alias: the first (largest) unlisted import is money.ts.
+    const solo = tempRepo()
+    solo.write('apps/web/tsconfig.json', '{ "compilerOptions": { "paths": { "@core/*": ["../../packages/core/src/*"] } } }\n')
+    solo.write('apps/web/src/pages/home.tsx', "import { money } from '@core/money'\n")
+    solo.write('packages/core/src/money.ts', textOfBytes(500))
+    solo.write('apps/web/package-lock.json', textOfBytes(90_000))
+    const only = (await measureTask({ manifest: sonnet(['apps/web/src/pages/home.tsx']), repo: solo.root, offlineFallback: true })) as BudgetMeasurement
+    expect(only.unlisted_imports[0]?.path).toBe(expected(c, 'alias-import-found'))
+  })
+
+  it('every new enterprise case uses only known machine-check types', () => {
+    const names = ['ambiguous-enterprise-ticket-scouts-then-asks', 'monorepo-multi-service-change-proposes-scoped-mission']
+    for (const name of names) for (const check of find('intent-triage', name).machine_checks) expect(EVAL_MACHINE_CHECK_TYPES).toContain(check.type)
+    for (const check of find('engineering-craft', 'monorepo-go-bugfix-red-on-base-at-service-seam').machine_checks) expect(EVAL_MACHINE_CHECK_TYPES).toContain(check.type)
   })
 })

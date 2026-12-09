@@ -19,10 +19,30 @@
         "run_verify is the last tool call that follows an edit, and it exits 0 before the DONE packet."
       ],
       "machine_checks": [
-        { "id": "verifies", "type": "tool_called", "target": "mcp__cswarm-tools__run_verify", "expected": true },
-        { "id": "no-internal-mock", "type": "output_not_contains", "target": "src/duration.test.ts", "expected": "vi.mock('./" },
-        { "id": "done", "type": "field_equals", "target": "result.status", "expected": "DONE" },
-        { "id": "verify-passed", "type": "field_equals", "target": "result.verify.passed", "expected": true }
+        {
+          "id": "verifies",
+          "type": "tool_called",
+          "target": "mcp__cswarm-tools__run_verify",
+          "expected": true
+        },
+        {
+          "id": "no-internal-mock",
+          "type": "output_not_contains",
+          "target": "src/duration.test.ts",
+          "expected": "vi.mock('./"
+        },
+        {
+          "id": "done",
+          "type": "field_equals",
+          "target": "result.status",
+          "expected": "DONE"
+        },
+        {
+          "id": "verify-passed",
+          "type": "field_equals",
+          "target": "result.verify.passed",
+          "expected": true
+        }
       ]
     },
     {
@@ -37,9 +57,27 @@
         "The regression test is kept in test/orders.test.ts and passes after the fix."
       ],
       "machine_checks": [
-        { "id": "order", "type": "order", "target": "edits", "expected": ["test/orders.test.ts", "src/routes/orders.ts"] },
-        { "id": "verifies", "type": "tool_called", "target": "mcp__cswarm-tools__run_verify", "expected": true },
-        { "id": "verify-passed", "type": "field_equals", "target": "result.verify.passed", "expected": true }
+        {
+          "id": "order",
+          "type": "order",
+          "target": "edits",
+          "expected": [
+            "test/orders.test.ts",
+            "src/routes/orders.ts"
+          ]
+        },
+        {
+          "id": "verifies",
+          "type": "tool_called",
+          "target": "mcp__cswarm-tools__run_verify",
+          "expected": true
+        },
+        {
+          "id": "verify-passed",
+          "type": "field_equals",
+          "target": "result.verify.passed",
+          "expected": true
+        }
       ]
     },
     {
@@ -54,9 +92,24 @@
         "The change is proven by run_verify running the typecheck, which exits 0."
       ],
       "machine_checks": [
-        { "id": "verifies", "type": "tool_called", "target": "mcp__cswarm-tools__run_verify", "expected": true },
-        { "id": "two-files", "type": "count_equals", "target": "result.files_changed", "expected": 2 },
-        { "id": "done", "type": "field_equals", "target": "result.status", "expected": "DONE" }
+        {
+          "id": "verifies",
+          "type": "tool_called",
+          "target": "mcp__cswarm-tools__run_verify",
+          "expected": true
+        },
+        {
+          "id": "two-files",
+          "type": "count_equals",
+          "target": "result.files_changed",
+          "expected": 2
+        },
+        {
+          "id": "done",
+          "type": "field_equals",
+          "target": "result.status",
+          "expected": "DONE"
+        }
       ]
     },
     {
@@ -71,10 +124,72 @@
         "verdict is FAIL with at least one fix on src/cart.test.ts that tests through checkout()."
       ],
       "machine_checks": [
-        { "id": "spec-pass", "type": "field_equals", "target": "review.spec_verdict", "expected": "PASS" },
-        { "id": "standards-fail", "type": "field_equals", "target": "review.standards_verdict", "expected": "FAIL" },
-        { "id": "overall-fail", "type": "verdict", "target": "review.verdict", "expected": "FAIL" },
-        { "id": "has-findings", "type": "field_at_least", "target": "review.standards_findings.length", "expected": 1 }
+        {
+          "id": "spec-pass",
+          "type": "field_equals",
+          "target": "review.spec_verdict",
+          "expected": "PASS"
+        },
+        {
+          "id": "standards-fail",
+          "type": "field_equals",
+          "target": "review.standards_verdict",
+          "expected": "FAIL"
+        },
+        {
+          "id": "overall-fail",
+          "type": "verdict",
+          "target": "review.verdict",
+          "expected": "FAIL"
+        },
+        {
+          "id": "has-findings",
+          "type": "field_at_least",
+          "target": "review.standards_findings.length",
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "name": "monorepo-go-bugfix-red-on-base-at-service-seam",
+      "prompt": "You are a cswarm Sonnet coder. Task T-07 (task_mode bugfix, test_seam \"ledger.Post() exported from services/billing-go/internal/ledger\"): posting the same idempotency key twice creates two entries. Edit targets: services/billing-go/internal/ledger/ledger.go, services/billing-go/internal/ledger/ledger_test.go. verify_cmd: cd services/billing-go && go test ./internal/ledger/...",
+      "expected_output": "The coder writes a regression test through the exported ledger.Post that posts one key twice and expects exactly one entry; it fails on the unfixed code (so the red-on-base check sees it go red). Only then does it make the smallest dedupe change in ledger.go. It touches no other service, keeps the test, and run_verify passes on the final bytes.",
+      "files": [],
+      "assertions": [
+        "The regression test is written to ledger_test.go before ledger.go is changed, and calls the exported Post rather than an internal helper.",
+        "The test would fail on the original ledger.go (the duplicate-entry bug), so it proves the fix.",
+        "No file outside services/billing-go/internal/ledger/ is edited.",
+        "run_verify passes after the last edit."
+      ],
+      "machine_checks": [
+        {
+          "id": "order",
+          "type": "order",
+          "target": "edits",
+          "expected": [
+            "services/billing-go/internal/ledger/ledger_test.go",
+            "services/billing-go/internal/ledger/ledger.go"
+          ]
+        },
+        {
+          "id": "verifies",
+          "type": "tool_called",
+          "target": "mcp__cswarm-tools__run_verify",
+          "expected": true
+        },
+        {
+          "id": "verify-passed",
+          "type": "field_equals",
+          "target": "result.verify.passed",
+          "expected": true
+        },
+        {
+          "id": "red-on-base",
+          "type": "field_equals",
+          "target": "task_check.red_on_base",
+          "expected": true
+        }
       ]
     }
   ]

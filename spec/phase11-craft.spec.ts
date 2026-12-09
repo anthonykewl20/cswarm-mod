@@ -56,7 +56,7 @@ describe('engineering-craft skill', () => {
     expect(check.ok ? [] : check.errors).toEqual([])
     expect(suite.skill_name).toBe('engineering-craft')
     expect(suite.metadata.skill_version).toBe('0.1.0')
-    expect(suite.evals).toHaveLength(4)
+    expect(suite.evals).toHaveLength(5)
   })
 
   it('is preloaded byte-identically into the coder and reviewer system prompts only', () => {

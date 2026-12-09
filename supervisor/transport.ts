@@ -394,7 +394,7 @@ function resolveForRead(cwd: string, raw: unknown): Resolved {
   try {
     real = realpathSync(abs)
   } catch {
-    throw new CswarmError('FILE_NOT_FOUND', `${parsed.filePath} does not exist`)
+    throw new CswarmError('FILE_NOT_FOUND', `${parsed.filePath} does not exist; list_files with its directory as path_prefix shows what does`)
   }
   if (!realInside(root, real)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} resolves outside the worktree`)
   const relReal = relative(root, real).split(sep).join('/')
@@ -623,7 +623,7 @@ function sliceFor(session: Session, resolved: Resolved, start: number | undefine
   if (start !== undefined || end !== undefined) {
     const from = start ?? 1
     const to = end ?? Number.MAX_SAFE_INTEGER
-    if (to < from) throw new CswarmError('INVALID_RANGE', `end_line ${to} is before start_line ${from}`)
+    if (to < from) throw new CswarmError('INVALID_RANGE', `end_line ${to} is before start_line ${from}; pass start_line <= end_line`)
     const slice = sliceLines(resolved.path, content, from, Math.min(to, 1_000_000_000))
     body = slice.content
     lines = { start: from, end: slice.endLine }
@@ -641,12 +641,12 @@ function sliceFor(session: Session, resolved: Resolved, start: number | undefine
 }
 
 function grep(session: Session, pattern: string, rawPrefix: unknown): string {
-  if (pattern === '' || pattern.length > GREP_MAX_PATTERN_CHARS) throw new CswarmError('INVALID_PATTERN', `pattern must be 1..${GREP_MAX_PATTERN_CHARS} chars`)
+  if (pattern === '' || pattern.length > GREP_MAX_PATTERN_CHARS) throw new CswarmError('INVALID_PATTERN', `pattern must be 1..${GREP_MAX_PATTERN_CHARS} chars; search for the most specific identifier instead`)
   let re: RegExp
   try {
     re = new RegExp(pattern)
   } catch (error) {
-    throw new CswarmError('INVALID_PATTERN', messageOf(error))
+    throw new CswarmError('INVALID_PATTERN', `${messageOf(error)}; escape regex metacharacters such as ( [ { . * + ? with a backslash`)
   }
   const prefix = prefixOf(rawPrefix)
   const root = realpathSync(session.request.cwd)
@@ -695,17 +695,17 @@ function listFiles(session: Session, rawPrefix: unknown): string {
 
 function editTargetsOf(session: Session): string[] {
   const task = session.request.task
-  if (task === undefined) throw new CswarmError('UNAUTHORIZED_EDIT', 'this agent has no edit targets')
+  if (task === undefined) throw new CswarmError('UNAUTHORIZED_EDIT', 'this agent has no edit targets; it is read-only, so report findings in the final packet instead')
   return task.edit_targets
 }
 
 function surgicalEdit(session: Session, args: { path: string; old_text: string; new_text: string; replace_all?: boolean }): string {
   const target = resolveForWrite(session.request.cwd, args.path, editTargetsOf(session))
   if (!exists(target.abs)) throw new CswarmError('FILE_NOT_FOUND', `${target.path} does not exist yet; create it with write_target`)
-  if (args.old_text === '') throw new CswarmError('INVALID_EDIT', 'old_text must not be empty')
+  if (args.old_text === '') throw new CswarmError('INVALID_EDIT', 'old_text must not be empty; to create or replace a whole file use write_target')
   const content = readFileText(target.abs, target.path)
   const occurrences = content.split(args.old_text).length - 1
-  if (occurrences === 0) throw new CswarmError('EDIT_NOT_FOUND', `old_text does not occur in ${target.path}`)
+  if (occurrences === 0) throw new CswarmError('EDIT_NOT_FOUND', `old_text does not occur in ${target.path}; read_slice the current lines and copy old_text exactly, whitespace included`)
   if (occurrences > 1 && args.replace_all !== true) throw new CswarmError('EDIT_NOT_UNIQUE', `old_text occurs ${occurrences} times in ${target.path}; add context or pass replace_all`)
   const next = args.replace_all === true ? content.split(args.old_text).join(args.new_text) : content.replace(args.old_text, () => args.new_text)
   progress(session, { current_action: `editing ${target.path}`, current_file: target.path })
@@ -727,7 +727,7 @@ function writeTarget(session: Session, args: { path: string; content: string }):
 
 async function runVerify(session: Session): Promise<string> {
   const task = session.request.task
-  if (task === undefined || task.verify_cmd.trim() === '') throw new CswarmError('NO_VERIFY_CMD', 'this task has no verify_cmd')
+  if (task === undefined || task.verify_cmd.trim() === '') throw new CswarmError('NO_VERIFY_CMD', 'this task has no verify_cmd; finish with the final packet, or report_blocker kind contradictory_spec if the change needs a check')
   progress(session, { current_action: `verifying: ${task.verify_cmd}` })
   const fingerprint = editTargetsFingerprint(session.request.cwd, task.edit_targets)
   const seq = session.verifyRuns.length + 1
@@ -786,7 +786,7 @@ function diffWorktree(session: Session, rawPath: unknown, statOnly: boolean): st
 function reportBlocker(session: Session, args: { kind: string; summary: string; requested_paths?: string[] }): string {
   if (!(WORKER_BLOCKER_KINDS as readonly string[]).includes(args.kind)) throw new CswarmError('INVALID_BLOCKER', `kind must be one of ${WORKER_BLOCKER_KINDS.join(', ')}`)
   const summary = args.summary.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, BLOCKER_SUMMARY_MAX_CHARS)
-  if (summary === '') throw new CswarmError('INVALID_BLOCKER', 'summary must say what blocks the task')
+  if (summary === '') throw new CswarmError('INVALID_BLOCKER', 'summary must say what blocks the task; name the missing file, command or decision in one sentence')
   const paths: string[] = []
   for (const raw of (args.requested_paths ?? []).slice(0, BLOCKER_PATHS_MAX)) {
     const parsed = normalizeRepoPath(typeof raw === 'string' ? raw.trim() : raw, { allowLineRange: true, allowGlobs: false })
