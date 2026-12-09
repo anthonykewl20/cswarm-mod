@@ -318,7 +318,7 @@ async function onExit($: Dollar, run: LiveRun, exit: { code: number | null; sign
 async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
   const state = await read($, ui)
   if (via === 'command') {
-    if (!isAbortable(state) && live === null) return 'cswarm · nothing to abort.'
+    if (!isAbortable(state) && live === null) return 'nothing to abort.'
     await dispatch($, { type: 'ABORT_COMMAND' })
   }
   const run = live
@@ -345,7 +345,7 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
       type: 'ABORT_COMPLETED',
       at: new Date(await $.clock.now()).toISOString(),
     })
-  return `cswarm · abort sent (${summary}). /swarm-tokens shows the final ledger.`
+  return `abort sent (${summary}). /swarm-tokens shows the final ledger.`
 }
 
 /** The UI phase a board on disk reads as, for a zero-token snapshot of a run this session did not watch. */
@@ -391,7 +391,7 @@ async function diskRun($: Dollar, idle: SwarmUiState): Promise<DiskRun | null> {
   const hydrated = hydrateFromBoard({ ...initialUiState(idle.isInteractive), paneMode: idle.paneMode }, board.value)
   const state: SwarmUiState = { ...hydrated, phase: phaseOfBoard(board.value.status), attention: board.value.escalation?.reason ?? null }
   const where = json.hasBoard === true ? '.swarm/board.json' : String(archived?.archiveDir ?? '.swarm/archive')
-  return { state, header: `cswarm · last run ${board.value.mission.mission_id} · board ${board.value.status} · from ${where} (read from disk, 0 tokens)` }
+  return { state, header: `last run ${board.value.mission.mission_id} · board ${board.value.status} · from ${where} (read from disk, 0 tokens)` }
 }
 
 async function openDashboard($: Dollar, tab: 'PROGRESS' | 'TOKENS'): Promise<SwarmUiState> {
@@ -429,7 +429,7 @@ async function dashboardCommand(
   // Only a placed pane shows the past run; an unplaced one is answered as text and the session stays IDLE.
   if (disk !== null && after.paneMode === 'OPEN') after = await dispatch($, { type: 'DISK_RUN_LOADED', state: disk.state })
   return after.paneMode === 'OPEN'
-    ? { text: `cswarm · dashboard open (${label}).`, isTextDisplayOnly: true as const }
+    ? { text: `dashboard open (${label}).`, isTextDisplayOnly: true as const }
     : { text: textOf(disk === null ? after : { ...disk.state, paneMode: after.paneMode, activeTab: after.activeTab }), isTextDisplayOnly: true as const }
 }
 
@@ -872,17 +872,17 @@ export const register: Register = on => {
     const pending = state.pendingApproval
     if (live !== null || isRunActive(state))
       return {
-        text: `cswarm · a swarm is already ${state.phase}.`,
+        text: `a swarm is already ${state.phase}.`,
         isTextDisplayOnly: true as const,
       }
     if (pending === null)
       return {
-        text: 'cswarm · no mission awaits approval.',
+        text: 'no mission awaits approval.',
         isTextDisplayOnly: true as const,
       }
     if (pending.status === 'STALE_ON_EDIT')
       return {
-        text: `cswarm · proposal ${pending.missionId} is stale after your edit; ask Claude to re-propose it.`,
+        text: `proposal ${pending.missionId} is stale after your edit; ask Claude to re-propose it.`,
         isTextDisplayOnly: true as const,
       }
     if (pending.status === 'PENDING_APPROVAL')
@@ -893,25 +893,25 @@ export const register: Register = on => {
     const launched = await launchSupervisor($, await cwdOf($), pending.missionHash, 'command')
     if (!launched.ok)
       return {
-        text: `cswarm · not launched: ${launched.code}: ${launched.message}`,
+        text: `not launched: ${launched.code}: ${launched.message}`,
         isTextDisplayOnly: true as const,
       }
     return {
-      text: `cswarm · approved and launched ${launched.run.missionId}. The execution plan is logged when ready; /swarm-status shows progress.`,
+      text: `approved and launched ${launched.run.missionId}. The execution plan is logged when ready; /swarm-status shows progress.`,
       isTextDisplayOnly: true as const,
     }
   }).catch(() => ({
-    text: 'cswarm · /approve failed (nothing launched).',
+    text: '/approve failed (nothing launched).',
     isTextDisplayOnly: true as const,
   }))
 
   on('command.run', { command: 'swarm-status' }, async $ => dashboardCommand($, 'PROGRESS', 'Progress', formatProgressSnapshot)).catch(() => ({
-    text: 'cswarm · status unavailable.',
+    text: 'status unavailable.',
     isTextDisplayOnly: true as const,
   }))
 
   on('command.run', { command: 'swarm-tokens' }, async $ => dashboardCommand($, 'TOKENS', 'Token Ledger', formatTokenLedgerReport)).catch(() => ({
-    text: 'cswarm · token ledger unavailable.',
+    text: 'token ledger unavailable.',
     isTextDisplayOnly: true as const,
   }))
 
@@ -919,7 +919,7 @@ export const register: Register = on => {
     text: await abortSwarm($, 'command'),
     isTextDisplayOnly: true as const,
   })).catch(() => ({
-    text: 'cswarm · abort failed; run `node dist/supervisor-cli.mjs abort --repo .` by hand.',
+    text: 'abort failed; run `node dist/supervisor-cli.mjs abort --repo .` by hand.',
     isTextDisplayOnly: true as const,
   }))
 
@@ -928,7 +928,7 @@ export const register: Register = on => {
     const state = await read($, ui)
     if (live !== null || isRunActive(state))
       return {
-        text: `cswarm · a swarm is ${state.phase}; /swarm-abort it first (nothing was reset).`,
+        text: `a swarm is ${state.phase}; /swarm-abort it first (nothing was reset).`,
         isTextDisplayOnly: true as const,
       }
     const cwd = await cwdOf($)
@@ -936,17 +936,17 @@ export const register: Register = on => {
     const json = out.json
     if (out.exitCode !== 0 || json === null || json.ok !== true) {
       const { code, message } = errorOf(json)
-      return { text: `cswarm · not reset: ${code}: ${message}`, isTextDisplayOnly: true as const }
+      return { text: `not reset: ${code}: ${message}`, isTextDisplayOnly: true as const }
     }
     await dispatch($, { type: 'RESET' })
-    if (json.archived !== true) return { text: 'cswarm · reset: no board on disk; the dashboard is idle.', isTextDisplayOnly: true as const }
+    if (json.archived !== true) return { text: 'reset: no board on disk; the dashboard is idle.', isTextDisplayOnly: true as const }
     const diffs = Array.isArray(json.partial_diffs) ? json.partial_diffs.map(String) : []
     return {
-      text: `cswarm · reset: ${String(json.mission_id)} (${String(json.status)}${json.orphaned === true ? ', orphaned run ended' : ''}) archived to ${String(json.archive_dir)}; branch ${String(json.staging_branch)} kept${diffs.length > 0 ? ` · partial diffs: ${diffs.join(', ')}` : ''}. Idle.`,
+      text: `reset: ${String(json.mission_id)} (${String(json.status)}${json.orphaned === true ? ', orphaned run ended' : ''}) archived to ${String(json.archive_dir)}; branch ${String(json.staging_branch)} kept${diffs.length > 0 ? ` · partial diffs: ${diffs.join(', ')}` : ''}. Idle.`,
       isTextDisplayOnly: true as const,
     }
   }).catch(() => ({
-    text: 'cswarm · /swarm-reset failed (nothing was reset).',
+    text: '/swarm-reset failed (nothing was reset).',
     isTextDisplayOnly: true as const,
   }))
 
@@ -956,7 +956,7 @@ export const register: Register = on => {
     const state = await read($, ui)
     if (live !== null || isRunActive(state))
       return {
-        text: `cswarm · a swarm is already ${state.phase}; wait for it or /swarm-abort.`,
+        text: `a swarm is already ${state.phase}; wait for it or /swarm-abort.`,
         isTextDisplayOnly: true as const,
       }
     await dispatch($, { type: 'PROPOSAL_INVALIDATED' })
@@ -969,11 +969,11 @@ export const register: Register = on => {
         .catch(error => $.ui.log(`cswarm · /swarm could not submit the goal: ${messageOf(error)}`, { to: 'debug' }))
     })
     return {
-      text: 'cswarm · fast track armed for this goal.',
+      text: 'fast track armed for this goal.',
       isTextDisplayOnly: true as const,
     }
   }).catch(() => ({
-    text: 'cswarm · /swarm failed.',
+    text: '/swarm failed.',
     isTextDisplayOnly: true as const,
   }))
 

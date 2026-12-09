@@ -540,8 +540,8 @@ describe('zero-token commands and pane controls', () => {
   test('/swarm-status and /swarm-tokens answer from state without a model turn', async ($, on) => {
     const h = harness(on)
     await start($)
-    expect(await slash($, 'swarm-status')).toEqual({ text: 'cswarm · dashboard open (Progress).', isTextDisplayOnly: true })
-    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'cswarm · dashboard open (Token Ledger).', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-status')).toEqual({ text: 'dashboard open (Progress).', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'dashboard open (Token Ledger).', isTextDisplayOnly: true })
     expect(h.opens).toEqual(['cswarm-dashboard', 'cswarm-dashboard'])
     expect(h.prompts).toHaveLength(0)
     expect((await slash($, 'swarm-abort')).text).toContain('nothing to abort')
@@ -669,8 +669,8 @@ describe('/swarm-reset and idle disk hydration', () => {
   test('while IDLE, /swarm-status and /swarm-tokens open the pane on the newest archived run at 0 tokens', async ($, on) => {
     const h = harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: archivedBoard, formattedLedger: '' } } } })
     await start($)
-    expect(await slash($, 'swarm-status')).toEqual({ text: 'cswarm · dashboard open (Progress).', isTextDisplayOnly: true })
-    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'cswarm · dashboard open (Token Ledger).', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-status')).toEqual({ text: 'dashboard open (Progress).', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'dashboard open (Token Ledger).', isTextDisplayOnly: true })
     expect(h.opens).toEqual(['cswarm-dashboard', 'cswarm-dashboard'])
     expect(cliOf(h.runs).filter(sub => sub === 'status').length).toBeGreaterThanOrEqual(2)
     expect(h.prompts).toHaveLength(0)

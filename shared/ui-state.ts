@@ -1624,7 +1624,7 @@ export function formatMissionBrief(mission: MissionPacket, facts: ProposalFacts,
 
 /** `/swarm-status` as text (headless, an unplaced pane, idle or an orphaned run): no model call. */
 export function formatProgressSnapshot(state: SwarmUiState): string {
-  if (state.phase === 'IDLE' && state.pendingApproval === null) return 'cswarm · idle: no swarm is running. `/swarm <goal>` starts one.'
+  if (state.phase === 'IDLE' && state.pendingApproval === null) return 'idle: no swarm is running. `/swarm <goal>` starts one.'
   const { completedTasks, totalTasks, percent } = state.overallProgress
   const { oc, inv, pr } = state.anchorProgress
   const lines = [
