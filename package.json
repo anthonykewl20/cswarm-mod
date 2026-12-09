@@ -1,6 +1,6 @@
 {
   "name": "cswarm-mod",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "private": true,
   "type": "module",
   "description": "Mission-anchored agent swarm for Claude Code.",

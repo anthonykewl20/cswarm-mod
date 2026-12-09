@@ -36,6 +36,19 @@ A run, end to end:
 4. **Waves:** each wave refreshes its receipts at the staging head. Every worker spawns through the `SpawnGate` (HMAC receipt, policy hash, staging commit, manifest, pinned model and tools) into its own `.swarm/wt/<worker_id>`. A mechanical gate runs `verify_cmd` and commits only the edit targets, then proofs run in `.swarm/wt/_staging`. A fresh Opus reviewer checks the outcome matrix, and if it fails, silent fix cycles run (no Main Chat wake-up) before the wave merges into `swarm/<mission_id>`.
 5. **Finish:** an optional `merge_cmd` runs on your branch. Exactly one `DONE`, `BLOCKED` or `NEEDS_USER` event wakes Main Chat.
 
+## Enterprise scale and the $0 soak (v0.1.15)
+
+- **Monorepo imports.** `measure-task` resolves each edit target's imports through its nearest-ancestor `tsconfig.json`/`jsconfig.json`, `go.mod` and `composer.json` inside the repo (for example `apps/web/tsconfig.json` or `services/billing-go/go.mod`), falling back to the root config. Nothing outside the repo is ever read.
+- **Repository noise.** `grep_repo`, `list_files` and the scout's root `Grep` skip lockfiles, minified bundles and source maps, `*.generated.*`/`*.pb.go` files and vendored trees (`node_modules/`, `vendor/`, …). The rules are deterministic, path-only checks. `list_files` says how many files it hid. Passing one of those directories as `path_prefix` lists it on purpose.
+- **Proof ledger on large repos.** The covered-files digest asks git for blob OIDs of only the covered subtrees (`git ls-tree` with pathspecs). It falls back to one full-tree listing for a whole-repo scope. The digest is identical either way.
+- **Cross-wave slice drift.** At each wave boundary, every `path:start-end` ref is carried from its receipt's commit to the staging head through `git diff -U0` hunks before re-measuring. A ref below an edit is shifted; one an edit touches is widened over it; one whose lines were deleted collapses to its new anchor. Every move is reported in a progress line, so a worker never gets shifted lines.
+- **Pane height.** Both dashboard tabs are windowed to the 72x22 pane's 20 inner rows. Live agents, the current wave and live tasks come first on Tab 1, and live and newest ledger rows first on Tab 2. A `+N more (…)` row counts what was folded, so a 20-task, 8-wave milestone never pushes the header or the Abort button out of view.
+- **`npm run test:soak`** (`scripts/enterprise-soak.mjs`, $0, offline, fetch tripwire, `--repeat 2` digest equality):
+  - an 8-wave, 20-task, 28-row milestone rendered through the real `hooks/pane-view.tsx`;
+  - a 3,500-line monolith with +120 lines of drift and a 120k orchestrator rollover across 6 waves;
+  - stale-lock, `_redcheck-*`, red-on-base, mutator and BFS-liveness fault injection;
+  - a 5,000-file polyglot monorepo benchmark.
+
 ## Epistemic verification and an unhobbled harness (v0.1.14)
 
 - **Assurance tiers.** Every proof-ledger row and every task check carries an `assurance_level`: `exhaustive` (a property model's state space was fully explored), `bounded` (explored up to a state or depth limit; not a proof), `sampled` (ordinary example tests), `waived` or `unverified`. Red-on-base or a killed mutant upgrades a sampled task to `bounded`. Liveness on a truncated search is reported as `undecided_on_bounded` (`BOUNDED_CANNOT_DECIDE_LIVENESS`), never as proved. `report.html` has an **Assurance Tiers** table.

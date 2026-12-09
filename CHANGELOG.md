@@ -2,6 +2,36 @@
 
 All notable changes to cswarm-mod are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.15] - 2026-12-10
+
+Enterprise scale hardening and a $0 soak suite. `skill_version` stays `0.1.0` and `budget-policy.json` is unchanged, so the policy hash (`9da97320…651a5b`) and existing `ADMIT` receipts stay valid; the Sonnet base prompt keeps its 350 spare tokens.
+
+### Added
+
+- **`npm run test:soak`** (`supervisor/enterprise-soak.ts`, `dist/enterprise-soak.mjs`, `scripts/enterprise-soak.mjs`; contributor tooling, not packaged): an offline $0 soak with a fetch tripwire and `--repeat 2` digest equality. It covers:
+  - an 8-wave, 20-task milestone with 28 ledger rows, rendered through `hooks/pane-view.tsx` at every wave on both tabs: at most 20 inner rows, 64 columns, the header first and Abort last;
+  - ledger and wake-up lines of at most 97 columns;
+  - 3,500-line monolith slice drift and a 120k orchestrator rollover across 6 waves;
+  - fault injection: stale and torn locks with 6 concurrent holders, the `_redcheck-*` sweep, red-on-base rejection, mutant byte restoration after a crash, and BFS exhaustive vs. bounded liveness;
+  - a 5,000-file polyglot monorepo benchmark.
+- **`supervisor/slice-drift.ts`:** `git diff -U0` hunk math that re-anchors `:start-end` refs (`shifted`, `overlap`, `deleted`).
+- **`supervisor/repo-noise.ts`:** a deterministic lockfile, minified, generated and vendor classifier, and the scout's single negated noise glob.
+- **Eval cases:** 6 new cases bring the suites to 26: an ambiguous P1 ticket, a multi-service monorepo mission, a 20-task chain packed into 8 waves, monorepo read-after-write separation, a nested tsconfig alias import, and a Go service bugfix with red-on-base. The board and budgeting expectations are re-derived from `packWaves` and `measureTask` in Vitest.
+
+### Changed
+
+- **Nearest-ancestor import configs (`FEAT-33`):** imports resolve through the nearest `tsconfig.json`/`jsconfig.json`, `go.mod` and `composer.json` inside the repo. Root-only repos behave exactly as before.
+- **`grep_repo`, `list_files` and the scout's root `Grep`** skip repository noise. `list_files` reports how many files it hid, and naming a noise directory as `path_prefix` still lists it.
+- **`coveredFilesDigest`** lists only the covered subtrees' blob OIDs. The digest is unchanged.
+- **Wave-boundary receipt refresh (`FEAT-22`)** re-anchors ranged refs before re-measuring, and stores the moved refs with the new receipt.
+- **Dashboard:** `paneBodyLines` windows Tab 1 and Tab 2 to the 72x22 pane, with a `+N more` summary row.
+- **Tool errors:** nine `cswarm-tools` errors now say how to fix the call: `FILE_NOT_FOUND`, `INVALID_RANGE`, two `INVALID_PATTERN` cases, `EDIT_NOT_FOUND`, `INVALID_EDIT`, `NO_VERIFY_CMD`, `INVALID_BLOCKER`, and `UNAUTHORIZED_EDIT` for read-only agents.
+
+### Fixed
+
+- **Pane height:** a run with more than 20 body rows (for example 26 ledger rows, which take 52 lines on Tab 2) overflowed the 20-row pane, and the Abort controls could scroll out of view.
+- **Slice drift:** a later wave's line-ranged read-only refs were re-sliced by stale line numbers after an earlier wave inserted or removed lines above them, so the worker silently received shifted code.
+
 ## [0.1.14] - 2026-12-10
 
 Epistemic verification tiers, a zero-trust BFS property checker and an unhobbled worker harness. `skill_version` stays `0.1.0` and `budget-policy.json` is unchanged, so the policy hash (`9da97320…651a5b`) and existing `ADMIT` receipts stay valid. The Sonnet base prompt (system + tools + worst-case header) is 4,650 of 5,000 tokens, with 350 spare.

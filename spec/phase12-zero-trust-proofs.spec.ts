@@ -129,11 +129,11 @@ describe('invariants', () => {
     expect(tokens).toBeLessThanOrEqual(policy.opus_reviewer.basePromptFallbackTokens)
   })
 
-  it('version 0.1.14 everywhere', () => {
+  it('version 0.1.15 everywhere', () => {
     const read = (path: string) => (JSON.parse(readFileSync(join(PLUGIN_ROOT, path), 'utf8')) as { version?: string; plugins?: { version?: string }[] })
-    expect(read('package.json').version).toBe('0.1.14')
-    expect(read('.claude-plugin/plugin.json').version).toBe('0.1.14')
-    expect(read('.claude-plugin/marketplace.json').plugins?.[0]?.version).toBe('0.1.14')
+    expect(read('package.json').version).toBe('0.1.15')
+    expect(read('.claude-plugin/plugin.json').version).toBe('0.1.15')
+    expect(read('.claude-plugin/marketplace.json').plugins?.[0]?.version).toBe('0.1.15')
     expect(checkVersions().status).toBe('PASS')
   })
 })
