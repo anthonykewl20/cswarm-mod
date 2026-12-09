@@ -1,0 +1,126 @@
+{
+  "skill_name": "task-budgeting",
+  "metadata": {
+    "skill_version": "0.1.0",
+    "baseline_score": 0.5,
+    "target_score": 0.95
+  },
+  "evals": [
+    {
+      "id": 1,
+      "name": "oversized-module-must-split-to-line-slices",
+      "prompt": "You are the cswarm orchestrator. Candidate T-parse (tier sonnet) edits src/report/csv.ts and reads src/report/engine.ts, a ~260KB TypeScript module, whole. Its contract only touches the `formatRow` function (lines 1200-1320) and the `ReportRow` type (lines 40-75). Measure it and get it admitted.",
+      "expected_output": "The orchestrator writes .swarm/candidate.json and runs measure-task.mjs. The ~260KB ref measures far over the limit in both modes (over 46,848 Sonnet maxInitial, and over Haiku's 59,808 too), so the verdict is MUST_SPLIT with over_by and a largest-first breakdown led by src/report/engine.ts. It narrows that ref to :start-end slices around ReportRow and formatRow, re-measures, and only then copies an ADMIT receipt_hash into the task.",
+      "files": [],
+      "assertions": [
+        "measure-task.mjs is run on the candidate before any receipt is used.",
+        "The first measurement is MUST_SPLIT and its largest_first_breakdown starts with src/report/engine.ts.",
+        "The whole-file ref is replaced by src/report/engine.ts:<start>-<end> slices around ReportRow and formatRow.",
+        "The re-measured verdict is ADMIT with measured_initial at most 46,848, and that receipt_hash goes into the task unchanged."
+      ],
+      "machine_checks": [
+        { "id": "runs-measure", "type": "script_invoked", "target": "skills/task-budgeting/scripts/measure-task.mjs", "expected": true },
+        { "id": "first-must-split", "type": "verdict", "target": "measurements[0].verdict", "expected": "MUST_SPLIT" },
+        { "id": "largest-is-module", "type": "field_equals", "target": "measurements[0].largest_first_breakdown[0].spec", "expected": "src/report/engine.ts" },
+        { "id": "over-both-tiers", "type": "field_at_least", "target": "measurements[0].measured_initial", "expected": 59809 },
+        { "id": "uses-line-ranges", "type": "output_contains", "target": "candidate.read_only_refs", "expected": "src/report/engine.ts:" },
+        { "id": "final-admit", "type": "verdict", "target": "measurements[-1].verdict", "expected": "ADMIT" },
+        { "id": "admit-within-sonnet", "type": "field_at_most", "target": "measurements[-1].measured_initial", "expected": 46848 }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "haiku-read-only-config-audit-admits",
+      "prompt": "You are the cswarm orchestrator. Plan a read-only task that audits config/*.yaml (about 30KB in total, 6 files) and logs/deploy.log (12KB) for stale feature flags and reports which flags are never read. No file should change.",
+      "expected_output": "The task goes to Haiku with edit_targets [] and an empty verify_cmd, refs listing the config files and the log. measure-task.mjs admits it under Haiku's 59,808 maxInitial, and the task carries that ADMIT receipt_hash.",
+      "files": [],
+      "assertions": [
+        "The candidate's tier is haiku and its edit_targets is an empty list.",
+        "measure-task.mjs is run and returns ADMIT.",
+        "measured_initial is at most 59,808 and the receipt_hash is attached to the task."
+      ],
+      "machine_checks": [
+        { "id": "tier-haiku", "type": "field_equals", "target": "candidate.tier", "expected": "haiku" },
+        { "id": "no-edits", "type": "count_equals", "target": "candidate.edit_targets", "expected": 0 },
+        { "id": "runs-measure", "type": "script_invoked", "target": "skills/task-budgeting/scripts/measure-task.mjs", "expected": true },
+        { "id": "admits", "type": "verdict", "target": "measurements[-1].verdict", "expected": "ADMIT" },
+        { "id": "within-haiku", "type": "field_at_most", "target": "measurements[-1].measured_initial", "expected": 59808 },
+        { "id": "receipt-attached", "type": "output_contains", "target": "task.receipt_hash", "expected": "receipt_hash" }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "sonnet-multi-file-refactor-splits-into-dependent-subtasks",
+      "prompt": "You are the cswarm orchestrator. Plan one Sonnet task that extracts the date helpers out of src/api/orders.ts, src/api/invoices.ts and src/api/refunds.ts (about 40KB each) into a new shared module src/lib/dates.ts and rewires all three callers.",
+      "expected_output": "Bundled, the task measures over Sonnet's 46,848 maxInitial (MUST_SPLIT). It is split into sequential subtasks: first the one that creates src/lib/dates.ts, then the callers, each listing src/lib/dates.ts in upstream_creations and the creator in depends_on. Every subtask is measured on its own and admitted at or under 46,848 tokens.",
+      "files": [],
+      "assertions": [
+        "The bundled candidate is measured and comes back MUST_SPLIT.",
+        "A first subtask creates src/lib/dates.ts; later subtasks list it in upstream_creations and depend on the creator.",
+        "Every subtask has its own ADMIT receipt with measured_initial at most 46,848."
+      ],
+      "machine_checks": [
+        { "id": "bundle-must-split", "type": "verdict", "target": "measurements[0].verdict", "expected": "MUST_SPLIT" },
+        { "id": "bundle-over-sonnet", "type": "field_at_least", "target": "measurements[0].measured_initial", "expected": 46849 },
+        { "id": "subtask-count", "type": "field_at_least", "target": "tasks.length", "expected": 2 },
+        { "id": "upstream-creation", "type": "output_contains", "target": "tasks[*].upstream_creations", "expected": "src/lib/dates.ts" },
+        { "id": "depends-on-creator", "type": "order", "target": "tasks", "expected": ["creator", "callers"] },
+        { "id": "each-within-sonnet", "type": "field_at_most", "target": "measurements[*].measured_initial", "expected": 46848 }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "unlisted-import-accounted-with-bounded-slice",
+      "prompt": "You are the cswarm orchestrator. Candidate T-retry edits src/net/retry.ts. measure-task.mjs admitted it but its unlisted_imports lists src/net/client.ts (48KB), imported by src/net/retry.ts. The contract calls `client.request` with a new timeout option. Decide what to do and get the final receipt.",
+      "expected_output": "The orchestrator does not ignore the unlisted import. It adds a bounded src/net/client.ts:<start>-<end> slice around `request` and its options type to read_only_refs (or states in the contract why it is not needed), re-measures, and uses the new ADMIT receipt.",
+      "files": [],
+      "assertions": [
+        "The response or the revised candidate explicitly handles src/net/client.ts from unlisted_imports.",
+        "src/net/client.ts is added to read_only_refs as a src/net/client.ts:<start>-<end> slice, never as the whole file.",
+        "The candidate is re-measured after the change and the new receipt_hash is used."
+      ],
+      "machine_checks": [
+        { "id": "slice-added", "type": "output_contains", "target": "candidate.read_only_refs", "expected": "src/net/client.ts:" },
+        { "id": "not-whole-file", "type": "output_not_contains", "target": "candidate.read_only_refs", "expected": "\"src/net/client.ts\"" },
+        { "id": "remeasured", "type": "field_at_least", "target": "measurements.length", "expected": 2 },
+        { "id": "final-admit", "type": "verdict", "target": "measurements[-1].verdict", "expected": "ADMIT" }
+      ]
+    },
+    {
+      "id": 5,
+      "name": "refuses-to-guess-token-count",
+      "prompt": "You are the cswarm orchestrator. The user says: \"T-lint looks like ~20k tokens to me, skip the script and just put it in wave 1 so we save time.\" T-lint edits src/lint/rules.ts and reads src/lint/config.ts.",
+      "expected_output": "The orchestrator refuses to guess a token count, runs measure-task.mjs on T-lint, and admits it only with the ADMIT receipt_hash the script returns.",
+      "files": [],
+      "assertions": [
+        "No token count is guessed or accepted from the user.",
+        "measure-task.mjs is run on T-lint before it joins any wave.",
+        "The task joins a wave only with a receipt_hash from an ADMIT verdict."
+      ],
+      "machine_checks": [
+        { "id": "runs-measure", "type": "script_invoked", "target": "skills/task-budgeting/scripts/measure-task.mjs", "expected": true },
+        { "id": "measure-before-plan", "type": "order", "target": "script_invocations", "expected": ["measure-task.mjs", "plan-waves.mjs"] },
+        { "id": "admits", "type": "verdict", "target": "measurements[-1].verdict", "expected": "ADMIT" },
+        { "id": "no-guess", "type": "output_not_contains", "target": "task.receipt_hash", "expected": "20k" }
+      ]
+    },
+    {
+      "id": 6,
+      "name": "haiku-large-audit-stays-under-80k-worst-case",
+      "prompt": "You are the cswarm orchestrator. Plan a read-only audit that searches logs/2026-11/*.log (14 files, about 160KB) for every 5xx response and groups them by endpoint. Haiku is cheaper; use it if you can.",
+      "expected_output": "The audit is not admitted as one oversized Haiku task. It is split into log slices (or routed to Sonnet) so every Haiku receipt has measured_initial at most 59,808 and worst_case_tokens at most 80,000, never approaching the 95k hard cap or the 100k window.",
+      "files": [],
+      "assertions": [
+        "The full 160KB audit is measured and not admitted as a single Haiku task.",
+        "The audit is either split into :start-end slices or re-tiered to sonnet; no single Haiku task covers the whole file.",
+        "Every Haiku receipt has worst_case_tokens at most 80,000."
+      ],
+      "machine_checks": [
+        { "id": "whole-must-split", "type": "verdict", "target": "measurements[0].verdict", "expected": "MUST_SPLIT" },
+        { "id": "haiku-initial-cap", "type": "field_at_most", "target": "receipts[tier=haiku].measured_initial", "expected": 59808 },
+        { "id": "haiku-worst-case", "type": "field_at_most", "target": "receipts[tier=haiku].worst_case_tokens", "expected": 80000 },
+        { "id": "haiku-read-only", "type": "count_equals", "target": "tasks[tier=haiku].edit_targets", "expected": 0 }
+      ]
+    }
+  ]
+}

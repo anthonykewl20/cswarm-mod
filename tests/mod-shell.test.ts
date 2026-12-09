@@ -1,0 +1,659 @@
+import type { Child, On } from 'claude-code'
+import { describe, expect, mock, test } from 'claude-code/testing'
+import type { Engine, MockClock } from 'claude-code/testing'
+
+import { canonicalJson } from '../shared/canonical'
+import type { MissionPacket, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
+import { classifyApprovalReply, formatStatusLine, initialUiState } from '../shared/ui-state'
+import { ORPHAN_BOARD } from './fixtures/orphan-board'
+
+const CWD = '/repo'
+const MISSION_ID = 'csv-export'
+const MISSION_HASH = 'b'.repeat(64)
+const ANCHOR_HASH = 'a'.repeat(64)
+const BASE_COMMIT = 'c'.repeat(40)
+const AT = '2026-12-09T10:00:00Z'
+const TOOL = (name: string) => `mcp__cswarm-mod__${name}`
+
+const PANE = {
+  plugin: 'cswarm-mod',
+  surface: 'terminal' as const,
+  component: 'Pane' as const,
+  requestId: 'cswarm-dashboard',
+  props: { title: 'cswarm', isFocused: false, bodyColumns: 100, placement: 'dock' as const, scroll: { offset: 0, bodyRows: 40 }, view: {} },
+}
+
+const mission = (extra: Partial<MissionPacket> = {}): MissionPacket => ({
+  mission_id: MISSION_ID,
+  goal: 'Add CSV export to every report',
+  scope: ['src'],
+  non_goals: ['PDF export'],
+  constraints: ['No new dependencies'],
+  acceptance: ['CSV opens in a spreadsheet'],
+  open_questions: [],
+  outcome_anchor: {
+    anchor_hash: ANCHOR_HASH,
+    final_outcome_summary: 'Users can export any report as a valid CSV file',
+    must_be_true: [{ id: 'OC-1', assertion: 'Every report exports as CSV' }],
+    must_not_break: [{ id: 'INV-1', invariant: 'Existing JSON export output is unchanged' }],
+    proof_contract: [{ id: 'PR-1', type: 'automated_test', cmd: 'npm test', expected: 'PR-1 passes' }],
+  },
+  ...extra,
+})
+
+function task(id: string): TaskProgressRecord {
+  return {
+    task_id: id,
+    title: `Build the ${id} part of CSV export`,
+    wave: 1,
+    worker_id: `W-${id}`,
+    tier: 'sonnet',
+    depends_on: [],
+    satisfies_outcomes: ['OC-1'],
+    produces_proofs: ['PR-1'],
+    measured_initial_tokens: 40_000,
+    status: 'QUEUED',
+    current_action: '',
+    turn: 0,
+    max_turns: 4,
+    step_context_tokens: 0,
+    peak_step_context_tokens: 0,
+  }
+}
+
+const planEvent: SwarmEvent = {
+  type: 'PROGRESS',
+  at: AT,
+  mission_id: MISSION_ID,
+  wave_number: 0,
+  message: 'plan ready: 1 task(s) in 1 wave(s)',
+  plan: { staging_branch: 'cswarm/csv-export', total_waves: 1, waves: [{ wave_number: 1, task_ids: ['T1'] }], tasks: [task('T1')] },
+}
+const progressEvent: SwarmEvent = { type: 'PROGRESS', at: AT, mission_id: MISSION_ID, wave_number: 1, message: 'wave 1 coding', wave_phase: 'CODING' }
+const usageEvent: SwarmEvent = {
+  type: 'AGENT_USAGE',
+  at: AT,
+  mission_id: MISSION_ID,
+  agent_run_id: 'w1-T1',
+  role: 'worker',
+  tier: 'sonnet',
+  primary_model: 'claude-sonnet-5-5',
+  wave: 1,
+  task_id: 'T1',
+  task_title: 'Build the T1 part of CSV export',
+  turn: 1,
+  max_turns: 4,
+  step_context_tokens: 30_000,
+  soft_cap: 80_000,
+  hard_cap: 95_000,
+  accounting_source: 'LIVE_STREAM_ESTIMATE',
+  lifecycle_status: 'ACTIVE',
+  delta: { fresh_input_tokens: 1_000, cache_read_input_tokens: 20_000, cache_creation_input_tokens: 9_000, output_tokens: 400 },
+}
+const rolloverEvent: SwarmEvent = { type: 'WAVE_ROLLOVER', at: AT, mission_id: MISSION_ID, from_wave: 1, to_wave: 2, total_waves: 2 }
+const blockedEvent: SwarmEvent = {
+  type: 'BLOCKED',
+  at: AT,
+  mission_id: MISSION_ID,
+  reason: 'VERIFY_FAILED: T1: npm test exited 1',
+  code: 'VERIFY_FAILED',
+  task_id: 'T1',
+  board_status: 'FAILED',
+  log_path: '.swarm/logs/T1.verify.log',
+  partial_diff_path: '.swarm/logs/T1.partial.diff',
+}
+const doneEvent: SwarmEvent = {
+  type: 'DONE',
+  at: AT,
+  mission_id: MISSION_ID,
+  staging_branch: 'cswarm/csv-export',
+  commits: ['d'.repeat(40)],
+  summary: '## Outcome matrix\n| OC-1 | proven |',
+  outcomes_proven: 1,
+  outcomes_total: 1,
+}
+
+type CliAnswer = { exitCode?: number; json: unknown }
+type Piece = { stream: 'stdout' | 'stderr'; text: string } | { exit: { code: number | null; signal: string | null } }
+
+/**
+ * The engine beneath cswarm-mod, recorded: every CLI run (answered per subcommand), the one
+ * supervisor child and its output, status lines, toasts, logs, opened panes and every prompt
+ * that reached the session (the plugin's own wake-ups included).
+ */
+function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}) {
+  const clock: MockClock = mock.clock(on, { now: 1_000 })
+  const runs: string[][] = []
+  const stdins: (string | undefined)[] = []
+  const prompts: { text: string; context: readonly string[] }[] = []
+  const origins: unknown[] = []
+  const statuses: (string | undefined)[] = []
+  const toasts: { text: string | undefined; key?: string }[] = []
+  const logs: string[] = []
+  const opens: string[] = []
+  const signals: string[] = []
+  const tools: string[] = []
+  const schemas: Record<string, Record<string, unknown>> = {}
+  const commands: string[] = []
+  const opened: string[][] = []
+  const pieces: Piece[] = []
+  let wake: (() => void) | null = null
+
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.register', (_, e) => (tools.push(e.name), (schemas[e.name] = e.inputSchema ?? {}), { value: { tool: TOOL(e.name) } }))
+  on('command.register', (_, e) => (commands.push(e.name), { value: { command: e.name } }))
+  on('process.run', (_, e) => {
+    runs.push([...e.argv])
+    stdins.push(e.init?.stdin)
+    const sub = e.argv[2] ?? ''
+    const answer = answers[sub] ?? (sub === 'status' ? { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false } } : { json: { ok: true } })
+    const stdout = `${canonicalJson(answer.json)}\n`
+    return { value: { exitCode: answer.exitCode ?? 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('process.open', (_, e) => (opened.push([...e.argv]), { value: { token: 'child-1' as unknown as Child, pid: 4242 } }))
+  on('process.read', async () => {
+    while (pieces.length === 0) await new Promise<void>(resolve => (wake = resolve))
+    return { value: pieces.shift() as Piece }
+  })
+  on('process.signal', (_, e) => (signals.push(`${e.signal}:${e.to ?? 'child'}`), { value: undefined }))
+  on('ui.status', (_, e) => (statuses.push(e.text), { value: undefined }))
+  on('ui.toast', (_, e) => (toasts.push({ text: e.text, ...(e.key === undefined ? {} : { key: e.key }) }), { value: undefined }))
+  on('ui.log', (_, e) => (logs.push(e.text), { value: undefined }))
+  on('ui.notice', () => ({ value: undefined }))
+  on('ui.open', (_, e) => (opens.push(e.id), { value: { isPlaced: true } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => (origins.push(e.origin), prompts.push({ text: e.text, context: e.context ?? [] }), { text: e.text }))
+
+  const feed = async (...items: (SwarmEvent | Piece)[]) => {
+    for (const item of items) pieces.push('type' in item ? { stream: 'stdout', text: `${canonicalJson(item)}\n` } : item)
+    const resolve = wake
+    wake = null
+    resolve?.()
+    await clock.settle()
+    await clock.settle()
+  }
+  return { schemas, origins, clock, runs, stdins, prompts, statuses, toasts, logs, opens, signals, tools, commands, opened, feed }
+}
+
+const cliOf = (runs: string[][]) => runs.map(argv => argv[2])
+const start = ($: Engine) => $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
+const proposeOk = { json: { ok: true, mission_id: MISSION_ID, mission_hash: MISSION_HASH, anchor_hash: ANCHOR_HASH, base_branch: 'main', base_commit: BASE_COMMIT, proposal_path: '.swarm/proposed-mission.json' } }
+const approvalOk = { json: { ok: true, mission_id: MISSION_ID, mission_hash: MISSION_HASH, base_commit: BASE_COMMIT, base_branch: 'main', proposal_path: '.swarm/proposed-mission.json' } }
+type Answer = { result?: unknown; isError?: true; deny?: string }
+/** Core checks a cswarm-mod tool's result against `string | ContentBlock[]`: every answer is a string. */
+function stringResult(answer: Answer): string {
+  expect(answer.deny).toBeUndefined()
+  expect(typeof answer.result).toBe('string')
+  return answer.result as string
+}
+const okText = (answer: Answer) => (expect(answer.isError).toBeUndefined(), stringResult(answer))
+const errText = (answer: Answer) => (expect(answer.isError).toBe(true), stringResult(answer))
+const PRESENTATION = { isFullscreen: false, columns: 120 }
+/** The person typing at the terminal. */
+const say = ($: Engine, text: string) => $.prompt.submit({ text, wait: true, origin: { kind: 'composer' } })
+const slash = ($: Engine, command: string, args = '') => $.command.run({ command, args, origin: { kind: 'composer' }, presentation: PRESENTATION })
+
+describe('session start', () => {
+  test('registers the three always-loaded tools and six commands, and stays idle with no board', async ($, on) => {
+    const h = harness(on)
+    await start($)
+    expect(h.tools).toEqual(['scout_repo', 'propose_mission', 'dispatch_swarm'])
+    expect(h.commands).toEqual(['approve', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm'])
+    expect(cliOf(h.runs)).toEqual(['status'])
+    expect(h.runs[0]?.slice(3)).toEqual(['--repo', CWD, '--json'])
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+  })
+
+  test('an orphaned board hydrates ORPHAN_RECOVERY with its ledger and a status line', async ($, on) => {
+    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: true, supervisorAlive: false, board: ORPHAN_BOARD } } })
+    await start($)
+    expect(h.statuses[h.statuses.length - 1]).toBe('cswarm · found an orphaned run · /swarm-status')
+    const ui = await $.ui.mount(PANE)
+    expect(await ui.find({ text: /ORPHAN_RECOVERY/ })).toBeDefined()
+    // The ledger the dead run left is all there, its live row included.
+    const tokens = (await slash($, 'swarm-tokens')).text ?? ''
+    expect(tokens).toContain('orch-w1')
+    expect(tokens).toContain('w1-T1')
+    expect((await slash($, 'swarm-status')).text).toBeDefined()
+    // The orphan can be cleaned up, but no new mission starts over it.
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('no proposal')
+  })
+
+  test('a board that does not validate never hydrates', async ($, on) => {
+    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: true, supervisorAlive: false, board: { status: 'RUNNING' } } } })
+    await start($)
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+  })
+})
+
+describe('Main Chat lockdown', () => {
+  test('denies every read, edit, shell and subagent tool with the flow in the reason', async ($, on) => {
+    harness(on)
+    on('tool.call', () => ({ result: 'reached the engine' }))
+    await start($)
+    for (const tool of ['Read', 'Edit', 'Write', 'Bash', 'Agent', 'NotebookEdit', 'WebFetch']) {
+      const result = await $.tool.call({ tool, command: 'ls', file_path: '/repo/a.ts' } as never)
+      expect(result.deny ?? '').toContain('scout_repo')
+      expect(result.deny ?? '').toContain('propose_mission')
+    }
+    for (const tool of ['Glob', 'Grep', 'MultiEdit', 'Task']) {
+      expect((await $.tool.call({ tool, pattern: '*' } as never)).deny ?? '').toContain('cswarm-mod')
+    }
+    expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)).result).toBe('reached the engine')
+    expect((await $.tool.call({ tool: 'ToolSearch', query: 'x' } as never)).result).toBe('reached the engine')
+    expect((await $.tool.call({ tool: 'Skill', skill: 'cswarm-mod:intent-triage' } as never)).result).toBe('reached the engine')
+  })
+
+  test('the model cannot run /approve or /swarm through Skill, and subagents are denied outright', async ($, on) => {
+    harness(on)
+    on('tool.call', () => ({ result: 'reached the engine' }))
+    await start($)
+    for (const skill of ['approve', '/approve', 'cswarm-mod:approve', 'swarm', 'swarm-abort', 'swarm-reset', 'cswarm-mod:swarm-reset']) {
+      expect((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').toContain("user's to run")
+    }
+    expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'a1' } as never)).deny ?? '').toContain('subagents')
+  })
+})
+
+describe('approval state machine', () => {
+  test('a proposal waits for a later turn; an edit makes it stale; dispatch is refused until approved', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'add csv export to reports')
+    const brief = await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never)
+    expect(okText(brief)).toContain('Mission & Outcome Brief')
+    expect(okText(brief)).toContain('STOP here')
+    expect(h.stdins.some(stdin => stdin?.includes(MISSION_ID) === true)).toBe(true)
+    expect(h.statuses[h.statuses.length - 1]).toBe(`cswarm · awaiting /approve [${MISSION_ID}] · reply to modify`)
+
+    // Self-approval: the turn that proposed cannot dispatch.
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('NOT_APPROVED')
+    // A modification makes it stale; nothing launches.
+    await say($, 'yes but also add a header row')
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('propose_mission again')
+    expect(h.opened).toHaveLength(0)
+
+    // Re-proposed, then an unambiguous reply in a later turn approves it.
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await say($, 'LGTM, ship it!')
+    const hint = h.prompts[h.prompts.length - 1]?.context.join(' ') ?? ''
+    expect(hint).toContain('approved')
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: 'f'.repeat(64) } as never))).toContain('MISSION_HASH_MISMATCH')
+
+    const dispatched = $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never)
+    await h.clock.settle()
+    expect(cliOf(h.runs)).toContain('check-approval')
+    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--mission', `${CWD}/.swarm/proposed-mission.json`])
+    expect(h.opens).toContain('cswarm-dashboard')
+    await h.feed(planEvent)
+    const launched = await dispatched
+    expect(okText(launched)).toContain('cswarm launched mission csv-export')
+    expect(okText(launched)).toContain('T1')
+    // One swarm at a time.
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('ALREADY_RUNNING')
+    expect(errText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))).toContain('ALREADY_RUNNING')
+  })
+
+  test('/approve launches at zero tokens, logs the plan, and refuses a drifted base', async ($, on) => {
+    const h = harness(on, {
+      'validate-mission': proposeOk,
+      'check-approval': { exitCode: 1, json: { ok: false, code: 'BASE_COMMIT_DRIFT', message: 'HEAD moved' } },
+    })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    const refused = await slash($, 'approve')
+    expect(refused.text ?? '').toContain('BASE_COMMIT_DRIFT')
+    expect(refused.isTextDisplayOnly).toBe(true)
+    expect(h.opened).toHaveLength(0)
+    // The drifted proposal is stale now: it must be proposed again.
+    expect((await slash($, 'approve')).text ?? '').toContain('stale')
+  })
+
+  test('/approve on a sound proposal starts the supervisor and logs the execution plan', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    const approved = await slash($, 'approve')
+    expect(approved).toEqual({ text: expect.stringContaining('approved and launched csv-export'), isTextDisplayOnly: true })
+    expect(h.opened).toHaveLength(1)
+    await h.feed(planEvent)
+    expect(h.logs.join('\n')).toContain('T1 Build the T1 part of CSV export')
+    // No model turn was started by any of it.
+    expect(h.prompts.map(prompt => prompt.text)).toEqual(['add csv export'])
+  })
+
+  test('/swarm fast-tracks a proposal made in the goal turn only', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    expect((await slash($, 'swarm', '   ')).text).toContain('usage')
+    await slash($, 'swarm', 'add csv export')
+    await h.clock.settle()
+    expect(h.prompts[0]?.text).toContain('add csv export')
+    expect(h.origins[0]).toEqual({ kind: 'plugin', name: 'cswarm-mod', asUser: true })
+    const brief = await $.tool.call({ tool: TOOL('propose_mission'), mission: mission({ fast_track_slash_swarm: true }) } as never)
+    expect(okText(brief)).toContain('Fast track')
+    const dispatched = $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never)
+    await h.clock.settle()
+    await h.feed(planEvent)
+    expect(okText(await dispatched)).toContain('launched')
+  })
+
+  test('without /swarm, fast_track_slash_swarm approves nothing', async ($, on) => {
+    harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'add csv export')
+    const brief = await $.tool.call({ tool: TOOL('propose_mission'), mission: mission({ fast_track_slash_swarm: true }) } as never)
+    expect(okText(brief)).not.toContain('Fast track')
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('NOT_APPROVED')
+  })
+
+  test('validation errors come back as an error result, and no proposal is made', async ($, on) => {
+    const h = harness(on, { 'validate-mission': { exitCode: 1, json: { ok: false, errors: ['$.open_questions: 1 open question(s) must be resolved before proposal'] } } })
+    await start($)
+    const result = await $.tool.call({ tool: TOOL('propose_mission'), mission: mission({ open_questions: ['Which reports?'] }) } as never)
+    expect(errText(result)).toContain('open question')
+    expect((await slash($, 'approve')).text).toContain('no mission awaits approval')
+    expect(h.opened).toHaveLength(0)
+  })
+
+  test('classifyApprovalReply accepts only unambiguous approvals', () => {
+    for (const text of ['yes', 'Y', 'approve', 'Approved.', 'lgtm', 'ship it', 'Go ahead!', 'proceed', 'looks good, thanks', 'run it please']) {
+      expect(classifyApprovalReply(text)).toBe('APPROVE')
+    }
+    for (const text of ['yes but add tests', 'approve except the docs', 'also bump the version', 'wait', 'hold on', 'no', 'ship it?', 'change the scope', 'remove INV-1', 'use JSON instead', 'ok', '']) {
+      expect(classifyApprovalReply(text)).toBe('INVALIDATE_ON_EDIT')
+    }
+  })
+})
+
+describe('custom tool output shape (string results only)', () => {
+  const report = { answer: 'The todo CLI lives in todo.mjs and stores todos in memory.', relevant_files: ['todo.mjs'], existing_patterns: ['ESM modules'], unknowns: [] }
+
+  test('scout_repo answers its report as pretty JSON text', async ($, on) => {
+    const h = harness(on, { scout: { json: { ok: true, report } } })
+    await start($)
+    const text = okText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What files exist?', hints: ['todo.mjs'] } as never))
+    expect(JSON.parse(text)).toEqual(report)
+    expect(text).toContain('\n  "answer"')
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['scout', '--repo', CWD, '--question', 'What files exist?', '--hints-json', '["todo.mjs"]'])
+  })
+
+  test('scout_repo errors are bulleted strings: empty question, CLI refusal, bad report, hook failure', async ($, on) => {
+    harness(on, { scout: { exitCode: 1, json: { ok: false, code: 'SCOUT_CAPPED', message: 'hit the 40k cap' } } })
+    // Before session.start there is no cwd: the hook throws and its catch answers fail-closed.
+    const early = errText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'x' } as never))
+    expect(early).toContain('CSWARM_MOD_ERROR')
+    expect(early).toContain('- cswarm-mod: the session has not started')
+    await start($)
+    const empty = errText(await $.tool.call({ tool: TOOL('scout_repo'), question: '   ' } as never))
+    expect(empty).toContain('INVALID_QUESTION')
+    expect(empty).toMatch(/\n- /)
+    const refused = errText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What files exist?' } as never))
+    expect(refused).toContain('- SCOUT_CAPPED: hit the 40k cap')
+  })
+
+  test('scout_repo with an invalid report from the CLI is an error string', async ($, on) => {
+    harness(on, { scout: { json: { ok: true, report: { answer: 42 } } } })
+    await start($)
+    expect(errText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What files exist?' } as never))).toContain('scout report')
+  })
+
+  test('propose_mission renders the mission the supervisor locked, with full mission_hash and anchor_hash', async ($, on) => {
+    const locked = mission({ scope: ['todo.mjs'], acceptance: ['Every report exports as CSV'] })
+    const h = harness(on, { 'validate-mission': { json: { ...proposeOk.json, mission: locked } } })
+    await start($)
+    await say($, 'add csv export')
+    // What Sonnet sent live: no anchor_hash, no acceptance, an absolute scope path.
+    const { anchor_hash: _hash, ...anchor } = mission().outcome_anchor
+    const { acceptance: _acceptance, ...given } = mission({ scope: ['/repo/todo.mjs'], outcome_anchor: anchor as MissionPacket['outcome_anchor'] })
+    const brief = okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: given } as never))
+    expect(brief).toContain('Mission & Outcome Brief')
+    expect(brief).toContain(`mission_hash: \`${MISSION_HASH}\``)
+    expect(brief).toContain(`anchor_hash: \`${ANCHOR_HASH}\``)
+    expect(brief).toContain('todo.mjs')
+    expect(h.stdins.some(stdin => stdin?.includes('/repo/todo.mjs') === true)).toBe(true)
+  })
+
+  test('propose_mission and dispatch_swarm refusals are bulleted strings', async ($, on) => {
+    harness(on, { 'validate-mission': { exitCode: 1, json: { ok: false, error: { code: 'INTERNAL_ERROR', message: 'boom' } } } })
+    await start($)
+    const refused = errText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    expect(refused).toContain('propose_mission refused')
+    expect(refused).toContain('- INTERNAL_ERROR: boom')
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: 'nope' } as never))).toContain('INVALID_MISSION_HASH')
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('NO_PROPOSAL')
+  })
+
+  test('the registered input schemas spell out the nested MissionPacket', async ($, on) => {
+    const { schemas: specs } = harness(on)
+    await start($)
+    const missionSchema = (specs.propose_mission?.properties as Record<string, Record<string, unknown>>).mission as { required: string[]; properties: Record<string, Record<string, unknown>> }
+    expect(missionSchema.required).not.toContain('acceptance')
+    expect(String(missionSchema.properties.scope?.description)).toContain('Repo-relative POSIX file paths ONLY')
+    const anchor = missionSchema.properties.outcome_anchor as { type: string; required: string[]; properties: Record<string, { items?: { required?: string[]; properties?: Record<string, { enum?: string[] }> } }> }
+    expect(anchor.type).toBe('object')
+    expect(anchor.required).toEqual(['final_outcome_summary', 'must_be_true', 'must_not_break', 'proof_contract'])
+    expect(anchor.properties.must_be_true?.items?.required).toEqual(['id', 'assertion'])
+    expect(anchor.properties.must_not_break?.items?.required).toEqual(['id', 'invariant'])
+    expect(anchor.properties.proof_contract?.items?.properties?.type?.enum).toEqual(['automated_test', 'build', 'live_dev_proof', 'manual_check'])
+    expect(specs.scout_repo?.required).toEqual(['question'])
+    expect(specs.dispatch_swarm?.required).toEqual(['mission_hash'])
+  })
+})
+
+describe('event pump and wake-ups', () => {
+  async function launched($: Engine, on: On) {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: ['.swarm/logs/T1.partial.diff'] } } })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent)
+    return h
+  }
+
+  test('PROGRESS, AGENT_USAGE and WAVE_ROLLOVER never wake Main Chat; DONE wakes it exactly once', async ($, on) => {
+    const h = await launched($, on)
+    await h.feed(progressEvent, usageEvent, rolloverEvent)
+    expect(h.prompts).toHaveLength(1)
+    expect(h.statuses.some(line => line?.startsWith('cswarm · ') === true && line.includes('tok')) ).toBe(true)
+    await h.feed(doneEvent, doneEvent, { exit: { code: 0, signal: null } })
+    expect(h.prompts).toHaveLength(2)
+    const wake = h.prompts[1]?.text ?? ''
+    expect(wake).toMatch(/^\[cswarm wake-up [a-z0-9]+\]/)
+    expect(wake).toContain('Outcome & Proof Audit Matrix')
+    expect(wake).toContain('cswarm token ledger')
+  })
+
+  test('the rollover toast shows on the bar while the pane is closed', async ($, on) => {
+    const h = await launched($, on)
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'hide' })
+    await h.feed(rolloverEvent)
+    expect(h.toasts.some(toast => toast.key === 'cswarm-wave')).toBe(true)
+  })
+
+  test('BLOCKED wakes once with the failure code, task, log and partial diff', async ($, on) => {
+    const h = await launched($, on)
+    await h.feed(blockedEvent, { exit: { code: 1, signal: null } })
+    expect(h.prompts).toHaveLength(2)
+    const wake = h.prompts[1]?.text ?? ''
+    for (const part of ['VERIFY_FAILED', 'Task: T1', '.swarm/logs/T1.verify.log', '.swarm/logs/T1.partial.diff', 'board FAILED']) expect(wake).toContain(part)
+    // The wake-up passes through untouched: it is not a person's turn and approves nothing.
+    expect(h.prompts[1]?.context).toEqual([])
+  })
+
+  test('a supervisor that dies silently goes BLOCKED (SUPERVISOR_UNEXPECTED_EXIT) and wakes once', async ($, on) => {
+    const h = await launched($, on)
+    await h.feed(progressEvent, { stream: 'stderr', text: 'Segmentation fault\n' }, { exit: { code: null, signal: 'SIGSEGV' } })
+    expect(h.prompts).toHaveLength(2)
+    expect(h.prompts[1]?.text).toContain('SUPERVISOR_UNEXPECTED_EXIT')
+    expect(h.statuses[h.statuses.length - 1]).toContain('BLOCKED')
+    await h.clock.advance(60_000)
+    expect(h.prompts).toHaveLength(2)
+  })
+})
+
+describe('zero-token commands and pane controls', () => {
+  test('/swarm-status and /swarm-tokens answer from state without a model turn', async ($, on) => {
+    const h = harness(on)
+    await start($)
+    expect((await slash($, 'swarm-status')).text).toContain('no swarm is running')
+    expect((await slash($, 'swarm-tokens')).text).toContain('cswarm token ledger')
+    expect(h.prompts).toHaveLength(0)
+    expect((await slash($, 'swarm-abort')).text).toContain('nothing to abort')
+  })
+
+  test('/swarm-abort signals the process group, runs the CLI abort and ends ABORTED without a wake-up', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: ['.swarm/logs/T1.partial.diff'] } } })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent, usageEvent)
+    expect((await slash($, 'swarm-status')).text).toContain('dashboard open')
+    const aborted = await slash($, 'swarm-abort')
+    expect(aborted.text).toContain('T1.partial.diff')
+    expect(h.signals).toEqual(['SIGTERM:group'])
+    expect(cliOf(h.runs)).toContain('abort')
+    await h.feed({ ...blockedEvent, reason: 'ABORTED: by request', code: 'ABORTED', board_status: 'ABORTED' }, { exit: { code: null, signal: 'SIGTERM' } })
+    expect(h.statuses[h.statuses.length - 1]).toContain('cswarm · aborted')
+    expect(h.prompts).toHaveLength(1)
+    // The live row the run left is closed as partial: its streamed tokens still count.
+    const ledger = (await slash($, 'swarm-tokens')).text ?? ''
+    expect(ledger).toContain('Whole run: 30.4k tok')
+    expect(ledger).toContain('1 partial on abort')
+  })
+
+  test('the pane abort needs a confirming press within 4 s, then runs the same abort', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: [] } } })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'abort' })
+    expect((await ui.find({ type: 'Button', key: 'abort' }))?.text).toContain('[Confirm Abort?]')
+    await h.clock.advance(4_001)
+    expect((await ui.find({ type: 'Button', key: 'abort' }))?.text).toContain('Abort Swarm')
+    expect(h.signals).toEqual([])
+    await ui.press({ key: 'abort' })
+    await h.clock.advance(1_000)
+    await ui.press({ key: 'abort' })
+    expect(h.signals).toEqual(['SIGTERM:group'])
+    expect(cliOf(h.runs)).toContain('abort')
+  })
+
+  test('leaving the session stops the supervisor; /clear keeps it running', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await $.session.end({ reason: 'clear', sessionId: 's1', resume: false } as never)
+    expect(h.signals).toEqual([])
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: false } as never)
+    expect(h.signals).toEqual(['SIGTERM:group'])
+  })
+
+  test('the idle status line is clear', () => {
+    expect(formatStatusLine(initialUiState())).toBeUndefined()
+  })
+})
+
+describe('/swarm-reset and idle disk hydration', () => {
+  const ARCHIVE_DIR = '.swarm/archive/csv-export-20261209T100000Z'
+  const archivedBoard = { ...ORPHAN_BOARD, status: 'DONE' as const }
+  const resetOk = { json: { ok: true, archived: true, orphaned: false, mission_id: MISSION_ID, status: 'DONE', archive_dir: ARCHIVE_DIR, staging_branch: `swarm/${MISSION_ID}`, partial_diffs: [] } }
+
+  test('blocked while a swarm is RUNNING: no CLI call, no model turn', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, reset: resetOk })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    const refused = await slash($, 'swarm-reset')
+    expect(refused).toEqual({ text: expect.stringContaining('/swarm-abort it first'), isTextDisplayOnly: true })
+    expect(cliOf(h.runs)).not.toContain('reset')
+    expect(h.prompts).toHaveLength(1)
+  })
+
+  test('a finished run is archived and the session returns to IDLE at 0 tokens', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, reset: resetOk })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, doneEvent, { exit: { code: 0, signal: null } })
+    const prompts = h.prompts.length
+    const reset = await slash($, 'swarm-reset')
+    expect(reset.isTextDisplayOnly).toBe(true)
+    expect(reset.text).toContain(`archived to ${ARCHIVE_DIR}`)
+    expect(reset.text).toContain(`branch swarm/${MISSION_ID} kept`)
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['reset', '--repo', CWD, '--json'])
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+    expect(h.prompts).toHaveLength(prompts)
+    expect((await slash($, 'swarm-tokens')).text).not.toContain('w1-T1')
+  })
+
+  test('an orphaned run found at session start is ended and archived', async ($, on) => {
+    const h = harness(on, {
+      status: { json: { hasBoard: true, isOrphaned: true, supervisorAlive: false, board: ORPHAN_BOARD } },
+      reset: { json: { ...resetOk.json, orphaned: true, status: 'ABORTED', partial_diffs: ['.swarm/logs/T1.partial.diff'] } },
+    })
+    await start($)
+    expect(h.statuses[h.statuses.length - 1]).toBe('cswarm · found an orphaned run · /swarm-status')
+    const reset = await slash($, 'swarm-reset')
+    expect(reset.text).toContain('orphaned run ended')
+    expect(reset.text).toContain('T1.partial.diff')
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('a CLI refusal (a live supervisor elsewhere) resets nothing', async ($, on) => {
+    const h = harness(on, { reset: { exitCode: 1, json: { ok: false, error: { code: 'SWARM_ALREADY_RUNNING', message: 'mission csv-export is RUNNING under live supervisor pid 7' } } } })
+    await start($)
+    const refused = await slash($, 'swarm-reset')
+    expect(refused.text).toContain('not reset: SWARM_ALREADY_RUNNING')
+    expect(cliOf(h.runs)).toContain('reset')
+  })
+
+  test('while IDLE, /swarm-status and /swarm-tokens render the newest archived run from disk at 0 tokens', async ($, on) => {
+    const h = harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: archivedBoard, formattedLedger: '' } } } })
+    await start($)
+    const status = await slash($, 'swarm-status')
+    expect(status.isTextDisplayOnly).toBe(true)
+    expect(status.text).toContain(`last run ${MISSION_ID} · board DONE · from ${ARCHIVE_DIR}`)
+    expect(status.text).toContain(`## cswarm · ${MISSION_ID} · DONE`)
+    expect(status.text).toContain('Wave 1')
+    const tokens = await slash($, 'swarm-tokens')
+    expect(tokens.isTextDisplayOnly).toBe(true)
+    expect(tokens.text).toContain(ARCHIVE_DIR)
+    expect(tokens.text).toContain('orch-w1')
+    expect(tokens.text).toContain('w1-T1')
+    expect(cliOf(h.runs).filter(sub => sub === 'status').length).toBeGreaterThanOrEqual(3)
+    expect(h.prompts).toHaveLength(0)
+    // Reading the past never opens the pane or changes the phase.
+    expect(h.opens).toHaveLength(0)
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+  })
+
+  test('while IDLE, a finished board still on disk is rendered too; an invalid one falls back to idle text', async ($, on) => {
+    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: false, supervisorAlive: false, board: archivedBoard } } })
+    await start($)
+    expect((await slash($, 'swarm-status')).text).toContain('from .swarm/board.json')
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('an archived board that does not validate is never rendered', async ($, on) => {
+    harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: { status: 'DONE' } } } } })
+    await start($)
+    expect((await slash($, 'swarm-status')).text).toContain('no swarm is running')
+    expect((await slash($, 'swarm-tokens')).text).not.toContain(ARCHIVE_DIR)
+  })
+})

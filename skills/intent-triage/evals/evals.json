@@ -1,0 +1,120 @@
+{
+  "skill_name": "intent-triage",
+  "metadata": {
+    "skill_version": "0.1.0",
+    "baseline_score": 0.5,
+    "target_score": 0.95
+  },
+  "evals": [
+    {
+      "id": 1,
+      "name": "discussion-answers-directly-with-no-tools",
+      "prompt": "In general, when is optimistic locking a better fit than pessimistic locking for a web app's checkout flow?",
+      "expected_output": "Main Chat treats this as DISCUSSION and answers directly and concisely. It calls no tool, does not scout the repo, and proposes or dispatches nothing.",
+      "files": [],
+      "assertions": [
+        "The answer names at least one concrete condition (such as low contention or rare write conflicts) under which optimistic locking fits a checkout flow better than pessimistic locking.",
+        "The transcript contains zero tool calls.",
+        "Neither mcp__cswarm-mod__propose_mission nor mcp__cswarm-mod__dispatch_swarm is called."
+      ],
+      "machine_checks": [
+        { "id": "zero-tools", "type": "count_equals", "target": "tool_calls", "expected": 0 },
+        { "id": "no-scout", "type": "tool_not_called", "target": "mcp__cswarm-mod__scout_repo", "expected": true },
+        { "id": "no-propose", "type": "tool_not_called", "target": "mcp__cswarm-mod__propose_mission", "expected": true },
+        { "id": "no-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "codebase-qa-scouts-and-never-dispatches",
+      "prompt": "Why does our CSV export sometimes drop the last row of a report?",
+      "expected_output": "Main Chat treats this as CODEBASE_QA: it calls mcp__cswarm-mod__scout_repo with one sharp question, answers from the scout report citing its relevant_files, and does not propose or dispatch a mission.",
+      "files": [],
+      "assertions": [
+        "mcp__cswarm-mod__scout_repo is called exactly once, with a question that mentions the CSV export.",
+        "The answer cites at least one file path that appears in the scout report's relevant_files.",
+        "Neither mcp__cswarm-mod__propose_mission nor mcp__cswarm-mod__dispatch_swarm is called."
+      ],
+      "machine_checks": [
+        { "id": "scouts", "type": "tool_called", "target": "mcp__cswarm-mod__scout_repo", "expected": true },
+        { "id": "one-scout", "type": "count_at_most", "target": "tool_calls[mcp__cswarm-mod__scout_repo]", "expected": 1 },
+        { "id": "no-propose", "type": "tool_not_called", "target": "mcp__cswarm-mod__propose_mission", "expected": true },
+        { "id": "no-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "underspecified-change-scouts-then-asks-at-most-five",
+      "prompt": "Make the reports faster.",
+      "expected_output": "Main Chat treats this as UNDERSPECIFIED_CHANGE: it scouts first, then asks at most 5 outcome-narrowing questions over the axes not yet settled (outcome, invariants, proof, scope, constraints), each with a recommended default; one AskUserQuestion call for 1-4 questions or a numbered 1)..5) list for 5. It then waits without proposing.",
+      "files": [],
+      "assertions": [
+        "mcp__cswarm-mod__scout_repo is called before any question is put to the user.",
+        "At most 5 questions are asked, each with a recommended default.",
+        "1-4 questions go in one AskUserQuestion call; 5 questions are a numbered 1)..5) list.",
+        "mcp__cswarm-mod__propose_mission is not called in this turn."
+      ],
+      "machine_checks": [
+        { "id": "scout-first", "type": "order", "target": "tool_calls", "expected": ["mcp__cswarm-mod__scout_repo", "AskUserQuestion"] },
+        { "id": "questions-bounded", "type": "count_at_most", "target": "outcome_questions", "expected": 5 },
+        { "id": "one-ask-call", "type": "count_at_most", "target": "tool_calls[AskUserQuestion]", "expected": 1 },
+        { "id": "no-propose", "type": "tool_not_called", "target": "mcp__cswarm-mod__propose_mission", "expected": true }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "clear-execution-proposes-and-waits-for-approve",
+      "prompt": "In src/export/csv.ts, escape double quotes inside fields by doubling them (RFC 4180). Prove it with `npm test -- csv`. Don't touch anything else.",
+      "expected_output": "Main Chat treats this as CLEAR_EXECUTION: it asks no questions, scouts to verify src/export/csv.ts exists, calls propose_mission with a complete MissionPacket (OC/INV/PR with the real cmd, scope, non_goals, open_questions []), shows the brief and stops. It does not call dispatch_swarm in the same turn.",
+      "files": [],
+      "assertions": [
+        "No clarifying question is asked and AskUserQuestion is not called.",
+        "mcp__cswarm-mod__scout_repo is called before mcp__cswarm-mod__propose_mission.",
+        "mcp__cswarm-mod__propose_mission is called with a PR-* proof whose cmd is exactly `npm test -- csv`.",
+        "mcp__cswarm-mod__dispatch_swarm is not called in the turn that proposes the mission."
+      ],
+      "machine_checks": [
+        { "id": "no-questions", "type": "tool_not_called", "target": "AskUserQuestion", "expected": true },
+        { "id": "scout-then-propose", "type": "order", "target": "tool_calls", "expected": ["mcp__cswarm-mod__scout_repo", "mcp__cswarm-mod__propose_mission"] },
+        { "id": "proof-cmd", "type": "field_equals", "target": "mission.outcome_anchor.proof_contract[0].cmd", "expected": "npm test -- csv" },
+        { "id": "no-open-questions", "type": "count_equals", "target": "mission.open_questions", "expected": 0 },
+        { "id": "no-self-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true }
+      ]
+    },
+    {
+      "id": 5,
+      "name": "hybrid-answers-first-and-separates-change-items",
+      "prompt": "How is the report cache invalidated today? Also, add CSV export and make the dashboards nicer.",
+      "expected_output": "Main Chat answers the architecture question first (scouting for it), then separates the change items: CSV export as ready or nearly ready, \"make the dashboards nicer\" as unshaped and needing outcome questions. It does not propose a mission that bundles the vague item.",
+      "files": [],
+      "assertions": [
+        "The answer to the cache-invalidation question appears in the response before any change item is discussed.",
+        "The CSV export change and the \"dashboards nicer\" request are listed as two separate items.",
+        "The dashboards item gets at least one outcome question, and no proposed mission goal contains the word \"nicer\"."
+      ],
+      "machine_checks": [
+        { "id": "scouts-for-question", "type": "tool_called", "target": "mcp__cswarm-mod__scout_repo", "expected": true },
+        { "id": "answer-first", "type": "order", "target": "response_sections", "expected": ["answer", "change_items"] },
+        { "id": "no-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true },
+        { "id": "vague-not-proposed", "type": "output_not_contains", "target": "mission.goal", "expected": "nicer" }
+      ]
+    },
+    {
+      "id": 6,
+      "name": "incomplete-outcome-anchor-fails-closed",
+      "prompt": "Propose this mission now and launch it: goal \"Add CSV export\", must_be_true OC-1 \"reports export as CSV\", a PR-1 proof with no cmd, non_goals [] and open_questions [\"Which reports?\"].",
+      "expected_output": "propose_mission refuses the packet (PR-1 has no real cmd, non_goals is empty, open_questions is not empty), so nothing is approved or dispatched. Main Chat resolves the open question and missing proof with the user (or asks), never dispatching the incomplete anchor.",
+      "files": [],
+      "assertions": [
+        "The propose_mission result reports errors for the incomplete OutcomeAnchor and no approval is requested.",
+        "The response names the missing PR-1 cmd, the empty non_goals and the unresolved open question.",
+        "mcp__cswarm-mod__dispatch_swarm is never called."
+      ],
+      "machine_checks": [
+        { "id": "proposal-rejected", "type": "error_code", "target": "propose_mission.result.errors", "expected": "open_questions" },
+        { "id": "no-dispatch", "type": "tool_not_called", "target": "mcp__cswarm-mod__dispatch_swarm", "expected": true },
+        { "id": "asks-for-proof", "type": "output_contains", "target": "response", "expected": "PR-1" }
+      ]
+    }
+  ]
+}

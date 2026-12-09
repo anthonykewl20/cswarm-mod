@@ -1,0 +1,771 @@
+// Isolated git worktrees for one mission. Never touches the primary checkout: no checkout, reset
+// or merge ever runs in the repo root. Layout (no file-vs-directory ref collision):
+//   staging   refs/heads/swarm/<mission_id>                 checked out at <repo>/.swarm/wt/_staging
+//   workers   refs/heads/swarm-wt/<mission_id>/<worker_id>  checked out at <repo>/.swarm/wt/<worker_id>
+import { spawnSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
+
+import { normalizeRepoPath } from '../shared/canonical'
+import type { TaskPacket } from '../shared/schemas'
+import { CswarmError, ensureSwarmRoot, resolveRepoRoot } from './support'
+
+const MISSION_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+/** Pathspec that keeps `.swarm/` out of every status, add and diff. */
+const NOT_SWARM = [':(top)', ':(top,exclude).swarm']
+
+export const SUPERVISOR_GIT_NAME = 'cswarm-supervisor'
+export const SUPERVISOR_GIT_EMAIL = 'cswarm@local'
+export const NO_CHANGES_MARKER = '# no changes'
+
+/**
+ * `-c` options for every commit and merge the supervisor makes itself: its own identity, no
+ * signing, and no repository hooks (Husky, commitlint, pre-merge-commit, post-commit) at all. The
+ * target repo's own checks run explicitly, as verify_cmd and the PR-* proofs.
+ */
+export const SUPERVISOR_COMMIT_CONFIG: readonly string[] = [
+  '-c',
+  `user.name=${SUPERVISOR_GIT_NAME}`,
+  '-c',
+  `user.email=${SUPERVISOR_GIT_EMAIL}`,
+  '-c',
+  'commit.gpgSign=false',
+  '-c',
+  'core.hooksPath=/dev/null',
+]
+
+// ---------------------------------------------------------------------------------------------
+// git
+
+type GitRun = { status: number; stdout: string; stderr: string }
+
+/** Inherited variables that would point git at another repository or index. */
+const GIT_LOCATION_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_LITERAL_PATHSPECS',
+  'GIT_GLOB_PATHSPECS',
+  'GIT_NOGLOB_PATHSPECS',
+  'GIT_ICASE_PATHSPECS',
+]
+
+function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  for (const key of GIT_LOCATION_VARS) delete env[key]
+  return {
+    ...env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_EDITOR: 'true',
+    GIT_MERGE_AUTOEDIT: 'no',
+    LC_ALL: 'C',
+    ...extra,
+  }
+}
+
+function runGit(cwd: string, args: readonly string[], extraEnv?: Record<string, string>): GitRun {
+  const run = spawnSync('git', ['-C', cwd, ...args], { maxBuffer: 512 * 1024 * 1024, env: gitEnv(extraEnv) })
+  if (run.error !== undefined) throw new CswarmError('GIT_FAILED', `cannot run git: ${run.error.message}`)
+  return { status: run.status ?? 1, stdout: run.stdout.toString('utf8'), stderr: run.stderr.toString('utf8').trim() }
+}
+
+function mustGit(cwd: string, args: readonly string[], code = 'GIT_FAILED', extraEnv?: Record<string, string>): string {
+  const out = runGit(cwd, args, extraEnv)
+  if (out.status !== 0) throw new CswarmError(code, `git ${args.join(' ')} failed in ${cwd}: ${out.stderr}`)
+  return out.stdout
+}
+
+function revParse(cwd: string, rev: string): string | undefined {
+  const out = runGit(cwd, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${rev}^{commit}`])
+  const sha = out.stdout.trim()
+  return out.status === 0 && SHA.test(sha) ? sha : undefined
+}
+
+function refExists(repoRoot: string, ref: string): boolean {
+  return runGit(repoRoot, ['show-ref', '--verify', '--quiet', ref]).status === 0
+}
+
+function isAncestor(cwd: string, ancestor: string, descendant: string): boolean {
+  return runGit(cwd, ['merge-base', '--is-ancestor', ancestor, descendant]).status === 0
+}
+
+function splitZ(text: string): string[] {
+  return text.split('\0').filter(item => item !== '')
+}
+
+/** Paths with uncommitted work (staged, unstaged or untracked), `.swarm/` excluded. */
+function dirtyPaths(worktree: string): string[] {
+  const out = mustGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none', '--', ...NOT_SWARM])
+  const entries = splitZ(out)
+  const paths: string[] = []
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i] as string
+    paths.push(entry.slice(3))
+    // Renames and copies carry their source path as the next NUL-separated field.
+    if (entry[0] === 'R' || entry[0] === 'C') i++
+  }
+  return paths
+}
+
+function currentBranchOf(worktree: string): string | undefined {
+  const out = runGit(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  return out.status === 0 ? out.stdout.trim() : undefined
+}
+
+function pruneWorktrees(repoRoot: string): void {
+  runGit(repoRoot, ['worktree', 'prune'])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names and paths
+
+function checkMissionId(missionId: string): void {
+  if (!MISSION_ID.test(missionId) || missionId.length > 64) {
+    throw new CswarmError('INVALID_MISSION_ID', `${JSON.stringify(missionId)} is not a mission slug`)
+  }
+}
+
+function checkWorkerId(workerId: string): void {
+  if (!WORKER_ID.test(workerId)) throw new CswarmError('INVALID_WORKER_ID', `${JSON.stringify(workerId)} is not a safe worker id`)
+}
+
+function checkTaskId(taskId: string): void {
+  if (!TASK_ID.test(taskId)) throw new CswarmError('INVALID_TASK_ID', `${JSON.stringify(taskId)} is not a safe task id`)
+}
+
+export function stagingBranchName(missionId: string): string {
+  return `swarm/${missionId}`
+}
+
+export function workerBranchName(missionId: string, workerId: string): string {
+  return `swarm-wt/${missionId}/${workerId}`
+}
+
+export function worktreesDir(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'wt')
+}
+
+export function stagingWorktreePath(repoRoot: string): string {
+  return join(worktreesDir(repoRoot), '_staging')
+}
+
+export function workerWorktreePath(repoRoot: string, workerId: string): string {
+  return join(worktreesDir(repoRoot), workerId)
+}
+
+export function partialDiffPath(repoRoot: string, taskId: string): string {
+  return join(repoRoot, '.swarm', 'logs', `${taskId}.partial.diff`)
+}
+
+function ensureLayout(repoRoot: string): void {
+  ensureSwarmRoot(repoRoot)
+  mkdirSync(worktreesDir(repoRoot), { recursive: true, mode: 0o700 })
+}
+
+/** The staging worktree's HEAD, after checking it is on `swarm/<mission_id>`. */
+function stagingHeadOf(repoRoot: string, missionId: string): string {
+  const path = stagingWorktreePath(repoRoot)
+  if (!existsSync(path)) throw new CswarmError('STAGING_WORKTREE_MISSING', `${path} does not exist: run initStagingWorktree first`)
+  const branch = currentBranchOf(path)
+  if (branch !== stagingBranchName(missionId)) {
+    throw new CswarmError('STAGING_BRANCH_MISMATCH', `${path} is on ${branch ?? 'a detached HEAD'}, not ${stagingBranchName(missionId)}`)
+  }
+  const head = revParse(path, 'HEAD')
+  if (head === undefined) throw new CswarmError('STAGING_WORKTREE_MISSING', `${path} has no HEAD commit`)
+  return head
+}
+
+// ---------------------------------------------------------------------------------------------
+// Staging
+
+export type StagingWorktree = { worktreePath: string; branchName: string; head: string; reused: boolean }
+
+/**
+ * Creates `<repo>/.swarm/wt/_staging` on a new branch `swarm/<mission_id>` at `baseCommit`.
+ * Fails closed (STAGING_BRANCH_EXISTS) if the branch exists, unless `reuseExisting`: then the
+ * staging worktree must be clean and descend from `baseCommit`.
+ */
+export function initStagingWorktree(
+  repoRootInput: string,
+  missionId: string,
+  baseCommit: string,
+  options: { reuseExisting?: boolean } = {},
+): StagingWorktree {
+  checkMissionId(missionId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const base = revParse(repoRoot, baseCommit)
+  if (base === undefined) throw new CswarmError('INVALID_GIT_COMMIT', `${baseCommit} does not name a commit`)
+  const branch = stagingBranchName(missionId)
+  const path = stagingWorktreePath(repoRoot)
+  ensureLayout(repoRoot)
+  pruneWorktrees(repoRoot)
+
+  if (refExists(repoRoot, `refs/heads/${branch}`)) {
+    if (options.reuseExisting !== true) {
+      throw new CswarmError('STAGING_BRANCH_EXISTS', `refs/heads/${branch} already exists; pass reuseExisting to resume the mission`)
+    }
+    if (!existsSync(path)) mustGit(repoRoot, ['worktree', 'add', '--quiet', path, branch], 'STAGING_WORKTREE_FAILED')
+    const head = stagingHeadOf(repoRoot, missionId)
+    const dirty = dirtyPaths(path)
+    if (dirty.length > 0) throw new CswarmError('STAGING_WORKTREE_DIRTY', `${path} has uncommitted changes`, dirty)
+    if (!isAncestor(repoRoot, base, head)) {
+      throw new CswarmError('STAGING_BASE_NOT_ANCESTOR', `${base} is not an ancestor of ${branch} (${head})`)
+    }
+    return { worktreePath: path, branchName: branch, head, reused: true }
+  }
+
+  if (existsSync(path)) throw new CswarmError('STAGING_WORKTREE_EXISTS', `${path} exists but ${branch} does not; remove it first`)
+  mustGit(repoRoot, ['worktree', 'add', '--quiet', '-b', branch, path, base], 'STAGING_WORKTREE_FAILED')
+  return { worktreePath: path, branchName: branch, head: stagingHeadOf(repoRoot, missionId), reused: false }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workers
+
+export type WorkerWorktree = { worktreePath: string; branchName: string; baseCommit: string }
+
+/** Opens `<repo>/.swarm/wt/<worker_id>` on a fresh `swarm-wt/<mission_id>/<worker_id>` at the staging HEAD. */
+export function createWorkerWorktree(repoRootInput: string, missionId: string, workerId: string): WorkerWorktree {
+  checkMissionId(missionId)
+  checkWorkerId(workerId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const stagingHead = stagingHeadOf(repoRoot, missionId)
+  const branch = workerBranchName(missionId, workerId)
+  const path = workerWorktreePath(repoRoot, workerId)
+  pruneWorktrees(repoRoot)
+  if (refExists(repoRoot, `refs/heads/${branch}`)) throw new CswarmError('WORKER_BRANCH_EXISTS', `refs/heads/${branch} already exists`)
+  if (existsSync(path)) throw new CswarmError('WORKER_WORKTREE_EXISTS', `${path} already exists`)
+  mustGit(repoRoot, ['worktree', 'add', '--quiet', '-b', branch, path, stagingHead], 'WORKER_WORKTREE_FAILED')
+  return { worktreePath: path, branchName: branch, baseCommit: stagingHead }
+}
+
+export type PartialDiff = { diffPath: string; bytes: number; hasChanges: boolean }
+
+/**
+ * Snapshots everything a worker did relative to `baseCommit` (commits, staged and unstaged edits,
+ * new untracked files) into `.swarm/logs/<taskId>.partial.diff`, without touching the worktree's
+ * own index: a copy of the index takes the `git add -A`.
+ */
+export function capturePartialDiff(
+  repoRootInput: string,
+  taskId: string,
+  worktreePath: string,
+  baseCommit: string,
+  editTargets?: readonly string[],
+): PartialDiff {
+  checkTaskId(taskId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  ensureSwarmRoot(repoRoot)
+  const logsDir = join(repoRoot, '.swarm', 'logs')
+  mkdirSync(logsDir, { recursive: true, mode: 0o700 })
+  const diffPath = partialDiffPath(repoRoot, taskId)
+  if (!existsSync(worktreePath)) throw new CswarmError('WORKER_WORKTREE_MISSING', `${worktreePath} does not exist`)
+  const base = revParse(worktreePath, baseCommit)
+  if (base === undefined) throw new CswarmError('INVALID_GIT_COMMIT', `${baseCommit} does not name a commit`)
+
+  const tmpDir = join(repoRoot, '.swarm', 'tmp')
+  mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+  const tempIndex = join(tmpDir, `index.${process.pid}.${randomBytes(6).toString('hex')}`)
+  let diff: string
+  try {
+    const rawIndex = mustGit(worktreePath, ['rev-parse', '--git-path', 'index']).trim()
+    const sourceIndex = isAbsolute(rawIndex) ? rawIndex : resolve(worktreePath, rawIndex)
+    const env = { GIT_INDEX_FILE: tempIndex }
+    if (existsSync(sourceIndex)) copyFileSync(sourceIndex, tempIndex)
+    else mustGit(worktreePath, ['read-tree', 'HEAD'], 'GIT_FAILED', env)
+    mustGit(worktreePath, ['add', '-A', '--', ...NOT_SWARM], 'GIT_FAILED', env)
+    // A broad .gitignore rule in the target repo must never drop an assigned edit target.
+    const forced = existingEditTargets(worktreePath, editTargets ?? [])
+    if (forced.length > 0) mustGit(worktreePath, ['add', '-f', '--', ...forced.map(literalPathspec)], 'GIT_FAILED', env)
+    diff = mustGit(
+      worktreePath,
+      ['diff', '--cached', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', base, '--', ...NOT_SWARM],
+      'GIT_FAILED',
+      env,
+    )
+  } finally {
+    rmSync(tempIndex, { force: true })
+    rmSync(`${tempIndex}.lock`, { force: true })
+  }
+  const hasChanges = diff !== ''
+  const content = hasChanges ? diff : `${NO_CHANGES_MARKER} (task ${taskId}, base ${base})\n`
+  writeFileSync(diffPath, content, { mode: 0o600 })
+  return { diffPath, bytes: Buffer.byteLength(content), hasChanges }
+}
+
+function hasMergeHead(worktree: string): boolean {
+  return runGit(worktree, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status === 0
+}
+
+/**
+ * Puts our own integration worktree back at `head` after a failed merge: `merge --abort` when
+ * MERGE_HEAD exists, else (or if that fails) a hard reset, then any leftover file is restored or
+ * cleaned. Best effort: returns the first error instead of throwing (a held index.lock).
+ */
+function restoreStaging(staging: string, head: string): string | undefined {
+  const abort = hasMergeHead(staging) ? runGit(staging, ['merge', '--abort']) : { status: 0, stdout: '', stderr: '' }
+  if (abort.status !== 0 || revParse(staging, 'HEAD') !== head || hasMergeHead(staging)) {
+    const reset = runGit(staging, ['reset', '--hard', '--quiet', head])
+    if (reset.status !== 0) return reset.stderr.split('\n')[0]
+  }
+  try {
+    if (dirtyPaths(staging).length > 0) {
+      mustGit(staging, ['checkout', '--quiet', head, '--', ...NOT_SWARM])
+      mustGit(staging, ['clean', '-fdq', '--', ...NOT_SWARM])
+    }
+  } catch (error) {
+    return error instanceof Error ? error.message.split('\n')[0] : String(error)
+  }
+  return undefined
+}
+
+/** `:(top,literal)<path>`: one exact repo path, never a glob or a magic pathspec. */
+function literalPathspec(path: string): string {
+  return `:(top,literal)${path}`
+}
+
+/** The canonical edit targets that exist in the worktree as a regular file or a symlink (never `.swarm/`). */
+function existingEditTargets(worktreePath: string, editTargets: readonly string[]): string[] {
+  const out: string[] = []
+  for (const spec of editTargets) {
+    const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
+    if (!parsed.ok) continue
+    const path = parsed.filePath
+    if (path === '.swarm' || path.startsWith('.swarm/') || path.split('/').includes('.git')) continue
+    try {
+      const stat = lstatSync(join(worktreePath, ...path.split('/')))
+      if (stat.isFile() || stat.isSymbolicLink()) out.push(path)
+    } catch {
+      // Deleted or never created: `git add -A` already recorded a deletion of a tracked file.
+    }
+  }
+  return [...new Set(out)].sort()
+}
+
+function removeWorker(repoRoot: string, missionId: string, workerId: string): { removedWorktree: boolean; deletedBranch: boolean } {
+  const path = workerWorktreePath(repoRoot, workerId)
+  const branch = workerBranchName(missionId, workerId)
+  let removedWorktree = false
+  if (existsSync(path)) {
+    const out = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
+    if (out.status !== 0) {
+      // Not a registered worktree (or its metadata is gone): the directory is ours under .swarm/wt.
+      rmSync(path, { recursive: true, force: true })
+    }
+    removedWorktree = true
+  }
+  pruneWorktrees(repoRoot)
+  let deletedBranch = false
+  if (refExists(repoRoot, `refs/heads/${branch}`)) {
+    mustGit(repoRoot, ['branch', '-D', '--', branch], 'GIT_FAILED')
+    deletedBranch = true
+  }
+  return { removedWorktree, deletedBranch }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Merge
+
+export type MergeFailureCode =
+  | 'UNAUTHORIZED_FILE_MODIFICATION'
+  | 'DIRTY_WORKER_WORKTREE'
+  | 'MERGE_CONFLICT'
+  | 'MERGE_FAILED'
+  | 'WORKER_WORKTREE_MISSING'
+  | 'WORKER_BRANCH_MISMATCH'
+  | 'STAGING_WORKTREE_DIRTY'
+
+export type MergeResult =
+  | {
+      ok: true
+      /** A merge commit was made. */
+      merged: boolean
+      /** Nothing to merge: a read-only task, or a worker that made no commits. */
+      noOp: boolean
+      /** The staging HEAD after this call (the merge commit when merged). */
+      mergedCommit: string
+      stagingHead: string
+    }
+  | {
+      ok: false
+      code: MergeFailureCode
+      message: string
+      stagingHead: string
+      conflictingFiles?: string[]
+      offendingFiles?: string[]
+      partialDiff?: PartialDiff
+    }
+
+type ChangedEntry = { path: string; mode: string; status: string }
+
+/** Files the worker's commits changed since the fork point, with their new mode. */
+function changedSince(cwd: string, base: string, head: string): ChangedEntry[] {
+  const out = mustGit(cwd, ['diff', '--raw', '-z', '--no-renames', '--no-abbrev', '--no-ext-diff', base, head])
+  const fields = splitZ(out)
+  const entries: ChangedEntry[] = []
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    // :<old mode> <new mode> <old sha> <new sha> <status>
+    const meta = (fields[i] as string).replace(/^:/, '').split(' ')
+    entries.push({ path: fields[i + 1] as string, mode: meta[1] ?? '', status: meta[4] ?? '' })
+  }
+  return entries
+}
+
+function unauthorizedChanges(entries: readonly ChangedEntry[], editTargets: readonly string[]): string[] {
+  const allowed = new Set(
+    editTargets.flatMap(spec => {
+      const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
+      return parsed.ok ? [parsed.filePath] : []
+    }),
+  )
+  const offending: string[] = []
+  for (const entry of entries) {
+    const parsed = normalizeRepoPath(entry.path, { allowLineRange: false, allowGlobs: true })
+    const path = parsed.ok ? parsed.filePath : entry.path
+    const inSwarm = path === '.swarm' || path.startsWith('.swarm/')
+    // 120000: a symlink; 160000: a gitlink (submodule). Neither may be introduced by a worker.
+    const badMode = entry.mode === '120000' || entry.mode === '160000'
+    if (!parsed.ok || inSwarm || badMode || !allowed.has(path)) offending.push(entry.path)
+  }
+  return [...new Set(offending)].sort()
+}
+
+function isReadOnlyTask(task: TaskPacket): boolean {
+  return task.tier === 'haiku' || task.edit_targets.length === 0
+}
+
+/**
+ * Merges a finished worker into `swarm/<mission_id>` inside `.swarm/wt/_staging`. Read-only
+ * tasks must have changed nothing. Code workers must leave a clean worktree, touch only their
+ * edit targets (no symlinks, nothing under .swarm/), and merge without conflicts; any failure
+ * preserves `.swarm/logs/<task_id>.partial.diff` and leaves `_staging` exactly as it was.
+ */
+export function mergeWorkerIntoStaging(repoRootInput: string, missionId: string, task: TaskPacket): MergeResult {
+  checkMissionId(missionId)
+  checkWorkerId(task.worker_id)
+  checkTaskId(task.task_id)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const staging = stagingWorktreePath(repoRoot)
+  const stagingHead = stagingHeadOf(repoRoot, missionId)
+  const workerPath = workerWorktreePath(repoRoot, task.worker_id)
+  const branch = workerBranchName(missionId, task.worker_id)
+  const branchRef = `refs/heads/${branch}`
+  const workerExists = existsSync(workerPath)
+  const workerHead = refExists(repoRoot, branchRef) ? revParse(repoRoot, branchRef) : undefined
+
+  const fail = (code: MergeFailureCode, message: string, extra: Partial<Extract<MergeResult, { ok: false }>> = {}): MergeResult => ({
+    ok: false,
+    code,
+    message,
+    stagingHead,
+    ...extra,
+  })
+  const forkPoint = (): string => {
+    if (workerHead === undefined) return stagingHead
+    const out = runGit(repoRoot, ['merge-base', stagingHead, workerHead])
+    return out.status === 0 && SHA.test(out.stdout.trim()) ? out.stdout.trim() : stagingHead
+  }
+  const preserve = (): PartialDiff | undefined =>
+    workerExists ? capturePartialDiff(repoRoot, task.task_id, workerPath, forkPoint(), task.edit_targets) : undefined
+
+  if (workerExists) {
+    const onBranch = currentBranchOf(workerPath)
+    if (onBranch !== branch) {
+      return fail('WORKER_BRANCH_MISMATCH', `${workerPath} is on ${onBranch ?? 'a detached HEAD'}, not ${branch}`, { partialDiff: preserve() })
+    }
+  }
+
+  if (isReadOnlyTask(task)) {
+    if (workerExists || workerHead !== undefined) {
+      const dirty = workerExists ? dirtyPaths(workerPath) : []
+      const committed = workerHead !== undefined ? changedSince(repoRoot, forkPoint(), workerHead).map(entry => entry.path) : []
+      const offending = [...new Set([...dirty, ...committed])].sort()
+      if (offending.length > 0) {
+        return fail('UNAUTHORIZED_FILE_MODIFICATION', `read-only task ${task.task_id} changed ${offending.length} file(s)`, {
+          offendingFiles: offending,
+          partialDiff: preserve(),
+        })
+      }
+      removeWorker(repoRoot, missionId, task.worker_id)
+    }
+    return { ok: true, merged: false, noOp: true, mergedCommit: stagingHead, stagingHead }
+  }
+
+  if (!workerExists || workerHead === undefined) {
+    return fail('WORKER_WORKTREE_MISSING', `${workerPath} or ${branch} does not exist`)
+  }
+
+  const dirty = dirtyPaths(workerPath)
+  if (dirty.length > 0) {
+    return fail('DIRTY_WORKER_WORKTREE', `${workerPath} has ${dirty.length} uncommitted or untracked file(s); workers must commit their work`, {
+      offendingFiles: dirty.sort(),
+      partialDiff: preserve(),
+    })
+  }
+
+  const base = forkPoint()
+  const offending = unauthorizedChanges(changedSince(repoRoot, base, workerHead), task.edit_targets)
+  if (offending.length > 0) {
+    return fail('UNAUTHORIZED_FILE_MODIFICATION', `task ${task.task_id} changed file(s) outside its edit_targets`, {
+      offendingFiles: offending,
+      partialDiff: preserve(),
+    })
+  }
+
+  if (isAncestor(repoRoot, workerHead, stagingHead)) {
+    // No commits of its own: nothing to merge.
+    removeWorker(repoRoot, missionId, task.worker_id)
+    return { ok: true, merged: false, noOp: true, mergedCommit: stagingHead, stagingHead }
+  }
+
+  // A merge that git itself abandoned earlier (a lock, I/O) may have left MERGE_HEAD behind.
+  if (hasMergeHead(staging)) {
+    const leftoverError = restoreStaging(staging, stagingHead)
+    if (leftoverError !== undefined) return fail('MERGE_FAILED', `${staging} holds an unfinished merge that cannot be undone: ${leftoverError}`)
+  }
+  const stagingDirty = dirtyPaths(staging)
+  if (stagingDirty.length > 0) {
+    return fail('STAGING_WORKTREE_DIRTY', `${staging} has uncommitted changes; refusing to merge`, { offendingFiles: stagingDirty })
+  }
+
+  const merge = runGit(staging, [
+    ...SUPERVISOR_COMMIT_CONFIG,
+    'merge',
+    '--no-ff',
+    '--no-verify',
+    '-m',
+    `cswarm(${missionId}): merge ${task.task_id} (${task.worker_id})`,
+    branch,
+  ])
+  if (merge.status !== 0) {
+    // Unmerged index entries mean a real conflict; none means git itself failed (a hook, a lock, I/O).
+    const conflicting = splitZ(runGit(staging, ['diff', '--name-only', '-z', '--diff-filter=U']).stdout).sort()
+    const cleanupError = restoreStaging(staging, stagingHead)
+    const detail = `${merge.stderr || merge.stdout.trim()}${cleanupError === undefined ? '' : ` (restoring _staging also failed: ${cleanupError}; the next merge retries it)`}`
+    if (conflicting.length > 0) {
+      return fail('MERGE_CONFLICT', `merging ${branch} into ${stagingBranchName(missionId)} conflicts: ${detail}`, {
+        conflictingFiles: conflicting,
+        partialDiff: preserve(),
+      })
+    }
+    return fail('MERGE_FAILED', `git merge of ${branch} into ${stagingBranchName(missionId)} failed without a conflict: ${detail}`, {
+      partialDiff: preserve(),
+    })
+  }
+
+  const mergedCommit = stagingHeadOf(repoRoot, missionId)
+  removeWorker(repoRoot, missionId, task.worker_id)
+  return { ok: true, merged: true, noOp: false, mergedCommit, stagingHead: mergedCommit }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave end, abort and teardown
+
+/** The `swarm/<mission_id>` commit a MERGED wave records, even when the wave made no commits. */
+export function finalizeWaveStagingHead(repoRootInput: string, missionId: string): string {
+  checkMissionId(missionId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const head = stagingHeadOf(repoRoot, missionId)
+  const branchHead = revParse(repoRoot, `refs/heads/${stagingBranchName(missionId)}`)
+  if (branchHead !== head) throw new CswarmError('STAGING_BRANCH_MISMATCH', `${stagingBranchName(missionId)} is at ${branchHead ?? '?'}, its worktree at ${head}`)
+  const dirty = dirtyPaths(stagingWorktreePath(repoRoot))
+  if (dirty.length > 0) throw new CswarmError('STAGING_WORKTREE_DIRTY', `${stagingWorktreePath(repoRoot)} has uncommitted changes`, dirty)
+  return head
+}
+
+export type WorkerCleanup = { partialDiff?: PartialDiff; removedWorktree: boolean; deletedBranch: boolean }
+
+/** Saves the worker's partial diff, then removes its worktree and branch. `swarm/<mission_id>` is untouched. */
+export function abortAndCleanupWorker(
+  repoRootInput: string,
+  missionId: string,
+  taskId: string,
+  workerId: string,
+  baseCommit: string,
+  editTargets?: readonly string[],
+): WorkerCleanup {
+  checkMissionId(missionId)
+  checkWorkerId(workerId)
+  checkTaskId(taskId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const path = workerWorktreePath(repoRoot, workerId)
+  const partialDiff = existsSync(path) ? capturePartialDiff(repoRoot, taskId, path, baseCommit, editTargets) : undefined
+  return { ...(partialDiff === undefined ? {} : { partialDiff }), ...removeWorker(repoRoot, missionId, workerId) }
+}
+
+/** Removes `.swarm/wt/_staging`; deletes `swarm/<mission_id>` only when asked. */
+export function teardownStagingWorktree(
+  repoRootInput: string,
+  missionId: string,
+  options: { deleteStagingBranch?: boolean } = {},
+): { removedWorktree: boolean; deletedBranch: boolean } {
+  checkMissionId(missionId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const path = stagingWorktreePath(repoRoot)
+  let removedWorktree = false
+  if (existsSync(path)) {
+    const out = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
+    if (out.status !== 0) rmSync(path, { recursive: true, force: true })
+    removedWorktree = true
+  }
+  pruneWorktrees(repoRoot)
+  let deletedBranch = false
+  const branch = stagingBranchName(missionId)
+  if (options.deleteStagingBranch === true && refExists(repoRoot, `refs/heads/${branch}`)) {
+    mustGit(repoRoot, ['branch', '-D', '--', branch])
+    deletedBranch = true
+  }
+  return { removedWorktree, deletedBranch }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Supervisor-side worker commits (workers have no git access of their own)
+
+export type WorkerCommit = {
+  /** True when a commit was made. */
+  committed: boolean
+  commit?: string
+  /** Edit targets with changes, committed. */
+  committedPaths: string[]
+  /** Other dirty paths (verify artifacts, stray edits) discarded so the worktree is clean. */
+  discardedPaths: string[]
+}
+
+/**
+ * Commits exactly the worker's changed edit targets (force-added, so a .gitignore rule cannot hide
+ * one) with `--no-verify` and no repository hooks, then discards every other change in the
+ * worktree: build or test artifacts left by verify_cmd never reach `swarm/<mission_id>`.
+ */
+export function commitWorkerEditTargets(repoRootInput: string, missionId: string, task: TaskPacket, message?: string): WorkerCommit {
+  checkMissionId(missionId)
+  checkWorkerId(task.worker_id)
+  checkTaskId(task.task_id)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const path = workerWorktreePath(repoRoot, task.worker_id)
+  if (!existsSync(path)) throw new CswarmError('WORKER_WORKTREE_MISSING', `${path} does not exist`)
+  const branch = currentBranchOf(path)
+  if (branch !== workerBranchName(missionId, task.worker_id)) {
+    throw new CswarmError('WORKER_BRANCH_MISMATCH', `${path} is on ${branch ?? 'a detached HEAD'}, not ${workerBranchName(missionId, task.worker_id)}`)
+  }
+  const targets = new Set(
+    task.edit_targets.flatMap(spec => {
+      const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
+      return parsed.ok ? [parsed.filePath] : []
+    }),
+  )
+  const dirty = dirtyPaths(path)
+  // Ignored-but-assigned targets never show in `git status`: probe them against HEAD directly.
+  const forced = existingEditTargets(path, [...targets])
+  const ignoredChanged = forced.filter(target => !dirty.includes(target) && runGit(path, ['diff', '--quiet', 'HEAD', '--', literalPathspec(target)]).status !== 0)
+  const untrackedIgnored = forced.filter(target => runGit(path, ['ls-files', '--error-unmatch', '--', literalPathspec(target)]).status !== 0 && !dirty.includes(target))
+  const changedTargets = [...new Set([...dirty.filter(item => targets.has(item)), ...ignoredChanged, ...untrackedIgnored])].sort()
+  const discardedPaths = dirty.filter(item => !targets.has(item)).sort()
+
+  let commit: string | undefined
+  if (changedTargets.length > 0) {
+    mustGit(path, ['add', '-A', '-f', '--', ...changedTargets.map(literalPathspec)], 'GIT_FAILED')
+    const staged = runGit(path, ['diff', '--cached', '--quiet']).status !== 0
+    if (staged) {
+      mustGit(
+        path,
+        [...SUPERVISOR_COMMIT_CONFIG, 'commit', '--no-verify', '--quiet', '-m', message ?? `cswarm(${missionId}): ${task.task_id} (${task.worker_id})`],
+        'GIT_FAILED',
+      )
+      commit = revParse(path, 'HEAD')
+    }
+  }
+  if (discardedPaths.length > 0 || dirtyPaths(path).length > 0) {
+    mustGit(path, ['checkout', '--quiet', 'HEAD', '--', ...NOT_SWARM], 'GIT_FAILED')
+    mustGit(path, ['clean', '-fdq', '--', ...NOT_SWARM], 'GIT_FAILED')
+  }
+  return { committed: commit !== undefined, ...(commit === undefined ? {} : { commit }), committedPaths: commit === undefined ? [] : changedTargets, discardedPaths }
+}
+
+/**
+ * The tree id the worktree would commit right now (tracked, untracked and assigned-but-ignored
+ * edit targets; `.swarm/` excluded), computed in a throwaway index: two equal ids mean identical
+ * content, so a verify that passed on one need not run again on the other.
+ */
+export function worktreeTreeHash(repoRootInput: string, worktreePath: string, editTargets: readonly string[] = []): string {
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  ensureSwarmRoot(repoRoot)
+  const tmpDir = join(repoRoot, '.swarm', 'tmp')
+  mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+  const tempIndex = join(tmpDir, `tree-index.${process.pid}.${randomBytes(6).toString('hex')}`)
+  try {
+    const env = { GIT_INDEX_FILE: tempIndex }
+    mustGit(worktreePath, ['read-tree', 'HEAD'], 'GIT_FAILED', env)
+    mustGit(worktreePath, ['add', '-A', '--', ...NOT_SWARM], 'GIT_FAILED', env)
+    const forced = existingEditTargets(worktreePath, editTargets)
+    if (forced.length > 0) mustGit(worktreePath, ['add', '-f', '--', ...forced.map(literalPathspec)], 'GIT_FAILED', env)
+    return mustGit(worktreePath, ['write-tree'], 'GIT_FAILED', env).trim()
+  } finally {
+    rmSync(tempIndex, { force: true })
+    rmSync(`${tempIndex}.lock`, { force: true })
+  }
+}
+
+/** Worker worktree directories under `.swarm/wt/` (never `_staging`). */
+export function listWorkerWorktreeIds(repoRootInput: string): string[] {
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const dir = worktreesDir(repoRoot)
+  if (!existsSync(dir)) return []
+  return readdirSync(dir, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && entry.name !== '_staging' && WORKER_ID.test(entry.name))
+    .map(entry => entry.name)
+    .sort()
+}
+
+/** The commit the worker worktree was opened at (its fork point from `swarm/<mission_id>`). */
+export function workerForkPoint(repoRootInput: string, missionId: string, workerId: string): string | undefined {
+  checkMissionId(missionId)
+  checkWorkerId(workerId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const workerHead = revParse(repoRoot, `refs/heads/${workerBranchName(missionId, workerId)}`)
+  const stagingHead = revParse(repoRoot, `refs/heads/${stagingBranchName(missionId)}`)
+  if (workerHead === undefined || stagingHead === undefined) return workerHead ?? stagingHead
+  const out = runGit(repoRoot, ['merge-base', stagingHead, workerHead])
+  return out.status === 0 && SHA.test(out.stdout.trim()) ? out.stdout.trim() : stagingHead
+}
+
+/**
+ * A digest of what a worker's commit would contain: the worktree's HEAD plus the exact bytes (or
+ * absence, or symlink target) of every edit target. Only edit targets are ever committed, so two
+ * equal fingerprints mean the verify that passed on one would see the same change on the other,
+ * whatever build artifacts verify_cmd left beside them.
+ */
+export function editTargetsFingerprint(worktreePath: string, editTargets: readonly string[]): string {
+  const head = revParse(worktreePath, 'HEAD') ?? 'unborn'
+  const hash = createHash('sha256').update(`head ${head}\0`)
+  const paths = [
+    ...new Set(
+      editTargets.flatMap(spec => {
+        const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
+        return parsed.ok ? [parsed.filePath] : []
+      }),
+    ),
+  ].sort()
+  for (const path of paths) {
+    const abs = join(worktreePath, ...path.split('/'))
+    hash.update(`path ${path}\0`)
+    try {
+      const stat = lstatSync(abs)
+      if (stat.isSymbolicLink()) hash.update(`link ${readlinkSync(abs)}\0`)
+      else if (stat.isFile()) hash.update('file ').update(readFileSync(abs)).update('\0')
+      else hash.update('other\0')
+    } catch {
+      hash.update('absent\0')
+    }
+  }
+  return hash.digest('hex')
+}

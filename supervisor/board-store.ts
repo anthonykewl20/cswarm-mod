@@ -1,0 +1,759 @@
+// Atomic `.swarm/board.json` store: an exclusive lockfile with dead-owner recovery, validated
+// temp-file + fsync + rename writes, and mechanical guards on the fields that must never change
+// after init (mission id, base, staging branch, outcome anchor) and on the append-only ledger.
+import { randomBytes } from 'node:crypto'
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
+import { join } from 'node:path'
+
+import { canonicalJson } from '../shared/canonical'
+import {
+  anchorHashPreimage,
+  validateAgentTokenLedgerEntry,
+  validateBoardState,
+  validateMissionPacket,
+  validateTaskPacket,
+} from '../shared/schemas'
+import type {
+  AgentTokenLedgerEntry,
+  BoardState,
+  LedgerLifecycleStatus,
+  BoardStatus,
+  BoardWave,
+  MissionPacket,
+  OutcomeAnchor,
+  TaskPacket,
+  TaskProgressRecord,
+  WaveProofGate,
+} from '../shared/schemas'
+import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, resolveRepoRoot, sha256Hex } from './support'
+import { abortAndCleanupWorker, listWorkerWorktreeIds, partialDiffPath, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
+
+export const DEFAULT_LOCK_TIMEOUT_MS = 5_000
+/** A lockfile nobody can parse is broken only once it is this old (its writer may still be mid-write). */
+export const CORRUPT_LOCK_STALE_MS = 30_000
+/** `base_branch` when the primary checkout's HEAD is detached. */
+export const DETACHED_HEAD_BRANCH = 'DETACHED_HEAD'
+
+export function boardPath(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'board.json')
+}
+
+export function boardLockPath(repoRoot: string): string {
+  return `${boardPath(repoRoot)}.lock`
+}
+
+export function taskPacketsPath(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'task-packets.json')
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lockfile
+
+type LockRecord = { pid: number; token: string; acquired_at_ms: number }
+
+export type LockOptions = { lockTimeoutMs?: number }
+
+export type BoardLock = { token: string; path: string; release(): boolean }
+
+function parseLock(text: string): LockRecord | undefined {
+  try {
+    const value = JSON.parse(text) as unknown
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+    const record = value as Record<string, unknown>
+    if (
+      typeof record.pid !== 'number' ||
+      !Number.isSafeInteger(record.pid) ||
+      record.pid < 1 ||
+      typeof record.token !== 'string' ||
+      !/^[0-9a-f]{32}$/.test(record.token) ||
+      typeof record.acquired_at_ms !== 'number' ||
+      !Number.isFinite(record.acquired_at_ms)
+    ) {
+      return undefined
+    }
+    return { pid: record.pid, token: record.token, acquired_at_ms: record.acquired_at_ms }
+  } catch {
+    return undefined
+  }
+}
+
+/** `kill(pid, 0)`: EPERM means the process exists under another user, ESRCH that it is gone. */
+export function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return errnoOf(error) === 'EPERM'
+  }
+}
+
+function readText(path: string): string | undefined {
+  try {
+    return readFileSync(path, 'utf8')
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') return undefined
+    throw new CswarmError('IO_ERROR', `cannot read ${path}: ${messageOf(error)}`)
+  }
+}
+
+function tryUnlink(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch {
+    // Already gone.
+  }
+}
+
+/**
+ * Breaks a stale lock without clobbering a fresh one: the lock is renamed aside, and only if the
+ * renamed file still holds what we judged stale is it deleted; otherwise it is linked back.
+ */
+function breakStaleLock(path: string, judged: string): void {
+  const tomb = `${path}.stale.${process.pid}.${randomBytes(6).toString('hex')}`
+  try {
+    renameSync(path, tomb)
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') return
+    throw new CswarmError('IO_ERROR', `cannot break stale lock ${path}: ${messageOf(error)}`)
+  }
+  if (readText(tomb) === judged) {
+    tryUnlink(tomb)
+    return
+  }
+  // Someone re-acquired between our read and the rename: put their lock back.
+  try {
+    linkSync(tomb, path)
+  } catch {
+    // A third party holds the lock now; theirs stands.
+  }
+  tryUnlink(tomb)
+}
+
+/** Judges an existing lock: `stale` (safe to break), or `held`. */
+function judgeLock(path: string, text: string): 'stale' | 'held' {
+  const record = parseLock(text)
+  if (record === undefined) {
+    let ageMs = 0
+    try {
+      ageMs = Date.now() - statSync(path).mtimeMs
+    } catch {
+      return 'stale'
+    }
+    return ageMs > CORRUPT_LOCK_STALE_MS ? 'stale' : 'held'
+  }
+  return isPidAlive(record.pid) ? 'held' : 'stale'
+}
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+export async function acquireBoardLock(repoRoot: string, options: LockOptions = {}): Promise<BoardLock> {
+  const timeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS
+  const path = boardLockPath(repoRoot)
+  const token = randomBytes(16).toString('hex')
+  const deadline = Date.now() + timeoutMs
+  let attempt = 0
+  for (;;) {
+    const record: LockRecord = { pid: process.pid, token, acquired_at_ms: Date.now() }
+    try {
+      writeFileSync(path, `${JSON.stringify(record)}\n`, { flag: 'wx', mode: 0o600 })
+      return { token, path, release: () => releaseBoardLock(path, token) }
+    } catch (error) {
+      if (errnoOf(error) !== 'EEXIST') throw new CswarmError('IO_ERROR', `cannot create ${path}: ${messageOf(error)}`)
+    }
+    const text = readText(path)
+    if (text === undefined) continue
+    if (judgeLock(path, text) === 'stale') {
+      breakStaleLock(path, text)
+      continue
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      const holder = parseLock(text)
+      throw new CswarmError(
+        'BOARD_LOCK_TIMEOUT',
+        `${path} is held${holder === undefined ? '' : ` by live pid ${holder.pid}`}; gave up after ${timeoutMs}ms`,
+      )
+    }
+    attempt++
+    const backoff = Math.min(5 * 2 ** Math.min(attempt, 5), 100) + Math.floor(Math.random() * 5)
+    await sleep(Math.min(backoff, remaining))
+  }
+}
+
+/** Removes the lock only if it is still ours. */
+function releaseBoardLock(path: string, token: string): boolean {
+  const text = readText(path)
+  if (text === undefined) return false
+  if (parseLock(text)?.token !== token) return false
+  tryUnlink(path)
+  return true
+}
+
+export async function withBoardLock<T>(repoRoot: string, fn: () => Promise<T> | T, options: LockOptions = {}): Promise<T> {
+  ensureSwarmRoot(repoRoot)
+  const lock = await acquireBoardLock(repoRoot, options)
+  try {
+    return await fn()
+  } finally {
+    lock.release()
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Atomic write and validated read
+
+let writeSeq = 0
+
+function fsyncDir(dir: string): void {
+  let fd: number | undefined
+  try {
+    fd = openSync(dir, 'r')
+    fsyncSync(fd)
+  } catch {
+    // Not every platform lets a directory be fsynced.
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+/**
+ * Validates, then writes `<board>.tmp.<pid>.<seq>`, fsyncs it and renames it over the board.
+ * The caller must hold the board lock (`withBoardLock`).
+ */
+export function writeBoardAtomic(repoRoot: string, board: BoardState): void {
+  const verdict = validateBoardState(board)
+  if (!verdict.ok) throw new CswarmError('INVALID_BOARD_STATE', 'refusing to write an invalid board', verdict.errors)
+  const target = boardPath(repoRoot)
+  const temp = `${target}.tmp.${process.pid}.${++writeSeq}`
+  const data = `${JSON.stringify(board, null, 2)}\n`
+  let fd: number | undefined
+  try {
+    fd = openSync(temp, 'wx', 0o600)
+    writeSync(fd, data)
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = undefined
+    renameSync(temp, target)
+  } catch (error) {
+    if (fd !== undefined) closeSync(fd)
+    tryUnlink(temp)
+    throw new CswarmError('IO_ERROR', `cannot write ${target}: ${messageOf(error)}`)
+  }
+  fsyncDir(join(repoRoot, '.swarm'))
+}
+
+/** Recomputes the anchor's hash, and checks the mission carries the very same anchor. */
+export function checkAnchorIntegrity(board: BoardState): void {
+  const expected = sha256Hex(anchorHashPreimage(board.outcome_anchor))
+  if (board.outcome_anchor.anchor_hash !== expected) {
+    throw new CswarmError(
+      'ANCHOR_HASH_TAMPERED',
+      `outcome_anchor.anchor_hash ${board.outcome_anchor.anchor_hash} != sha256(canonical anchor) ${expected}: the anchor was edited after it was hashed`,
+    )
+  }
+  if (canonicalJson(board.mission.outcome_anchor) !== canonicalJson(board.outcome_anchor)) {
+    throw new CswarmError('ANCHOR_HASH_TAMPERED', 'mission.outcome_anchor differs from outcome_anchor')
+  }
+}
+
+function parseBoard(repoRoot: string, text: string): BoardState {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    throw new CswarmError('INVALID_BOARD', `${boardPath(repoRoot)} is not valid JSON: ${messageOf(error)}`)
+  }
+  const verdict = validateBoardState(parsed)
+  if (!verdict.ok) throw new CswarmError('INVALID_BOARD', `${boardPath(repoRoot)} fails validation`, verdict.errors)
+  checkAnchorIntegrity(verdict.value)
+  return verdict.value
+}
+
+export function boardExists(repoRoot: string): boolean {
+  return readText(boardPath(repoRoot)) !== undefined
+}
+
+/** The validated board, its anchor hash recomputed. Fails closed (BOARD_MISSING / INVALID_BOARD / ANCHOR_HASH_TAMPERED). */
+export function readBoard(repoRoot: string): BoardState {
+  const text = readText(boardPath(repoRoot))
+  if (text === undefined) throw new CswarmError('BOARD_MISSING', `${boardPath(repoRoot)} does not exist`)
+  return parseBoard(repoRoot, text)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Init
+
+/** The primary checkout's branch, or DETACHED_HEAD; never fails on a detached HEAD. */
+export function resolveBaseBranch(repoRoot: string): string {
+  const out = git(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  const name = out.stdout.toString('utf8').trim()
+  return out.status === 0 && name !== '' ? name : DETACHED_HEAD_BRANCH
+}
+
+export function stagingBranchOf(missionId: string): string {
+  return `swarm/${missionId}`
+}
+
+export type InitBoardOptions = {
+  repoRoot: string
+  mission: MissionPacket
+  status?: BoardStatus
+  waves?: BoardWave[]
+  tasks?: Record<string, TaskProgressRecord>
+  wave_proof_gates?: WaveProofGate[]
+  supervisor_pid?: number
+  now?: Date
+  lockTimeoutMs?: number
+}
+
+/**
+ * Creates `.swarm/board.json` for an approved mission: base commit and branch from git (a
+ * detached HEAD is recorded as DETACHED_HEAD), staging branch `swarm/<mission_id>`, the anchor's
+ * hash recomputed. Refuses to overwrite an existing board (BOARD_EXISTS).
+ */
+export async function initBoard(options: InitBoardOptions): Promise<BoardState> {
+  const root = resolveRepoRoot(options.repoRoot)
+  const missionCheck = validateMissionPacket(options.mission)
+  if (!missionCheck.ok) throw new CswarmError('INVALID_MISSION', 'the mission packet is invalid', missionCheck.errors)
+  const mission = missionCheck.value
+  const baseCommit = resolveCommit(root, 'HEAD')
+  const baseBranch = resolveBaseBranch(root)
+  const now = (options.now ?? new Date()).toISOString()
+  const waves = options.waves ?? []
+  const board: BoardState = {
+    schema_version: 1,
+    mission,
+    base_branch: baseBranch,
+    base_commit: baseCommit,
+    staging_branch: stagingBranchOf(mission.mission_id),
+    ...(options.supervisor_pid === undefined ? {} : { supervisor_pid: options.supervisor_pid }),
+    started_at: now,
+    updated_at: now,
+    outcome_anchor: mission.outcome_anchor,
+    wave_number: 0,
+    total_waves: waves.length,
+    status: options.status ?? 'APPROVED',
+    waves,
+    tasks: options.tasks ?? {},
+    agent_ledger: [],
+    deterministic_zero_token_steps: 0,
+    completed_commits: [],
+    decisions: [],
+    review_cycles: 0,
+    ...(options.wave_proof_gates === undefined ? {} : { wave_proof_gates: options.wave_proof_gates }),
+  }
+  checkAnchorIntegrity(board)
+  return withBoardLock(
+    root,
+    () => {
+      if (boardExists(root)) throw new CswarmError('BOARD_EXISTS', `${boardPath(root)} already exists; a mission's board is created once`)
+      writeBoardAtomic(root, board)
+      return board
+    },
+    options,
+  )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transactional update
+
+export type BoardMutator = (draft: BoardState) => BoardState | void | Promise<BoardState | void>
+
+export type UpdateOptions = LockOptions & { now?: Date }
+
+const IMMUTABLE_FIELDS: readonly { name: string; get: (board: BoardState) => unknown }[] = [
+  { name: 'mission.mission_id', get: board => board.mission.mission_id },
+  { name: 'base_commit', get: board => board.base_commit },
+  { name: 'base_branch', get: board => board.base_branch },
+  { name: 'staging_branch', get: board => board.staging_branch },
+  { name: 'started_at', get: board => board.started_at },
+]
+
+/** Throws if `next` changed a field that is fixed at init, the anchor, or dropped a ledger entry. */
+export function assertBoardTransition(previous: BoardState, next: BoardState): void {
+  for (const field of IMMUTABLE_FIELDS) {
+    const before = field.get(previous)
+    const after = field.get(next)
+    if (canonicalJson(before ?? null) !== canonicalJson(after ?? null)) {
+      throw new CswarmError(
+        'IMMUTABLE_BOARD_FIELD_MUTATION',
+        `${field.name} is fixed once the board exists: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`,
+      )
+    }
+  }
+  // Any change to the anchor changes its stored or its recomputed hash: both are fixed.
+  const anchorBefore = previous.outcome_anchor as OutcomeAnchor | undefined
+  const anchorAfter = next.outcome_anchor as OutcomeAnchor | undefined
+  if (anchorAfter === undefined || anchorBefore === undefined || canonicalJson(anchorBefore) !== canonicalJson(anchorAfter)) {
+    const stored = anchorAfter?.anchor_hash !== anchorBefore?.anchor_hash
+    throw new CswarmError(
+      'ANCHOR_HASH_TAMPERED',
+      stored
+        ? 'outcome_anchor.anchor_hash is fixed once the board exists'
+        : 'outcome_anchor was edited: its recomputed anchor_hash no longer matches the one fixed at init',
+    )
+  }
+  if (canonicalJson(next.mission?.outcome_anchor ?? null) !== canonicalJson(anchorBefore)) {
+    throw new CswarmError('ANCHOR_HASH_TAMPERED', 'mission.outcome_anchor is fixed once the board exists')
+  }
+  const nextIds = new Set(Array.isArray(next.agent_ledger) ? next.agent_ledger.map(entry => entry?.agent_run_id) : [])
+  const missing = previous.agent_ledger.map(entry => entry.agent_run_id).filter(id => !nextIds.has(id))
+  if (missing.length > 0) {
+    throw new CswarmError('LEDGER_ENTRY_DELETED', `agent_ledger is append-only; the update removes ${missing.join(', ')}`, missing)
+  }
+}
+
+/**
+ * Locks the board, hands the mutator a deep copy, checks the result against the immutable
+ * fields and the append-only ledger, validates it, and writes it atomically. `updated_at` is
+ * stamped here. Returns the board as written.
+ */
+export async function updateBoard(repoRoot: string, mutator: BoardMutator, options: UpdateOptions = {}): Promise<BoardState> {
+  return withBoardLock(
+    repoRoot,
+    async () => {
+      const previous = readBoard(repoRoot)
+      const draft = structuredClone(previous)
+      const returned = await mutator(draft)
+      const next = returned === undefined ? draft : returned
+      assertBoardTransition(previous, next)
+      const now = (options.now ?? new Date()).toISOString()
+      next.updated_at = Date.parse(now) < Date.parse(previous.updated_at) ? previous.updated_at : now
+      checkAnchorIntegrity(next)
+      writeBoardAtomic(repoRoot, next)
+      return next
+    },
+    options,
+  )
+}
+
+/** Appends a ledger entry, or replaces the one with the same agent_run_id (never removes any). */
+export async function upsertLedgerEntry(repoRoot: string, entry: AgentTokenLedgerEntry, options: UpdateOptions = {}): Promise<BoardState> {
+  const verdict = validateAgentTokenLedgerEntry(entry)
+  if (!verdict.ok) throw new CswarmError('INVALID_LEDGER_ENTRY', 'the ledger entry is invalid', verdict.errors)
+  return updateBoard(
+    repoRoot,
+    draft => {
+      const at = draft.agent_ledger.findIndex(item => item.agent_run_id === entry.agent_run_id)
+      if (at === -1) draft.agent_ledger.push(entry)
+      else draft.agent_ledger[at] = entry
+    },
+    options,
+  )
+}
+
+/** Counts one deterministic zero-token step on the board. */
+export async function recordZeroTokenStep(repoRoot: string, options: UpdateOptions = {}): Promise<BoardState> {
+  return updateBoard(
+    repoRoot,
+    draft => {
+      draft.deterministic_zero_token_steps += 1
+    },
+    options,
+  )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task packets (.swarm/task-packets.json, written by plan-waves)
+
+export type TaskPacketsFile = { base_commit: string; packets: TaskPacket[] }
+
+export function readTaskPackets(repoRoot: string): TaskPacketsFile {
+  const path = taskPacketsPath(repoRoot)
+  const text = readText(path)
+  if (text === undefined) throw new CswarmError('TASK_PACKETS_MISSING', `${path} does not exist: run plan-waves first`)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    throw new CswarmError('INVALID_TASK_PACKETS', `${path} is not valid JSON: ${messageOf(error)}`)
+  }
+  const errors: string[] = []
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new CswarmError('INVALID_TASK_PACKETS', `${path} must hold a JSON object`)
+  }
+  const file = parsed as Record<string, unknown>
+  for (const key of Object.keys(file)) {
+    if (key !== 'schema_version' && key !== 'base_commit' && key !== 'packets') errors.push(`$.${key}: unknown field`)
+  }
+  if (file.schema_version !== 1) errors.push(`$.schema_version: expected 1, got ${JSON.stringify(file.schema_version)}`)
+  if (typeof file.base_commit !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(file.base_commit)) {
+    errors.push('$.base_commit: expected a full git commit id')
+  }
+  const packets: TaskPacket[] = []
+  if (!Array.isArray(file.packets)) {
+    errors.push('$.packets: expected array')
+  } else {
+    const seenTasks = new Set<string>()
+    const seenWorkers = new Set<string>()
+    file.packets.forEach((item, index) => {
+      const verdict = validateTaskPacket(item)
+      if (!verdict.ok) {
+        errors.push(...verdict.errors.map(error => error.replace(/^\$/, `$.packets[${index}]`)))
+        return
+      }
+      const packet = verdict.value
+      if (seenTasks.has(packet.task_id)) errors.push(`$.packets[${index}].task_id: duplicate ${JSON.stringify(packet.task_id)}`)
+      if (seenWorkers.has(packet.worker_id)) errors.push(`$.packets[${index}].worker_id: duplicate ${JSON.stringify(packet.worker_id)}`)
+      seenTasks.add(packet.task_id)
+      seenWorkers.add(packet.worker_id)
+      packets.push(packet)
+    })
+  }
+  if (errors.length > 0) throw new CswarmError('INVALID_TASK_PACKETS', `${path} fails validation`, errors)
+  return { base_commit: file.base_commit as string, packets }
+}
+
+/** Validates every packet, then writes `.swarm/task-packets.json` through a temp file and a rename. */
+export function writeTaskPackets(repoRoot: string, file: TaskPacketsFile): void {
+  const errors: string[] = []
+  const seenTasks = new Set<string>()
+  const seenWorkers = new Set<string>()
+  file.packets.forEach((packet, index) => {
+    const verdict = validateTaskPacket(packet)
+    if (!verdict.ok) errors.push(...verdict.errors.map(error => error.replace(/^\$/, `$.packets[${index}]`)))
+    if (seenTasks.has(packet.task_id)) errors.push(`$.packets[${index}].task_id: duplicate ${JSON.stringify(packet.task_id)}`)
+    if (seenWorkers.has(packet.worker_id)) errors.push(`$.packets[${index}].worker_id: duplicate ${JSON.stringify(packet.worker_id)}`)
+    seenTasks.add(packet.task_id)
+    seenWorkers.add(packet.worker_id)
+  })
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(file.base_commit)) errors.push('$.base_commit: expected a full git commit id')
+  if (errors.length > 0) throw new CswarmError('INVALID_TASK_PACKETS', 'refusing to write invalid task packets', errors)
+  const target = taskPacketsPath(repoRoot)
+  const temp = `${target}.tmp.${process.pid}.${++writeSeq}`
+  try {
+    writeFileSync(temp, `${JSON.stringify({ schema_version: 1, base_commit: file.base_commit, packets: file.packets }, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
+    renameSync(temp, target)
+  } catch (error) {
+    tryUnlink(temp)
+    throw new CswarmError('IO_ERROR', `cannot write ${target}: ${messageOf(error)}`)
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ledger finalization and terminal-board archival
+
+/**
+ * Every still-ACTIVE ledger row of agents that will never report again (a crash, a kill, a stop)
+ * is closed with its streamed totals as PARTIAL_ON_ABORT. Never removes or reorders a row.
+ */
+export function finalizeActiveLedger(ledger: readonly AgentTokenLedgerEntry[], lifecycle: Extract<LedgerLifecycleStatus, 'ABORTED' | 'FAILED'>, at: string): AgentTokenLedgerEntry[] {
+  return ledger.map(entry => {
+    if (entry.lifecycle_status !== 'ACTIVE') return entry
+    const finishedAt = Date.parse(at) < Date.parse(entry.started_at) ? entry.started_at : at
+    return { ...entry, accounting_source: 'PARTIAL_ON_ABORT' as const, lifecycle_status: lifecycle, finished_at: finishedAt }
+  })
+}
+
+/** Board statuses no supervisor resumes: such a board is archived before the next mission starts. */
+export const ARCHIVABLE_BOARD_STATUSES: readonly BoardStatus[] = ['DONE', 'BLOCKED', 'FAILED', 'ABORTED']
+/** The run files that move into `.swarm/archive/<mission_id>-<ts>/` (telemetry, cache and the key stay). */
+export const ARCHIVED_RUN_FILES = ['board.json', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal'] as const
+
+export function archiveRoot(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'archive')
+}
+
+export type ArchiveOptions = { allowOrphaned?: boolean; now?: Date }
+
+export type ArchiveResult =
+  | { archived: false; reason: 'NO_BOARD' }
+  | {
+      archived: true
+      mission_id: string
+      status: BoardStatus
+      /** The board was left active by a dead supervisor and was ended here first. */
+      orphaned: boolean
+      /** Repo-relative POSIX: `.swarm/archive/<mission_id>-<compact_utc_ts>`. */
+      archive_dir: string
+      moved: string[]
+      removed_staging_worktree: boolean
+      /** `swarm/<mission_id>`, kept in git refs. */
+      staging_branch: string
+      cleaned_workers: string[]
+      partial_diffs: string[]
+      finalized_ledger_entries: string[]
+    }
+
+/** `2026-12-09T10:00:00.123Z` -> `20261209T100000Z`. */
+export function compactUtcStamp(date: Date): string {
+  return date.toISOString().replace(/\.\d+Z$/, 'Z').replace(/[-:]/g, '')
+}
+
+function proposalMissionId(path: string): string | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { mission_id?: unknown }
+    return typeof parsed.mission_id === 'string' ? parsed.mission_id : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function relativeTo(root: string, path: string): string {
+  return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path
+}
+
+/**
+ * Moves a finished run out of the way so the next mission can start: `board.json`,
+ * `task-packets.json`, `execution-plan.md`, its own `proposed-mission.json` and `abort.signal` go
+ * into `.swarm/archive/<mission_id>-<compact_utc_ts>/`, and `.swarm/wt/_staging` is removed while
+ * the `swarm/<mission_id>` branch stays. `.swarm/telemetry/`, `.swarm/cache/` and the receipt key
+ * are never touched.
+ *
+ * Refuses (SWARM_ALREADY_RUNNING) an active board whose supervisor is alive. An active board whose
+ * supervisor is gone is archived only with `allowOrphaned`, after its worker worktrees are saved as
+ * partial diffs and its ACTIVE ledger rows closed PARTIAL_ON_ABORT (board ABORTED); otherwise
+ * ORPHANED_RUN. A proposal for another mission is left in place.
+ */
+export async function archiveTerminalBoard(repoRootInput: string, options: ArchiveOptions = {}): Promise<ArchiveResult> {
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  if (!boardExists(repoRoot)) return { archived: false, reason: 'NO_BOARD' }
+  const now = options.now ?? new Date()
+  return withBoardLock(repoRoot, () => {
+    let board = readBoard(repoRoot)
+    const missionId = board.mission.mission_id
+    const pid = board.supervisor_pid
+    const alive = pid !== undefined && isPidAlive(pid)
+    const terminal = ARCHIVABLE_BOARD_STATUSES.includes(board.status)
+    const cleaned: string[] = []
+    const diffs: string[] = []
+    let finalized: string[] = []
+    if (!terminal) {
+      if (alive) throw new CswarmError('SWARM_ALREADY_RUNNING', `mission ${missionId} is ${board.status} under live supervisor pid ${pid}; /swarm-abort it first`)
+      if (options.allowOrphaned !== true) throw new CswarmError('ORPHANED_RUN', `mission ${missionId} was left ${board.status} with no live supervisor: run /swarm-reset or /swarm-abort first`)
+      // Orphaned: nobody else will clean up. Save every worker's work, close the ledger, end the board.
+      const byWorker = new Map(Object.values(board.tasks).map(task => [task.worker_id, task] as const))
+      for (const workerId of listWorkerWorktreeIds(repoRoot)) {
+        const task = byWorker.get(workerId)
+        try {
+          const fork = workerForkPoint(repoRoot, missionId, workerId) ?? board.base_commit
+          const taskId = task?.task_id ?? workerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)
+          const cleanup = abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork)
+          cleaned.push(workerId)
+          const diff = partialDiffPath(repoRoot, taskId)
+          if (cleanup.partialDiff !== undefined && existsSync(diff)) diffs.push(relativeTo(repoRoot, diff))
+        } catch {
+          // Best effort: `git worktree prune` covers the rest.
+        }
+      }
+      const at = now.toISOString()
+      finalized = board.agent_ledger.filter(entry => entry.lifecycle_status === 'ACTIVE').map(entry => entry.agent_run_id)
+      const next = structuredClone(board)
+      next.agent_ledger = finalizeActiveLedger(next.agent_ledger, 'ABORTED', at)
+      next.status = 'ABORTED'
+      const wave = next.waves[next.wave_number - 1]
+      if (wave !== undefined && wave.phase !== 'MERGED') wave.phase = 'BLOCKED'
+      for (const task of Object.values(next.tasks)) {
+        if (task.status === 'ACTIVE' || task.status === 'VERIFYING' || task.status === 'FIXING') {
+          task.status = 'ABORTED'
+          task.current_action = ''
+        }
+      }
+      next.escalation = { at, reason: 'ABORTED: no live supervisor; the run was archived by reset' }
+      assertBoardTransition(board, next)
+      next.updated_at = Date.parse(at) < Date.parse(board.updated_at) ? board.updated_at : at
+      writeBoardAtomic(repoRoot, next)
+      board = next
+    }
+
+    const root = archiveRoot(repoRoot)
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+    const base = `${missionId}-${compactUtcStamp(now)}`
+    let name = base
+    for (let n = 2; existsSync(join(root, name)); n++) name = `${base}-${n}`
+    const dir = join(root, name)
+    mkdirSync(dir, { mode: 0o700 })
+    const swarm = join(repoRoot, '.swarm')
+    const moved: string[] = []
+    for (const file of ARCHIVED_RUN_FILES) {
+      const from = join(swarm, file)
+      if (!existsSync(from)) continue
+      // A proposal for the next mission is that mission's, not this run's.
+      if (file === 'proposed-mission.json' && proposalMissionId(from) !== missionId) continue
+      try {
+        renameSync(from, join(dir, file))
+        moved.push(file)
+      } catch (error) {
+        throw new CswarmError('IO_ERROR', `cannot archive .swarm/${file}: ${messageOf(error)}`)
+      }
+    }
+    let removed = false
+    try {
+      removed = teardownStagingWorktree(repoRoot, missionId).removedWorktree
+    } catch {
+      removed = false
+    }
+    return {
+      archived: true as const,
+      mission_id: missionId,
+      status: board.status,
+      orphaned: !terminal,
+      archive_dir: `.swarm/archive/${name}`,
+      moved,
+      removed_staging_worktree: removed,
+      staging_branch: board.staging_branch,
+      cleaned_workers: cleaned,
+      partial_diffs: diffs,
+      finalized_ledger_entries: finalized,
+    }
+  })
+}
+
+/** Archives the board only when it is already terminal; an active (or orphaned) board stays put. */
+export async function archiveIfTerminal(repoRoot: string, options: { now?: Date } = {}): Promise<ArchiveResult | undefined> {
+  if (!boardExists(repoRoot)) return undefined
+  let board: BoardState
+  try {
+    board = readBoard(repoRoot)
+  } catch {
+    return undefined
+  }
+  if (!ARCHIVABLE_BOARD_STATUSES.includes(board.status)) return undefined
+  return archiveTerminalBoard(repoRoot, options)
+}
+
+export type ArchivedBoard = { archive_dir: string; board: BoardState }
+
+/** The newest `.swarm/archive/<mission_id>-<ts>/board.json` that still validates, or undefined. */
+export function newestArchivedBoard(repoRoot: string): ArchivedBoard | undefined {
+  const root = archiveRoot(repoRoot)
+  if (!existsSync(root)) return undefined
+  const stampOf = (name: string): string => /-(\d{8}T\d{6}Z)(?:-(\d+))?$/.exec(name)?.slice(1).map(part => (part ?? '0').padStart(6, '0')).join('') ?? ''
+  const names = readdirSync(root, { withFileTypes: true })
+    .filter(entry => entry.isDirectory())
+    .map(entry => entry.name)
+    .sort((a, b) => (stampOf(a) < stampOf(b) ? 1 : stampOf(a) > stampOf(b) ? -1 : a < b ? 1 : a > b ? -1 : 0))
+  for (const name of names) {
+    const path = join(root, name, 'board.json')
+    let text: string
+    try {
+      text = readFileSync(path, 'utf8')
+    } catch {
+      continue
+    }
+    try {
+      const parsed = JSON.parse(text) as unknown
+      const verdict = validateBoardState(parsed)
+      if (!verdict.ok) continue
+      checkAnchorIntegrity(verdict.value)
+      return { archive_dir: `.swarm/archive/${name}`, board: verdict.value }
+    } catch {
+      continue
+    }
+  }
+  return undefined
+}

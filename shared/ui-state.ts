@@ -1,0 +1,1331 @@
+// Pure TypeScript: no Node built-ins, no npm imports. Runs in the Mod engine and in Node.
+// The reducer and selectors behind cswarm-mod's two-tab pane, its status line and /swarm-tokens.
+// State types live in the plugin's contract (types/index.d.ts) so `$.state` is typed by the engine.
+
+import type {
+  AgentTokenLedgerEntry,
+  AnchorProgress,
+  LedgerTier,
+  LedgerTokenCounts,
+  SwarmActiveAgent,
+  SwarmBlocker,
+  SwarmContextGauge,
+  SwarmControl,
+  SwarmPhase,
+  SwarmTab,
+  SwarmTier,
+  SwarmUiState,
+  SwarmWaveView,
+  TaskProgressRecord,
+  WavePhase,
+} from '../types'
+import { computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
+import { addTokenCounts, estimateTokens, ledgerCountsFromModelUsage, sumTokenCounts, zeroTokenCounts } from './schemas'
+import type { AgentUsageEvent, BoardState, MissionPacket, ProgressEvent, SwarmEvent, SwarmEventType } from './schemas'
+
+export { WARN_AT, computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
+export type {
+  AgentTokenLedgerEntry,
+  AnchorProgress,
+  SwarmActiveAgent,
+  SwarmApprovalStatus,
+  SwarmBlocker,
+  SwarmContextGauge,
+  SwarmContextZone,
+  SwarmControl,
+  SwarmPaneMode,
+  SwarmPendingApproval,
+  SwarmSessionInfo,
+  SwarmPhase,
+  SwarmTab,
+  SwarmTier,
+  SwarmUiState,
+  SwarmWaveView,
+  SwarmZoneColor,
+  TaskProgressRecord,
+  WavePhase,
+} from '../types'
+
+/** The run's task count above which MERGED waves collapse in the checklist on their own. */
+export const AUTO_COLLAPSE_TASK_THRESHOLD = 6
+
+/** Caps the gauges assume when nothing else is known; they mirror budget-policy.json (spec-checked). */
+export const DEFAULT_CAPS: Readonly<Record<SwarmTier, { softCap: number; hardCap: number }>> = {
+  haiku: { softCap: 80_000, hardCap: 95_000 },
+  sonnet: { softCap: 120_000, hardCap: 150_000 },
+  opus: { softCap: 120_000, hardCap: 150_000 },
+}
+
+export function makeGauge(
+  tier: SwarmTier,
+  stepContextTokens: number,
+  caps: { softCap: number; hardCap: number } = DEFAULT_CAPS[tier],
+): SwarmContextGauge {
+  const { zone, color } = computeContextZone(tier, stepContextTokens, caps.softCap, caps.hardCap)
+  return { tier, stepContextTokens, softCap: caps.softCap, hardCap: caps.hardCap, zone, color }
+}
+
+// ---------------------------------------------------------------------------------------------
+// State and actions
+
+function emptyAnchorProgress(): AnchorProgress {
+  return { oc: { done: 0, total: 0 }, inv: { done: 0, total: 0 }, pr: { done: 0, total: 0 } }
+}
+
+export function initialUiState(isInteractive = true): SwarmUiState {
+  return {
+    phase: 'IDLE',
+    missionId: null,
+    stagingBranch: null,
+    isInteractive,
+    paneMode: 'HIDDEN',
+    activeTab: 'PROGRESS',
+    expandedWaves: [],
+    confirmingAbort: false,
+    abortArmedAtMs: null,
+    pendingApproval: null,
+    overallProgress: { completedTasks: 0, totalTasks: 0, percent: 0 },
+    currentWave: 0,
+    totalWaves: 0,
+    waves: [],
+    activeAgents: [],
+    tasksByWave: {},
+    agentLedger: [],
+    deterministicSteps: 0,
+    anchorProgress: emptyAnchorProgress(),
+    reviewCycle: { current: 0, max: 2 },
+    attention: null,
+    blocker: null,
+    phaseBeforeScout: null,
+  }
+}
+
+export function initialControl(): SwarmControl {
+  return { userTurn: 0, fastTrackTurn: null, wakeNonce: null, terminalSeen: false, runningMissionId: null }
+}
+
+export type SwarmUiAction =
+  | { type: 'SESSION_STARTED'; isInteractive: boolean }
+  /** A scout starts: a new cycle after a finished run; during a run the run's phase stays. */
+  | { type: 'SCOUT_STARTED' }
+  /** The scout ended (`entry` its ledger row when it reported one); the phase it interrupted returns. */
+  | { type: 'SCOUT_FINISHED'; entry?: AgentTokenLedgerEntry }
+  | {
+      type: 'MISSION_PROPOSED'
+      missionId: string
+      anchorHash: string
+      missionHash: string
+      baseCommit: string
+      /** The user turn the proposal was made in. */
+      proposedTurn: number
+      anchorTotals: { oc: number; inv: number; pr: number }
+      /** A `/swarm` fast track with no open questions: approved as proposed. */
+      fastTrack?: boolean
+    }
+  /** A prompt the person sent (turn `turn`), classified by classifyApprovalReply. */
+  | { type: 'USER_MESSAGE'; verdict: ApprovalReplyVerdict; turn: number }
+  /** `/approve` accepted the pending proposal. */
+  | { type: 'APPROVED_BY_COMMAND'; missionHash: string }
+  /** The proposal no longer stands (a /clear, a new /swarm goal). */
+  | { type: 'PROPOSAL_INVALIDATED' }
+  /** The approved mission's supervisor started: the approval is spent. */
+  | { type: 'LAUNCHED'; missionHash: string }
+  /** The supervisor process ended; `terminalSeen` says whether it sent DONE / BLOCKED / NEEDS_USER first. */
+  | { type: 'SUPERVISOR_EXITED'; code: number | null; signal: string | null; at: string; terminalSeen: boolean; detail?: string }
+  | { type: 'PANE_OPEN_RESULT'; isPlaced: boolean }
+  /** Esc, the close mark, the Hide button or an unload: hides the pane, never stops the run. */
+  | { type: 'PANE_CLOSED'; origin: 'person' | 'plugin' | 'unload' }
+  | { type: 'TAB_SELECTED'; tab: SwarmTab }
+  | { type: 'WAVE_TOGGLED'; waveNumber: number }
+  | { type: 'SWARM_EVENT'; event: SwarmEvent }
+  | { type: 'REVIEW_STARTED'; cycle: number; maxCycles?: number }
+  /** The pane's Abort button at `atMs`: the first press arms the latch, a second within 4 s aborts. */
+  | { type: 'ABORT_PRESSED'; atMs: number }
+  /** The latch armed at `armedAtMs` was not confirmed in time. */
+  | { type: 'ABORT_EXPIRED'; armedAtMs: number }
+  /** `/swarm-abort`: an explicit typed command aborts at once. */
+  | { type: 'ABORT_COMMAND' }
+  | { type: 'ABORT_CANCELLED' }
+  /** The supervisor confirmed every agent is stopped; agents still live keep their streamed tokens. */
+  | { type: 'ABORT_COMPLETED'; at: string }
+  | { type: 'ORPHAN_DETECTED'; missionId: string; board?: BoardState; detail?: string }
+  | { type: 'RESET' }
+
+const ACTIVE_PHASES: readonly SwarmPhase[] = [
+  'SCOUTING',
+  'MISSION_PROPOSED',
+  'STARTING',
+  'RUNNING',
+  'REVIEWING',
+  'WAVE_ROLLOVER',
+  'BLOCKED',
+  'NEEDS_USER',
+  'ORPHAN_RECOVERY',
+]
+
+/** Phases with something an abort can stop. */
+export function isAbortable(state: SwarmUiState): boolean {
+  return ACTIVE_PHASES.includes(state.phase)
+}
+
+/** Phases where events no longer move the phase (aborting or finished). */
+function isSettled(phase: SwarmPhase): boolean {
+  return phase === 'ABORTING' || phase === 'ABORTED' || phase === 'DONE'
+}
+
+/** Phases in which a swarm is under way: no new proposal and no second dispatch. */
+const RUN_ACTIVE_PHASES: readonly SwarmPhase[] = ['STARTING', 'RUNNING', 'REVIEWING', 'WAVE_ROLLOVER', 'ABORTING']
+
+export function isRunActive(state: Pick<SwarmUiState, 'phase'>): boolean {
+  return RUN_ACTIVE_PHASES.includes(state.phase)
+}
+
+/** The pending proposal can still be approved (by /approve, or a later unambiguous reply). */
+export function canApprove(state: SwarmUiState, missionHash: string): boolean {
+  return state.pendingApproval?.status === 'PENDING_APPROVAL' && state.pendingApproval.missionHash === missionHash && !isRunActive(state)
+}
+
+/** The proposal is approved and may be launched now. */
+export function canLaunch(state: SwarmUiState, missionHash: string): boolean {
+  return state.pendingApproval?.status === 'APPROVED' && state.pendingApproval.missionHash === missionHash && !isRunActive(state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Approval replies
+
+export type ApprovalReplyVerdict = 'APPROVE' | 'INVALIDATE_ON_EDIT'
+
+const APPROVAL_PHRASES: readonly (readonly string[])[] = [
+  ['ship', 'it'],
+  ['go', 'ahead'],
+  ['looks', 'good'],
+  ['run', 'it'],
+  ['yes'],
+  ['y'],
+  ['approve'],
+  ['approved'],
+  ['lgtm'],
+  ['proceed'],
+]
+/** Courtesy words an approval may carry; anything else fails closed. */
+const FILLER_PHRASES: readonly (readonly string[])[] = [['thank', 'you'], ['please'], ['thanks'], ['ok'], ['okay'], ['sure']]
+const MODIFIER_WORDS: ReadonlySet<string> = new Set([
+  'but',
+  'except',
+  'also',
+  'change',
+  'add',
+  'remove',
+  'instead',
+  'wait',
+  'hold',
+  'no',
+  'not',
+  'dont',
+  "don't",
+  'nope',
+  'cancel',
+  'stop',
+  'without',
+  'only',
+  'first',
+  'before',
+  'after',
+  'and',
+  'then',
+  'if',
+  'unless',
+])
+const APPROVAL_REPLY_MAX_CHARS = 80
+
+/**
+ * Whether a reply to a pending proposal approves it, decided by words alone (no model):
+ * APPROVE only when the whole message is made of unambiguous approvals (`yes`, `y`, `approve`,
+ * `approved`, `lgtm`, `ship it`, `go ahead`, `proceed`, `looks good`, `run it`) and courtesy
+ * words, with no question mark and no modifying word (`but`, `except`, `also`, `change`, `add`,
+ * `remove`, `instead`, `wait`, `hold`, `no`, ...). Anything else is an edit: INVALIDATE_ON_EDIT.
+ */
+export function classifyApprovalReply(text: string): ApprovalReplyVerdict {
+  const normalized = text.normalize('NFKC').toLowerCase().replace(/[\u2019`]/g, "'").trim()
+  if (normalized === '' || normalized.length > APPROVAL_REPLY_MAX_CHARS || normalized.includes('?')) return 'INVALIDATE_ON_EDIT'
+  const words = normalized
+    .replace(/[.,!;:()"*_~\-]+/g, ' ')
+    .split(/\s+/)
+    .filter(word => word !== '')
+  if (words.length === 0 || words.some(word => MODIFIER_WORDS.has(word))) return 'INVALIDATE_ON_EDIT'
+  let approvals = 0
+  for (let at = 0; at < words.length; ) {
+    const match = (phrases: readonly (readonly string[])[]) =>
+      phrases.find(phrase => phrase.every((word, offset) => words[at + offset] === word))
+    const approval = match(APPROVAL_PHRASES)
+    if (approval !== undefined) {
+      approvals += 1
+      at += approval.length
+      continue
+    }
+    const filler = match(FILLER_PHRASES)
+    if (filler === undefined) return 'INVALIDATE_ON_EDIT'
+    at += filler.length
+  }
+  return approvals > 0 ? 'APPROVE' : 'INVALIDATE_ON_EDIT'
+}
+
+/** How long the pane's armed Abort waits for its confirming press. */
+export const ABORT_LATCH_MS = 4_000
+
+// ---------------------------------------------------------------------------------------------
+// The whole-run token ledger
+
+function countsOf(entry: LedgerTokenCounts): LedgerTokenCounts {
+  return {
+    fresh_input_tokens: entry.fresh_input_tokens,
+    cache_read_input_tokens: entry.cache_read_input_tokens,
+    cache_creation_input_tokens: entry.cache_creation_input_tokens,
+    output_tokens: entry.output_tokens,
+  }
+}
+
+/**
+ * Applies one AGENT_USAGE event to the ledger and returns the new ledger (the input is not
+ * changed). Append-only: an unseen agent run is appended, a known one replaced in place, and no
+ * entry is ever removed.
+ *
+ * - LIVE_STREAM_ESTIMATE adds its `delta`.
+ * - RECONCILED_MODEL_USAGE replaces the totals with `model_usage` summed over every model key,
+ *   so the live estimate is never counted on top of it; auxiliary models are broken out.
+ * - PARTIAL_ON_ABORT keeps what was streamed (plus an optional last `delta`) for a killed agent.
+ * - Once reconciled, later estimates are stale and dropped; a repeated reconcile replaces again.
+ * - The peak context only grows; cap_status is derived from it.
+ * - An event whose role or tier contradicts the entry's is refused (the ledger is returned as is).
+ */
+export function upsertAgentLedgerUsage(ledger: readonly AgentTokenLedgerEntry[], event: AgentUsageEvent): AgentTokenLedgerEntry[] {
+  const index = ledger.findIndex(entry => entry.agent_run_id === event.agent_run_id)
+  const existing = index === -1 ? undefined : ledger[index]
+
+  if (existing !== undefined) {
+    if (existing.role !== event.role || existing.tier !== event.tier) return [...ledger]
+    if (existing.accounting_source === 'RECONCILED_MODEL_USAGE' && event.accounting_source !== 'RECONCILED_MODEL_USAGE') {
+      return [...ledger]
+    }
+    if (existing.accounting_source === 'PARTIAL_ON_ABORT' && event.accounting_source === 'LIVE_STREAM_ESTIMATE') {
+      return [...ledger]
+    }
+  }
+
+  let counts = existing === undefined ? zeroTokenCounts() : countsOf(existing)
+  let auxiliary = existing?.auxiliary_by_model
+  switch (event.accounting_source) {
+    case 'LIVE_STREAM_ESTIMATE':
+    case 'PARTIAL_ON_ABORT':
+      counts = addTokenCounts(counts, event.delta ?? zeroTokenCounts())
+      break
+    case 'RECONCILED_MODEL_USAGE': {
+      const reconciled = ledgerCountsFromModelUsage(event.model_usage ?? {}, event.primary_model)
+      counts = reconciled.totals
+      auxiliary = Object.keys(reconciled.auxiliaryByModel).length > 0 ? reconciled.auxiliaryByModel : undefined
+      break
+    }
+  }
+
+  const peak = Math.max(existing?.peak_step_context_tokens ?? 0, event.step_context_tokens)
+  const maxTurns = event.max_turns ?? existing?.max_turns
+  const taskId = existing?.task_id ?? event.task_id
+  const entry: AgentTokenLedgerEntry = {
+    agent_run_id: event.agent_run_id,
+    role: event.role,
+    wave: existing?.wave ?? event.wave,
+    ...(taskId !== undefined ? { task_id: taskId } : {}),
+    task_title: event.task_title,
+    tier: event.tier,
+    primary_model: existing?.primary_model ?? event.primary_model,
+    turns_completed: Math.max(existing?.turns_completed ?? 0, event.turn),
+    ...(maxTurns !== undefined ? { max_turns: maxTurns } : {}),
+    peak_step_context_tokens: peak,
+    soft_cap: event.soft_cap,
+    hard_cap: event.hard_cap,
+    cap_status: deriveCapStatus(event.tier, peak, event.soft_cap, event.hard_cap),
+    ...counts,
+    total_tokens: sumTokenCounts(counts),
+    ...(auxiliary !== undefined ? { auxiliary_by_model: auxiliary } : {}),
+    accounting_source: event.accounting_source,
+    lifecycle_status: event.lifecycle_status,
+    started_at: existing?.started_at ?? event.at,
+    ...(event.lifecycle_status !== 'ACTIVE' ? { finished_at: event.at } : {}),
+  }
+  return index === -1 ? [...ledger, entry] : ledger.map((item, at) => (at === index ? entry : item))
+}
+
+/** On abort: every still-ACTIVE entry keeps its streamed tokens as PARTIAL_ON_ABORT / ABORTED. */
+export function abortActiveLedgerEntries(ledger: readonly AgentTokenLedgerEntry[], at: string): AgentTokenLedgerEntry[] {
+  return ledger.map(entry =>
+    entry.lifecycle_status === 'ACTIVE'
+      ? { ...entry, accounting_source: 'PARTIAL_ON_ABORT', lifecycle_status: 'ABORTED', finished_at: at }
+      : entry,
+  )
+}
+
+export type TierSubtotal = {
+  agents: number
+  freshInput: number
+  cacheRead: number
+  cacheWrite: number
+  output: number
+  total: number
+  /** Share of the run's grand total, 0..100; 0 when the run has spent nothing. */
+  sharePercent: number
+}
+
+export type RunTokenSummary = {
+  agents: number
+  freshInput: number
+  cacheRead: number
+  cacheWrite: number
+  output: number
+  grandTotal: number
+  /** cacheRead / (freshInput + cacheRead + cacheWrite), 0..1; 0 (never NaN) when no input was billed. */
+  cacheHitRatio: number
+  /** Agent runs whose peak reached their soft or hard cap. */
+  capBreaches: number
+  deterministicSteps: number
+  byTier: Record<SwarmTier, TierSubtotal>
+}
+
+function emptySubtotal(): TierSubtotal {
+  return { agents: 0, freshInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, sharePercent: 0 }
+}
+
+/**
+ * Whole-run totals and per-tier subtotals. Every token an agent run spent (auxiliary models
+ * included) counts toward the tier that agent ran at: scout and Haiku under `haiku`, the
+ * orchestrator and the reviewer under `opus`.
+ */
+export function computeRunTokenSummary(ledger: readonly AgentTokenLedgerEntry[], deterministicSteps: number): RunTokenSummary {
+  const byTier: Record<SwarmTier, TierSubtotal> = { opus: emptySubtotal(), sonnet: emptySubtotal(), haiku: emptySubtotal() }
+  let capBreaches = 0
+  for (const entry of ledger) {
+    const tier = byTier[gaugeFamily(entry.tier)]
+    tier.agents += 1
+    tier.freshInput += entry.fresh_input_tokens
+    tier.cacheRead += entry.cache_read_input_tokens
+    tier.cacheWrite += entry.cache_creation_input_tokens
+    tier.output += entry.output_tokens
+    tier.total += entry.total_tokens
+    if (entry.cap_status === 'SOFT_CAPPED' || entry.cap_status === 'HARD_CAPPED') capBreaches += 1
+  }
+  const tiers = Object.values(byTier)
+  const sum = (pick: (tier: TierSubtotal) => number) => tiers.reduce((total, tier) => total + pick(tier), 0)
+  const freshInput = sum(tier => tier.freshInput)
+  const cacheRead = sum(tier => tier.cacheRead)
+  const cacheWrite = sum(tier => tier.cacheWrite)
+  const output = sum(tier => tier.output)
+  const grandTotal = sum(tier => tier.total)
+  for (const tier of tiers) tier.sharePercent = grandTotal > 0 ? (tier.total / grandTotal) * 100 : 0
+  const inputTotal = freshInput + cacheRead + cacheWrite
+  return {
+    agents: ledger.length,
+    freshInput,
+    cacheRead,
+    cacheWrite,
+    output,
+    grandTotal,
+    cacheHitRatio: inputTotal > 0 ? cacheRead / inputTotal : 0,
+    capBreaches,
+    deterministicSteps: Number.isSafeInteger(deterministicSteps) && deterministicSteps > 0 ? deterministicSteps : 0,
+    byTier,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waves and tasks
+
+export function allTasks(state: Pick<SwarmUiState, 'tasksByWave'>): TaskProgressRecord[] {
+  return Object.keys(state.tasksByWave)
+    .map(Number)
+    .sort((a, b) => a - b)
+    .flatMap(wave => state.tasksByWave[String(wave)] ?? [])
+}
+
+function computeOverall(tasksByWave: Record<string, TaskProgressRecord[]>): SwarmUiState['overallProgress'] {
+  const tasks = allTasks({ tasksByWave })
+  const completedTasks = tasks.filter(task => task.status === 'DONE').length
+  const totalTasks = tasks.length
+  return { completedTasks, totalTasks, percent: totalTasks > 0 ? Math.floor((completedTasks * 100) / totalTasks) : 0 }
+}
+
+function newWave(waveNumber: number): SwarmWaveView {
+  return { waveNumber, phase: 'QUEUED', taskIds: [], reviewCycles: 0, reviewVerdict: null, verifyPassed: null }
+}
+
+/** Adds wave views 1..upTo that are missing, kept in order; a new wave starts expanded. */
+function ensureWaves(state: SwarmUiState, upTo: number): SwarmUiState {
+  const known = new Set(state.waves.map(wave => wave.waveNumber))
+  const added: number[] = []
+  for (let wave = 1; wave <= upTo; wave++) if (!known.has(wave)) added.push(wave)
+  if (added.length === 0) return state
+  return {
+    ...state,
+    waves: [...state.waves, ...added.map(newWave)].sort((a, b) => a.waveNumber - b.waveNumber),
+    expandedWaves: [...new Set([...state.expandedWaves, ...added])].sort((a, b) => a - b),
+  }
+}
+
+function setWavePhase(state: SwarmUiState, waveNumber: number, phase: WavePhase): SwarmUiState {
+  const withWave = ensureWaves(state, waveNumber)
+  const before = withWave.waves.find(wave => wave.waveNumber === waveNumber)
+  const waves = withWave.waves.map(wave => (wave.waveNumber === waveNumber ? { ...wave, phase } : wave))
+  let expandedWaves = withWave.expandedWaves
+  // Collapse on the transition into MERGED only, so a wave the person re-opens stays open.
+  if (phase === 'MERGED' && before?.phase !== 'MERGED' && withWave.overallProgress.totalTasks > AUTO_COLLAPSE_TASK_THRESHOLD) {
+    expandedWaves = expandedWaves.filter(wave => wave !== waveNumber)
+  }
+  return { ...withWave, waves, expandedWaves }
+}
+
+function upsertTask(state: SwarmUiState, incoming: TaskProgressRecord): SwarmUiState {
+  // A snapshot never lowers the peak the task already reached.
+  const known = findTask(state, incoming.task_id)
+  const record =
+    known !== undefined && known.peak_step_context_tokens > incoming.peak_step_context_tokens
+      ? { ...incoming, peak_step_context_tokens: known.peak_step_context_tokens }
+      : incoming
+  const withWave = ensureWaves(state, record.wave)
+  const key = String(record.wave)
+  const tasksByWave: Record<string, TaskProgressRecord[]> = {}
+  for (const [wave, tasks] of Object.entries(withWave.tasksByWave)) {
+    const kept = wave === key ? tasks : tasks.filter(task => task.task_id !== record.task_id)
+    if (kept.length > 0 || wave === key) tasksByWave[wave] = kept
+  }
+  const list = tasksByWave[key] ?? []
+  const at = list.findIndex(task => task.task_id === record.task_id)
+  tasksByWave[key] = at === -1 ? [...list, record] : list.map((task, index) => (index === at ? record : task))
+
+  const waves = withWave.waves.map(wave => {
+    if (wave.waveNumber === record.wave) {
+      return wave.taskIds.includes(record.task_id) ? wave : { ...wave, taskIds: [...wave.taskIds, record.task_id] }
+    }
+    return wave.taskIds.includes(record.task_id) ? { ...wave, taskIds: wave.taskIds.filter(id => id !== record.task_id) } : wave
+  })
+  const activeAgents = withWave.activeAgents.map(agent =>
+    agent.taskId === record.task_id && (agent.role === 'worker' || agent.role === 'fix_worker')
+      ? {
+          ...agent,
+          title: record.title,
+          currentAction: record.current_action === '' ? agent.currentAction : record.current_action,
+          currentFile: record.current_file ?? agent.currentFile,
+          turn: Math.max(agent.turn, record.turn),
+        }
+      : agent,
+  )
+  return { ...withWave, tasksByWave, waves, activeAgents, overallProgress: computeOverall(tasksByWave) }
+}
+
+function applyPlan(state: SwarmUiState, plan: NonNullable<ProgressEvent['plan']>): SwarmUiState {
+  const tasksByWave: Record<string, TaskProgressRecord[]> = {}
+  for (const wave of plan.waves) {
+    tasksByWave[String(wave.wave_number)] = wave.task_ids
+      .map(id => plan.tasks.find(task => task.task_id === id))
+      .filter((task): task is TaskProgressRecord => task !== undefined)
+  }
+  const waves = plan.waves.map(wave => {
+    const known = state.waves.find(view => view.waveNumber === wave.wave_number)
+    return { ...(known ?? newWave(wave.wave_number)), taskIds: [...wave.task_ids] }
+  })
+  return {
+    ...state,
+    stagingBranch: plan.staging_branch,
+    totalWaves: plan.total_waves,
+    waves,
+    tasksByWave,
+    expandedWaves: waves.filter(wave => wave.phase !== 'MERGED').map(wave => wave.waveNumber),
+    overallProgress: computeOverall(tasksByWave),
+  }
+}
+
+function findTask(state: SwarmUiState, taskId: string): TaskProgressRecord | undefined {
+  return allTasks(state).find(task => task.task_id === taskId)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events
+
+function applyAgentUsage(state: SwarmUiState, event: AgentUsageEvent): SwarmUiState {
+  const agentLedger = upsertAgentLedgerUsage(state.agentLedger, event)
+  const entry = agentLedger.find(item => item.agent_run_id === event.agent_run_id)
+  // Refused (contradicting identity) or a stale estimate after the final reconcile: cards untouched.
+  const accepted =
+    entry !== undefined && entry.accounting_source === event.accounting_source && entry.role === event.role && entry.tier === event.tier
+  if (!accepted) return { ...state, agentLedger }
+
+  const others = state.activeAgents.filter(agent => agent.agentRunId !== event.agent_run_id)
+  let activeAgents = others
+  if (event.lifecycle_status === 'ACTIVE') {
+    const previous = state.activeAgents.find(agent => agent.agentRunId === event.agent_run_id)
+    const task = event.task_id !== undefined ? findTask(state, event.task_id) : undefined
+    const taskAction = task?.current_action === '' ? undefined : task?.current_action
+    const card: SwarmActiveAgent = {
+      agentRunId: event.agent_run_id,
+      role: event.role,
+      tier: event.tier,
+      taskId: event.task_id ?? null,
+      title: task?.title ?? event.task_title,
+      currentAction: event.current_action ?? taskAction ?? previous?.currentAction ?? null,
+      currentFile: event.current_file ?? task?.current_file ?? previous?.currentFile ?? null,
+      turn: event.turn,
+      maxTurns: event.max_turns ?? null,
+      gauge: makeGauge(gaugeFamily(event.tier), event.step_context_tokens, { softCap: event.soft_cap, hardCap: event.hard_cap }),
+    }
+    activeAgents =
+      previous === undefined ? [...others, card] : state.activeAgents.map(agent => (agent.agentRunId === card.agentRunId ? card : agent))
+  }
+
+  let next: SwarmUiState = { ...state, agentLedger, activeAgents }
+  const task = event.task_id !== undefined ? findTask(state, event.task_id) : undefined
+  if (task !== undefined && (event.role === 'worker' || event.role === 'fix_worker')) {
+    next = upsertTask(next, {
+      ...task,
+      turn: Math.min(task.max_turns, Math.max(task.turn, event.turn)),
+      step_context_tokens: event.step_context_tokens,
+      peak_step_context_tokens: Math.max(task.peak_step_context_tokens, event.step_context_tokens),
+      ...(event.current_action !== undefined ? { current_action: event.current_action } : {}),
+      ...(event.current_file !== undefined ? { current_file: event.current_file } : {}),
+    })
+  }
+  return next
+}
+
+function applyProgress(state: SwarmUiState, event: ProgressEvent): SwarmUiState {
+  let next = state
+  if (event.plan !== undefined) next = applyPlan(next, event.plan)
+  if (event.wave_number > 0) {
+    next = ensureWaves(next, event.wave_number)
+    next = { ...next, currentWave: event.wave_number, totalWaves: Math.max(next.totalWaves, event.wave_number) }
+  }
+  if (event.task !== undefined) next = upsertTask(next, event.task)
+  if (event.wave_phase !== undefined) next = setWavePhase(next, event.wave_number, event.wave_phase)
+  if (event.anchor_progress !== undefined) next = { ...next, anchorProgress: event.anchor_progress }
+  const reviewCycle = event.review_cycle
+  if (reviewCycle !== undefined) {
+    next = {
+      ...next,
+      reviewCycle: { ...next.reviewCycle, current: reviewCycle },
+      waves: next.waves.map(wave =>
+        wave.waveNumber === event.wave_number ? { ...wave, reviewCycles: Math.max(wave.reviewCycles, reviewCycle) } : wave,
+      ),
+    }
+  }
+  if (event.deterministic_steps !== undefined) {
+    next = { ...next, deterministicSteps: Math.max(next.deterministicSteps, event.deterministic_steps) }
+  }
+
+  if (isSettled(state.phase)) return next
+  const reviewing = event.wave_phase === 'REVIEWING' || event.wave_phase === 'FIXING'
+  const phase: SwarmPhase =
+    event.wave_phase === 'BLOCKED'
+      ? 'BLOCKED'
+      : reviewing || (event.wave_phase === undefined && state.phase === 'REVIEWING')
+        ? 'REVIEWING'
+        : 'RUNNING'
+  return { ...next, phase, attention: phase === 'BLOCKED' ? next.attention : null }
+}
+
+function applyEvent(state: SwarmUiState, event: SwarmEvent): SwarmUiState {
+  // No run produces events before its mission is approved, and another mission's are not ours.
+  if (state.phase === 'MISSION_PROPOSED') return state
+  if (state.missionId !== null && event.mission_id !== state.missionId) return state
+  const base: SwarmUiState = { ...state, missionId: event.mission_id }
+  const settled = isSettled(state.phase)
+
+  switch (event.type) {
+    case 'PROGRESS':
+      return applyProgress(base, event)
+    case 'WAVE_ROLLOVER': {
+      // Agents retire with their wave; their ledger entries stay.
+      const withWaves = ensureWaves(base, event.total_waves)
+      return {
+        ...withWaves,
+        phase: settled ? state.phase : 'WAVE_ROLLOVER',
+        currentWave: event.to_wave,
+        totalWaves: event.total_waves,
+        activeAgents: [],
+        reviewCycle: { ...withWaves.reviewCycle, current: 0 },
+      }
+    }
+    case 'AGENT_USAGE':
+      return applyAgentUsage(base, event)
+    case 'BLOCKED': {
+      const blocker: SwarmBlocker = {
+        code: event.code ?? 'BLOCKED',
+        reason: event.reason,
+        taskId: event.task_id ?? null,
+        logPath: event.log_path ?? null,
+        partialDiffPath: event.partial_diff_path ?? null,
+        boardStatus: event.board_status ?? null,
+      }
+      return settled ? { ...base, blocker } : { ...base, phase: 'BLOCKED', attention: event.reason, blocker, confirmingAbort: false, abortArmedAtMs: null, activeAgents: [] }
+    }
+    case 'NEEDS_USER':
+      return settled ? base : { ...base, phase: 'NEEDS_USER', attention: event.question }
+    case 'DONE':
+      if (state.phase === 'ABORTING' || state.phase === 'ABORTED') return base
+      return {
+        ...base,
+        phase: 'DONE',
+        stagingBranch: event.staging_branch,
+        confirmingAbort: false,
+        attention: null,
+        activeAgents: [],
+        anchorProgress: { ...base.anchorProgress, oc: { done: event.outcomes_proven, total: event.outcomes_total } },
+      }
+  }
+}
+
+const UNFINISHED_TASK_STATUSES: readonly TaskProgressRecord['status'][] = ['QUEUED', 'ACTIVE', 'VERIFYING', 'FIXING']
+
+export function reduceUiState(state: SwarmUiState, action: SwarmUiAction): SwarmUiState {
+  switch (action.type) {
+    case 'SESSION_STARTED':
+      return { ...state, isInteractive: action.isInteractive }
+    case 'SCOUT_STARTED': {
+      if (state.phase === 'SCOUTING') return state
+      // A finished run's view gives way to a new cycle; anything else keeps its run and ledger.
+      const base = state.phase === 'DONE' || state.phase === 'ABORTED' ? freshCycle(state) : state
+      // During a run (or a recovery) the scout shows in the status line only: the phase stays.
+      if (isRunActive(base) || base.phase === 'ORPHAN_RECOVERY' || base.phase === 'BLOCKED' || base.phase === 'NEEDS_USER') return base
+      return { ...base, phase: 'SCOUTING', phaseBeforeScout: base.phase }
+    }
+    case 'SCOUT_FINISHED': {
+      const agentLedger = action.entry === undefined ? state.agentLedger : upsertLedgerEntry(state.agentLedger, action.entry)
+      if (state.phase !== 'SCOUTING') return { ...state, agentLedger }
+      return { ...state, agentLedger, phase: state.phaseBeforeScout ?? 'IDLE', phaseBeforeScout: null }
+    }
+    case 'MISSION_PROPOSED': {
+      if (isRunActive(state)) return state
+      const base = state.phase === 'DONE' || state.phase === 'ABORTED' ? freshCycle(state) : state
+      const fastTrack = action.fastTrack === true
+      return {
+        ...base,
+        phase: 'MISSION_PROPOSED',
+        phaseBeforeScout: null,
+        missionId: action.missionId,
+        pendingApproval: {
+          missionId: action.missionId,
+          anchorHash: action.anchorHash,
+          missionHash: action.missionHash,
+          baseCommit: action.baseCommit,
+          status: fastTrack ? 'APPROVED' : 'PENDING_APPROVAL',
+          proposedTurn: action.proposedTurn,
+          approvedVia: fastTrack ? 'fast_track' : null,
+        },
+        anchorProgress: {
+          oc: { done: 0, total: action.anchorTotals.oc },
+          inv: { done: 0, total: action.anchorTotals.inv },
+          pr: { done: 0, total: action.anchorTotals.pr },
+        },
+        confirmingAbort: false,
+        abortArmedAtMs: null,
+        attention: null,
+        blocker: null,
+      }
+    }
+    case 'USER_MESSAGE': {
+      const next = state.confirmingAbort ? { ...state, confirmingAbort: false, abortArmedAtMs: null } : state
+      const pending = next.pendingApproval
+      // Only a message from a later turn than the proposal's can answer it.
+      if (pending?.status !== 'PENDING_APPROVAL' || action.turn <= pending.proposedTurn) return next
+      return action.verdict === 'APPROVE'
+        ? { ...next, pendingApproval: { ...pending, status: 'APPROVED', approvedVia: 'reply' } }
+        : { ...next, pendingApproval: { ...pending, status: 'STALE_ON_EDIT' } }
+    }
+    case 'APPROVED_BY_COMMAND':
+      if (!canApprove(state, action.missionHash) || state.pendingApproval === null) return state
+      return { ...state, pendingApproval: { ...state.pendingApproval, status: 'APPROVED', approvedVia: 'command' } }
+    case 'PROPOSAL_INVALIDATED': {
+      const pending = state.pendingApproval
+      if (pending === null || pending.status === 'STALE_ON_EDIT') return state
+      return { ...state, pendingApproval: { ...pending, status: 'STALE_ON_EDIT' } }
+    }
+    case 'LAUNCHED':
+      if (!canLaunch(state, action.missionHash)) return state
+      return { ...state, phase: 'STARTING', pendingApproval: null, attention: null, blocker: null, confirmingAbort: false, abortArmedAtMs: null }
+    case 'SUPERVISOR_EXITED': {
+      if (state.phase === 'ABORTING') return reduceUiState(state, { type: 'ABORT_COMPLETED', at: action.at })
+      if (action.terminalSeen || isSettled(state.phase) || state.phase === 'BLOCKED' || state.phase === 'NEEDS_USER') return state
+      const how = action.signal !== null ? `signal ${action.signal}` : `exit code ${action.code ?? '?'}`
+      const reason = `SUPERVISOR_UNEXPECTED_EXIT: the supervisor ended (${how}) before reporting DONE, BLOCKED or NEEDS_USER${action.detail === undefined ? '' : `: ${action.detail}`}`
+      return {
+        ...state,
+        phase: 'BLOCKED',
+        attention: reason,
+        blocker: { code: 'SUPERVISOR_UNEXPECTED_EXIT', reason, taskId: null, logPath: null, partialDiffPath: null, boardStatus: null },
+        activeAgents: [],
+        confirmingAbort: false,
+        abortArmedAtMs: null,
+        agentLedger: abortActiveLedgerEntries(state.agentLedger, action.at),
+      }
+    }
+    case 'PANE_OPEN_RESULT':
+      return { ...state, paneMode: action.isPlaced ? 'OPEN' : 'UNPLACED_FALLBACK' }
+    case 'PANE_CLOSED':
+      return { ...state, paneMode: 'HIDDEN', confirmingAbort: false }
+    case 'TAB_SELECTED':
+      return state.activeTab === action.tab ? state : { ...state, activeTab: action.tab, confirmingAbort: false }
+    case 'WAVE_TOGGLED': {
+      if (!state.waves.some(wave => wave.waveNumber === action.waveNumber)) return state
+      const isOpen = state.expandedWaves.includes(action.waveNumber)
+      const expandedWaves = isOpen
+        ? state.expandedWaves.filter(wave => wave !== action.waveNumber)
+        : [...state.expandedWaves, action.waveNumber].sort((a, b) => a - b)
+      return { ...state, expandedWaves }
+    }
+    case 'SWARM_EVENT':
+      return applyEvent(state, action.event)
+    case 'REVIEW_STARTED':
+      if (isSettled(state.phase)) return state
+      return {
+        ...state,
+        phase: 'REVIEWING',
+        reviewCycle: { current: action.cycle, max: action.maxCycles ?? state.reviewCycle.max },
+      }
+    case 'ABORT_PRESSED': {
+      if (!isAbortable(state)) return state.confirmingAbort ? { ...state, confirmingAbort: false, abortArmedAtMs: null } : state
+      const armedAt = state.abortArmedAtMs
+      const isLive = state.confirmingAbort && armedAt !== null && action.atMs >= armedAt && action.atMs - armedAt <= ABORT_LATCH_MS
+      if (!isLive) return { ...state, confirmingAbort: true, abortArmedAtMs: action.atMs }
+      return { ...state, phase: 'ABORTING', confirmingAbort: false, abortArmedAtMs: null, pendingApproval: null }
+    }
+    case 'ABORT_EXPIRED':
+      return state.confirmingAbort && state.abortArmedAtMs === action.armedAtMs ? { ...state, confirmingAbort: false, abortArmedAtMs: null } : state
+    case 'ABORT_COMMAND':
+      if (!isAbortable(state)) return state
+      return { ...state, phase: 'ABORTING', confirmingAbort: false, abortArmedAtMs: null, pendingApproval: null }
+    case 'ABORT_CANCELLED':
+      return state.confirmingAbort ? { ...state, confirmingAbort: false, abortArmedAtMs: null } : state
+    case 'ABORT_COMPLETED': {
+      const tasksByWave: Record<string, TaskProgressRecord[]> = {}
+      for (const [wave, tasks] of Object.entries(state.tasksByWave)) {
+        tasksByWave[wave] = tasks.map(task =>
+          UNFINISHED_TASK_STATUSES.includes(task.status) ? { ...task, status: 'ABORTED' as const } : task,
+        )
+      }
+      return {
+        ...state,
+        phase: 'ABORTED',
+        confirmingAbort: false,
+        abortArmedAtMs: null,
+        pendingApproval: null,
+        activeAgents: [],
+        agentLedger: abortActiveLedgerEntries(state.agentLedger, action.at),
+        tasksByWave,
+        overallProgress: computeOverall(tasksByWave),
+      }
+    }
+    case 'ORPHAN_DETECTED': {
+      const hydrated = action.board === undefined ? state : hydrateFromBoard(state, action.board)
+      return { ...hydrated, phase: 'ORPHAN_RECOVERY', missionId: action.missionId, attention: action.detail ?? null, activeAgents: [], phaseBeforeScout: null }
+    }
+    case 'RESET':
+      return { ...initialUiState(state.isInteractive), paneMode: state.paneMode }
+  }
+}
+
+/** A new mission cycle: the finished run's view goes, the pane and tab stay. */
+function freshCycle(state: SwarmUiState): SwarmUiState {
+  return { ...initialUiState(state.isInteractive), paneMode: state.paneMode, activeTab: state.activeTab }
+}
+
+/** Appends a ledger row, or replaces the one with the same agent_run_id; never removes any. */
+export function upsertLedgerEntry(ledger: readonly AgentTokenLedgerEntry[], entry: AgentTokenLedgerEntry): AgentTokenLedgerEntry[] {
+  const at = ledger.findIndex(item => item.agent_run_id === entry.agent_run_id)
+  return at === -1 ? [...ledger, entry] : ledger.map((item, index) => (index === at ? entry : item))
+}
+
+/**
+ * The UI state rebuilt from `.swarm/board.json` (session start after a lost supervisor): waves,
+ * tasks, anchor totals and every ledger row the board kept, the UI's own rows (a scout) included.
+ */
+export function hydrateFromBoard(state: SwarmUiState, board: BoardState): SwarmUiState {
+  const tasksByWave: Record<string, TaskProgressRecord[]> = {}
+  for (const wave of board.waves) {
+    tasksByWave[String(wave.wave_number)] = wave.task_ids
+      .map(id => board.tasks[id])
+      .filter((task): task is TaskProgressRecord => task !== undefined)
+  }
+  const waves: SwarmWaveView[] = board.waves.map(wave => ({
+    waveNumber: wave.wave_number,
+    phase: wave.phase,
+    taskIds: [...wave.task_ids],
+    reviewCycles: wave.review_cycles,
+    reviewVerdict: wave.review_verdict ?? null,
+    verifyPassed: wave.verify_passed ?? null,
+  }))
+  let agentLedger = [...board.agent_ledger]
+  for (const entry of state.agentLedger) if (!agentLedger.some(item => item.agent_run_id === entry.agent_run_id)) agentLedger = [...agentLedger, entry]
+  const anchor = board.outcome_anchor
+  return {
+    ...state,
+    missionId: board.mission.mission_id,
+    stagingBranch: board.staging_branch,
+    currentWave: board.wave_number,
+    totalWaves: board.total_waves,
+    waves,
+    tasksByWave,
+    expandedWaves: waves.filter(wave => wave.phase !== 'MERGED').map(wave => wave.waveNumber),
+    overallProgress: computeOverall(tasksByWave),
+    agentLedger,
+    deterministicSteps: Math.max(state.deterministicSteps, board.deterministic_zero_token_steps),
+    anchorProgress: {
+      oc: { done: state.anchorProgress.oc.done, total: anchor.must_be_true.length },
+      inv: { done: state.anchorProgress.inv.done, total: anchor.must_not_break.length },
+      pr: { done: state.anchorProgress.pr.done, total: anchor.proof_contract.length },
+    },
+    pendingApproval: null,
+    confirmingAbort: false,
+    abortArmedAtMs: null,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Formatting and selectors
+
+/** `950`, `314.2k`, `1.25M`. Never NaN: anything non-finite or negative reads `?`. */
+export function formatTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 0) return '?'
+  if (tokens < 1000) return String(Math.round(tokens))
+  if (tokens < 999_950) return `${(tokens / 1000).toFixed(1)}k`
+  return `${(tokens / 1_000_000).toFixed(2)}M`
+}
+
+/** `1,234,567`: locale-independent, so reports are deterministic. */
+export function groupDigits(value: number): string {
+  if (!Number.isFinite(value)) return '?'
+  const sign = value < 0 ? '-' : ''
+  return sign + String(Math.round(Math.abs(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+export function formatPercent(value: number, digits = 1): string {
+  return `${Number.isFinite(value) ? value.toFixed(digits) : (0).toFixed(digits)}%`
+}
+
+/** A fixed-width bar of `width` cells filled up to tokens / hardCap. */
+export function formatGaugeBar(gauge: Pick<SwarmContextGauge, 'stepContextTokens' | 'hardCap'>, width: number): string {
+  const cells = Math.max(1, Math.floor(width))
+  const ratio = gauge.hardCap > 0 ? Math.min(1, Math.max(0, gauge.stepContextTokens / gauge.hardCap)) : 1
+  const filled = Math.round(ratio * cells)
+  return '#'.repeat(filled) + '-'.repeat(cells - filled)
+}
+
+const WAVE_PHASE_LABELS: Readonly<Record<WavePhase, string>> = {
+  QUEUED: 'Queued',
+  CODING: 'Coding',
+  VERIFYING: 'Verify',
+  REVIEWING: 'Opus Review',
+  FIXING: 'Fixing',
+  MERGING: 'Merge & Proofs',
+  MERGED: 'Merged',
+  BLOCKED: 'Blocked',
+}
+
+export function wavePhaseLabel(phase: WavePhase): string {
+  return WAVE_PHASE_LABELS[phase]
+}
+
+/** The 4-step stepper: 1 Coding, 2 Verify, 3 Opus Review, 4 Merge & Proofs. */
+export const WAVE_STEPS = ['Coding', 'Verify', 'Opus Review', 'Merge & Proofs'] as const
+
+/**
+ * The step a wave is on (1..4), 0 before it starts (or while blocked) and 5 once merged. The
+ * silent fix loop runs inside step 3: its fixes are re-reviewed before the wave can merge.
+ */
+export function waveStepIndex(phase: WavePhase): number {
+  switch (phase) {
+    case 'QUEUED':
+    case 'BLOCKED':
+      return 0
+    case 'CODING':
+      return 1
+    case 'VERIFYING':
+      return 2
+    case 'REVIEWING':
+    case 'FIXING':
+      return 3
+    case 'MERGING':
+      return 4
+    case 'MERGED':
+      return 5
+  }
+}
+
+export function currentWaveView(state: SwarmUiState): SwarmWaveView | undefined {
+  return state.waves.find(wave => wave.waveNumber === state.currentWave)
+}
+
+const STATUS_LINE_MAX = 120
+const RUN_HINTS = ' · /swarm-status · /swarm-tokens'
+const RESULT_HINTS = ' · /swarm-tokens'
+
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`
+}
+
+function progressSegment(state: SwarmUiState): string {
+  const { completedTasks, totalTasks, percent } = state.overallProgress
+  return `${percent}% (${completedTasks}/${totalTasks} tasks)`
+}
+
+function waveSegment(state: SwarmUiState): string | undefined {
+  if (state.currentWave < 1) return undefined
+  const wave = currentWaveView(state)
+  const total = Math.max(state.totalWaves, state.currentWave)
+  return `W${state.currentWave}/${total}${wave !== undefined ? ` ${wavePhaseLabel(wave.phase)}` : ''}`
+}
+
+/**
+ * The plugin's one status-line text: `undefined` while IDLE (no noise in normal chat), otherwise
+ * one line of at most 120 characters, e.g.
+ * `cswarm · 60% (3/5 tasks) · W2/3 Coding · 314.2k tok · /swarm-status · /swarm-tokens`.
+ */
+export function formatStatusLine(state: SwarmUiState): string | undefined {
+  if (state.phase === 'IDLE') return undefined
+
+  const tokens = `${formatTokens(computeRunTokenSummary(state.agentLedger, state.deterministicSteps).grandTotal)} tok`
+  const approval = state.pendingApproval
+  let parts: string[]
+  let hints = RUN_HINTS
+
+  if (state.confirmingAbort) {
+    parts = ['cswarm', 'press Abort again to stop the swarm']
+  } else if (approval?.status === 'STALE_ON_EDIT') {
+    parts = ['cswarm', `proposal ${approval.missionId} is stale after your edit, re-propose before /approve`]
+    hints = ''
+  } else if (approval?.status === 'PENDING_APPROVAL') {
+    parts = ['cswarm', `awaiting /approve [${approval.missionId}]`, 'reply to modify']
+    hints = ''
+  } else if (approval?.status === 'APPROVED') {
+    parts = ['cswarm', `mission ${approval.missionId} approved, launching`]
+    hints = ''
+  } else {
+    switch (state.phase) {
+      case 'SCOUTING':
+        parts = ['cswarm', 'scouting', tokens]
+        hints = ''
+        break
+      case 'MISSION_PROPOSED':
+        parts = ['cswarm', 'mission proposed']
+        hints = ''
+        break
+      case 'STARTING':
+      case 'RUNNING':
+      case 'REVIEWING':
+      case 'WAVE_ROLLOVER': {
+        const wave = waveSegment(state)
+        parts = ['cswarm', progressSegment(state), ...(wave !== undefined ? [wave] : []), tokens]
+        if (state.phase === 'STARTING') parts.splice(1, 0, 'starting')
+        if (state.phase === 'WAVE_ROLLOVER') parts.splice(1, 0, 'rollover')
+        break
+      }
+      case 'BLOCKED':
+        parts = ['cswarm', `BLOCKED: ${state.attention ?? 'see /swarm-status'}`, tokens]
+        break
+      case 'NEEDS_USER':
+        parts = ['cswarm', `needs you: ${state.attention ?? 'see /swarm-status'}`, tokens]
+        break
+      case 'ABORTING':
+        parts = ['cswarm', 'aborting', tokens]
+        break
+      case 'ABORTED':
+        parts = ['cswarm', 'aborted', progressSegment(state), tokens]
+        hints = RESULT_HINTS
+        break
+      case 'DONE':
+        parts = ['cswarm', 'done', `${state.anchorProgress.oc.done}/${state.anchorProgress.oc.total} outcomes proven`, tokens]
+        hints = RESULT_HINTS
+        break
+      case 'ORPHAN_RECOVERY':
+        parts = ['cswarm', 'found an orphaned run']
+        hints = ' · /swarm-status'
+        break
+    }
+  }
+  return clip(parts.join(' · '), STATUS_LINE_MAX - hints.length) + hints
+}
+
+// ---------------------------------------------------------------------------------------------
+// The token ledger table (/swarm-tokens, the TOKENS tab, the final summary)
+
+export const LEDGER_COLUMNS = [
+  'Agent',
+  'Tier',
+  'Task/Role',
+  'Turns',
+  'Peak Ctx/Cap',
+  'Fresh In',
+  'Cache Rd',
+  'Cache Wr',
+  'Out',
+  'Total',
+] as const
+
+/** Columns that hold numbers, right-aligned. */
+const NUMERIC_COLUMNS = new Set<number>([3, 5, 6, 7, 8, 9])
+const TASK_ROLE_MAX = 36
+
+const TIER_LABELS: Readonly<Record<LedgerTier, string>> = {
+  scout: 'scout',
+  haiku: 'haiku',
+  sonnet: 'sonnet',
+  opus_orchestrator: 'opus-orch',
+  opus_reviewer: 'opus-review',
+}
+
+/** One row of cells per ledger entry, in ledger order. */
+export function ledgerTableRows(ledger: readonly AgentTokenLedgerEntry[]): string[][] {
+  return ledger.map(entry => {
+    const subject = entry.task_id !== undefined ? `${entry.task_id} ${entry.task_title}` : `${entry.role}: ${entry.task_title}`
+    const turns = entry.max_turns !== undefined ? `${entry.turns_completed}/${entry.max_turns}` : String(entry.turns_completed)
+    const peak = `${formatTokens(entry.peak_step_context_tokens)}/${formatTokens(entry.hard_cap)}${entry.cap_status === 'OK' ? '' : ` ${entry.cap_status}`}`
+    return [
+      entry.agent_run_id,
+      TIER_LABELS[entry.tier],
+      clip(subject, TASK_ROLE_MAX),
+      turns,
+      peak,
+      groupDigits(entry.fresh_input_tokens),
+      groupDigits(entry.cache_read_input_tokens),
+      groupDigits(entry.cache_creation_input_tokens),
+      groupDigits(entry.output_tokens),
+      groupDigits(entry.total_tokens),
+    ]
+  })
+}
+
+/** Pads every cell to its column's width (numbers right, text left). */
+export function alignColumns(rows: readonly (readonly string[])[]): string[][] {
+  const widths: number[] = []
+  for (const row of rows) row.forEach((cell, index) => (widths[index] = Math.max(widths[index] ?? 0, cell.length)))
+  return rows.map(row =>
+    row.map((cell, index) => (NUMERIC_COLUMNS.has(index) ? cell.padStart(widths[index] ?? 0) : cell.padEnd(widths[index] ?? 0))),
+  )
+}
+
+export function formatTierSubtotals(summary: RunTokenSummary): string {
+  const tiers: [string, TierSubtotal][] = [
+    ['Opus', summary.byTier.opus],
+    ['Sonnet', summary.byTier.sonnet],
+    ['Haiku', summary.byTier.haiku],
+  ]
+  return tiers
+    .map(([name, tier]) => `${name} ${tier.agents} agent${tier.agents === 1 ? '' : 's'} · ${formatTokens(tier.total)} (${formatPercent(tier.sharePercent)})`)
+    .join(' | ')
+}
+
+export function formatRunTotals(summary: RunTokenSummary): string {
+  return [
+    `${formatTokens(summary.grandTotal)} tok`,
+    `fresh in ${formatTokens(summary.freshInput)}`,
+    `cache read ${formatTokens(summary.cacheRead)} (hit ${formatPercent(summary.cacheHitRatio * 100)})`,
+    `cache write ${formatTokens(summary.cacheWrite)}`,
+    `output ${formatTokens(summary.output)}`,
+    `cap breaches ${summary.capBreaches}`,
+    `zero-token steps ${summary.deterministicSteps}`,
+  ].join(' · ')
+}
+
+/**
+ * A deterministic Markdown report of the whole ledger, aligned so it also reads as plain text:
+ * for `/swarm-tokens` (no model call) and the final DONE / BLOCKED summary.
+ */
+export function formatTokenLedgerReport(state: SwarmUiState): string {
+  const summary = computeRunTokenSummary(state.agentLedger, state.deterministicSteps)
+  const lines = [`## cswarm token ledger · ${state.missionId ?? 'no mission'} · ${state.phase}`, '']
+  if (state.agentLedger.length === 0) {
+    lines.push('No agent has run yet.')
+  } else {
+    const aligned = alignColumns([[...LEDGER_COLUMNS], ...ledgerTableRows(state.agentLedger)])
+    const widths = (aligned[0] ?? []).map(cell => cell.length)
+    const rule = widths.map((width, index) =>
+      NUMERIC_COLUMNS.has(index) ? `${'-'.repeat(Math.max(2, width - 1))}:` : '-'.repeat(Math.max(3, width)),
+    )
+    const row = (cells: readonly string[]) => `| ${cells.join(' | ')} |`
+    lines.push(row(aligned[0] ?? []), row(rule), ...aligned.slice(1).map(row))
+  }
+  const sources = { RECONCILED_MODEL_USAGE: 0, LIVE_STREAM_ESTIMATE: 0, PARTIAL_ON_ABORT: 0 }
+  for (const entry of state.agentLedger) sources[entry.accounting_source] += 1
+  lines.push(
+    '',
+    `Tier subtotals: ${formatTierSubtotals(summary)}`,
+    `Whole run: ${formatRunTotals(summary)}`,
+    `Accounting: ${sources.RECONCILED_MODEL_USAGE} reconciled · ${sources.LIVE_STREAM_ESTIMATE} live estimate · ${sources.PARTIAL_ON_ABORT} partial on abort`,
+  )
+  return lines.join('\n')
+}
+
+const WAKING_EVENTS: readonly SwarmEventType[] = ['BLOCKED', 'NEEDS_USER', 'DONE']
+
+/** Only events the person must act on, or the final result, start a Main Chat turn. */
+export function shouldWakeMainChat(event: Pick<SwarmEvent, 'type'>): boolean {
+  return WAKING_EVENTS.includes(event.type)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Texts the Mod shell shows or hands Main Chat (all deterministic, no model)
+
+/** The status line while the read-only scout runs. */
+export const SCOUTING_STATUS = 'cswarm · scouting repo (Haiku 5.5 · <=40k cap)'
+
+export type ProposalFacts = {
+  mission_hash: string
+  anchor_hash: string
+  base_branch: string
+  base_commit: string
+}
+
+const bulletList = (items: readonly string[]): string[] => (items.length === 0 ? ['- none'] : items.map(item => `- ${item}`))
+
+/**
+ * The Mission & Outcome Brief propose_mission answers with: the anchor (OC-*, INV-*, PR-*),
+ * scope, non-goals, constraints, and how to approve. `approved` marks a `/swarm` fast track.
+ */
+export function formatMissionBrief(mission: MissionPacket, facts: ProposalFacts, approved = false): string {
+  const anchor = mission.outcome_anchor
+  const lines = [
+    `## Mission & Outcome Brief · \`${mission.mission_id}\``,
+    '',
+    `**Goal:** ${mission.goal}`,
+    `**Final outcome:** ${anchor.final_outcome_summary}`,
+    '',
+    '**Must be true**',
+    ...anchor.must_be_true.map(item => `- ${item.id}: ${item.assertion}`),
+    '',
+    '**Must not break**',
+    ...anchor.must_not_break.map(item => `- ${item.id}: ${item.invariant}`),
+    '',
+    '**Proof contract**',
+    ...anchor.proof_contract.map(item => `- ${item.id} (${item.type}): ${item.cmd.trim() === '' ? '(manual)' : `\`${item.cmd}\``} -> ${item.expected}`),
+    '',
+    `**Scope:** ${mission.scope.map(path => `\`${path}\``).join(', ')}`,
+    '**Non-goals**',
+    ...bulletList(mission.non_goals),
+    '**Constraints**',
+    ...bulletList(mission.constraints),
+    '',
+    `Base \`${facts.base_branch}\` @ \`${facts.base_commit.slice(0, 12)}\` · mission hash \`${facts.mission_hash.slice(0, 12)}\` · anchor \`${facts.anchor_hash.slice(0, 12)}\``,
+    '',
+  ]
+  if (approved) {
+    lines.push(`**Fast track (/swarm):** approved as proposed. Call \`mcp__cswarm-mod__dispatch_swarm\` with mission_hash \`${facts.mission_hash}\` now.`)
+  } else {
+    lines.push(
+      '**Next:** STOP here. The user approves with `/approve` (or an unambiguous reply such as "approve"); any other reply makes this proposal stale.',
+      `Only after that approval, call \`mcp__cswarm-mod__dispatch_swarm\` with mission_hash \`${facts.mission_hash}\`.`,
+    )
+  }
+  return lines.join('\n')
+}
+
+/** `/swarm-status` as text (headless, an unplaced pane, idle or an orphaned run): no model call. */
+export function formatProgressSnapshot(state: SwarmUiState): string {
+  if (state.phase === 'IDLE' && state.pendingApproval === null) return 'cswarm · idle: no swarm is running. `/swarm <goal>` starts one.'
+  const { completedTasks, totalTasks, percent } = state.overallProgress
+  const { oc, inv, pr } = state.anchorProgress
+  const lines = [
+    `## cswarm · ${state.missionId ?? 'no mission'} · ${state.phase}`,
+    `Progress ${percent}% (${completedTasks}/${totalTasks} tasks)${state.currentWave > 0 ? ` · wave ${state.currentWave}/${Math.max(state.totalWaves, state.currentWave)}` : ''}${state.stagingBranch === null ? '' : ` · branch ${state.stagingBranch}`}`,
+    `Anchors: OC ${oc.done}/${oc.total} · INV ${inv.done}/${inv.total} · PR ${pr.done}/${pr.total} · review ${state.reviewCycle.current}/${state.reviewCycle.max}`,
+  ]
+  if (state.pendingApproval !== null) lines.push(`Proposal ${state.pendingApproval.missionId}: ${state.pendingApproval.status}`)
+  if (state.attention !== null) lines.push(`Attention: ${state.attention}`)
+  if (state.phase === 'ORPHAN_RECOVERY') lines.push('This run has no live supervisor in this session. `/swarm-abort` cleans it up (worktrees saved as partial diffs).')
+  for (const wave of state.waves) {
+    const tasks = state.tasksByWave[String(wave.waveNumber)] ?? []
+    lines.push(`- Wave ${wave.waveNumber} · ${wavePhaseLabel(wave.phase)} · ${tasks.filter(task => task.status === 'DONE').length}/${tasks.length}`)
+    for (const task of tasks) lines.push(`  - ${task.task_id} ${task.title} · ${task.tier} · ${task.status}`)
+  }
+  for (const agent of state.activeAgents) {
+    lines.push(`- Active ${agent.agentRunId} (${agent.tier}): ${agent.currentAction ?? 'working'} · ${formatTokens(agent.gauge.stepContextTokens)}/${formatTokens(agent.gauge.hardCap)} ${agent.gauge.zone}`)
+  }
+  lines.push('', `Whole run: ${formatRunTotals(computeRunTokenSummary(state.agentLedger, state.deterministicSteps))}`)
+  return lines.join('\n')
+}
+
+/** The first line of every wake-up prompt; the nonce lets the prompt.submit hook recognize it. */
+export function wakeMarker(nonce: string): string {
+  return `[cswarm wake-up ${nonce}]`
+}
+
+/**
+ * The one Main Chat prompt a finished, blocked or waiting run sends: what happened, the Outcome
+ * & Proof Audit Matrix, any blocker with its log and partial diff, and the whole-run token ledger.
+ */
+export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BLOCKED' | 'NEEDS_USER' }> | { type: 'SUPERVISOR_UNEXPECTED_EXIT'; reason: string }, state: SwarmUiState, nonce: string): string {
+  const mission = state.missionId ?? 'mission'
+  const { oc, inv, pr } = state.anchorProgress
+  const lines = [wakeMarker(nonce)]
+  switch (event.type) {
+    case 'DONE': {
+      const summary = event.summary.split('\n## cswarm token ledger')[0] ?? event.summary
+      lines.push(
+        `cswarm supervisor: mission ${mission} is DONE on ${event.staging_branch} (${event.outcomes_proven}/${event.outcomes_total} outcomes proven, ${event.commits.length} commit(s)).`,
+        '',
+        summary.replace('## Outcome matrix', '## Outcome & Proof Audit Matrix').trim(),
+      )
+      break
+    }
+    case 'NEEDS_USER':
+      lines.push(`cswarm supervisor: mission ${mission} NEEDS the user.`, '', `Question: ${event.question}`, '', '## Outcome & Proof Audit Matrix', `OC ${oc.done}/${oc.total} · INV ${inv.done}/${inv.total} · PR ${pr.done}/${pr.total}`)
+      break
+    case 'BLOCKED':
+    case 'SUPERVISOR_UNEXPECTED_EXIT': {
+      const blocker = state.blocker
+      lines.push(`cswarm supervisor: mission ${mission} is BLOCKED.`, '', `Reason: ${event.reason}`)
+      if (blocker !== null) {
+        lines.push(`Code: ${blocker.code}${blocker.boardStatus === null ? '' : ` · board ${blocker.boardStatus}`}`)
+        if (blocker.taskId !== null) lines.push(`Task: ${blocker.taskId}`)
+        if (blocker.logPath !== null) lines.push(`Log: ${blocker.logPath}`)
+        if (blocker.partialDiffPath !== null) lines.push(`Partial diff: ${blocker.partialDiffPath}`)
+      }
+      lines.push('', '## Outcome & Proof Audit Matrix', `OC ${oc.done}/${oc.total} · INV ${inv.done}/${inv.total} · PR ${pr.done}/${pr.total}`)
+      break
+    }
+  }
+  lines.push(
+    '',
+    formatTokenLedgerReport(state),
+    '',
+    'Report this to the user concisely. Do not call dispatch_swarm again unless the user approves a new proposal.',
+  )
+  return lines.join('\n')
+}
+
+/** Well under 90 tokens: the turn's routing hint for Main Chat, by what the Mod knows now. */
+export const ROUTING_HINT_MAX_TOKENS = 90
+
+export function formatRoutingHint(state: SwarmUiState): string {
+  const pending = state.pendingApproval
+  let hint: string
+  if (pending?.status === 'APPROVED') {
+    hint = `cswarm: the user approved mission ${pending.missionId}. Call mcp__cswarm-mod__dispatch_swarm with mission_hash "${pending.missionHash}" now.`
+  } else if (pending?.status === 'STALE_ON_EDIT') {
+    hint = `cswarm: proposal ${pending.missionId} is stale after the user's edit. Apply the edit, then call propose_mission again; never dispatch it.`
+  } else if (pending?.status === 'PENDING_APPROVAL') {
+    hint = `cswarm: proposal ${pending.missionId} awaits /approve. Answer questions; do not dispatch.`
+  } else if (isRunActive(state)) {
+    hint = `cswarm: swarm ${state.missionId ?? ''} is running; do not propose or dispatch. /swarm-status shows progress.`
+  } else {
+    hint = 'cswarm: triage with the intent-triage skill. Repo facts: mcp__cswarm-mod__scout_repo. Changes: propose_mission, wait for approval, then dispatch_swarm.'
+  }
+  return estimateTokens(hint) < ROUTING_HINT_MAX_TOKENS ? hint : hint.slice(0, ROUTING_HINT_MAX_TOKENS * 3)
+}
+
+/** The execution plan as the plan-ready event carries it (when `.swarm/execution-plan.md` cannot be read). */
+export function formatPlanSummary(plan: NonNullable<ProgressEvent['plan']>, missionId: string | null): string {
+  const tasks = new Map(plan.tasks.map(task => [task.task_id, task]))
+  const lines = [`## cswarm execution plan · ${missionId ?? 'mission'} · ${plan.total_waves} wave(s) on ${plan.staging_branch}`]
+  for (const wave of plan.waves) {
+    lines.push(`- Wave ${wave.wave_number}`)
+    for (const id of wave.task_ids) {
+      const task = tasks.get(id)
+      lines.push(task === undefined ? `  - ${id}` : `  - ${id} ${task.title} · ${task.tier} · ~${formatTokens(task.measured_initial_tokens)} start`)
+    }
+  }
+  return lines.join('\n')
+}

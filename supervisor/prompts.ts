@@ -1,0 +1,456 @@
+// Cache-optimized, zero-prose prompt builders for the four agent roles.
+//
+// Every system prompt is a byte-identical constant per tier: tier rules and the output schema only;
+// no timestamp, mission id, task id or file content. Sibling calls of one tier therefore share an
+// exact prompt-cache prefix. The user message puts what is static for the whole mission first
+// (mission context, the verbatim outcome anchor) and what is specific to this call last (the task
+// and its pre-injected slices, the board checkpoint, the wave diff).
+import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import { compareCodeUnits, extractBudgetManifestPayload, stripLineRange } from '../shared/schemas'
+import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPacket, WorkerTier } from '../shared/schemas'
+import { truncateDeterministic } from './circuit-breaker'
+import type { BreakerTier } from './circuit-breaker'
+import { decodeText, sliceLines } from './measure-task'
+import { GitObjectReader } from './repo-reader'
+import { PINNED_TIERS } from './spawn-gate'
+import type { Effort } from './spawn-gate'
+import { CswarmError } from './support'
+import { CSWARM_TOOL_PREFIX, MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS, TIER_SYSTEM_PROMPTS, fileFooter, fileHeader, taskFraming } from './tier-prompts'
+import type { FileMode } from './tier-prompts'
+
+export type AgentRole = 'opus_orchestrator' | 'haiku_grunt' | 'sonnet_coder' | 'opus_reviewer'
+
+export const ROLE_TIER: Readonly<Record<AgentRole, BreakerTier>> = {
+  opus_orchestrator: 'opus_orchestrator',
+  haiku_grunt: 'haiku',
+  sonnet_coder: 'sonnet',
+  opus_reviewer: 'opus_reviewer',
+}
+
+/** Model and effort each role runs at; the budget policy must agree. */
+export const PINNED_ROLES: Readonly<Record<AgentRole, { model: string; effort: Effort }>> = {
+  opus_orchestrator: { model: 'claude-opus-5-5', effort: 'medium' },
+  haiku_grunt: PINNED_TIERS.haiku,
+  sonnet_coder: PINNED_TIERS.sonnet,
+  opus_reviewer: { model: 'claude-opus-5-5', effort: 'high' },
+}
+
+export type BuiltPrompt = {
+  role: AgentRole
+  tier: BreakerTier
+  model: string
+  effort: Effort
+  /** Static per tier: identical bytes for every call of the tier. */
+  systemPrompt: string
+  /** Static mission context first, call-specific content last. */
+  userMessage: string
+}
+
+/** Refuses a policy that pins a role to another model or effort than this module sends. */
+export function assertRolePins(policy: BudgetPolicy): void {
+  const checks: [AgentRole, { model: string; thinking: string }][] = [
+    ['opus_orchestrator', policy.opus_orchestrator],
+    ['haiku_grunt', policy.haiku],
+    ['sonnet_coder', policy.sonnet],
+    ['opus_reviewer', policy.opus_reviewer],
+  ]
+  for (const [role, tier] of checks) {
+    const pin = PINNED_ROLES[role]
+    if (tier.model !== pin.model || tier.thinking !== pin.effort) {
+      throw new CswarmError('POLICY_PIN_VIOLATION', `budget-policy.json pins ${role} to ${tier.model}/${tier.thinking}; it must be ${pin.model}/${pin.effort}`)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Static system prompts
+
+export const ORCHESTRATOR_SYSTEM_PROMPT = [
+  'You are the cswarm planning orchestrator (claude-opus-5-5). You turn one approved mission into budget-admitted worker tasks packed into conflict-free waves.',
+  'You never edit repository files. Your tools:',
+  `- ${CSWARM_TOOL_PREFIX}read_slice, ${CSWARM_TOOL_PREFIX}grep_repo, ${CSWARM_TOOL_PREFIX}list_files: read the repository at the staging commit.`,
+  `- ${CSWARM_TOOL_PREFIX}measure_task(candidate): measures a candidate's exact turn-1 context and answers ADMIT with a receipt_hash, or MUST_SPLIT with over_by and a largest-first breakdown.`,
+  `- ${CSWARM_TOOL_PREFIX}plan_waves(tasks): checks receipts, 100% OC-*/PR-* coverage and the dependency graph, packs the waves and writes the board. Answers ok or the issues to fix.`,
+  'Task budgeting rules:',
+  '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
+  '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations" and "exclusive_resources". task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
+  '3. Tiers: haiku is read-only (edit_targets must be [], verify_cmd may be ""); sonnet edits and needs a verify_cmd. Paths are repo-relative; ":start-end" ranges only on read_only_refs.',
+  '4. On MUST_SPLIT shrink by over_by, largest piece first: narrow whole-file refs to ":start-end" slices; scope the contract to one symbol; or split into sequential subtasks, where a later task lists a file an earlier one creates in upstream_creations and the creator in depends_on.',
+  '5. For each unlisted_imports entry, add the slice the worker needs to read_only_refs and re-measure, or say in the contract why it is not needed.',
+  'Board orchestration rules:',
+  '6. Never order waves by hand: call plan_waves with every admitted task. It refuses missing or stale receipts, uncovered OC-*/PR-* ids, unknown dependencies, cycles and unproduced upstream creations: fix every issue and call it again until it answers ok.',
+  '7. Every OC-* must be satisfied by a task and every PR-* produced by a task. Two tasks share a wave only if neither edits what the other edits or reads; at most 3 per wave.',
+  '8. If a tool answers SOFT_CAP_REACHED, stop and output a CHECKPOINT packet; a fresh orchestrator continues from it.',
+  'Output: exactly one JSON object, no prose, no Markdown, no code fence:',
+  '- planned: {"status":"PLANNED","total_waves":<n>,"task_ids":["..."]}',
+  '- blocked: {"status":"BLOCKED","reason":"<one sentence>"}',
+  '- checkpoint: {"status":"CHECKPOINT","decisions":["<short decision>"],"next":"<what is left>"}',
+].join('\n')
+
+export const REVIEWER_SYSTEM_PROMPT = [
+  'You are the cswarm wave reviewer (claude-opus-5-5, effort high). You start with no history and judge ONE wave of merged work against the mission\'s outcome anchor.',
+  'Review in this order:',
+  '1. Correctness: the diff does what each task\'s contract says, with no regressions, broken edge cases or dead code.',
+  '2. Scope & design: only the wave\'s edit targets changed, in the style of the surrounding code, with no unrelated changes.',
+  '3. Tests: changed behavior is covered and the proofs exercise it.',
+  '4. Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.',
+  '5. Outcome audit: for every required id give PASS only with concrete evidence from the diff or a proof log; FAIL when it is violated; UNPROVEN when it cannot be shown from what you were given.',
+  'The supervisor re-checks you mechanically: a proof whose command exited non-zero is FAIL whatever you write, a manual check is UNPROVEN, and a missing required id fails the wave.',
+  `When the diff is marked truncated you may read the staging tree with ${CSWARM_TOOL_PREFIX}read_staging_slice; you have no other tool.`,
+  'For each FAIL add one fix naming the file to change and the exact change required; fixes run as new worker tasks, one per file.',
+  'Output: exactly one JSON object, no prose, no Markdown, no code fence:',
+  '{"verdict":"PASS|FAIL","outcome_matrix":[{"id":"OC-..","status":"PASS|FAIL|UNPROVEN","evidence":"<short>"}],"invariant_matrix":[{"id":"INV-..","status":"...","evidence":"..."}],"proof_matrix":[{"id":"PR-..","status":"...","evidence":"..."}],"fixes":[{"outcome_id":"<OC/INV/PR id>","file":"<repo path>","line":<int, optional>,"issue":"<what is wrong>","required_fix":"<exact change>"}],"summary":"<one or two sentences>"}',
+  'verdict FAIL requires at least one fix.',
+].join('\n')
+
+/** The system prompt of a role: a constant, never built from call data. */
+export function systemPromptOf(role: AgentRole): string {
+  switch (role) {
+    case 'opus_orchestrator':
+      return ORCHESTRATOR_SYSTEM_PROMPT
+    case 'opus_reviewer':
+      return REVIEWER_SYSTEM_PROMPT
+    case 'haiku_grunt':
+      return TIER_SYSTEM_PROMPTS.haiku
+    case 'sonnet_coder':
+      return TIER_SYSTEM_PROMPTS.sonnet
+  }
+}
+
+function built(role: AgentRole, userMessage: string): BuiltPrompt {
+  const pin = PINNED_ROLES[role]
+  return { role, tier: ROLE_TIER[role], model: pin.model, effort: pin.effort, systemPrompt: systemPromptOf(role), userMessage }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Static mission context
+
+export type MissionContext = Pick<MissionPacket, 'mission_id' | 'goal' | 'scope' | 'non_goals' | 'constraints' | 'acceptance'> & { merge_cmd?: string }
+
+/** Bounded so the unmeasured mission header never eats into a worker's dynamic reserve. */
+export { MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS } from './tier-prompts'
+
+function bullets(items: readonly string[]): string {
+  return items.length === 0 ? '- none' : items.map(item => `- ${item.replace(/\s+/g, ' ').trim()}`).join('\n')
+}
+
+/** Identical for every worker of the mission: goal, constraints, non-goals, scope. */
+export function workerMissionHeader(mission: MissionContext): string {
+  const body = [
+    `GOAL: ${mission.goal.replace(/\s+/g, ' ').trim()}`,
+    'CONSTRAINTS:',
+    bullets(mission.constraints),
+    'NON_GOALS:',
+    bullets(mission.non_goals),
+    `SCOPE: ${mission.scope.join(', ')}`,
+  ].join('\n')
+  return `<cswarm-mission id="${mission.mission_id}">\n${truncateDeterministic(body, MISSION_CONTEXT_MAX_CHARS)}\n</cswarm-mission>\n`
+}
+
+function missionJson(mission: MissionContext): string {
+  return canonicalJson({
+    mission_id: mission.mission_id,
+    goal: mission.goal,
+    scope: mission.scope,
+    non_goals: mission.non_goals,
+    constraints: mission.constraints,
+    acceptance: mission.acceptance,
+    ...(mission.merge_cmd === undefined ? {} : { merge_cmd: mission.merge_cmd }),
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pre-injected slices (read at the staging commit, exactly as measure-task measured them)
+
+export type InjectedFile = { spec: string; path: string; mode: FileMode; lines?: { start: number; end: number }; content: string }
+
+/**
+ * The task's edit targets (whole; `create` when missing) and read-only refs (whole or `:start-end`),
+ * read from the git objects of `commit`, in measure-task's order, a ref overlapping an edit target
+ * skipped. Throws MISSING_READ_ONLY_REF when a ref is still missing at `commit`.
+ */
+export function loadInjectedFiles(repoRoot: string, commit: string, task: Pick<TaskPacket, 'edit_targets' | 'read_only_refs'>): InjectedFile[] {
+  const reader = new GitObjectReader(repoRoot, commit)
+  const files: InjectedFile[] = []
+  const edits = new Set(task.edit_targets)
+  for (const path of [...task.edit_targets].sort(compareCodeUnits)) {
+    const kind = reader.inspect(path)
+    if (kind === 'directory') throw new CswarmError('IS_DIRECTORY', `edit target ${path} is a directory`)
+    if (kind === 'missing') {
+      files.push({ spec: path, path, mode: 'create', content: '' })
+      continue
+    }
+    files.push({ spec: path, path, mode: 'edit', content: decodeText(path, reader.read(path)) })
+  }
+  for (const spec of [...task.read_only_refs].sort(compareCodeUnits)) {
+    const parsed = normalizeRepoPath(spec, { allowLineRange: true, allowGlobs: false })
+    if (!parsed.ok) throw new CswarmError('INVALID_TASK_PACKET', `${spec}: ${parsed.error}`)
+    if (edits.has(parsed.filePath)) continue
+    const kind = reader.inspect(parsed.filePath)
+    if (kind !== 'file') throw new CswarmError('MISSING_READ_ONLY_REF', `read_only_ref ${spec} is ${kind === 'missing' ? 'missing' : 'a directory'} at ${commit}`)
+    const text = decodeText(parsed.filePath, reader.read(parsed.filePath))
+    if (parsed.startLine === undefined || parsed.endLine === undefined) {
+      files.push({ spec: parsed.canonicalSpec, path: parsed.filePath, mode: 'read', content: text })
+      continue
+    }
+    const slice = sliceLines(spec, text, parsed.startLine, parsed.endLine)
+    files.push({ spec: parsed.canonicalSpec, path: parsed.filePath, mode: 'read', lines: { start: parsed.startLine, end: slice.endLine }, content: slice.content })
+  }
+  return files
+}
+
+function renderFiles(files: readonly InjectedFile[]): string {
+  return files.map(file => `${fileHeader(file.path, file.mode, file.lines)}${file.content}${fileFooter(file.content)}`).join('')
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workers
+
+export type WorkerPromptInput = {
+  mission: MissionContext
+  task: TaskPacket
+  /** From loadInjectedFiles at the staging commit. */
+  files: readonly InjectedFile[]
+}
+
+function workerMessage(tier: WorkerTier, input: WorkerPromptInput): string {
+  if (input.task.tier !== tier) throw new CswarmError('USAGE', `task ${input.task.task_id} is tier ${input.task.tier}, not ${tier}`)
+  const manifest = extractBudgetManifestPayload(input.task)
+  if (!manifest.ok) throw new CswarmError('INVALID_TASK_PACKET', `task ${input.task.task_id} has invalid budget fields`, manifest.errors)
+  const framing = taskFraming(manifest.value)
+  const ids = [...input.task.satisfies_outcomes, ...input.task.produces_proofs]
+  return [
+    workerMissionHeader(input.mission),
+    `TASK ${input.task.task_id}: ${input.task.title}\n`,
+    `${truncateDeterministic(`OUTCOMES: ${ids.length === 0 ? 'none' : ids.join(', ')}`, OUTCOMES_LINE_MAX_CHARS)}\n`,
+    framing.open,
+    renderFiles(input.files),
+    framing.close,
+  ].join('')
+}
+
+/** Read-only Haiku worker: TASK + its pre-injected read_only_refs slices close the message. */
+export function buildHaikuGruntPrompt(input: WorkerPromptInput): BuiltPrompt {
+  return built('haiku_grunt', workerMessage('haiku', input))
+}
+
+/** Sonnet coder: TASK + its edit targets and read_only_refs slices close the message. */
+export function buildSonnetCoderPrompt(input: WorkerPromptInput): BuiltPrompt {
+  return built('sonnet_coder', workerMessage('sonnet', input))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Orchestrator
+
+/** A task whose re-measured receipt no longer fits: how far over, and its largest pieces first. */
+export type OversizedTask = { task_id: string; measured_initial: number; max_initial_allowed: number; over_by: number; largest: readonly { spec: string; tokens: number }[] }
+
+export type OrchestratorCheckpoint = {
+  /** The retired orchestrator this continues from. */
+  from_agent_run_id: string
+  /** Candidates already measured ADMIT, with their receipt_hash: re-plan them as they are. */
+  admitted: readonly Record<string, unknown>[]
+  decisions: readonly string[]
+  /** A wave re-plan that rolled over: the MUST_SPLIT breakdown the continuation still has to resolve. */
+  must_split?: { from_wave: number; oversized: readonly OversizedTask[] }
+}
+
+export type OrchestratorMode =
+  | { kind: 'INITIAL' }
+  | { kind: 'CONTINUATION'; checkpoint: OrchestratorCheckpoint; board_decisions: readonly BoardDecision[] }
+  | {
+      kind: 'WAVE_REPLAN'
+      from_wave: number
+      completed_task_ids: readonly string[]
+      /** Every not-yet-run task, as packed before. */
+      remaining: readonly TaskPacket[]
+      /** Tasks whose refreshed measurement no longer fits. */
+      oversized: readonly OversizedTask[]
+    }
+
+export type OrchestratorPromptInput = {
+  mission: MissionContext
+  /** Verbatim; its anchor_hash is the run's immutable contract. */
+  anchor: OutcomeAnchor
+  base_commit: string
+  staging_head: string
+  mode: OrchestratorMode
+}
+
+export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPrompt {
+  const staticPart = [
+    `MISSION: ${missionJson(input.mission)}`,
+    `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`,
+    `BASE_COMMIT: ${input.base_commit}`,
+  ].join('\n')
+  const dynamic: string[] = [`STAGING_HEAD: ${input.staging_head} (measure_task measures here)`]
+  switch (input.mode.kind) {
+    case 'INITIAL':
+      dynamic.push('MODE: INITIAL_PLANNING', 'Split the mission into tasks, measure each one, then call plan_waves with all of them.')
+      break
+    case 'CONTINUATION':
+      dynamic.push(
+        `MODE: CONTINUATION of ${input.mode.checkpoint.from_agent_run_id}, retired at its context soft cap.`,
+        `BOARD_DECISIONS: ${canonicalJson(input.mode.board_decisions.map(decision => decision.decision))}`,
+        `CHECKPOINT_DECISIONS: ${canonicalJson(input.mode.checkpoint.decisions)}`,
+        `ADMITTED_CANDIDATES: ${canonicalJson(input.mode.checkpoint.admitted)}`,
+        ...(input.mode.checkpoint.must_split === undefined
+          ? []
+          : [
+              `MUST_SPLIT (wave re-plan from wave ${input.mode.checkpoint.must_split.from_wave}; over_by and largest-first breakdown at STAGING_HEAD): ${canonicalJson(input.mode.checkpoint.must_split.oversized)}`,
+            ]),
+        'Keep the admitted candidates unchanged (their receipts hold), add what is still missing, then call plan_waves with all tasks.',
+      )
+      break
+    case 'WAVE_REPLAN':
+      dynamic.push(
+        `MODE: WAVE_REPLAN from wave ${input.mode.from_wave}. Waves before it are merged; their tasks are DONE: ${input.mode.completed_task_ids.join(', ') || 'none'}.`,
+        `OVERSIZED: ${canonicalJson(input.mode.oversized)}`,
+        `REMAINING_TASKS: ${canonicalJson(
+          input.mode.remaining.map(task => ({
+            task_id: task.task_id,
+            title: task.title,
+            tier: task.tier,
+            read_only_refs: task.read_only_refs,
+            edit_targets: task.edit_targets,
+            depends_on: task.depends_on,
+            satisfies_outcomes: task.satisfies_outcomes,
+            produces_proofs: task.produces_proofs,
+            contract: task.contract,
+            verify_cmd: task.verify_cmd,
+          })),
+        )}`,
+        'Re-measure every remaining task at STAGING_HEAD, split the oversized ones, then call plan_waves with the full remaining set (dependencies on DONE tasks are allowed).',
+      )
+      break
+  }
+  return built('opus_orchestrator', `${staticPart}\n${dynamic.join('\n')}\n`)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reviewer
+
+/** Inline diff bytes the reviewer may receive in turn 1. */
+export const REVIEW_INLINE_DIFF_MAX_BYTES = 160_000
+
+export type ProofLogExcerpt = { id: string; type: string; cmd: string; exit_code: number | null; excerpt: string; log: string }
+
+export type ReviewWaveScope = {
+  wave_number: number
+  /** 1 for the first review of the wave, 2 after one fix cycle, ... */
+  review_cycle: number
+  tasks: readonly Pick<TaskPacket, 'task_id' | 'title' | 'edit_targets' | 'satisfies_outcomes' | 'produces_proofs'>[]
+  required_ids: readonly string[]
+}
+
+export type ReviewerPromptInput = {
+  mission: MissionContext
+  anchor: OutcomeAnchor
+  wave: ReviewWaveScope
+  proofs: readonly ProofLogExcerpt[]
+  staging_branch: string
+  base_commit: string
+  wave_base_head: string
+  /** `git diff <wave_base_head>...swarm/<mission_id>` */
+  current_wave_diff: string
+  /** `git diff <base_commit>...swarm/<mission_id>` */
+  cumulative_diff: string
+  max_inline_bytes?: number
+}
+
+export type ReviewerPrompt = BuiltPrompt & {
+  current_wave_diff_bytes: number
+  /** The current-wave diff alone does not fit inline: the wave cannot be reviewed safely. */
+  current_wave_too_large: boolean
+  diff_truncated: boolean
+  truncated_files: string[]
+}
+
+type DiffSection = { path: string; text: string }
+
+/** Splits a unified git diff into its per-file sections (`diff --git a/x b/x`). */
+export function splitDiff(diff: string): DiffSection[] {
+  const sections: DiffSection[] = []
+  const starts: number[] = []
+  const re = /^diff --git /gm
+  for (let match = re.exec(diff); match !== null; match = re.exec(diff)) starts.push(match.index)
+  starts.forEach((start, index) => {
+    const text = diff.slice(start, starts[index + 1] ?? diff.length)
+    const header = /^diff --git a\/(.+?) b\/(.+)$/m.exec(text)
+    sections.push({ path: header?.[2] ?? header?.[1] ?? '(unknown)', text })
+  })
+  return sections
+}
+
+const bytesOf = (text: string): number => new TextEncoder().encode(text).length
+
+/**
+ * The reviewer's diffs within `max` bytes: the current wave's diff first and in full; then the
+ * cumulative diff from the mission base, file by file, until the room runs out. Files that did not
+ * fit are named explicitly, and read_staging_slice is offered for them.
+ */
+export function boundReviewDiff(currentWave: string, cumulative: string, max = REVIEW_INLINE_DIFF_MAX_BYTES): {
+  current: string
+  prior: string
+  truncatedFiles: string[]
+  currentBytes: number
+  currentTooLarge: boolean
+} {
+  const currentBytes = bytesOf(currentWave)
+  if (currentBytes > max) return { current: '', prior: '', truncatedFiles: splitDiff(cumulative).map(section => section.path), currentBytes, currentTooLarge: true }
+  let room = max - currentBytes
+  const kept: string[] = []
+  const truncatedFiles: string[] = []
+  for (const section of splitDiff(cumulative)) {
+    const size = bytesOf(section.text)
+    if (size <= room) {
+      kept.push(section.text)
+      room -= size
+    } else {
+      truncatedFiles.push(section.path)
+    }
+  }
+  return { current: currentWave, prior: kept.join(''), truncatedFiles, currentBytes, currentTooLarge: false }
+}
+
+export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPrompt {
+  const bounded = boundReviewDiff(input.current_wave_diff, input.cumulative_diff, input.max_inline_bytes ?? REVIEW_INLINE_DIFF_MAX_BYTES)
+  const staticPart = [`MISSION: ${missionJson(input.mission)}`, `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`].join('\n')
+  const scope = canonicalJson({
+    wave: input.wave.wave_number,
+    review_cycle: input.wave.review_cycle,
+    required_ids: input.wave.required_ids,
+    tasks: input.wave.tasks.map(task => ({
+      task_id: task.task_id,
+      title: task.title,
+      edit_targets: task.edit_targets,
+      satisfies_outcomes: task.satisfies_outcomes,
+      produces_proofs: task.produces_proofs,
+    })),
+  })
+  const proofs = input.proofs
+    .map(proof => `<proof id="${proof.id}" type="${proof.type}" exit_code="${proof.exit_code === null ? 'not-run' : proof.exit_code}" log="${proof.log}">\n$ ${proof.cmd}\n${proof.excerpt}\n</proof>`)
+    .join('\n')
+  const truncatedNote =
+    bounded.truncatedFiles.length === 0
+      ? ''
+      : `\nDIFF_TRUNCATED: prior-wave changes to these files did not fit inline; read them with read_staging_slice: ${bounded.truncatedFiles.join(', ')}`
+  const dynamic = [
+    `WAVE_SCOPE: ${scope}`,
+    `PROOF_LOGS:\n${proofs === '' ? '(no automated proof is due in this wave)' : proofs}`,
+    `CURRENT_WAVE_DIFF (git diff ${input.wave_base_head}...${input.staging_branch}):\n${bounded.current === '' ? '(empty)\n' : bounded.current}`,
+    `CUMULATIVE_DIFF (git diff ${input.base_commit}...${input.staging_branch}):${truncatedNote}\n${bounded.prior === '' ? '(empty)\n' : bounded.prior}`,
+  ].join('\n')
+  return {
+    ...built('opus_reviewer', `${staticPart}\n${dynamic}`),
+    current_wave_diff_bytes: bounded.currentBytes,
+    current_wave_too_large: bounded.currentTooLarge,
+    diff_truncated: bounded.truncatedFiles.length > 0,
+    truncated_files: bounded.truncatedFiles,
+  }
+}
+
+/** Repo paths (no ranges) of a task's pre-injected content, for the free-read check. */
+export function preInjectedSpecs(task: Pick<TaskPacket, 'edit_targets' | 'read_only_refs'>): string[] {
+  return [...task.edit_targets, ...task.read_only_refs.filter(spec => !task.edit_targets.includes(stripLineRange(spec)))]
+}

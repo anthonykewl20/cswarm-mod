@@ -1,0 +1,388 @@
+// Zero-token telemetry: one validated row per worker attempt in `<repo>/.swarm/telemetry/outcomes.jsonl`
+// (0600) and per-task artifacts under `<repo>/.swarm/telemetry/artifacts/<mission_id>/<task_id>/`
+// (0700 dirs, 0600 files). Never inside a skill directory, never a model call.
+//
+// Rows are appended under an exclusive lockfile with one write(2) per flush, so concurrent
+// supervisors never interleave lines. One attempt may be flushed more than once (when the worker
+// finishes, then again with its wave's review): readers keep the LAST row per `record_id`.
+import { randomBytes } from 'node:crypto'
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
+
+import { canonicalJson } from '../shared/canonical'
+import { telemetryArtifactDir, telemetryRecordId, validateTelemetryOutcome } from '../shared/schemas'
+import type { ReviewPacket, TelemetryFailureCategory, TelemetryOutcome, TelemetryReviewVerdict } from '../shared/schemas'
+import { CswarmError, PLUGIN_ROOT, ensureSwarmRoot, errnoOf, messageOf, writeFileAtomic } from './support'
+
+export const OUTCOMES_FILE = 'outcomes.jsonl'
+export const TELEMETRY_LOCK_TIMEOUT_MS = 5_000
+
+export function telemetryDir(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'telemetry')
+}
+
+export function outcomesPath(repoRoot: string): string {
+  return join(telemetryDir(repoRoot), OUTCOMES_FILE)
+}
+
+export function artifactDirPath(repoRoot: string, missionId: string, taskId: string): string {
+  return join(repoRoot, ...telemetryArtifactDir(missionId, taskId).split('/'))
+}
+
+/** Telemetry is repo data: it never lands inside this plugin's skills (they ship, and are read by models). */
+function assertOutsideSkills(path: string): void {
+  const skills = resolve(PLUGIN_ROOT, 'skills')
+  const target = resolve(path)
+  if (target === skills || target.startsWith(`${skills}${sep}`)) {
+    throw new CswarmError('PATH_ESCAPE', `refusing to write telemetry inside a skill directory: ${target}`)
+  }
+}
+
+function mkdirPrivate(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if ((statSync(dir).mode & 0o077) !== 0) chmodSync(dir, 0o700)
+}
+
+/** Creates `.swarm/telemetry/` (0700) and returns it. */
+export function ensureTelemetryDir(repoRoot: string): string {
+  ensureSwarmRoot(repoRoot)
+  const dir = telemetryDir(repoRoot)
+  assertOutsideSkills(dir)
+  mkdirPrivate(dir)
+  return dir
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lockfile-protected atomic append
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return errnoOf(error) === 'EPERM'
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>(done => setTimeout(done, ms))
+
+async function withAppendLock<T>(lockPath: string, fn: () => T, timeoutMs = TELEMETRY_LOCK_TIMEOUT_MS): Promise<T> {
+  const token = randomBytes(16).toString('hex')
+  const deadline = Date.now() + timeoutMs
+  for (let attempt = 0; ; attempt++) {
+    try {
+      writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, token })}\n`, { flag: 'wx', mode: 0o600 })
+      break
+    } catch (error) {
+      if (errnoOf(error) !== 'EEXIST') throw new CswarmError('IO_ERROR', `cannot create ${lockPath}: ${messageOf(error)}`)
+    }
+    let holder: { pid?: unknown } | undefined
+    try {
+      holder = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown }
+    } catch {
+      holder = undefined
+    }
+    const stale = typeof holder?.pid === 'number' ? !pidAlive(holder.pid) : (() => {
+      try {
+        return Date.now() - statSync(lockPath).mtimeMs > 30_000
+      } catch {
+        return true
+      }
+    })()
+    if (stale) {
+      try {
+        unlinkSync(lockPath)
+      } catch {
+        // Someone else broke it first.
+      }
+      continue
+    }
+    if (Date.now() >= deadline) throw new CswarmError('TELEMETRY_LOCK_TIMEOUT', `${lockPath} is held; gave up after ${timeoutMs}ms`)
+    await sleep(Math.min(5 * 2 ** Math.min(attempt, 4), 80))
+  }
+  try {
+    return fn()
+  } finally {
+    try {
+      const text = readFileSync(lockPath, 'utf8')
+      if ((JSON.parse(text) as { token?: unknown }).token === token) unlinkSync(lockPath)
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+/**
+ * Validates every row, then appends them as one write under `.swarm/telemetry/outcomes.jsonl.lock`.
+ * An invalid row fails closed before anything is written (INVALID_TELEMETRY).
+ */
+export async function appendTelemetryRows(repoRoot: string, rows: readonly TelemetryOutcome[]): Promise<void> {
+  if (rows.length === 0) return
+  for (const row of rows) {
+    const check = validateTelemetryOutcome(row)
+    if (!check.ok) throw new CswarmError('INVALID_TELEMETRY', `refusing to write an invalid telemetry row ${row.record_id}`, check.errors)
+  }
+  ensureTelemetryDir(repoRoot)
+  const path = outcomesPath(repoRoot)
+  const data = rows.map(row => `${canonicalJson(row)}\n`).join('')
+  await withAppendLock(`${path}.lock`, () => {
+    const fd = openSync(path, 'a', 0o600)
+    try {
+      writeSync(fd, data)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600)
+  })
+}
+
+/** Writes one artifact file (0600) under the task's artifact directory (0700 at every level). */
+export function writeTelemetryArtifact(repoRoot: string, missionId: string, taskId: string, name: 'manifest.json' | 'result.json' | 'failure.json', body: unknown): string {
+  ensureTelemetryDir(repoRoot)
+  const dir = artifactDirPath(repoRoot, missionId, taskId)
+  assertOutsideSkills(dir)
+  const artifacts = join(telemetryDir(repoRoot), 'artifacts')
+  mkdirPrivate(artifacts)
+  mkdirPrivate(join(artifacts, missionId))
+  mkdirPrivate(dir)
+  const path = join(dir, name)
+  writeFileAtomic(path, `${canonicalJson(body)}\n`, 0o600)
+  return path
+}
+
+function readJsonObject(path: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Failure classification
+
+const MERGE_CODES = new Set(['MERGE_CONFLICT', 'MERGE_FAILED', 'UNAUTHORIZED_FILE_MODIFICATION', 'DIRTY_WORKER_WORKTREE', 'STAGING_WORKTREE_DIRTY', 'WORKER_WORKTREE_MISSING', 'WORKER_BRANCH_MISMATCH'])
+
+/** The telemetry category of a stop code (`VERIFY_FAILED` -> VERIFY_FAIL, ...). */
+export function failureCategoryOfCode(code: string): TelemetryFailureCategory {
+  if (code === 'ABORTED') return 'ABORTED'
+  if (code === 'VERIFY_FAILED') return 'VERIFY_FAIL'
+  if (code === 'HARD_CAP_BREACH') return 'CONTEXT_CAP'
+  if (code === 'REPEATED_NEED_CONTEXT' || code === 'OVERSIZED_NEED_CONTEXT') return 'NEED_CONTEXT'
+  if (MERGE_CODES.has(code)) return 'MERGE_CONFLICT'
+  if (code === 'MERGE_CMD_FAILED') return 'PROOF_FAIL'
+  if (code === 'REVIEW_FAILED' || code === 'FIX_OUT_OF_SCOPE' || code === 'FIX_OVERSIZED') return 'OUTCOME_MISS'
+  return 'TRANSPORT_ERROR'
+}
+
+/** What a failed review missed first: an outcome, then an invariant, then a proof. */
+export function failureCategoryOfReview(packet: Pick<ReviewPacket, 'outcome_matrix' | 'invariant_matrix' | 'proof_matrix'>, requiredIds: readonly string[]): TelemetryFailureCategory {
+  const required = new Set(requiredIds)
+  const missed = (entries: readonly { id: string; status: string }[], prefix: string): boolean =>
+    entries.some(entry => entry.status !== 'PASS' && required.has(entry.id)) || [...required].some(id => id.startsWith(prefix) && !entries.some(entry => entry.id === id))
+  if (missed(packet.outcome_matrix, 'OC-')) return 'OUTCOME_MISS'
+  if (missed(packet.invariant_matrix, 'INV-')) return 'INVARIANT_BREAK'
+  if (missed(packet.proof_matrix, 'PR-')) return 'PROOF_FAIL'
+  return 'OUTCOME_MISS'
+}
+
+// ---------------------------------------------------------------------------------------------
+// The engine's recorder: attempts recorded as workers finish, finalized per wave or on a stop
+
+export type AttemptArtifacts = {
+  manifest: Record<string, unknown>
+  result: Record<string, unknown>
+  /** Repo-relative evidence for failure.json. */
+  evidence: { result_log?: string; verify_log?: string }
+}
+
+export type StopSummary = { aborted: boolean; code: string; reason: string; taskId?: string; partialDiff?: (taskId: string) => string | undefined }
+
+type Pending = { row: TelemetryOutcome; evidence: AttemptArtifacts['evidence']; reviewed: boolean }
+
+/**
+ * Keeps the attempts of the running mission until their wave settles. Every method is best effort
+ * from the engine's side (the engine wraps calls): telemetry never decides or breaks a run.
+ */
+export class TelemetryRecorder {
+  private readonly pending = new Map<string, Pending>()
+  private readonly fixCycles = new Map<number, number>()
+
+  constructor(
+    readonly repoRoot: string,
+    readonly missionId: string,
+  ) {}
+
+  /** Writes the attempt's manifest and result artifacts, and its provisional row (review SKIPPED). */
+  async recordAttempt(row: TelemetryOutcome, artifacts: AttemptArtifacts): Promise<void> {
+    writeTelemetryArtifact(this.repoRoot, row.mission_id, row.task_id, 'manifest.json', artifacts.manifest)
+    const resultPath = join(artifactDirPath(this.repoRoot, row.mission_id, row.task_id), 'result.json')
+    const previous = existsSync(resultPath) ? readJsonObject(resultPath) : undefined
+    const attempts = typeof previous?.attempts === 'object' && previous.attempts !== null ? (previous.attempts as Record<string, unknown>) : {}
+    writeTelemetryArtifact(this.repoRoot, row.mission_id, row.task_id, 'result.json', {
+      record_id: row.record_id,
+      task_id: row.task_id,
+      latest_attempt: row.attempt,
+      attempts: { ...attempts, [`a${row.attempt}`]: { record_id: row.record_id, actual: row.actual, ...artifacts.result } },
+    })
+    this.pending.set(row.record_id, { row, evidence: artifacts.evidence, reviewed: false })
+    await appendTelemetryRows(this.repoRoot, [row])
+  }
+
+  /** The first review that covers an attempt sets its verdict (and, on FAIL, its category). */
+  noteReview(wave: number, verdict: 'PASS' | 'FAIL', category: TelemetryFailureCategory): void {
+    for (const item of this.pending.values()) {
+      if (item.row.wave !== wave || item.reviewed) continue
+      item.reviewed = true
+      item.row = {
+        ...item.row,
+        review: {
+          ...item.row.review,
+          opus_verdict: verdict,
+          failure_category: verdict === 'FAIL' && item.row.review.failure_category === 'NONE' ? category : item.row.review.failure_category,
+        },
+      }
+    }
+  }
+
+  noteFixCycle(wave: number): void {
+    this.fixCycles.set(wave, (this.fixCycles.get(wave) ?? 0) + 1)
+  }
+
+  private take(filter: (item: Pending) => boolean): Pending[] {
+    const out: Pending[] = []
+    for (const [id, item] of this.pending) {
+      if (!filter(item)) continue
+      out.push(item)
+      this.pending.delete(id)
+    }
+    return out
+  }
+
+  private withFixCycles(row: TelemetryOutcome): TelemetryOutcome {
+    return { ...row, review: { ...row.review, fix_cycles: this.fixCycles.get(row.wave) ?? 0 } }
+  }
+
+  private writeFailure(item: Pending, reason: string, partialDiff: string | undefined): void {
+    const row = item.row
+    if (row.review.failure_category === 'NONE') return
+    writeTelemetryArtifact(this.repoRoot, row.mission_id, row.task_id, 'failure.json', {
+      record_id: row.record_id,
+      failure_category: row.review.failure_category,
+      status: row.actual.status,
+      reason,
+      ...(item.evidence.result_log === undefined ? {} : { result_log: item.evidence.result_log }),
+      ...(item.evidence.verify_log === undefined ? {} : { verify_log: item.evidence.verify_log }),
+      ...(partialDiff === undefined ? {} : { partial_diff: partialDiff }),
+    })
+  }
+
+  /** A merged wave: its attempts are final with the review verdict and the wave's fix cycles. */
+  async flushWave(wave: number): Promise<TelemetryOutcome[]> {
+    const items = this.take(item => item.row.wave === wave)
+    const rows = items.map(item => (item.row = this.withFixCycles(item.row)))
+    for (const item of items) this.writeFailure(item, item.row.review.failure_category === 'NONE' ? '' : `wave ${wave} merged after review ${item.row.review.opus_verdict}`, undefined)
+    await appendTelemetryRows(this.repoRoot, rows)
+    return rows
+  }
+
+  /**
+   * A stopped run (BLOCKED / FAILED / ABORTED): every attempt still pending is finalized. On an
+   * abort each row is `user_aborted_after_dispatch` with a SKIPPED review; otherwise the failing
+   * task takes the stop's category, and a review with no actionable fix marks missing specs.
+   */
+  async flushStopped(stop: StopSummary): Promise<TelemetryOutcome[]> {
+    const items = this.take(() => true)
+    const stopCategory = failureCategoryOfCode(stop.code)
+    const noActionableFix = stop.code === 'REVIEW_FAILED' && /no actionable fix/.test(stop.reason)
+    for (const item of items) {
+      let row = this.withFixCycles(item.row)
+      if (stop.aborted) {
+        row = {
+          ...row,
+          user_aborted_after_dispatch: true,
+          review: { ...row.review, opus_verdict: 'SKIPPED' as TelemetryReviewVerdict, failure_category: row.review.failure_category === 'NONE' ? 'ABORTED' : row.review.failure_category },
+        }
+      } else if (stop.taskId !== undefined && stop.taskId === row.task_id && row.review.failure_category === 'NONE') {
+        row = {
+          ...row,
+          actual: { ...row.actual, status: row.actual.status === 'DONE' ? 'FAILED' : row.actual.status },
+          review: { ...row.review, failure_category: stopCategory },
+        }
+      } else if (stop.taskId === undefined && row.review.failure_category === 'NONE' && stopCategory !== 'OUTCOME_MISS') {
+        row = { ...row, review: { ...row.review, failure_category: stopCategory } }
+      }
+      if (noActionableFix) row = { ...row, escalated_for_missing_spec: true }
+      item.row = row
+      this.writeFailure(item, stop.reason, stop.partialDiff?.(row.task_id))
+    }
+    const rows = items.map(item => item.row)
+    await appendTelemetryRows(this.repoRoot, rows)
+    return rows
+  }
+
+  get pendingCount(): number {
+    return this.pending.size
+  }
+}
+
+export { telemetryRecordId }
+
+// ---------------------------------------------------------------------------------------------
+// Reading outcomes.jsonl (the calibrator and the failure promoter)
+
+export type TelemetryReadResult = {
+  /** Unique attempts, the last row of each record_id, in first-seen order. */
+  rows: TelemetryOutcome[]
+  /** Non-empty lines read. */
+  raw_lines: number
+  malformed_lines: number
+  duplicates_dropped: number
+  /** `line N: ...` for every malformed line, in file order. */
+  warnings: string[]
+  missing: boolean
+}
+
+/**
+ * Reads `outcomes.jsonl` line by line. A truncated or corrupt line, or one that fails
+ * validateTelemetryOutcome, is counted and warned about (the caller decides whether that is fatal).
+ * Re-flushes of one attempt collapse to its last row.
+ */
+export function readTelemetryOutcomes(path: string): TelemetryReadResult {
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') return { rows: [], raw_lines: 0, malformed_lines: 0, duplicates_dropped: 0, warnings: [], missing: true }
+    throw new CswarmError('IO_ERROR', `cannot read ${path}: ${messageOf(error)}`)
+  }
+  const byId = new Map<string, TelemetryOutcome>()
+  const warnings: string[] = []
+  let raw = 0
+  let malformed = 0
+  let valid = 0
+  text.split('\n').forEach((line, index) => {
+    if (line.trim() === '') return
+    raw++
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch (error) {
+      malformed++
+      warnings.push(`line ${index + 1}: invalid JSON (${messageOf(error)})`)
+      return
+    }
+    const check = validateTelemetryOutcome(parsed)
+    if (!check.ok) {
+      malformed++
+      warnings.push(`line ${index + 1}: fails validation: ${check.errors.slice(0, 3).join('; ')}`)
+      return
+    }
+    valid++
+    // Map.set keeps the first position and the last content of a re-flushed attempt.
+    byId.set(check.value.record_id, check.value)
+  })
+  return { rows: [...byId.values()], raw_lines: raw, malformed_lines: malformed, duplicates_dropped: valid - byId.size, warnings, missing: false }
+}

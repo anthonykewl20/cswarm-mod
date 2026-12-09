@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.swarm/
+*.tgz
+.DS_Store

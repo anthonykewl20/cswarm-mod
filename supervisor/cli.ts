@@ -1,0 +1,261 @@
+// Supervisor CLI, JSON on stdout. Node only.
+//   --version | --health
+//   validate-mission --repo <path> (--mission <json-path | -> | --stdin | --mission-json <json>)
+//   check-approval --repo <path> --mission-hash <sha256>
+//   scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]
+//   run --repo <path> (--mission <json-path | -> | --from-board) [--offline-fallback]
+//   status --repo <path> [--json]
+//   abort --repo <path> [--json]
+//   reset --repo <path> [--json]
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import { validateBudgetPolicy } from '../shared/schemas'
+import { CSWARM_MOD_NAME, CSWARM_MOD_VERSION } from '../shared/version'
+import { archiveIfTerminal, archiveTerminalBoard } from './board-store'
+import { normalizeMissionInput, validateMission } from './mission-validate'
+import { runScout } from './scout-runner'
+import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support'
+import { checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
+import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
+import { SdkAgentTransport } from './transport'
+import type { AgentTransport } from './transport'
+
+type Check = { ok: boolean; detail: string }
+
+/** Resolved against this file (dist/ or supervisor/), never the cwd, so the CLI runs from anywhere. */
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const POLICY_PATH = join(ROOT, 'skills', 'task-budgeting', 'config', 'budget-policy.json')
+
+export const USAGE = [
+  'usage: supervisor-cli --version | --health',
+  '       supervisor-cli validate-mission --repo <path> (--mission <json-path | -> | --stdin | --mission-json <json>)',
+  '       supervisor-cli check-approval --repo <path> --mission-hash <sha256>',
+  '       supervisor-cli scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]',
+  '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board) [--offline-fallback]',
+  '       supervisor-cli status --repo <path> [--json]',
+  '       supervisor-cli abort --repo <path> [--json]',
+  '       supervisor-cli reset --repo <path> [--json]',
+].join('\n')
+
+function checkNode(): Check {
+  const major = Number(process.versions.node.split('.')[0])
+  return { ok: major >= 24, detail: `node ${process.versions.node} (need >= 24)` }
+}
+
+function checkPolicy(): Check {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(POLICY_PATH, 'utf8'))
+    const verdict = validateBudgetPolicy(parsed)
+    return verdict.ok
+      ? { ok: true, detail: `valid: ${POLICY_PATH}` }
+      : { ok: false, detail: verdict.errors.join('; ') }
+  } catch (error) {
+    return { ok: false, detail: `unreadable ${POLICY_PATH}: ${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+function checkCanonical(): Check {
+  const json = canonicalJson({ b: [1, { d: true, c: null }], a: 'x' })
+  const path = normalizeRepoPath('./src//a.ts:3-9')
+  const ok = json === '{"a":"x","b":[1,{"c":null,"d":true}]}' && path.ok && path.canonicalSpec === 'src/a.ts:3-9'
+  return { ok, detail: ok ? 'canonicalJson and normalizeRepoPath self-test passed' : 'self-test failed' }
+}
+
+function checkSdk(): Check {
+  try {
+    // Resolves relative to this file, so it finds the install next to dist/ (not the cwd's).
+    const require = createRequire(import.meta.url)
+    const entry = require.resolve('@anthropic-ai/claude-agent-sdk')
+    const pkg = JSON.parse(readFileSync(join(dirname(entry), 'package.json'), 'utf8')) as { version?: string }
+    return { ok: pkg.version === '0.3.339', detail: `@anthropic-ai/claude-agent-sdk ${pkg.version ?? '?'} (pinned 0.3.339), not loaded` }
+  } catch (error) {
+    return { ok: false, detail: `SDK not resolvable: ${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flags
+
+function parseFlags(argv: readonly string[], allowed: readonly string[], required: readonly string[]): Record<string, string> {
+  const flags: Record<string, string> = {}
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i] as string
+    if (!allowed.includes(flag)) throw new CswarmError('USAGE', `unknown argument ${JSON.stringify(flag)}`)
+    if (flags[flag] !== undefined) throw new CswarmError('USAGE', `${flag} given twice`)
+    const next = argv[i + 1]
+    if (next === undefined || (next.startsWith('--') && next !== '-')) throw new CswarmError('USAGE', `${flag} needs a value`)
+    flags[flag] = next
+    i++
+  }
+  const missing = required.filter(flag => flags[flag] === undefined)
+  if (missing.length > 0) throw new CswarmError('USAGE', `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} required`)
+  return flags
+}
+
+// ---------------------------------------------------------------------------------------------
+// validate-mission
+
+export { checkScope, normalizeMissionInput, validateMission } from './mission-validate'
+export type { MissionValidation } from './mission-validate'
+
+function readMissionInput(source: string): unknown {
+  let text: string
+  try {
+    text = source === '-' ? readFileSync(0, 'utf8') : readFileSync(source, 'utf8')
+  } catch (error) {
+    throw new CswarmError('INVALID_MISSION', `cannot read the mission from ${source === '-' ? 'stdin' : source}: ${messageOf(error)}`)
+  }
+  try {
+    return JSON.parse(text) as unknown
+  } catch (error) {
+    throw new CswarmError('INVALID_MISSION', `the mission is not valid JSON: ${messageOf(error)}`)
+  }
+}
+
+function parseJsonFlag(text: string, flag: string, code: string): unknown {
+  try {
+    return JSON.parse(text) as unknown
+  } catch (error) {
+    throw new CswarmError(code, `${flag} is not valid JSON: ${messageOf(error)}`)
+  }
+}
+
+function hintsFromJson(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw new CswarmError('USAGE', '--hints-json must be a JSON array of strings')
+  return value.map(hint => hint.trim()).filter(hint => hint !== '')
+}
+
+// ---------------------------------------------------------------------------------------------
+// main
+
+function write(value: unknown): void {
+  process.stdout.write(`${canonicalJson(value)}\n`)
+}
+
+/** Boolean switches out of argv (parseFlags only knows valued flags). */
+function takeSwitches(argv: readonly string[], switches: readonly string[]): { rest: string[]; on: Set<string> } {
+  const on = new Set<string>()
+  const rest: string[] = []
+  for (const arg of argv) {
+    if (switches.includes(arg)) {
+      if (on.has(arg)) throw new CswarmError('USAGE', `${arg} given twice`)
+      on.add(arg)
+    } else {
+      rest.push(arg)
+    }
+  }
+  return { rest, on }
+}
+
+export type CliDeps = { transport?: AgentTransport; cacheStaggerMs?: number; handleSignals?: boolean }
+
+export async function main(argv: readonly string[], deps: CliDeps = {}): Promise<number> {
+  const [command, ...rest] = argv
+  try {
+    if (command === '--version' && rest.length === 0) {
+      write({ name: CSWARM_MOD_NAME, version: CSWARM_MOD_VERSION })
+      return 0
+    }
+    if (command === '--health' && rest.length === 0) {
+      const checks = { node: checkNode(), budgetPolicy: checkPolicy(), canonical: checkCanonical(), sdk: checkSdk() }
+      const ok = Object.values(checks).every(check => check.ok)
+      write({ name: CSWARM_MOD_NAME, version: CSWARM_MOD_VERSION, ok, checks })
+      return ok ? 0 : 1
+    }
+    if (command === 'validate-mission') {
+      const { rest: valued, on } = takeSwitches(rest, ['--stdin'])
+      const flags = parseFlags(valued, ['--repo', '--mission', '--mission-json'], ['--repo'])
+      const sources = [on.has('--stdin'), flags['--mission'] !== undefined, flags['--mission-json'] !== undefined].filter(Boolean).length
+      if (sources !== 1) throw new CswarmError('USAGE', 'validate-mission needs exactly one of --mission, --stdin or --mission-json')
+      // The Mod's forms (--stdin, --mission-json) also write .swarm/proposed-mission.json when valid.
+      const repo = flags['--repo'] as string
+      const given = flags['--mission'] !== undefined ? readMissionInput(flags['--mission']) : flags['--mission-json'] !== undefined ? parseJsonFlag(flags['--mission-json'], '--mission-json', 'INVALID_MISSION') : readMissionInput('-')
+      // In-repo absolute scope paths made relative, omitted acceptance and anchor_hash filled in;
+      // everything else is left for the strict gate below.
+      const raw = normalizeMissionInput(repo, given)
+      const checked = validateMission(repo, raw)
+      // A valid new mission archives a finished run's board first (never an active or orphaned one).
+      const archived = checked.ok ? await archiveIfTerminal(resolveRepoRoot(repo)) : undefined
+      const archivedFrom = archived?.archived === true ? { archived_board: archived.archive_dir } : {}
+      // The Mod's forms (--stdin, --mission-json) also write .swarm/proposed-mission.json when valid.
+      const result = flags['--mission'] === undefined ? proposeMission(repo, raw) : checked
+      // The mission as validated (and, for the Mod's forms, as stored), so the brief shows what was locked.
+      write({ ...result, ...archivedFrom, ...(result.ok ? { mission: raw } : {}) })
+      return result.ok ? 0 : 1
+    }
+    if (command === 'check-approval') {
+      const flags = parseFlags(rest, ['--repo', '--mission-hash'], ['--repo', '--mission-hash'])
+      const result = checkApproval(flags['--repo'] as string, flags['--mission-hash'] as string)
+      write(result)
+      return result.ok ? 0 : 1
+    }
+    if (command === 'scout') {
+      const flags = parseFlags(rest, ['--repo', '--question', '--hints', '--hints-json'], ['--repo', '--question'])
+      if (flags['--hints'] !== undefined && flags['--hints-json'] !== undefined) throw new CswarmError('USAGE', 'give --hints or --hints-json, not both')
+      const hints =
+        flags['--hints-json'] !== undefined
+          ? hintsFromJson(parseJsonFlag(flags['--hints-json'], '--hints-json', 'USAGE'))
+          : flags['--hints'] === undefined
+            ? []
+            : flags['--hints'].split(',').map(hint => hint.trim()).filter(hint => hint !== '')
+      const result = await runScout({ repoRoot: flags['--repo'] as string, question: flags['--question'] as string, hints })
+      write(result)
+      return result.ok ? 0 : 1
+    }
+    if (command === 'run') {
+      const { rest: valued, on } = takeSwitches(rest, ['--from-board', '--offline-fallback'])
+      const flags = parseFlags(valued, ['--repo', '--mission'], ['--repo'])
+      const fromBoard = on.has('--from-board')
+      if (fromBoard === (flags['--mission'] !== undefined)) throw new CswarmError('USAGE', 'run needs exactly one of --mission or --from-board')
+      const apiKey = process.env.ANTHROPIC_API_KEY
+      const engine = new SwarmEngine({
+        repoRoot: flags['--repo'] as string,
+        transport: deps.transport ?? new SdkAgentTransport(),
+        ...(deps.cacheStaggerMs === undefined ? {} : { cacheStaggerMs: deps.cacheStaggerMs }),
+        handleSignals: deps.handleSignals ?? true,
+        measure: { offlineFallback: on.has('--offline-fallback'), ...(apiKey === undefined || apiKey === '' ? {} : { apiKey }) },
+        onEvent: event => write(event),
+      })
+      const result = fromBoard ? await engine.runFromBoard() : await engine.runMission(unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
+      write({ result: { status: result.status, ...(result.reason === undefined ? {} : { reason: result.reason }) } })
+      return result.status === 'DONE' || result.status === 'NEEDS_USER' ? 0 : 1
+    }
+    if (command === 'status') {
+      const { rest: valued, on } = takeSwitches(rest, ['--json'])
+      const flags = parseFlags(valued, ['--repo'], ['--repo'])
+      // --json: the Mod's form, which also answers when there is no board (hasBoard: false).
+      write(on.has('--json') ? modStatus(flags['--repo'] as string) : statusReport(flags['--repo'] as string))
+      return 0
+    }
+    if (command === 'abort') {
+      const { rest: valued } = takeSwitches(rest, ['--json'])
+      const flags = parseFlags(valued, ['--repo'], ['--repo'])
+      write(await requestAbort(flags['--repo'] as string))
+      return 0
+    }
+    if (command === 'reset') {
+      const { rest: valued } = takeSwitches(rest, ['--json'])
+      const flags = parseFlags(valued, ['--repo'], ['--repo'])
+      // Ends an orphaned run (partial diffs, PARTIAL_ON_ABORT) or archives a finished one; refuses a live one.
+      const result = await archiveTerminalBoard(flags['--repo'] as string, { allowOrphaned: true })
+      write({ ok: true, ...result })
+      return 0
+    }
+    throw new CswarmError('USAGE', command === undefined ? 'a command is required' : `unknown command ${JSON.stringify(command)}`)
+  } catch (error) {
+    process.stdout.write(`${errorJson(error)}\n`)
+    if (error instanceof CswarmError && error.code === 'USAGE') {
+      process.stderr.write(`${USAGE}\n`)
+      return 2
+    }
+    return 1
+  }
+}
+
+if (isEntryPoint(import.meta.url, ['cli', 'supervisor-cli'])) {
+  process.exitCode = await main(process.argv.slice(2))
+}

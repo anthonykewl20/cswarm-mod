@@ -1,0 +1,39 @@
+---
+name: board-orchestration
+description: Pack admitted cswarm tasks into conflict-free waves, write .swarm/board.json and render the execution plan, with zero model tokens. Used by the cswarm orchestrator only.
+disable-model-invocation: true
+user-invocable: false
+---
+
+# Board orchestration
+
+Never order waves by hand. A deterministic script checks the plan and packs it.
+
+## Run
+
+1. Write every admitted task to `.swarm/tasks.json` as `{ "tasks": [...] }`. Each task has `task_id` (a slug), a human-readable `title` (5..90 chars), `tier`, `read_only_refs`, `edit_targets`, `exclusive_resources` (optional), `depends_on`, `satisfies_outcomes`, `produces_proofs`, `contract`, `verify_cmd` and `receipt_hash`.
+2. Run: `node "${CLAUDE_SKILL_DIR}/scripts/plan-waves.mjs" --tasks .swarm/tasks.json --board .swarm/board.json --out .swarm/execution-plan.md --max-per-wave 3`
+3. Exit 0: the board, `.swarm/task-packets.json` and the plan are written. Exit 1: read `error.details`, fix every issue, run again. Exit 2: bad flags.
+
+## What it refuses
+
+- **Receipts.** Each task needs a valid `ADMIT` receipt in `.swarm/receipts/`. Its HMAC must verify, and its policy, base commit and manifest must all match. Codes: `MISSING_RECEIPT`, `RECEIPT_NOT_ADMITTED`, `INVALID_RECEIPT_SIGNATURE`, `STALE_POLICY_HASH`, `STALE_GIT_HEAD`, `MANIFEST_RECEIPT_MISMATCH`. Re-measure with task-budgeting.
+- **Anchor.** `anchor_hash` must be the SHA-256 of the canonical anchor (`INVALID_ANCHOR_HASH`).
+- **Coverage.** Every `OC-*` must be satisfied by at least one task. Every `PR-*` must be produced by a task, or listed in the board's `wave_proof_gates`. Unknown ids are refused (`UNCOVERED_OUTCOMES`, `UNCOVERED_PROOFS`, `UNKNOWN_OUTCOME_OR_PROOF_ID`).
+- **Graph.** `depends_on` ids must exist (`UNKNOWN_DEPENDENCY_ID`) and form no cycle (`DEPENDENCY_CYCLE` gives the exact path). Every `assumed_upstream_creations` file must be an edit target of a transitive dependency (`UNPRODUCED_UPSTREAM_CREATION`).
+
+## How waves are packed
+
+Paths are normalized and `:start-end` ranges stripped before comparing. Two tasks never share a wave when:
+- both edit the same file;
+- one edits a file the other reads, even a slice of it;
+- both claim the same `exclusive_resources` entry (or one claims a path the other edits).
+
+A task runs only after every task it depends on has merged in an earlier wave. Ready tasks fill each wave in `task_id` order, up to 3 per wave.
+
+## Closure gates, every wave, in order
+
+1. `reviewer-w<N>` on `claude-opus-5-5`, starting from a fresh context with no history. It runs the 3-axis review, a security pass and the Outcome Audit Matrix.
+2. The deterministic merge & proof gate: `merge_cmd`, then that wave's `PR-*` proofs.
+
+Wave N's worker contexts retire only after both gates pass. Later waves start with fresh workers and a receipt refresh.

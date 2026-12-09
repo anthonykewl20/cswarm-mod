@@ -1,0 +1,1050 @@
+// Wave planner and conflict engine: verifies every task's signed ADMIT receipt, 100% OC-*/PR-*
+// coverage and an acyclic dependency graph, then packs tasks into waves deterministically,
+// writes `.swarm/board.json` and renders the execution plan, all with zero model tokens.
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+
+import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import {
+  CANDIDATE_EXTRA_FIELDS,
+  anchorHashPreimage,
+  checkWaveProofGates,
+  compareCodeUnits,
+  extractBudgetManifestPayload,
+  isSafeTaskId,
+  receiptSignedPayload,
+  stripLineRange,
+  validateBoardState,
+  validateBudgetReceipt,
+  validateMissionPacket,
+  validateOutcomeAnchor,
+  validateTaskPacket,
+} from '../shared/schemas'
+import type {
+  BoardState,
+  BoardWave,
+  BudgetManifestPayload,
+  BudgetPolicy,
+  BudgetReceipt,
+  OutcomeAnchor,
+  TaskPacket,
+  TaskProgressRecord,
+  WaveProofGate,
+} from '../shared/schemas'
+import { assertBoardTransition, boardPath as boardFilePath, readBoard, readTaskPackets, resolveBaseBranch, withBoardLock, writeBoardAtomic, writeTaskPackets } from './board-store'
+import {
+  CswarmError,
+  EXECUTION_PLAN_TEMPLATE_PATH,
+  errorJson,
+  hexDigestsEqual,
+  hmacSha256Hex,
+  loadPolicy,
+  messageOf,
+  readJsonFile,
+  readReceiptKey,
+  resolveCommit,
+  resolveRepoRoot,
+  sha256Hex,
+  isEntryPoint,
+  writeFileAtomic,
+} from './support'
+
+export const MAX_TASKS_PER_WAVE = 3
+
+export type PlanIssue = { code: string; message: string; task_id?: string; ids?: string[] }
+
+export type PlanOptions = {
+  tasksPath: string
+  boardPath: string
+  outPath: string
+  maxPerWave?: number
+  /** Repository root; defaults to the cwd. */
+  repo?: string
+  now?: Date
+  policyPath?: string
+  templatePath?: string
+}
+
+export type PlanResult = {
+  total_waves: number
+  max_per_wave: number
+  waves: { wave_number: number; task_ids: string[]; worker_ids: string[]; reviewer_id: string }[]
+  board_path: string
+  packets_path: string
+  plan_path: string
+}
+
+type Candidate = {
+  task_id: string
+  title: string
+  raw: Record<string, unknown>
+  payload: BudgetManifestPayload
+  depends_on: string[]
+  satisfies_outcomes: string[]
+  produces_proofs: string[]
+  exclusive_resources?: string[]
+  receipt_hash: string
+  pickup_branch?: string
+  pickup_pr?: string
+}
+
+const REQUIRED_TASK_FIELDS = [
+  'task_id',
+  'title',
+  'tier',
+  'read_only_refs',
+  'edit_targets',
+  'depends_on',
+  'satisfies_outcomes',
+  'produces_proofs',
+  'contract',
+  'verify_cmd',
+  'receipt_hash',
+] as const
+
+function fail(issues: PlanIssue[]): never {
+  const first = issues[0] as PlanIssue
+  const summary = issues.length === 1 ? first.message : `${first.message} (and ${issues.length - 1} more issue(s))`
+  throw new CswarmError(first.code, summary, issues)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tasks
+
+function readTasks(path: string, issues: PlanIssue[]): Candidate[] {
+  const raw = readJsonFile(path, 'INVALID_TASKS', 'tasks file')
+  const list = Array.isArray(raw) ? raw : typeof raw === 'object' && raw !== null && Array.isArray((raw as { tasks?: unknown }).tasks) ? (raw as { tasks: unknown[] }).tasks : undefined
+  if (list === undefined) fail([{ code: 'INVALID_TASKS', message: `${path} must hold { "tasks": [...] } or an array of tasks` }])
+  return parseTasks(list, issues)
+}
+
+function parseTasks(list: readonly unknown[], issues: PlanIssue[]): Candidate[] {
+  if (list.length === 0) fail([{ code: 'EMPTY_TASKS', message: 'tasks[] is empty: there is nothing to plan' }])
+
+  const seen = new Set<string>()
+  const out: Candidate[] = []
+  list.forEach((item, index) => {
+    const where = `tasks[${index}]`
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      issues.push({ code: 'INVALID_TASK', message: `${where}: expected an object` })
+      return
+    }
+    const task = item as Record<string, unknown>
+    const id = task.task_id
+    if (!isSafeTaskId(id)) {
+      issues.push({ code: 'INVALID_TASK_ID', message: `${where}.task_id: ${JSON.stringify(id) ?? 'undefined'} is not a safe slug (letters, digits, "_" or "-", 1..48 chars)` })
+      return
+    }
+    if (seen.has(id)) {
+      issues.push({ code: 'DUPLICATE_TASK_ID', message: `${where}.task_id: duplicate ${JSON.stringify(id)}`, task_id: id })
+      return
+    }
+    seen.add(id)
+
+    const errors: string[] = []
+    const allowed = new Set<string>([...REQUIRED_TASK_FIELDS, ...CANDIDATE_EXTRA_FIELDS, 'exclusive_resources'])
+    for (const key of Object.keys(task)) {
+      if (!allowed.has(key)) errors.push(key === 'worker_id' || key === 'worktree' ? `$.${key}: assigned by plan-waves` : `$.${key}: unknown field`)
+    }
+    for (const key of REQUIRED_TASK_FIELDS) if (task[key] === undefined) errors.push(`$.${key}: required field missing`)
+    const payload = extractBudgetManifestPayload(task)
+    if (!payload.ok) errors.push(...payload.errors)
+    for (const key of ['pickup_branch', 'pickup_pr'] as const) {
+      if (task[key] !== undefined && (typeof task[key] !== 'string' || (task[key] as string).trim() === '' || /[\x00-\x1f`]/.test(task[key] as string))) {
+        errors.push(`$.${key}: expected a non-empty single-line string without backticks`)
+      }
+    }
+    if (payload.ok) {
+      // Shape-check the packet this task becomes (paths now canonical); a self-dependency is left to the cycle check.
+      const probe = packetOf(task, payload.value, 1)
+      const verdict = validateTaskPacket(probe)
+      if (!verdict.ok) errors.push(...verdict.errors.filter(error => !error.startsWith("$.depends_on: must not contain the task's own id")))
+    }
+    if (errors.length > 0 || !payload.ok) {
+      issues.push({ code: 'INVALID_TASK', message: `task ${id} is invalid: ${[...new Set(errors)].join('; ')}`, task_id: id })
+      return
+    }
+    out.push({
+      task_id: id,
+      title: task.title as string,
+      raw: task,
+      payload: payload.value,
+      depends_on: task.depends_on as string[],
+      satisfies_outcomes: task.satisfies_outcomes as string[],
+      produces_proofs: task.produces_proofs as string[],
+      ...(task.exclusive_resources === undefined ? {} : { exclusive_resources: task.exclusive_resources as string[] }),
+      receipt_hash: task.receipt_hash as string,
+      ...(task.pickup_branch === undefined ? {} : { pickup_branch: task.pickup_branch as string }),
+      ...(task.pickup_pr === undefined ? {} : { pickup_pr: task.pickup_pr as string }),
+    })
+  })
+  return out.sort((a, b) => compareCodeUnits(a.task_id, b.task_id))
+}
+
+export function workerIdOf(wave: number, taskId: string): string {
+  return `w${wave}-${taskId}`
+}
+
+function packetOf(task: Record<string, unknown>, payload: BudgetManifestPayload, wave: number): TaskPacket {
+  const id = task.task_id as string
+  return {
+    task_id: id,
+    title: task.title as string,
+    worker_id: workerIdOf(wave, id),
+    tier: payload.tier,
+    worktree: `.swarm/wt/${workerIdOf(wave, id)}`,
+    read_only_refs: payload.read_only_refs,
+    edit_targets: payload.edit_targets,
+    ...(task.exclusive_resources === undefined ? {} : { exclusive_resources: task.exclusive_resources as string[] }),
+    depends_on: task.depends_on as string[],
+    satisfies_outcomes: task.satisfies_outcomes as string[],
+    produces_proofs: task.produces_proofs as string[],
+    contract: payload.contract,
+    verify_cmd: payload.verify_cmd,
+    receipt_hash: task.receipt_hash as string,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Board draft and anchor
+
+const BOARD_FIELDS = new Set([
+  'schema_version',
+  'mission',
+  'base_branch',
+  'base_commit',
+  'staging_branch',
+  'supervisor_pid',
+  'started_at',
+  'updated_at',
+  'outcome_anchor',
+  'wave_number',
+  'total_waves',
+  'status',
+  'waves',
+  'tasks',
+  'agent_ledger',
+  'deterministic_zero_token_steps',
+  'completed_commits',
+  'decisions',
+  'review_cycles',
+  'escalation',
+  'wave_proof_gates',
+])
+
+type Draft = Record<string, unknown> & { mission: BoardState['mission']; outcome_anchor: OutcomeAnchor }
+
+function readDraft(path: string, issues: PlanIssue[]): Draft | undefined {
+  const raw = readJsonFile(path, 'INVALID_BOARD', 'board')
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    issues.push({ code: 'INVALID_BOARD', message: `${path} must hold a JSON object` })
+    return undefined
+  }
+  const board = raw as Record<string, unknown>
+  const errors: string[] = []
+  for (const key of Object.keys(board)) if (!BOARD_FIELDS.has(key)) errors.push(`$.${key}: unknown field`)
+  const mission = validateMissionPacket(board.mission)
+  if (!mission.ok) errors.push(...mission.errors.map(error => error.replace(/^\$/, '$.mission')))
+  if (board.status !== undefined && board.status !== 'PROPOSED' && board.status !== 'APPROVED') {
+    issues.push({ code: 'BOARD_NOT_PLANNABLE', message: `board status ${JSON.stringify(board.status)} is past planning (only PROPOSED or APPROVED can be planned)` })
+  }
+  if (board.wave_number !== undefined && board.wave_number !== 0) {
+    issues.push({ code: 'BOARD_NOT_PLANNABLE', message: `board wave_number is ${JSON.stringify(board.wave_number)}: a started run is never re-planned` })
+  }
+  if (Array.isArray(board.waves) && board.waves.some(wave => typeof wave !== 'object' || wave === null || (wave as { phase?: unknown }).phase !== 'QUEUED')) {
+    issues.push({ code: 'BOARD_NOT_PLANNABLE', message: 'the board has a wave that is no longer QUEUED' })
+  }
+  const anchor = validateOutcomeAnchor(board.outcome_anchor)
+  if (!anchor.ok) {
+    issues.push({ code: 'INVALID_ANCHOR', message: `board.outcome_anchor is invalid: ${anchor.errors.join('; ')}` })
+  } else {
+    const expected = sha256Hex(anchorHashPreimage(anchor.value))
+    if (anchor.value.anchor_hash !== expected) {
+      issues.push({ code: 'INVALID_ANCHOR_HASH', message: `board.outcome_anchor.anchor_hash ${anchor.value.anchor_hash} != sha256(canonical anchor) ${expected}: the anchor was edited after it was hashed` })
+    }
+    if (mission.ok && canonicalJson(mission.value.outcome_anchor) !== canonicalJson(anchor.value)) {
+      issues.push({ code: 'INVALID_ANCHOR_HASH', message: 'board.outcome_anchor differs from board.mission.outcome_anchor' })
+    }
+  }
+  if (errors.length > 0) issues.push({ code: 'INVALID_BOARD', message: `the board is invalid: ${errors.join('; ')}` })
+  return errors.length === 0 && anchor.ok && mission.ok ? (board as Draft) : undefined
+}
+
+type Coverage = { task_id: string; satisfies_outcomes: readonly string[]; produces_proofs: readonly string[] }
+
+function checkCoverage(tasks: readonly Coverage[], anchor: OutcomeAnchor, gates: readonly WaveProofGate[], issues: PlanIssue[], alreadyCovered: readonly Coverage[] = []): void {
+  const ocIds = anchor.must_be_true.map(entry => entry.id)
+  const prIds = anchor.proof_contract.map(entry => entry.id)
+  const known = new Set([...ocIds, ...prIds])
+  const unknown = new Map<string, string[]>()
+  for (const task of tasks) {
+    for (const id of [...task.satisfies_outcomes, ...task.produces_proofs]) {
+      if (!known.has(id)) unknown.set(id, [...(unknown.get(id) ?? []), task.task_id])
+    }
+  }
+  for (const [id, by] of [...unknown].sort((a, b) => compareCodeUnits(a[0], b[0]))) {
+    issues.push({ code: 'UNKNOWN_OUTCOME_OR_PROOF_ID', message: `${id} (referenced by ${by.join(', ')}) is not in the outcome anchor`, ids: [id] })
+  }
+  const all = [...alreadyCovered, ...tasks]
+  const coveredOc = new Set(all.flatMap(task => task.satisfies_outcomes))
+  const missingOc = ocIds.filter(id => !coveredOc.has(id))
+  if (missingOc.length > 0) {
+    issues.push({ code: 'UNCOVERED_OUTCOMES', message: `no task satisfies ${missingOc.join(', ')}`, ids: missingOc })
+  }
+  const coveredPr = new Set([...all.flatMap(task => task.produces_proofs), ...gates.map(gate => gate.proof_id)])
+  const missingPr = prIds.filter(id => !coveredPr.has(id))
+  if (missingPr.length > 0) {
+    issues.push({ code: 'UNCOVERED_PROOFS', message: `no task produces, and no wave_proof_gates entry runs, ${missingPr.join(', ')}`, ids: missingPr })
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dependency DAG
+
+/** Kahn's algorithm; on a cycle, the closed path (rotated to its smallest id) through the remaining nodes. */
+export function findCycle(tasks: ReadonlyMap<string, readonly string[]>): string[] | undefined {
+  const remaining = new Map<string, number>()
+  const dependents = new Map<string, string[]>()
+  for (const [id, deps] of tasks) {
+    remaining.set(id, new Set(deps).size)
+    for (const dep of new Set(deps)) dependents.set(dep, [...(dependents.get(dep) ?? []), id])
+  }
+  const queue = [...remaining].filter(([, degree]) => degree === 0).map(([id]) => id).sort(compareCodeUnits)
+  while (queue.length > 0) {
+    const id = queue.shift() as string
+    remaining.delete(id)
+    for (const next of dependents.get(id) ?? []) {
+      const degree = (remaining.get(next) ?? 0) - 1
+      remaining.set(next, degree)
+      if (degree === 0) queue.push(next)
+    }
+  }
+  if (remaining.size === 0) return undefined
+  // Every remaining node still waits on a remaining dependency: walk those edges until one repeats.
+  const path: string[] = []
+  const at = new Map<string, number>()
+  let node = [...remaining.keys()].sort(compareCodeUnits)[0] as string
+  while (!at.has(node)) {
+    at.set(node, path.length)
+    path.push(node)
+    node = [...new Set(tasks.get(node) ?? [])].filter(dep => remaining.has(dep)).sort(compareCodeUnits)[0] as string
+  }
+  const cycle = path.slice(at.get(node))
+  let start = 0
+  cycle.forEach((id, index) => {
+    if (compareCodeUnits(id, cycle[start] as string) < 0) start = index
+  })
+  const rotated = [...cycle.slice(start), ...cycle.slice(0, start)]
+  return [...rotated, rotated[0] as string]
+}
+
+function ancestorsOf(id: string, deps: ReadonlyMap<string, readonly string[]>): Set<string> {
+  const out = new Set<string>()
+  const stack = [...(deps.get(id) ?? [])]
+  while (stack.length > 0) {
+    const next = stack.pop() as string
+    if (out.has(next)) continue
+    out.add(next)
+    stack.push(...(deps.get(next) ?? []))
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receipts
+
+export function receiptPath(repoRoot: string, receiptHash: string): string {
+  return join(repoRoot, '.swarm', 'receipts', `${receiptHash}.json`)
+}
+
+function verifyReceipt(
+  task: Candidate,
+  repoRoot: string,
+  keyHex: string,
+  policy: BudgetPolicy,
+  policyHash: string,
+  baseCommit: string,
+): { receipt?: BudgetReceipt; issue?: PlanIssue } {
+  const id = task.task_id
+  const path = receiptPath(repoRoot, task.receipt_hash)
+  if (!existsSync(path)) {
+    return { issue: { code: 'MISSING_RECEIPT', message: `task ${id}: no receipt ${task.receipt_hash} in .swarm/receipts/ (run measure-task and attach its receipt_hash)`, task_id: id } }
+  }
+  let receipt: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not a JSON object')
+    receipt = parsed as Record<string, unknown>
+  } catch (error) {
+    return { issue: { code: 'INVALID_RECEIPT', message: `task ${id}: receipt ${task.receipt_hash} is unreadable: ${messageOf(error)}`, task_id: id } }
+  }
+  if (receipt.verdict !== 'ADMIT') {
+    return { issue: { code: 'RECEIPT_NOT_ADMITTED', message: `task ${id}: receipt verdict is ${JSON.stringify(receipt.verdict)}, not "ADMIT"; split the task and re-measure`, task_id: id } }
+  }
+  let expected: string | undefined
+  try {
+    expected = hmacSha256Hex(
+      keyHex,
+      receiptSignedPayload({
+        git_head: receipt.git_head as string,
+        policy_hash: receipt.policy_hash as string,
+        manifest: receipt.manifest as BudgetManifestPayload,
+        measured_initial: receipt.measured_initial as number,
+        verdict: 'ADMIT',
+        assumed_upstream_creations: Array.isArray(receipt.assumed_upstream_creations) ? (receipt.assumed_upstream_creations as string[]) : [],
+      }),
+    )
+  } catch {
+    expected = undefined
+  }
+  if (
+    expected === undefined ||
+    !Array.isArray(receipt.assumed_upstream_creations) ||
+    !hexDigestsEqual(expected, task.receipt_hash) ||
+    receipt.receipt_hash !== task.receipt_hash
+  ) {
+    return { issue: { code: 'INVALID_RECEIPT_SIGNATURE', message: `task ${id}: receipt ${task.receipt_hash} fails HMAC-SHA256 verification against .swarm/receipt.key`, task_id: id } }
+  }
+  if (receipt.policy_hash !== policyHash) {
+    return { issue: { code: 'STALE_POLICY_HASH', message: `task ${id}: receipt was measured under policy ${String(receipt.policy_hash)}, the policy is now ${policyHash}; re-measure`, task_id: id } }
+  }
+  if (receipt.git_head !== baseCommit) {
+    return { issue: { code: 'STALE_GIT_HEAD', message: `task ${id}: receipt was measured at ${String(receipt.git_head)}, the board's base commit is ${baseCommit}; re-measure`, task_id: id } }
+  }
+  if (canonicalJson(receipt.manifest) !== canonicalJson(task.payload)) {
+    return { issue: { code: 'MANIFEST_RECEIPT_MISMATCH', message: `task ${id}: tier/read_only_refs/edit_targets/contract/verify_cmd changed after measurement; re-measure`, task_id: id } }
+  }
+  const verdict = validateBudgetReceipt(receipt, policy)
+  if (!verdict.ok) {
+    return { issue: { code: 'INVALID_RECEIPT', message: `task ${id}: receipt is malformed: ${verdict.errors.join('; ')}`, task_id: id } }
+  }
+  return { receipt: verdict.value }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conflicts and packing
+
+/** An exclusive resource that names a repo path compares as that path; any other name, case-folded. */
+export function normalizeResource(resource: string): string {
+  const parsed = normalizeRepoPath(resource.trim(), { allowLineRange: false, allowGlobs: false })
+  return parsed.ok ? parsed.filePath : resource.trim().toLowerCase()
+}
+
+type Footprint = { edits: Set<string>; reads: Set<string>; exclusive: Set<string> }
+
+function footprintOf(task: Candidate): Footprint {
+  return {
+    edits: new Set(task.payload.edit_targets),
+    reads: new Set(task.payload.read_only_refs.map(stripLineRange)),
+    exclusive: new Set((task.exclusive_resources ?? []).map(normalizeResource)),
+  }
+}
+
+function intersects(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const item of a) if (b.has(item)) return true
+  return false
+}
+
+/**
+ * u and v may not share a wave when one writes what the other writes or reads (line ranges
+ * stripped), or both claim an exclusive resource. An exclusive resource that is a path also
+ * excludes a task that edits that path.
+ */
+export function tasksConflict(u: Footprint, v: Footprint): boolean {
+  return (
+    intersects(u.edits, v.edits) ||
+    intersects(u.edits, v.reads) ||
+    intersects(v.edits, u.reads) ||
+    intersects(u.exclusive, v.exclusive) ||
+    intersects(u.exclusive, v.edits) ||
+    intersects(v.exclusive, u.edits)
+  )
+}
+
+/** Greedy deterministic packing: at wave w, ready tasks (all deps in earlier waves) in task_id order. */
+export function packWaves(tasks: readonly Candidate[], maxPerWave: number): string[][] {
+  const footprints = new Map(tasks.map(task => [task.task_id, footprintOf(task)]))
+  const byId = new Map(tasks.map(task => [task.task_id, task]))
+  const scheduledBefore = new Set<string>()
+  const unscheduled = new Set(tasks.map(task => task.task_id))
+  const waves: string[][] = []
+  while (unscheduled.size > 0) {
+    const ready = [...unscheduled]
+      .filter(id => (byId.get(id) as Candidate).depends_on.every(dep => scheduledBefore.has(dep)))
+      .sort(compareCodeUnits)
+    if (ready.length === 0) throw new CswarmError('DEPENDENCY_CYCLE', 'no task is ready: the dependency graph has a cycle')
+    const wave: string[] = []
+    for (const id of ready) {
+      if (wave.length >= maxPerWave) break
+      const mine = footprints.get(id) as Footprint
+      if (wave.every(other => !tasksConflict(mine, footprints.get(other) as Footprint))) wave.push(id)
+    }
+    for (const id of wave) unscheduled.delete(id)
+    for (const id of wave) scheduledBefore.add(id)
+    waves.push(wave)
+  }
+  return waves
+}
+
+// ---------------------------------------------------------------------------------------------
+// Execution plan
+
+function code(text: string): string {
+  return text.includes('`') ? `\`\` ${text} \`\`` : `\`${text}\``
+}
+
+export function groupDigits(value: number): string {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+function kTokens(value: number): string {
+  return value % 1000 === 0 ? `${value / 1000}k` : groupDigits(value)
+}
+
+const TIER_LABEL = { haiku: 'Haiku', sonnet: 'Sonnet' } as const
+
+/** Fills `{{name}}` placeholders; an unknown or unused placeholder is an error, never a silent blank. */
+export function renderTemplate(template: string, values: Readonly<Record<string, string>>): string {
+  const used = new Set<string>()
+  const out = template.replace(/\{\{([a-z_]+)\}\}/g, (_, name: string) => {
+    const value = values[name]
+    if (value === undefined) throw new CswarmError('INVALID_TEMPLATE', `execution-plan template uses unknown placeholder {{${name}}}`)
+    used.add(name)
+    return value
+  })
+  const unused = Object.keys(values).filter(name => !used.has(name))
+  if (unused.length > 0) throw new CswarmError('INVALID_TEMPLATE', `execution-plan template is missing {{${unused.join('}}, {{')}}}`)
+  return out
+}
+
+function renderPlan(
+  template: string,
+  board: BoardState,
+  packets: ReadonlyMap<string, TaskPacket>,
+  candidates: ReadonlyMap<string, Candidate>,
+  policy: BudgetPolicy,
+  policyHash: string,
+  maxPerWave: number,
+): string {
+  const anchor = board.outcome_anchor
+  const proofs = new Map(anchor.proof_contract.map(proof => [proof.id, proof]))
+  const invariants = anchor.must_not_break.map(entry => entry.id)
+  const gates = board.wave_proof_gates ?? []
+  const sections = board.waves.map(wave => {
+    const n = wave.wave_number
+    const heading = n === 1 ? `## Wave 1 — Running next` : `## Wave ${n} — Queued, fresh workers + receipt refresh`
+    const lines = [heading, '']
+    for (const id of wave.task_ids) {
+      const packet = packets.get(id) as TaskPacket
+      const record = board.tasks[id] as TaskProgressRecord
+      const candidate = candidates.get(id) as Candidate
+      const tier = policy[packet.tier]
+      const tags = [...packet.satisfies_outcomes, ...packet.produces_proofs]
+      lines.push(
+        `- **${id}** · ${packet.title} — worker ${code(packet.worker_id)} · ${TIER_LABEL[packet.tier]} (${code(tier.model)}) · ` +
+          `${groupDigits(record.measured_initial_tokens)} / ${groupDigits(tier.maxInitial)} initial tokens · ` +
+          `${tags.length > 0 ? tags.join(', ') : 'no OC/PR tags'} · after: ${packet.depends_on.length > 0 ? packet.depends_on.join(', ') : 'none'}`,
+      )
+      const pickup = [
+        ...(candidate.pickup_branch === undefined ? [] : [`branch ${code(candidate.pickup_branch)}`]),
+        ...(candidate.pickup_pr === undefined ? [] : [`PR ${candidate.pickup_pr}`]),
+      ]
+      if (pickup.length > 0) lines.push(`  - picks up from ${pickup.join(' · ')}`)
+    }
+    const waveOutcomes = [...new Set(wave.task_ids.flatMap(id => (packets.get(id) as TaskPacket).satisfies_outcomes))].sort(compareCodeUnits)
+    const waveProofs = [
+      ...new Set([
+        ...wave.task_ids.flatMap(id => (packets.get(id) as TaskPacket).produces_proofs),
+        ...gates.filter(gate => gate.wave === n || (gate.wave === 'FINAL' && n === board.total_waves)).map(gate => gate.proof_id),
+      ]),
+    ].sort(compareCodeUnits)
+    const audit = [...waveOutcomes, ...invariants, ...waveProofs]
+    const proofText =
+      waveProofs.length === 0
+        ? 'no PR-* proof is due in this wave'
+        : `proofs ${waveProofs
+            .map(proofId => {
+              const proof = proofs.get(proofId)
+              return proof === undefined || proof.cmd.trim() === '' ? `${proofId} (manual check)` : `${proofId} (${code(proof.cmd)})`
+            })
+            .join(', ')}`
+    const merge = board.mission.merge_cmd === undefined ? `merge into ${code(board.staging_branch)} (supervisor default)` : code(board.mission.merge_cmd)
+    lines.push(
+      '',
+      `**Closure gates, in order — Wave ${n} contexts retire only after both pass:**`,
+      '',
+      `1. ${code(wave.reviewer_id)} (${code(policy.opus_reviewer.model)}, fresh 0-history context): 3-axis review (correctness, scope & design, tests) + security pass + Outcome Audit Matrix over ${audit.join(', ')}`,
+      `2. Deterministic merge & proof gate: ${merge}, then ${proofText}`,
+    )
+    return lines.join('\n')
+  })
+  const caps = (soft: number, hard: number) => `${kTokens(soft)}/${kTokens(hard)}`
+  return renderTemplate(template, {
+    mission_id: board.mission.mission_id,
+    total_waves: String(board.total_waves),
+    max_per_wave: String(maxPerWave),
+    total_tasks: String(Object.keys(board.tasks).length),
+    staging_branch: code(board.staging_branch),
+    base_branch: code(board.base_branch),
+    base_commit_short: code(board.base_commit.slice(0, 12)),
+    reviewer_model: code(policy.opus_reviewer.model),
+    haiku_caps: caps(policy.haiku.softCap, policy.haiku.hardCap),
+    sonnet_caps: caps(policy.sonnet.softCap, policy.sonnet.hardCap),
+    opus_caps: caps(policy.opus_reviewer.softCap, policy.opus_reviewer.hardCap),
+    policy_hash_short: code(policyHash.slice(0, 12)),
+    wave_sections: sections.join('\n\n'),
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan
+
+/**
+ * Plans the waves. The whole read-check-write runs under the board lock that board-store's
+ * `updateBoard` uses, so a supervisor updating the ledger never interleaves with a plan; an
+ * existing valid board must still be plannable and the plan must respect its fixed fields.
+ */
+export async function planWaves(options: PlanOptions): Promise<PlanResult> {
+  const maxPerWave = options.maxPerWave ?? MAX_TASKS_PER_WAVE
+  if (!Number.isSafeInteger(maxPerWave) || maxPerWave < 1 || maxPerWave > MAX_TASKS_PER_WAVE) {
+    throw new CswarmError('USAGE', `--max-per-wave must be an integer in 1..${MAX_TASKS_PER_WAVE}, got ${String(maxPerWave)}`)
+  }
+  const root = resolveRepoRoot(options.repo ?? process.cwd())
+  return withBoardLock(root, () => planWavesLocked(options, root, maxPerWave))
+}
+
+/** The current `.swarm/board.json` when it is a full valid board; undefined when absent or only a draft. */
+function existingBoard(root: string): BoardState | undefined {
+  try {
+    return readBoard(root)
+  } catch (error) {
+    if (error instanceof CswarmError && (error.code === 'BOARD_MISSING' || error.code === 'INVALID_BOARD')) return undefined
+    throw error
+  }
+}
+
+function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number): PlanResult {
+  const { policy, policyHash } = loadPolicy(options.policyPath)
+  const issues: PlanIssue[] = []
+  const existing = existingBoard(root)
+  if (existing !== undefined) {
+    if ((existing.status !== 'PROPOSED' && existing.status !== 'APPROVED') || existing.wave_number !== 0 || existing.waves.some(wave => wave.phase !== 'QUEUED')) {
+      fail([{ code: 'BOARD_NOT_PLANNABLE', message: `${boardFilePath(root)} is ${existing.status} at wave ${existing.wave_number}: a started run is never re-planned` }])
+    }
+  }
+
+  const tasks = readTasks(options.tasksPath, issues)
+  const draft = readDraft(options.boardPath, issues)
+  if (issues.length > 0 || draft === undefined) fail(issues)
+  const byId = new Map(tasks.map(task => [task.task_id, task]))
+
+  const gateErrors: string[] = []
+  checkWaveProofGates(draft.wave_proof_gates, '$.wave_proof_gates', gateErrors, draft.outcome_anchor, undefined)
+  if (gateErrors.length > 0) issues.push({ code: 'INVALID_WAVE_PROOF_GATES', message: gateErrors.join('; ') })
+  const gates = gateErrors.length === 0 ? ((draft.wave_proof_gates as WaveProofGate[] | undefined) ?? []) : []
+  checkCoverage(tasks, draft.outcome_anchor, gates, issues)
+
+  // Dependencies: unknown ids first, then cycles.
+  let graphOk = true
+  for (const task of tasks) {
+    const unknown = task.depends_on.filter(dep => !byId.has(dep))
+    if (unknown.length > 0) {
+      graphOk = false
+      issues.push({ code: 'UNKNOWN_DEPENDENCY_ID', message: `task ${task.task_id} depends on unknown task(s) ${unknown.join(', ')}`, task_id: task.task_id, ids: unknown })
+    }
+  }
+  const deps = new Map(tasks.map(task => [task.task_id, task.depends_on]))
+  if (graphOk) {
+    const cycle = findCycle(deps)
+    if (cycle !== undefined) {
+      graphOk = false
+      issues.push({ code: 'DEPENDENCY_CYCLE', message: `depends_on has a cycle: ${cycle.join(' -> ')}`, ids: cycle })
+    }
+  }
+
+  // Receipts, measured at the board's base commit.
+  let baseCommit: string
+  try {
+    baseCommit = resolveCommit(root, typeof draft.base_commit === 'string' ? draft.base_commit : 'HEAD')
+  } catch (error) {
+    fail([...issues, { code: error instanceof CswarmError ? error.code : 'INVALID_GIT_COMMIT', message: messageOf(error) }])
+  }
+  const receipts = new Map<string, BudgetReceipt>()
+  let keyHex: string | undefined
+  try {
+    keyHex = readReceiptKey(root)
+  } catch (error) {
+    issues.push({ code: error instanceof CswarmError ? error.code : 'INVALID_RECEIPT_KEY', message: messageOf(error) })
+  }
+  if (keyHex !== undefined) {
+    for (const task of tasks) {
+      const { receipt, issue } = verifyReceipt(task, root, keyHex, policy, policyHash, baseCommit)
+      if (issue !== undefined) issues.push(issue)
+      if (receipt !== undefined) receipts.set(task.task_id, receipt)
+    }
+  }
+
+  // Assumed upstream creations must be created by a transitive dependency.
+  if (graphOk) {
+    for (const task of tasks) {
+      const assumed = receipts.get(task.task_id)?.assumed_upstream_creations ?? []
+      if (assumed.length === 0) continue
+      const produced = new Set([...ancestorsOf(task.task_id, deps)].flatMap(id => byId.get(id)?.payload.edit_targets ?? []))
+      const unproduced = assumed.filter(path => !produced.has(path))
+      if (unproduced.length > 0) {
+        issues.push({
+          code: 'UNPRODUCED_UPSTREAM_CREATION',
+          message: `task ${task.task_id} assumes ${unproduced.join(', ')} will exist, but no task it depends on (transitively) edits ${unproduced.length === 1 ? 'it' : 'them'}`,
+          task_id: task.task_id,
+          ids: unproduced,
+        })
+      }
+    }
+  }
+  if (issues.length > 0) fail(issues)
+
+  // Pack, stamp and validate.
+  const waveIds = packWaves(tasks, maxPerWave)
+  const packets = new Map<string, TaskPacket>()
+  const records: Record<string, TaskProgressRecord> = {}
+  const waves: BoardWave[] = waveIds.map((ids, index) => {
+    const n = index + 1
+    for (const id of ids) {
+      const task = byId.get(id) as Candidate
+      const packet = packetOf(task.raw, task.payload, n)
+      const verdict = validateTaskPacket(packet)
+      if (!verdict.ok) fail([{ code: 'INVALID_TASK_PACKET', message: `packed task ${id} is invalid: ${verdict.errors.join('; ')}`, task_id: id }])
+      packets.set(id, packet)
+      records[id] = {
+        task_id: id,
+        title: task.title,
+        wave: n,
+        worker_id: packet.worker_id,
+        tier: packet.tier,
+        depends_on: packet.depends_on,
+        satisfies_outcomes: packet.satisfies_outcomes,
+        produces_proofs: packet.produces_proofs,
+        measured_initial_tokens: (receipts.get(id) as BudgetReceipt).measured_initial,
+        status: 'QUEUED',
+        current_action: '',
+        turn: 0,
+        max_turns: policy[packet.tier].maxTurns,
+        step_context_tokens: 0,
+        peak_step_context_tokens: 0,
+      }
+    }
+    return { wave_number: n, phase: 'QUEUED', task_ids: ids, review_cycles: 0, reviewer_id: `reviewer-w${n}` }
+  })
+
+  const lateGates = gates.filter(gate => gate.wave !== 'FINAL' && gate.wave > waves.length)
+  if (lateGates.length > 0) {
+    fail([
+      {
+        code: 'INVALID_WAVE_PROOF_GATES',
+        message: `wave_proof_gates name wave(s) past the last of ${waves.length}: ${lateGates.map(gate => `${gate.proof_id}@${String(gate.wave)}`).join(', ')}`,
+        ids: lateGates.map(gate => gate.proof_id),
+      },
+    ])
+  }
+
+  const mission = draft.mission
+  // A detached primary checkout is recorded as DETACHED_HEAD, exactly as board-store's initBoard does.
+  const baseBranch = typeof draft.base_branch === 'string' ? draft.base_branch : resolveBaseBranch(root)
+  const now = (options.now ?? new Date()).toISOString()
+  const startedAt = typeof draft.started_at === 'string' && Date.parse(draft.started_at) <= Date.parse(now) ? draft.started_at : now
+  const board: BoardState = {
+    schema_version: 1,
+    mission,
+    base_branch: baseBranch,
+    base_commit: baseCommit,
+    staging_branch: typeof draft.staging_branch === 'string' ? draft.staging_branch : `swarm/${mission.mission_id}`,
+    ...(typeof draft.supervisor_pid === 'number' ? { supervisor_pid: draft.supervisor_pid } : {}),
+    started_at: startedAt,
+    updated_at: now,
+    outcome_anchor: draft.outcome_anchor,
+    wave_number: 0,
+    total_waves: waves.length,
+    status: draft.status === 'PROPOSED' ? 'PROPOSED' : 'APPROVED',
+    waves,
+    tasks: records,
+    agent_ledger: Array.isArray(draft.agent_ledger) ? (draft.agent_ledger as BoardState['agent_ledger']) : [],
+    // Planning itself is a deterministic zero-token step.
+    deterministic_zero_token_steps: (typeof draft.deterministic_zero_token_steps === 'number' ? draft.deterministic_zero_token_steps : 0) + 1,
+    completed_commits: Array.isArray(draft.completed_commits) ? (draft.completed_commits as string[]) : [],
+    decisions: Array.isArray(draft.decisions) ? (draft.decisions as BoardState['decisions']) : [],
+    review_cycles: typeof draft.review_cycles === 'number' ? draft.review_cycles : 0,
+    ...(draft.escalation === undefined ? {} : { escalation: draft.escalation as BoardState['escalation'] }),
+    ...(gates.length === 0 ? {} : { wave_proof_gates: gates }),
+  }
+  const boardCheck = validateBoardState(board)
+  if (!boardCheck.ok) fail([{ code: 'INVALID_BOARD_STATE', message: `the planned board is invalid: ${boardCheck.errors.join('; ')}` }])
+  // Same contract as updateBoard: fixed fields, the anchor and the append-only ledger hold.
+  if (existing !== undefined) assertBoardTransition(existing, board)
+
+  const template = readFileSync(options.templatePath ?? EXECUTION_PLAN_TEMPLATE_PATH, 'utf8')
+  const plan = renderPlan(template, board, packets, byId, policy, policyHash, maxPerWave)
+
+  // Write the plan and packets first; the board is the commit point.
+  const swarmDir = join(root, '.swarm')
+  const planPath = resolve(options.outPath)
+  const packetsPath = join(swarmDir, 'task-packets.json')
+  const boardPath = boardFilePath(root)
+  mkdirSync(dirname(planPath), { recursive: true })
+  writeFileAtomic(planPath, plan.endsWith('\n') ? plan : `${plan}\n`, 0o644)
+  const orderedPackets = waveIds.flat().map(id => packets.get(id) as TaskPacket)
+  writeTaskPackets(root, { base_commit: baseCommit, packets: orderedPackets })
+  writeBoardAtomic(root, board)
+
+  return {
+    total_waves: waves.length,
+    max_per_wave: maxPerWave,
+    waves: waves.map(wave => ({
+      wave_number: wave.wave_number,
+      task_ids: wave.task_ids,
+      worker_ids: wave.task_ids.map(id => (packets.get(id) as TaskPacket).worker_id),
+      reviewer_id: wave.reviewer_id,
+    })),
+    board_path: boardPath,
+    packets_path: packetsPath,
+    plan_path: planPath,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mid-run re-plan (a wave-boundary split by a fresh orchestrator)
+
+export type ReplanOptions = {
+  repoRoot: string
+  /** Candidate tasks for every not-yet-run wave, each with its ADMIT receipt_hash measured at `stagingHead`. */
+  tasks: readonly unknown[]
+  /** The first wave to replace; waves before it must be MERGED. */
+  fromWave: number
+  /** The `swarm/<mission_id>` commit every receipt must be measured at. */
+  stagingHead: string
+  maxPerWave?: number
+  policyPath?: string
+}
+
+export type ReplanResult = {
+  total_waves: number
+  waves: { wave_number: number; task_ids: string[]; worker_ids: string[]; reviewer_id: string }[]
+  removed_task_ids: string[]
+}
+
+/**
+ * Replaces waves `fromWave..` of a running board with a fresh deterministic packing of `tasks`,
+ * keeping every merged wave, its task records and the whole ledger. Receipts are verified at the
+ * staging head; coverage counts outcomes and proofs already delivered by merged tasks; dependencies
+ * may name merged tasks. Runs under the board lock and writes the board and the task packets.
+ */
+export async function replanRemainingWaves(options: ReplanOptions): Promise<ReplanResult> {
+  const root = resolveRepoRoot(options.repoRoot)
+  const maxPerWave = options.maxPerWave ?? MAX_TASKS_PER_WAVE
+  if (!Number.isSafeInteger(maxPerWave) || maxPerWave < 1 || maxPerWave > MAX_TASKS_PER_WAVE) {
+    throw new CswarmError('USAGE', `maxPerWave must be an integer in 1..${MAX_TASKS_PER_WAVE}, got ${String(maxPerWave)}`)
+  }
+  return withBoardLock(root, () => {
+    const { policy, policyHash } = loadPolicy(options.policyPath)
+    const previous = readBoard(root)
+    const from = options.fromWave
+    if (!Number.isSafeInteger(from) || from < 1 || from > previous.total_waves + 1) {
+      fail([{ code: 'USAGE', message: `fromWave ${String(from)} is outside 1..${previous.total_waves + 1}` }])
+    }
+    if (previous.wave_number !== from - 1) {
+      fail([{ code: 'BOARD_NOT_PLANNABLE', message: `the board is at wave ${previous.wave_number}; waves from ${from} can be re-planned only between waves ${from - 1} and ${from}` }])
+    }
+    if (['ABORTING', 'ABORTED', 'DONE', 'FAILED', 'BLOCKED'].includes(previous.status)) {
+      fail([{ code: 'BOARD_NOT_PLANNABLE', message: `the board is ${previous.status}` }])
+    }
+    const kept = previous.waves.slice(0, from - 1)
+    if (kept.some(wave => wave.phase !== 'MERGED')) fail([{ code: 'BOARD_NOT_PLANNABLE', message: 'a wave before the re-planned ones has not merged' }])
+    const keptIds = new Set(kept.flatMap(wave => wave.task_ids))
+    const removed = previous.waves.slice(from - 1).flatMap(wave => wave.task_ids)
+
+    const issues: PlanIssue[] = []
+    const tasks = parseTasks(options.tasks, issues)
+    for (const task of tasks) {
+      if (keptIds.has(task.task_id)) issues.push({ code: 'DUPLICATE_TASK_ID', message: `task ${task.task_id} already ran in a merged wave`, task_id: task.task_id })
+    }
+    const gates = previous.wave_proof_gates ?? []
+    const done = [...keptIds].map(id => previous.tasks[id] as TaskProgressRecord)
+    checkCoverage(tasks, previous.outcome_anchor, gates, issues, done)
+
+    const byId = new Map(tasks.map(task => [task.task_id, task]))
+    // Only edges between new tasks order the new waves; a merged dependency is already satisfied.
+    const deps = new Map(tasks.map(task => [task.task_id, task.depends_on.filter(dep => byId.has(dep))]))
+    let graphOk = true
+    for (const task of tasks) {
+      const unknown = task.depends_on.filter(dep => !byId.has(dep) && !keptIds.has(dep))
+      if (unknown.length > 0) {
+        graphOk = false
+        issues.push({ code: 'UNKNOWN_DEPENDENCY_ID', message: `task ${task.task_id} depends on unknown task(s) ${unknown.join(', ')}`, task_id: task.task_id, ids: unknown })
+      }
+    }
+    if (graphOk) {
+      const cycle = findCycle(deps)
+      if (cycle !== undefined) {
+        graphOk = false
+        issues.push({ code: 'DEPENDENCY_CYCLE', message: `depends_on has a cycle: ${cycle.join(' -> ')}`, ids: cycle })
+      }
+    }
+    const stagingHead = resolveCommit(root, options.stagingHead)
+    const receipts = new Map<string, BudgetReceipt>()
+    let keyHex: string | undefined
+    try {
+      keyHex = readReceiptKey(root)
+    } catch (error) {
+      issues.push({ code: error instanceof CswarmError ? error.code : 'INVALID_RECEIPT_KEY', message: messageOf(error) })
+    }
+    if (keyHex !== undefined) {
+      for (const task of tasks) {
+        const { receipt, issue } = verifyReceipt(task, root, keyHex, policy, policyHash, stagingHead)
+        if (issue !== undefined) issues.push(issue)
+        if (receipt !== undefined) receipts.set(task.task_id, receipt)
+      }
+    }
+    if (graphOk) {
+      for (const task of tasks) {
+        const assumed = receipts.get(task.task_id)?.assumed_upstream_creations ?? []
+        const produced = new Set([...ancestorsOf(task.task_id, deps)].flatMap(id => byId.get(id)?.payload.edit_targets ?? []))
+        const unproduced = assumed.filter(path => !produced.has(path))
+        if (unproduced.length > 0) {
+          issues.push({ code: 'UNPRODUCED_UPSTREAM_CREATION', message: `task ${task.task_id} assumes ${unproduced.join(', ')} will exist, but no new task it depends on edits it`, task_id: task.task_id, ids: unproduced })
+        }
+      }
+    }
+    if (issues.length > 0) fail(issues)
+
+    const packable = tasks.map(task => ({ ...task, depends_on: deps.get(task.task_id) ?? [] }))
+    const waveIds = packWaves(packable, maxPerWave)
+    const { packets: oldPackets } = readTaskPackets(root)
+    const keptPackets = oldPackets.filter(packet => keptIds.has(packet.task_id))
+    const usedWorkers = new Set(keptPackets.map(packet => packet.worker_id))
+    const packets: TaskPacket[] = []
+    const records: Record<string, TaskProgressRecord> = Object.fromEntries([...keptIds].map(id => [id, previous.tasks[id] as TaskProgressRecord]))
+    const waves: BoardWave[] = waveIds.map((ids, index) => {
+      const n = from + index
+      for (const id of ids) {
+        const task = byId.get(id) as Candidate
+        const packet = packetOf(task.raw, task.payload, n)
+        if (usedWorkers.has(packet.worker_id)) fail([{ code: 'DUPLICATE_WORKER_ID', message: `worker ${packet.worker_id} already ran`, task_id: id }])
+        const verdict = validateTaskPacket(packet)
+        if (!verdict.ok) fail([{ code: 'INVALID_TASK_PACKET', message: `packed task ${id} is invalid: ${verdict.errors.join('; ')}`, task_id: id }])
+        packets.push(packet)
+        records[id] = {
+          task_id: id,
+          title: task.title,
+          wave: n,
+          worker_id: packet.worker_id,
+          tier: packet.tier,
+          depends_on: packet.depends_on,
+          satisfies_outcomes: packet.satisfies_outcomes,
+          produces_proofs: packet.produces_proofs,
+          measured_initial_tokens: (receipts.get(id) as BudgetReceipt).measured_initial,
+          status: 'QUEUED',
+          current_action: '',
+          turn: 0,
+          max_turns: policy[packet.tier].maxTurns,
+          step_context_tokens: 0,
+          peak_step_context_tokens: 0,
+        }
+      }
+      return { wave_number: n, phase: 'QUEUED', task_ids: ids, review_cycles: 0, reviewer_id: `reviewer-w${n}` }
+    })
+    const totalWaves = kept.length + waves.length
+    const late = gates.filter(gate => gate.wave !== 'FINAL' && gate.wave > totalWaves)
+    if (late.length > 0) {
+      fail([{ code: 'INVALID_WAVE_PROOF_GATES', message: `wave_proof_gates name wave(s) past the last of ${totalWaves}`, ids: late.map(gate => gate.proof_id) }])
+    }
+    const next: BoardState = {
+      ...structuredClone(previous),
+      waves: [...structuredClone(kept), ...waves],
+      tasks: records,
+      total_waves: totalWaves,
+      deterministic_zero_token_steps: previous.deterministic_zero_token_steps + 1,
+    }
+    const check = validateBoardState(next)
+    if (!check.ok) fail([{ code: 'INVALID_BOARD_STATE', message: `the re-planned board is invalid: ${check.errors.join('; ')}` }])
+    assertBoardTransition(previous, next)
+    writeTaskPackets(root, { base_commit: previous.base_commit, packets: [...keptPackets, ...packets] })
+    writeBoardAtomic(root, next)
+    return {
+      total_waves: totalWaves,
+      waves: waves.map(wave => ({
+        wave_number: wave.wave_number,
+        task_ids: wave.task_ids,
+        worker_ids: wave.task_ids.map(id => workerIdOf(wave.wave_number, id)),
+        reviewer_id: wave.reviewer_id,
+      })),
+      removed_task_ids: removed.filter(id => !byId.has(id)),
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLI
+
+export const PLAN_USAGE = 'usage: plan-waves --tasks <path> --board <path> --out <path> [--max-per-wave 3] [--repo <path>]'
+
+export function parsePlanArgs(argv: readonly string[]): PlanOptions {
+  const options: Partial<PlanOptions> = {}
+  const seen = new Set<string>()
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i] as string
+    if (seen.has(flag)) throw new CswarmError('USAGE', `${flag} given twice`)
+    seen.add(flag)
+    const next = argv[i + 1]
+    if (next === undefined || next.startsWith('--')) throw new CswarmError('USAGE', `${flag} needs a value`)
+    i++
+    switch (flag) {
+      case '--tasks':
+        options.tasksPath = next
+        break
+      case '--board':
+        options.boardPath = next
+        break
+      case '--out':
+        options.outPath = next
+        break
+      case '--repo':
+        options.repo = next
+        break
+      case '--max-per-wave':
+        if (!/^[0-9]+$/.test(next)) throw new CswarmError('USAGE', `--max-per-wave must be an integer, got ${JSON.stringify(next)}`)
+        options.maxPerWave = Number(next)
+        break
+      default:
+        throw new CswarmError('USAGE', `unknown argument ${JSON.stringify(flag)}`)
+    }
+  }
+  if (options.tasksPath === undefined || options.boardPath === undefined || options.outPath === undefined) {
+    throw new CswarmError('USAGE', '--tasks, --board and --out are required')
+  }
+  const max = options.maxPerWave ?? MAX_TASKS_PER_WAVE
+  if (max < 1 || max > MAX_TASKS_PER_WAVE) throw new CswarmError('USAGE', `--max-per-wave must be in 1..${MAX_TASKS_PER_WAVE}, got ${max}`)
+  return options as PlanOptions
+}
+
+/** Exit 0 with the plan summary; 1 when the plan is refused; 2 on bad flags. */
+export async function main(argv: readonly string[]): Promise<number> {
+  let options: PlanOptions
+  try {
+    options = parsePlanArgs(argv)
+  } catch (error) {
+    process.stdout.write(`${errorJson(error)}\n`)
+    process.stderr.write(`${PLAN_USAGE}\n`)
+    return 2
+  }
+  try {
+    const result = await planWaves(options)
+    process.stdout.write(`${canonicalJson({ ok: true, ...result })}\n`)
+    return 0
+  } catch (error) {
+    process.stdout.write(`${errorJson(error)}\n`)
+    return error instanceof CswarmError && error.code === 'USAGE' ? 2 : 1
+  }
+}
+
+if (isEntryPoint(import.meta.url, ['plan-waves'])) {
+  process.exitCode = await main(process.argv.slice(2))
+}

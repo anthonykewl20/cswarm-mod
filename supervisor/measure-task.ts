@@ -1,0 +1,591 @@
+// Deterministic task budgeter: measures a worker's exact turn-1 context (T_initial) for a candidate
+// manifest and admits it with an HMAC-signed receipt, or says MUST_SPLIT with a largest-first
+// breakdown. Never guesses: exact counts from count_tokens, or a pessimistic bytes/2 bound.
+import { mkdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import {
+  BUDGET_MANIFEST_FIELDS,
+  CANDIDATE_EXTRA_FIELDS,
+  UPSTREAM_CREATION_RESERVE_BYTES,
+  compareCodeUnits,
+  extractBudgetManifestPayload,
+  receiptSignedPayload,
+  stripLineRange,
+  validateBudgetMeasurement,
+  validateBudgetReceipt,
+} from '../shared/schemas'
+import type {
+  BudgetManifestPayload,
+  BudgetMeasurement,
+  BudgetPolicy,
+  BudgetReceipt,
+  MeasuredPiece,
+  MeasurementMode,
+  UnlistedImport,
+  WorkerTier,
+} from '../shared/schemas'
+import { readGoModule, scanLocalImports } from './import-scan'
+import { GitObjectReader, WorkingTreeReader } from './repo-reader'
+import type { RepoReader } from './repo-reader'
+import {
+  CswarmError,
+  ensureSwarmDir,
+  errnoOf,
+  errorJson,
+  hmacSha256Hex,
+  loadPolicy,
+  messageOf,
+  readJsonFile,
+  resolveCommit,
+  resolveRepoRoot,
+  sha256Hex,
+  isEntryPoint,
+  writeFileAtomic,
+} from './support'
+import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, WORKER_HEADER_MAX_CHARS, fileFooter, fileHeader, reservePlaceholder, taskFraming } from './tier-prompts'
+import type { FileMode } from './tier-prompts'
+
+export const COUNT_TOKENS_URL = 'https://api.anthropic.com/v1/messages/count_tokens'
+export const ANTHROPIC_VERSION = '2023-06-01'
+export const COUNT_TOKENS_TIMEOUT_MS = 5_000
+
+
+export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{
+  status: number
+  json(): Promise<unknown>
+}>
+
+export type MeasureOptions = {
+  /** Path of the candidate manifest JSON (or pass `manifest`). */
+  manifestPath?: string
+  manifest?: unknown
+  repo: string
+  commit?: string
+  offlineFallback?: boolean
+  strictExact?: boolean
+  /** The API key; the CLI passes ANTHROPIC_API_KEY. Never logged or written anywhere. */
+  apiKey?: string
+  fetchImpl?: FetchLike
+  timeoutMs?: number
+  policyPath?: string
+}
+
+export type MeasureResult = BudgetMeasurement | BudgetReceipt
+
+// ---------------------------------------------------------------------------------------------
+// Manifest
+
+type Candidate = { payload: BudgetManifestPayload; upstreamCreations: string[] }
+
+export function parseCandidate(value: unknown): Candidate {
+  const errors: string[] = []
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new CswarmError('INVALID_MANIFEST', 'the manifest must be a JSON object')
+  }
+  const record = value as Record<string, unknown>
+  const allowed = new Set<string>([...BUDGET_MANIFEST_FIELDS, ...CANDIDATE_EXTRA_FIELDS])
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      errors.push(
+        key === 'worker_id' || key === 'worktree'
+          ? `$.${key}: assigned by plan-waves after admission, not part of a candidate`
+          : `$.${key}: unknown field`,
+      )
+    }
+  }
+  const payload = extractBudgetManifestPayload(value)
+  if (!payload.ok) errors.push(...payload.errors)
+  const upstream: string[] = []
+  if (record.upstream_creations !== undefined) {
+    if (!Array.isArray(record.upstream_creations)) {
+      errors.push('$.upstream_creations: expected array')
+    } else {
+      record.upstream_creations.forEach((item, index) => {
+        const parsed = normalizeRepoPath(item, { allowLineRange: false, allowGlobs: false })
+        if (!parsed.ok) errors.push(`$.upstream_creations[${index}]: ${parsed.error}`)
+        else if (upstream.includes(parsed.filePath)) errors.push(`$.upstream_creations[${index}]: duplicate ${JSON.stringify(parsed.filePath)}`)
+        else upstream.push(parsed.filePath)
+      })
+    }
+  }
+  if (errors.length > 0 || !payload.ok) throw new CswarmError('INVALID_MANIFEST', 'the candidate manifest is invalid', errors)
+  return { payload: payload.value, upstreamCreations: upstream.sort(compareCodeUnits) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text and line slicing
+
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+/** Text of a file, refusing NUL bytes and invalid UTF-8 (binary files never enter a prompt). */
+export function decodeText(path: string, bytes: Uint8Array): string {
+  if (bytes.includes(0)) throw new CswarmError('BINARY_FILE_UNSUPPORTED', `${path} contains a NUL byte; binary files are not measured`)
+  try {
+    return UTF8.decode(bytes)
+  } catch {
+    throw new CswarmError('BINARY_FILE_UNSUPPORTED', `${path} is not valid UTF-8; binary files are not measured`)
+  }
+}
+
+/** Number of lines: a final line without a terminator counts; a trailing newline adds no empty line. */
+function lineStarts(text: string): number[] {
+  if (text === '') return []
+  const starts = [0]
+  for (let i = text.indexOf('\n'); i !== -1 && i + 1 < text.length; i = text.indexOf('\n', i + 1)) starts.push(i + 1)
+  return starts
+}
+
+export type LineSlice = { content: string; totalLines: number; endLine: number; clamped: boolean }
+
+/** Lines start..end (1-indexed, inclusive) with their original `\n` / `\r\n` endings. */
+export function sliceLines(path: string, text: string, start: number, end: number): LineSlice {
+  const starts = lineStarts(text)
+  const total = starts.length
+  if (total === 0) throw new CswarmError('EMPTY_FILE_LINE_SLICE', `${path}:${start}-${end} slices an empty file`)
+  if (start > total) throw new CswarmError('LINE_RANGE_PAST_EOF', `${path}:${start}-${end} starts past the last line (${total})`)
+  const endLine = Math.min(end, total)
+  const from = starts[start - 1] as number
+  const to = endLine < total ? (starts[endLine] as number) : text.length
+  return { content: text.slice(from, to), totalLines: total, endLine, clamped: end > total }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Token-count cache (.swarm/cache/token-counts.json)
+
+type TokenCache = { entries: Record<string, number>; dirty: boolean; path: string; reset: boolean }
+
+function loadCache(swarmDir: string): TokenCache {
+  const path = join(swarmDir, 'cache', 'token-counts.json')
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') return { entries: {}, dirty: false, path, reset: false }
+    return { entries: {}, dirty: false, path, reset: true }
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const record = parsed as { version?: unknown; entries?: unknown }
+      if (record.version === 1 && typeof record.entries === 'object' && record.entries !== null && !Array.isArray(record.entries)) {
+        const entries: Record<string, number> = {}
+        for (const [key, count] of Object.entries(record.entries as Record<string, unknown>)) {
+          if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) entries[key] = count
+        }
+        return { entries, dirty: false, path, reset: false }
+      }
+    }
+  } catch {
+    // Corrupt JSON: start over with an empty cache, rewritten on the next save.
+  }
+  return { entries: {}, dirty: true, path, reset: true }
+}
+
+function saveCache(cache: TokenCache): void {
+  if (!cache.dirty) return
+  mkdirSync(join(cache.path, '..'), { recursive: true, mode: 0o700 })
+  writeFileAtomic(cache.path, `${canonicalJson({ version: 1, entries: cache.entries })}\n`)
+  cache.dirty = false
+}
+
+// ---------------------------------------------------------------------------------------------
+// count_tokens
+
+class CountError extends Error {}
+
+async function countTokens(
+  fetchImpl: FetchLike,
+  apiKey: string,
+  body: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<number> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const controller = new AbortController()
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new CountError(`count_tokens timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+  })
+  try {
+    const response = await Promise.race([
+      fetchImpl(COUNT_TOKENS_URL, {
+        method: 'POST',
+        headers: { 'x-api-key': apiKey, 'anthropic-version': ANTHROPIC_VERSION, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      }),
+      timeout,
+    ])
+    if (response.status !== 200) throw new CountError(`count_tokens answered HTTP ${response.status}`)
+    const json = (await Promise.race([response.json(), timeout])) as { input_tokens?: unknown }
+    if (typeof json.input_tokens !== 'number' || !Number.isSafeInteger(json.input_tokens) || json.input_tokens < 0) {
+      throw new CountError('count_tokens answered without a valid input_tokens')
+    }
+    return json.input_tokens
+  } catch (error) {
+    if (error instanceof CountError) throw error
+    throw new CountError(`count_tokens network error: ${messageOf(error)}`)
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Measurement
+
+type Piece = MeasuredPiece & {
+  /** Text counted for this piece in exact mode ('' for none). */
+  content: string
+  /** Header + footer, counted with the framing in exact mode. */
+  frame: string
+  cacheKey?: string
+}
+
+type Loaded = { text: string; sha: string; bytes: number }
+
+function loadFile(reader: RepoReader, path: string, cache: Map<string, Loaded>): Loaded {
+  const hit = cache.get(path)
+  if (hit !== undefined) return hit
+  const bytes = reader.read(path)
+  const loaded = { text: decodeText(path, bytes), sha: sha256Hex(bytes), bytes: bytes.length }
+  cache.set(path, loaded)
+  return loaded
+}
+
+function makePiece(base: Omit<Piece, 'bytes' | 'tokens' | 'frame'>, mode: FileMode, filePath: string, lines?: { start: number; end: number }): Piece {
+  const header = fileHeader(filePath, mode, lines)
+  const footer = fileFooter(base.content)
+  return { ...base, frame: header + footer, bytes: Buffer.byteLength(header + base.content + footer, 'utf8'), tokens: 0 }
+}
+
+export function dynamicReserveOf(policy: BudgetPolicy, tier: WorkerTier): number {
+  const t = policy[tier]
+  return t.maxTurns * (t.maxTurnOutput + t.maxToolResultPerTurn) + t.extraReadBudget
+}
+
+export async function measureTask(options: MeasureOptions): Promise<MeasureResult> {
+  if (options.strictExact === true && options.offlineFallback === true) {
+    throw new CswarmError('USAGE', '--strict-exact and --offline-fallback contradict each other')
+  }
+  const { policy, policyHash } = loadPolicy(options.policyPath)
+  const raw = options.manifest ?? readJsonFile(options.manifestPath ?? '', 'INVALID_MANIFEST', 'manifest')
+  const { payload: manifest, upstreamCreations } = parseCandidate(raw)
+  const tierPolicy = policy[manifest.tier]
+
+  const root = resolveRepoRoot(options.repo)
+  const gitHead = resolveCommit(root, options.commit ?? 'HEAD')
+  const reader: RepoReader = options.commit === undefined ? new WorkingTreeReader(root) : new GitObjectReader(root, gitHead)
+
+  const warnings: string[] = []
+  const files = new Map<string, Loaded>()
+  const pieces: Piece[] = []
+  const newEditTargets: string[] = []
+  const assumed: string[] = []
+  const editSet = new Set(manifest.edit_targets)
+  const upstreamSet = new Set(upstreamCreations)
+  const referenced = new Set<string>()
+
+  for (const path of manifest.edit_targets) {
+    const kind = reader.inspect(path)
+    if (kind === 'directory') throw new CswarmError('IS_DIRECTORY', `edit target ${path} is a directory`)
+    if (kind === 'missing') {
+      newEditTargets.push(path)
+      pieces.push(makePiece({ kind: 'new_edit_target', spec: path, content: '' }, 'create', path))
+      continue
+    }
+    const file = loadFile(reader, path, files)
+    pieces.push(
+      makePiece(
+        { kind: 'edit_target', spec: path, content: file.text, file_sha256: file.sha, total_lines: lineStarts(file.text).length, cacheKey: `${file.sha}:full` },
+        'edit',
+        path,
+      ),
+    )
+  }
+
+  for (const spec of manifest.read_only_refs) {
+    const parsed = normalizeRepoPath(spec, { allowLineRange: true, allowGlobs: false })
+    if (!parsed.ok) throw new CswarmError('INVALID_MANIFEST', `${spec}: ${parsed.error}`)
+    const path = parsed.filePath
+    referenced.add(path)
+    const range = parsed.startLine !== undefined && parsed.endLine !== undefined ? { start: parsed.startLine, end: parsed.endLine } : undefined
+    if (editSet.has(path)) {
+      warnings.push(`read_only_ref ${spec} overlaps edit target ${path}, which is injected whole; its bytes are not counted twice`)
+      pieces.push({ kind: 'overlap_skipped', spec, bytes: 0, tokens: 0, content: '', frame: '' })
+      continue
+    }
+    const kind = reader.inspect(path)
+    if (kind === 'directory') throw new CswarmError('IS_DIRECTORY', `read_only_ref ${spec} is a directory`)
+    if (kind === 'missing') {
+      if (!upstreamSet.has(path)) {
+        throw new CswarmError('MISSING_READ_ONLY_REF', `read_only_ref ${spec} does not exist at ${gitHead}; list it in upstream_creations if an earlier task creates it`)
+      }
+      if (!assumed.includes(path)) assumed.push(path)
+      pieces.push(makePiece({ kind: 'upstream_reserve', spec, content: reservePlaceholder(UPSTREAM_CREATION_RESERVE_BYTES) }, 'read', path, range))
+      continue
+    }
+    const file = loadFile(reader, path, files)
+    if (range === undefined) {
+      pieces.push(
+        makePiece(
+          { kind: 'read_only_ref', spec, content: file.text, file_sha256: file.sha, total_lines: lineStarts(file.text).length, cacheKey: `${file.sha}:full` },
+          'read',
+          path,
+        ),
+      )
+      continue
+    }
+    const slice = sliceLines(spec, file.text, range.start, range.end)
+    if (slice.clamped) warnings.push(`read_only_ref ${spec} ends past the last line (${slice.totalLines}); clamped to ${range.start}-${slice.endLine}`)
+    pieces.push(
+      makePiece(
+        {
+          kind: 'read_only_ref',
+          spec,
+          content: slice.content,
+          file_sha256: file.sha,
+          total_lines: slice.totalLines,
+          start_line: range.start,
+          end_line: slice.endLine,
+          clamped: slice.clamped,
+          cacheKey: `${file.sha}:${range.start}-${slice.endLine}`,
+        },
+        'read',
+        path,
+        { start: range.start, end: slice.endLine },
+      ),
+    )
+  }
+  for (const path of upstreamCreations) {
+    if (!referenced.has(path)) warnings.push(`upstream_creations entry ${path} is not a read_only_ref; ignored`)
+    else if (!assumed.includes(path)) warnings.push(`upstream_creations entry ${path} already exists at ${gitHead}; its real bytes were measured`)
+  }
+
+  const framing = taskFraming(manifest)
+  const framingText = framing.open + framing.close
+  pieces.push({ kind: 'framing', spec: '(framing)', bytes: Buffer.byteLength(framingText, 'utf8'), tokens: 0, content: '', frame: '' })
+  const injectedBytes = pieces.reduce((sum, piece) => sum + piece.bytes, 0)
+
+  // Static 1-hop imports of existing edit targets that the manifest does not cover.
+  const covered = new Set<string>([...manifest.edit_targets, ...manifest.read_only_refs.map(stripLineRange)])
+  let goModule: string | undefined
+  try {
+    goModule = readGoModule(reader)
+  } catch {
+    goModule = undefined
+  }
+  const unlisted = new Map<string, UnlistedImport>()
+  for (const path of manifest.edit_targets) {
+    const file = files.get(path)
+    if (file === undefined) continue
+    for (const imported of scanLocalImports(reader, path, file.text, goModule)) {
+      if (covered.has(imported)) continue
+      const known = unlisted.get(imported)
+      if (known !== undefined) {
+        if (!known.imported_by.includes(path)) known.imported_by.push(path)
+        continue
+      }
+      let bytes: number
+      try {
+        bytes = reader.read(imported).length
+      } catch {
+        continue
+      }
+      unlisted.set(imported, { path: imported, bytes, imported_by: [path] })
+    }
+  }
+  const unlistedImports = [...unlisted.values()]
+    .map(entry => ({ ...entry, imported_by: entry.imported_by.sort(compareCodeUnits) }))
+    .sort((a, b) => b.bytes - a.bytes || compareCodeUnits(a.path, b.path))
+
+  // Measure.
+  const { dir: swarmDir, receiptKeyHex } = ensureSwarmDir(root)
+  let mode: MeasurementMode = 'pessimistic_fallback'
+  let fallbackReason: string | undefined
+  let basePromptTokens = tierPolicy.basePromptFallbackTokens
+  const apiKey = options.apiKey !== undefined && options.apiKey !== '' ? options.apiKey : undefined
+
+  if (options.offlineFallback === true) {
+    fallbackReason = '--offline-fallback was passed'
+  } else if (apiKey === undefined) {
+    if (options.strictExact === true) throw new CswarmError('EXACT_COUNT_UNAVAILABLE', '--strict-exact needs ANTHROPIC_API_KEY for count_tokens')
+    fallbackReason = 'ANTHROPIC_API_KEY is not set'
+  } else {
+    const cache = loadCache(swarmDir)
+    if (cache.reset) warnings.push('the token-count cache was unreadable and was reset')
+    const fetchImpl = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike)
+    const timeoutMs = options.timeoutMs ?? COUNT_TOKENS_TIMEOUT_MS
+    const model = tierPolicy.model
+    const counted = async (key: string, body: Record<string, unknown>): Promise<number> => {
+      const hit = cache.entries[key]
+      if (hit !== undefined) return hit
+      const count = await countTokens(fetchImpl, apiKey, { model, ...body }, timeoutMs)
+      cache.entries[key] = count
+      cache.dirty = true
+      return count
+    }
+    const user = (content: string) => ({ messages: [{ role: 'user', content }] })
+    try {
+      const system = TIER_SYSTEM_PROMPTS[manifest.tier]
+      const tools = TIER_TOOLS[manifest.tier]
+      const base = await counted(`base:${model}:${sha256Hex(system)}:${sha256Hex(canonicalJson(tools))}`, { system, tools, ...user('.') })
+      const exactTokens: number[] = []
+      for (const piece of pieces) {
+        if (piece.kind === 'framing') {
+          const text = framingText + pieces.map(p => p.frame).join('')
+          // Plus the worst-case mission header and TASK / OUTCOMES lines the worker message opens with.
+          exactTokens.push((await counted(`text:${model}:${sha256Hex(text)}`, user(text))) + WORKER_HEADER_MAX_CHARS)
+        } else if (piece.kind === 'upstream_reserve') {
+          exactTokens.push(Math.ceil(UPSTREAM_CREATION_RESERVE_BYTES / 2))
+        } else if (piece.content === '' || piece.cacheKey === undefined) {
+          exactTokens.push(0)
+        } else {
+          exactTokens.push(await counted(`file:${model}:${piece.cacheKey}`, user(piece.content)))
+        }
+      }
+      pieces.forEach((piece, index) => {
+        piece.tokens = exactTokens[index] as number
+      })
+      basePromptTokens = base
+      mode = 'exact_count_tokens'
+    } catch (error) {
+      if (!(error instanceof CountError)) throw error
+      if (options.strictExact === true) {
+        saveCache(cache)
+        throw new CswarmError('EXACT_COUNT_FAILED', `${error.message} (--strict-exact)`)
+      }
+      fallbackReason = error.message
+    }
+    saveCache(cache)
+  }
+
+  let measuredInitial: number
+  if (mode === 'pessimistic_fallback') {
+    for (const piece of pieces) piece.tokens = Math.ceil(piece.bytes / 2)
+    measuredInitial = basePromptTokens + Math.ceil(injectedBytes / 2)
+  } else {
+    measuredInitial = basePromptTokens + pieces.reduce((sum, piece) => sum + piece.tokens, 0)
+  }
+
+  const dynamicReserve = dynamicReserveOf(policy, manifest.tier)
+  const maxInitialAllowed = tierPolicy.softCap - dynamicReserve
+  const verdict = measuredInitial <= maxInitialAllowed ? 'ADMIT' : 'MUST_SPLIT'
+  const breakdown: MeasuredPiece[] = pieces
+    .map(({ content: _content, frame: _frame, cacheKey: _cacheKey, ...piece }) => piece)
+    .sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes || compareCodeUnits(a.spec, b.spec))
+
+  const measurement: BudgetMeasurement = {
+    receipt_version: 1,
+    verdict,
+    tier: manifest.tier,
+    model: tierPolicy.model,
+    git_head: gitHead,
+    source: reader.source,
+    policy_hash: policyHash,
+    manifest,
+    measurement_mode: mode,
+    ...(fallbackReason === undefined ? {} : { fallback_reason: fallbackReason }),
+    base_prompt_tokens: basePromptTokens,
+    injected_bytes: injectedBytes,
+    measured_initial: measuredInitial,
+    dynamic_reserve: dynamicReserve,
+    max_initial_allowed: maxInitialAllowed,
+    worst_case_tokens: measuredInitial + dynamicReserve,
+    soft_cap: tierPolicy.softCap,
+    hard_cap: tierPolicy.hardCap,
+    ...(verdict === 'MUST_SPLIT' ? { over_by: measuredInitial - maxInitialAllowed } : {}),
+    largest_first_breakdown: breakdown,
+    new_edit_targets: newEditTargets.sort(compareCodeUnits),
+    assumed_upstream_creations: assumed.sort(compareCodeUnits),
+    unlisted_imports: unlistedImports,
+    warnings,
+  }
+
+  if (verdict === 'MUST_SPLIT') {
+    const check = validateBudgetMeasurement(measurement, policy)
+    if (!check.ok) throw new CswarmError('INTERNAL_ERROR', 'measurement failed its own validation', check.errors)
+    return measurement
+  }
+
+  const receiptHash = hmacSha256Hex(receiptKeyHex, receiptSignedPayload(measurement))
+  const receipt: BudgetReceipt = { ...measurement, verdict: 'ADMIT', receipt_hash: receiptHash }
+  const check = validateBudgetReceipt(receipt, policy)
+  if (!check.ok) throw new CswarmError('INTERNAL_ERROR', 'receipt failed its own validation', check.errors)
+  const receiptsDir = join(swarmDir, 'receipts')
+  mkdirSync(receiptsDir, { recursive: true, mode: 0o700 })
+  writeFileAtomic(join(receiptsDir, `${receiptHash}.json`), `${canonicalJson(receipt)}\n`)
+  return receipt
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLI
+
+export const MEASURE_USAGE = 'usage: measure-task --manifest <path> --repo <path> [--commit <sha>] [--offline-fallback] [--strict-exact]'
+
+export function parseMeasureArgs(argv: readonly string[]): MeasureOptions {
+  const options: Partial<MeasureOptions> = {}
+  const seen = new Set<string>()
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i] as string
+    if (seen.has(flag)) throw new CswarmError('USAGE', `${flag} given twice`)
+    seen.add(flag)
+    const value = (): string => {
+      const next = argv[i + 1]
+      if (next === undefined || next.startsWith('--')) throw new CswarmError('USAGE', `${flag} needs a value`)
+      i++
+      return next
+    }
+    switch (flag) {
+      case '--manifest':
+        options.manifestPath = value()
+        break
+      case '--repo':
+        options.repo = value()
+        break
+      case '--commit':
+        options.commit = value()
+        break
+      case '--offline-fallback':
+        options.offlineFallback = true
+        break
+      case '--strict-exact':
+        options.strictExact = true
+        break
+      default:
+        throw new CswarmError('USAGE', `unknown argument ${JSON.stringify(flag)}`)
+    }
+  }
+  if (options.manifestPath === undefined || options.repo === undefined) throw new CswarmError('USAGE', '--manifest and --repo are required')
+  if (options.strictExact === true && options.offlineFallback === true) {
+    throw new CswarmError('USAGE', '--strict-exact and --offline-fallback contradict each other')
+  }
+  return options as MeasureOptions
+}
+
+/** Exit 0 with the JSON report (ADMIT or MUST_SPLIT); 1 on an invalid manifest/file/repo; 2 on bad flags. */
+export async function main(argv: readonly string[]): Promise<number> {
+  let options: MeasureOptions
+  try {
+    options = parseMeasureArgs(argv)
+  } catch (error) {
+    process.stdout.write(`${errorJson(error)}\n`)
+    process.stderr.write(`${MEASURE_USAGE}\n`)
+    return 2
+  }
+  try {
+    const key = process.env.ANTHROPIC_API_KEY
+    const result = await measureTask({ ...options, ...(key === undefined ? {} : { apiKey: key }) })
+    process.stdout.write(`${canonicalJson({ ok: true, ...result })}\n`)
+    return 0
+  } catch (error) {
+    process.stdout.write(`${errorJson(error)}\n`)
+    return error instanceof CswarmError && error.code === 'USAGE' ? 2 : 1
+  }
+}
+
+if (isEntryPoint(import.meta.url, ['measure-task'])) {
+  process.exitCode = await main(process.argv.slice(2))
+}

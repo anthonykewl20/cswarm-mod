@@ -1,0 +1,25 @@
+// Bundles the supervisor CLIs for Node 24. The Agent SDK stays external (resolved from node_modules).
+import { build } from 'esbuild'
+
+const entries = {
+  'supervisor-cli': 'supervisor/cli.ts',
+  'measure-task': 'supervisor/measure-task.ts',
+  'plan-waves': 'supervisor/plan-waves.ts',
+  'analyze-telemetry': 'supervisor/analyze-telemetry.ts',
+  'promote-failure-to-eval': 'supervisor/promote-failure-to-eval.ts',
+  'e2e-smoke': 'supervisor/e2e-smoke.ts',
+}
+
+for (const [name, entry] of Object.entries(entries)) {
+  await build({
+    entryPoints: [entry],
+    outfile: `dist/${name}.mjs`,
+    platform: 'node',
+    format: 'esm',
+    target: 'node24',
+    bundle: true,
+    external: ['@anthropic-ai/claude-agent-sdk'],
+    sourcemap: true,
+    logLevel: 'info',
+  })
+}

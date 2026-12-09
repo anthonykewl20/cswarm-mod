@@ -1,0 +1,2792 @@
+// Pure TypeScript: no Node built-ins, no npm imports. Runs in the Mod engine and in Node.
+// Every validator fails closed: unknown fields, wrong types and broken invariants are errors,
+// each reported as `<path>: <reason>` with a JSONPath-like path rooted at `$`.
+
+import type {
+  AgentTokenLedgerEntry,
+  AnchorProgress,
+  EvalCase,
+  EvalMachineCheck,
+  EvalMachineCheckType,
+  EvalSuite,
+  LedgerAccountingSource,
+  LedgerCapStatus,
+  LedgerLifecycleStatus,
+  LedgerRole,
+  LedgerTier,
+  LedgerTokenCounts,
+  TaskProgressRecord,
+  TaskProgressStatus,
+  TelemetryActual,
+  TelemetryFailureCategory,
+  TelemetryOutcome,
+  TelemetryPrediction,
+  TelemetryReview,
+  TelemetryReviewVerdict,
+  TelemetryRole,
+  TelemetryTaskStatus,
+  WavePhase,
+  WorkerTier,
+} from '../types'
+import { canonicalJson, normalizeRepoPath } from './canonical'
+import type { RepoPathOptions } from './canonical'
+import { deriveCapStatus } from './context-zone'
+
+export type {
+  AgentTokenLedgerEntry,
+  AnchorProgress,
+  EvalCase,
+  EvalMachineCheck,
+  EvalMachineCheckType,
+  EvalSuite,
+  LedgerAccountingSource,
+  LedgerCapStatus,
+  LedgerLifecycleStatus,
+  LedgerRole,
+  LedgerTier,
+  LedgerTokenCounts,
+  TaskProgressRecord,
+  TaskProgressStatus,
+  TelemetryActual,
+  TelemetryFailureCategory,
+  TelemetryOutcome,
+  TelemetryPrediction,
+  TelemetryReview,
+  TelemetryReviewVerdict,
+  TelemetryRole,
+  TelemetryTaskStatus,
+  WavePhase,
+  WorkerTier,
+} from '../types'
+
+export type ValidationResult<T> = { ok: true; value: T } | { ok: false; errors: string[] }
+
+// ---------------------------------------------------------------------------------------------
+// Shared limits and patterns
+
+export const SCOUT_REPORT_MAX_CHARS = 1_200
+export const SCOUT_REPORT_MAX_TOKENS = 300
+export const RESULT_NOTES_MAX_CHARS = 600
+export const RESULT_NOTES_MAX_TOKENS = 150
+export const MIN_OUTCOME_SUMMARY_CHARS = 15
+
+const HEX64 = /^[0-9a-f]{64}$/
+const COMMIT_SHA = /^[0-9a-f]{7,64}$/
+const MISSION_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const TOKEN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const OC_ID = /^OC-[A-Za-z0-9][A-Za-z0-9_-]*$/
+const INV_ID = /^INV-[A-Za-z0-9][A-Za-z0-9_-]*$/
+const PR_ID = /^PR-[A-Za-z0-9][A-Za-z0-9_-]*$/
+const ANY_ANCHOR_ID = /^(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*$/
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/
+const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+
+const GENERIC_PLACEHOLDERS = new Set([
+  '',
+  'todo',
+  'tbd',
+  'tba',
+  'tbc',
+  'fix',
+  'fix it',
+  'fixit',
+  'fixme',
+  'fix this',
+  'fix the bug',
+  'n/a',
+  'na',
+  'none',
+  'null',
+  'nothing',
+  'placeholder',
+  'xxx',
+  'wip',
+  'stuff',
+  'something',
+  'do it',
+  'make it work',
+  'etc',
+  'test',
+  'lorem ipsum',
+])
+
+/** Rough token estimate used for packet budgets: 4 characters per token, rounded up. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4)
+}
+
+function nonWhitespaceLength(text: string): number {
+  return text.replace(/\s/g, '').length
+}
+
+/** True for empty text or a stock placeholder ("todo", "TBD.", "fix it!", "..."). */
+export function isGenericPlaceholder(text: string): boolean {
+  const normalized = text
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[\p{P}\s]+|[\p{P}\s]+$/gu, '')
+  return GENERIC_PLACEHOLDERS.has(normalized)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checker toolkit (internal)
+
+type Errors = string[]
+
+function describe(value: unknown): string {
+  if (value === null) return 'null'
+  if (Array.isArray(value)) return 'array'
+  return typeof value
+}
+
+function child(path: string, key: string): string {
+  return `${path}.${key}`
+}
+
+function readObject(
+  value: unknown,
+  path: string,
+  errors: Errors,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): Record<string, unknown> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    errors.push(`${path}: expected object, got ${describe(value)}`)
+    return undefined
+  }
+  const record = value as Record<string, unknown>
+  for (const key of required) {
+    if (record[key] === undefined) {
+      errors.push(`${child(path, key)}: required field missing`)
+    }
+  }
+  const allowed = new Set([...required, ...optional])
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      errors.push(`${child(path, key)}: unknown field`)
+    }
+  }
+  return record
+}
+
+type StringRules = {
+  nonEmpty?: boolean
+  pattern?: RegExp
+  patternName?: string
+  maxLength?: number
+  notGeneric?: boolean
+  minNonWhitespace?: number
+}
+
+/** `undefined` means absent (already reported by readObject when required): skipped. */
+function readString(value: unknown, path: string, errors: Errors, rules: StringRules = {}): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') {
+    errors.push(`${path}: expected string, got ${describe(value)}`)
+    return undefined
+  }
+  if (rules.nonEmpty === true && value.trim() === '') {
+    errors.push(`${path}: must not be empty`)
+    return value
+  }
+  if (rules.pattern !== undefined && !rules.pattern.test(value)) {
+    errors.push(`${path}: ${JSON.stringify(value)} is not a valid ${rules.patternName ?? 'value'}`)
+  }
+  if (rules.maxLength !== undefined && value.length > rules.maxLength) {
+    errors.push(`${path}: ${value.length} chars exceeds the ${rules.maxLength}-char limit`)
+  }
+  if (rules.notGeneric === true && isGenericPlaceholder(value)) {
+    errors.push(`${path}: generic placeholder ${JSON.stringify(value)} is not allowed`)
+  }
+  if (rules.minNonWhitespace !== undefined && nonWhitespaceLength(value) < rules.minNonWhitespace) {
+    errors.push(`${path}: needs at least ${rules.minNonWhitespace} non-whitespace characters`)
+  }
+  return value
+}
+
+function readInt(
+  value: unknown,
+  path: string,
+  errors: Errors,
+  rules: { min?: number; max?: number } = {},
+): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+    errors.push(`${path}: expected integer, got ${describe(value)}`)
+    return undefined
+  }
+  if (rules.min !== undefined && value < rules.min) {
+    errors.push(`${path}: must be >= ${rules.min}, got ${value}`)
+  }
+  if (rules.max !== undefined && value > rules.max) {
+    errors.push(`${path}: must be <= ${rules.max}, got ${value}`)
+  }
+  return value
+}
+
+function readNumber(value: unknown, path: string, errors: Errors, rules: { min?: number } = {}): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    errors.push(`${path}: expected finite number, got ${describe(value)}`)
+    return undefined
+  }
+  if (rules.min !== undefined && value < rules.min) {
+    errors.push(`${path}: must be >= ${rules.min}, got ${value}`)
+  }
+  return value
+}
+
+function readBoolean(value: unknown, path: string, errors: Errors): boolean | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'boolean') {
+    errors.push(`${path}: expected boolean, got ${describe(value)}`)
+    return undefined
+  }
+  return value
+}
+
+function readEnum<T extends string>(value: unknown, path: string, errors: Errors, values: readonly T[]): T | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || !(values as readonly string[]).includes(value)) {
+    errors.push(`${path}: expected one of ${values.map(v => JSON.stringify(v)).join(' | ')}, got ${JSON.stringify(value) ?? describe(value)}`)
+    return undefined
+  }
+  return value as T
+}
+
+function readArray(value: unknown, path: string, errors: Errors, rules: { nonEmpty?: boolean } = {}): unknown[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) {
+    errors.push(`${path}: expected array, got ${describe(value)}`)
+    return undefined
+  }
+  if (rules.nonEmpty === true && value.length === 0) {
+    errors.push(`${path}: must not be empty`)
+  }
+  return value
+}
+
+function readStringArray(
+  value: unknown,
+  path: string,
+  errors: Errors,
+  rules: { nonEmpty?: boolean; unique?: boolean; item?: StringRules } = {},
+): string[] | undefined {
+  const list = readArray(value, path, errors, rules)
+  if (list === undefined) return undefined
+  const out: string[] = []
+  const seen = new Map<string, number>()
+  list.forEach((item, index) => {
+    const itemPath = `${path}[${index}]`
+    if (item === undefined) {
+      errors.push(`${itemPath}: expected string, got undefined`)
+      return
+    }
+    const text = readString(item, itemPath, errors, rules.item ?? {})
+    if (text === undefined) return
+    if (rules.unique === true) {
+      const first = seen.get(text)
+      if (first !== undefined) {
+        errors.push(`${itemPath}: duplicate ${JSON.stringify(text)} (also at ${path}[${first}])`)
+      } else {
+        seen.set(text, index)
+      }
+    }
+    out.push(text)
+  })
+  return out
+}
+
+/** Repository paths must already be in canonical form, so string comparison is path comparison. */
+function readRepoPaths(
+  value: unknown,
+  path: string,
+  errors: Errors,
+  options: RepoPathOptions,
+  rules: { nonEmpty?: boolean } = {},
+): string[] | undefined {
+  const list = readArray(value, path, errors, rules)
+  if (list === undefined) return undefined
+  const out: string[] = []
+  const seen = new Map<string, number>()
+  list.forEach((item, index) => {
+    const spec = readRepoPath(item, `${path}[${index}]`, errors, options)
+    if (spec === undefined) return
+    const first = seen.get(spec)
+    if (first !== undefined) {
+      errors.push(`${path}[${index}]: duplicate ${JSON.stringify(spec)} (also at ${path}[${first}])`)
+    } else {
+      seen.set(spec, index)
+    }
+    out.push(spec)
+  })
+  return out
+}
+
+function readRepoPath(value: unknown, path: string, errors: Errors, options: RepoPathOptions): string | undefined {
+  if (value === undefined) {
+    errors.push(`${path}: expected string, got undefined`)
+    return undefined
+  }
+  if (typeof value !== 'string') {
+    errors.push(`${path}: expected string, got ${describe(value)}`)
+    return undefined
+  }
+  const parsed = normalizeRepoPath(value, options)
+  if (!parsed.ok) {
+    errors.push(`${path}: ${parsed.error}`)
+    return undefined
+  }
+  if (parsed.canonicalSpec !== value) {
+    errors.push(`${path}: not canonical, expected ${JSON.stringify(parsed.canonicalSpec)}`)
+    return undefined
+  }
+  return value
+}
+
+function readIsoTime(value: unknown, path: string, errors: Errors): string | undefined {
+  const text = readString(value, path, errors, { pattern: ISO_TIME, patternName: 'ISO-8601 timestamp' })
+  if (text !== undefined && ISO_TIME.test(text) && !Number.isFinite(Date.parse(text))) {
+    errors.push(`${path}: ${JSON.stringify(text)} is not a real date`)
+  }
+  return text
+}
+
+function result<T>(value: unknown, errors: Errors): ValidationResult<T> {
+  return errors.length === 0 ? { ok: true, value: value as T } : { ok: false, errors: [...new Set(errors)] }
+}
+
+// ---------------------------------------------------------------------------------------------
+// OutcomeAnchor
+
+export type OutcomeAssertion = { id: string; assertion: string }
+export type OutcomeInvariant = { id: string; invariant: string }
+export type ProofType = 'automated_test' | 'build' | 'live_dev_proof' | 'manual_check'
+export type ProofContract = { id: string; type: ProofType; cmd: string; expected: string }
+
+export type OutcomeAnchor = {
+  /** 64-char lowercase hex digest of the anchor's canonical form. */
+  anchor_hash: string
+  final_outcome_summary: string
+  must_be_true: OutcomeAssertion[]
+  must_not_break: OutcomeInvariant[]
+  proof_contract: ProofContract[]
+}
+
+export const PROOF_TYPES: readonly ProofType[] = ['automated_test', 'build', 'live_dev_proof', 'manual_check']
+
+function checkOutcomeAnchor(value: unknown, path: string, errors: Errors): void {
+  const anchor = readObject(value, path, errors, [
+    'anchor_hash',
+    'final_outcome_summary',
+    'must_be_true',
+    'must_not_break',
+    'proof_contract',
+  ])
+  if (anchor === undefined) return
+
+  readString(anchor.anchor_hash, child(path, 'anchor_hash'), errors, {
+    pattern: HEX64,
+    patternName: '64-char lowercase hex hash',
+  })
+  readString(anchor.final_outcome_summary, child(path, 'final_outcome_summary'), errors, {
+    nonEmpty: true,
+    notGeneric: true,
+    minNonWhitespace: MIN_OUTCOME_SUMMARY_CHARS,
+  })
+
+  const ids = new Map<string, string>()
+  const checkId = (raw: unknown, idPath: string, pattern: RegExp, name: string): void => {
+    const id = readString(raw, idPath, errors, { pattern, patternName: name })
+    if (id === undefined) return
+    const key = id.toUpperCase()
+    const first = ids.get(key)
+    if (first !== undefined) {
+      errors.push(`${idPath}: duplicate id ${JSON.stringify(id)} (also at ${first})`)
+    } else {
+      ids.set(key, idPath)
+    }
+  }
+
+  const mustBeTrue = readArray(anchor.must_be_true, child(path, 'must_be_true'), errors, { nonEmpty: true })
+  mustBeTrue?.forEach((item, index) => {
+    const itemPath = `${path}.must_be_true[${index}]`
+    const entry = readObject(item, itemPath, errors, ['id', 'assertion'])
+    if (entry === undefined) return
+    checkId(entry.id, child(itemPath, 'id'), OC_ID, 'OC-* id')
+    readString(entry.assertion, child(itemPath, 'assertion'), errors, { nonEmpty: true, notGeneric: true })
+  })
+
+  const mustNotBreak = readArray(anchor.must_not_break, child(path, 'must_not_break'), errors, { nonEmpty: true })
+  mustNotBreak?.forEach((item, index) => {
+    const itemPath = `${path}.must_not_break[${index}]`
+    const entry = readObject(item, itemPath, errors, ['id', 'invariant'])
+    if (entry === undefined) return
+    checkId(entry.id, child(itemPath, 'id'), INV_ID, 'INV-* id')
+    readString(entry.invariant, child(itemPath, 'invariant'), errors, { nonEmpty: true, notGeneric: true })
+  })
+
+  const proofs = readArray(anchor.proof_contract, child(path, 'proof_contract'), errors, { nonEmpty: true })
+  proofs?.forEach((item, index) => {
+    const itemPath = `${path}.proof_contract[${index}]`
+    const entry = readObject(item, itemPath, errors, ['id', 'type', 'cmd', 'expected'])
+    if (entry === undefined) return
+    checkId(entry.id, child(itemPath, 'id'), PR_ID, 'PR-* id')
+    const type = readEnum(entry.type, child(itemPath, 'type'), errors, PROOF_TYPES)
+    const cmd = readString(entry.cmd, child(itemPath, 'cmd'), errors)
+    if (type !== undefined && type !== 'manual_check' && cmd !== undefined && cmd.trim() === '') {
+      errors.push(`${itemPath}.cmd: must not be empty when type is ${JSON.stringify(type)}`)
+    }
+    readString(entry.expected, child(itemPath, 'expected'), errors, { nonEmpty: true, notGeneric: true })
+  })
+}
+
+export function validateOutcomeAnchor(value: unknown): ValidationResult<OutcomeAnchor> {
+  const errors: Errors = []
+  checkOutcomeAnchor(value, '$', errors)
+  return result(value, errors)
+}
+
+/** Every OC-*, INV-* and PR-* id the anchor requires a reviewer to account for. */
+export function requiredAnchorIds(anchor: OutcomeAnchor): string[] {
+  return [
+    ...anchor.must_be_true.map(entry => entry.id),
+    ...anchor.must_not_break.map(entry => entry.id),
+    ...anchor.proof_contract.map(entry => entry.id),
+  ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// MissionPacket
+
+export type MissionPacket = {
+  mission_id: string
+  goal: string
+  /** Canonical repo paths (no line ranges, no globs) the mission may touch. */
+  scope: string[]
+  non_goals: string[]
+  constraints: string[]
+  acceptance: string[]
+  open_questions: string[]
+  outcome_anchor: OutcomeAnchor
+  merge_cmd?: string
+  fast_track_slash_swarm?: boolean
+}
+
+const MISSION_FIELDS = [
+  'mission_id',
+  'goal',
+  'scope',
+  'non_goals',
+  'constraints',
+  'acceptance',
+  'open_questions',
+  'outcome_anchor',
+] as const
+
+function checkMissionPacket(value: unknown, path: string, errors: Errors): Record<string, unknown> | undefined {
+  const mission = readObject(value, path, errors, MISSION_FIELDS, ['merge_cmd', 'fast_track_slash_swarm'])
+  if (mission === undefined) return undefined
+  readString(mission.mission_id, child(path, 'mission_id'), errors, {
+    pattern: MISSION_SLUG,
+    patternName: 'mission slug (lowercase letters, digits, single hyphens)',
+    maxLength: 64,
+  })
+  readString(mission.goal, child(path, 'goal'), errors)
+  readStringArray(mission.scope, child(path, 'scope'), errors)
+  readStringArray(mission.non_goals, child(path, 'non_goals'), errors, { item: { nonEmpty: true } })
+  readStringArray(mission.constraints, child(path, 'constraints'), errors, { item: { nonEmpty: true } })
+  readStringArray(mission.acceptance, child(path, 'acceptance'), errors, { item: { nonEmpty: true } })
+  readStringArray(mission.open_questions, child(path, 'open_questions'), errors, { item: { nonEmpty: true } })
+  checkOutcomeAnchor(mission.outcome_anchor, child(path, 'outcome_anchor'), errors)
+  readString(mission.merge_cmd, child(path, 'merge_cmd'), errors, { nonEmpty: true })
+  readBoolean(mission.fast_track_slash_swarm, child(path, 'fast_track_slash_swarm'), errors)
+  return mission
+}
+
+/** Structural validation: a draft mission may still carry open questions. */
+export function validateMissionPacket(value: unknown): ValidationResult<MissionPacket> {
+  const errors: Errors = []
+  checkMissionPacket(value, '$', errors)
+  return result(value, errors)
+}
+
+/** Validation for a mission about to be proposed for approval: structural rules plus the proposal gate. */
+export function validateMissionForProposal(value: unknown): ValidationResult<MissionPacket> {
+  const errors: Errors = []
+  const mission = checkMissionPacket(value, '$', errors)
+  if (mission !== undefined) {
+    readString(mission.goal, '$.goal', errors, { nonEmpty: true, notGeneric: true })
+    if (Array.isArray(mission.scope)) {
+      if (mission.scope.length === 0) {
+        errors.push('$.scope: must not be empty')
+      }
+      readRepoPaths(mission.scope, '$.scope', errors, { allowLineRange: false, allowGlobs: false })
+    }
+    if (Array.isArray(mission.non_goals) && mission.non_goals.length === 0) {
+      errors.push('$.non_goals: must not be empty')
+    }
+    if (Array.isArray(mission.open_questions) && mission.open_questions.length > 0) {
+      errors.push(`$.open_questions: ${mission.open_questions.length} open question(s) must be resolved before proposal`)
+    }
+  }
+  return result(value, errors)
+}
+
+// ---------------------------------------------------------------------------------------------
+// ScoutReport
+
+export type ScoutReport = {
+  answer: string
+  /** Canonical repo paths; `:start-end` ranges allowed. */
+  relevant_files: string[]
+  existing_patterns: string[]
+  unknowns: string[]
+}
+
+export function validateScoutReport(value: unknown): ValidationResult<ScoutReport> {
+  const errors: Errors = []
+  const report = readObject(value, '$', errors, ['answer', 'relevant_files', 'existing_patterns', 'unknowns'])
+  if (report !== undefined) {
+    const answer = readString(report.answer, '$.answer', errors, { nonEmpty: true, notGeneric: true })
+    const files = readRepoPaths(report.relevant_files, '$.relevant_files', errors, {
+      allowLineRange: true,
+      allowGlobs: false,
+    })
+    const patterns = readStringArray(report.existing_patterns, '$.existing_patterns', errors, { item: { nonEmpty: true } })
+    const unknowns = readStringArray(report.unknowns, '$.unknowns', errors, { item: { nonEmpty: true } })
+    const chars = [answer ?? '', ...(files ?? []), ...(patterns ?? []), ...(unknowns ?? [])].reduce(
+      (sum, text) => sum + text.length,
+      0,
+    )
+    const tokens = Math.ceil(chars / 4)
+    if (chars > SCOUT_REPORT_MAX_CHARS || tokens > SCOUT_REPORT_MAX_TOKENS) {
+      errors.push(
+        `$: scout report is ${chars} chars (~${tokens} tokens), over the ${SCOUT_REPORT_MAX_CHARS}-char / ${SCOUT_REPORT_MAX_TOKENS}-token budget`,
+      )
+    }
+  }
+  return result(value, errors)
+}
+
+// ---------------------------------------------------------------------------------------------
+// TaskPacket
+
+export type TaskPacket = {
+  task_id: string
+  /** Human-readable, single line, 5..90 characters, not a placeholder. */
+  title: string
+  worker_id: string
+  tier: WorkerTier
+  /** Canonical repo-relative worktree path. */
+  worktree: string
+  /** Canonical repo paths; `:start-end` ranges allowed. */
+  read_only_refs: string[]
+  /** Canonical repo paths; no ranges, no globs. Empty for Haiku (read-only tier). */
+  edit_targets: string[]
+  exclusive_resources?: string[]
+  depends_on: string[]
+  satisfies_outcomes: string[]
+  produces_proofs: string[]
+  contract: string
+  /** Required for Sonnet; may be empty for Haiku. */
+  verify_cmd: string
+  receipt_hash: string
+}
+
+export const WORKER_TIERS: readonly WorkerTier[] = ['haiku', 'sonnet']
+export const TASK_TITLE_MIN_CHARS = 5
+export const TASK_TITLE_MAX_CHARS = 90
+
+/** A task title the person reads in the pane: one line, 5..90 characters, at least 5 of them visible, no placeholder. */
+function readTaskTitle(value: unknown, path: string, errors: Errors): string | undefined {
+  const title = readString(value, path, errors, {
+    nonEmpty: true,
+    notGeneric: true,
+    minNonWhitespace: TASK_TITLE_MIN_CHARS,
+    maxLength: TASK_TITLE_MAX_CHARS,
+  })
+  if (title !== undefined && /[\x00-\x1f\x7f]/.test(title)) {
+    errors.push(`${path}: must be one line with no control characters`)
+  }
+  if (title !== undefined && title !== title.trim()) {
+    errors.push(`${path}: has leading or trailing whitespace`)
+  }
+  return title
+}
+
+const TASK_FIELDS = [
+  'task_id',
+  'title',
+  'worker_id',
+  'tier',
+  'worktree',
+  'read_only_refs',
+  'edit_targets',
+  'depends_on',
+  'satisfies_outcomes',
+  'produces_proofs',
+  'contract',
+  'verify_cmd',
+  'receipt_hash',
+] as const
+
+function checkTaskPacket(value: unknown, path: string, errors: Errors): void {
+  const task = readObject(value, path, errors, TASK_FIELDS, ['exclusive_resources'])
+  if (task === undefined) return
+  const taskId = readString(task.task_id, child(path, 'task_id'), errors, { pattern: TOKEN_ID, patternName: 'task id' })
+  readTaskTitle(task.title, child(path, 'title'), errors)
+  readString(task.worker_id, child(path, 'worker_id'), errors, { pattern: TOKEN_ID, patternName: 'worker id' })
+  const tier = readEnum(task.tier, child(path, 'tier'), errors, WORKER_TIERS)
+  if (task.worktree !== undefined) {
+    readRepoPath(task.worktree, child(path, 'worktree'), errors, { allowLineRange: false, allowGlobs: false })
+  }
+  readRepoPaths(task.read_only_refs, child(path, 'read_only_refs'), errors, { allowLineRange: true, allowGlobs: false })
+  readRepoPaths(task.edit_targets, child(path, 'edit_targets'), errors, {
+    allowLineRange: false,
+    allowGlobs: false,
+  })
+  readStringArray(task.exclusive_resources, child(path, 'exclusive_resources'), errors, {
+    unique: true,
+    item: { nonEmpty: true },
+  })
+  const dependsOn = readStringArray(task.depends_on, child(path, 'depends_on'), errors, {
+    unique: true,
+    item: { pattern: TOKEN_ID, patternName: 'task id' },
+  })
+  readStringArray(task.satisfies_outcomes, child(path, 'satisfies_outcomes'), errors, {
+    unique: true,
+    item: { pattern: OC_ID, patternName: 'OC-* id' },
+  })
+  readStringArray(task.produces_proofs, child(path, 'produces_proofs'), errors, {
+    unique: true,
+    item: { pattern: PR_ID, patternName: 'PR-* id' },
+  })
+  readString(task.contract, child(path, 'contract'), errors, { nonEmpty: true, notGeneric: true })
+  const verifyCmd = readString(task.verify_cmd, child(path, 'verify_cmd'), errors)
+  readString(task.receipt_hash, child(path, 'receipt_hash'), errors, {
+    pattern: HEX64,
+    patternName: '64-char lowercase hex hash',
+  })
+
+  if (tier === 'haiku' && Array.isArray(task.edit_targets) && task.edit_targets.length > 0) {
+    errors.push(`${path}.edit_targets: must be empty for tier "haiku" (read-only), got ${task.edit_targets.length}`)
+  }
+  if (tier === 'sonnet' && verifyCmd !== undefined && verifyCmd.trim() === '') {
+    errors.push(`${path}.verify_cmd: must not be empty for tier "sonnet"`)
+  }
+  if (taskId !== undefined && dependsOn?.includes(taskId) === true) {
+    errors.push(`${path}.depends_on: must not contain the task's own id ${JSON.stringify(taskId)}`)
+  }
+}
+
+export function validateTaskPacket(value: unknown): ValidationResult<TaskPacket> {
+  const errors: Errors = []
+  checkTaskPacket(value, '$', errors)
+  return result(value, errors)
+}
+
+// ---------------------------------------------------------------------------------------------
+// ResultPacket
+
+export type ResultStatus = 'DONE' | 'NEED_CONTEXT' | 'SOFT_CAPPED' | 'HARD_CAPPED' | 'FAILED'
+
+export type VerifyOutcome = {
+  /** Empty when nothing ran (then exit_code is null). */
+  cmd: string
+  exit_code: number | null
+  passed: boolean
+  summary: string
+}
+
+export type ResultPacket = {
+  task_id: string
+  status: ResultStatus
+  commit?: string
+  files_changed: string[]
+  verify: VerifyOutcome
+  /** At most 600 chars (~150 tokens). */
+  notes: string
+  missing_files?: string[]
+  log_ref: string
+}
+
+export const RESULT_STATUSES: readonly ResultStatus[] = ['DONE', 'NEED_CONTEXT', 'SOFT_CAPPED', 'HARD_CAPPED', 'FAILED']
+
+function checkResultPacket(value: unknown, path: string, errors: Errors): void {
+  const packet = readObject(
+    value,
+    path,
+    errors,
+    ['task_id', 'status', 'files_changed', 'verify', 'notes', 'log_ref'],
+    ['commit', 'missing_files'],
+  )
+  if (packet === undefined) return
+  readString(packet.task_id, child(path, 'task_id'), errors, { pattern: TOKEN_ID, patternName: 'task id' })
+  const status = readEnum(packet.status, child(path, 'status'), errors, RESULT_STATUSES)
+  const commit = readString(packet.commit, child(path, 'commit'), errors, {
+    pattern: COMMIT_SHA,
+    patternName: 'git commit sha (7-64 lowercase hex)',
+  })
+  const filesChanged = readRepoPaths(packet.files_changed, child(path, 'files_changed'), errors, {
+    allowLineRange: false,
+    allowGlobs: false,
+  })
+  const missingFiles =
+    packet.missing_files === undefined
+      ? undefined
+      : readRepoPaths(packet.missing_files, child(path, 'missing_files'), errors, {
+          allowLineRange: true,
+          allowGlobs: false,
+        })
+  readString(packet.log_ref, child(path, 'log_ref'), errors, { nonEmpty: true })
+
+  const notes = readString(packet.notes, child(path, 'notes'), errors)
+  if (notes !== undefined && (notes.length > RESULT_NOTES_MAX_CHARS || estimateTokens(notes) > RESULT_NOTES_MAX_TOKENS)) {
+    errors.push(
+      `${path}.notes: ${notes.length} chars (~${estimateTokens(notes)} tokens) exceeds the ${RESULT_NOTES_MAX_CHARS}-char / ${RESULT_NOTES_MAX_TOKENS}-token cap`,
+    )
+  }
+
+  const verifyPath = child(path, 'verify')
+  const verify = readObject(packet.verify, verifyPath, errors, ['cmd', 'exit_code', 'passed', 'summary'])
+  let passed: boolean | undefined
+  let verifyCmd: string | undefined
+  if (verify !== undefined) {
+    verifyCmd = readString(verify.cmd, child(verifyPath, 'cmd'), errors)
+    let exitCode: number | null | undefined
+    if (verify.exit_code === null) {
+      exitCode = null
+    } else {
+      exitCode = readInt(verify.exit_code, child(verifyPath, 'exit_code'), errors, { min: 0, max: 255 })
+    }
+    passed = readBoolean(verify.passed, child(verifyPath, 'passed'), errors)
+    readString(verify.summary, child(verifyPath, 'summary'), errors)
+    if (verifyCmd !== undefined && verifyCmd.trim() === '' && exitCode !== null && exitCode !== undefined) {
+      errors.push(`${verifyPath}.exit_code: must be null when verify.cmd is empty (nothing ran)`)
+    }
+    if (verifyCmd !== undefined && verifyCmd.trim() !== '' && exitCode === null) {
+      errors.push(`${verifyPath}.exit_code: must be an integer when verify.cmd ran`)
+    }
+    if (passed === true && typeof exitCode === 'number' && exitCode !== 0) {
+      errors.push(`${verifyPath}.passed: true contradicts exit_code ${exitCode}`)
+    }
+  }
+
+  if (status === 'NEED_CONTEXT' && (missingFiles === undefined || missingFiles.length === 0)) {
+    errors.push(`${path}.missing_files: must be a non-empty list when status is "NEED_CONTEXT"`)
+  }
+  if (status === 'DONE') {
+    if (passed !== true) {
+      errors.push(`${path}.verify.passed: must be true when status is "DONE"`)
+    }
+    if (filesChanged !== undefined && filesChanged.length > 0) {
+      if (commit === undefined) {
+        errors.push(`${path}.commit: required when status is "DONE" and files_changed is non-empty`)
+      }
+      if (verifyCmd !== undefined && verifyCmd.trim() === '') {
+        errors.push(`${path}.verify.cmd: must not be empty when status is "DONE" and files_changed is non-empty`)
+      }
+    }
+  }
+}
+
+export function validateResultPacket(value: unknown): ValidationResult<ResultPacket> {
+  const errors: Errors = []
+  checkResultPacket(value, '$', errors)
+  return result(value, errors)
+}
+
+// ---------------------------------------------------------------------------------------------
+// ReviewPacket
+
+export type MatrixStatus = 'PASS' | 'FAIL' | 'UNPROVEN'
+export type MatrixEntry = { id: string; status: MatrixStatus; evidence: string }
+export type ReviewFix = { outcome_id: string; file: string; line?: number; issue: string; required_fix: string }
+
+export type ReviewPacket = {
+  verdict: 'PASS' | 'FAIL'
+  outcome_matrix: MatrixEntry[]
+  invariant_matrix: MatrixEntry[]
+  proof_matrix: MatrixEntry[]
+  fixes: ReviewFix[]
+  summary: string
+}
+
+export const MATRIX_STATUSES: readonly MatrixStatus[] = ['PASS', 'FAIL', 'UNPROVEN']
+
+export function validateReviewPacket(value: unknown): ValidationResult<ReviewPacket> {
+  const errors: Errors = []
+  const packet = readObject(value, '$', errors, [
+    'verdict',
+    'outcome_matrix',
+    'invariant_matrix',
+    'proof_matrix',
+    'fixes',
+    'summary',
+  ])
+  if (packet !== undefined) {
+    const verdict = readEnum(packet.verdict, '$.verdict', errors, ['PASS', 'FAIL'] as const)
+    const matrices: [string, RegExp, string][] = [
+      ['outcome_matrix', OC_ID, 'OC-* id'],
+      ['invariant_matrix', INV_ID, 'INV-* id'],
+      ['proof_matrix', PR_ID, 'PR-* id'],
+    ]
+    for (const [name, pattern, patternName] of matrices) {
+      const list = readArray(packet[name], `$.${name}`, errors)
+      const seen = new Map<string, number>()
+      list?.forEach((item, index) => {
+        const itemPath = `$.${name}[${index}]`
+        const entry = readObject(item, itemPath, errors, ['id', 'status', 'evidence'])
+        if (entry === undefined) return
+        const id = readString(entry.id, `${itemPath}.id`, errors, { pattern, patternName })
+        if (id !== undefined) {
+          const first = seen.get(id)
+          if (first !== undefined) {
+            errors.push(`${itemPath}.id: duplicate id ${JSON.stringify(id)} (also at $.${name}[${first}])`)
+          } else {
+            seen.set(id, index)
+          }
+        }
+        readEnum(entry.status, `${itemPath}.status`, errors, MATRIX_STATUSES)
+        readString(entry.evidence, `${itemPath}.evidence`, errors, { nonEmpty: true })
+      })
+    }
+    const fixes = readArray(packet.fixes, '$.fixes', errors)
+    fixes?.forEach((item, index) => {
+      const itemPath = `$.fixes[${index}]`
+      const fix = readObject(item, itemPath, errors, ['outcome_id', 'file', 'issue', 'required_fix'], ['line'])
+      if (fix === undefined) return
+      readString(fix.outcome_id, `${itemPath}.outcome_id`, errors, {
+        pattern: ANY_ANCHOR_ID,
+        patternName: 'OC-*/INV-*/PR-* id',
+      })
+      if (fix.file !== undefined) {
+        readRepoPath(fix.file, `${itemPath}.file`, errors, { allowLineRange: false, allowGlobs: false })
+      }
+      readInt(fix.line, `${itemPath}.line`, errors, { min: 1 })
+      readString(fix.issue, `${itemPath}.issue`, errors, { nonEmpty: true })
+      readString(fix.required_fix, `${itemPath}.required_fix`, errors, { nonEmpty: true, notGeneric: true })
+    })
+    if (verdict === 'FAIL' && Array.isArray(packet.fixes) && packet.fixes.length === 0) {
+      errors.push('$.fixes: verdict "FAIL" requires at least one fix')
+    }
+    readString(packet.summary, '$.summary', errors, { nonEmpty: true })
+  }
+  return result(value, errors)
+}
+
+/**
+ * Why a review cannot pass, mechanically: the reviewer's own FAIL, any required id missing from
+ * its matrix or not PASS (FAIL or UNPROVEN), any matrix entry that FAILs, or no required ids.
+ * Empty means the review passes.
+ */
+export function reviewFailureReasons(packet: ReviewPacket, requiredIds: readonly string[]): string[] {
+  const reasons: string[] = []
+  if (packet.verdict !== 'PASS') {
+    reasons.push(`reviewer verdict is ${packet.verdict}`)
+  }
+  if (requiredIds.length === 0) {
+    reasons.push('no required ids were given')
+  }
+  const matrixFor = (id: string): [string, MatrixEntry[]] | undefined => {
+    if (id.startsWith('OC-')) return ['outcome_matrix', packet.outcome_matrix]
+    if (id.startsWith('INV-')) return ['invariant_matrix', packet.invariant_matrix]
+    if (id.startsWith('PR-')) return ['proof_matrix', packet.proof_matrix]
+    return undefined
+  }
+  for (const id of requiredIds) {
+    const matrix = matrixFor(id)
+    if (matrix === undefined) {
+      reasons.push(`${id}: not an OC-*, INV-* or PR-* id`)
+      continue
+    }
+    const entry = matrix[1].find(candidate => candidate.id === id)
+    if (entry === undefined) {
+      reasons.push(`${id}: missing from ${matrix[0]}`)
+    } else if (entry.status !== 'PASS') {
+      reasons.push(`${id}: ${entry.status} in ${matrix[0]}`)
+    }
+  }
+  const required = new Set(requiredIds)
+  for (const entry of [...packet.outcome_matrix, ...packet.invariant_matrix, ...packet.proof_matrix]) {
+    if (!required.has(entry.id) && entry.status === 'FAIL') {
+      reasons.push(`${entry.id}: FAIL (not required, still blocks)`)
+    }
+  }
+  return reasons
+}
+
+/** The verdict that counts: "FAIL" whenever `reviewFailureReasons` finds anything, even over a reviewer's PASS. */
+export function computeEffectiveReviewVerdict(packet: ReviewPacket, requiredIds: readonly string[]): 'PASS' | 'FAIL' {
+  return reviewFailureReasons(packet, requiredIds).length === 0 ? 'PASS' : 'FAIL'
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave / task progress and the whole-run token ledger
+
+export const WAVE_PHASES: readonly WavePhase[] = [
+  'QUEUED',
+  'CODING',
+  'VERIFYING',
+  'REVIEWING',
+  'FIXING',
+  'MERGING',
+  'MERGED',
+  'BLOCKED',
+]
+export const TASK_PROGRESS_STATUSES: readonly TaskProgressStatus[] = [
+  'QUEUED',
+  'ACTIVE',
+  'VERIFYING',
+  'DONE',
+  'FIXING',
+  'SOFT_CAPPED',
+  'HARD_CAPPED',
+  'NEED_CONTEXT',
+  'FAILED',
+  'ABORTED',
+]
+export const LEDGER_ROLES: readonly LedgerRole[] = ['scout', 'orchestrator', 'worker', 'fix_worker', 'reviewer']
+export const LEDGER_TIERS: readonly LedgerTier[] = ['scout', 'haiku', 'sonnet', 'opus_orchestrator', 'opus_reviewer']
+export const LEDGER_CAP_STATUSES: readonly LedgerCapStatus[] = ['OK', 'WARN', 'SOFT_CAPPED', 'HARD_CAPPED']
+export const LEDGER_ACCOUNTING_SOURCES: readonly LedgerAccountingSource[] = [
+  'LIVE_STREAM_ESTIMATE',
+  'RECONCILED_MODEL_USAGE',
+  'PARTIAL_ON_ABORT',
+]
+export const LEDGER_LIFECYCLE_STATUSES: readonly LedgerLifecycleStatus[] = [
+  'ACTIVE',
+  'DONE',
+  'RETIRED',
+  'SOFT_CAPPED',
+  'HARD_CAPPED',
+  'FAILED',
+  'ABORTED',
+]
+export const LEDGER_TOKEN_FIELDS = [
+  'fresh_input_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+  'output_tokens',
+] as const satisfies readonly (keyof LedgerTokenCounts)[]
+
+const CURRENT_ACTION_MAX_CHARS = 120
+const MODEL_ID = /^claude-[a-z0-9-]+$/
+
+/** The tiers each role may run at. */
+const ROLE_TIERS: Readonly<Record<LedgerRole, readonly LedgerTier[]>> = {
+  scout: ['scout'],
+  orchestrator: ['opus_orchestrator'],
+  reviewer: ['opus_reviewer'],
+  worker: ['haiku', 'sonnet'],
+  fix_worker: ['haiku', 'sonnet'],
+}
+
+/** Lifecycles an accounting source may carry: live estimates only while running, reconciled or partial only after. */
+const SOURCE_LIFECYCLES: Readonly<Record<LedgerAccountingSource, readonly LedgerLifecycleStatus[]>> = {
+  LIVE_STREAM_ESTIMATE: ['ACTIVE'],
+  RECONCILED_MODEL_USAGE: ['DONE', 'RETIRED', 'SOFT_CAPPED', 'HARD_CAPPED', 'FAILED', 'ABORTED'],
+  PARTIAL_ON_ABORT: ['HARD_CAPPED', 'FAILED', 'ABORTED'],
+}
+
+export function ledgerTierAllowedForRole(role: LedgerRole, tier: LedgerTier): boolean {
+  return ROLE_TIERS[role].includes(tier)
+}
+
+export function accountingSourceAllows(source: LedgerAccountingSource, lifecycle: LedgerLifecycleStatus): boolean {
+  return SOURCE_LIFECYCLES[source].includes(lifecycle)
+}
+
+function checkTokenCounts(value: unknown, path: string, errors: Errors): LedgerTokenCounts | undefined {
+  const counts = readObject(value, path, errors, LEDGER_TOKEN_FIELDS)
+  if (counts === undefined) return undefined
+  let complete = true
+  for (const key of LEDGER_TOKEN_FIELDS) {
+    if (readInt(counts[key], `${path}.${key}`, errors, { min: 0 }) === undefined) complete = false
+  }
+  return complete ? (counts as LedgerTokenCounts) : undefined
+}
+
+function checkTaskProgressRecord(value: unknown, path: string, errors: Errors): void {
+  const task = readObject(
+    value,
+    path,
+    errors,
+    [
+      'task_id',
+      'title',
+      'wave',
+      'worker_id',
+      'tier',
+      'depends_on',
+      'satisfies_outcomes',
+      'produces_proofs',
+      'measured_initial_tokens',
+      'status',
+      'current_action',
+      'turn',
+      'max_turns',
+      'step_context_tokens',
+      'peak_step_context_tokens',
+    ],
+    ['current_file'],
+  )
+  if (task === undefined) return
+  const taskId = readString(task.task_id, `${path}.task_id`, errors, { pattern: TOKEN_ID, patternName: 'task id' })
+  readTaskTitle(task.title, `${path}.title`, errors)
+  readInt(task.wave, `${path}.wave`, errors, { min: 1 })
+  readString(task.worker_id, `${path}.worker_id`, errors, { pattern: TOKEN_ID, patternName: 'worker id' })
+  readEnum(task.tier, `${path}.tier`, errors, WORKER_TIERS)
+  const dependsOn = readStringArray(task.depends_on, `${path}.depends_on`, errors, {
+    unique: true,
+    item: { pattern: TOKEN_ID, patternName: 'task id' },
+  })
+  if (taskId !== undefined && dependsOn?.includes(taskId) === true) {
+    errors.push(`${path}.depends_on: must not contain the task's own id ${JSON.stringify(taskId)}`)
+  }
+  readStringArray(task.satisfies_outcomes, `${path}.satisfies_outcomes`, errors, {
+    unique: true,
+    item: { pattern: OC_ID, patternName: 'OC-* id' },
+  })
+  readStringArray(task.produces_proofs, `${path}.produces_proofs`, errors, {
+    unique: true,
+    item: { pattern: PR_ID, patternName: 'PR-* id' },
+  })
+  readInt(task.measured_initial_tokens, `${path}.measured_initial_tokens`, errors, { min: 0 })
+  readEnum(task.status, `${path}.status`, errors, TASK_PROGRESS_STATUSES)
+  readString(task.current_action, `${path}.current_action`, errors, { maxLength: CURRENT_ACTION_MAX_CHARS })
+  if (task.current_file !== undefined) {
+    readRepoPath(task.current_file, `${path}.current_file`, errors, { allowLineRange: true, allowGlobs: false })
+  }
+  const turn = readInt(task.turn, `${path}.turn`, errors, { min: 0 })
+  const maxTurns = readInt(task.max_turns, `${path}.max_turns`, errors, { min: 1 })
+  if (turn !== undefined && maxTurns !== undefined && turn > maxTurns) {
+    errors.push(`${path}.turn: ${turn} exceeds max_turns ${maxTurns}`)
+  }
+  const step = readInt(task.step_context_tokens, `${path}.step_context_tokens`, errors, { min: 0 })
+  const peak = readInt(task.peak_step_context_tokens, `${path}.peak_step_context_tokens`, errors, { min: 0 })
+  if (step !== undefined && peak !== undefined && peak < step) {
+    errors.push(`${path}.peak_step_context_tokens: ${peak} is below step_context_tokens ${step}`)
+  }
+}
+
+export function validateTaskProgressRecord(value: unknown): ValidationResult<TaskProgressRecord> {
+  const errors: Errors = []
+  checkTaskProgressRecord(value, '$', errors)
+  return result(value, errors)
+}
+
+const LEDGER_REQUIRED = [
+  'agent_run_id',
+  'role',
+  'wave',
+  'task_title',
+  'tier',
+  'primary_model',
+  'turns_completed',
+  'peak_step_context_tokens',
+  'soft_cap',
+  'hard_cap',
+  'cap_status',
+  ...LEDGER_TOKEN_FIELDS,
+  'total_tokens',
+  'accounting_source',
+  'lifecycle_status',
+  'started_at',
+] as const
+
+function checkLedgerEntry(value: unknown, path: string, errors: Errors): void {
+  const entry = readObject(value, path, errors, LEDGER_REQUIRED, ['task_id', 'max_turns', 'auxiliary_by_model', 'finished_at'])
+  if (entry === undefined) return
+  readString(entry.agent_run_id, `${path}.agent_run_id`, errors, { pattern: TOKEN_ID, patternName: 'agent run id' })
+  const role = readEnum(entry.role, `${path}.role`, errors, LEDGER_ROLES)
+  const tier = readEnum(entry.tier, `${path}.tier`, errors, LEDGER_TIERS)
+  if (role !== undefined && tier !== undefined && !ledgerTierAllowedForRole(role, tier)) {
+    errors.push(`${path}.tier: ${JSON.stringify(tier)} is not a tier for role ${JSON.stringify(role)}`)
+  }
+  readInt(entry.wave, `${path}.wave`, errors, { min: 0 })
+  readString(entry.task_id, `${path}.task_id`, errors, { pattern: TOKEN_ID, patternName: 'task id' })
+  if ((role === 'worker' || role === 'fix_worker') && entry.task_id === undefined) {
+    errors.push(`${path}.task_id: required for role ${JSON.stringify(role)}`)
+  }
+  readString(entry.task_title, `${path}.task_title`, errors, { nonEmpty: true, maxLength: TASK_TITLE_MAX_CHARS })
+  const primaryModel = readString(entry.primary_model, `${path}.primary_model`, errors, { pattern: MODEL_ID, patternName: 'model id' })
+
+  const turns = readInt(entry.turns_completed, `${path}.turns_completed`, errors, { min: 0 })
+  const maxTurns = readInt(entry.max_turns, `${path}.max_turns`, errors, { min: 1 })
+  if (turns !== undefined && maxTurns !== undefined && turns > maxTurns) {
+    errors.push(`${path}.turns_completed: ${turns} exceeds max_turns ${maxTurns}`)
+  }
+
+  const peak = readInt(entry.peak_step_context_tokens, `${path}.peak_step_context_tokens`, errors, { min: 0 })
+  const softCap = readInt(entry.soft_cap, `${path}.soft_cap`, errors, { min: 1 })
+  const hardCap = readInt(entry.hard_cap, `${path}.hard_cap`, errors, { min: 1 })
+  if (softCap !== undefined && hardCap !== undefined && softCap > hardCap) {
+    errors.push(`${path}.soft_cap: ${softCap} exceeds hard_cap ${hardCap}`)
+  }
+  const capStatus = readEnum(entry.cap_status, `${path}.cap_status`, errors, LEDGER_CAP_STATUSES)
+  if (capStatus !== undefined && tier !== undefined && peak !== undefined && softCap !== undefined && hardCap !== undefined && softCap <= hardCap) {
+    const expected = deriveCapStatus(tier, peak, softCap, hardCap)
+    if (capStatus !== expected) {
+      errors.push(`${path}.cap_status: ${JSON.stringify(capStatus)} contradicts peak ${peak} (expected ${JSON.stringify(expected)})`)
+    }
+  }
+
+  const counts = LEDGER_TOKEN_FIELDS.map(key => readInt(entry[key], `${path}.${key}`, errors, { min: 0 }))
+  const total = readInt(entry.total_tokens, `${path}.total_tokens`, errors, { min: 0 })
+  if (total !== undefined && counts.every(count => count !== undefined)) {
+    const sum = (counts as number[]).reduce((a, b) => a + b, 0)
+    if (!Number.isSafeInteger(sum)) {
+      errors.push(`${path}.total_tokens: the token fields sum past a safe integer`)
+    } else if (total !== sum) {
+      errors.push(
+        `${path}.total_tokens: ${total} != fresh_input_tokens + cache_read_input_tokens + cache_creation_input_tokens + output_tokens = ${sum}`,
+      )
+    }
+  }
+
+  if (entry.auxiliary_by_model !== undefined) {
+    const auxPath = `${path}.auxiliary_by_model`
+    const aux = readObject(entry.auxiliary_by_model, auxPath, errors, [], isRecord(entry.auxiliary_by_model) ? Object.keys(entry.auxiliary_by_model) : [])
+    if (aux !== undefined) {
+      const auxTotals: Record<string, number> = {}
+      for (const [model, item] of Object.entries(aux)) {
+        const modelPath = `${auxPath}[${JSON.stringify(model)}]`
+        if (!MODEL_ID.test(model)) {
+          errors.push(`${modelPath}: ${JSON.stringify(model)} is not a valid model id`)
+        }
+        if (primaryModel !== undefined && model === primaryModel) {
+          errors.push(`${modelPath}: the primary model is not auxiliary`)
+        }
+        const itemCounts = checkTokenCounts(item, modelPath, errors)
+        if (itemCounts !== undefined) {
+          for (const key of LEDGER_TOKEN_FIELDS) auxTotals[key] = (auxTotals[key] ?? 0) + itemCounts[key]
+        }
+      }
+      LEDGER_TOKEN_FIELDS.forEach((key, index) => {
+        const own = counts[index]
+        const auxSum = auxTotals[key] ?? 0
+        if (own !== undefined && auxSum > own) {
+          errors.push(`${auxPath}: auxiliary ${key} ${auxSum} exceeds the entry's ${own}`)
+        }
+      })
+    }
+  }
+
+  const source = readEnum(entry.accounting_source, `${path}.accounting_source`, errors, LEDGER_ACCOUNTING_SOURCES)
+  const lifecycle = readEnum(entry.lifecycle_status, `${path}.lifecycle_status`, errors, LEDGER_LIFECYCLE_STATUSES)
+  if (source !== undefined && lifecycle !== undefined && !accountingSourceAllows(source, lifecycle)) {
+    errors.push(`${path}.accounting_source: ${JSON.stringify(source)} cannot carry lifecycle_status ${JSON.stringify(lifecycle)}`)
+  }
+  const startedAt = readIsoTime(entry.started_at, `${path}.started_at`, errors)
+  const finishedAt = readIsoTime(entry.finished_at, `${path}.finished_at`, errors)
+  if (lifecycle === 'ACTIVE' && entry.finished_at !== undefined) {
+    errors.push(`${path}.finished_at: must be absent while lifecycle_status is "ACTIVE"`)
+  }
+  if (lifecycle !== undefined && lifecycle !== 'ACTIVE' && entry.finished_at === undefined) {
+    errors.push(`${path}.finished_at: required once lifecycle_status is ${JSON.stringify(lifecycle)}`)
+  }
+  if (startedAt !== undefined && finishedAt !== undefined && Date.parse(finishedAt) < Date.parse(startedAt)) {
+    errors.push(`${path}.finished_at: is earlier than started_at`)
+  }
+}
+
+export function validateAgentTokenLedgerEntry(value: unknown): ValidationResult<AgentTokenLedgerEntry> {
+  const errors: Errors = []
+  checkLedgerEntry(value, '$', errors)
+  return result(value, errors)
+}
+
+function checkAnchorProgress(value: unknown, path: string, errors: Errors): void {
+  const progress = readObject(value, path, errors, ['oc', 'inv', 'pr'])
+  if (progress === undefined) return
+  for (const family of ['oc', 'inv', 'pr'] as const) {
+    const familyPath = `${path}.${family}`
+    const counter = readObject(progress[family], familyPath, errors, ['done', 'total'])
+    if (counter === undefined) continue
+    const done = readInt(counter.done, `${familyPath}.done`, errors, { min: 0 })
+    const total = readInt(counter.total, `${familyPath}.total`, errors, { min: 0 })
+    if (done !== undefined && total !== undefined && done > total) {
+      errors.push(`${familyPath}.done: ${done} exceeds total ${total}`)
+    }
+  }
+}
+
+export function validateAnchorProgress(value: unknown): ValidationResult<AnchorProgress> {
+  const errors: Errors = []
+  checkAnchorProgress(value, '$', errors)
+  return result(value, errors)
+}
+
+/**
+ * Checks waves against tasks: wave numbers run 1..n, every task sits in exactly one wave whose
+ * number its `wave` names, task ids are known, and every dependency is in an earlier wave.
+ */
+function checkWavePlan(
+  waves: readonly unknown[],
+  wavesPath: string,
+  tasks: ReadonlyMap<string, Record<string, unknown>>,
+  tasksPathOf: (id: string) => string,
+  errors: Errors,
+): void {
+  const placed = new Map<string, { path: string; wave: number }>()
+  waves.forEach((item, index) => {
+    if (!isRecord(item) || !Array.isArray(item.task_ids)) return
+    item.task_ids.forEach((id, idIndex) => {
+      if (typeof id !== 'string') return
+      const idPath = `${wavesPath}[${index}].task_ids[${idIndex}]`
+      if (!tasks.has(id)) {
+        errors.push(`${idPath}: unknown task ${JSON.stringify(id)}`)
+      }
+      const first = placed.get(id)
+      if (first !== undefined) {
+        errors.push(`${idPath}: task ${JSON.stringify(id)} is already in ${first.path}`)
+      } else {
+        placed.set(id, { path: `${wavesPath}[${index}]`, wave: index + 1 })
+      }
+    })
+  })
+  for (const [id, task] of tasks) {
+    const where = placed.get(id)
+    if (where === undefined) {
+      errors.push(`${tasksPathOf(id)}: is in no wave`)
+      continue
+    }
+    if (typeof task.wave === 'number' && task.wave !== where.wave) {
+      errors.push(`${tasksPathOf(id)}.wave: ${task.wave} differs from its wave ${where.wave}`)
+    }
+    if (Array.isArray(task.depends_on)) {
+      task.depends_on.forEach((dep, depIndex) => {
+        if (typeof dep !== 'string') return
+        const depPath = `${tasksPathOf(id)}.depends_on[${depIndex}]`
+        const depWave = placed.get(dep)
+        if (!tasks.has(dep)) {
+          errors.push(`${depPath}: unknown task ${JSON.stringify(dep)}`)
+        } else if (depWave !== undefined && depWave.wave >= where.wave) {
+          errors.push(`${depPath}: ${JSON.stringify(dep)} is in wave ${depWave.wave}, not before wave ${where.wave}`)
+        }
+      })
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// BoardState (.swarm/board.json)
+
+export type BoardStatus =
+  | 'PROPOSED'
+  | 'APPROVED'
+  | 'RUNNING'
+  | 'REVIEWING'
+  | 'WAVE_ROLLOVER'
+  | 'BLOCKED'
+  | 'NEEDS_USER'
+  | 'ABORTING'
+  | 'ABORTED'
+  | 'DONE'
+  | 'FAILED'
+
+export type BoardWave = {
+  wave_number: number
+  phase: WavePhase
+  task_ids: string[]
+  review_cycles: number
+  reviewer_id: string
+  review_verdict?: 'PASS' | 'FAIL'
+  verify_passed?: boolean
+  merged_commit?: string
+}
+export type BoardDecision = { at: string; by: 'user' | 'orchestrator' | 'reviewer' | 'supervisor'; decision: string }
+export type BoardEscalation = { at: string; reason: string; question?: string }
+/**
+ * A proof no task produces, run by the deterministic merge & proof gate after a given wave
+ * (or after the last one, `FINAL`) instead. Never a way to leave a PR-* unassigned.
+ */
+export type WaveProofGate = { proof_id: string; wave: number | 'FINAL' }
+
+export type BoardState = {
+  schema_version: 1
+  mission: MissionPacket
+  base_branch: string
+  base_commit: string
+  staging_branch: string
+  supervisor_pid?: number
+  started_at: string
+  updated_at: string
+  outcome_anchor: OutcomeAnchor
+  /** 0 before the first wave starts. */
+  wave_number: number
+  total_waves: number
+  status: BoardStatus
+  waves: BoardWave[]
+  tasks: Record<string, TaskProgressRecord>
+  /** Append-only for the whole run. */
+  agent_ledger: AgentTokenLedgerEntry[]
+  deterministic_zero_token_steps: number
+  completed_commits: string[]
+  decisions: BoardDecision[]
+  review_cycles: number
+  escalation?: BoardEscalation
+  wave_proof_gates?: WaveProofGate[]
+}
+
+export const BOARD_STATUSES: readonly BoardStatus[] = [
+  'PROPOSED',
+  'APPROVED',
+  'RUNNING',
+  'REVIEWING',
+  'WAVE_ROLLOVER',
+  'BLOCKED',
+  'NEEDS_USER',
+  'ABORTING',
+  'ABORTED',
+  'DONE',
+  'FAILED',
+]
+const DECIDERS = ['user', 'orchestrator', 'reviewer', 'supervisor'] as const
+const REVIEW_VERDICTS = ['PASS', 'FAIL'] as const
+const GIT_REF = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._/-]+(?<![./])$/
+
+function checkBoardWave(value: unknown, path: string, index: number, errors: Errors): void {
+  const wave = readObject(
+    value,
+    path,
+    errors,
+    ['wave_number', 'phase', 'task_ids', 'review_cycles', 'reviewer_id'],
+    ['review_verdict', 'verify_passed', 'merged_commit'],
+  )
+  if (wave === undefined) return
+  const number = readInt(wave.wave_number, `${path}.wave_number`, errors, { min: 1 })
+  if (number !== undefined && number !== index + 1) {
+    errors.push(`${path}.wave_number: expected ${index + 1}, got ${number}`)
+  }
+  const phase = readEnum(wave.phase, `${path}.phase`, errors, WAVE_PHASES)
+  readStringArray(wave.task_ids, `${path}.task_ids`, errors, {
+    nonEmpty: true,
+    unique: true,
+    item: { pattern: TOKEN_ID, patternName: 'task id' },
+  })
+  readInt(wave.review_cycles, `${path}.review_cycles`, errors, { min: 0 })
+  readString(wave.reviewer_id, `${path}.reviewer_id`, errors, { pattern: TOKEN_ID, patternName: 'reviewer id' })
+  const verdict = readEnum(wave.review_verdict, `${path}.review_verdict`, errors, REVIEW_VERDICTS)
+  const verifyPassed = readBoolean(wave.verify_passed, `${path}.verify_passed`, errors)
+  readString(wave.merged_commit, `${path}.merged_commit`, errors, { pattern: COMMIT_SHA, patternName: 'git commit sha' })
+  if (phase === 'MERGED') {
+    // A wave merges only once its proofs ran and the reviewer passed it.
+    if (verdict !== 'PASS') errors.push(`${path}.review_verdict: must be "PASS" when phase is "MERGED"`)
+    if (verifyPassed !== true) errors.push(`${path}.verify_passed: must be true when phase is "MERGED"`)
+    if (wave.merged_commit === undefined) errors.push(`${path}.merged_commit: required when phase is "MERGED"`)
+  } else if (wave.merged_commit !== undefined) {
+    errors.push(`${path}.merged_commit: only a MERGED wave has one`)
+  }
+}
+
+export function validateBoardState(value: unknown): ValidationResult<BoardState> {
+  const errors: Errors = []
+  const board = readObject(
+    value,
+    '$',
+    errors,
+    [
+      'schema_version',
+      'mission',
+      'base_branch',
+      'base_commit',
+      'staging_branch',
+      'started_at',
+      'updated_at',
+      'outcome_anchor',
+      'wave_number',
+      'total_waves',
+      'status',
+      'waves',
+      'tasks',
+      'agent_ledger',
+      'deterministic_zero_token_steps',
+      'completed_commits',
+      'decisions',
+      'review_cycles',
+    ],
+    ['supervisor_pid', 'escalation', 'wave_proof_gates'],
+  )
+  if (board === undefined) return result(value, errors)
+
+  if (board.schema_version !== undefined && board.schema_version !== 1) {
+    errors.push(`$.schema_version: expected 1, got ${JSON.stringify(board.schema_version) ?? describe(board.schema_version)}`)
+  }
+  const mission = checkMissionPacket(board.mission, '$.mission', errors)
+  readString(board.base_branch, '$.base_branch', errors, { pattern: GIT_REF, patternName: 'git branch name' })
+  readString(board.base_commit, '$.base_commit', errors, { pattern: COMMIT_SHA, patternName: 'git commit sha' })
+  readString(board.staging_branch, '$.staging_branch', errors, { pattern: GIT_REF, patternName: 'git branch name' })
+  if (
+    typeof board.base_branch === 'string' &&
+    typeof board.staging_branch === 'string' &&
+    board.base_branch === board.staging_branch
+  ) {
+    errors.push('$.staging_branch: must differ from base_branch')
+  }
+  readInt(board.supervisor_pid, '$.supervisor_pid', errors, { min: 1 })
+  const startedAt = readIsoTime(board.started_at, '$.started_at', errors)
+  const updatedAt = readIsoTime(board.updated_at, '$.updated_at', errors)
+  if (startedAt !== undefined && updatedAt !== undefined && Date.parse(updatedAt) < Date.parse(startedAt)) {
+    errors.push('$.updated_at: is earlier than started_at')
+  }
+  checkOutcomeAnchor(board.outcome_anchor, '$.outcome_anchor', errors)
+  const missionAnchor = mission?.outcome_anchor as { anchor_hash?: unknown } | undefined
+  const boardAnchor = board.outcome_anchor as { anchor_hash?: unknown } | undefined
+  if (
+    typeof missionAnchor?.anchor_hash === 'string' &&
+    typeof boardAnchor?.anchor_hash === 'string' &&
+    missionAnchor.anchor_hash !== boardAnchor.anchor_hash
+  ) {
+    errors.push('$.outcome_anchor.anchor_hash: differs from $.mission.outcome_anchor.anchor_hash')
+  }
+  const totalWaves = readInt(board.total_waves, '$.total_waves', errors, { min: 0 })
+  const waveNumber = readInt(board.wave_number, '$.wave_number', errors, { min: 0 })
+  if (totalWaves !== undefined && waveNumber !== undefined && waveNumber > totalWaves) {
+    errors.push(`$.wave_number: ${waveNumber} exceeds total_waves ${totalWaves}`)
+  }
+  readEnum(board.status, '$.status', errors, BOARD_STATUSES)
+  readInt(board.review_cycles, '$.review_cycles', errors, { min: 0 })
+  readInt(board.deterministic_zero_token_steps, '$.deterministic_zero_token_steps', errors, { min: 0 })
+
+  // Tasks: each a TaskProgressRecord stored under its own id.
+  const taskMap = new Map<string, Record<string, unknown>>()
+  const tasks = readObject(board.tasks, '$.tasks', errors, [], isRecord(board.tasks) ? Object.keys(board.tasks) : [])
+  const taskPath = (id: string) => `$.tasks[${JSON.stringify(id)}]`
+  if (tasks !== undefined) {
+    for (const [key, item] of Object.entries(tasks)) {
+      checkTaskProgressRecord(item, taskPath(key), errors)
+      if (!isRecord(item)) continue
+      taskMap.set(key, item)
+      if (typeof item.task_id === 'string' && item.task_id !== key) {
+        errors.push(`${taskPath(key)}.task_id: ${JSON.stringify(item.task_id)} differs from its key`)
+      }
+    }
+  }
+
+  const waves = readArray(board.waves, '$.waves', errors)
+  if (waves !== undefined) {
+    if (totalWaves !== undefined && waves.length !== totalWaves) {
+      errors.push(`$.waves: has ${waves.length} wave(s) but total_waves is ${totalWaves}`)
+    }
+    waves.forEach((item, index) => {
+      checkBoardWave(item, `$.waves[${index}]`, index, errors)
+      // Waves before the current one have merged; waves after it have not started.
+      const phase = isRecord(item) ? item.phase : undefined
+      if (waveNumber !== undefined && typeof phase === 'string') {
+        if (index + 1 < waveNumber && phase !== 'MERGED') {
+          errors.push(`$.waves[${index}].phase: wave ${index + 1} precedes current wave ${waveNumber} and must be "MERGED", got ${JSON.stringify(phase)}`)
+        }
+        if (index + 1 > waveNumber && phase !== 'QUEUED') {
+          errors.push(`$.waves[${index}].phase: wave ${index + 1} follows current wave ${waveNumber} and must be "QUEUED", got ${JSON.stringify(phase)}`)
+        }
+      }
+    })
+    if (tasks !== undefined) {
+      checkWavePlan(waves, '$.waves', taskMap, taskPath, errors)
+    }
+  }
+
+  const ledger = readArray(board.agent_ledger, '$.agent_ledger', errors)
+  if (ledger !== undefined) {
+    const seen = new Map<string, number>()
+    ledger.forEach((item, index) => {
+      const entryPath = `$.agent_ledger[${index}]`
+      checkLedgerEntry(item, entryPath, errors)
+      if (!isRecord(item)) return
+      if (typeof item.agent_run_id === 'string') {
+        const first = seen.get(item.agent_run_id)
+        if (first !== undefined) {
+          errors.push(`${entryPath}.agent_run_id: duplicate ${JSON.stringify(item.agent_run_id)} (also at $.agent_ledger[${first}])`)
+        } else {
+          seen.set(item.agent_run_id, index)
+        }
+      }
+      if (typeof item.wave === 'number' && totalWaves !== undefined && item.wave > totalWaves) {
+        errors.push(`${entryPath}.wave: ${item.wave} exceeds total_waves ${totalWaves}`)
+      }
+      if (typeof item.task_id === 'string' && tasks !== undefined && !taskMap.has(item.task_id)) {
+        errors.push(`${entryPath}.task_id: unknown task ${JSON.stringify(item.task_id)}`)
+      }
+    })
+  }
+
+  readStringArray(board.completed_commits, '$.completed_commits', errors, {
+    unique: true,
+    item: { pattern: COMMIT_SHA, patternName: 'git commit sha' },
+  })
+  const decisions = readArray(board.decisions, '$.decisions', errors)
+  decisions?.forEach((item, index) => {
+    const decisionPath = `$.decisions[${index}]`
+    const decision = readObject(item, decisionPath, errors, ['at', 'by', 'decision'])
+    if (decision === undefined) return
+    readIsoTime(decision.at, `${decisionPath}.at`, errors)
+    readEnum(decision.by, `${decisionPath}.by`, errors, DECIDERS)
+    readString(decision.decision, `${decisionPath}.decision`, errors, { nonEmpty: true })
+  })
+  checkWaveProofGates(board.wave_proof_gates, '$.wave_proof_gates', errors, board.outcome_anchor, totalWaves)
+  if (board.escalation !== undefined) {
+    const escalation = readObject(board.escalation, '$.escalation', errors, ['at', 'reason'], ['question'])
+    if (escalation !== undefined) {
+      readIsoTime(escalation.at, '$.escalation.at', errors)
+      readString(escalation.reason, '$.escalation.reason', errors, { nonEmpty: true })
+      readString(escalation.question, '$.escalation.question', errors, { nonEmpty: true })
+    }
+  }
+  return result(value, errors)
+}
+
+/** Each gate names a PR-* of the anchor once, and a wave in 1..totalWaves or FINAL. */
+export function checkWaveProofGates(
+  value: unknown,
+  path: string,
+  errors: string[],
+  anchor: unknown,
+  totalWaves: number | undefined,
+): void {
+  const gates = readArray(value, path, errors)
+  if (gates === undefined) return
+  const proofIds = new Set(
+    isRecord(anchor) && Array.isArray(anchor.proof_contract)
+      ? anchor.proof_contract.flatMap(entry => (isRecord(entry) && typeof entry.id === 'string' ? [entry.id] : []))
+      : [],
+  )
+  const seen = new Map<string, number>()
+  gates.forEach((item, index) => {
+    const p = `${path}[${index}]`
+    const gate = readObject(item, p, errors, ['proof_id', 'wave'])
+    if (gate === undefined) return
+    const id = readString(gate.proof_id, `${p}.proof_id`, errors, { pattern: PR_ID, patternName: 'PR-* id' })
+    if (id !== undefined && PR_ID.test(id)) {
+      if (!proofIds.has(id)) errors.push(`${p}.proof_id: ${JSON.stringify(id)} is not in outcome_anchor.proof_contract`)
+      const first = seen.get(id)
+      if (first !== undefined) errors.push(`${p}.proof_id: duplicate ${JSON.stringify(id)} (also at ${path}[${first}])`)
+      else seen.set(id, index)
+    }
+    if (gate.wave !== 'FINAL') {
+      const wave = readInt(gate.wave, `${p}.wave`, errors, { min: 1 })
+      if (wave !== undefined && totalWaves !== undefined && wave > totalWaves) {
+        errors.push(`${p}.wave: ${wave} exceeds total_waves ${totalWaves}`)
+      }
+    }
+  })
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// ---------------------------------------------------------------------------------------------
+// BudgetPolicy (skills/task-budgeting/config/budget-policy.json) and BudgetReceipt
+
+export type ThinkingLevel = 'low' | 'medium' | 'high'
+
+export type WorkerTierPolicy = {
+  model: string
+  thinking: ThinkingLevel
+  softCap: number
+  hardCap: number
+  maxTurns: number
+  maxTurnOutput: number
+  maxToolResultPerTurn: number
+  extraReadBudget: number
+  basePromptFallbackTokens: number
+  /** maxTurns * (maxTurnOutput + maxToolResultPerTurn) + extraReadBudget */
+  dynamicReserve: number
+  /** softCap - dynamicReserve: the most a worker's opening context may hold. */
+  maxInitial: number
+}
+
+export type OrchestratorPolicy = {
+  model: string
+  thinking: ThinkingLevel
+  softCap: number
+  hardCap: number
+  basePromptFallbackTokens: number
+}
+
+export type ReviewerPolicy = OrchestratorPolicy & { maxReviewCycles: number }
+
+export type ScoutPolicy = {
+  model: string
+  thinking: ThinkingLevel
+  maxTurns: number
+  hardCap: number
+  maxOutputTokens: number
+  basePromptFallbackTokens: number
+}
+
+export type BudgetPolicy = {
+  skill_version: string
+  haiku: WorkerTierPolicy
+  sonnet: WorkerTierPolicy
+  opus_orchestrator: OrchestratorPolicy
+  opus_reviewer: ReviewerPolicy
+  scout: ScoutPolicy
+}
+
+/** The Haiku context window is held below this on every request. */
+export const HAIKU_HARD_CAP_CEILING = 100_000
+
+const THINKING_LEVELS: readonly ThinkingLevel[] = ['low', 'medium', 'high']
+
+function checkModelAndThinking(policy: Record<string, unknown>, path: string, errors: Errors): void {
+  readString(policy.model, `${path}.model`, errors, { nonEmpty: true, pattern: /^claude-[a-z0-9-]+$/, patternName: 'model id' })
+  readEnum(policy.thinking, `${path}.thinking`, errors, THINKING_LEVELS)
+}
+
+function checkCaps(policy: Record<string, unknown>, path: string, errors: Errors): void {
+  const softCap = readInt(policy.softCap, `${path}.softCap`, errors, { min: 1 })
+  const hardCap = readInt(policy.hardCap, `${path}.hardCap`, errors, { min: 1 })
+  if (softCap !== undefined && hardCap !== undefined && !(softCap < hardCap)) {
+    errors.push(`${path}.softCap: ${softCap} must be < hardCap ${hardCap}`)
+  }
+}
+
+function checkWorkerTier(value: unknown, path: string, errors: Errors): void {
+  const fields = [
+    'model',
+    'thinking',
+    'softCap',
+    'hardCap',
+    'maxTurns',
+    'maxTurnOutput',
+    'maxToolResultPerTurn',
+    'extraReadBudget',
+    'basePromptFallbackTokens',
+    'dynamicReserve',
+    'maxInitial',
+  ]
+  const policy = readObject(value, path, errors, fields)
+  if (policy === undefined) return
+  checkModelAndThinking(policy, path, errors)
+  checkCaps(policy, path, errors)
+  const maxTurns = readInt(policy.maxTurns, `${path}.maxTurns`, errors, { min: 1 })
+  const maxTurnOutput = readInt(policy.maxTurnOutput, `${path}.maxTurnOutput`, errors, { min: 1 })
+  const maxToolResult = readInt(policy.maxToolResultPerTurn, `${path}.maxToolResultPerTurn`, errors, { min: 0 })
+  const extraRead = readInt(policy.extraReadBudget, `${path}.extraReadBudget`, errors, { min: 0 })
+  const basePrompt = readInt(policy.basePromptFallbackTokens, `${path}.basePromptFallbackTokens`, errors, { min: 1 })
+  const reserve = readInt(policy.dynamicReserve, `${path}.dynamicReserve`, errors, { min: 0 })
+  const maxInitial = readInt(policy.maxInitial, `${path}.maxInitial`, errors, { min: 1 })
+  const softCap = typeof policy.softCap === 'number' ? policy.softCap : undefined
+
+  if (
+    maxTurns !== undefined &&
+    maxTurnOutput !== undefined &&
+    maxToolResult !== undefined &&
+    extraRead !== undefined &&
+    reserve !== undefined
+  ) {
+    const expected = maxTurns * (maxTurnOutput + maxToolResult) + extraRead
+    if (reserve !== expected) {
+      errors.push(
+        `${path}.dynamicReserve: ${reserve} != maxTurns * (maxTurnOutput + maxToolResultPerTurn) + extraReadBudget = ${expected}`,
+      )
+    }
+  }
+  if (softCap !== undefined && reserve !== undefined && maxInitial !== undefined && maxInitial !== softCap - reserve) {
+    errors.push(`${path}.maxInitial: ${maxInitial} != softCap - dynamicReserve = ${softCap - reserve}`)
+  }
+  if (basePrompt !== undefined && maxInitial !== undefined && basePrompt >= maxInitial) {
+    errors.push(`${path}.basePromptFallbackTokens: ${basePrompt} leaves no room under maxInitial ${maxInitial}`)
+  }
+}
+
+export function validateBudgetPolicy(value: unknown): ValidationResult<BudgetPolicy> {
+  const errors: Errors = []
+  const policy = readObject(value, '$', errors, ['skill_version', 'haiku', 'sonnet', 'opus_orchestrator', 'opus_reviewer', 'scout'])
+  if (policy !== undefined) {
+    readString(policy.skill_version, '$.skill_version', errors, { pattern: SEMVER, patternName: 'semver version' })
+    checkWorkerTier(policy.haiku, '$.haiku', errors)
+    checkWorkerTier(policy.sonnet, '$.sonnet', errors)
+    if (isRecord(policy.haiku) && typeof policy.haiku.hardCap === 'number' && policy.haiku.hardCap >= HAIKU_HARD_CAP_CEILING) {
+      errors.push(`$.haiku.hardCap: ${policy.haiku.hardCap} must be < ${HAIKU_HARD_CAP_CEILING}`)
+    }
+
+    const orchestrator = readObject(policy.opus_orchestrator, '$.opus_orchestrator', errors, [
+      'model',
+      'thinking',
+      'softCap',
+      'hardCap',
+      'basePromptFallbackTokens',
+    ])
+    if (orchestrator !== undefined) {
+      checkModelAndThinking(orchestrator, '$.opus_orchestrator', errors)
+      checkCaps(orchestrator, '$.opus_orchestrator', errors)
+      readInt(orchestrator.basePromptFallbackTokens, '$.opus_orchestrator.basePromptFallbackTokens', errors, { min: 1 })
+    }
+
+    const reviewer = readObject(policy.opus_reviewer, '$.opus_reviewer', errors, [
+      'model',
+      'thinking',
+      'softCap',
+      'hardCap',
+      'maxReviewCycles',
+      'basePromptFallbackTokens',
+    ])
+    if (reviewer !== undefined) {
+      checkModelAndThinking(reviewer, '$.opus_reviewer', errors)
+      checkCaps(reviewer, '$.opus_reviewer', errors)
+      readInt(reviewer.maxReviewCycles, '$.opus_reviewer.maxReviewCycles', errors, { min: 1 })
+      readInt(reviewer.basePromptFallbackTokens, '$.opus_reviewer.basePromptFallbackTokens', errors, { min: 1 })
+    }
+
+    const scout = readObject(policy.scout, '$.scout', errors, [
+      'model',
+      'thinking',
+      'maxTurns',
+      'hardCap',
+      'maxOutputTokens',
+      'basePromptFallbackTokens',
+    ])
+    if (scout !== undefined) {
+      checkModelAndThinking(scout, '$.scout', errors)
+      readInt(scout.maxTurns, '$.scout.maxTurns', errors, { min: 1 })
+      const hardCap = readInt(scout.hardCap, '$.scout.hardCap', errors, { min: 1 })
+      const maxOutput = readInt(scout.maxOutputTokens, '$.scout.maxOutputTokens', errors, { min: 1 })
+      const basePrompt = readInt(scout.basePromptFallbackTokens, '$.scout.basePromptFallbackTokens', errors, { min: 1 })
+      if (hardCap !== undefined && maxOutput !== undefined && basePrompt !== undefined && basePrompt + maxOutput >= hardCap) {
+        errors.push(`$.scout.hardCap: ${hardCap} leaves no room for basePromptFallbackTokens + maxOutputTokens`)
+      }
+    }
+  }
+  return result(value, errors)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Budget manifest payload: the five budget-affecting fields a candidate and its TaskPacket share
+
+/**
+ * What a measurement depends on, and all that a receipt binds: the same five fields read off a
+ * pre-wave candidate manifest or a packed TaskPacket. Paths are canonical and sorted, so a
+ * receipt measured before `worker_id`/`worktree` exist matches the packet bit-for-bit.
+ */
+export type BudgetManifestPayload = {
+  tier: WorkerTier
+  /** Canonical, sorted; `:start-end` ranges allowed. */
+  read_only_refs: string[]
+  /** Canonical, sorted; no ranges. Empty for Haiku. */
+  edit_targets: string[]
+  contract: string
+  verify_cmd: string
+}
+
+function readManifestPaths(
+  value: unknown,
+  path: string,
+  errors: Errors,
+  options: RepoPathOptions,
+): string[] | undefined {
+  const list = readArray(value, path, errors)
+  if (list === undefined) return undefined
+  const out: string[] = []
+  const seen = new Map<string, number>()
+  list.forEach((item, index) => {
+    const itemPath = `${path}[${index}]`
+    const parsed = normalizeRepoPath(item, options)
+    if (!parsed.ok) {
+      errors.push(`${itemPath}: ${parsed.error}`)
+      return
+    }
+    const first = seen.get(parsed.canonicalSpec)
+    if (first !== undefined) {
+      errors.push(`${itemPath}: duplicate ${JSON.stringify(parsed.canonicalSpec)} after normalization (also at ${path}[${first}])`)
+      return
+    }
+    seen.set(parsed.canonicalSpec, index)
+    out.push(parsed.canonicalSpec)
+  })
+  return out.sort(compareCodeUnits)
+}
+
+/** Plain UTF-16 code-unit order: the same in every engine and locale. */
+export function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/**
+ * Extracts and validates `{ tier, read_only_refs, edit_targets, contract, verify_cmd }` from a
+ * candidate manifest or a TaskPacket (other fields are ignored here). Paths are normalized to
+ * their canonical spec, sorted, and must be unique after normalization; Haiku may not edit.
+ */
+export function extractBudgetManifestPayload(input: unknown): ValidationResult<BudgetManifestPayload> {
+  const errors: Errors = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: [`$: expected object, got ${describe(input)}`] }
+  }
+  for (const key of BUDGET_MANIFEST_FIELDS) {
+    if (input[key] === undefined) errors.push(`$.${key}: required field missing`)
+  }
+  const tier = readEnum(input.tier, '$.tier', errors, WORKER_TIERS)
+  const readOnlyRefs = readManifestPaths(input.read_only_refs, '$.read_only_refs', errors, { allowLineRange: true, allowGlobs: false })
+  const editTargets = readManifestPaths(input.edit_targets, '$.edit_targets', errors, { allowLineRange: false, allowGlobs: false })
+  const contract = readString(input.contract, '$.contract', errors, { nonEmpty: true, notGeneric: true })
+  const verifyCmd = readString(input.verify_cmd, '$.verify_cmd', errors)
+  if (tier === 'haiku' && editTargets !== undefined && editTargets.length > 0) {
+    errors.push(`$.edit_targets: must be empty for tier "haiku" (read-only), got ${editTargets.length}`)
+  }
+  if (tier === 'sonnet' && verifyCmd !== undefined && verifyCmd.trim() === '') {
+    errors.push('$.verify_cmd: must not be empty for tier "sonnet"')
+  }
+  if (errors.length > 0 || tier === undefined || readOnlyRefs === undefined || editTargets === undefined || contract === undefined || verifyCmd === undefined) {
+    return { ok: false, errors: [...new Set(errors)] }
+  }
+  return { ok: true, value: { tier, read_only_refs: readOnlyRefs, edit_targets: editTargets, contract, verify_cmd: verifyCmd } }
+}
+
+export const BUDGET_MANIFEST_FIELDS = ['tier', 'read_only_refs', 'edit_targets', 'contract', 'verify_cmd'] as const
+
+/** Fields a candidate manifest may carry besides the five budget fields (the rest of its task). */
+export const CANDIDATE_EXTRA_FIELDS = [
+  'task_id',
+  'title',
+  'depends_on',
+  'satisfies_outcomes',
+  'produces_proofs',
+  'exclusive_resources',
+  'upstream_creations',
+  'pickup_branch',
+  'pickup_pr',
+  'receipt_hash',
+] as const
+
+/** The file part of a canonical spec: `src/a.ts:3-9` -> `src/a.ts`. */
+export function stripLineRange(spec: string): string {
+  const parsed = normalizeRepoPath(spec, { allowLineRange: true, allowGlobs: false })
+  return parsed.ok ? parsed.filePath : spec
+}
+
+/** Task ids name worktrees and worker ids, so they are slugs: no dots, slashes or spaces, 1..48 chars. */
+export const SAFE_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/
+
+export function isSafeTaskId(value: unknown): value is string {
+  return typeof value === 'string' && SAFE_TASK_ID.test(value)
+}
+
+/** The canonical text an anchor's `anchor_hash` is the SHA-256 of (the hash field itself excluded). */
+export function anchorHashPreimage(anchor: Pick<OutcomeAnchor, 'final_outcome_summary' | 'must_be_true' | 'must_not_break' | 'proof_contract'>): string {
+  return canonicalJson({
+    final_outcome_summary: anchor.final_outcome_summary,
+    must_be_true: anchor.must_be_true,
+    must_not_break: anchor.must_not_break,
+    proof_contract: anchor.proof_contract,
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// BudgetReceipt (.swarm/receipts/<receipt_hash>.json) and the measure-task report
+
+export type MeasurementMode = 'exact_count_tokens' | 'pessimistic_fallback'
+export type BudgetVerdict = 'ADMIT' | 'MUST_SPLIT'
+
+export type MeasuredPieceKind =
+  | 'edit_target'
+  | 'new_edit_target'
+  | 'read_only_ref'
+  | 'upstream_reserve'
+  | 'overlap_skipped'
+  | 'framing'
+
+/** One injected piece of the worker's turn-1 payload. */
+export type MeasuredPiece = {
+  kind: MeasuredPieceKind
+  /** The canonical spec (`src/a.ts:3-9`), or `(framing)`. */
+  spec: string
+  /** Bytes the piece adds to the payload, framing included. */
+  bytes: number
+  /** Its share of measured_initial: exact counts, or ceil(bytes / 2) in fallback mode. */
+  tokens: number
+  /** SHA-256 of the whole file read (absent when nothing was read). */
+  file_sha256?: string
+  total_lines?: number
+  start_line?: number
+  end_line?: number
+  /** endLine ran past the file's last line and was clamped to it. */
+  clamped?: boolean
+}
+
+export type UnlistedImport = { path: string; bytes: number; imported_by: string[] }
+
+export type BudgetMeasurement = {
+  receipt_version: 1
+  verdict: BudgetVerdict
+  tier: WorkerTier
+  model: string
+  git_head: string
+  /** Files came from this commit's tree (`--commit`) or from the working tree at it. */
+  source: 'git_commit' | 'working_tree'
+  policy_hash: string
+  manifest: BudgetManifestPayload
+  measurement_mode: MeasurementMode
+  fallback_reason?: string
+  base_prompt_tokens: number
+  injected_bytes: number
+  measured_initial: number
+  dynamic_reserve: number
+  max_initial_allowed: number
+  worst_case_tokens: number
+  soft_cap: number
+  hard_cap: number
+  /** Present iff verdict is MUST_SPLIT: measured_initial - max_initial_allowed. */
+  over_by?: number
+  /** Every piece, largest contribution first. */
+  largest_first_breakdown: MeasuredPiece[]
+  new_edit_targets: string[]
+  assumed_upstream_creations: string[]
+  unlisted_imports: UnlistedImport[]
+  warnings: string[]
+}
+
+/** An ADMIT measurement, signed: what `.swarm/receipts/<receipt_hash>.json` holds. */
+export type BudgetReceipt = BudgetMeasurement & { verdict: 'ADMIT'; receipt_hash: string }
+
+/** Bytes assumed for a read-only ref that an upstream task will create. */
+export const UPSTREAM_CREATION_RESERVE_BYTES = 8_192
+
+/** The exact text a receipt's HMAC-SHA256 signs. Nothing outside it is trusted on its own. */
+export function receiptSignedPayload(fields: {
+  git_head: string
+  policy_hash: string
+  manifest: BudgetManifestPayload
+  measured_initial: number
+  verdict: BudgetVerdict
+  assumed_upstream_creations: readonly string[]
+}): string {
+  return canonicalJson({
+    git_head: fields.git_head,
+    policy_hash: fields.policy_hash,
+    manifest: fields.manifest,
+    measured_initial: fields.measured_initial,
+    verdict: fields.verdict,
+    assumed_upstream_creations: [...fields.assumed_upstream_creations],
+  })
+}
+
+const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+const MEASUREMENT_MODES: readonly MeasurementMode[] = ['exact_count_tokens', 'pessimistic_fallback']
+const BUDGET_VERDICTS: readonly BudgetVerdict[] = ['ADMIT', 'MUST_SPLIT']
+const PIECE_KINDS: readonly MeasuredPieceKind[] = [
+  'edit_target',
+  'new_edit_target',
+  'read_only_ref',
+  'upstream_reserve',
+  'overlap_skipped',
+  'framing',
+]
+const MEASUREMENT_FIELDS = [
+  'receipt_version',
+  'verdict',
+  'tier',
+  'model',
+  'git_head',
+  'source',
+  'policy_hash',
+  'manifest',
+  'measurement_mode',
+  'base_prompt_tokens',
+  'injected_bytes',
+  'measured_initial',
+  'dynamic_reserve',
+  'max_initial_allowed',
+  'worst_case_tokens',
+  'soft_cap',
+  'hard_cap',
+  'largest_first_breakdown',
+  'new_edit_targets',
+  'assumed_upstream_creations',
+  'unlisted_imports',
+  'warnings',
+] as const
+
+function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy | undefined, signed: boolean): void {
+  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason'] : ['fallback_reason', 'over_by'])
+  if (m === undefined) return
+  if (m.receipt_version !== undefined && m.receipt_version !== 1) {
+    errors.push(`$.receipt_version: expected 1, got ${JSON.stringify(m.receipt_version) ?? describe(m.receipt_version)}`)
+  }
+  const verdict = readEnum(m.verdict, '$.verdict', errors, BUDGET_VERDICTS)
+  if (signed && verdict !== undefined && verdict !== 'ADMIT') errors.push(`$.verdict: a receipt must be "ADMIT", got ${JSON.stringify(verdict)}`)
+  const tier = readEnum(m.tier, '$.tier', errors, WORKER_TIERS)
+  const model = readString(m.model, '$.model', errors, { pattern: MODEL_ID, patternName: 'model id' })
+  readString(m.git_head, '$.git_head', errors, { pattern: GIT_OBJECT_ID, patternName: 'full git commit id' })
+  readEnum(m.source, '$.source', errors, ['git_commit', 'working_tree'] as const)
+  readString(m.policy_hash, '$.policy_hash', errors, { pattern: HEX64, patternName: '64-char lowercase hex hash' })
+  if (m.manifest !== undefined) {
+    const payload = extractBudgetManifestPayload(m.manifest)
+    if (!payload.ok) {
+      errors.push(...payload.errors.map(error => error.replace(/^\$/, '$.manifest')))
+    } else {
+      if (canonicalJson(payload.value) !== canonicalJson(m.manifest)) errors.push('$.manifest: is not in canonical (normalized, sorted) form')
+      if (tier !== undefined && payload.value.tier !== tier) errors.push(`$.manifest.tier: ${JSON.stringify(payload.value.tier)} differs from $.tier ${JSON.stringify(tier)}`)
+    }
+  }
+  const mode = readEnum(m.measurement_mode, '$.measurement_mode', errors, MEASUREMENT_MODES)
+  const reason = readString(m.fallback_reason, '$.fallback_reason', errors, { nonEmpty: true })
+  if (mode === 'exact_count_tokens' && reason !== undefined) errors.push('$.fallback_reason: only a pessimistic_fallback measurement has one')
+  const base = readInt(m.base_prompt_tokens, '$.base_prompt_tokens', errors, { min: 0 })
+  const bytes = readInt(m.injected_bytes, '$.injected_bytes', errors, { min: 0 })
+  const measured = readInt(m.measured_initial, '$.measured_initial', errors, { min: 1 })
+  const reserve = readInt(m.dynamic_reserve, '$.dynamic_reserve', errors, { min: 0 })
+  const maxInitial = readInt(m.max_initial_allowed, '$.max_initial_allowed', errors, { min: 1 })
+  const worst = readInt(m.worst_case_tokens, '$.worst_case_tokens', errors, { min: 1 })
+  const softCap = readInt(m.soft_cap, '$.soft_cap', errors, { min: 1 })
+  const hardCap = readInt(m.hard_cap, '$.hard_cap', errors, { min: 1 })
+  const overBy = readInt(m.over_by, '$.over_by', errors, { min: 1 })
+  readString(m.receipt_hash, '$.receipt_hash', errors, { pattern: HEX64, patternName: '64-char lowercase hex hash' })
+
+  if (measured !== undefined && reserve !== undefined && worst !== undefined && worst !== measured + reserve) {
+    errors.push(`$.worst_case_tokens: ${worst} != measured_initial + dynamic_reserve = ${measured + reserve}`)
+  }
+  if (softCap !== undefined && reserve !== undefined && maxInitial !== undefined && maxInitial !== softCap - reserve) {
+    errors.push(`$.max_initial_allowed: ${maxInitial} != soft_cap - dynamic_reserve = ${softCap - reserve}`)
+  }
+  if (softCap !== undefined && hardCap !== undefined && !(softCap < hardCap)) errors.push(`$.soft_cap: ${softCap} must be < hard_cap ${hardCap}`)
+  if (mode === 'pessimistic_fallback' && base !== undefined && bytes !== undefined && measured !== undefined && measured !== base + Math.ceil(bytes / 2)) {
+    errors.push(`$.measured_initial: ${measured} != base_prompt_tokens + ceil(injected_bytes / 2) = ${base + Math.ceil(bytes / 2)}`)
+  }
+  if (verdict !== undefined && measured !== undefined && maxInitial !== undefined) {
+    const admits = measured <= maxInitial
+    if (admits !== (verdict === 'ADMIT')) errors.push(`$.verdict: ${JSON.stringify(verdict)} contradicts ${measured} ${admits ? '<=' : '>'} ${maxInitial}`)
+    if (verdict === 'MUST_SPLIT' && !admits && overBy !== measured - maxInitial) {
+      errors.push(`$.over_by: must be measured_initial - max_initial_allowed = ${measured - maxInitial}`)
+    }
+    if (verdict === 'ADMIT' && m.over_by !== undefined) errors.push('$.over_by: only a MUST_SPLIT measurement has one')
+  }
+
+  const pieces = readArray(m.largest_first_breakdown, '$.largest_first_breakdown', errors)
+  pieces?.forEach((item, index) => {
+    const p = `$.largest_first_breakdown[${index}]`
+    const piece = readObject(item, p, errors, ['kind', 'spec', 'bytes', 'tokens'], ['file_sha256', 'total_lines', 'start_line', 'end_line', 'clamped'])
+    if (piece === undefined) return
+    readEnum(piece.kind, `${p}.kind`, errors, PIECE_KINDS)
+    readString(piece.spec, `${p}.spec`, errors, { nonEmpty: true })
+    readInt(piece.bytes, `${p}.bytes`, errors, { min: 0 })
+    readInt(piece.tokens, `${p}.tokens`, errors, { min: 0 })
+    readString(piece.file_sha256, `${p}.file_sha256`, errors, { pattern: HEX64, patternName: '64-char lowercase hex hash' })
+    readInt(piece.total_lines, `${p}.total_lines`, errors, { min: 0 })
+    readInt(piece.start_line, `${p}.start_line`, errors, { min: 1 })
+    readInt(piece.end_line, `${p}.end_line`, errors, { min: 1 })
+    readBoolean(piece.clamped, `${p}.clamped`, errors)
+  })
+  if (pieces !== undefined && bytes !== undefined) {
+    const sum = pieces.reduce<number>((total, item) => total + (isRecord(item) && typeof item.bytes === 'number' ? item.bytes : 0), 0)
+    if (sum !== bytes) errors.push(`$.injected_bytes: ${bytes} != sum of largest_first_breakdown bytes = ${sum}`)
+  }
+  if (pieces !== undefined && mode === 'exact_count_tokens' && base !== undefined && measured !== undefined) {
+    const tokens = pieces.reduce<number>((total, item) => total + (isRecord(item) && typeof item.tokens === 'number' ? item.tokens : 0), 0)
+    if (measured !== base + tokens) errors.push(`$.measured_initial: ${measured} != base_prompt_tokens + sum of piece tokens = ${base + tokens}`)
+  }
+  const pathRules = { allowLineRange: false, allowGlobs: false }
+  readRepoPaths(m.new_edit_targets, '$.new_edit_targets', errors, pathRules)
+  readRepoPaths(m.assumed_upstream_creations, '$.assumed_upstream_creations', errors, pathRules)
+  const imports = readArray(m.unlisted_imports, '$.unlisted_imports', errors)
+  imports?.forEach((item, index) => {
+    const p = `$.unlisted_imports[${index}]`
+    const entry = readObject(item, p, errors, ['path', 'bytes', 'imported_by'])
+    if (entry === undefined) return
+    readRepoPath(entry.path, `${p}.path`, errors, pathRules)
+    readInt(entry.bytes, `${p}.bytes`, errors, { min: 0 })
+    readRepoPaths(entry.imported_by, `${p}.imported_by`, errors, pathRules, { nonEmpty: true })
+  })
+  readStringArray(m.warnings, '$.warnings', errors, { item: { nonEmpty: true } })
+
+  if (policy !== undefined && tier !== undefined) {
+    const expected = policy[tier]
+    const pairs: [string, unknown, unknown][] = [
+      ['model', model, expected.model],
+      ['dynamic_reserve', reserve, expected.dynamicReserve],
+      ['max_initial_allowed', maxInitial, expected.maxInitial],
+      ['soft_cap', softCap, expected.softCap],
+      ['hard_cap', hardCap, expected.hardCap],
+    ]
+    for (const [field, actual, wanted] of pairs) {
+      if (actual !== undefined && actual !== wanted) {
+        errors.push(`$.${field}: ${JSON.stringify(actual)} differs from the ${tier} policy's ${JSON.stringify(wanted)}`)
+      }
+    }
+  }
+}
+
+/** A measure-task report (ADMIT or MUST_SPLIT, unsigned): every invariant between its numbers. */
+export function validateBudgetMeasurement(value: unknown, policy?: BudgetPolicy): ValidationResult<BudgetMeasurement> {
+  const errors: Errors = []
+  checkMeasurement(value, errors, policy, false)
+  return result(value, errors)
+}
+
+/** A signed ADMIT receipt file. The HMAC itself is checked by the supervisor (it needs the key). */
+export function validateBudgetReceipt(value: unknown, policy?: BudgetPolicy): ValidationResult<BudgetReceipt> {
+  const errors: Errors = []
+  checkMeasurement(value, errors, policy, true)
+  return result(value, errors)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Telemetry and SwarmEvent
+
+/** Per-request usage as `turn.step` / stream-json report it. */
+export type RequestUsage = {
+  input_tokens: number
+  cache_read_input_tokens: number
+  cache_creation_input_tokens: number
+}
+
+/** Context occupancy of one request: what the circuit breaker compares to softCap / hardCap. */
+export function stepContextTokens(usage: RequestUsage): number {
+  return usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens
+}
+
+/** The SDK result's `modelUsage` entry, as an AGENT_USAGE event carries it (camelCase, per model). */
+export type SdkModelUsage = {
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+  costUSD?: number
+}
+
+/** Billing totals across every model in an SDK result's `modelUsage` (auxiliary calls included). */
+export function cumulativeBilledFromModelUsage(modelUsage: Readonly<Record<string, SdkModelUsage>>): {
+  cumulative_billed_input_tokens: number
+  cumulative_billed_output_tokens: number
+  cumulative_cache_read_input_tokens: number
+  cumulative_cache_creation_input_tokens: number
+  cost_usd: number
+} {
+  const totals = {
+    cumulative_billed_input_tokens: 0,
+    cumulative_billed_output_tokens: 0,
+    cumulative_cache_read_input_tokens: 0,
+    cumulative_cache_creation_input_tokens: 0,
+    cost_usd: 0,
+  }
+  for (const usage of Object.values(modelUsage)) {
+    totals.cumulative_billed_input_tokens += usage.inputTokens
+    totals.cumulative_billed_output_tokens += usage.outputTokens
+    totals.cumulative_cache_read_input_tokens += usage.cacheReadInputTokens
+    totals.cumulative_cache_creation_input_tokens += usage.cacheCreationInputTokens
+    totals.cost_usd += usage.costUSD ?? 0
+  }
+  return totals
+}
+
+export function zeroTokenCounts(): LedgerTokenCounts {
+  return { fresh_input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 }
+}
+
+export function addTokenCounts(a: LedgerTokenCounts, b: LedgerTokenCounts): LedgerTokenCounts {
+  return {
+    fresh_input_tokens: a.fresh_input_tokens + b.fresh_input_tokens,
+    cache_read_input_tokens: a.cache_read_input_tokens + b.cache_read_input_tokens,
+    cache_creation_input_tokens: a.cache_creation_input_tokens + b.cache_creation_input_tokens,
+    output_tokens: a.output_tokens + b.output_tokens,
+  }
+}
+
+export function sumTokenCounts(counts: LedgerTokenCounts): number {
+  return counts.fresh_input_tokens + counts.cache_read_input_tokens + counts.cache_creation_input_tokens + counts.output_tokens
+}
+
+function countsOfModelUsage(usage: SdkModelUsage): LedgerTokenCounts {
+  return {
+    fresh_input_tokens: usage.inputTokens,
+    cache_read_input_tokens: usage.cacheReadInputTokens,
+    cache_creation_input_tokens: usage.cacheCreationInputTokens,
+    output_tokens: usage.outputTokens,
+  }
+}
+
+/**
+ * Splits an SDK result's `modelUsage` into the agent's totals over EVERY model key and the
+ * non-primary (auxiliary) models' own counts, so nothing an agent spent is left out.
+ */
+export function ledgerCountsFromModelUsage(
+  modelUsage: Readonly<Record<string, SdkModelUsage>>,
+  primaryModel: string,
+): { totals: LedgerTokenCounts; auxiliaryByModel: Record<string, LedgerTokenCounts> } {
+  let totals = zeroTokenCounts()
+  const auxiliaryByModel: Record<string, LedgerTokenCounts> = {}
+  for (const model of Object.keys(modelUsage).sort()) {
+    const usage = modelUsage[model]
+    if (usage === undefined) continue
+    const counts = countsOfModelUsage(usage)
+    totals = addTokenCounts(totals, counts)
+    if (model !== primaryModel) auxiliaryByModel[model] = counts
+  }
+  return { totals, auxiliaryByModel }
+}
+
+export type SwarmEventType = 'PROGRESS' | 'WAVE_ROLLOVER' | 'AGENT_USAGE' | 'BLOCKED' | 'NEEDS_USER' | 'DONE'
+
+type EventBase = { at: string; mission_id: string }
+
+/** The approved plan, sent once in the first PROGRESS event of a run. */
+export type ProgressPlan = {
+  staging_branch: string
+  total_waves: number
+  waves: { wave_number: number; task_ids: string[] }[]
+  tasks: TaskProgressRecord[]
+}
+
+export type ProgressEvent = EventBase & {
+  type: 'PROGRESS'
+  /** The wave this event is about; 0 before the first wave. */
+  wave_number: number
+  message: string
+  wave_phase?: WavePhase
+  /** A task's full record; its `wave` must equal `wave_number`. */
+  task?: TaskProgressRecord
+  plan?: ProgressPlan
+  anchor_progress?: AnchorProgress
+  review_cycle?: number
+  /** Cumulative count of deterministic zero-token steps so far. */
+  deterministic_steps?: number
+}
+
+/**
+ * Usage of one agent run. `step_context_tokens` always carries the latest request's context
+ * size, for the gauges and the circuit breaker. The billed tokens come in one of three ways:
+ * - LIVE_STREAM_ESTIMATE: `delta`, tokens streamed since this agent's previous event, added up;
+ * - RECONCILED_MODEL_USAGE: `model_usage`, the SDK result's final usage over every model key,
+ *   which REPLACES whatever was estimated (so nothing is counted twice);
+ * - PARTIAL_ON_ABORT: the agent was killed mid-stream; an optional last `delta` is added and the
+ *   totals streamed so far are kept.
+ */
+export type AgentUsageEvent = EventBase & {
+  type: 'AGENT_USAGE'
+  agent_run_id: string
+  role: LedgerRole
+  tier: LedgerTier
+  primary_model: string
+  wave: number
+  task_id?: string
+  task_title: string
+  /** Turns completed so far. */
+  turn: number
+  max_turns?: number
+  step_context_tokens: number
+  soft_cap: number
+  hard_cap: number
+  accounting_source: LedgerAccountingSource
+  lifecycle_status: LedgerLifecycleStatus
+  delta?: LedgerTokenCounts
+  model_usage?: Record<string, SdkModelUsage>
+  current_action?: string
+  current_file?: string
+}
+
+export type SwarmEvent =
+  | ProgressEvent
+  | (EventBase & { type: 'WAVE_ROLLOVER'; from_wave: number; to_wave: number; total_waves: number })
+  | AgentUsageEvent
+  | (EventBase & {
+      type: 'BLOCKED'
+      reason: string
+      task_id?: string
+      /** The failure code that leads `reason` (`VERIFY_FAILED`, `WORKER_FAILED`, `ABORTED`, ...). */
+      code?: string
+      /** The board's status once the run stopped (`FAILED`, `BLOCKED`, `ABORTED`, ...). */
+      board_status?: BoardStatus
+      /** Repo-relative log of the failing step, when one was written. */
+      log_path?: string
+      /** Repo-relative `.swarm/logs/<task>.partial.diff` saved for the failing task, when one exists. */
+      partial_diff_path?: string
+    })
+  | (EventBase & { type: 'NEEDS_USER'; question: string })
+  | (EventBase & {
+      type: 'DONE'
+      staging_branch: string
+      commits: string[]
+      summary: string
+      outcomes_proven: number
+      outcomes_total: number
+    })
+
+export const SWARM_EVENT_TYPES: readonly SwarmEventType[] = [
+  'PROGRESS',
+  'WAVE_ROLLOVER',
+  'AGENT_USAGE',
+  'BLOCKED',
+  'NEEDS_USER',
+  'DONE',
+]
+const PROGRESS_MESSAGE_MAX_CHARS = 200
+const FAILURE_CODE = /^[A-Z][A-Z0-9_]{1,63}$/
+const SDK_USAGE_FIELDS = ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens'] as const
+
+// ---------------------------------------------------------------------------------------------
+// TelemetryOutcome (one row of `.swarm/telemetry/outcomes.jsonl`)
+
+export const TELEMETRY_ROLES: readonly TelemetryRole[] = ['worker', 'fix_worker']
+export const TELEMETRY_TASK_STATUSES: readonly TelemetryTaskStatus[] = ['DONE', 'NEED_CONTEXT', 'SOFT_CAPPED', 'HARD_CAPPED', 'FAILED', 'ABORTED']
+export const TELEMETRY_REVIEW_VERDICTS: readonly TelemetryReviewVerdict[] = ['PASS', 'FAIL', 'SKIPPED']
+export const TELEMETRY_FAILURE_CATEGORIES: readonly TelemetryFailureCategory[] = [
+  'NONE',
+  'OUTCOME_MISS',
+  'INVARIANT_BREAK',
+  'PROOF_FAIL',
+  'VERIFY_FAIL',
+  'CONTEXT_CAP',
+  'NEED_CONTEXT',
+  'MERGE_CONFLICT',
+  'ABORTED',
+  'TRANSPORT_ERROR',
+]
+const TELEMETRY_ACTUAL_TOKEN_FIELDS = ['fresh_input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'] as const
+const UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/
+const TELEMETRY_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/
+
+/** The correlation key of one worker attempt. */
+export function telemetryRecordId(missionId: string, wave: number, taskId: string, attempt: number): string {
+  return `${missionId}:w${wave}:${taskId}:a${attempt}`
+}
+
+/** Repo-relative POSIX directory of a task's telemetry artifacts. */
+export function telemetryArtifactDir(missionId: string, taskId: string): string {
+  return `.swarm/telemetry/artifacts/${missionId}/${taskId}`
+}
+
+function checkTelemetry(value: unknown, errors: Errors): void {
+  const row = readObject(value, '$', errors, [
+    'record_id',
+    'mission_id',
+    'wave',
+    'task_id',
+    'attempt',
+    'role',
+    'ts',
+    'skill_version',
+    'policy_hash',
+    'git_head',
+    'tier',
+    'model',
+    'prediction',
+    'actual',
+    'review',
+    'escalated_for_missing_spec',
+    'user_aborted_after_dispatch',
+    'artifact_dir',
+  ])
+  if (row === undefined) return
+  const missionId = readString(row.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug' })
+  const wave = readInt(row.wave, '$.wave', errors, { min: 1 })
+  const taskId = readString(row.task_id, '$.task_id', errors, { pattern: TELEMETRY_TASK_ID, patternName: 'task id' })
+  const attempt = readInt(row.attempt, '$.attempt', errors, { min: 0, max: 99 })
+  const recordId = readString(row.record_id, '$.record_id', errors, { nonEmpty: true })
+  if (recordId !== undefined && missionId !== undefined && wave !== undefined && taskId !== undefined && attempt !== undefined) {
+    const expected = telemetryRecordId(missionId, wave, taskId, attempt)
+    if (recordId !== expected) errors.push(`$.record_id: ${JSON.stringify(recordId)} != ${JSON.stringify(expected)}`)
+  }
+  readEnum(row.role, '$.role', errors, TELEMETRY_ROLES)
+  const ts = readString(row.ts, '$.ts', errors, { pattern: UTC_TIME, patternName: 'ISO-8601 UTC timestamp' })
+  if (ts !== undefined && UTC_TIME.test(ts) && !Number.isFinite(Date.parse(ts))) errors.push(`$.ts: ${JSON.stringify(ts)} is not a real date`)
+  readString(row.skill_version, '$.skill_version', errors, { pattern: SEMVER, patternName: 'semver version' })
+  readString(row.policy_hash, '$.policy_hash', errors, { pattern: HEX64, patternName: 'sha256 hex digest' })
+  readString(row.git_head, '$.git_head', errors, { pattern: /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, patternName: 'full git commit id' })
+  readEnum(row.tier, '$.tier', errors, WORKER_TIERS)
+  readString(row.model, '$.model', errors, { pattern: /^claude-[a-z0-9-]+$/, patternName: 'model id' })
+
+  const prediction = readObject(row.prediction, '$.prediction', errors, [
+    'measured_initial',
+    'dynamic_reserve',
+    'max_initial_allowed',
+    'splits_before_admit',
+    'verdict',
+    'measurement_mode',
+  ])
+  if (prediction !== undefined) {
+    const measured = readInt(prediction.measured_initial, '$.prediction.measured_initial', errors, { min: 0 })
+    readInt(prediction.dynamic_reserve, '$.prediction.dynamic_reserve', errors, { min: 0 })
+    const max = readInt(prediction.max_initial_allowed, '$.prediction.max_initial_allowed', errors, { min: 1 })
+    readInt(prediction.splits_before_admit, '$.prediction.splits_before_admit', errors, { min: 0 })
+    readEnum(prediction.verdict, '$.prediction.verdict', errors, ['ADMIT'] as const)
+    readEnum(prediction.measurement_mode, '$.prediction.measurement_mode', errors, MEASUREMENT_MODES)
+    if (measured !== undefined && max !== undefined && measured > max) {
+      errors.push(`$.prediction.measured_initial: ${measured} exceeds max_initial_allowed ${max} on an ADMIT`)
+    }
+  }
+
+  const actual = readObject(row.actual, '$.actual', errors, [
+    'peak_context',
+    'turns',
+    'max_turns',
+    'soft_cap_hit',
+    'hard_cap_hit',
+    'truncations',
+    'blocked_reads',
+    'status',
+    'verify_exit',
+    'duration_ms',
+    ...TELEMETRY_ACTUAL_TOKEN_FIELDS,
+    'total_billed_tokens',
+    'accounting_source',
+  ])
+  if (actual !== undefined) {
+    readInt(actual.peak_context, '$.actual.peak_context', errors, { min: 0 })
+    const turns = readInt(actual.turns, '$.actual.turns', errors, { min: 0 })
+    const maxTurns = readInt(actual.max_turns, '$.actual.max_turns', errors, { min: 1 })
+    if (turns !== undefined && maxTurns !== undefined && turns > maxTurns) errors.push(`$.actual.turns: ${turns} exceeds max_turns ${maxTurns}`)
+    readBoolean(actual.soft_cap_hit, '$.actual.soft_cap_hit', errors)
+    readBoolean(actual.hard_cap_hit, '$.actual.hard_cap_hit', errors)
+    readInt(actual.truncations, '$.actual.truncations', errors, { min: 0 })
+    readInt(actual.blocked_reads, '$.actual.blocked_reads', errors, { min: 0 })
+    readEnum(actual.status, '$.actual.status', errors, TELEMETRY_TASK_STATUSES)
+    if (actual.verify_exit !== null) readInt(actual.verify_exit, '$.actual.verify_exit', errors, { min: -1 })
+    readInt(actual.duration_ms, '$.actual.duration_ms', errors, { min: 0 })
+    let sum = 0
+    let complete = true
+    for (const key of TELEMETRY_ACTUAL_TOKEN_FIELDS) {
+      const n = readInt(actual[key], `$.actual.${key}`, errors, { min: 0 })
+      if (n === undefined) complete = false
+      else sum += n
+    }
+    const total = readInt(actual.total_billed_tokens, '$.actual.total_billed_tokens', errors, { min: 0 })
+    if (complete && total !== undefined && total !== sum) errors.push(`$.actual.total_billed_tokens: ${total} != the sum of its four counts ${sum}`)
+    readEnum(actual.accounting_source, '$.actual.accounting_source', errors, LEDGER_ACCOUNTING_SOURCES)
+  }
+
+  const review = readObject(row.review, '$.review', errors, ['opus_verdict', 'fix_cycles', 'failure_category'])
+  if (review !== undefined) {
+    readEnum(review.opus_verdict, '$.review.opus_verdict', errors, TELEMETRY_REVIEW_VERDICTS)
+    readInt(review.fix_cycles, '$.review.fix_cycles', errors, { min: 0 })
+    readEnum(review.failure_category, '$.review.failure_category', errors, TELEMETRY_FAILURE_CATEGORIES)
+  }
+  readBoolean(row.escalated_for_missing_spec, '$.escalated_for_missing_spec', errors)
+  const aborted = readBoolean(row.user_aborted_after_dispatch, '$.user_aborted_after_dispatch', errors)
+  if (aborted === true && review !== undefined && review.opus_verdict !== 'SKIPPED') {
+    errors.push('$.review.opus_verdict: a row aborted after dispatch carries SKIPPED')
+  }
+  const dir = readString(row.artifact_dir, '$.artifact_dir', errors, { nonEmpty: true })
+  if (dir !== undefined && missionId !== undefined && taskId !== undefined && dir !== telemetryArtifactDir(missionId, taskId)) {
+    errors.push(`$.artifact_dir: ${JSON.stringify(dir)} != ${JSON.stringify(telemetryArtifactDir(missionId, taskId))}`)
+  }
+}
+
+export function validateTelemetryOutcome(value: unknown): ValidationResult<TelemetryOutcome> {
+  const errors: Errors = []
+  checkTelemetry(value, errors)
+  return result(value, errors)
+}
+
+// ---------------------------------------------------------------------------------------------
+// EvalSuite (`skills/*/evals/evals.json`, skill-creator compatible)
+
+export const EVAL_MACHINE_CHECK_TYPES: readonly EvalMachineCheckType[] = [
+  'tool_called',
+  'tool_not_called',
+  'script_invoked',
+  'verdict',
+  'field_equals',
+  'field_at_most',
+  'field_at_least',
+  'order',
+  'error_code',
+  'output_contains',
+  'output_not_contains',
+  'count_at_most',
+  'count_equals',
+]
+const EVAL_SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const EVAL_CHECK_ID = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/
+
+function readScore(value: unknown, path: string, errors: Errors): number | undefined {
+  const score = readNumber(value, path, errors, { min: 0 })
+  if (score !== undefined && score > 1) errors.push(`${path}: must be <= 1, got ${score}`)
+  return score
+}
+
+function checkEvalExpected(value: unknown, path: string, errors: Errors): void {
+  if (typeof value === 'string' || typeof value === 'boolean') return
+  if (typeof value === 'number') {
+    readNumber(value, path, errors)
+    return
+  }
+  const list = readArray(value, path, errors, { nonEmpty: true })
+  list?.forEach((item, index) => {
+    if (typeof item === 'string') return
+    if (typeof item === 'number') readNumber(item, `${path}[${index}]`, errors)
+    else errors.push(`${path}[${index}]: expected string or number, got ${describe(item)}`)
+  })
+}
+
+function checkEvalCase(value: unknown, path: string, index: number, errors: Errors): void {
+  const entry = readObject(value, path, errors, ['id', 'name', 'prompt', 'expected_output', 'files', 'assertions', 'machine_checks'])
+  if (entry === undefined) return
+  const id = readInt(entry.id, `${path}.id`, errors, { min: 1 })
+  if (id !== undefined && id !== index + 1) errors.push(`${path}.id: ids run 1..N in order, expected ${index + 1}, got ${id}`)
+  readString(entry.name, `${path}.name`, errors, { nonEmpty: true, maxLength: 120 })
+  readString(entry.prompt, `${path}.prompt`, errors, { nonEmpty: true, minNonWhitespace: 20 })
+  readString(entry.expected_output, `${path}.expected_output`, errors, { nonEmpty: true, minNonWhitespace: 20 })
+  readStringArray(entry.files, `${path}.files`, errors, { unique: true, item: { nonEmpty: true } })
+  // skill-creator turns each text assertion into one grader: concrete statements, never structured objects.
+  readStringArray(entry.assertions, `${path}.assertions`, errors, { nonEmpty: true, unique: true, item: { nonEmpty: true, minNonWhitespace: 10, maxLength: 400 } })
+  const checks = readArray(entry.machine_checks, `${path}.machine_checks`, errors, { nonEmpty: true })
+  const seen = new Set<string>()
+  checks?.forEach((item, at) => {
+    const where = `${path}.machine_checks[${at}]`
+    const check = readObject(item, where, errors, ['id', 'type', 'target', 'expected'])
+    if (check === undefined) return
+    const cid = readString(check.id, `${where}.id`, errors, { pattern: EVAL_CHECK_ID, patternName: 'machine check id' })
+    if (cid !== undefined) {
+      if (seen.has(cid)) errors.push(`${where}.id: duplicate ${JSON.stringify(cid)}`)
+      seen.add(cid)
+    }
+    readEnum(check.type, `${where}.type`, errors, EVAL_MACHINE_CHECK_TYPES)
+    readString(check.target, `${where}.target`, errors, { nonEmpty: true })
+    if (check.expected !== undefined) checkEvalExpected(check.expected, `${where}.expected`, errors)
+  })
+}
+
+/** A skill-creator `evals/evals.json`, strict: ids 1..N, text `assertions` (one grader each) plus `machine_checks`. */
+export function validateEvalSuite(value: unknown): ValidationResult<EvalSuite> {
+  const errors: Errors = []
+  const suite = readObject(value, '$', errors, ['skill_name', 'metadata', 'evals'])
+  if (suite !== undefined) {
+    readString(suite.skill_name, '$.skill_name', errors, { pattern: EVAL_SKILL_NAME, patternName: 'skill name' })
+    const metadata = readObject(suite.metadata, '$.metadata', errors, ['skill_version', 'baseline_score', 'target_score'])
+    if (metadata !== undefined) {
+      readString(metadata.skill_version, '$.metadata.skill_version', errors, { pattern: SEMVER, patternName: 'semver version' })
+      const baseline = readScore(metadata.baseline_score, '$.metadata.baseline_score', errors)
+      const target = readScore(metadata.target_score, '$.metadata.target_score', errors)
+      if (baseline !== undefined && target !== undefined && target < baseline) errors.push(`$.metadata.target_score: ${target} is below baseline_score ${baseline}`)
+    }
+    const evals = readArray(suite.evals, '$.evals', errors, { nonEmpty: true })
+    const names = new Map<string, number>()
+    evals?.forEach((item, index) => {
+      checkEvalCase(item, `$.evals[${index}]`, index, errors)
+      const name = isRecord(item) && typeof item.name === 'string' ? item.name : undefined
+      if (name === undefined) return
+      const first = names.get(name)
+      if (first !== undefined) errors.push(`$.evals[${index}].name: duplicate ${JSON.stringify(name)} (also at $.evals[${first}])`)
+      else names.set(name, index)
+    })
+  }
+  return result(value, errors)
+}
+
+function checkModelUsage(value: unknown, path: string, errors: Errors, primaryModel: string | undefined): void {
+  const usage = readObject(value, path, errors, [], isRecord(value) ? Object.keys(value) : [])
+  if (usage === undefined) return
+  const models = Object.keys(usage)
+  if (models.length === 0) {
+    errors.push(`${path}: must name at least one model`)
+    return
+  }
+  if (primaryModel !== undefined && !models.includes(primaryModel)) {
+    errors.push(`${path}: has no entry for primary_model ${JSON.stringify(primaryModel)}`)
+  }
+  for (const model of models) {
+    const modelPath = `${path}[${JSON.stringify(model)}]`
+    if (!MODEL_ID.test(model)) {
+      errors.push(`${modelPath}: ${JSON.stringify(model)} is not a valid model id`)
+    }
+    const entry = readObject(usage[model], modelPath, errors, SDK_USAGE_FIELDS, ['costUSD'])
+    if (entry === undefined) continue
+    for (const key of SDK_USAGE_FIELDS) readInt(entry[key], `${modelPath}.${key}`, errors, { min: 0 })
+    readNumber(entry.costUSD, `${modelPath}.costUSD`, errors, { min: 0 })
+  }
+}
+
+function checkAgentUsage(event: Record<string, unknown>, errors: Errors): void {
+  readString(event.agent_run_id, '$.agent_run_id', errors, { pattern: TOKEN_ID, patternName: 'agent run id' })
+  const role = readEnum(event.role, '$.role', errors, LEDGER_ROLES)
+  const tier = readEnum(event.tier, '$.tier', errors, LEDGER_TIERS)
+  if (role !== undefined && tier !== undefined && !ledgerTierAllowedForRole(role, tier)) {
+    errors.push(`$.tier: ${JSON.stringify(tier)} is not a tier for role ${JSON.stringify(role)}`)
+  }
+  if ((role === 'worker' || role === 'fix_worker') && event.task_id === undefined) {
+    errors.push(`$.task_id: required for role ${JSON.stringify(role)}`)
+  }
+  const primaryModel = readString(event.primary_model, '$.primary_model', errors, { pattern: MODEL_ID, patternName: 'model id' })
+  readInt(event.wave, '$.wave', errors, { min: 0 })
+  readString(event.task_title, '$.task_title', errors, { nonEmpty: true, maxLength: TASK_TITLE_MAX_CHARS })
+  const turn = readInt(event.turn, '$.turn', errors, { min: 0 })
+  const maxTurns = readInt(event.max_turns, '$.max_turns', errors, { min: 1 })
+  if (turn !== undefined && maxTurns !== undefined && turn > maxTurns) {
+    errors.push(`$.turn: ${turn} exceeds max_turns ${maxTurns}`)
+  }
+  readInt(event.step_context_tokens, '$.step_context_tokens', errors, { min: 0 })
+  const softCap = readInt(event.soft_cap, '$.soft_cap', errors, { min: 1 })
+  const hardCap = readInt(event.hard_cap, '$.hard_cap', errors, { min: 1 })
+  if (softCap !== undefined && hardCap !== undefined && softCap > hardCap) {
+    errors.push(`$.soft_cap: ${softCap} exceeds hard_cap ${hardCap}`)
+  }
+  readString(event.current_action, '$.current_action', errors, { maxLength: CURRENT_ACTION_MAX_CHARS })
+  if (event.current_file !== undefined) {
+    readRepoPath(event.current_file, '$.current_file', errors, { allowLineRange: true, allowGlobs: false })
+  }
+
+  const source = readEnum(event.accounting_source, '$.accounting_source', errors, LEDGER_ACCOUNTING_SOURCES)
+  const lifecycle = readEnum(event.lifecycle_status, '$.lifecycle_status', errors, LEDGER_LIFECYCLE_STATUSES)
+  if (source !== undefined && lifecycle !== undefined && !accountingSourceAllows(source, lifecycle)) {
+    errors.push(`$.accounting_source: ${JSON.stringify(source)} cannot carry lifecycle_status ${JSON.stringify(lifecycle)}`)
+  }
+  if (event.delta !== undefined) checkTokenCounts(event.delta, '$.delta', errors)
+  if (event.model_usage !== undefined) checkModelUsage(event.model_usage, '$.model_usage', errors, primaryModel)
+  switch (source) {
+    case 'LIVE_STREAM_ESTIMATE':
+      if (event.delta === undefined) errors.push('$.delta: required when accounting_source is "LIVE_STREAM_ESTIMATE"')
+      if (event.model_usage !== undefined) errors.push('$.model_usage: only "RECONCILED_MODEL_USAGE" carries model_usage')
+      break
+    case 'RECONCILED_MODEL_USAGE':
+      if (event.model_usage === undefined) errors.push('$.model_usage: required when accounting_source is "RECONCILED_MODEL_USAGE"')
+      if (event.delta !== undefined) errors.push('$.delta: "RECONCILED_MODEL_USAGE" replaces estimates and carries no delta')
+      break
+    case 'PARTIAL_ON_ABORT':
+      if (event.model_usage !== undefined) errors.push('$.model_usage: only "RECONCILED_MODEL_USAGE" carries model_usage')
+      break
+    case undefined:
+      break
+  }
+}
+
+function checkProgress(event: Record<string, unknown>, errors: Errors): void {
+  const waveNumber = readInt(event.wave_number, '$.wave_number', errors, { min: 0 })
+  readString(event.message, '$.message', errors, { nonEmpty: true, maxLength: PROGRESS_MESSAGE_MAX_CHARS })
+  readEnum(event.wave_phase, '$.wave_phase', errors, WAVE_PHASES)
+  if (event.wave_phase !== undefined && waveNumber === 0) {
+    errors.push('$.wave_phase: needs a wave_number of at least 1')
+  }
+  if (event.task !== undefined) {
+    checkTaskProgressRecord(event.task, '$.task', errors)
+    const taskWave = isRecord(event.task) ? event.task.wave : undefined
+    if (typeof taskWave === 'number' && waveNumber !== undefined && taskWave !== waveNumber) {
+      errors.push(`$.task.wave: ${taskWave} differs from wave_number ${waveNumber}`)
+    }
+  }
+  if (event.anchor_progress !== undefined) checkAnchorProgress(event.anchor_progress, '$.anchor_progress', errors)
+  readInt(event.review_cycle, '$.review_cycle', errors, { min: 0 })
+  readInt(event.deterministic_steps, '$.deterministic_steps', errors, { min: 0 })
+
+  if (event.plan === undefined) return
+  const plan = readObject(event.plan, '$.plan', errors, ['staging_branch', 'total_waves', 'waves', 'tasks'])
+  if (plan === undefined) return
+  readString(plan.staging_branch, '$.plan.staging_branch', errors, { pattern: GIT_REF, patternName: 'git branch name' })
+  const totalWaves = readInt(plan.total_waves, '$.plan.total_waves', errors, { min: 1 })
+  const taskMap = new Map<string, Record<string, unknown>>()
+  const tasks = readArray(plan.tasks, '$.plan.tasks', errors, { nonEmpty: true })
+  const indexOf = new Map<string, number>()
+  tasks?.forEach((item, index) => {
+    checkTaskProgressRecord(item, `$.plan.tasks[${index}]`, errors)
+    if (!isRecord(item) || typeof item.task_id !== 'string') return
+    const first = indexOf.get(item.task_id)
+    if (first !== undefined) {
+      errors.push(`$.plan.tasks[${index}].task_id: duplicate ${JSON.stringify(item.task_id)} (also at $.plan.tasks[${first}])`)
+      return
+    }
+    indexOf.set(item.task_id, index)
+    taskMap.set(item.task_id, item)
+  })
+  const waves = readArray(plan.waves, '$.plan.waves', errors, { nonEmpty: true })
+  if (waves === undefined) return
+  if (totalWaves !== undefined && waves.length !== totalWaves) {
+    errors.push(`$.plan.waves: has ${waves.length} wave(s) but total_waves is ${totalWaves}`)
+  }
+  waves.forEach((item, index) => {
+    const wavePath = `$.plan.waves[${index}]`
+    const wave = readObject(item, wavePath, errors, ['wave_number', 'task_ids'])
+    if (wave === undefined) return
+    const number = readInt(wave.wave_number, `${wavePath}.wave_number`, errors, { min: 1 })
+    if (number !== undefined && number !== index + 1) {
+      errors.push(`${wavePath}.wave_number: expected ${index + 1}, got ${number}`)
+    }
+    readStringArray(wave.task_ids, `${wavePath}.task_ids`, errors, { nonEmpty: true, unique: true, item: { pattern: TOKEN_ID, patternName: 'task id' } })
+  })
+  if (tasks !== undefined) {
+    checkWavePlan(waves, '$.plan.waves', taskMap, id => `$.plan.tasks[${indexOf.get(id) ?? -1}]`, errors)
+  }
+}
+
+export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent> {
+  const errors: Errors = []
+  if (!isRecord(value)) {
+    errors.push(`$: expected object, got ${describe(value)}`)
+    return result(value, errors)
+  }
+  const type = readEnum(value.type, '$.type', errors, SWARM_EVENT_TYPES)
+  if (value.type === undefined) {
+    errors.push('$.type: required field missing')
+  }
+  if (type === undefined) return result(value, errors)
+
+  const base = ['type', 'at', 'mission_id']
+  const shapes: Record<SwarmEventType, [string[], string[]]> = {
+    PROGRESS: [
+      ['wave_number', 'message'],
+      ['wave_phase', 'task', 'plan', 'anchor_progress', 'review_cycle', 'deterministic_steps'],
+    ],
+    WAVE_ROLLOVER: [['from_wave', 'to_wave', 'total_waves'], []],
+    AGENT_USAGE: [
+      [
+        'agent_run_id',
+        'role',
+        'tier',
+        'primary_model',
+        'wave',
+        'task_title',
+        'turn',
+        'step_context_tokens',
+        'soft_cap',
+        'hard_cap',
+        'accounting_source',
+        'lifecycle_status',
+      ],
+      ['task_id', 'max_turns', 'delta', 'model_usage', 'current_action', 'current_file'],
+    ],
+    BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path']],
+    NEEDS_USER: [['question'], []],
+    DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], []],
+  }
+  const [required, optional] = shapes[type]
+  const event = readObject(value, '$', errors, [...base, ...required], optional)
+  if (event === undefined) return result(value, errors)
+  readIsoTime(event.at, '$.at', errors)
+  readString(event.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug', maxLength: 64 })
+  readString(event.task_id, '$.task_id', errors, { pattern: TOKEN_ID, patternName: 'task id' })
+
+  switch (type) {
+    case 'PROGRESS':
+      checkProgress(event, errors)
+      break
+    case 'WAVE_ROLLOVER': {
+      const from = readInt(event.from_wave, '$.from_wave', errors, { min: 0 })
+      const to = readInt(event.to_wave, '$.to_wave', errors, { min: 1 })
+      const total = readInt(event.total_waves, '$.total_waves', errors, { min: 1 })
+      if (from !== undefined && to !== undefined && to !== from + 1) {
+        errors.push(`$.to_wave: expected ${from + 1}, got ${to}`)
+      }
+      if (to !== undefined && total !== undefined && to > total) {
+        errors.push(`$.to_wave: ${to} exceeds total_waves ${total}`)
+      }
+      break
+    }
+    case 'AGENT_USAGE':
+      checkAgentUsage(event, errors)
+      break
+    case 'BLOCKED':
+      readString(event.reason, '$.reason', errors, { nonEmpty: true })
+      readString(event.code, '$.code', errors, { pattern: FAILURE_CODE, patternName: 'failure code (A-Z, digits, _)' })
+      readEnum(event.board_status, '$.board_status', errors, BOARD_STATUSES)
+      if (event.log_path !== undefined) readRepoPath(event.log_path, '$.log_path', errors, { allowLineRange: false, allowGlobs: false })
+      if (event.partial_diff_path !== undefined) readRepoPath(event.partial_diff_path, '$.partial_diff_path', errors, { allowLineRange: false, allowGlobs: false })
+      break
+    case 'NEEDS_USER':
+      readString(event.question, '$.question', errors, { nonEmpty: true })
+      break
+    case 'DONE': {
+      readString(event.staging_branch, '$.staging_branch', errors, { pattern: GIT_REF, patternName: 'git branch name' })
+      readStringArray(event.commits, '$.commits', errors, { unique: true, item: { pattern: COMMIT_SHA, patternName: 'git commit sha' } })
+      readString(event.summary, '$.summary', errors, { nonEmpty: true })
+      const proven = readInt(event.outcomes_proven, '$.outcomes_proven', errors, { min: 0 })
+      const total = readInt(event.outcomes_total, '$.outcomes_total', errors, { min: 1 })
+      if (proven !== undefined && total !== undefined && proven > total) {
+        errors.push(`$.outcomes_proven: ${proven} exceeds outcomes_total ${total}`)
+      }
+      break
+    }
+  }
+  return result(value, errors)
+}

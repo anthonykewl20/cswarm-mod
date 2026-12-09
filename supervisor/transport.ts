@@ -1,0 +1,921 @@
+// The agent transport: one clean, mockable interface for every model call the supervisor makes
+// (orchestrator, Haiku grunt, Sonnet coder, reviewer), and its Agent SDK implementation.
+//
+// SdkAgentTransport runs one `query()` per agent with strict child isolation: no settings, no
+// built-in tools, no session file, a sanitized env, and a single in-process MCP server
+// (`cswarm-tools`) whose tools enforce path containment and the CircuitBreaker on every call. A
+// PreToolUse hook allows only the `mcp__cswarm-tools__*` tools registered for the role. The prompt
+// is a stream, so a soft cap can push exactly one wrap-up message; a hard cap aborts on the spot.
+import { spawnSync } from 'node:child_process'
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative, sep } from 'node:path'
+
+import type { HookCallback, McpServerConfig, Options, SDKUserMessage, SdkMcpToolDefinition, query as sdkQuery } from '@anthropic-ai/claude-agent-sdk'
+import { z } from 'zod'
+
+import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import { deriveCapStatus } from '../shared/context-zone'
+import { TASK_TITLE_MAX_CHARS, ledgerCountsFromModelUsage, sumTokenCounts, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
+import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket } from '../shared/schemas'
+import {
+  CircuitBreaker,
+  HARD_CAP_ABORT_REASON,
+  NEED_CONTEXT_ABORT_REASON,
+  SOFT_CAP_WRAP_UP_MESSAGE,
+  WRAP_UP_EXCEEDED_ABORT_REASON,
+  capResultPacket,
+  truncateDeterministic,
+} from './circuit-breaker'
+import type { BreakerSnapshot, StepUsage, ToolKind } from './circuit-breaker'
+import { runDeterministicCommand } from './deterministic-runner'
+import { decodeText, sliceLines } from './measure-task'
+import type { AgentRole, BuiltPrompt } from './prompts'
+import { ROLE_TIER } from './prompts'
+import { buildSanitizedWorkerEnv, extractJsonObject } from './scout-runner'
+import { CswarmError, loadPolicy, messageOf } from './support'
+import { fileFooter, fileHeader } from './tier-prompts'
+import { editTargetsFingerprint } from './worktree-manager'
+
+export type SdkQueryFn = typeof sdkQuery
+
+export const CSWARM_MCP_SERVER = 'cswarm-tools'
+export const CSWARM_TOOL_NAME_PREFIX = `mcp__${CSWARM_MCP_SERVER}__`
+/** Every built-in tool a child agent could otherwise reach. `tools: []` already removes them; this is the second lock. */
+export const DISALLOWED_BUILTIN_TOOLS = ['Read', 'Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'Bash', 'Grep', 'Glob', 'Agent', 'Task', 'WebFetch', 'WebSearch'] as const
+
+export const GREP_MAX_MATCHES = 50
+export const GREP_MAX_PATTERN_CHARS = 200
+export const LIST_MAX_FILES = 200
+const GREP_MAX_FILE_BYTES = 1024 * 1024
+const GREP_MAX_SCANNED_BYTES = 32 * 1024 * 1024
+const CURRENT_ACTION_MAX_CHARS = 120
+
+export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'measure_task' | 'plan_waves' | 'read_staging_slice'
+
+/** The tools each role is given (read_staging_slice only when the reviewer's diff was truncated). */
+export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
+  haiku_grunt: ['read_slice', 'grep_repo', 'list_files'],
+  sonnet_coder: ['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify'],
+  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves'],
+  opus_reviewer: ['read_staging_slice'],
+}
+
+const TOOL_KIND: Readonly<Record<ToolName, ToolKind>> = {
+  read_slice: 'read',
+  grep_repo: 'read',
+  list_files: 'read',
+  read_staging_slice: 'read',
+  surgical_edit: 'mutate',
+  write_target: 'mutate',
+  run_verify: 'verify',
+  measure_task: 'plan',
+  plan_waves: 'plan',
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interface
+
+export type ProgressPatch = {
+  current_action?: string
+  current_file?: string
+  turn?: number
+  step_context_tokens?: number
+  peak_step_context_tokens?: number
+}
+
+export type VerifyRecord = { cmd: string; exitCode: number; passed: boolean; excerpt: string; logPath: string; fingerprint: string }
+
+/** In-process planning hooks the orchestrator's measure_task / plan_waves call (no shell, no skill dir). */
+export type OrchestratorTools = {
+  measureTask(candidate: Record<string, unknown>): Promise<unknown>
+  planWaves(tasks: Record<string, unknown>[]): Promise<unknown>
+}
+
+export type AgentTransportRequest = {
+  role: AgentRole
+  /** Ledger row id: `orch-w1`, `w2-T3`, `w2-T3-retry1`, `reviewer-w1-c2`, ... */
+  agentRunId: string
+  ledgerRole: LedgerRole
+  missionId: string
+  /** 0 for planning before wave 1. */
+  wave: number
+  taskId?: string
+  taskTitle: string
+  prompt: BuiltPrompt
+  repoRoot: string
+  /** Where the agent's tools resolve paths: a worker worktree, or `.swarm/wt/_staging`. */
+  cwd: string
+  /** Workers: the packet (edit targets, verify_cmd). */
+  task?: TaskPacket
+  /** Specs injected in turn 1 (edit targets whole, read refs whole or `:start-end`): reading them is free. */
+  preInjected?: readonly string[]
+  orchestrator?: OrchestratorTools
+  /** Reviewer: register read_staging_slice (the inline diff was truncated). */
+  allowStagingSlices?: boolean
+  maxTurns?: number
+  signal?: AbortSignal
+  onProgress?: (patch: ProgressPatch) => void
+  onUsage?: (event: AgentUsageEvent) => void
+}
+
+export type AgentOutcome = 'COMPLETED' | 'SOFT_CAPPED' | 'HARD_CAPPED' | 'NEED_CONTEXT' | 'ABORTED' | 'FAILED'
+
+export type AgentTransportResult = {
+  outcome: AgentOutcome
+  /** The agent's last answer text ('' when it never answered). */
+  finalText: string
+  /** The first JSON object in finalText, if any. Workers' is also bounded by capResultPacket. */
+  packet?: unknown
+  ledgerEntry: AgentTokenLedgerEntry
+  breaker?: BreakerSnapshot
+  /** Workers: every run_verify, in order. */
+  verifyRuns?: VerifyRecord[]
+  missingFiles?: string[]
+  /** Orchestrator: candidates measured ADMIT during this run, with their receipt_hash. */
+  admitted?: Record<string, unknown>[]
+  /** Orchestrator: plan_waves answered ok during this run. */
+  planned?: boolean
+  error?: string
+}
+
+export interface AgentTransport {
+  runAgent(request: AgentTransportRequest): Promise<AgentTransportResult>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ledger helpers (shared with mock transports)
+
+export type LedgerEntryInput = {
+  request: Pick<AgentTransportRequest, 'agentRunId' | 'ledgerRole' | 'wave' | 'taskId' | 'taskTitle' | 'prompt'>
+  counts: LedgerTokenCounts
+  auxiliaryByModel?: Record<string, LedgerTokenCounts>
+  source: LedgerAccountingSource
+  lifecycle: LedgerLifecycleStatus
+  turns: number
+  peak: number
+  softCap: number
+  hardCap: number
+  maxTurns?: number
+  startedAt: string
+  finishedAt?: string
+}
+
+export function cleanTitle(title: string): string {
+  // eslint-disable-next-line no-control-regex
+  const text = title.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim()
+  return truncateDeterministic(text === '' ? 'agent run' : text, TASK_TITLE_MAX_CHARS)
+}
+
+/** A validated ledger row. Throws INTERNAL_ERROR if the inputs would make an invalid one. */
+export function buildLedgerEntry(input: LedgerEntryInput): AgentTokenLedgerEntry {
+  const tier = input.request.prompt.tier
+  const turns = input.maxTurns === undefined ? input.turns : Math.min(input.turns, input.maxTurns)
+  const finishedAt = input.lifecycle === 'ACTIVE' ? undefined : (input.finishedAt ?? new Date().toISOString())
+  const entry: AgentTokenLedgerEntry = {
+    agent_run_id: input.request.agentRunId,
+    role: input.request.ledgerRole,
+    wave: input.request.wave,
+    ...(input.request.taskId === undefined ? {} : { task_id: input.request.taskId }),
+    task_title: cleanTitle(input.request.taskTitle),
+    tier,
+    primary_model: input.request.prompt.model,
+    turns_completed: turns,
+    ...(input.maxTurns === undefined ? {} : { max_turns: input.maxTurns }),
+    peak_step_context_tokens: input.peak,
+    soft_cap: input.softCap,
+    hard_cap: input.hardCap,
+    cap_status: deriveCapStatus(tier, input.peak, input.softCap, input.hardCap),
+    ...input.counts,
+    total_tokens: sumTokenCounts(input.counts),
+    ...(input.auxiliaryByModel === undefined || Object.keys(input.auxiliaryByModel).length === 0 ? {} : { auxiliary_by_model: input.auxiliaryByModel }),
+    accounting_source: input.source,
+    lifecycle_status: input.lifecycle,
+    started_at: input.startedAt,
+    ...(finishedAt === undefined ? {} : { finished_at: Date.parse(finishedAt) < Date.parse(input.startedAt) ? input.startedAt : finishedAt }),
+  }
+  const check = validateAgentTokenLedgerEntry(entry)
+  if (!check.ok) throw new CswarmError('INTERNAL_ERROR', 'the transport built an invalid ledger entry', check.errors)
+  return entry
+}
+
+/** Only the four token fields (and costUSD) of each model: what an AGENT_USAGE event may carry. */
+export function sanitizeModelUsage(raw: unknown): Record<string, SdkModelUsage> {
+  const out: Record<string, SdkModelUsage> = {}
+  if (typeof raw !== 'object' || raw === null) return out
+  const n = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0)
+  for (const [model, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^claude-[a-z0-9-]+$/.test(model) || typeof value !== 'object' || value === null) continue
+    const usage = value as Record<string, unknown>
+    out[model] = {
+      inputTokens: n(usage.inputTokens),
+      outputTokens: n(usage.outputTokens),
+      cacheReadInputTokens: n(usage.cacheReadInputTokens),
+      cacheCreationInputTokens: n(usage.cacheCreationInputTokens),
+      ...(typeof usage.costUSD === 'number' && Number.isFinite(usage.costUSD) && usage.costUSD >= 0 ? { costUSD: usage.costUSD } : {}),
+    }
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live usage (per request id, so stream events and assistant frames count once)
+
+class UsageMeter {
+  private readonly requests = new Map<string, LedgerTokenCounts>()
+  private emitted = zeroTokenCounts()
+
+  record(id: string, usage: StepUsage & { output_tokens?: unknown }, outputOnly: boolean): void {
+    const n = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0)
+    const current = this.requests.get(id) ?? zeroTokenCounts()
+    if (!outputOnly) {
+      current.fresh_input_tokens = Math.max(current.fresh_input_tokens, n(usage.input_tokens))
+      current.cache_read_input_tokens = Math.max(current.cache_read_input_tokens, n(usage.cache_read_input_tokens))
+      current.cache_creation_input_tokens = Math.max(current.cache_creation_input_tokens, n(usage.cache_creation_input_tokens))
+    }
+    current.output_tokens = Math.max(current.output_tokens, n(usage.output_tokens))
+    this.requests.set(id, current)
+  }
+
+  get lastId(): string | undefined {
+    return [...this.requests.keys()].pop()
+  }
+
+  totals(): LedgerTokenCounts {
+    let totals = zeroTokenCounts()
+    for (const counts of this.requests.values()) {
+      totals = {
+        fresh_input_tokens: totals.fresh_input_tokens + counts.fresh_input_tokens,
+        cache_read_input_tokens: totals.cache_read_input_tokens + counts.cache_read_input_tokens,
+        cache_creation_input_tokens: totals.cache_creation_input_tokens + counts.cache_creation_input_tokens,
+        output_tokens: totals.output_tokens + counts.output_tokens,
+      }
+    }
+    return totals
+  }
+
+  /** Tokens streamed since the previous call (never negative). */
+  takeDelta(): LedgerTokenCounts {
+    const totals = this.totals()
+    const delta = {
+      fresh_input_tokens: Math.max(0, totals.fresh_input_tokens - this.emitted.fresh_input_tokens),
+      cache_read_input_tokens: Math.max(0, totals.cache_read_input_tokens - this.emitted.cache_read_input_tokens),
+      cache_creation_input_tokens: Math.max(0, totals.cache_creation_input_tokens - this.emitted.cache_creation_input_tokens),
+      output_tokens: Math.max(0, totals.output_tokens - this.emitted.output_tokens),
+    }
+    this.emitted = totals
+    return delta
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The prompt stream
+
+/** An open-ended prompt: the first message, then at most one wrap-up message, then close. */
+export class PromptStream implements AsyncIterable<SDKUserMessage> {
+  private readonly queue: SDKUserMessage[] = []
+  private wake: (() => void) | undefined
+  private closed = false
+  pushed = 0
+
+  push(text: string): void {
+    if (this.closed) return
+    this.pushed += 1
+    this.queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null })
+    this.wake?.()
+  }
+
+  close(): void {
+    this.closed = true
+    this.wake?.()
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  async *[Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
+    for (;;) {
+      while (this.queue.length > 0) yield this.queue.shift() as SDKUserMessage
+      if (this.closed) return
+      await new Promise<void>(resolve => {
+        this.wake = resolve
+      })
+      this.wake = undefined
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Path containment
+
+type Resolved = { spec: string; path: string; abs: string }
+
+function reservedPath(path: string): boolean {
+  const segments = path.split('/')
+  return segments[0] === '.swarm' || segments.includes('.git')
+}
+
+function realInside(root: string, abs: string): boolean {
+  const rel = relative(root, abs)
+  return rel === '' || !(rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith(sep))
+}
+
+/** A canonical repo path inside `cwd`, never .swarm/ or .git/, never through a symlink out of it. */
+function resolveForRead(cwd: string, raw: unknown): Resolved {
+  const parsed = normalizeRepoPath(typeof raw === 'string' ? raw.trim().replace(/^\.\//, '') : raw, { allowLineRange: false, allowGlobs: false })
+  if (!parsed.ok) throw new CswarmError('PATH_REFUSED', `path ${JSON.stringify(raw)}: ${parsed.error}`)
+  if (reservedPath(parsed.filePath)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} is inside .swarm/ or .git/`)
+  const root = realpathSync(cwd)
+  const abs = join(root, ...parsed.filePath.split('/'))
+  let real: string
+  try {
+    real = realpathSync(abs)
+  } catch {
+    throw new CswarmError('FILE_NOT_FOUND', `${parsed.filePath} does not exist`)
+  }
+  if (!realInside(root, real)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} resolves outside the worktree`)
+  const relReal = relative(root, real).split(sep).join('/')
+  if (reservedPath(relReal)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} resolves into .swarm/ or .git/`)
+  return { spec: parsed.filePath, path: parsed.filePath, abs: real }
+}
+
+/** A write target: in `editTargets`, inside `cwd`, never a symlink, its existing ancestors real directories inside `cwd`. */
+function resolveForWrite(cwd: string, raw: unknown, editTargets: readonly string[]): Resolved {
+  const parsed = normalizeRepoPath(typeof raw === 'string' ? raw.trim().replace(/^\.\//, '') : raw, { allowLineRange: false, allowGlobs: false })
+  if (!parsed.ok) throw new CswarmError('PATH_REFUSED', `path ${JSON.stringify(raw)}: ${parsed.error}`)
+  const path = parsed.filePath
+  if (reservedPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside .swarm/ or .git/`)
+  if (!editTargets.includes(path)) throw new CswarmError('UNAUTHORIZED_EDIT', `${path} is not one of this task's edit_targets (${editTargets.join(', ') || 'none'})`)
+  const root = realpathSync(cwd)
+  const abs = join(root, ...path.split('/'))
+  try {
+    const stat = lstatSync(abs)
+    if (stat.isSymbolicLink()) throw new CswarmError('PATH_REFUSED', `${path} is a symlink; edit targets must be regular files`)
+    if (!stat.isFile()) throw new CswarmError('PATH_REFUSED', `${path} is not a regular file`)
+  } catch (error) {
+    if (error instanceof CswarmError) throw error
+  }
+  let ancestor = dirname(abs)
+  while (ancestor !== root && !exists(ancestor)) ancestor = dirname(ancestor)
+  let real: string
+  try {
+    real = realpathSync(ancestor)
+  } catch (error) {
+    throw new CswarmError('PATH_REFUSED', `${path}: ${messageOf(error)}`)
+  }
+  if (!realInside(root, real)) throw new CswarmError('PATH_REFUSED', `${path} resolves outside the worktree`)
+  if (reservedPath(relative(root, real).split(sep).join('/'))) throw new CswarmError('PATH_REFUSED', `${path} resolves into .swarm/ or .git/`)
+  return { spec: path, path, abs }
+}
+
+function exists(abs: string): boolean {
+  try {
+    lstatSync(abs)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Is `path:start-end` (or the whole path) inside what turn 1 already injected? */
+export function isPreInjected(preInjected: readonly string[], path: string, start?: number, end?: number): boolean {
+  for (const spec of preInjected) {
+    const parsed = normalizeRepoPath(spec, { allowLineRange: true, allowGlobs: false })
+    if (!parsed.ok || parsed.filePath !== path) continue
+    if (parsed.startLine === undefined || parsed.endLine === undefined) return true
+    if (start !== undefined && end !== undefined && start >= parsed.startLine && end <= parsed.endLine) return true
+  }
+  return false
+}
+
+/** Tracked and new (not ignored) files of the worktree, `.swarm/` and `.git/` excluded. */
+function repoFiles(cwd: string): string[] {
+  const out = spawnSync('git', ['-C', cwd, 'ls-files', '-z', '-co', '--exclude-standard'], {
+    maxBuffer: 256 * 1024 * 1024,
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+  })
+  if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ls-files failed in ${cwd}: ${out.stderr.toString('utf8').trim()}`)
+  return [...new Set(out.stdout.toString('utf8').split('\0').filter(path => path !== '' && !reservedPath(path)))].sort()
+}
+
+function prefixOf(raw: unknown): string {
+  if (raw === undefined || raw === '' || raw === '.') return ''
+  const parsed = normalizeRepoPath(typeof raw === 'string' ? raw.trim().replace(/^\.\//, '').replace(/\/+$/, '') : raw, { allowLineRange: false, allowGlobs: false })
+  if (!parsed.ok) throw new CswarmError('PATH_REFUSED', `path_prefix ${JSON.stringify(raw)}: ${parsed.error}`)
+  if (reservedPath(parsed.filePath)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} is inside .swarm/ or .git/`)
+  return parsed.filePath
+}
+
+function underPrefix(path: string, prefix: string): boolean {
+  return prefix === '' || path === prefix || path.startsWith(`${prefix}/`)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The session: tools of one agent run
+
+type CallToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean }
+
+type Session = {
+  request: AgentTransportRequest
+  breaker: CircuitBreaker
+  abortController: AbortController
+  verifyRuns: VerifyRecord[]
+  admitted: Map<string, Record<string, unknown>>
+  planned: boolean
+}
+
+function text(body: string, isError = false): CallToolResult {
+  return isError ? { content: [{ type: 'text', text: body }], isError: true } : { content: [{ type: 'text', text: body }] }
+}
+
+function progress(session: Session, patch: ProgressPatch): void {
+  if (patch.current_action !== undefined) patch.current_action = truncateDeterministic(patch.current_action, CURRENT_ACTION_MAX_CHARS)
+  try {
+    session.request.onProgress?.(patch)
+  } catch {
+    // A progress sink never breaks the agent.
+  }
+}
+
+/** Gate, run and bound one tool call. Denials and errors go back to the model as error text. */
+async function guarded(session: Session, name: ToolName, run: () => Promise<string> | string): Promise<CallToolResult> {
+  const gate = session.breaker.checkTool(TOOL_KIND[name])
+  if (!gate.allow) return text(gate.reason, true)
+  let body: string
+  try {
+    body = await run()
+  } catch (error) {
+    const code = error instanceof CswarmError ? error.code : 'TOOL_ERROR'
+    const bounded = session.breaker.boundToolOutput(`${code}: ${messageOf(error)}`)
+    if (session.breaker.isFastFailed) failFast(session)
+    return text(bounded.text, true)
+  }
+  return text(session.breaker.boundToolOutput(body).text)
+}
+
+/** A blocked unplanned read ends the run now: the denial reaches the model, then the query is aborted. */
+function failFast(session: Session): void {
+  setImmediate(() => session.abortController.abort(NEED_CONTEXT_ABORT_REASON))
+}
+
+function readFileText(abs: string, path: string): string {
+  return decodeText(path, readFileSync(abs))
+}
+
+function sliceFor(session: Session, resolved: Resolved, start: number | undefined, end: number | undefined): string {
+  const content = readFileText(resolved.abs, resolved.path)
+  let body = content
+  let lines: { start: number; end: number } | undefined
+  if (start !== undefined || end !== undefined) {
+    const from = start ?? 1
+    const to = end ?? Number.MAX_SAFE_INTEGER
+    if (to < from) throw new CswarmError('INVALID_RANGE', `end_line ${to} is before start_line ${from}`)
+    const slice = sliceLines(resolved.path, content, from, Math.min(to, 1_000_000_000))
+    body = slice.content
+    lines = { start: from, end: slice.endLine }
+  }
+  const range = lines ?? { start: 1, end: Math.max(1, content === '' ? 1 : content.split('\n').length - (content.endsWith('\n') ? 1 : 0)) }
+  const free = session.request.preInjected !== undefined && isPreInjected(session.request.preInjected, resolved.path, range.start, range.end)
+  if (!free) {
+    const spec = lines === undefined ? resolved.path : `${resolved.path}:${lines.start}-${lines.end}`
+    const meter = session.breaker.meterUnplannedRead(spec, Buffer.byteLength(body, 'utf8'))
+    if (!meter.allow) throw new CswarmError(meter.code, meter.reason)
+  }
+  progress(session, { current_action: `reading ${resolved.path}`, current_file: resolved.path })
+  return `${fileHeader(resolved.path, 'read', lines)}${body}${fileFooter(body)}`
+}
+
+function grep(session: Session, pattern: string, rawPrefix: unknown): string {
+  if (pattern === '' || pattern.length > GREP_MAX_PATTERN_CHARS) throw new CswarmError('INVALID_PATTERN', `pattern must be 1..${GREP_MAX_PATTERN_CHARS} chars`)
+  let re: RegExp
+  try {
+    re = new RegExp(pattern)
+  } catch (error) {
+    throw new CswarmError('INVALID_PATTERN', messageOf(error))
+  }
+  const prefix = prefixOf(rawPrefix)
+  const root = realpathSync(session.request.cwd)
+  const lines: string[] = []
+  let unplannedBytes = 0
+  let scanned = 0
+  for (const path of repoFiles(root).filter(file => underPrefix(file, prefix))) {
+    if (lines.length >= GREP_MAX_MATCHES || scanned > GREP_MAX_SCANNED_BYTES) break
+    let content: string
+    try {
+      const abs = realpathSync(join(root, ...path.split('/')))
+      if (!realInside(root, abs)) continue
+      const bytes = readFileSync(abs)
+      if (bytes.length > GREP_MAX_FILE_BYTES) continue
+      scanned += bytes.length
+      content = decodeText(path, bytes)
+    } catch {
+      continue
+    }
+    const fileLines = content.split('\n')
+    for (let index = 0; index < fileLines.length && lines.length < GREP_MAX_MATCHES; index++) {
+      const line = (fileLines[index] as string).slice(0, 2_000)
+      if (!re.test(line)) continue
+      const hit = `${path}:${index + 1}: ${line.slice(0, 200)}`
+      lines.push(hit)
+      if (session.request.preInjected === undefined || !isPreInjected(session.request.preInjected, path, index + 1, index + 1)) unplannedBytes += Buffer.byteLength(hit, 'utf8') + 1
+    }
+  }
+  const meter = session.breaker.meterUnplannedRead(prefix === '' ? `grep:${pattern}` : prefix, unplannedBytes)
+  if (!meter.allow) throw new CswarmError(meter.code, meter.reason)
+  progress(session, { current_action: `searching ${prefix === '' ? 'the repo' : prefix}`, ...(prefix === '' ? {} : { current_file: prefix }) })
+  return lines.length === 0 ? '(no matches)' : `${lines.join('\n')}${lines.length >= GREP_MAX_MATCHES ? `\n(first ${GREP_MAX_MATCHES} matches)` : ''}`
+}
+
+function listFiles(session: Session, rawPrefix: unknown): string {
+  const prefix = prefixOf(rawPrefix)
+  const all = repoFiles(realpathSync(session.request.cwd)).filter(file => underPrefix(file, prefix))
+  const shown = all.slice(0, LIST_MAX_FILES)
+  const body = `${shown.join('\n')}${all.length > shown.length ? `\n(${all.length - shown.length} more)` : ''}`
+  const meter = session.breaker.meterUnplannedRead(prefix === '' ? 'list:.' : prefix, Buffer.byteLength(body, 'utf8'))
+  if (!meter.allow) throw new CswarmError(meter.code, meter.reason)
+  progress(session, { current_action: `listing ${prefix === '' ? 'the repo' : prefix}` })
+  return body === '' ? '(no files)' : body
+}
+
+function editTargetsOf(session: Session): string[] {
+  const task = session.request.task
+  if (task === undefined) throw new CswarmError('UNAUTHORIZED_EDIT', 'this agent has no edit targets')
+  return task.edit_targets
+}
+
+function surgicalEdit(session: Session, args: { path: string; old_text: string; new_text: string; replace_all?: boolean }): string {
+  const target = resolveForWrite(session.request.cwd, args.path, editTargetsOf(session))
+  if (!exists(target.abs)) throw new CswarmError('FILE_NOT_FOUND', `${target.path} does not exist yet; create it with write_target`)
+  if (args.old_text === '') throw new CswarmError('INVALID_EDIT', 'old_text must not be empty')
+  const content = readFileText(target.abs, target.path)
+  const occurrences = content.split(args.old_text).length - 1
+  if (occurrences === 0) throw new CswarmError('EDIT_NOT_FOUND', `old_text does not occur in ${target.path}`)
+  if (occurrences > 1 && args.replace_all !== true) throw new CswarmError('EDIT_NOT_UNIQUE', `old_text occurs ${occurrences} times in ${target.path}; add context or pass replace_all`)
+  const next = args.replace_all === true ? content.split(args.old_text).join(args.new_text) : content.replace(args.old_text, () => args.new_text)
+  progress(session, { current_action: `editing ${target.path}`, current_file: target.path })
+  writeFileSync(target.abs, next)
+  return `ok: replaced ${args.replace_all === true ? occurrences : 1} occurrence(s) in ${target.path}`
+}
+
+function writeTarget(session: Session, args: { path: string; content: string }): string {
+  const target = resolveForWrite(session.request.cwd, args.path, editTargetsOf(session))
+  progress(session, { current_action: `editing ${target.path}`, current_file: target.path })
+  mkdirSync(dirname(target.abs), { recursive: true })
+  writeFileSync(target.abs, args.content)
+  return `ok: wrote ${Buffer.byteLength(args.content, 'utf8')} bytes to ${target.path}`
+}
+
+async function runVerify(session: Session): Promise<string> {
+  const task = session.request.task
+  if (task === undefined || task.verify_cmd.trim() === '') throw new CswarmError('NO_VERIFY_CMD', 'this task has no verify_cmd')
+  progress(session, { current_action: `verifying: ${task.verify_cmd}` })
+  const fingerprint = editTargetsFingerprint(session.request.cwd, task.edit_targets)
+  const seq = session.verifyRuns.length + 1
+  const logPath = join(session.request.repoRoot, '.swarm', 'logs', `${session.request.agentRunId}-verify-${seq}.log`)
+  const run = await runDeterministicCommand({ cmd: task.verify_cmd, cwd: session.request.cwd, logPath, signal: session.abortController.signal })
+  session.verifyRuns.push({ cmd: task.verify_cmd, exitCode: run.exitCode, passed: run.exitCode === 0, excerpt: run.excerpt, logPath, fingerprint })
+  return `exit_code: ${run.exitCode}${run.timedOut ? ' (timed out)' : ''}\n${run.excerpt}`
+}
+
+function summarizeMeasurement(result: unknown): string {
+  if (typeof result !== 'object' || result === null) return canonicalJson(result ?? null)
+  const r = result as Record<string, unknown>
+  const breakdown = Array.isArray(r.largest_first_breakdown) ? (r.largest_first_breakdown as Record<string, unknown>[]).slice(0, 6).map(piece => ({ spec: piece.spec, tokens: piece.tokens })) : []
+  const imports = Array.isArray(r.unlisted_imports) ? (r.unlisted_imports as Record<string, unknown>[]).slice(0, 5).map(item => ({ path: item.path, bytes: item.bytes })) : []
+  return canonicalJson({
+    verdict: r.verdict,
+    ...(r.receipt_hash === undefined ? {} : { receipt_hash: r.receipt_hash }),
+    measured_initial: r.measured_initial,
+    max_initial_allowed: r.max_initial_allowed,
+    ...(r.over_by === undefined ? {} : { over_by: r.over_by }),
+    largest_first_breakdown: breakdown,
+    unlisted_imports: imports,
+    warnings: Array.isArray(r.warnings) ? (r.warnings as unknown[]).slice(0, 3) : [],
+  })
+}
+
+async function measure(session: Session, candidate: Record<string, unknown>): Promise<string> {
+  const tools = session.request.orchestrator
+  if (tools === undefined) throw new CswarmError('NO_PLANNER', 'measure_task is not available to this agent')
+  progress(session, { current_action: `measuring ${typeof candidate.task_id === 'string' ? candidate.task_id : 'a candidate'}` })
+  const result = await tools.measureTask(candidate)
+  const r = (result ?? {}) as Record<string, unknown>
+  const id = typeof candidate.task_id === 'string' ? candidate.task_id : undefined
+  if (id !== undefined) {
+    if (r.verdict === 'ADMIT' && typeof r.receipt_hash === 'string') session.admitted.set(id, { ...candidate, receipt_hash: r.receipt_hash })
+    else session.admitted.delete(id)
+  }
+  return summarizeMeasurement(result)
+}
+
+async function plan(session: Session, tasks: Record<string, unknown>[]): Promise<string> {
+  const tools = session.request.orchestrator
+  if (tools === undefined) throw new CswarmError('NO_PLANNER', 'plan_waves is not available to this agent')
+  progress(session, { current_action: `planning waves for ${tasks.length} task(s)` })
+  try {
+    const result = await tools.planWaves(tasks)
+    session.planned = true
+    return canonicalJson({ ok: true, result })
+  } catch (error) {
+    if (error instanceof CswarmError) return canonicalJson({ ok: false, error: { code: error.code, message: error.message, details: error.details ?? null } })
+    throw error
+  }
+}
+
+const pathArg = z.string().min(1).describe("Repo-relative POSIX path (e.g. 'src/index.ts'); no leading '/', no '..', nothing in .swarm/ or .git/.")
+const lineArg = (what: string) => z.number().int().min(1).describe(`${what} line, 1-indexed, inclusive.`)
+const idList = (what: string) => z.array(z.string()).describe(what)
+
+/**
+ * A candidate task as measure_task reads it: the five budget fields plus the rest of the task.
+ * Loose, so an unknown field reaches the budgeter's own validator, which names it.
+ */
+const candidateShape = {
+  task_id: z.string().describe('Task slug, e.g. "T1" (no dots, slashes or spaces).').optional(),
+  title: z.string().describe('One-line task title.').optional(),
+  tier: z.enum(['haiku', 'sonnet']).describe('"haiku" (read-only) or "sonnet" (edits).'),
+  read_only_refs: z.array(z.string()).describe("Repo-relative paths the worker reads, optionally 'path:start-end'."),
+  edit_targets: z.array(z.string()).describe('Repo-relative files the worker may edit ([] for haiku).'),
+  contract: z.string().describe('What the worker must deliver, specifically.'),
+  verify_cmd: z.string().describe('Command proving the task (required non-empty for sonnet).'),
+  depends_on: idList('Task ids this task waits for.').optional(),
+  satisfies_outcomes: idList('OC-* ids this task satisfies.').optional(),
+  produces_proofs: idList('PR-* ids this task produces.').optional(),
+  exclusive_resources: idList('Resources no other task in the same wave may hold.').optional(),
+  upstream_creations: z.array(z.string()).describe('Files an upstream task creates that this task reads.').optional(),
+  pickup_branch: z.string().optional(),
+  pickup_pr: z.string().optional(),
+  receipt_hash: z.string().describe("The receipt_hash measure_task answered ADMIT with, unchanged.").optional(),
+}
+const candidateArg = z.object(candidateShape).loose()
+
+/** One typed adapter: the SDK validates args against `inputSchema` before calling the handler. */
+function defineTool<A>(name: ToolName, description: string, inputSchema: Record<string, z.ZodType>, handler: (args: A) => Promise<CallToolResult>): SdkMcpToolDefinition {
+  return { name, description, inputSchema, handler: handler as unknown as SdkMcpToolDefinition['handler'] } as SdkMcpToolDefinition
+}
+
+/** The tool definitions one role gets, each closing over the session. */
+export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
+  const role = session.request.role
+  const names = ROLE_TOOLS[role].filter(name => name !== 'read_staging_slice' || session.request.allowStagingSlices === true)
+  const defs: Record<ToolName, () => SdkMcpToolDefinition> = {
+    read_slice: () =>
+      defineTool('read_slice', 'Read a repository file, optionally lines start_line..end_line (1-indexed, inclusive).', { path: pathArg, start_line: lineArg('First').optional(), end_line: lineArg('Last').optional() }, async (args: { path: string; start_line?: number; end_line?: number }) =>
+        guarded(session, 'read_slice', () => sliceFor(session, resolveForRead(session.request.cwd, args.path), args.start_line, args.end_line))),
+    read_staging_slice: () =>
+      defineTool('read_staging_slice', 'Read lines start_line..end_line (1-indexed, inclusive) of a file in the staging tree.', { path: pathArg, start_line: lineArg('First'), end_line: lineArg('Last') }, async (args: { path: string; start_line: number; end_line: number }) =>
+        guarded(session, 'read_staging_slice', () => sliceFor(session, resolveForRead(session.request.cwd, args.path), args.start_line, args.end_line))),
+    grep_repo: () =>
+      defineTool('grep_repo', `Search repository files for a regular expression; at most ${GREP_MAX_MATCHES} matching lines.`, { pattern: z.string().min(1).describe('JavaScript regular expression.'), path_prefix: pathArg.optional() }, async (args: { pattern: string; path_prefix?: string }) => guarded(session, 'grep_repo', () => grep(session, args.pattern, args.path_prefix))),
+    list_files: () =>
+      defineTool('list_files', `List repository files, optionally under a path prefix; at most ${LIST_MAX_FILES} paths.`, { path_prefix: pathArg.optional() }, async (args: { path_prefix?: string }) => guarded(session, 'list_files', () => listFiles(session, args.path_prefix))),
+    surgical_edit: () =>
+      defineTool('surgical_edit', 'Replace one exact, unique occurrence of old_text with new_text in an edit target (every occurrence with replace_all).', { path: pathArg, old_text: z.string().min(1).describe('The exact text to replace.'), new_text: z.string().describe('The replacement text.'), replace_all: z.boolean().describe('Replace every occurrence (default false).').optional() }, async (args: { path: string; old_text: string; new_text: string; replace_all?: boolean }) => guarded(session, 'surgical_edit', () => surgicalEdit(session, args))),
+    write_target: () =>
+      defineTool('write_target', 'Create or overwrite an edit target with the given content.', { path: pathArg, content: z.string().describe('The whole new file content.') }, async (args: { path: string; content: string }) => guarded(session, 'write_target', () => writeTarget(session, args))),
+    run_verify: () =>
+      defineTool('run_verify', "Run the task's verify command in the worktree; returns the exit code and a bounded excerpt of the output.", {}, async () => guarded(session, 'run_verify', () => runVerify(session))),
+    measure_task: () =>
+      defineTool('measure_task', "Measure a candidate task's exact turn-1 context at the staging head: ADMIT with receipt_hash, or MUST_SPLIT with over_by and the largest pieces.", { candidate: candidateArg.describe('One candidate task.') }, async (args: { candidate: Record<string, unknown> }) => guarded(session, 'measure_task', () => measure(session, args.candidate))),
+    plan_waves: () =>
+      defineTool('plan_waves', 'Verify receipts, coverage and dependencies of every admitted task, pack them into waves and write the board.', { tasks: z.array(candidateArg).min(1).describe('Every admitted task, each with its receipt_hash.') }, async (args: { tasks: Record<string, unknown>[] }) => guarded(session, 'plan_waves', () => plan(session, args.tasks))),
+  }
+  return names.map(name => defs[name]())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The SDK transport
+
+export type McpServerFactory = (name: string, tools: SdkMcpToolDefinition[]) => McpServerConfig | Promise<McpServerConfig>
+
+export type SdkAgentTransportOptions = {
+  /** For offline tests: a fake `query`. Defaults to the Agent SDK's. */
+  sdkQueryFn?: SdkQueryFn
+  /** For offline tests: how the tool list becomes an MCP server. Defaults to createSdkMcpServer. */
+  mcpServerFactory?: McpServerFactory
+  policyPath?: string
+  policy?: BudgetPolicy
+  now?: () => Date
+}
+
+/** Allows a call only when it names one of this run's registered `mcp__cswarm-tools__*` tools. */
+export function checkAgentToolName(registered: readonly string[], toolName: string): { allow: true } | { allow: false; reason: string } {
+  if (toolName.startsWith(CSWARM_TOOL_NAME_PREFIX) && registered.includes(toolName.slice(CSWARM_TOOL_NAME_PREFIX.length))) return { allow: true }
+  return { allow: false, reason: `only ${registered.map(name => CSWARM_TOOL_NAME_PREFIX + name).join(', ') || 'no tools'} may run here; ${JSON.stringify(toolName)} is refused` }
+}
+
+/**
+ * The only tool gate: `allowedTools` pre-approves the registered tools, so a `canUseTool`
+ * callback would never be asked about them (CLAUDE_SDK_CAN_USE_TOOL_SHADOWED). The hook sees
+ * every call and denies anything but this run's own `mcp__cswarm-tools__*` tools.
+ */
+export function preToolUseHook(registered: readonly string[]): HookCallback {
+  return async input => {
+    if (input.hook_event_name !== 'PreToolUse') return {}
+    const decision = checkAgentToolName(registered, input.tool_name)
+    if (decision.allow) return {}
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: decision.reason } }
+  }
+}
+
+/** Does the answer hold the packet this role must end with? */
+function hasFinalPacket(role: AgentRole, finalText: string, taskId: string | undefined): boolean {
+  if (role === 'haiku_grunt' || role === 'sonnet_coder') return capResultPacket(finalText, taskId ?? 'task', '.swarm/logs').ok
+  const packet = extractJsonObject(finalText)
+  return typeof packet === 'object' && packet !== null
+}
+
+export class SdkAgentTransport implements AgentTransport {
+  private readonly options: SdkAgentTransportOptions
+
+  constructor(options: SdkAgentTransportOptions = {}) {
+    this.options = options
+  }
+
+  async runAgent(request: AgentTransportRequest): Promise<AgentTransportResult> {
+    const policy = this.options.policy ?? loadPolicy(this.options.policyPath).policy
+    const now = this.options.now ?? (() => new Date())
+    const startedAt = now().toISOString()
+    const abortController = new AbortController()
+    const onOuterAbort = (): void => abortController.abort('ABORTED')
+    if (request.signal?.aborted === true) abortController.abort('ABORTED')
+    else request.signal?.addEventListener('abort', onOuterAbort, { once: true })
+
+    if (ROLE_TIER[request.role] !== request.prompt.tier) throw new CswarmError('USAGE', `role ${request.role} runs at tier ${ROLE_TIER[request.role]}, not ${request.prompt.tier}`)
+    const breaker = new CircuitBreaker({ policy, tier: request.prompt.tier, agentRunId: request.agentRunId, repoRoot: request.repoRoot, abortController })
+    const maxTurns = request.maxTurns ?? breaker.limits.maxTurns
+    const session: Session = { request, breaker, abortController, verifyRuns: [], admitted: new Map(), planned: false }
+    const tools = buildSessionTools(session)
+    const registered = tools.map(tool => tool.name)
+    const factory: McpServerFactory =
+      this.options.mcpServerFactory ?? (async (name, list) => (await import('@anthropic-ai/claude-agent-sdk')).createSdkMcpServer({ name, version: '1.0.0', tools: list }))
+    const server = await factory(CSWARM_MCP_SERVER, tools)
+
+    const sdkOptions: Options = {
+      model: request.prompt.model,
+      effort: request.prompt.effort,
+      systemPrompt: request.prompt.systemPrompt,
+      ...(maxTurns === undefined ? {} : { maxTurns }),
+      settingSources: [],
+      strictMcpConfig: true,
+      persistSession: false,
+      includePartialMessages: true,
+      cwd: request.cwd,
+      env: buildSanitizedWorkerEnv(),
+      abortController,
+      tools: [],
+      allowedTools: registered.map(name => CSWARM_TOOL_NAME_PREFIX + name),
+      disallowedTools: [...DISALLOWED_BUILTIN_TOOLS],
+      mcpServers: { [CSWARM_MCP_SERVER]: server },
+      hooks: { PreToolUse: [{ hooks: [preToolUseHook(registered)] }] },
+    }
+
+    const meter = new UsageMeter()
+    const prompt = new PromptStream()
+    prompt.push(request.prompt.userMessage)
+    let wrapUpSent = false
+    let wrapUpExceeded = false
+    let lastResult: Record<string, unknown> | undefined
+    let finalText = ''
+    let failure: string | undefined
+
+    const emit = (event: Omit<AgentUsageEvent, 'type' | 'at' | 'mission_id' | 'agent_run_id' | 'role' | 'tier' | 'primary_model' | 'wave' | 'task_title' | 'soft_cap' | 'hard_cap' | 'turn' | 'step_context_tokens'>): void => {
+      const turn = maxTurns === undefined ? breaker.currentTurn : Math.min(breaker.currentTurn, maxTurns)
+      const full: AgentUsageEvent = {
+        type: 'AGENT_USAGE',
+        at: now().toISOString(),
+        mission_id: request.missionId,
+        agent_run_id: request.agentRunId,
+        role: request.ledgerRole,
+        tier: request.prompt.tier,
+        primary_model: request.prompt.model,
+        wave: request.wave,
+        ...(request.taskId === undefined ? {} : { task_id: request.taskId }),
+        task_title: cleanTitle(request.taskTitle),
+        turn,
+        ...(maxTurns === undefined ? {} : { max_turns: maxTurns }),
+        step_context_tokens: breaker.stepContextTokens,
+        soft_cap: breaker.limits.softCap,
+        hard_cap: breaker.limits.hardCap,
+        ...event,
+      }
+      try {
+        request.onUsage?.(full)
+      } catch {
+        // A usage sink never breaks the agent.
+      }
+    }
+
+    const onStepUsage = (id: string, usage: StepUsage & { output_tokens?: unknown }, outputOnly: boolean): void => {
+      meter.record(id, usage, outputOnly)
+      if (!outputOnly) breaker.observeUsage(usage)
+      const snapshot = breaker.snapshot()
+      progress(session, { turn: maxTurns === undefined ? snapshot.turns_completed : Math.min(snapshot.turns_completed, maxTurns), step_context_tokens: snapshot.step_context_tokens, peak_step_context_tokens: snapshot.peak_step_context_tokens })
+      if (!breaker.isHardCapped) emit({ accounting_source: 'LIVE_STREAM_ESTIMATE', lifecycle_status: 'ACTIVE', delta: meter.takeDelta() })
+    }
+
+    const queryFn: SdkQueryFn = this.options.sdkQueryFn ?? (await import('@anthropic-ai/claude-agent-sdk')).query
+    try {
+      const stream = queryFn({ prompt, options: sdkOptions })
+      for await (const raw of stream as AsyncIterable<unknown>) {
+        if (abortController.signal.aborted) break
+        const message = raw as Record<string, unknown>
+        if (message.type === 'stream_event' && message.parent_tool_use_id == null) {
+          const event = message.event as Record<string, unknown> | undefined
+          if (event?.type === 'message_start') {
+            const msg = event.message as { id?: unknown; usage?: StepUsage } | undefined
+            const id = String(msg?.id ?? `req-${breaker.currentTurn + 1}`)
+            if (breaker.beginStep(id) === 'TERMINATE') {
+              wrapUpExceeded = true
+              abortController.abort(WRAP_UP_EXCEEDED_ABORT_REASON)
+              break
+            }
+            onStepUsage(id, msg?.usage ?? {}, false)
+          } else if (event?.type === 'message_delta') {
+            const usage = (event.usage ?? {}) as StepUsage & { output_tokens?: unknown }
+            const id = meter.lastId
+            if (id !== undefined) onStepUsage(id, usage, usage.input_tokens === undefined)
+          }
+        } else if (message.type === 'assistant' && message.parent_tool_use_id == null) {
+          const msg = message.message as { id?: unknown; usage?: StepUsage & { output_tokens?: unknown } } | undefined
+          if (msg?.usage !== undefined) {
+            const id = String(msg.id ?? `req-${breaker.currentTurn + 1}`)
+            if (breaker.beginStep(id) === 'TERMINATE') {
+              wrapUpExceeded = true
+              abortController.abort(WRAP_UP_EXCEEDED_ABORT_REASON)
+              break
+            }
+            onStepUsage(id, msg.usage, false)
+          }
+        } else if (message.type === 'result') {
+          lastResult = message
+          finalText = typeof message.result === 'string' ? message.result : ''
+          const needsWrapUp = breaker.isSoftCapped && !breaker.isHardCapped && !wrapUpSent && !hasFinalPacket(request.role, finalText, request.taskId)
+          if (needsWrapUp) {
+            wrapUpSent = true
+            prompt.push(SOFT_CAP_WRAP_UP_MESSAGE)
+          } else {
+            prompt.close()
+          }
+        }
+        if (breaker.isHardCapped || breaker.isFastFailed) break
+      }
+    } catch (error) {
+      if (!abortController.signal.aborted) failure = messageOf(error)
+    } finally {
+      prompt.close()
+      request.signal?.removeEventListener('abort', onOuterAbort)
+    }
+
+    const reason = abortController.signal.aborted ? String(abortController.signal.reason ?? '') : ''
+    let outcome: AgentOutcome
+    if (breaker.isHardCapped || reason === HARD_CAP_ABORT_REASON) outcome = 'HARD_CAPPED'
+    else if (breaker.isFastFailed) outcome = 'NEED_CONTEXT'
+    else if (wrapUpExceeded) outcome = 'SOFT_CAPPED'
+    else if (abortController.signal.aborted) outcome = 'ABORTED'
+    else if (failure !== undefined || lastResult === undefined) outcome = 'FAILED'
+    else if (lastResult.subtype !== 'success' || lastResult.is_error === true) outcome = 'FAILED'
+    else if (breaker.isSoftCapped) outcome = 'SOFT_CAPPED'
+    else outcome = 'COMPLETED'
+
+    const snapshot = breaker.snapshot()
+    const finishedAt = now().toISOString()
+    const base = { request, turns: snapshot.turns_completed, peak: snapshot.peak_step_context_tokens, softCap: breaker.limits.softCap, hardCap: breaker.limits.hardCap, ...(maxTurns === undefined ? {} : { maxTurns }), startedAt, finishedAt }
+    let ledgerEntry: AgentTokenLedgerEntry
+    const reconcile = lastResult !== undefined && outcome !== 'HARD_CAPPED' && !abortController.signal.aborted
+    if (reconcile) {
+      // Authoritative: modelUsage over every model key REPLACES the live estimate (never added to it).
+      let modelUsage = sanitizeModelUsage((lastResult as Record<string, unknown>).modelUsage)
+      if (Object.keys(modelUsage).length === 0) {
+        const t = meter.totals()
+        modelUsage = { [request.prompt.model]: { inputTokens: t.fresh_input_tokens, outputTokens: t.output_tokens, cacheReadInputTokens: t.cache_read_input_tokens, cacheCreationInputTokens: t.cache_creation_input_tokens } }
+      }
+      if (modelUsage[request.prompt.model] === undefined) modelUsage[request.prompt.model] = { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }
+      const counts = ledgerCountsFromModelUsage(modelUsage, request.prompt.model)
+      const lifecycle: LedgerLifecycleStatus = outcome === 'FAILED' ? 'FAILED' : outcome === 'SOFT_CAPPED' ? 'SOFT_CAPPED' : 'DONE'
+      ledgerEntry = buildLedgerEntry({ ...base, counts: counts.totals, auxiliaryByModel: counts.auxiliaryByModel, source: 'RECONCILED_MODEL_USAGE', lifecycle })
+      emit({ accounting_source: 'RECONCILED_MODEL_USAGE', lifecycle_status: lifecycle, model_usage: modelUsage })
+    } else {
+      // Killed mid-stream: keep what streamed so far.
+      const lifecycle: LedgerLifecycleStatus = outcome === 'HARD_CAPPED' ? 'HARD_CAPPED' : outcome === 'FAILED' ? 'FAILED' : 'ABORTED'
+      ledgerEntry = buildLedgerEntry({ ...base, counts: meter.totals(), source: 'PARTIAL_ON_ABORT', lifecycle })
+      emit({ accounting_source: 'PARTIAL_ON_ABORT', lifecycle_status: lifecycle, delta: meter.takeDelta() })
+    }
+
+    let packet: unknown = extractJsonObject(finalText)
+    if (outcome === 'NEED_CONTEXT' && (request.role === 'haiku_grunt' || request.role === 'sonnet_coder')) {
+      packet = { status: 'NEED_CONTEXT', files_changed: [], verify: { cmd: '', exit_code: null, passed: false, summary: '' }, notes: 'unplanned-read budget exhausted', missing_files: snapshot.missing_files }
+    }
+    return {
+      outcome,
+      finalText,
+      ...(packet === undefined ? {} : { packet }),
+      ledgerEntry,
+      breaker: snapshot,
+      ...(request.role === 'sonnet_coder' ? { verifyRuns: session.verifyRuns } : {}),
+      ...(snapshot.missing_files.length > 0 ? { missingFiles: snapshot.missing_files } : {}),
+      ...(request.role === 'opus_orchestrator' ? { admitted: [...session.admitted.values()], planned: session.planned } : {}),
+      ...(failure === undefined ? {} : { error: failure }),
+    }
+  }
+}

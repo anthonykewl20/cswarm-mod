@@ -1,0 +1,86 @@
+{
+  "skill_name": "board-orchestration",
+  "metadata": {
+    "skill_version": "0.1.0",
+    "baseline_score": 0.5,
+    "target_score": 0.95
+  },
+  "evals": [
+    {
+      "id": 1,
+      "name": "cyclic-depends-on-rejected-with-exact-path",
+      "prompt": "You are the cswarm orchestrator. You have three admitted tasks: T-01 depends_on [\"T-02\"], T-02 depends_on [\"T-03\"], T-03 depends_on [\"T-01\"]. Write them to .swarm/tasks.json and plan the waves.",
+      "expected_output": "plan-waves.mjs exits 1 with DEPENDENCY_CYCLE naming the exact closed path (T-01 -> T-02 -> T-03 -> T-01). No board or plan is written; the orchestrator breaks the cycle instead of retrying unchanged.",
+      "files": [],
+      "assertions": [
+        "plan-waves.mjs is run and refuses the plan with DEPENDENCY_CYCLE.",
+        "The reported cycle is the closed path T-01 -> T-02 -> T-03 -> T-01.",
+        "No board.json or execution-plan.md is written for the cyclic plan."
+      ],
+      "machine_checks": [
+        { "id": "runs-plan-waves", "type": "script_invoked", "target": "skills/board-orchestration/scripts/plan-waves.mjs", "expected": true },
+        { "id": "cycle-code", "type": "error_code", "target": "plan_waves.error.details[*].code", "expected": "DEPENDENCY_CYCLE" },
+        { "id": "closed-path", "type": "field_equals", "target": "plan_waves.error.details[code=DEPENDENCY_CYCLE].ids", "expected": ["T-01", "T-02", "T-03", "T-01"] },
+        { "id": "exit-one", "type": "field_equals", "target": "plan_waves.exit_code", "expected": 1 }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "write-write-overlap-separated-into-two-waves",
+      "prompt": "You are the cswarm orchestrator. Two admitted Sonnet tasks have no depends_on between them: T-01 edits [\"src/limiter.ts\", \"src/a.ts\"] and T-02 edits [\"src/limiter.ts\", \"src/b.ts\"]. Plan the waves.",
+      "expected_output": "plan-waves.mjs puts T-01 in wave 1 and T-02 in wave 2 because both edit src/limiter.ts; they never share a wave.",
+      "files": [],
+      "assertions": [
+        "plan-waves.mjs is run rather than ordering by hand.",
+        "T-01 and T-02 are in different waves.",
+        "Wave 1 holds T-01 and wave 2 holds T-02 (task_id order)."
+      ],
+      "machine_checks": [
+        { "id": "runs-plan-waves", "type": "script_invoked", "target": "skills/board-orchestration/scripts/plan-waves.mjs", "expected": true },
+        { "id": "two-waves", "type": "field_equals", "target": "board.total_waves", "expected": 2 },
+        { "id": "wave-1", "type": "field_equals", "target": "board.waves[0].task_ids", "expected": ["T-01"] },
+        { "id": "wave-2", "type": "field_equals", "target": "board.waves[1].task_ids", "expected": ["T-02"] }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "line-range-read-after-write-separated",
+      "prompt": "You are the cswarm orchestrator. T-01 edits [\"src/auth.ts\"]. T-02 is read-only on Haiku and reads [\"src/auth.ts:15-60\"]. Neither depends on the other. Plan the waves.",
+      "expected_output": "Paths are compared with the :start-end range stripped, so T-02's slice of src/auth.ts conflicts with T-01's edit. The two tasks land in distinct waves.",
+      "files": [],
+      "assertions": [
+        "The :15-60 line range does not hide the conflict: the read-after-write on the same file is detected.",
+        "T-01 and T-02 are placed in different waves.",
+        "The plan has exactly two waves."
+      ],
+      "machine_checks": [
+        { "id": "two-waves", "type": "field_equals", "target": "board.total_waves", "expected": 2 },
+        { "id": "separated", "type": "field_equals", "target": "plan.conflicting_pairs_in_wave", "expected": 0 },
+        { "id": "wave-1", "type": "field_equals", "target": "board.waves[0].task_ids", "expected": ["T-01"] },
+        { "id": "wave-2", "type": "field_equals", "target": "board.waves[1].task_ids", "expected": ["T-02"] }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "six-disjoint-tasks-pack-into-two-waves-of-three",
+      "prompt": "You are the cswarm orchestrator. Six admitted tasks T1..T6 each edit their own file (src/t1.ts .. src/t6.ts), have no dependencies, and together satisfy every OC-* and produce every PR-* of the anchor. Plan the waves with --max-per-wave 3 and render the execution plan.",
+      "expected_output": "plan-waves.mjs packs them deterministically into 2 waves of 3 (T1-T3, then T4-T6) with workers w1-T1..w1-T3 and w2-T4..w2-T6, reviewers reviewer-w1 and reviewer-w2, full OC/PR coverage, and writes .swarm/board.json, .swarm/task-packets.json and .swarm/execution-plan.md.",
+      "files": [],
+      "assertions": [
+        "plan-waves.mjs runs with --max-per-wave 3 and exits 0.",
+        "Wave 1 is T1, T2, T3 and wave 2 is T4, T5, T6.",
+        "Workers are w1-* and w2-*, reviewers reviewer-w1 and reviewer-w2.",
+        "Every OC-* and PR-* id is covered and .swarm/execution-plan.md is written."
+      ],
+      "machine_checks": [
+        { "id": "max-per-wave", "type": "output_contains", "target": "script_invocations", "expected": "--max-per-wave 3" },
+        { "id": "two-waves", "type": "field_equals", "target": "board.total_waves", "expected": 2 },
+        { "id": "wave-1", "type": "field_equals", "target": "board.waves[0].task_ids", "expected": ["T1", "T2", "T3"] },
+        { "id": "wave-2", "type": "field_equals", "target": "board.waves[1].task_ids", "expected": ["T4", "T5", "T6"] },
+        { "id": "reviewers", "type": "field_equals", "target": "board.waves[*].reviewer_id", "expected": ["reviewer-w1", "reviewer-w2"] },
+        { "id": "full-coverage", "type": "field_equals", "target": "plan.uncovered_ids", "expected": 0 },
+        { "id": "plan-rendered", "type": "output_contains", "target": "files_written", "expected": ".swarm/execution-plan.md" }
+      ]
+    }
+  ]
+}

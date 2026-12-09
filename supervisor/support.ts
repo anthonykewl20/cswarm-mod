@@ -1,0 +1,257 @@
+// Node-only helpers shared by measure-task and plan-waves: errors, hashing, atomic writes,
+// `.swarm/` hygiene, the budget policy and git.
+import { spawnSync } from 'node:child_process'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { canonicalJson } from '../shared/canonical'
+import { validateBudgetPolicy } from '../shared/schemas'
+import type { BudgetPolicy } from '../shared/schemas'
+
+/** A fail-closed refusal with a stable machine-readable code. */
+export class CswarmError extends Error {
+  readonly code: string
+  readonly details: unknown
+
+  constructor(code: string, message: string, details?: unknown) {
+    super(message)
+    this.name = 'CswarmError'
+    this.code = code
+    this.details = details
+  }
+}
+
+export function errorJson(error: unknown): string {
+  if (error instanceof CswarmError) {
+    return canonicalJson({ ok: false, error: { code: error.code, message: error.message, ...(error.details === undefined ? {} : { details: error.details }) } })
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return canonicalJson({ ok: false, error: { code: 'INTERNAL_ERROR', message } })
+}
+
+/** Resolved against this file (dist/ or supervisor/), never the cwd. */
+export const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+export const POLICY_PATH = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'config', 'budget-policy.json')
+export const EXECUTION_PLAN_TEMPLATE_PATH = join(PLUGIN_ROOT, 'skills', 'board-orchestration', 'templates', 'execution-plan.md')
+
+export function sha256Hex(data: string | Uint8Array): string {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+export function hmacSha256Hex(keyHex: string, data: string): string {
+  return createHmac('sha256', Buffer.from(keyHex, 'hex')).update(data, 'utf8').digest('hex')
+}
+
+/** Constant-time comparison of two lowercase hex digests. */
+export function hexDigestsEqual(a: string, b: string): boolean {
+  if (!/^[0-9a-f]+$/.test(a) || !/^[0-9a-f]+$/.test(b) || a.length !== b.length) return false
+  return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'))
+}
+
+export type LoadedPolicy = { policy: BudgetPolicy; policyHash: string; path: string }
+
+export function loadPolicy(path: string = POLICY_PATH): LoadedPolicy {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error) {
+    throw new CswarmError('INVALID_POLICY', `cannot read budget policy ${path}: ${messageOf(error)}`)
+  }
+  const verdict = validateBudgetPolicy(parsed)
+  if (!verdict.ok) throw new CswarmError('INVALID_POLICY', `budget policy ${path} is invalid`, verdict.errors)
+  return { policy: verdict.value, policyHash: sha256Hex(canonicalJson(verdict.value)), path }
+}
+
+export function readJsonFile(path: string, code: string, what: string): unknown {
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    throw new CswarmError(code, `cannot read ${what} ${path}: ${messageOf(error)}`)
+  }
+  try {
+    return JSON.parse(text) as unknown
+  } catch (error) {
+    throw new CswarmError(code, `${what} ${path} is not valid JSON: ${messageOf(error)}`)
+  }
+}
+
+export function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export function errnoOf(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code : undefined
+}
+
+function tempPathFor(target: string): string {
+  return join(dirname(target), `.${basename(target)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
+}
+
+/** Writes through an exclusive temp file in the same directory, then renames over the target. */
+export function writeFileAtomic(target: string, data: string, mode = 0o600): void {
+  const temp = tempPathFor(target)
+  try {
+    writeFileSync(temp, data, { flag: 'wx', mode })
+    renameSync(temp, target)
+  } catch (error) {
+    safeUnlink(temp)
+    throw error
+  }
+}
+
+function safeUnlink(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch {
+    // Already gone.
+  }
+}
+
+export type SwarmDir = { dir: string; receiptKeyHex: string; createdKey: boolean }
+
+const RECEIPT_KEY = /^[0-9a-f]{64}$/
+
+/**
+ * Creates `<repo>/.swarm/` (0700) with a `.gitignore` of `*` so nothing in it reaches
+ * `git status`, and a 32-byte random HMAC key in `.swarm/receipt.key` (0600). The key is
+ * published with an exclusive hard link from a private temp file, so concurrent callers never
+ * clobber a key another one already wrote: the loser reads the winner's key.
+ */
+export function ensureSwarmDir(repoRoot: string): SwarmDir {
+  const dir = ensureSwarmRoot(repoRoot)
+
+  const keyPath = join(dir, 'receipt.key')
+  let createdKey = false
+  const existing = tryReadKey(keyPath)
+  if (existing === undefined) {
+    const temp = tempPathFor(keyPath)
+    try {
+      writeFileSync(temp, `${randomBytes(32).toString('hex')}\n`, { flag: 'wx', mode: 0o600 })
+      try {
+        linkSync(temp, keyPath)
+        createdKey = true
+      } catch (error) {
+        if (errnoOf(error) !== 'EEXIST') throw new CswarmError('IO_ERROR', `cannot publish ${keyPath}: ${messageOf(error)}`)
+      }
+    } finally {
+      safeUnlink(temp)
+    }
+  }
+  return { dir, receiptKeyHex: readReceiptKey(repoRoot), createdKey }
+}
+
+/**
+ * Creates `<repo>/.swarm/` (0700, never a symlink) with a `.gitignore` of `*`, and nothing else:
+ * no receipt key. Returns the directory.
+ */
+export function ensureSwarmRoot(repoRoot: string): string {
+  const dir = join(repoRoot, '.swarm')
+  try {
+    mkdirSync(dir, { mode: 0o700 })
+  } catch (error) {
+    if (errnoOf(error) !== 'EEXIST') throw new CswarmError('IO_ERROR', `cannot create ${dir}: ${messageOf(error)}`)
+  }
+  const stat = lstatSync(dir)
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new CswarmError('PATH_ESCAPE', `${dir} must be a real directory, not a symlink or file`)
+  }
+  if ((stat.mode & 0o077) !== 0) chmodSync(dir, 0o700)
+
+  try {
+    writeFileSync(join(dir, '.gitignore'), '*\n', { flag: 'wx', mode: 0o644 })
+  } catch (error) {
+    if (errnoOf(error) !== 'EEXIST') throw new CswarmError('IO_ERROR', `cannot write ${dir}/.gitignore: ${messageOf(error)}`)
+  }
+  return dir
+}
+
+function tryReadKey(keyPath: string): string | undefined {
+  try {
+    return readFileSync(keyPath, 'utf8')
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') return undefined
+    throw new CswarmError('INVALID_RECEIPT_KEY', `cannot read ${keyPath}: ${messageOf(error)}`)
+  }
+}
+
+/** Reads an existing key; never creates one. Tightens loose permissions to 0600. */
+export function readReceiptKey(repoRoot: string): string {
+  const keyPath = join(repoRoot, '.swarm', 'receipt.key')
+  let stat
+  try {
+    stat = lstatSync(keyPath)
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') throw new CswarmError('MISSING_RECEIPT_KEY', `${keyPath} does not exist: run measure-task first`)
+    throw new CswarmError('INVALID_RECEIPT_KEY', `cannot stat ${keyPath}: ${messageOf(error)}`)
+  }
+  if (!stat.isFile()) throw new CswarmError('INVALID_RECEIPT_KEY', `${keyPath} must be a regular file`)
+  if ((stat.mode & 0o077) !== 0) chmodSync(keyPath, 0o600)
+  const text = (tryReadKey(keyPath) ?? '').trim()
+  if (!RECEIPT_KEY.test(text)) {
+    throw new CswarmError('INVALID_RECEIPT_KEY', `${keyPath} must hold 64 lowercase hex characters (32 bytes)`)
+  }
+  return text
+}
+
+// ---------------------------------------------------------------------------------------------
+// git
+
+export type GitResult = { status: number; stdout: Buffer; stderr: string }
+
+export function git(repo: string, args: readonly string[]): GitResult {
+  const run = spawnSync('git', ['--literal-pathspecs', '-C', repo, ...args], {
+    maxBuffer: 256 * 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+  })
+  if (run.error !== undefined) throw new CswarmError('INVALID_GIT_REPO', `cannot run git: ${run.error.message}`)
+  return { status: run.status ?? 1, stdout: run.stdout, stderr: run.stderr.toString('utf8').trim() }
+}
+
+/** The repository root, which `--repo` must name exactly (so repo-relative paths mean one thing). */
+export function resolveRepoRoot(repo: string): string {
+  let real: string
+  try {
+    real = realpathSync(repo)
+  } catch (error) {
+    throw new CswarmError('INVALID_GIT_REPO', `${repo} does not exist: ${messageOf(error)}`)
+  }
+  const top = git(real, ['rev-parse', '--show-toplevel'])
+  if (top.status !== 0) throw new CswarmError('INVALID_GIT_REPO', `${repo} is not a git repository: ${top.stderr}`)
+  const root = realpathSync(top.stdout.toString('utf8').trim())
+  if (root !== real) throw new CswarmError('INVALID_GIT_REPO', `${repo} is inside the repository ${root}; pass its root`)
+  return real
+}
+
+/** `rev-parse --verify <rev>^{commit}` to a full commit id; fails closed on unborn HEAD or a bad rev. */
+export function resolveCommit(repoRoot: string, rev: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._\/~^-]*$/.test(rev) || rev.includes('..')) {
+    throw new CswarmError('INVALID_GIT_COMMIT', `${JSON.stringify(rev)} is not an acceptable commit name`)
+  }
+  const out = git(repoRoot, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${rev}^{commit}`])
+  const sha = out.stdout.toString('utf8').trim()
+  if (out.status !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
+    throw new CswarmError('INVALID_GIT_COMMIT', `${rev} does not name a commit in ${repoRoot}${rev === 'HEAD' ? ' (is HEAD unborn?)' : ''}`)
+  }
+  return sha
+}
+
+/** The checked-out branch name, or undefined when HEAD is detached. */
+export function currentBranch(repoRoot: string): string | undefined {
+  const out = git(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  const name = out.stdout.toString('utf8').trim()
+  return out.status === 0 && name !== '' ? name : undefined
+}
+
+/**
+ * True when this module is the process entry point. Bundled, every module shares the bundle's
+ * import.meta.url, so the entry file's own name must match too: otherwise importing plan-waves
+ * into the supervisor CLI bundle would also run plan-waves' main.
+ */
+export function isEntryPoint(metaUrl: string, names: readonly string[]): boolean {
+  const entry = process.argv[1]
+  if (entry === undefined || metaUrl !== pathToFileURL(entry).href) return false
+  return names.includes(basename(entry).replace(/\.(?:[cm]?js|ts)$/, ''))
+}

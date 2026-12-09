@@ -1,0 +1,1683 @@
+// The swarm engine: drives one approved mission from planning to a merged, proven staging branch.
+//
+// Mode A (`runMission`): validate the mission, create the board and `swarm/<mission_id>`, let the
+// Opus orchestrator measure tasks and plan waves (rolling over at most twice at its soft cap),
+// then run the waves. Mode B (`runFromBoard`): resume a planned board between waves.
+//
+// Each wave: anchor check -> receipt refresh at the staging head (a task that no longer fits is
+// re-planned by a fresh orchestrator) -> workers (same-tier starts staggered so siblings share the
+// prompt cache; every spawn through the SpawnGate) -> mechanical post-worker gate (verify, commit
+// only the edit targets) -> merges in task order -> proofs -> Opus review with mechanical overrides
+// -> silent fix cycles -> MERGED. The engine itself never asks a model to decide anything the
+// supervisor can check.
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import {
+  computeEffectiveReviewVerdict,
+  requiredAnchorIds,
+  reviewFailureReasons,
+  telemetryArtifactDir,
+  telemetryRecordId,
+  validateMissionPacket,
+  validateReviewPacket,
+  validateSwarmEvent,
+} from '../shared/schemas'
+import type {
+  AgentTokenLedgerEntry,
+  AnchorProgress,
+  BoardState,
+  BoardStatus,
+  BudgetMeasurement,
+  LedgerRole,
+  MatrixEntry,
+  MatrixStatus,
+  MissionPacket,
+  ProofContract,
+  ReviewFix,
+  ReviewPacket,
+  SwarmEvent,
+  TaskPacket,
+  TaskProgressRecord,
+  TelemetryOutcome,
+  TelemetryTaskStatus,
+  WavePhase,
+} from '../shared/schemas'
+import { formatTokenLedgerReport, initialUiState } from '../shared/ui-state'
+import {
+  assertBoardTransition,
+  boardExists,
+  archiveIfTerminal,
+  checkAnchorIntegrity,
+  finalizeActiveLedger,
+  initBoard,
+  isPidAlive,
+  readBoard,
+  readTaskPackets,
+  recordZeroTokenStep,
+  updateBoard,
+  upsertLedgerEntry,
+  withBoardLock,
+  writeBoardAtomic,
+  writeTaskPackets,
+} from './board-store'
+import { capResultPacket, truncateDeterministic } from './circuit-breaker'
+import { runDeterministicCommand } from './deterministic-runner'
+import { dynamicReserveOf, measureTask } from './measure-task'
+import type { FetchLike } from './measure-task'
+import { validateMission } from './mission-validate'
+import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
+import {
+  buildHaikuGruntPrompt,
+  buildOpusReviewerPrompt,
+  buildOrchestratorPrompt,
+  buildSonnetCoderPrompt,
+  loadInjectedFiles,
+  preInjectedSpecs,
+} from './prompts'
+import type { MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt } from './prompts'
+import { SpawnGate } from './spawn-gate'
+import type { SpawnLease } from './spawn-gate'
+import { CswarmError, ensureSwarmDir, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
+import { TelemetryRecorder, failureCategoryOfReview } from './telemetry'
+import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
+import { buildLedgerEntry, cleanTitle } from './transport'
+import {
+  abortAndCleanupWorker,
+  commitWorkerEditTargets,
+  createWorkerWorktree,
+  editTargetsFingerprint,
+  finalizeWaveStagingHead,
+  initStagingWorktree,
+  listWorkerWorktreeIds,
+  mergeWorkerIntoStaging,
+  partialDiffPath,
+  stagingWorktreePath,
+  workerForkPoint,
+} from './worktree-manager'
+
+export const DEFAULT_CACHE_STAGGER_MS = 2_000
+export const MAX_ORCHESTRATOR_ROLLOVERS = 2
+export const MAX_NEED_CONTEXT_RETRIES = 1
+export const FIX_BATCH_SIZE = 3
+export const ABORT_SIGNAL_FILE = 'abort.signal'
+const ABORT_POLL_MS = 250
+const PROGRESS_MESSAGE_MAX = 200
+const CONTRACT_MAX_CHARS = 4_000
+
+export function abortSignalPath(repoRoot: string): string {
+  return join(repoRoot, '.swarm', ABORT_SIGNAL_FILE)
+}
+
+export type MeasureSettings = { offlineFallback?: boolean; apiKey?: string; fetchImpl?: FetchLike }
+
+export type SwarmEngineOptions = {
+  repoRoot: string
+  transport: AgentTransport
+  /** Delay between same-tier worker starts, so later siblings hit the first one's prompt cache. */
+  cacheStaggerMs?: number
+  signal?: AbortSignal
+  onEvent?: (event: SwarmEvent) => void
+  measure?: MeasureSettings
+  policyPath?: string
+  /** Turn SIGTERM / SIGINT into an orderly abort (the CLI sets this). */
+  handleSignals?: boolean
+  now?: () => Date
+}
+
+export type EngineResult = { status: BoardStatus; reason?: string; board: BoardState }
+
+type StopKind = 'ABORTED' | 'FAILED' | 'BLOCKED'
+class Stop extends Error {
+  constructor(
+    readonly kind: StopKind,
+    readonly reason: string,
+    readonly taskId?: string,
+    /** Repo-relative log of the failing step (a verify log, a worker's result record). */
+    readonly logPath?: string,
+  ) {
+    super(reason)
+  }
+}
+
+/** The failure code a stop reason leads with (`VERIFY_FAILED: ...` -> `VERIFY_FAILED`). */
+export function failureCodeOf(reason: string): string {
+  const match = /^([A-Z][A-Z0-9_]{1,63}):/.exec(reason)
+  return match?.[1] ?? 'BLOCKED'
+}
+
+export { finalizeActiveLedger } from './board-store'
+
+/** Caps an agent tier runs under, from the budget policy. */
+function capsFor(policy: ReturnType<typeof loadPolicy>['policy'], tier: string): { softCap: number; hardCap: number } {
+  switch (tier) {
+    case 'haiku':
+      return { softCap: policy.haiku.softCap, hardCap: policy.haiku.hardCap }
+    case 'sonnet':
+      return { softCap: policy.sonnet.softCap, hardCap: policy.sonnet.hardCap }
+    case 'opus_reviewer':
+      return { softCap: policy.opus_reviewer.softCap, hardCap: policy.opus_reviewer.hardCap }
+    default:
+      return { softCap: policy.opus_orchestrator.softCap, hardCap: policy.opus_orchestrator.hardCap }
+  }
+}
+
+type WorkerOutcome =
+  | { kind: 'READY'; taskId: string; lease: SpawnLease }
+  | { kind: 'NEED_CONTEXT'; taskId: string; missing: string[] }
+  | { kind: 'STOP'; stop: Stop }
+
+const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise(resolve => {
+    if (ms <= 0 || signal.aborted) return resolve()
+    const timer = setTimeout(done, ms)
+    function done(): void {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    signal.addEventListener('abort', done, { once: true })
+  })
+
+function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
+  // eslint-disable-next-line no-control-regex
+  const flat = text.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim()
+  return truncateDeterministic(flat === '' ? '-' : flat, max)
+}
+
+export class SwarmEngine {
+  readonly repoRoot: string
+  private readonly transport: AgentTransport
+  private readonly staggerMs: number
+  private readonly onEvent: ((event: SwarmEvent) => void) | undefined
+  private readonly measureSettings: MeasureSettings
+  private readonly policyPath: string | undefined
+  private readonly handleSignals: boolean
+  private readonly now: () => Date
+  private readonly controller = new AbortController()
+  private readonly gate: SpawnGate
+  private missionId = ''
+  /** Set once DONE, NEEDS_USER or BLOCKED went out: a run ends with exactly one of them. */
+  private terminalEmitted = false
+  /** The latest reviewed status of every anchor id. */
+  private readonly matrix = new Map<string, MatrixEntry>()
+  /** The orchestrator answers of the current planning run, for continuation checkpoints. */
+  private disposers: (() => void)[] = []
+  /** Zero-token outcome telemetry for the running mission (never decides anything). */
+  private telemetry: TelemetryRecorder | undefined
+  /** MUST_SPLIT verdicts per task id this supervisor measured, for telemetry's splits_before_admit. */
+  private readonly splits = new Map<string, number>()
+
+  constructor(options: SwarmEngineOptions) {
+    this.repoRoot = resolveRepoRoot(options.repoRoot)
+    this.transport = options.transport
+    this.staggerMs = options.cacheStaggerMs ?? DEFAULT_CACHE_STAGGER_MS
+    this.onEvent = options.onEvent
+    this.measureSettings = options.measure ?? {}
+    this.policyPath = options.policyPath
+    this.handleSignals = options.handleSignals === true
+    this.now = options.now ?? (() => new Date())
+    this.gate = new SpawnGate({ repoRoot: this.repoRoot, ...(options.policyPath === undefined ? {} : { policyPath: options.policyPath }) })
+    if (options.signal?.aborted === true) this.controller.abort('ABORTED')
+    else options.signal?.addEventListener('abort', () => this.abort(), { once: true })
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal
+  }
+
+  /** Stops the run: agents are cancelled, worker worktrees saved as partial diffs, the board ends ABORTED. */
+  abort(reason = 'ABORTED'): void {
+    if (!this.controller.signal.aborted) this.controller.abort(reason)
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Entry points
+
+  /** Mode A: plan a validated mission from scratch, then run every wave. */
+  async runMission(raw: unknown): Promise<EngineResult> {
+    const check = validateMission(this.repoRoot, raw)
+    if (!check.ok) throw new CswarmError('INVALID_MISSION', 'the mission packet is invalid', check.errors)
+    const parsed = validateMissionPacket(raw)
+    if (!parsed.ok) throw new CswarmError('INVALID_MISSION', 'the mission packet is invalid', parsed.errors)
+    const mission = parsed.value
+    this.missionId = mission.mission_id
+    this.telemetry = new TelemetryRecorder(this.repoRoot, this.missionId)
+    await this.guardSetup(async () => {
+      // A finished run's board is archived first, so consecutive missions never hit BOARD_EXISTS.
+      await archiveIfTerminal(this.repoRoot, { now: this.now() })
+      if (boardExists(this.repoRoot)) throw new CswarmError('BOARD_EXISTS', 'a board already exists; resume it with --from-board or abort it first')
+      ensureSwarmDir(this.repoRoot)
+      rmSync(abortSignalPath(this.repoRoot), { force: true })
+      const board = await initBoard({ repoRoot: this.repoRoot, mission, supervisor_pid: process.pid, now: this.now() })
+      initStagingWorktree(this.repoRoot, mission.mission_id, board.base_commit)
+    })
+    return this.supervise(async () => {
+      const planned = await this.runOrchestrator(1, { kind: 'INITIAL' })
+      if (planned !== 'PLANNED') throw planned
+      this.emitPlanReady()
+      await this.runWaves()
+    })
+  }
+
+  /** Mode B: resume a planned board (APPROVED, or between waves). */
+  async runFromBoard(): Promise<EngineResult> {
+    const board = readBoard(this.repoRoot)
+    checkAnchorIntegrity(board)
+    this.missionId = board.mission.mission_id
+    this.telemetry = new TelemetryRecorder(this.repoRoot, this.missionId)
+    await this.guardSetup(async () => {
+      if (board.total_waves < 1) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
+      if (board.status !== 'APPROVED' && board.status !== 'WAVE_ROLLOVER') {
+        throw new CswarmError('BOARD_NOT_RESUMABLE', `the board is ${board.status} at wave ${board.wave_number}; only an APPROVED board or one between waves can be run`)
+      }
+      if (board.wave_number > 0 && board.waves[board.wave_number - 1]?.phase !== 'MERGED') {
+        throw new CswarmError('BOARD_NOT_RESUMABLE', `wave ${board.wave_number} has not merged`)
+      }
+      readTaskPackets(this.repoRoot)
+      ensureSwarmDir(this.repoRoot)
+      rmSync(abortSignalPath(this.repoRoot), { force: true })
+      initStagingWorktree(this.repoRoot, this.missionId, board.base_commit, { reuseExisting: true })
+      await this.transact(draft => {
+        draft.supervisor_pid = process.pid
+      })
+    })
+    for (const wave of board.waves.filter(item => item.phase === 'MERGED')) this.recordWaveMatrix(board, wave.wave_number)
+    return this.supervise(async () => {
+      if (board.wave_number === 0) this.emitPlanReady()
+      await this.runWaves()
+    })
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Supervision: signals, abort file, final status
+
+  private async supervise(body: () => Promise<void>): Promise<EngineResult> {
+    this.watchAbort()
+    try {
+      await body()
+      const board = readBoard(this.repoRoot)
+      return { status: board.status, board }
+    } catch (error) {
+      const stop = this.controller.signal.aborted ? new Stop('ABORTED', 'ABORTED: the run was stopped') : error instanceof Stop ? error : new Stop('BLOCKED', `INTERNAL_ERROR: ${messageOf(error)}`)
+      return this.finishStopped(stop)
+    } finally {
+      for (const dispose of this.disposers) dispose()
+      this.disposers = []
+    }
+  }
+
+  private watchAbort(): void {
+    const file = abortSignalPath(this.repoRoot)
+    const timer = setInterval(() => {
+      if (existsSync(file)) this.abort('ABORT_SIGNAL_FILE')
+    }, ABORT_POLL_MS)
+    timer.unref?.()
+    this.disposers.push(() => clearInterval(timer))
+    if (this.handleSignals) {
+      const onSignal = (): void => this.abort('SIGNAL')
+      process.on('SIGTERM', onSignal)
+      process.on('SIGINT', onSignal)
+      this.disposers.push(() => {
+        process.off('SIGTERM', onSignal)
+        process.off('SIGINT', onSignal)
+      })
+    }
+  }
+
+  /**
+   * A failure while a run is being set up (a board in the way, a staging worktree that cannot be
+   * made) still ends with one BLOCKED event naming its code, so the Mod is never left waiting on a
+   * supervisor that has already given up. The error is re-thrown for the CLI's exit status.
+   */
+  private async guardSetup(body: () => Promise<void>): Promise<void> {
+    try {
+      await body()
+    } catch (error) {
+      const code = error instanceof CswarmError ? error.code : 'INTERNAL_ERROR'
+      const reason = `${/^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : 'INTERNAL_ERROR'}: ${oneLine(messageOf(error), 300)}`
+      let boardStatus: BoardStatus | undefined
+      try {
+        boardStatus = boardExists(this.repoRoot) ? readBoard(this.repoRoot).status : undefined
+      } catch {
+        boardStatus = undefined
+      }
+      this.emitTerminalBlocked({ reason, code: failureCodeOf(reason), ...(boardStatus === undefined ? {} : { board_status: boardStatus }) })
+      throw error
+    }
+  }
+
+  /**
+   * Ends a stopped run: the board ends ABORTED / FAILED / BLOCKED, every agent row still ACTIVE is
+   * closed (PARTIAL_ON_ABORT), and exactly one BLOCKED event goes out carrying the failure code,
+   * the failing task, its log and partial diff, and the board's final status. Never throws: a
+   * board that cannot be written still gets its BLOCKED event.
+   */
+  private async finishStopped(stop: Stop): Promise<EngineResult> {
+    const status: BoardStatus = stop.kind === 'ABORTED' ? 'ABORTED' : stop.kind === 'FAILED' ? 'FAILED' : 'BLOCKED'
+    const at = this.now().toISOString()
+    let board: BoardState | undefined
+    try {
+      board = await this.transact(
+        draft => {
+          draft.status = status
+          const wave = draft.waves[draft.wave_number - 1]
+          if (wave !== undefined && wave.phase !== 'MERGED') wave.phase = 'BLOCKED'
+          for (const task of Object.values(draft.tasks)) {
+            if (task.status === 'ACTIVE' || task.status === 'VERIFYING' || task.status === 'FIXING') {
+              task.status = stop.kind === 'ABORTED' ? 'ABORTED' : task.status === 'VERIFYING' ? 'ABORTED' : task.status
+              task.current_action = ''
+            }
+          }
+          draft.agent_ledger = finalizeActiveLedger(draft.agent_ledger, stop.kind === 'ABORTED' ? 'ABORTED' : 'FAILED', at)
+          draft.escalation = { at, reason: stop.reason }
+        },
+        { allowFromAborting: true },
+      )
+    } catch {
+      try {
+        board = readBoard(this.repoRoot)
+      } catch {
+        board = undefined
+      }
+    }
+    const diff = stop.taskId === undefined ? undefined : partialDiffPath(this.repoRoot, stop.taskId)
+    const diffPath = diff !== undefined && existsSync(diff) ? relative(this.repoRoot, diff) : undefined
+    await this.telemetrySafe(recorder =>
+      recorder.flushStopped({
+        aborted: stop.kind === 'ABORTED',
+        code: failureCodeOf(stop.reason),
+        reason: stop.reason,
+        ...(stop.taskId === undefined ? {} : { taskId: stop.taskId }),
+        partialDiff: taskId => {
+          const path = partialDiffPath(this.repoRoot, taskId)
+          return existsSync(path) ? relative(this.repoRoot, path) : undefined
+        },
+      }),
+    )
+    this.emitTerminalBlocked({
+      reason: stop.reason,
+      code: failureCodeOf(stop.reason),
+      board_status: board?.status ?? status,
+      ...(stop.taskId === undefined ? {} : { task_id: stop.taskId }),
+      ...(stop.logPath === undefined ? {} : { log_path: stop.logPath }),
+      ...(diffPath === undefined ? {} : { partial_diff_path: diffPath }),
+    })
+    if (board === undefined) throw new CswarmError('BOARD_MISSING', `the run stopped (${stop.reason}) and its board could not be read`)
+    return { status: board.status, reason: stop.reason, board }
+  }
+
+  /** One BLOCKED per run; a detail the schema refuses (an odd log path) is dropped, never the event. */
+  private emitTerminalBlocked(fields: { reason: string; code: string } & Record<string, unknown>): void {
+    if (this.terminalEmitted || this.missionId === '') return
+    try {
+      this.emit({ type: 'BLOCKED', ...fields })
+    } catch {
+      try {
+        this.emit({ type: 'BLOCKED', reason: fields.reason, code: fields.code, ...(typeof fields.task_id === 'string' ? { task_id: fields.task_id } : {}) })
+      } catch {
+        this.emit({ type: 'BLOCKED', reason: oneLine(fields.reason, 2_000) })
+      }
+    }
+  }
+
+  private throwIfAborted(): void {
+    if (this.controller.signal.aborted) throw new Stop('ABORTED', 'ABORTED: the run was stopped')
+    if (readBoard(this.repoRoot).status === 'ABORTING') {
+      this.abort('BOARD_ABORTING')
+      throw new Stop('ABORTED', 'ABORTED: the board was marked ABORTING')
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Board transactions
+
+  /**
+   * Read-modify-write of the board (and, with `packets`, task-packets.json) under the board lock.
+   * A board another process marked ABORTING stays ABORTING until the engine itself ends it.
+   */
+  private async transact(
+    mutate: (board: BoardState, packets: TaskPacket[]) => void,
+    options: { packets?: boolean; allowFromAborting?: boolean } = {},
+  ): Promise<BoardState> {
+    return withBoardLock(this.repoRoot, () => {
+      const previous = readBoard(this.repoRoot)
+      const board = structuredClone(previous)
+      const file = options.packets === true ? readTaskPackets(this.repoRoot) : undefined
+      const packets = file === undefined ? [] : structuredClone(file.packets)
+      mutate(board, packets)
+      if (previous.status === 'ABORTING' && board.status !== 'ABORTED' && options.allowFromAborting !== true) board.status = 'ABORTING'
+      assertBoardTransition(previous, board)
+      const now = this.now().toISOString()
+      board.updated_at = Date.parse(now) < Date.parse(previous.updated_at) ? previous.updated_at : now
+      checkAnchorIntegrity(board)
+      if (file !== undefined) writeTaskPackets(this.repoRoot, { base_commit: file.base_commit, packets })
+      writeBoardAtomic(this.repoRoot, board)
+      return board
+    })
+  }
+
+  private async setTask(taskId: string, patch: Partial<TaskProgressRecord>, message?: string): Promise<TaskProgressRecord> {
+    const board = await this.transact(draft => {
+      const task = draft.tasks[taskId]
+      if (task === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${taskId} is not on the board`)
+      Object.assign(task, patch)
+      if (task.turn > task.max_turns) task.turn = task.max_turns
+      if (task.peak_step_context_tokens < task.step_context_tokens) task.peak_step_context_tokens = task.step_context_tokens
+    })
+    const task = board.tasks[taskId] as TaskProgressRecord
+    this.emit({ type: 'PROGRESS', wave_number: task.wave, message: oneLine(message ?? `${taskId}: ${task.status}`), task })
+    return task
+  }
+
+  private async recordLedger(entry: AgentTokenLedgerEntry): Promise<void> {
+    await upsertLedgerEntry(this.repoRoot, entry, { now: this.now() })
+  }
+
+  /** Telemetry is evidence, never a gate: a write that fails is dropped, the run goes on. */
+  private async telemetrySafe(fn: (recorder: TelemetryRecorder) => unknown): Promise<void> {
+    const recorder = this.telemetry
+    if (recorder === undefined) return
+    try {
+      await fn(recorder)
+    } catch {
+      // Best effort.
+    }
+  }
+
+  /**
+   * Every agent run goes through here: its ACTIVE row (0 tokens, LIVE_STREAM_ESTIMATE) is on the
+   * board before the transport starts it, so a supervisor killed mid-run (SIGKILL, a lost host)
+   * still leaves a row that `abort` / orphan cleanup closes as ABORTED / PARTIAL_ON_ABORT.
+   */
+  private async runAgent(request: AgentTransportRequest): Promise<AgentTransportResult> {
+    const caps = capsFor(loadPolicy(this.policyPath).policy, request.prompt.tier)
+    const active = buildLedgerEntry({
+      request,
+      counts: { fresh_input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 },
+      source: 'LIVE_STREAM_ESTIMATE',
+      lifecycle: 'ACTIVE',
+      turns: 0,
+      peak: 0,
+      softCap: caps.softCap,
+      hardCap: caps.hardCap,
+      ...(request.maxTurns === undefined ? {} : { maxTurns: request.maxTurns }),
+      startedAt: this.now().toISOString(),
+    })
+    await this.recordLedger(active)
+    return this.transport.runAgent(request)
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Events
+
+  private emit(event: Record<string, unknown> & { type: SwarmEvent['type'] }): void {
+    const full = { at: this.now().toISOString(), mission_id: this.missionId, ...event }
+    const check = validateSwarmEvent(full)
+    if (!check.ok) throw new CswarmError('INTERNAL_ERROR', `the engine built an invalid ${event.type} event`, check.errors)
+    if (event.type === 'DONE' || event.type === 'NEEDS_USER' || event.type === 'BLOCKED') this.terminalEmitted = true
+    try {
+      this.onEvent?.(check.value)
+    } catch {
+      // An event sink never breaks the run.
+    }
+  }
+
+  private emitPlanReady(): void {
+    const board = readBoard(this.repoRoot)
+    const tasks = board.waves.flatMap(wave => wave.task_ids.map(id => board.tasks[id] as TaskProgressRecord))
+    this.emit({
+      type: 'PROGRESS',
+      wave_number: 0,
+      message: oneLine(`plan ready: ${tasks.length} task(s) in ${board.total_waves} wave(s) on ${board.staging_branch}`),
+      plan: {
+        staging_branch: board.staging_branch,
+        total_waves: board.total_waves,
+        waves: board.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })),
+        tasks,
+      },
+      deterministic_steps: board.deterministic_zero_token_steps,
+    })
+  }
+
+  private emitWave(wave: number, phase: WavePhase, message: string, extra: Record<string, unknown> = {}): void {
+    this.emit({ type: 'PROGRESS', wave_number: wave, wave_phase: phase, message: oneLine(message), ...extra })
+  }
+
+  private async setWavePhase(wave: number, phase: WavePhase, status?: BoardStatus): Promise<BoardState> {
+    return this.transact(draft => {
+      const entry = draft.waves[wave - 1]
+      if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
+      entry.phase = phase
+      if (status !== undefined) draft.status = status
+    })
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Mission context and helpers
+
+  private missionContext(board: BoardState): MissionContext {
+    const m = board.mission
+    return { mission_id: m.mission_id, goal: m.goal, scope: m.scope, non_goals: m.non_goals, constraints: m.constraints, acceptance: m.acceptance, ...(m.merge_cmd === undefined ? {} : { merge_cmd: m.merge_cmd }) }
+  }
+
+  private stagingHead(): string {
+    const out = git(this.repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/swarm/${this.missionId}^{commit}`])
+    const head = out.stdout.toString('utf8').trim()
+    if (out.status !== 0 || head === '') throw new CswarmError('STAGING_BRANCH_MISSING', `swarm/${this.missionId} does not exist`)
+    return head
+  }
+
+  private packetOf(taskId: string): TaskPacket {
+    const packet = readTaskPackets(this.repoRoot).packets.find(item => item.task_id === taskId)
+    if (packet === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${taskId} has no packet`)
+    return packet
+  }
+
+  private async measure(candidate: Record<string, unknown>, commit: string): Promise<BudgetMeasurement> {
+    const result = await measureTask({
+      manifest: candidate,
+      repo: this.repoRoot,
+      commit,
+      ...(this.measureSettings.offlineFallback === undefined ? {} : { offlineFallback: this.measureSettings.offlineFallback }),
+      ...(this.measureSettings.apiKey === undefined ? {} : { apiKey: this.measureSettings.apiKey }),
+      ...(this.measureSettings.fetchImpl === undefined ? {} : { fetchImpl: this.measureSettings.fetchImpl }),
+      ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
+    })
+    const id = candidate.task_id
+    if (result.verdict === 'MUST_SPLIT' && typeof id === 'string') this.splits.set(id, (this.splits.get(id) ?? 0) + 1)
+    return result
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Orchestrator (planning, continuation, wave re-plan)
+
+  /**
+   * Runs `orch-w<wave>` and, on a soft-cap checkpoint, up to two continuations
+   * (`orch-w<wave>-cont`, `-cont2`) that start fresh from the checkpoint. Returns PLANNED once
+   * plan_waves (or the wave re-plan) wrote the board, else the Stop to end the run with.
+   */
+  private async runOrchestrator(wave: number, initial: OrchestratorMode): Promise<'PLANNED' | Stop> {
+    const baseId = `orch-w${wave}`
+    let checkpoint: OrchestratorCheckpoint | undefined
+    const admitted = new Map<string, Record<string, unknown>>()
+    for (let attempt = 0; attempt <= MAX_ORCHESTRATOR_ROLLOVERS; attempt++) {
+      this.throwIfAborted()
+      const runId = attempt === 0 ? baseId : attempt === 1 ? `${baseId}-cont` : `${baseId}-cont${attempt}`
+      const board = readBoard(this.repoRoot)
+      const stagingHead = this.stagingHead()
+      const mode: OrchestratorMode = checkpoint === undefined ? initial : { kind: 'CONTINUATION', checkpoint, board_decisions: board.decisions }
+      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode })
+      let planned = false
+      const ledgerWave = initial.kind === 'INITIAL' ? 0 : wave
+      const result = await this.runAgent({
+        role: 'opus_orchestrator',
+        agentRunId: runId,
+        ledgerRole: 'orchestrator',
+        missionId: this.missionId,
+        wave: ledgerWave,
+        taskTitle: initial.kind === 'INITIAL' ? 'Plan mission waves' : `Re-plan from wave ${wave}`,
+        prompt,
+        repoRoot: this.repoRoot,
+        cwd: stagingWorktreePath(this.repoRoot),
+        signal: this.controller.signal,
+        onUsage: event => this.emit(event),
+        orchestrator: {
+          measureTask: async candidate => this.measure(candidate, stagingHead),
+          planWaves: async tasks => {
+            const out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
+            planned = true
+            return out
+          },
+        },
+      })
+      for (const item of result.admitted ?? []) if (typeof item.task_id === 'string') admitted.set(item.task_id, item)
+      const softCapped = result.outcome === 'SOFT_CAPPED' && !planned && result.planned !== true
+      const entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : result.ledgerEntry
+      await this.recordLedger(entry)
+      if (planned || result.planned === true) return 'PLANNED'
+      if (result.outcome === 'ABORTED' || this.controller.signal.aborted) return new Stop('ABORTED', 'ABORTED: the run was stopped')
+      if (result.outcome === 'HARD_CAPPED') return new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
+      if (!softCapped) {
+        const packet = result.packet as { status?: unknown; reason?: unknown } | undefined
+        const why = packet?.status === 'BLOCKED' && typeof packet.reason === 'string' ? packet.reason : (result.error ?? 'the orchestrator ended without writing a plan')
+        return new Stop('BLOCKED', `PLAN_NOT_WRITTEN: ${oneLine(why, 300)}`)
+      }
+      const packet = (result.packet ?? {}) as { decisions?: unknown; next?: unknown }
+      const decisions = Array.isArray(packet.decisions) ? packet.decisions.filter((d): d is string => typeof d === 'string').slice(0, 20).map(d => oneLine(d, 200)) : []
+      // A wave re-plan that rolls over hands its MUST_SPLIT breakdown to the continuation verbatim.
+      const mustSplit = initial.kind === 'WAVE_REPLAN' ? { from_wave: initial.from_wave, oversized: initial.oversized } : undefined
+      checkpoint = {
+        from_agent_run_id: runId,
+        admitted: [...admitted.values()],
+        decisions: typeof packet.next === 'string' ? [...decisions, `next: ${oneLine(packet.next, 200)}`] : decisions,
+        ...(mustSplit === undefined ? {} : { must_split: mustSplit }),
+      }
+      const summary = { from: runId, admitted: [...admitted.keys()].sort(), decisions: checkpoint.decisions, ...(mustSplit === undefined ? {} : { must_split: mustSplit }) }
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'orchestrator', decision: `CHECKPOINT ${canonicalJson(summary)}` })
+      })
+      this.emit({ type: 'PROGRESS', wave_number: 0, message: oneLine(`${runId} reached its soft cap; a fresh orchestrator continues from its checkpoint`) })
+    }
+    return new Stop('BLOCKED', `ORCHESTRATOR_ROLLOVER_LIMIT: planning needed more than ${MAX_ORCHESTRATOR_ROLLOVERS} orchestrator rollovers`)
+  }
+
+  private async planInitial(runId: string, tasks: Record<string, unknown>[]): Promise<unknown> {
+    const dir = join(this.repoRoot, '.swarm', 'plan')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const tasksPath = join(dir, `${runId}-tasks.json`)
+    writeFileSync(tasksPath, `${canonicalJson({ tasks })}\n`, { mode: 0o600 })
+    const result = await planWaves({
+      tasksPath,
+      boardPath: join(this.repoRoot, '.swarm', 'board.json'),
+      outPath: join(this.repoRoot, '.swarm', 'execution-plan.md'),
+      repo: this.repoRoot,
+      now: this.now(),
+      ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
+    })
+    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })) }
+  }
+
+  private async replan(fromWave: number, tasks: Record<string, unknown>[], stagingHead: string): Promise<unknown> {
+    const result = await replanRemainingWaves({ repoRoot: this.repoRoot, tasks, fromWave, stagingHead, ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }) })
+    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), removed_task_ids: result.removed_task_ids }
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Waves
+
+  private async runWaves(): Promise<void> {
+    for (;;) {
+      this.throwIfAborted()
+      const board = readBoard(this.repoRoot)
+      const next = board.wave_number + 1
+      if (next > board.total_waves) break
+      await this.waveBoundary(next)
+      await this.runWave(next)
+    }
+    await this.finish()
+  }
+
+  /** Before wave N: anchor check, then every receipt of wave N re-measured at the staging head. */
+  private async waveBoundary(wave: number): Promise<void> {
+    const board = readBoard(this.repoRoot)
+    checkAnchorIntegrity(board)
+    const head = this.stagingHead()
+    const entry = board.waves[wave - 1]
+    if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
+    const packets = readTaskPackets(this.repoRoot).packets
+    const refreshed = new Map<string, { receipt_hash: string; measured: number }>()
+    const oversized: { task_id: string; measured_initial: number; max_initial_allowed: number; over_by: number; largest: { spec: string; tokens: number }[] }[] = []
+    for (const id of entry.task_ids) {
+      this.throwIfAborted()
+      const packet = packets.find(item => item.task_id === id)
+      if (packet === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${id} has no packet`)
+      const result = await this.measure(manifestOf(packet), head)
+      await recordZeroTokenStep(this.repoRoot, { now: this.now() })
+      if (result.verdict === 'ADMIT' && 'receipt_hash' in result) {
+        refreshed.set(id, { receipt_hash: (result as { receipt_hash: string }).receipt_hash, measured: result.measured_initial })
+      } else {
+        this.splits.set(id, (this.splits.get(id) ?? 0) + 1)
+        oversized.push({
+          task_id: id,
+          measured_initial: result.measured_initial,
+          max_initial_allowed: result.max_initial_allowed,
+          over_by: result.over_by ?? result.measured_initial - result.max_initial_allowed,
+          largest: result.largest_first_breakdown.slice(0, 5).map(piece => ({ spec: piece.spec, tokens: piece.tokens })),
+        })
+      }
+    }
+    if (oversized.length === 0) {
+      await this.transact(
+        (draft, list) => {
+          for (const [id, fresh] of refreshed) {
+            const packet = list.find(item => item.task_id === id)
+            if (packet !== undefined) packet.receipt_hash = fresh.receipt_hash
+            const task = draft.tasks[id]
+            if (task !== undefined) task.measured_initial_tokens = fresh.measured
+          }
+        },
+        { packets: true },
+      )
+      return
+    }
+    // A task no longer fits at the new staging head: a fresh orchestrator splits and re-packs.
+    this.emit({ type: 'PROGRESS', wave_number: wave - 1, message: oneLine(`receipt refresh before wave ${wave}: ${oversized.map(item => `${item.task_id} over by ${item.over_by}`).join(', ')}; re-planning`) })
+    const remaining = board.waves.slice(wave - 1).flatMap(item => item.task_ids).map(id => packets.find(packet => packet.task_id === id) as TaskPacket)
+    const completed = board.waves.slice(0, wave - 1).flatMap(item => item.task_ids)
+    const outcome = await this.runOrchestrator(wave, { kind: 'WAVE_REPLAN', from_wave: wave, completed_task_ids: completed, remaining, oversized })
+    if (outcome !== 'PLANNED') throw outcome
+    const after = readBoard(this.repoRoot)
+    this.emit({
+      type: 'PROGRESS',
+      wave_number: wave - 1,
+      message: oneLine(`re-planned waves ${wave}..${after.total_waves}`),
+      deterministic_steps: after.deterministic_zero_token_steps,
+    })
+  }
+
+  private async runWave(wave: number): Promise<void> {
+    const started = await this.transact(draft => {
+      draft.wave_number = wave
+      draft.status = 'RUNNING'
+      const entry = draft.waves[wave - 1]
+      if (entry !== undefined) entry.phase = 'CODING'
+      delete draft.escalation
+    })
+    this.emit({ type: 'WAVE_ROLLOVER', from_wave: wave - 1, to_wave: wave, total_waves: Math.max(1, started.total_waves) })
+    const entry = started.waves[wave - 1]
+    if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
+    this.emitWave(wave, 'CODING', `wave ${wave}: ${entry.task_ids.length} task(s) coding`)
+    const waveBase = this.stagingHead()
+
+    await this.runAndMerge(wave, entry.task_ids, 'worker')
+
+    const reviewPolicy = loadPolicy(this.policyPath).policy.opus_reviewer
+    for (let cycle = 1; ; cycle++) {
+      this.throwIfAborted()
+      const proofs = await this.runProofs(wave)
+      const passed = await this.review(wave, cycle, waveBase, proofs)
+      if (passed) break
+      if (cycle >= reviewPolicy.maxReviewCycles) {
+        throw new Stop('BLOCKED', `REVIEW_FAILED: wave ${wave} failed ${cycle} review(s); the review cycle limit is ${reviewPolicy.maxReviewCycles}`)
+      }
+    }
+
+    // MERGING -> MERGED
+    await this.setWavePhase(wave, 'MERGING')
+    this.emitWave(wave, 'MERGING', `wave ${wave}: merging`)
+    const merged = finalizeWaveStagingHead(this.repoRoot, this.missionId)
+    const board = await this.transact(draft => {
+      const item = draft.waves[wave - 1]
+      if (item === undefined) return
+      item.phase = 'MERGED'
+      item.merged_commit = merged
+      draft.status = wave < draft.total_waves ? 'WAVE_ROLLOVER' : draft.status
+    })
+    await this.telemetrySafe(recorder => recorder.flushWave(wave))
+    this.emitWave(wave, 'MERGED', `wave ${wave} merged at ${merged.slice(0, 12)}`, {
+      anchor_progress: this.anchorProgress(board),
+      deterministic_steps: board.deterministic_zero_token_steps,
+    })
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Workers
+
+  /** Runs `taskIds` (same-tier starts staggered), then merges the ready ones in task order. */
+  private async runAndMerge(wave: number, taskIds: readonly string[], role: LedgerRole): Promise<void> {
+    const order = [...taskIds]
+    const tierIndex = new Map<string, number>()
+    const delays = new Map<string, number>()
+    for (const id of order) {
+      const tier = this.packetOf(id).tier
+      const index = tierIndex.get(tier) ?? 0
+      tierIndex.set(tier, index + 1)
+      delays.set(id, index * this.staggerMs)
+    }
+    const settled = await Promise.all(order.map(id => this.runWorkerWithRetry(wave, id, role, delays.get(id) ?? 0)))
+    const ready = settled.filter((item): item is Extract<WorkerOutcome, { kind: 'READY' }> => item.kind === 'READY')
+    const stops = settled.flatMap(item => (item.kind === 'STOP' ? [item.stop] : []))
+    if (stops.length > 0 || this.controller.signal.aborted) {
+      // Nothing of a failed wave merges: verified siblings are saved as partial diffs.
+      for (const item of ready) await this.discardWorker(item.lease, 'not merged: the wave stopped')
+      const rank: Record<StopKind, number> = { ABORTED: 0, FAILED: 1, BLOCKED: 2 }
+      const first = this.controller.signal.aborted ? new Stop('ABORTED', 'ABORTED: the run was stopped') : [...stops].sort((a, b) => rank[a.kind] - rank[b.kind])[0]
+      throw first
+    }
+    for (const id of order) {
+      this.throwIfAborted()
+      const item = ready.find(entry => entry.taskId === id)
+      if (item === undefined) continue
+      const result = mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet)
+      if (!result.ok) {
+        await this.setTask(id, { status: 'FAILED', current_action: '' }, `${id}: ${result.code}`)
+        for (const rest of ready.filter(entry => order.indexOf(entry.taskId) > order.indexOf(id))) await this.discardWorker(rest.lease, 'not merged: an earlier merge failed')
+        const files = result.conflictingFiles ?? result.offendingFiles ?? []
+        throw new Stop('BLOCKED', `${result.code}: ${oneLine(result.message, 300)}${files.length > 0 ? ` (${files.join(', ')})` : ''}`, id)
+      }
+      await this.transact(draft => {
+        const task = draft.tasks[id]
+        if (task !== undefined) {
+          task.status = 'DONE'
+          task.current_action = ''
+        }
+        if (result.merged && !draft.completed_commits.includes(result.mergedCommit)) draft.completed_commits.push(result.mergedCommit)
+      })
+      const task = readBoard(this.repoRoot).tasks[id] as TaskProgressRecord
+      this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`${id}: merged${result.merged ? ` at ${result.mergedCommit.slice(0, 12)}` : ' (no changes)'}`), task })
+    }
+  }
+
+  private async discardWorker(lease: SpawnLease, why: string): Promise<void> {
+    try {
+      abortAndCleanupWorker(this.repoRoot, this.missionId, lease.taskId, lease.workerId, lease.stagingHead, lease.editTargets)
+    } catch {
+      // Best effort: the partial diff is evidence, not a gate.
+    }
+    await this.setTask(lease.taskId, { status: 'ABORTED', current_action: '' }, `${lease.taskId}: ${why}`)
+  }
+
+  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, delayMs: number): Promise<WorkerOutcome> {
+    await sleep(delayMs, this.controller.signal)
+    let outcome = await this.runWorker(wave, taskId, role, 0)
+    for (let attempt = 1; outcome.kind === 'NEED_CONTEXT'; attempt++) {
+      if (attempt > MAX_NEED_CONTEXT_RETRIES) {
+        return { kind: 'STOP', stop: new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} still needs ${outcome.missing.join(', ') || 'unnamed files'} after ${MAX_NEED_CONTEXT_RETRIES} re-measured retry`, taskId) }
+      }
+      const resized = await this.remeasureWithMissing(taskId, outcome.missing)
+      if (resized !== undefined) return { kind: 'STOP', stop: resized }
+      outcome = await this.runWorker(wave, taskId, role, attempt)
+    }
+    return outcome
+  }
+
+  /** Adds the files a worker asked for to its refs and re-measures at the staging head. */
+  private async remeasureWithMissing(taskId: string, missing: readonly string[]): Promise<Stop | undefined> {
+    const packet = this.packetOf(taskId)
+    const head = this.stagingHead()
+    const refs = new Set(packet.read_only_refs)
+    const usable = missing.filter(spec => {
+      const parsed = normalizeRepoPath(spec, { allowLineRange: true, allowGlobs: false })
+      if (!parsed.ok || packet.edit_targets.includes(parsed.filePath)) return false
+      return git(this.repoRoot, ['cat-file', '-e', `${head}:${parsed.filePath}`]).status === 0
+    })
+    if (usable.length === 0) return new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} asked for no file that exists at the staging head (${missing.join(', ') || 'none named'})`, taskId)
+    for (const spec of usable) refs.add(spec)
+    const candidate = { ...manifestOf(packet), read_only_refs: [...refs] }
+    const result = await this.measure(candidate, head)
+    await recordZeroTokenStep(this.repoRoot, { now: this.now() })
+    if (result.verdict !== 'ADMIT' || !('receipt_hash' in result)) {
+      return new Stop('BLOCKED', `OVERSIZED_NEED_CONTEXT: ${taskId} with ${usable.join(', ')} measures ${result.measured_initial} tokens, over the ${result.max_initial_allowed} limit by ${result.over_by ?? 0}`, taskId)
+    }
+    const receiptHash = (result as { receipt_hash: string }).receipt_hash
+    await this.transact(
+      (draft, list) => {
+        const item = list.find(entry => entry.task_id === taskId)
+        if (item !== undefined) {
+          item.read_only_refs = result.manifest.read_only_refs
+          item.receipt_hash = receiptHash
+        }
+        const task = draft.tasks[taskId]
+        if (task !== undefined) task.measured_initial_tokens = result.measured_initial
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: `NEED_CONTEXT ${taskId}: re-measured with ${usable.join(', ')} (${result.measured_initial} tokens)` })
+      },
+      { packets: true },
+    )
+    return undefined
+  }
+
+  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number): Promise<WorkerOutcome> {
+    if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+    let lease: SpawnLease
+    try {
+      lease = await this.gate.admit({ taskId, waveNumber: wave })
+    } catch (error) {
+      const code = error instanceof CswarmError ? error.code : 'SPAWN_REFUSED'
+      return { kind: 'STOP', stop: new Stop('BLOCKED', `SPAWN_REFUSED: ${code}: ${oneLine(messageOf(error), 300)}`, taskId) }
+    }
+    let keepWorktree = false
+    try {
+      const packet = lease.packet
+      const worktree = createWorkerWorktree(this.repoRoot, this.missionId, lease.workerId)
+      const runId = attempt === 0 ? lease.workerId : `${lease.workerId}-retry${attempt}`
+      await this.setTask(taskId, { status: 'ACTIVE', current_action: 'starting', turn: 0, step_context_tokens: 0 }, `${taskId}: started (${runId})`)
+      const board = readBoard(this.repoRoot)
+      const files = loadInjectedFiles(this.repoRoot, lease.stagingHead, packet)
+      const input = { mission: this.missionContext(board), task: packet, files }
+      const prompt = packet.tier === 'haiku' ? buildHaikuGruntPrompt(input) : buildSonnetCoderPrompt(input)
+      const live = { ...(board.tasks[taskId] as TaskProgressRecord) }
+      const startedMs = this.now().getTime()
+      const result = await this.runAgent({
+        role: packet.tier === 'haiku' ? 'haiku_grunt' : 'sonnet_coder',
+        agentRunId: runId,
+        ledgerRole: role,
+        missionId: this.missionId,
+        wave,
+        taskId,
+        taskTitle: packet.title,
+        prompt,
+        repoRoot: this.repoRoot,
+        cwd: worktree.worktreePath,
+        task: packet,
+        preInjected: preInjectedSpecs(packet),
+        maxTurns: lease.maxTurns,
+        signal: this.controller.signal,
+        onUsage: event => this.emit(event),
+        onProgress: patch => this.liveProgress(live, patch),
+      })
+      await this.recordLedger(result.ledgerEntry)
+      const peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
+      const probe: GateProbe = { verifyExit: null }
+      const verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe)
+      keepWorktree = verdict.kind === 'READY'
+      await this.telemetrySafe(recorder => this.recordAttempt(recorder, { wave, lease, role, attempt, runId, result, peak, probe, verdict, startedMs }))
+      return verdict
+    } catch (error) {
+      if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+      return { kind: 'STOP', stop: new Stop('BLOCKED', `WORKER_ERROR: ${taskId}: ${oneLine(messageOf(error), 300)}`, taskId) }
+    } finally {
+      if (!keepWorktree) {
+        try {
+          abortAndCleanupWorker(this.repoRoot, this.missionId, taskId, lease.workerId, lease.stagingHead, lease.editTargets)
+        } catch {
+          // Nothing left to clean.
+        }
+      }
+      lease.release()
+    }
+  }
+
+  private liveProgress(live: TaskProgressRecord, patch: ProgressPatch): void {
+    if (patch.current_action !== undefined) live.current_action = truncateDeterministic(patch.current_action, 120)
+    if (patch.current_file !== undefined) {
+      const parsed = normalizeRepoPath(patch.current_file, { allowLineRange: true, allowGlobs: false })
+      if (parsed.ok) live.current_file = parsed.canonicalSpec
+    }
+    if (patch.turn !== undefined) live.turn = Math.min(patch.turn, live.max_turns)
+    if (patch.step_context_tokens !== undefined) live.step_context_tokens = patch.step_context_tokens
+    live.peak_step_context_tokens = Math.max(live.peak_step_context_tokens, patch.peak_step_context_tokens ?? 0, live.step_context_tokens)
+    try {
+      this.emit({ type: 'PROGRESS', wave_number: live.wave, message: oneLine(`${live.task_id}: ${live.current_action || 'working'}`), task: { ...live } })
+    } catch {
+      // A malformed live patch never stops a worker.
+    }
+  }
+
+  /**
+   * The mechanical gate after a worker ends. Its packet is a hint: status, files and verify are
+   * re-checked here. Sonnet work passes only on a verify exit 0 at the exact bytes committed.
+   */
+  private async postWorkerGate(
+    wave: number,
+    lease: SpawnLease,
+    runId: string,
+    result: AgentTransportResult,
+    peak: { turn: number; step_context_tokens: number; peak_step_context_tokens: number },
+    probe: GateProbe = { verifyExit: null },
+  ): Promise<WorkerOutcome> {
+    const taskId = lease.taskId
+    const packet = lease.packet
+    const logRef = `.swarm/results/${runId}.json`
+    const capped = capResultPacket(result.packet ?? result.finalText, taskId, logRef)
+    this.writeResult(runId, { outcome: result.outcome, packet: capped.ok ? capped.packet : null, rejected: capped.ok ? null : capped.reason, breaker: result.breaker ?? null })
+
+    if (result.outcome === 'ABORTED' || this.controller.signal.aborted) {
+      await this.setTask(taskId, { status: 'ABORTED', current_action: '', ...peak }, `${taskId}: aborted`)
+      return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+    }
+    if (result.outcome === 'HARD_CAPPED') {
+      await this.setTask(taskId, { status: 'HARD_CAPPED', current_action: '', ...peak }, `${taskId}: hard cap reached`)
+      return { kind: 'STOP', stop: new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached the ${lease.hardCap}-token hard cap; resume is blocked`, taskId, logRef) }
+    }
+    const needContext = result.outcome === 'NEED_CONTEXT' || (capped.ok && capped.packet.status === 'NEED_CONTEXT')
+    if (needContext) {
+      const missing = [...new Set([...(result.missingFiles ?? []), ...(capped.ok ? (capped.packet.missing_files ?? []) : [])])]
+      await this.setTask(taskId, { status: 'NEED_CONTEXT', current_action: '', ...peak }, `${taskId}: needs ${missing.join(', ') || 'more context'}`)
+      return { kind: 'NEED_CONTEXT', taskId, missing }
+    }
+    if (result.outcome === 'FAILED' && !capped.ok) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: agent failed`)
+      return { kind: 'STOP', stop: new Stop('FAILED', `WORKER_FAILED: ${runId}: ${oneLine(result.error ?? 'the agent run failed', 300)}`, taskId, logRef) }
+    }
+    if (!capped.ok) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${capped.code}`)
+      return { kind: 'STOP', stop: new Stop('FAILED', `${capped.code}: ${runId}: ${capped.reason}`, taskId, logRef) }
+    }
+    if (capped.packet.status !== 'DONE' && result.outcome !== 'SOFT_CAPPED') {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: reported ${capped.packet.status}`)
+      return { kind: 'STOP', stop: new Stop('FAILED', `WORKER_REPORTED_${capped.packet.status}: ${runId}: ${oneLine(capped.packet.notes, 200)}`, taskId, logRef) }
+    }
+
+    if (packet.tier === 'haiku') {
+      await this.setTask(taskId, { status: 'VERIFYING', current_action: 'answer recorded', ...peak }, `${taskId}: answered`)
+      return { kind: 'READY', taskId, lease }
+    }
+
+    // Sonnet: verify exactly what will be committed (reuse the worker's own passing run on identical bytes).
+    await this.setTask(taskId, { status: 'VERIFYING', current_action: `verifying: ${packet.verify_cmd}`, ...peak }, `${taskId}: verifying`)
+    const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
+    const fingerprint = editTargetsFingerprint(worktree, packet.edit_targets)
+    const reused = (result.verifyRuns ?? []).filter(run => run.passed && run.fingerprint === fingerprint).pop()
+    let exitCode = reused?.exitCode ?? -1
+    let logPath = reused?.logPath
+    if (reused === undefined) {
+      logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-gate-verify.log`)
+      const run = await runDeterministicCommand({
+        cmd: packet.verify_cmd,
+        cwd: worktree,
+        logPath,
+        signal: this.controller.signal,
+        onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+      })
+      if (run.aborted || this.controller.signal.aborted) {
+        await this.setTask(taskId, { status: 'ABORTED', current_action: '' }, `${taskId}: aborted during verify`)
+        return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+      }
+      exitCode = run.exitCode
+    }
+    probe.verifyExit = exitCode
+    if (logPath !== undefined) probe.verifyLog = relative(this.repoRoot, logPath)
+    if (exitCode !== 0) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify exited ${exitCode}`)
+      const logRel = logPath === undefined ? undefined : relative(this.repoRoot, logPath)
+      return { kind: 'STOP', stop: new Stop('FAILED', `VERIFY_FAILED: ${taskId}: \`${packet.verify_cmd}\` exited ${exitCode} (log ${logRel ?? ''}); nothing was merged`, taskId, logRel) }
+    }
+    const commit = commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`)
+    await this.setTask(taskId, { status: 'VERIFYING', current_action: commit.committed ? 'verified; awaiting merge' : 'verified; no changes' }, `${taskId}: verified`)
+    return { kind: 'READY', taskId, lease }
+  }
+
+  /**
+   * One worker attempt's telemetry: the receipt's prediction (read back from
+   * `.swarm/receipts/<hash>.json`), what the breaker, ledger row and gate saw, and artifacts that
+   * point at the result record and verify log. 0 model tokens.
+   */
+  private async recordAttempt(
+    recorder: TelemetryRecorder,
+    input: {
+      wave: number
+      lease: SpawnLease
+      role: LedgerRole
+      attempt: number
+      runId: string
+      result: AgentTransportResult
+      peak: { turn: number; peak_step_context_tokens: number }
+      probe: GateProbe
+      verdict: WorkerOutcome
+      startedMs: number
+    },
+  ): Promise<void> {
+    const { wave, lease, attempt, runId, result, peak, probe, verdict } = input
+    const packet = lease.packet
+    const loaded = loadPolicy(this.policyPath)
+    const tierPolicy = loaded.policy[packet.tier]
+    const receipt = readReceiptPrediction(this.repoRoot, packet.receipt_hash)
+    const measuredFallback = readBoard(this.repoRoot).tasks[lease.taskId]?.measured_initial_tokens ?? 0
+    const breaker = result.breaker
+    const entry = result.ledgerEntry
+    const status: TelemetryTaskStatus =
+      verdict.kind === 'READY' ? 'DONE' : verdict.kind === 'NEED_CONTEXT' ? 'NEED_CONTEXT' : result.outcome === 'HARD_CAPPED' ? 'HARD_CAPPED' : verdict.stop.kind === 'ABORTED' ? 'ABORTED' : 'FAILED'
+    const peakContext = Math.max(peak.peak_step_context_tokens, breaker?.peak_step_context_tokens ?? 0, entry.peak_step_context_tokens)
+    const maxTurns = Math.max(1, lease.maxTurns)
+    const stopCode = verdict.kind === 'STOP' ? failureCodeOf(verdict.stop.reason) : undefined
+    const category =
+      status === 'NEED_CONTEXT' ? 'NEED_CONTEXT' : status === 'HARD_CAPPED' ? 'CONTEXT_CAP' : status === 'ABORTED' ? 'ABORTED' : stopCode === 'VERIFY_FAILED' ? 'VERIFY_FAIL' : status === 'FAILED' ? 'TRANSPORT_ERROR' : 'NONE'
+    const missing = verdict.kind === 'NEED_CONTEXT' ? verdict.missing : []
+    const row: TelemetryOutcome = {
+      record_id: telemetryRecordId(this.missionId, wave, lease.taskId, attempt),
+      mission_id: this.missionId,
+      wave,
+      task_id: lease.taskId,
+      attempt,
+      role: input.role === 'fix_worker' ? 'fix_worker' : 'worker',
+      ts: this.now().toISOString(),
+      skill_version: loaded.policy.skill_version,
+      policy_hash: receipt?.policy_hash ?? loaded.policyHash,
+      git_head: receipt?.git_head ?? lease.stagingHead,
+      tier: packet.tier,
+      model: entry.primary_model,
+      prediction: {
+        measured_initial: receipt?.measured_initial ?? measuredFallback,
+        dynamic_reserve: receipt?.dynamic_reserve ?? dynamicReserveOf(loaded.policy, packet.tier),
+        max_initial_allowed: receipt?.max_initial_allowed ?? tierPolicy.maxInitial,
+        splits_before_admit: this.splits.get(lease.taskId) ?? 0,
+        verdict: 'ADMIT',
+        measurement_mode: receipt?.measurement_mode ?? 'pessimistic_fallback',
+      },
+      actual: {
+        peak_context: peakContext,
+        turns: Math.min(breaker?.turns_completed ?? entry.turns_completed, maxTurns),
+        max_turns: maxTurns,
+        soft_cap_hit: result.outcome === 'SOFT_CAPPED' || breaker?.soft_cap_hit === true || peakContext >= tierPolicy.softCap,
+        hard_cap_hit: result.outcome === 'HARD_CAPPED' || breaker?.hard_cap_hit === true || peakContext >= tierPolicy.hardCap,
+        truncations: breaker?.truncations_count ?? 0,
+        blocked_reads: breaker?.blocked_reads_count ?? 0,
+        status,
+        verify_exit: probe.verifyExit,
+        duration_ms: Math.max(0, this.now().getTime() - input.startedMs),
+        fresh_input_tokens: entry.fresh_input_tokens,
+        cache_read_input_tokens: entry.cache_read_input_tokens,
+        cache_creation_input_tokens: entry.cache_creation_input_tokens,
+        output_tokens: entry.output_tokens,
+        total_billed_tokens: entry.fresh_input_tokens + entry.cache_read_input_tokens + entry.cache_creation_input_tokens + entry.output_tokens,
+        accounting_source: entry.accounting_source,
+      },
+      review: { opus_verdict: 'SKIPPED', fix_cycles: 0, failure_category: category },
+      // The worker could not go on from its contract and named no file it lacked: the spec was short.
+      escalated_for_missing_spec: verdict.kind === 'NEED_CONTEXT' && missing.length === 0,
+      user_aborted_after_dispatch: false,
+      artifact_dir: telemetryArtifactDir(this.missionId, lease.taskId),
+    }
+    await recorder.recordAttempt(row, {
+      manifest: {
+        record_id: row.record_id,
+        mission_id: this.missionId,
+        task_id: lease.taskId,
+        title: packet.title,
+        wave,
+        attempt,
+        role: row.role,
+        tier: packet.tier,
+        receipt_hash: packet.receipt_hash,
+        manifest: manifestOf(packet),
+        prediction: row.prediction,
+      },
+      result: {
+        agent_run_id: runId,
+        outcome: result.outcome,
+        result_log: `.swarm/results/${runId}.json`,
+        ...(probe.verifyLog === undefined ? {} : { verify_log: probe.verifyLog }),
+        ...(missing.length === 0 ? {} : { missing_files: missing }),
+        ...(verdict.kind === 'STOP' ? { stop: verdict.stop.reason } : {}),
+      },
+      evidence: { result_log: `.swarm/results/${runId}.json`, ...(probe.verifyLog === undefined ? {} : { verify_log: probe.verifyLog }) },
+    })
+  }
+
+  private writeResult(runId: string, body: unknown): void {
+    const path = join(this.repoRoot, '.swarm', 'results', `${runId}.json`)
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    writeFileSync(path, `${canonicalJson(body)}\n`, { mode: 0o600 })
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Closure gate: proofs, review, fixes
+
+  private proofsDue(board: BoardState, wave: number): ProofContract[] {
+    const entry = board.waves[wave - 1]
+    const ids = new Set(entry?.task_ids.flatMap(id => board.tasks[id]?.produces_proofs ?? []) ?? [])
+    const last = wave === board.total_waves
+    for (const gate of board.wave_proof_gates ?? []) if (gate.wave === wave || (gate.wave === 'FINAL' && last)) ids.add(gate.proof_id)
+    return board.outcome_anchor.proof_contract.filter(proof => ids.has(proof.id))
+  }
+
+  private async runProofs(wave: number): Promise<ProofLogExcerpt[]> {
+    await this.setWavePhase(wave, 'VERIFYING', 'RUNNING')
+    this.emitWave(wave, 'VERIFYING', `wave ${wave}: running proofs`)
+    const board = readBoard(this.repoRoot)
+    const out: ProofLogExcerpt[] = []
+    let allPassed = true
+    for (const proof of this.proofsDue(board, wave)) {
+      this.throwIfAborted()
+      const log = `.swarm/proofs/${this.missionId}/wave-${wave}/${proof.id}.log`
+      if (proof.type === 'manual_check') {
+        out.push({ id: proof.id, type: proof.type, cmd: proof.cmd, exit_code: null, excerpt: `manual check, not run: ${proof.expected}`, log })
+        continue
+      }
+      const run = await runDeterministicCommand({
+        cmd: proof.cmd,
+        cwd: stagingWorktreePath(this.repoRoot),
+        logPath: join(this.repoRoot, ...log.split('/')),
+        signal: this.controller.signal,
+        onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+      })
+      this.throwIfAborted()
+      if (run.exitCode !== 0) allPassed = false
+      out.push({ id: proof.id, type: proof.type, cmd: proof.cmd, exit_code: run.exitCode, excerpt: run.excerpt, log })
+    }
+    this.cleanStaging()
+    await this.transact(draft => {
+      const entry = draft.waves[wave - 1]
+      if (entry !== undefined) entry.verify_passed = allPassed
+    })
+    return out
+  }
+
+  /** Proof commands run in `_staging`; whatever they leave behind (not ignored) is dropped so merges stay clean. */
+  private cleanStaging(): void {
+    const staging = stagingWorktreePath(this.repoRoot)
+    git(staging, ['reset', '--hard', '--quiet', 'HEAD'])
+    git(staging, ['clean', '-fdq'])
+  }
+
+  /** Ids the wave's review must PASS: its tasks' outcomes, every invariant, its automated proofs. */
+  private requiredIds(board: BoardState, wave: number): string[] {
+    const entry = board.waves[wave - 1]
+    const ocs = new Set(entry?.task_ids.flatMap(id => board.tasks[id]?.satisfies_outcomes ?? []) ?? [])
+    const invs = board.outcome_anchor.must_not_break.map(item => item.id)
+    const prs = this.proofsDue(board, wave).filter(proof => proof.type !== 'manual_check').map(proof => proof.id)
+    return [...[...ocs].sort(), ...invs, ...prs]
+  }
+
+  /** Returns true when the wave passed; false when a fix cycle ran and the wave needs another review. */
+  private async review(wave: number, cycle: number, waveBase: string, proofs: ProofLogExcerpt[]): Promise<boolean> {
+    await this.setWavePhase(wave, 'REVIEWING', 'REVIEWING')
+    this.emitWave(wave, 'REVIEWING', `wave ${wave}: Opus review, cycle ${cycle}`, { review_cycle: cycle })
+    const board = readBoard(this.repoRoot)
+    const entry = board.waves[wave - 1]
+    if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
+    const required = this.requiredIds(board, wave)
+    const packets = readTaskPackets(this.repoRoot).packets
+    const diff = (range: string): string => {
+      const out = git(this.repoRoot, ['diff', '--no-color', '--no-ext-diff', range, '--', '.', ':(exclude).swarm'])
+      if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git diff ${range} failed: ${out.stderr}`)
+      return out.stdout.toString('utf8')
+    }
+    const prompt = buildOpusReviewerPrompt({
+      mission: this.missionContext(board),
+      anchor: board.outcome_anchor,
+      wave: {
+        wave_number: wave,
+        review_cycle: cycle,
+        tasks: entry.task_ids.map(id => packets.find(packet => packet.task_id === id) as TaskPacket),
+        required_ids: required,
+      },
+      proofs,
+      staging_branch: board.staging_branch,
+      base_commit: board.base_commit,
+      wave_base_head: waveBase,
+      current_wave_diff: diff(`${waveBase}...${board.staging_branch}`),
+      cumulative_diff: diff(`${board.base_commit}...${board.staging_branch}`),
+    })
+    if (prompt.current_wave_too_large) {
+      throw new Stop('BLOCKED', `REVIEW_DIFF_TOO_LARGE: wave ${wave}'s own diff is ${prompt.current_wave_diff_bytes} bytes, over the reviewer's 160,000-byte inline limit`)
+    }
+    const runId = cycle === 1 ? entry.reviewer_id : `${entry.reviewer_id}-c${cycle}`
+    const result = await this.runAgent({
+      role: 'opus_reviewer',
+      agentRunId: runId,
+      ledgerRole: 'reviewer',
+      missionId: this.missionId,
+      wave,
+      taskTitle: `Review wave ${wave} (cycle ${cycle})`,
+      prompt,
+      repoRoot: this.repoRoot,
+      cwd: stagingWorktreePath(this.repoRoot),
+      allowStagingSlices: prompt.diff_truncated,
+      signal: this.controller.signal,
+      onUsage: event => this.emit(event),
+    })
+    await this.recordLedger(result.ledgerEntry)
+    this.throwIfAborted()
+    if (result.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
+    const parsed = validateReviewPacket(result.packet)
+    if (!parsed.ok) throw new Stop('BLOCKED', `REVIEW_INVALID: ${runId} returned no valid review packet (${oneLine(parsed.errors.slice(0, 3).join('; '), 300)})`)
+
+    const effective = applyMechanicalOverrides(parsed.value, proofs)
+    const verdict = computeEffectiveReviewVerdict(effective, required)
+    const reasons = reviewFailureReasons(effective, required)
+    await this.transact(draft => {
+      draft.review_cycles += 1
+      const item = draft.waves[wave - 1]
+      if (item !== undefined) {
+        item.review_cycles = cycle
+        item.review_verdict = verdict
+      }
+      draft.decisions.push({ at: this.now().toISOString(), by: 'reviewer', decision: oneLine(`REVIEW ${runId}: ${verdict}${reasons.length > 0 ? ` (${reasons.slice(0, 4).join('; ')})` : ''} - ${effective.summary}`, 600) })
+    })
+    await this.telemetrySafe(recorder => recorder.noteReview(wave, verdict, failureCategoryOfReview(effective, required)))
+    if (verdict === 'PASS') {
+      for (const item of [...effective.outcome_matrix, ...effective.invariant_matrix, ...effective.proof_matrix]) this.matrix.set(item.id, item)
+      this.writeResult(runId, { verdict, effective })
+      return true
+    }
+    this.writeResult(runId, { verdict, reasons, effective })
+    const policy = loadPolicy(this.policyPath).policy.opus_reviewer
+    if (cycle >= policy.maxReviewCycles) return false
+    if (effective.fixes.length === 0) throw new Stop('BLOCKED', `REVIEW_FAILED: wave ${wave} failed review with no actionable fix (${oneLine(reasons.join('; '), 300)})`)
+    await this.runFixCycle(wave, cycle, effective.fixes)
+    return false
+  }
+
+  /** One silent fix cycle: the reviewer's fixes grouped by file, one Sonnet fix task per file, ≤3 at a time. */
+  private async runFixCycle(wave: number, cycle: number, fixes: readonly ReviewFix[]): Promise<void> {
+    await this.telemetrySafe(recorder => recorder.noteFixCycle(wave))
+    await this.setWavePhase(wave, 'FIXING', 'RUNNING')
+    this.emitWave(wave, 'FIXING', `wave ${wave}: fix cycle ${cycle} (${fixes.length} fix(es))`, { review_cycle: cycle })
+    const board = readBoard(this.repoRoot)
+    const packets = readTaskPackets(this.repoRoot).packets
+    const owners = new Map<string, TaskPacket>()
+    for (const item of board.waves.slice(0, wave)) {
+      for (const id of item.task_ids) {
+        const packet = packets.find(entry => entry.task_id === id)
+        if (packet?.tier !== 'sonnet') continue
+        for (const target of packet.edit_targets) if (!owners.has(target)) owners.set(target, packet)
+      }
+    }
+    const byFile = new Map<string, ReviewFix[]>()
+    for (const fix of fixes) {
+      const parsed = normalizeRepoPath(fix.file.trim().replace(/^\.\//, ''), { allowLineRange: false, allowGlobs: false })
+      if (!parsed.ok || !owners.has(parsed.filePath)) {
+        throw new Stop('BLOCKED', `FIX_OUT_OF_SCOPE: the reviewer asks to change ${fix.file}, which no task of waves 1..${wave} may edit`)
+      }
+      byFile.set(parsed.filePath, [...(byFile.get(parsed.filePath) ?? []), fix])
+    }
+    const files = [...byFile.keys()].sort()
+    for (let start = 0; start < files.length; start += FIX_BATCH_SIZE) {
+      this.throwIfAborted()
+      const batch = files.slice(start, start + FIX_BATCH_SIZE)
+      const ids: string[] = []
+      const head = this.stagingHead()
+      const created: { packet: TaskPacket; record: TaskProgressRecord }[] = []
+      const policy = loadPolicy(this.policyPath).policy
+      for (const [offset, file] of batch.entries()) {
+        const owner = owners.get(file) as TaskPacket
+        const items = byFile.get(file) ?? []
+        const taskId = `fix-w${wave}-c${cycle}-${start + offset + 1}`
+        const contract = truncateDeterministic(
+          [`Apply the reviewer's required fixes to ${file} (wave ${wave}, review cycle ${cycle}). Change nothing else.`, ...items.map(fix => `- [${fix.outcome_id}]${fix.line === undefined ? '' : ` line ${fix.line}`}: ${fix.issue} -> ${fix.required_fix}`)].join('\n'),
+          CONTRACT_MAX_CHARS,
+        )
+        const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: [file], contract, verify_cmd: owner.verify_cmd }
+        const measured = await this.measure(manifest, head)
+        await recordZeroTokenStep(this.repoRoot, { now: this.now() })
+        if (measured.verdict !== 'ADMIT' || !('receipt_hash' in measured)) {
+          throw new Stop('BLOCKED', `FIX_OVERSIZED: the fix task for ${file} measures ${measured.measured_initial} tokens, over the ${measured.max_initial_allowed} limit`)
+        }
+        const workerId = workerIdOf(wave, taskId)
+        const ocs = [...new Set(items.map(fix => fix.outcome_id).filter(id => /^OC-/.test(id)))].sort()
+        const title = cleanTitle(`Fix ${file} after wave ${wave} review`)
+        const packet: TaskPacket = {
+          task_id: taskId,
+          title,
+          worker_id: workerId,
+          tier: 'sonnet',
+          worktree: `.swarm/wt/${workerId}`,
+          read_only_refs: [],
+          edit_targets: [file],
+          depends_on: [],
+          satisfies_outcomes: ocs,
+          produces_proofs: [],
+          contract: measured.manifest.contract,
+          verify_cmd: measured.manifest.verify_cmd,
+          receipt_hash: (measured as { receipt_hash: string }).receipt_hash,
+        }
+        const record: TaskProgressRecord = {
+          task_id: taskId,
+          title,
+          wave,
+          worker_id: workerId,
+          tier: 'sonnet',
+          depends_on: [],
+          satisfies_outcomes: ocs,
+          produces_proofs: [],
+          measured_initial_tokens: measured.measured_initial,
+          status: 'QUEUED',
+          current_action: '',
+          turn: 0,
+          max_turns: policy.sonnet.maxTurns,
+          step_context_tokens: 0,
+          peak_step_context_tokens: 0,
+        }
+        created.push({ packet, record })
+        ids.push(taskId)
+      }
+      await this.transact(
+        (draft, list) => {
+          for (const { packet, record } of created) {
+            draft.tasks[packet.task_id] = record
+            draft.waves[wave - 1]?.task_ids.push(packet.task_id)
+            list.push(packet)
+          }
+        },
+        { packets: true },
+      )
+      await this.setWavePhase(wave, 'FIXING', 'RUNNING')
+      await this.runAndMerge(wave, ids, 'fix_worker')
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Final gate
+
+  private recordWaveMatrix(board: BoardState, wave: number): void {
+    // A resumed run starts from what merged waves proved (their reviews passed every required id).
+    for (const id of this.requiredIds(board, wave)) if (!this.matrix.has(id)) this.matrix.set(id, { id, status: 'PASS', evidence: `wave ${wave} review passed` })
+  }
+
+  private anchorProgress(board: BoardState): AnchorProgress {
+    const anchor = board.outcome_anchor
+    const passed = (id: string): boolean => this.matrix.get(id)?.status === 'PASS'
+    return {
+      oc: { done: anchor.must_be_true.filter(item => passed(item.id)).length, total: anchor.must_be_true.length },
+      inv: { done: anchor.must_not_break.filter(item => passed(item.id)).length, total: anchor.must_not_break.length },
+      pr: { done: anchor.proof_contract.filter(item => passed(item.id)).length, total: anchor.proof_contract.length },
+    }
+  }
+
+  private async finish(): Promise<void> {
+    const board = readBoard(this.repoRoot)
+    const manual = board.outcome_anchor.proof_contract.filter(proof => proof.type === 'manual_check')
+    if (manual.length > 0) {
+      const question = oneLine(
+        `All ${board.total_waves} wave(s) merged into ${board.staging_branch}. Manual checks are due before it merges: ${manual.map(proof => `${proof.id} (${proof.cmd}): expect ${proof.expected}`).join('; ')}. Confirm each passes, then merge the staging branch.`,
+        2_000,
+      )
+      await this.transact(draft => {
+        draft.status = 'NEEDS_USER'
+        draft.escalation = { at: this.now().toISOString(), reason: 'MANUAL_CHECKS', question }
+      })
+      this.emit({ type: 'NEEDS_USER', question })
+      return
+    }
+    const mergeCmd = board.mission.merge_cmd
+    if (mergeCmd !== undefined && mergeCmd.trim() !== '') {
+      const run = await runDeterministicCommand({
+        cmd: mergeCmd,
+        cwd: this.repoRoot,
+        logPath: join(this.repoRoot, '.swarm', 'logs', 'merge-cmd.log'),
+        signal: this.controller.signal,
+        onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+      })
+      this.throwIfAborted()
+      if (run.exitCode !== 0) throw new Stop('BLOCKED', `MERGE_CMD_FAILED: \`${mergeCmd}\` exited ${run.exitCode} (log .swarm/logs/merge-cmd.log)`)
+    }
+    const done = await this.transact(draft => {
+      draft.status = 'DONE'
+    })
+    const anchor = done.outcome_anchor
+    const ids = requiredAnchorIds(anchor)
+    const matrixLines = ids.map(id => {
+      const entry = this.matrix.get(id)
+      const status: MatrixStatus = entry?.status ?? 'UNPROVEN'
+      return `- ${id}: ${status}${entry === undefined ? '' : ` - ${oneLine(entry.evidence, 160)}`}`
+    })
+    const ui = { ...initialUiState(false), missionId: this.missionId, phase: 'DONE' as const, agentLedger: done.agent_ledger, deterministicSteps: done.deterministic_zero_token_steps }
+    const summary = [
+      `Mission ${this.missionId} is done: ${done.total_waves} wave(s) merged into ${done.staging_branch}${mergeCmd === undefined ? '' : ' and merge_cmd passed'}.`,
+      '',
+      '## Outcome matrix',
+      ...matrixLines,
+      '',
+      formatTokenLedgerReport(ui),
+    ].join('\n')
+    this.emit({
+      type: 'DONE',
+      staging_branch: done.staging_branch,
+      commits: done.completed_commits,
+      summary,
+      outcomes_proven: anchor.must_be_true.filter(item => this.matrix.get(item.id)?.status === 'PASS').length,
+      outcomes_total: Math.max(1, anchor.must_be_true.length),
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+
+type GateProbe = { verifyExit: number | null; verifyLog?: string }
+
+type ReceiptPrediction = {
+  measured_initial: number
+  dynamic_reserve: number
+  max_initial_allowed: number
+  measurement_mode: 'exact_count_tokens' | 'pessimistic_fallback'
+  git_head: string
+  policy_hash: string
+}
+
+/** The prediction fields of a stored ADMIT receipt, or undefined when it cannot be read. */
+function readReceiptPrediction(repoRoot: string, receiptHash: string): ReceiptPrediction | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(receiptPath(repoRoot, receiptHash), 'utf8')) as Record<string, unknown>
+    const num = (key: string): number | undefined => (typeof raw[key] === 'number' && Number.isSafeInteger(raw[key]) ? (raw[key] as number) : undefined)
+    const mode = raw.measurement_mode
+    const measured = num('measured_initial')
+    const reserve = num('dynamic_reserve')
+    const max = num('max_initial_allowed')
+    if (measured === undefined || reserve === undefined || max === undefined || measured > max) return undefined
+    if (mode !== 'exact_count_tokens' && mode !== 'pessimistic_fallback') return undefined
+    if (typeof raw.git_head !== 'string' || typeof raw.policy_hash !== 'string') return undefined
+    return { measured_initial: measured, dynamic_reserve: reserve, max_initial_allowed: max, measurement_mode: mode, git_head: raw.git_head, policy_hash: raw.policy_hash }
+  } catch {
+    return undefined
+  }
+}
+
+function manifestOf(packet: TaskPacket): Record<string, unknown> {
+  return { tier: packet.tier, read_only_refs: packet.read_only_refs, edit_targets: packet.edit_targets, contract: packet.contract, verify_cmd: packet.verify_cmd }
+}
+
+function relative(root: string, path: string): string {
+  return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path
+}
+
+/**
+ * The reviewer's packet with what the supervisor knows for certain forced in: a proof whose
+ * command exited non-zero is FAIL, a manual check is UNPROVEN, whatever the reviewer wrote.
+ */
+export function applyMechanicalOverrides(packet: ReviewPacket, proofs: readonly ProofLogExcerpt[]): ReviewPacket {
+  const proofMatrix = packet.proof_matrix.map(entry => ({ ...entry }))
+  for (const proof of proofs) {
+    let forced: MatrixEntry | undefined
+    if (proof.type === 'manual_check') forced = { id: proof.id, status: 'UNPROVEN', evidence: 'manual check: needs a person' }
+    else if (proof.exit_code !== 0) forced = { id: proof.id, status: 'FAIL', evidence: `\`${proof.cmd}\` exited ${proof.exit_code ?? 'not run'} (${proof.log})` }
+    if (forced === undefined) continue
+    const at = proofMatrix.findIndex(entry => entry.id === proof.id)
+    if (at === -1) proofMatrix.push(forced)
+    else proofMatrix[at] = forced
+  }
+  const failed = proofs.some(proof => proof.type !== 'manual_check' && proof.exit_code !== 0)
+  return { ...packet, proof_matrix: proofMatrix, verdict: failed ? 'FAIL' : packet.verdict }
+}
+
+export type { MissionPacket }
+
+// ---------------------------------------------------------------------------------------------
+// Out-of-process control: status and abort (the CLI's `status` / `abort`)
+
+const TERMINAL: readonly BoardStatus[] = ['ABORTED', 'DONE', 'FAILED']
+
+export type StatusReport = {
+  mission_id: string
+  status: BoardStatus
+  wave_number: number
+  total_waves: number
+  staging_branch: string
+  supervisor_pid: number | null
+  supervisor_alive: boolean
+  waves: { wave_number: number; phase: WavePhase; task_ids: string[]; review_cycles: number; merged_commit: string | null }[]
+  tasks: { task_id: string; wave: number; tier: string; status: string; current_action: string }[]
+  escalation: BoardState['escalation'] | null
+  ledger_report: string
+}
+
+export function statusReport(repoRoot: string): StatusReport {
+  const board = readBoard(resolveRepoRoot(repoRoot))
+  const pid = board.supervisor_pid
+  const ui = { ...initialUiState(false), missionId: board.mission.mission_id, agentLedger: board.agent_ledger, deterministicSteps: board.deterministic_zero_token_steps }
+  return {
+    mission_id: board.mission.mission_id,
+    status: board.status,
+    wave_number: board.wave_number,
+    total_waves: board.total_waves,
+    staging_branch: board.staging_branch,
+    supervisor_pid: pid ?? null,
+    supervisor_alive: pid !== undefined && isPidAlive(pid),
+    waves: board.waves.map(wave => ({ wave_number: wave.wave_number, phase: wave.phase, task_ids: wave.task_ids, review_cycles: wave.review_cycles, merged_commit: wave.merged_commit ?? null })),
+    tasks: board.waves.flatMap(wave =>
+      wave.task_ids.map(id => {
+        const task = board.tasks[id] as TaskProgressRecord
+        return { task_id: id, wave: task.wave, tier: task.tier, status: task.status, current_action: task.current_action }
+      }),
+    ),
+    escalation: board.escalation ?? null,
+    ledger_report: formatTokenLedgerReport(ui),
+  }
+}
+
+export type AbortReport = {
+  status: BoardStatus
+  /** SIGTERM was sent to a live supervisor, which finishes the abort itself. */
+  signalled: boolean
+  supervisor_pid: number | null
+  /** Worker worktrees an orphaned run left, saved as partial diffs and removed here. */
+  cleaned_workers: string[]
+  /** Repo-relative partial diffs saved by this abort. */
+  partial_diffs: string[]
+  /** Ledger rows a dead supervisor left ACTIVE, closed here as ABORTED / PARTIAL_ON_ABORT. */
+  finalized_ledger_entries: string[]
+}
+
+/**
+ * Requests an abort. A live supervisor gets `.swarm/abort.signal` and SIGTERM and ends the run
+ * itself (board ABORTING, then ABORTED). With no live supervisor, the run is ended here: worker
+ * worktrees saved as partial diffs and removed, active tasks ABORTED, the board ABORTED.
+ */
+export async function requestAbort(repoRootInput: string, options: { now?: Date; kill?: (pid: number) => void } = {}): Promise<AbortReport> {
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const board = readBoard(repoRoot)
+  const pid = board.supervisor_pid
+  if (TERMINAL.includes(board.status)) return { status: board.status, signalled: false, supervisor_pid: pid ?? null, cleaned_workers: [], partial_diffs: [], finalized_ledger_entries: [] }
+  ensureSwarmDir(repoRoot)
+  writeFileSync(abortSignalPath(repoRoot), `${new Date().toISOString()}\n`, { mode: 0o600 })
+  const alive = pid !== undefined && pid !== process.pid && isPidAlive(pid)
+  if (alive) {
+    try {
+      ;(options.kill ?? ((target: number) => process.kill(target, 'SIGTERM')))(pid)
+    } catch {
+      // It may have exited between the check and the signal; the abort file still stops a late start.
+    }
+    const next = await updateBoard(
+      repoRoot,
+      draft => {
+        if (!TERMINAL.includes(draft.status)) draft.status = 'ABORTING'
+      },
+      options.now === undefined ? {} : { now: options.now },
+    )
+    return { status: next.status, signalled: true, supervisor_pid: pid, cleaned_workers: [], partial_diffs: [], finalized_ledger_entries: [] }
+  }
+
+  // Orphaned run: nobody else will clean up.
+  const missionId = board.mission.mission_id
+  const byWorker = new Map(Object.values(board.tasks).map(task => [task.worker_id, task] as const))
+  const cleaned: string[] = []
+  const diffs: string[] = []
+  for (const workerId of listWorkerWorktreeIds(repoRoot)) {
+    const task = byWorker.get(workerId)
+    try {
+      const fork = workerForkPoint(repoRoot, missionId, workerId) ?? board.base_commit
+      const taskId = task?.task_id ?? workerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)
+      const cleanup = abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork)
+      cleaned.push(workerId)
+      const diff = partialDiffPath(repoRoot, taskId)
+      if (cleanup.partialDiff !== undefined && existsSync(diff)) diffs.push(relative(repoRoot, diff))
+    } catch {
+      // Best effort; `git worktree prune` covers the rest on the next run.
+    }
+  }
+  const at = (options.now ?? new Date()).toISOString()
+  const finalized = board.agent_ledger.filter(entry => entry.lifecycle_status === 'ACTIVE').map(entry => entry.agent_run_id)
+  const next = await updateBoard(
+    repoRoot,
+    draft => {
+      // A SIGKILL'd supervisor never closed its agents' rows: keep their streamed totals as partial.
+      draft.agent_ledger = finalizeActiveLedger(draft.agent_ledger, 'ABORTED', at)
+      draft.status = 'ABORTED'
+      const wave = draft.waves[draft.wave_number - 1]
+      if (wave !== undefined && wave.phase !== 'MERGED') wave.phase = 'BLOCKED'
+      for (const task of Object.values(draft.tasks)) {
+        if (task.status === 'ACTIVE' || task.status === 'VERIFYING' || task.status === 'FIXING') {
+          task.status = 'ABORTED'
+          task.current_action = ''
+        }
+      }
+      draft.escalation = { at: (options.now ?? new Date()).toISOString(), reason: 'ABORTED: no live supervisor; the run was ended by abort' }
+    },
+    options.now === undefined ? {} : { now: options.now },
+  )
+  rmSync(abortSignalPath(repoRoot), { force: true })
+  return { status: next.status, signalled: false, supervisor_pid: pid ?? null, cleaned_workers: cleaned, partial_diffs: diffs, finalized_ledger_entries: finalized }
+}
