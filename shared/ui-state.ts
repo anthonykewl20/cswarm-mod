@@ -1449,17 +1449,30 @@ export function paneAgentCardLines(state: SwarmUiState, agent: SwarmActiveAgent)
   ]
 }
 
-/** Tab 1: live agents, then the wave checklist with each wave's tasks, then the anchor footer. */
-export function paneProgressLines(state: SwarmUiState): PaneLine[] {
+/**
+ * Tab 1: live agents, then the wave checklist with each wave's tasks, then the anchor footer.
+ * With `maxLines`, windowed to that many rows (live agents, the current wave and live tasks
+ * first, then nearby waves and recent tasks) with a `+N more` summary row.
+ */
+export function paneProgressLines(state: SwarmUiState, maxLines = Number.POSITIVE_INFINITY): PaneLine[] {
   const lines: PaneLine[] = []
+  const ranked: RankedLine[] = []
+  const add = (line: PaneLine, rank: number, kind: WindowKind): void => {
+    lines.push(line)
+    ranked.push({ line, rank, kind })
+  }
   const agents = state.activeAgents
   if (agents.length > 0 || state.phase === 'STARTING' || state.phase === 'WAVE_ROLLOVER') {
-    lines.push({ key: 'active', text: 'Active', bold: true })
-    if (agents.length === 0) lines.push({ key: 'active-none', text: fitLine('● Opus orchestrator · planning waves & budgets…'), tone: 'claude' })
-    for (const agent of agents) lines.push(...paneAgentCardLines(state, agent))
+    add({ key: 'active', text: 'Active', bold: true }, 0, 'head')
+    if (agents.length === 0) add({ key: 'active-none', text: fitLine('● Opus orchestrator · planning waves & budgets…'), tone: 'claude' }, 0, 'head')
+    agents.forEach((agent, index) => {
+      const [head, bar] = paneAgentCardLines(state, agent)
+      add(head as PaneLine, 1 + index / 1_000, 'agent')
+      add(bar as PaneLine, 3 + index / 1_000, 'detail')
+    })
   }
   if (state.waves.length > 0) {
-    lines.push({ key: 'waves', text: 'Waves', bold: true })
+    add({ key: 'waves', text: 'Waves', bold: true }, 0, 'head')
     for (const wave of state.waves) {
       const tasks = state.tasksByWave[String(wave.waveNumber)] ?? []
       const done = tasks.filter(task => task.status === 'DONE').length
@@ -1467,27 +1480,80 @@ export function paneProgressLines(state: SwarmUiState): PaneLine[] {
       const mark = wave.phase === 'MERGED' ? '✓' : wave.phase === 'BLOCKED' ? '✗' : isCurrent && state.phase !== 'DONE' ? '●' : '○'
       const tone: PaneTone | undefined = wave.phase === 'MERGED' ? 'success' : wave.phase === 'BLOCKED' ? 'error' : isCurrent ? 'claude' : undefined
       const open = state.expandedWaves.includes(wave.waveNumber)
-      lines.push({
-        key: `wave-toggle-${wave.waveNumber}`,
-        text: fitLine(`${mark} Wave ${wave.waveNumber} · ${wavePhaseLabel(wave.phase)} · ${done}/${tasks.length}${open || tasks.length === 0 ? '' : ' ▸'}`),
-        ...(tone === undefined ? { dim: true } : { tone }),
-        bold: isCurrent,
-        waveToggle: wave.waveNumber,
-      })
+      const distance = Math.abs(wave.waveNumber - (state.currentWave ?? wave.waveNumber))
+      add(
+        {
+          key: `wave-toggle-${wave.waveNumber}`,
+          text: fitLine(`${mark} Wave ${wave.waveNumber} · ${wavePhaseLabel(wave.phase)} · ${done}/${tasks.length}${open || tasks.length === 0 ? '' : ' ▸'}`),
+          ...(tone === undefined ? { dim: true } : { tone }),
+          bold: isCurrent,
+          waveToggle: wave.waveNumber,
+        },
+        isCurrent ? 0 : 2 + distance / 100,
+        'wave',
+      )
       if (!open) continue
-      for (const task of tasks) {
+      tasks.forEach((task, index) => {
         const look = TASK_MARKS[task.status]
         const suffix = ` · ${look.word}`
-        lines.push({
-          key: `task-${task.task_id}`,
-          text: `${fitLine(`  ${look.mark} ${task.task_id} · ${task.title}`, PANE_TEXT_WIDTH - suffix.length)}${suffix}`,
-          ...(look.tone === undefined ? {} : { tone: look.tone }),
-          ...(look.dim === true ? { dim: true } : {}),
-        })
-      }
+        const live = task.status !== 'DONE' && task.status !== 'QUEUED'
+        add(
+          {
+            key: `task-${task.task_id}`,
+            text: `${fitLine(`  ${look.mark} ${task.task_id} · ${task.title}`, PANE_TEXT_WIDTH - suffix.length)}${suffix}`,
+            ...(look.tone === undefined ? {} : { tone: look.tone }),
+            ...(look.dim === true ? { dim: true } : {}),
+          },
+          // Live tasks first, then queued in order, then the most recently finished.
+          live ? 1.5 + index / 1_000 : task.status === 'QUEUED' ? 4 + distance / 100 + index / 10_000 : 5 + distance / 100 + (tasks.length - index) / 10_000,
+          'task',
+        )
+      })
     }
   }
-  return lines
+  return windowPaneLines(lines, ranked, maxLines)
+}
+
+/** The dashboard is a 72x22 box: 20 rows inside its border, 64 text columns inside its padding. */
+export const PANE_INNER_ROWS = 20
+
+type WindowKind = 'head' | 'agent' | 'wave' | 'task' | 'detail' | 'tier'
+type RankedLine = { line: PaneLine; rank: number; kind: WindowKind }
+
+/**
+ * Keeps the `maxLines - 1` lowest-rank lines in their original order and appends one `+N more`
+ * row naming what was folded away. Lines already within `maxLines` come back unchanged.
+ */
+export function windowPaneLines(lines: readonly PaneLine[], ranked: readonly RankedLine[], maxLines: number): PaneLine[] {
+  if (lines.length <= maxLines) return [...lines]
+  const keepCount = Math.max(0, Math.floor(maxLines) - 1)
+  const order = ranked.map((item, index) => ({ ...item, index })).sort((a, b) => a.rank - b.rank || a.index - b.index)
+  const kept = new Set(order.slice(0, keepCount).map(item => item.index))
+  const dropped = order.slice(keepCount)
+  const count = (kind: WindowKind) => dropped.filter(item => item.kind === kind).length
+  const parts = [
+    [count('task'), 'task'],
+    [count('wave'), 'wave'],
+    [count('agent'), 'agent'],
+    [count('tier'), 'tier row'],
+  ] as const
+  const named = parts.filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}${n === 1 ? '' : 's'}`)
+  const text = fitLine(`+${dropped.length} more${named.length > 0 ? ` (${named.join(' · ')})` : ''}`)
+  return [...ranked.filter((_, index) => kept.has(index)).map(item => item.line), { key: 'window-more', text, dim: true }]
+}
+
+/**
+ * Rows the active tab's body may use so header + tabs + body + footer + buttons fit the pane's
+ * PANE_INNER_ROWS: never fewer than 4.
+ */
+export function paneBodyBudget(state: SwarmUiState): number {
+  return Math.max(4, PANE_INNER_ROWS - paneHeaderLines(state).length - 1 - paneFooterLines(state).length - 1)
+}
+
+/** The active tab's body, windowed to the pane. */
+export function paneBodyLines(state: SwarmUiState): PaneLine[] {
+  const budget = paneBodyBudget(state)
+  return state.activeTab === 'PROGRESS' ? paneProgressLines(state, budget) : paneTokenLines(state, budget)
 }
 
 /** The anchor tally above the footer buttons. */
@@ -1500,10 +1566,17 @@ export function paneFooterLines(state: SwarmUiState): PaneLine[] {
   return lines
 }
 
-/** Tab 2: the run summary, two-line per-agent cards, and tier subtotals; every line <= 64 cols. */
-export function paneTokenLines(state: SwarmUiState): PaneLine[] {
+/**
+ * Tab 2: the run summary, two-line per-agent cards, and tier subtotals; every line <= 64 cols.
+ * With `maxLines`, windowed: totals, live agents and the most recent rows first, detail lines last.
+ */
+export function paneTokenLines(state: SwarmUiState, maxLines = Number.POSITIVE_INFINITY): PaneLine[] {
   const summary = computeRunTokenSummary(state.agentLedger, state.deterministicSteps)
   const pct = (ratio: number) => formatPercent(ratio * 100)
+  const ranks: [number, WindowKind][] = [
+    [0, 'head'],
+    [3, 'detail'],
+  ]
   const lines: PaneLine[] = [
     {
       key: 'sum-1',
@@ -1518,13 +1591,20 @@ export function paneTokenLines(state: SwarmUiState): PaneLine[] {
     },
   ]
   lines.push({ key: 'agents', text: 'Per agent', bold: true })
+  ranks.push([0, 'head'])
   if (state.agentLedger.length === 0) {
     lines.push({ key: 'agents-none', text: 'No agent has run yet.', dim: true })
+    ranks.push([0, 'head'])
   } else {
     const row = (agent: string, tier: string, turns: string, peak: string, total: string, warm: string) =>
       `${clip(agent, 12).padEnd(12)} ${clip(tier, 7).padEnd(7)} ${clip(turns, 5).padStart(5)} ${clip(peak, 13).padStart(13)} ${clip(total, 8).padStart(8)} ${clip(warm, 6).padStart(6)}`
     lines.push({ key: 'agents-head', text: row('Agent', 'Tier', 'Trn', 'Peak/Cap', 'Total', 'Warm'), dim: true })
-    for (const entry of state.agentLedger) {
+    ranks.push([1, 'head'])
+    const count = state.agentLedger.length
+    state.agentLedger.forEach((entry, index) => {
+      // Live agents, then the newest rows; every detail line after every row.
+      const recency = (count - index) / 10_000
+      ranks.push([entry.lifecycle_status === 'ACTIVE' ? 1.5 + recency : 2 + recency, 'agent'], [6 + recency, 'detail'])
       const warm = warmReuseRatioOf({ freshInput: entry.fresh_input_tokens, cacheRead: entry.cache_read_input_tokens })
       const id = displayAgentId(entry.agent_run_id, state.agentLedger)
       lines.push({
@@ -1538,9 +1618,10 @@ export function paneTokenLines(state: SwarmUiState): PaneLine[] {
         text: fitLine(`  in ${formatTokensK(entry.fresh_input_tokens)} · hit ${formatTokensK(entry.cache_read_input_tokens)} · wr ${formatTokensK(entry.cache_creation_input_tokens)} · out ${formatTokensK(entry.output_tokens)} · ${subject}`),
         dim: true,
       })
-    }
+    })
   }
   lines.push({ key: 'tiers', text: 'Tiers', bold: true })
+  ranks.push([1.2, 'head'])
   const tiers: [string, TierSubtotal][] = [
     ['Opus', summary.byTier.opus],
     ['Sonnet', summary.byTier.sonnet],
@@ -1552,11 +1633,17 @@ export function paneTokenLines(state: SwarmUiState): PaneLine[] {
       text: fitLine(`${name.padEnd(7)}${unicodeBar(tier.sharePercent / 100, 20)} ${formatPercent(tier.sharePercent).padStart(6)} · ${tier.agents} agent${tier.agents === 1 ? '' : 's'} · ${formatTokensK(tier.total)}`),
       ...(tier.agents === 0 ? { dim: true } : { tone: 'claude' as const }),
     })
+    ranks.push([tier.agents === 0 ? 5 : 1.3, 'tier'])
   }
   const sources = { RECONCILED_MODEL_USAGE: 0, LIVE_STREAM_ESTIMATE: 0, PARTIAL_ON_ABORT: 0 }
   for (const entry of state.agentLedger) sources[entry.accounting_source] += 1
   lines.push({ key: 'accounting', text: fitLine(`${sources.RECONCILED_MODEL_USAGE} reconciled · ${sources.LIVE_STREAM_ESTIMATE} live · ${sources.PARTIAL_ON_ABORT} partial on abort`), dim: true })
-  return lines
+  ranks.push([4, 'detail'])
+  return windowPaneLines(
+    lines,
+    lines.map((line, index) => ({ line, rank: (ranks[index] as [number, WindowKind])[0], kind: (ranks[index] as [number, WindowKind])[1] })),
+    maxLines,
+  )
 }
 
 const WAKING_EVENTS: readonly SwarmEventType[] = ['BLOCKED', 'NEEDS_USER', 'DONE']

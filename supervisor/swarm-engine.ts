@@ -115,6 +115,7 @@ import {
 } from './proof-ledger'
 import type { ProofGate, ProofLedger, RunAssurance } from './proof-ledger'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
+import { reanchorRefs } from './slice-drift'
 import {
   FIX_DISPOSITIONS_MAX_BYTES,
   buildHaikuGruntPrompt,
@@ -945,16 +946,29 @@ export class SwarmEngine {
     const entry = board.waves[wave - 1]
     if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
     const packets = readTaskPackets(this.repoRoot).packets
-    const refreshed = new Map<string, { receipt_hash: string; measured: number }>()
+    const refreshed = new Map<string, { receipt_hash: string; measured: number; read_only_refs?: string[] }>()
     const oversized: { task_id: string; measured_initial: number; max_initial_allowed: number; over_by: number; largest: { spec: string; tokens: number }[] }[] = []
+    const drifted: string[] = []
     for (const id of entry.task_ids) {
       this.throwIfAborted()
       const packet = packets.find(item => item.task_id === id)
       if (packet === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${id} has no packet`)
+      // Earlier waves may have moved the lines a `:start-end` ref names: carry each range from the
+      // receipt's commit to this head before measuring, so the worker never gets shifted lines.
+      const measuredAt = receiptHeadOf(this.repoRoot, packet.receipt_hash)
+      const anchored = measuredAt === undefined ? { refs: packet.read_only_refs, drift: [] } : reanchorRefs(this.repoRoot, measuredAt, head, packet.read_only_refs)
+      if (anchored.drift.length > 0) {
+        packet.read_only_refs = anchored.refs
+        drifted.push(...anchored.drift.map(item => `${id} ${item.from} -> ${item.to.slice(item.to.lastIndexOf(':') + 1)} (${item.kind})`))
+      }
       const result = await this.measure(manifestOf(packet), head)
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })
       if (result.verdict === 'ADMIT' && 'receipt_hash' in result) {
-        refreshed.set(id, { receipt_hash: (result as { receipt_hash: string }).receipt_hash, measured: result.measured_initial })
+        refreshed.set(id, {
+          receipt_hash: (result as { receipt_hash: string }).receipt_hash,
+          measured: result.measured_initial,
+          ...(anchored.drift.length > 0 ? { read_only_refs: anchored.refs } : {}),
+        })
       } else {
         this.splits.set(id, (this.splits.get(id) ?? 0) + 1)
         oversized.push({
@@ -966,12 +980,18 @@ export class SwarmEngine {
         })
       }
     }
+    if (drifted.length > 0) {
+      this.emit({ type: 'PROGRESS', wave_number: wave - 1, message: oneLine(`slice drift before wave ${wave}: re-anchored ${drifted.join('; ')}`) })
+    }
     if (oversized.length === 0) {
       await this.transact(
         (draft, list) => {
           for (const [id, fresh] of refreshed) {
             const packet = list.find(item => item.task_id === id)
-            if (packet !== undefined) packet.receipt_hash = fresh.receipt_hash
+            if (packet !== undefined) {
+              packet.receipt_hash = fresh.receipt_hash
+              if (fresh.read_only_refs !== undefined) packet.read_only_refs = fresh.read_only_refs
+            }
             const task = draft.tasks[id]
             if (task !== undefined) task.measured_initial_tokens = fresh.measured
           }
@@ -2362,6 +2382,16 @@ type ReceiptPrediction = {
 }
 
 /** The prediction fields of a stored ADMIT receipt, or undefined when it cannot be read. */
+/** The commit a stored receipt was measured at (its ranged refs name lines of this commit). */
+function receiptHeadOf(repoRoot: string, receiptHash: string): string | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(receiptPath(repoRoot, receiptHash), 'utf8')) as { git_head?: unknown }
+    return typeof raw.git_head === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(raw.git_head) ? raw.git_head : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function readReceiptPrediction(repoRoot: string, receiptHash: string): ReceiptPrediction | undefined {
   try {
     const raw = JSON.parse(readFileSync(receiptPath(repoRoot, receiptHash), 'utf8')) as Record<string, unknown>

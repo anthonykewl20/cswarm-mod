@@ -4,13 +4,16 @@ import { realpathSync } from 'node:fs'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import type { BudgetMeasurement } from '../shared/schemas'
+import type { AgentTokenLedgerEntry, BudgetMeasurement, TaskProgressRecord } from '../shared/schemas'
+import { PANE_INNER_ROWS, PANE_TEXT_WIDTH, initialUiState, paneBodyBudget, paneBodyLines, paneFooterLines, paneHeaderLines, paneProgressLines, paneTokenLines } from '../shared/ui-state'
+import type { SwarmUiState } from '../shared/ui-state'
 import { loadImportConfig, nearestConfigDir, scanLocalImports } from '../supervisor/import-scan'
 import { measureTask } from '../supervisor/measure-task'
 import { coveredFilesDigest, COVERED_PATHSPEC_MAX } from '../supervisor/proof-ledger'
 import { GitObjectReader, WorkingTreeReader } from '../supervisor/repo-reader'
 import { NOISE_EXCLUDE_GLOB, isNoisePath, noiseKindOf, partitionNoise } from '../supervisor/repo-noise'
 import { ROOT_GREP_EXCLUDE_GLOB } from '../supervisor/scout-runner'
+import { parseHunks, reanchorRange, reanchorRefs } from '../supervisor/slice-drift'
 import { sha256Hex } from '../supervisor/support'
 import { cleanupTemp, forbidNetwork, tempRepo, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
@@ -163,5 +166,103 @@ describe('proof ledger covered digest from git blob OIDs', () => {
       expect(coveredFilesDigest(repo.root, base, scope)).toBe(fullDigest(repo, base, scope))
     }
     expect(COVERED_PATHSPEC_MAX).toBeGreaterThanOrEqual(1_000)
+  })
+})
+
+describe('cross-wave slice drift (FEAT-22 hardening)', () => {
+  it('parses -U0 hunk headers, including implicit counts', () => {
+    expect(parseHunks('@@ -80,81 +80,201 @@ x\n@@ -5 +5 @@\n@@ -9,0 +10,3 @@\n')).toEqual([
+      { oldStart: 80, oldCount: 81, newStart: 80, newCount: 201 },
+      { oldStart: 5, oldCount: 1, newStart: 5, newCount: 1 },
+      { oldStart: 9, oldCount: 0, newStart: 10, newCount: 3 },
+    ])
+  })
+
+  it('shifts ranges below an edit, widens ranges an edit touches, flags deleted ranges', () => {
+    const plus120 = [{ oldStart: 80, oldCount: 81, newStart: 80, newCount: 201 }]
+    expect(reanchorRange(500, 720, plus120)).toEqual({ kind: 'shifted', start: 620, end: 840 })
+    expect(reanchorRange(1, 60, plus120)).toEqual({ kind: 'unchanged', start: 1, end: 60 })
+    expect(reanchorRange(150, 170, plus120)).toMatchObject({ kind: 'overlap' })
+    const widened = reanchorRange(150, 170, plus120)
+    expect(widened.start).toBeLessThanOrEqual(150)
+    expect(widened.end).toBeGreaterThanOrEqual(170 + 120 - 0)
+    // An insertion after line 10 sits above a range starting at 11, inside one spanning it.
+    expect(reanchorRange(11, 20, [{ oldStart: 10, oldCount: 0, newStart: 11, newCount: 5 }])).toEqual({ kind: 'shifted', start: 16, end: 25 })
+    expect(reanchorRange(5, 20, [{ oldStart: 10, oldCount: 0, newStart: 11, newCount: 5 }])).toEqual({ kind: 'overlap', start: 5, end: 25 })
+    expect(reanchorRange(620, 840, [{ oldStart: 620, oldCount: 221, newStart: 619, newCount: 0 }])).toMatchObject({ kind: 'deleted' })
+    // Removing lines above pulls the range up.
+    expect(reanchorRange(100, 110, [{ oldStart: 3, oldCount: 7, newStart: 2, newCount: 0 }])).toEqual({ kind: 'shifted', start: 93, end: 103 })
+  })
+
+  it('reanchorRefs carries real git ranges and leaves unranged refs alone', () => {
+    const repo = tempRepo()
+    const lines = Array.from({ length: 400 }, (_, i) => `line ${i + 1}`)
+    repo.write('src/Mono.ts', `${lines.join('\n')}\n`)
+    const base = repo.commit('base')
+    repo.write('src/Mono.ts', `${[...lines.slice(0, 9), ...Array.from({ length: 30 }, (_, i) => `new ${i}`), ...lines.slice(9)].join('\n')}\n`)
+    const head = repo.commit('insert')
+    const moved = reanchorRefs(repo.root, base, head, ['src/Mono.ts:200-210', 'src/Mono.ts', 'README.md:1-1'])
+    expect(moved.refs).toEqual(['src/Mono.ts:230-240', 'src/Mono.ts', 'README.md:1-1'])
+    expect(moved.drift).toEqual([{ from: 'src/Mono.ts:200-210', to: 'src/Mono.ts:230-240', kind: 'shifted' }])
+    expect(reanchorRefs(repo.root, head, head, ['src/Mono.ts:1-2']).drift).toEqual([])
+  })
+})
+
+describe('72x22 pane windowing for 20-task, 8-wave milestones', () => {
+  function bigState(tab: 'PROGRESS' | 'TOKENS'): SwarmUiState {
+    const base = initialUiState(true)
+    const tasks = Array.from({ length: 20 }, (_, i) => ({
+      task_id: `T${i + 1}`,
+      title: `Migrate billing slice ${i + 1}`,
+      wave: Math.floor(i / 3) + 1,
+      worker_id: `w-T${i + 1}`,
+      tier: 'sonnet' as const,
+      depends_on: [],
+      satisfies_outcomes: [],
+      produces_proofs: [],
+      measured_initial_tokens: 1,
+      status: (i < 6 ? 'DONE' : i < 9 ? 'ACTIVE' : 'QUEUED') as TaskProgressRecord['status'],
+      current_action: '',
+      turn: 0,
+      max_turns: 8,
+      step_context_tokens: 0,
+      peak_step_context_tokens: 0,
+    }))
+    const waves = Array.from({ length: 7 }, (_, i) => ({ waveNumber: i + 1, phase: (i < 2 ? 'MERGED' : i === 2 ? 'CODING' : 'QUEUED') as SwarmUiState['waves'][number]['phase'], taskIds: tasks.filter(t => t.wave === i + 1).map(t => t.task_id), reviewCycles: 0, reviewVerdict: null, verifyPassed: null }))
+    const row = (i: number): AgentTokenLedgerEntry => ({
+      agent_run_id: `w-run-${i}`, role: 'worker', wave: 1, task_title: 'Migrate billing slice', tier: 'sonnet', primary_model: 'claude-sonnet-5-5', turns_completed: 2, peak_step_context_tokens: 10, soft_cap: 100_000, hard_cap: 130_000, cap_status: 'OK',
+      fresh_input_tokens: 1, cache_read_input_tokens: 1, cache_creation_input_tokens: 1, output_tokens: 1, total_tokens: 4, accounting_source: 'RECONCILED_MODEL_USAGE', lifecycle_status: i === 25 ? 'ACTIVE' : 'DONE', started_at: '2026-12-10T00:00:00Z',
+    })
+    return {
+      ...base, phase: 'RUNNING', missionId: 'm', activeTab: tab, currentWave: 3, totalWaves: 7, waves, expandedWaves: [1, 2, 3, 4, 5, 6, 7],
+      tasksByWave: Object.fromEntries(waves.map(w => [String(w.waveNumber), tasks.filter(t => t.wave === w.waveNumber)])),
+      agentLedger: Array.from({ length: 26 }, (_, i) => row(i)),
+    }
+  }
+
+  it('unwindowed bodies overflow the pane; windowed ones fit with a +N more row and keep live work', () => {
+    const progress = bigState('PROGRESS')
+    const tokens = bigState('TOKENS')
+    expect(paneProgressLines(progress).length).toBeGreaterThan(PANE_INNER_ROWS)
+    expect(paneTokenLines(tokens).length).toBeGreaterThan(PANE_INNER_ROWS)
+    for (const state of [progress, tokens]) {
+      const budget = paneBodyBudget(state)
+      const body = paneBodyLines(state)
+      expect(body.length).toBe(budget)
+      expect(paneHeaderLines(state).length + 1 + body.length + paneFooterLines(state).length + 1).toBeLessThanOrEqual(PANE_INNER_ROWS)
+      expect(body[body.length - 1]?.text).toMatch(/^\+\d+ more/)
+      for (const line of body) expect(line.text.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
+    }
+    const shown = paneBodyLines(progress).map(line => line.key)
+    expect(shown).toContain('wave-toggle-3')
+    for (const id of ['T7', 'T8', 'T9']) expect(shown).toContain(`task-${id}`)
+    const ledger = paneBodyLines(tokens).map(line => line.key)
+    expect(ledger).toContain('ledger-w-run-25')
+    expect(ledger).toContain('sum-1')
+  })
+
+  it('small runs are untouched by windowing', () => {
+    const state = { ...bigState('PROGRESS'), waves: [], tasksByWave: {}, agentLedger: [] }
+    expect(paneBodyLines(state)).toEqual(paneProgressLines(state))
   })
 })

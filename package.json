@@ -47,6 +47,7 @@
     "test:mod": "claude plugin test .",
     "test:e2e": "node scripts/e2e-smoke.mjs --dry-run",
     "test:e2e:idempotent": "node scripts/e2e-smoke.mjs --dry-run --repeat 2 --compact",
+    "test:soak": "node scripts/enterprise-soak.mjs --repeat 2 --compact",
     "validate:mod": "claude plugin validate --strict .",
     "telemetry:harvest": "node scripts/harvest-telemetry.mjs",
     "review:check": "node scripts/code-review-check.mjs",

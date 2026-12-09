@@ -6,10 +6,9 @@ import {
   isAbortable,
   paneFooterLines,
   paneHeaderLines,
+  paneBodyLines,
   paneIdleLines,
-  paneProgressLines,
   paneTabLabels,
-  paneTokenLines,
 } from '../shared/ui-state'
 import type { PaneLine } from '../shared/ui-state'
 
@@ -88,7 +87,9 @@ export function renderDashboard(
     )
   }
 
-  const body = state.activeTab === 'PROGRESS' ? paneProgressLines(state) : paneTokenLines(state)
+  // Windowed to the pane's 20 inner rows: a 20-task, 8-wave milestone never pushes the header or
+  // the Abort button out of view.
+  const body = paneBodyLines(state)
 
   return (
     <Box flexDirection="column" paddingLeft={1} paddingRight={1}>
