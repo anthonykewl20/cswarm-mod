@@ -123,6 +123,9 @@ const doneResult = {
 
 const passingReview: ReviewPacket = {
   verdict: 'PASS',
+  spec_verdict: 'PASS',
+  standards_verdict: 'PASS',
+  standards_findings: [],
   outcome_matrix: [
     { id: 'OC-1', status: 'PASS', evidence: 'test export.csv.spec' },
     { id: 'OC-2', status: 'PASS', evidence: 'header snapshot' },

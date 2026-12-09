@@ -1,10 +1,12 @@
 // Zero-token bounded shell runner for verify commands and proofs: `/bin/sh -c` in its own
-// process group with a non-interactive environment, output streamed to a capped log on disk,
-// SIGTERM -> SIGKILL of the whole group on timeout or abort, and a short ANSI-free excerpt that
-// keeps the head and, above all, the tail (where compilers and test runners print the failure).
+// process group with a non-interactive environment (local toolchain bins first on PATH), output
+// streamed to a capped log on disk, SIGTERM -> SIGKILL of the whole group on timeout or abort, a
+// short ANSI-free excerpt that keeps the head and the tail, and the run_verify compactor: noise
+// stripping, framework-frame folding, a <=160-byte pass receipt and a <=2,000-byte failure digest
+// that always points at the raw 0600 log.
 import { spawn } from 'node:child_process'
 import { closeSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { constants as osConstants } from 'node:os'
 
 import { CswarmError } from './support'
@@ -31,6 +33,8 @@ export type DeterministicRunOptions = {
   signal?: AbortSignal
   maxLogBytes?: number
   env?: NodeJS.ProcessEnv
+  /** Directories put in front of the child's PATH, in order (see toolchainBinDirs). */
+  prependPath?: readonly string[]
   /** Called once the command has finished: one deterministic step that spent no model tokens. */
   onZeroTokenStep?: () => Promise<void> | void
 }
@@ -65,6 +69,31 @@ export function buildRunnerEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Pr
   return { ...env, CI: '1', NO_COLOR: '1', FORCE_COLOR: '0', GIT_TERMINAL_PROMPT: '0' }
 }
 
+/**
+ * The repo-local toolchain bins a verify command should find first: `<worktree>/node_modules/.bin`,
+ * `<repoRoot>/node_modules/.bin`, `<worktree>/vendor/bin`, `<repoRoot>/vendor/bin`, the existing
+ * directories only, deduplicated. Local vitest / tsc / vite / eslint / phpunit / pest / phpstan
+ * then resolve inside `.swarm/wt/*` with no global install.
+ */
+export function toolchainBinDirs(worktree: string, repoRoot: string): string[] {
+  const out: string[] = []
+  for (const dir of [join(worktree, 'node_modules', '.bin'), join(repoRoot, 'node_modules', '.bin'), join(worktree, 'vendor', 'bin'), join(repoRoot, 'vendor', 'bin')]) {
+    try {
+      if (statSync(dir).isDirectory() && !out.includes(dir)) out.push(dir)
+    } catch {
+      // Absent: nothing to prepend.
+    }
+  }
+  return out
+}
+
+/** `env` with `dirs` in front of its PATH (path.delimiter), entries already present moved to the front. */
+export function withPathPrefix(env: NodeJS.ProcessEnv, dirs: readonly string[]): NodeJS.ProcessEnv {
+  if (dirs.length === 0) return env
+  const rest = (env.PATH ?? '').split(delimiter).filter(entry => entry !== '' && !dirs.includes(entry))
+  return { ...env, PATH: [...dirs, ...rest].join(delimiter) }
+}
+
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]/g
 // eslint-disable-next-line no-control-regex
@@ -96,6 +125,216 @@ export function buildExcerpt(cleaned: string, relLogPath: string): string {
   const tailChars = Math.min(EXCERPT_TAIL_CHARS, budget)
   const headChars = Math.min(EXCERPT_HEAD_CHARS, budget - tailChars)
   return `${cleaned.slice(0, headChars)}${marker}${cleaned.slice(cleaned.length - tailChars)}`
+}
+
+// ---------------------------------------------------------------------------------------------
+// run_verify output compaction (0 tokens): the raw log keeps every byte; the worker sees a
+// one-line pass receipt or a bounded failure digest. Pessimistic tokens are bytes / 2.
+
+/** A passing run_verify answers with at most this many bytes (80 pessimistic tokens). */
+export const VERIFY_PASS_RECEIPT_MAX_BYTES = 160
+/** A failing run_verify answers with at most this many bytes (500 pessimistic tokens). */
+export const VERIFY_FAIL_DIGEST_MAX_BYTES = 1_000
+/** The absolute ceiling of any compacted verify answer, whatever the budget above says. */
+export const VERIFY_DIGEST_HARD_CAP_BYTES = 2_000
+const DIGEST_LINE_MAX_CHARS = 220
+const SUMMARY_MAX_CHARS = 60
+
+/** A stack frame in any common runtime: JS `at ...`, PHP `#3 ...`, Python `File "..."`, Go `\t/path/x.go:12 +0x1d`. */
+const STACK_FRAME = /^\s*(?:at\s|#\d+\s|File\s+"|\S*\.go:\d+(?:\s+\+0x[0-9a-f]+)?\s*$)/
+/** Frames inside dependencies or the runtime itself: never the repo's own code. */
+const FRAMEWORK_FRAME = /(?:^|[\s(/\\"'])(?:node_modules[/\\]|vendor[/\\]|pkg[/\\]mod[/\\]|site-packages[/\\]|node:internal[/:]|internal\/(?:modules|process|main|timers)\/|runtime\/[a-z_]+\.go:)/
+const COLLAPSED_FRAMES = /^ {2}\.\.\. \(\d+ internal frames omitted\)$/
+const SPINNER_ONLY = /^[\s⠀-⣿|/\\\-.·•◐◓◑◒⠁-⣿]*$/u
+const PERCENT = /\b\d{1,3}(?:\.\d+)?\s?%/
+const BAR_RUN = /[=#█▓▒░■□▏▎▍▌▋▊▉━─>\-.]{8,}|\[[=#>\-.\s]{4,}\]/u
+const TRANSFER = /\b(?:download(?:ing|ed)?|fetch(?:ing)?|progress|resolving|extracting|installing|receiving objects|compressing objects|unpacking)\b|\d+(?:\.\d+)?\s?[kKMG]i?B\s*\/\s*\d/i
+
+function isProgressLine(line: string): boolean {
+  if (line.trim() === '') return false
+  if (SPINNER_ONLY.test(line)) return true
+  return PERCENT.test(line) && (BAR_RUN.test(line) || TRANSFER.test(line))
+}
+
+/**
+ * The output a person would read: ANSI CSI/OSC codes gone, `\r` spinner overwrites resolved to the
+ * last frame of each line, progress / download bars and spinner-only lines dropped, runs of
+ * dependency or runtime stack frames collapsed to one `  ... (<N> internal frames omitted)` line
+ * (every repo-local frame and `file:line:col` diagnostic kept), trailing blanks trimmed.
+ */
+export function stripVerifyNoise(raw: string): string {
+  // eslint-disable-next-line no-control-regex
+  const noEscapes = raw.replace(ANSI, '').replace(/\r\n/g, '\n')
+  const lines: string[] = []
+  let frames = 0
+  const flushFrames = (): void => {
+    if (frames > 0) lines.push(`  ... (${frames} internal frames omitted)`)
+    frames = 0
+  }
+  for (const physical of noEscapes.split('\n')) {
+    // A carriage return redraws the line: only its last frame was ever visible.
+    const line = (physical.split('\r').filter(part => part !== '').pop() ?? '').replace(OTHER_CONTROL, '').replace(/\s+$/, '')
+    if (isProgressLine(line)) continue
+    if (STACK_FRAME.test(line) && FRAMEWORK_FRAME.test(line)) {
+      frames++
+      continue
+    }
+    flushFrames()
+    if (line === '' && (lines.length === 0 || lines[lines.length - 1] === '')) continue
+    lines.push(line)
+  }
+  flushFrames()
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+  return lines.join('\n')
+}
+
+/** Runner summaries, most specific first: the last match in the output wins (summaries print last). */
+const SUMMARY_PATTERNS: readonly ((text: string) => string | undefined)[] = [
+  text => lastMatch(text, /\bTests?\s+(\d+ (?:passed|failed)(?: \| \d+ (?:passed|failed|skipped|todo))*) \((\d+)\)/g, m => `Tests ${m[1]} (${m[2]})`),
+  text => lastMatch(text, /\bTests:\s+((?:\d+ \w+, )*\d+ total)/g, m => `Tests: ${m[1]}`),
+  text => lastMatch(text, /\bTests:\s+(\d+ passed(?: \(\d+ assertions\))?)/g, m => `Tests: ${m[1]}`),
+  text => {
+    const pass = lastMatch(text, /^(?:#|ℹ) pass (\d+)$/gm, m => m[1])
+    const fail = lastMatch(text, /^(?:#|ℹ) fail (\d+)$/gm, m => m[1])
+    return pass === undefined ? undefined : `pass ${pass}, fail ${fail ?? '0'}`
+  },
+  text => lastMatch(text, /\btest result: (ok|FAILED)\. (\d+ passed; \d+ failed)/g, m => `test result: ${m[1]}. ${m[2]}`),
+  text => lastMatch(text, /\bOK \((\d+ tests?(?:, \d+ assertions?)?)\)/g, m => `OK (${m[1]})`),
+  text => lastMatch(text, /\b(\d+ examples?, \d+ failures?)/g, m => m[1]),
+  text => lastMatch(text, /=+ ((?:\d+ \w+(?:, )?)+ in [\d.]+s) =+/g, m => m[1]),
+  text => lastMatch(text, /^\s*(\d+ passing)\b/gm, m => m[1]),
+  text => lastMatch(text, /\bRan (\d+ tests?) in [\d.]+s/g, m => `Ran ${m[1]}`),
+  text => {
+    const pkgs = [...text.matchAll(/^ok\s+(\S+)\s+(?:[\d.]+s|\(cached\))/gm)].map(m => m[1] as string)
+    if (pkgs.length === 0) return undefined
+    return pkgs.length === 1 ? `ok ${pkgs[0]}` : `ok ${pkgs.length} packages`
+  },
+]
+
+function lastMatch(text: string, pattern: RegExp, render: (match: RegExpMatchArray) => string | undefined): string | undefined {
+  let found: RegExpMatchArray | undefined
+  for (const match of text.matchAll(pattern)) found = match
+  return found === undefined ? undefined : render(found)
+}
+
+/** The runner's own one-line result (`Tests 7 passed (7)`, `pass 7, fail 0`, `OK (5 tests)`, `ok <pkg>`), if it printed one. */
+export function extractRunnerSummary(cleaned: string): string | undefined {
+  for (const pattern of SUMMARY_PATTERNS) {
+    const hit = pattern(cleaned)
+    if (hit !== undefined) return hit.replace(/\s+/g, ' ').trim().slice(0, SUMMARY_MAX_CHARS)
+  }
+  return undefined
+}
+
+const byteLength = (text: string): number => Buffer.byteLength(text, 'utf8')
+
+/** Cuts a string to at most `max` UTF-8 bytes on a character boundary, marking the cut with `…`. */
+export function clampBytes(text: string, max: number): string {
+  if (byteLength(text) <= max) return text
+  let out = ''
+  for (const char of text) {
+    if (byteLength(out) + byteLength(char) + 3 > max) break
+    out += char
+  }
+  return `${out}…`
+}
+
+/** A failure line that carries signal: a FAIL header, a compiler / type / PHP / Go diagnostic, an assertion. */
+const FAIL_HEADER = /^\s*(?:FAIL\b|FAILED\b|ERROR\b|not ok\b|--- FAIL:|[✗×✕✘]\s|●\s|\d+\) \S|panic:|Traceback \(most recent call last\))/
+const DIAGNOSTIC = /(?:^|\s)[\w./@~-]+\.\w+(?::\d+){1,2}(?::|\s|\)|$)|[\w./-]+\.\w+\(\d+,\d+\): error|\b(?:error|Error|ERROR)(?:\[\w+\])?:|\b(?:TS|E)\d{3,5}\b|\bPHP (?:Fatal|Parse) error\b|\bParse error:|\bFatal error:|\bundefined: \w/
+const ASSERTION = /\b(?:AssertionError|AssertionFailedError|ExpectationFailedException|assert(?:ion)? failed|Expected|Actual|Received|expected .+ (?:to|but)|to (?:equal|be|match|contain)\b)/i
+const ASSERTION_CONTEXT_LINES = 6
+
+/**
+ * The 1-2 line answer of a passing run_verify, at most 160 bytes:
+ * `EXIT 0 (<ms>ms) | <runner summary> | raw_log: <path>`. Passing output never reaches the worker.
+ */
+export function verifyPassReceipt(input: { durationMs: number; summary?: string; logPath: string }): string {
+  const head = `EXIT 0 (${Math.max(0, Math.round(input.durationMs))}ms)`
+  const log = `raw_log: ${input.logPath}`
+  const full = input.summary === undefined ? `${head} | ${log}` : `${head} | ${input.summary} | ${log}`
+  if (byteLength(full) <= VERIFY_PASS_RECEIPT_MAX_BYTES) return full
+  const bare = `${head} | ${log}`
+  // Keep as much of the summary as fits; the raw_log pointer always survives.
+  const room = VERIFY_PASS_RECEIPT_MAX_BYTES - byteLength(bare) - 3
+  if (input.summary !== undefined && room >= 12) return `${head} | ${clampBytes(input.summary, room)} | ${log}`
+  if (byteLength(bare) <= VERIFY_PASS_RECEIPT_MAX_BYTES) return bare
+  return clampBytes(bare, VERIFY_PASS_RECEIPT_MAX_BYTES)
+}
+
+/**
+ * A failing (or timed out) run_verify's digest, at most `maxBytes` (1,000 by default, never over
+ * 2,000): line 1 `EXIT <code> (<ms>ms) | raw_log: <path>`, then the high-signal lines in output
+ * order (FAIL headers, `file:line:col` and compiler errors, assertion diffs with a few lines of
+ * context, repo-local stack frames), then the cleaned tail until the budget is spent.
+ */
+export function verifyFailureDigest(input: { exitCode: number; durationMs: number; timedOut?: boolean; cleaned: string; logPath: string; maxBytes?: number }): string {
+  const max = Math.min(input.maxBytes ?? VERIFY_FAIL_DIGEST_MAX_BYTES, VERIFY_DIGEST_HARD_CAP_BYTES)
+  const first = clampBytes(`EXIT ${input.exitCode} (${Math.max(0, Math.round(input.durationMs))}ms${input.timedOut === true ? ', timed out' : ''}) | raw_log: ${input.logPath}`, max)
+  const lines = input.cleaned.split('\n')
+  const keep = new Set<number>()
+  let context = 0
+  lines.forEach((line, index) => {
+    if (line.trim() === '' || COLLAPSED_FRAMES.test(line)) {
+      context = Math.max(0, context - 1)
+      return
+    }
+    if (FAIL_HEADER.test(line) || DIAGNOSTIC.test(line) || (STACK_FRAME.test(line) && !FRAMEWORK_FRAME.test(line))) keep.add(index)
+    if (ASSERTION.test(line)) {
+      keep.add(index)
+      context = ASSERTION_CONTEXT_LINES
+      return
+    }
+    if (context > 0) {
+      keep.add(index)
+      context--
+    }
+  })
+  const out: string[] = [first]
+  let used = byteLength(first)
+  const push = (line: string): boolean => {
+    const shown = clampBytes(line.length > DIGEST_LINE_MAX_CHARS ? `${line.slice(0, DIGEST_LINE_MAX_CHARS)}…` : line, max)
+    const cost = byteLength(shown) + 1
+    if (used + cost > max) return false
+    out.push(shown)
+    used += cost
+    return true
+  }
+  const shown = new Set<number>()
+  for (const index of [...keep].sort((a, b) => a - b)) {
+    if (!push(lines[index] as string)) break
+    shown.add(index)
+  }
+  // The cleaned tail (where runners print their summary), newest last, in whatever room is left.
+  const tail: string[] = []
+  let room = max - used - byteLength('\n--- tail ---')
+  for (let index = lines.length - 1; index >= 0 && room > 0; index--) {
+    if (shown.has(index)) continue
+    const line = lines[index] as string
+    if (line.trim() === '') continue
+    const cut = clampBytes(line.length > DIGEST_LINE_MAX_CHARS ? `${line.slice(0, DIGEST_LINE_MAX_CHARS)}…` : line, max)
+    const cost = byteLength(cut) + 1
+    if (cost > room) break
+    tail.unshift(cut)
+    room -= cost
+  }
+  if (tail.length > 0 && push('--- tail ---')) for (const line of tail) if (!push(line)) break
+  return out.join('\n')
+}
+
+/** What a worker's run_verify answers: the pass receipt on exit 0, the failure digest otherwise. Raw output stays in the log. */
+export function compactVerifyOutput(input: { exitCode: number; durationMs: number; timedOut?: boolean; raw: string; logPath: string }): string {
+  const cleaned = stripVerifyNoise(input.raw)
+  if (input.exitCode === 0 && input.timedOut !== true) {
+    const summary = extractRunnerSummary(cleaned)
+    return verifyPassReceipt({ durationMs: input.durationMs, logPath: input.logPath, ...(summary === undefined ? {} : { summary }) })
+  }
+  return verifyFailureDigest({ exitCode: input.exitCode, durationMs: input.durationMs, ...(input.timedOut === undefined ? {} : { timedOut: input.timedOut }), cleaned, logPath: input.logPath })
+}
+
+/** `<repo>/.swarm/logs/x.log` -> `.swarm/logs/x.log`; anything else unchanged. */
+export function swarmRelativeLogPath(logPath: string): string {
+  return displayLogPath(logPath, dirname(logPath))
 }
 
 function killGroup(pid: number, signal: NodeJS.Signals): boolean {
@@ -152,7 +391,7 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   const child = spawn('/bin/sh', ['-c', options.cmd], {
     cwd,
     detached: true,
-    env: buildRunnerEnv(options.env ?? process.env),
+    env: withPathPrefix(buildRunnerEnv(options.env ?? process.env), options.prependPath ?? []),
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const pid = child.pid

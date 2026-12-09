@@ -14,9 +14,11 @@ types/index.d.ts       the plugin's public type contract (run data, telemetry, e
 supervisor/            Node 24 supervisor, bundled to dist/*.mjs:
                        measure-task, plan-waves, SpawnGate, SwarmEngine, worktree manager,
                        circuit breaker, SDK transport, scout, telemetry, eval promotion,
-                       multi-repo harvest, the $0 review gate, e2e smoke
+                       anti-slack checks, repo lessons, multi-repo harvest, the $0 review
+                       gate, e2e smoke
 skills/                intent-triage (Main Chat), task-budgeting + board-orchestration
-                       (orchestrator only: not user- or model-invocable from Main Chat)
+                       (orchestrator only: not user- or model-invocable from Main Chat),
+                       engineering-craft (hidden: preloaded into coder and reviewer prompts)
 agents/orchestrator.md the Opus orchestrator
 tests/                 claude plugin test suites only ('claude-code/testing')
 spec/                  vitest specs for the supervisor and shared code
@@ -33,6 +35,18 @@ A run, end to end:
 3. **Plan:** the orchestrator measures each candidate task with `measure-task` (signed `ADMIT` receipt, or `MUST_SPLIT`), and `plan-waves` packs the admitted tasks into waves of 3 or fewer with 100% `OC-*`/`PR-*` coverage.
 4. **Waves:** each wave refreshes its receipts at the staging head. Every worker spawns through the `SpawnGate` (HMAC receipt, policy hash, staging commit, manifest, pinned model and tools) into its own `.swarm/wt/<worker_id>`. A mechanical gate runs `verify_cmd` and commits only the edit targets, then proofs run in `.swarm/wt/_staging`. A fresh Opus reviewer checks the outcome matrix, and if it fails, silent fix cycles run (no Main Chat wake-up) before the wave merges into `swarm/<mission_id>`.
 5. **Finish:** an optional `merge_cmd` runs on your branch. Exactly one `DONE`, `BLOCKED` or `NEEDS_USER` event wakes Main Chat.
+
+## Production craft (v0.1.12)
+
+- **Engineering craft.** The hidden `engineering-craft` skill (never visible to Main Chat) is appended to the cached system prompt of Sonnet coders, fixers and the Opus reviewer: deep modules, tests only at the task's `test_seam`, red-green slices, no filler. Task packets may carry `task_mode` (`feature`, `bugfix`, `refactor`, `wiring`) and a one-line `test_seam`.
+- **Dual-axis review.** The reviewer returns `spec_verdict` and `standards_verdict`; a wave passes only when both, and every mechanical `OC-*`/`INV-*`/`PR-*` check, pass. Standards fixes cite `STD-<n>`.
+- **Anti-slacking gates ($0).** `UNVERIFIED_FINAL_EDIT` (an edit after the last passing verify), `VACUOUS_VERIFY_NO_TESTS` (a test runner that ran nothing) and `UNFINISHED_STUB_MARKER` (`TODO:` / `FIXME:` / stubs in added lines, unless the anchor or the mission constraints allow placeholders) stop a task before it merges.
+- **`run_verify` compaction.** The raw output goes to `.swarm/logs/verify-<agent>-<seq>.log` (`0600`). The worker sees a one-line pass receipt of at most 160 bytes (`EXIT 0 (812ms) | Tests 12 passed (12) | raw_log: .swarm/logs/verify-w1-T1-1.log`) or a failure digest of at most 1,000 bytes (hard cap 2,000): exit line, diagnostics first, then the cleaned tail. ANSI codes, spinners and progress bars are stripped, and framework stack frames fold into one line.
+- **Duplicate-read guard.** Re-reading lines already read in the same session, with no edit in between, returns `ALREADY_IN_CONTEXT: <path>:<start>-<end> ...` instead of the bytes again (`read_slice` and `read_staging_slice`).
+- **Effort routing.** The SDK `effort` is `low` for the scout and Haiku, `high` for Sonnet coders and fixers, `medium` for the Opus orchestrator and `high` for the Opus reviewer. `budget-policy.json` is unchanged, so its hash and existing receipts stay valid.
+- **Repo lessons.** Anti-slack stops, verify failures, `NEED_CONTEXT` escalations and failed review axes become lessons in `.swarm/lessons.jsonl` (`0600`, deduplicated by signature, scrubbed, rules of at most 140 characters). `/swarm-reset` keeps the file. Once per wave the best 6 lessons for the wave's file extensions become a `<REPO_LESSONS>` block (at most 700 bytes), placed right after the mission and outcome anchor in the orchestrator, Sonnet worker and fixer, and reviewer prompts. The Sonnet header budget includes the full block, so `measure-task` never underestimates.
+- **Polyglot import calibration.** `measure-task` flags unlisted imports through `tsconfig.json` / `jsconfig.json` aliases (JSONC, one local `extends`, `baseUrl`, `paths`), `composer.json` PSR-4 (`use`, grouped `use`) and `go.mod` packages, plus relative TS/JS/Python imports. Repos without these configs are left alone.
+- **Worktree toolchain.** Worktrees symlink an untracked `node_modules` / `vendor` from the repo root (excluded as `/node_modules`, `/vendor` in `info/exclude`; unlinked before teardown), and verify commands find `node_modules/.bin` and `vendor/bin` first on `PATH`. Workers can never edit inside a dependency tree.
 
 ## Requirements
 
@@ -144,11 +158,11 @@ From `skills/task-budgeting/config/budget-policy.json`. `maxInitial` is the most
 |---|---|---|---|---|---|
 | Scout | claude-haiku-5-5 / low | n/a | n/a | 40,000 | 2 |
 | Haiku worker (read-only) | claude-haiku-5-5 / low | 59,808 | 80,000 | 95,000 | 4 |
-| Sonnet worker | claude-sonnet-5-5 / medium | 46,848 | 120,000 | 150,000 | 8 |
+| Sonnet worker | claude-sonnet-5-5 / high | 46,848 | 120,000 | 150,000 | 8 |
 | Opus orchestrator | claude-opus-5-5 / medium | n/a | 120,000 | 150,000 | n/a |
 | Opus reviewer | claude-opus-5-5 / high | n/a | 120,000 | 150,000 | 2 review cycles |
 
-A Haiku task is admitted only if its worst case (`measured_initial + dynamicReserve`) is 80,000 tokens or less.
+A Haiku task is admitted only if its worst case (`measured_initial + dynamicReserve`) is 80,000 tokens or less. The effort column is the SDK `effort` each role runs at; the policy's `thinking` field for Sonnet stays `medium` (the spawn gate checks it separately), so the policy hash is unchanged.
 
 ## $0 telemetry calibration
 
@@ -171,10 +185,11 @@ npm run telemetry:harvest -- --repo <repo-or-.swarm-backup> --scan-root <dir> [-
   [--out-dir .eval-staging] [--min-samples 5] [--ignore-candidate <cand_id>] [--dry-run] [--json] [--strict]
 ```
 
-The harvester finds `.swarm/telemetry/outcomes.jsonl` in repos, and `telemetry/outcomes.jsonl` in `.swarm` backups, under each `--scan-root`. The walk is bounded by depth. It never follows symlinks, skips `.git`, `node_modules`, `.swarm`, `dist`, `build`, `coverage`, `vendor`, `.next`, `target` and `.eval-staging`, and counts unreadable directories and malformed lines instead of failing. Each source is staged only as `repo_<sha256(realpath)[:10]>`, and commit ids are hashed. Every staged string is scrubbed, then checked again by a leak verifier. A record that still holds a secret prefix, a host path (`/home/`, `/Users/`, `/tmp/`, `C:\Users\`), an email or the local username is quarantined, and `--strict` then exits 1. It writes, with `0700` directories and `0600` files:
+The harvester finds `.swarm/telemetry/outcomes.jsonl` and `.swarm/lessons.jsonl` in repos, and `telemetry/outcomes.jsonl` and `lessons.jsonl` in `.swarm` backups, under each `--scan-root`. The walk is bounded by depth. It never follows symlinks, skips `.git`, `node_modules`, `.swarm`, `dist`, `build`, `coverage`, `vendor`, `.next`, `target` and `.eval-staging`, and counts unreadable directories and malformed lines instead of failing. Each source is staged only as `repo_<sha256(realpath)[:10]>`, and commit ids are hashed. Every staged string is scrubbed, then checked again by a leak verifier. A record that still holds a secret prefix, a host path (`/home/`, `/Users/`, `/tmp/`, `C:\Users\`), an email or the local username is quarantined, and `--strict` then exits 1. It writes, with `0700` directories and `0600` files:
 
 - `.eval-staging/manifest.json`: anonymous repo stats, harvested outcome ids, and each candidate's status (`pending_review`, `promoted` or `ignored`);
 - `.eval-staging/corpus/outcomes.merged.jsonl`: deduplicated across repos, so the same attempt in a repo and its backup is stored once;
+- `.eval-staging/corpus/lessons.merged.jsonl`: repo lessons merged by signature (occurrences summed once per source lesson, `repo_tags`, no mission ids);
 - `.eval-staging/candidates/<skill>.candidates.json`: `skill-creator` suites, deduplicated against the committed `skills/<skill>/evals/evals.json` and against everything already staged or ignored (`--ignore-candidate` makes a dismissal stick);
 - `.eval-staging/calibration/calibration-report.{json,md}`: cross-repo groups, turn-1 estimator accuracy, Warm Reuse % and Net Cache % per tier, and read-only `budget-policy.json` diff proposals.
 
@@ -192,3 +207,7 @@ A second harvest of the same sources adds nothing. `.eval-staging/` is gitignore
 ## Skill evals
 
 `skills/*/evals/evals.json` follows the format Claude Code's local `skill-creator` reads. Each case has `id`, `name`, `prompt`, `expected_output` and `files`. `assertions` is a list of concrete, objective text statements, and each one becomes a grader. Structured deterministic checks live in `machine_checks: { id, type, target, expected }[]`. `validateEvalSuite` in `shared/schemas.ts` enforces this shape.
+
+## License and attribution
+
+The deep-module, test-seam, red-green and dual-axis review ideas in `skills/engineering-craft/` draw on [`mattpocock/skills`](https://github.com/mattpocock/skills) by Matt Pocock, used under the MIT License.

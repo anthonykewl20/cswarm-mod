@@ -15,8 +15,10 @@ import { z } from 'zod'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { deriveCapStatus } from '../shared/context-zone'
-import { TASK_TITLE_MAX_CHARS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
+import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket } from '../shared/schemas'
+import { EditVerifyTracker, detectVacuousVerify, readLogForScan } from './anti-slack'
+import type { EditVerifyLedger } from './anti-slack'
 import {
   CircuitBreaker,
   HARD_CAP_ABORT_REASON,
@@ -27,7 +29,7 @@ import {
   truncateDeterministic,
 } from './circuit-breaker'
 import type { BreakerSnapshot, StepUsage, ToolKind } from './circuit-breaker'
-import { runDeterministicCommand } from './deterministic-runner'
+import { compactVerifyOutput, runDeterministicCommand, swarmRelativeLogPath, toolchainBinDirs } from './deterministic-runner'
 import { decodeText, sliceLines } from './measure-task'
 import type { AgentRole, BuiltPrompt } from './prompts'
 import { ROLE_TIER } from './prompts'
@@ -110,7 +112,8 @@ export type ProgressPatch = {
   peak_step_context_tokens?: number
 }
 
-export type VerifyRecord = { cmd: string; exitCode: number; passed: boolean; excerpt: string; logPath: string; fingerprint: string }
+/** `passed` is exit 0 with real tests: a vacuous test run (`vacuous`) exits 0 yet never passes. */
+export type VerifyRecord = { cmd: string; exitCode: number; passed: boolean; excerpt: string; logPath: string; fingerprint: string; vacuous?: boolean }
 
 /** In-process planning hooks the orchestrator's measure_task / plan_waves call (no shell, no skill dir). */
 export type OrchestratorTools = {
@@ -157,6 +160,8 @@ export type AgentTransportResult = {
   breaker?: BreakerSnapshot
   /** Workers: every run_verify, in order. */
   verifyRuns?: VerifyRecord[]
+  /** Workers: where the last edit and the last passing verify fall in the run's call order. */
+  editVerify?: EditVerifyLedger
   missingFiles?: string[]
   /** Orchestrator: candidates measured ADMIT during this run, with their receipt_hash. */
   admitted?: Record<string, unknown>[]
@@ -342,6 +347,15 @@ function reservedPath(path: string): boolean {
   return segments[0] === '.swarm' || segments.includes('.git')
 }
 
+/** Dependency trees (`node_modules/`, `vendor/`): often a symlink into the primary checkout, never a worker's to edit. */
+export const DEPENDENCY_DIRS: readonly string[] = ['node_modules', 'vendor']
+
+/** Is a repo path inside a dependency tree at any depth (`node_modules/x`, `packages/a/node_modules/y`, `vendor/z`)? */
+export function isDependencyPath(path: string): boolean {
+  const segments = path.replace(/\\/g, '/').replace(/^\.\//, '').split('/')
+  return segments.slice(0, -1).some(segment => DEPENDENCY_DIRS.includes(segment)) || DEPENDENCY_DIRS.includes(segments[segments.length - 1] ?? '')
+}
+
 function realInside(root: string, abs: string): boolean {
   const rel = relative(root, abs)
   return rel === '' || !(rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith(sep))
@@ -372,6 +386,7 @@ function resolveForWrite(cwd: string, raw: unknown, editTargets: readonly string
   if (!parsed.ok) throw new CswarmError('PATH_REFUSED', `path ${JSON.stringify(raw)}: ${parsed.error}`)
   const path = parsed.filePath
   if (reservedPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside .swarm/ or .git/`)
+  if (isDependencyPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside a dependency tree (node_modules/ or vendor/); dependencies are never edited`)
   if (!editTargets.includes(path)) throw new CswarmError('UNAUTHORIZED_EDIT', `${path} is not one of this task's edit_targets (${editTargets.join(', ') || 'none'})`)
   const root = realpathSync(cwd)
   const abs = join(root, ...path.split('/'))
@@ -392,6 +407,7 @@ function resolveForWrite(cwd: string, raw: unknown, editTargets: readonly string
   }
   if (!realInside(root, real)) throw new CswarmError('PATH_REFUSED', `${path} resolves outside the worktree`)
   if (reservedPath(relative(root, real).split(sep).join('/'))) throw new CswarmError('PATH_REFUSED', `${path} resolves into .swarm/ or .git/`)
+  if (realDependencyPath(root, path)) throw new CswarmError('PATH_REFUSED', `${path} resolves into a dependency tree (node_modules/ or vendor/); dependencies are never edited`)
   return { spec: path, path, abs }
 }
 
@@ -413,6 +429,64 @@ export function isPreInjected(preInjected: readonly string[], path: string, star
     if (start !== undefined && end !== undefined && start >= parsed.startLine && end <= parsed.endLine) return true
   }
   return false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Duplicate-read guard
+
+/** A whole-file read covers every line. */
+export const WHOLE_FILE: Readonly<{ start: number; end: number }> = { start: 1, end: Number.MAX_SAFE_INTEGER }
+
+type ReadRecord = { mutationEpoch: number; readRanges: { start: number; end: number }[] }
+
+/**
+ * What one agent session has already read, per canonical repo path, since that path last changed.
+ * surgical_edit / write_target bump the path's mutation epoch and forget its ranges, so the next
+ * read returns the new bytes; until then a read the ranges already cover is answered with a
+ * one-line ALREADY_IN_CONTEXT notice instead of the same lines again.
+ */
+export class ReadLedger {
+  private readonly files = new Map<string, ReadRecord>()
+
+  /** Does a read of `path` lines start..end at the current epoch repeat what is already in context? */
+  covers(path: string, start: number, end: number): boolean {
+    const record = this.files.get(path)
+    if (record === undefined) return false
+    // The ranges are kept merged and sorted, so one range must hold the whole request.
+    return record.readRanges.some(range => range.start <= start && range.end >= end)
+  }
+
+  noteRead(path: string, start: number, end: number): void {
+    const record = this.files.get(path) ?? { mutationEpoch: 0, readRanges: [] }
+    const ranges = [...record.readRanges, { start, end }].sort((a, b) => a.start - b.start || a.end - b.end)
+    const merged: { start: number; end: number }[] = []
+    for (const range of ranges) {
+      const last = merged[merged.length - 1]
+      // Adjacent ranges join: lines 1-10 then 11-20 cover 1-20.
+      if (last !== undefined && range.start <= (last.end === Number.MAX_SAFE_INTEGER ? last.end : last.end + 1)) last.end = Math.max(last.end, range.end)
+      else merged.push({ ...range })
+    }
+    this.files.set(path, { mutationEpoch: record.mutationEpoch, readRanges: merged })
+  }
+
+  noteMutation(path: string): void {
+    const record = this.files.get(path)
+    this.files.set(path, { mutationEpoch: (record?.mutationEpoch ?? 0) + 1, readRanges: [] })
+  }
+
+  snapshot(path: string): ReadRecord | undefined {
+    const record = this.files.get(path)
+    return record === undefined ? undefined : { mutationEpoch: record.mutationEpoch, readRanges: record.readRanges.map(range => ({ ...range })) }
+  }
+}
+
+/** The exact refusal for a covered re-read; an open-ended range is shown up to the file's last line. */
+export function alreadyInContextNotice(path: string, start: number, end: number): string {
+  return `ALREADY_IN_CONTEXT: ${path}:${start}-${end} is unchanged since your earlier read in this session. Use the slice already in context.`
+}
+
+function lineCountOf(content: string): number {
+  return Math.max(1, content === '' ? 1 : content.split('\n').length - (content.endsWith('\n') ? 1 : 0))
 }
 
 /** Tracked and new (not ignored) files of the worktree, `.swarm/` and `.git/` excluded. */
@@ -447,6 +521,8 @@ type Session = {
   breaker: CircuitBreaker
   abortController: AbortController
   verifyRuns: VerifyRecord[]
+  editVerify: EditVerifyTracker
+  reads: ReadLedger
   admitted: Map<string, Record<string, unknown>>
   planned: boolean
 }
@@ -490,6 +566,19 @@ function readFileText(abs: string, path: string): string {
 }
 
 function sliceFor(session: Session, resolved: Resolved, start: number | undefined, end: number | undefined): string {
+  const asked = start === undefined && end === undefined ? WHOLE_FILE : { start: start ?? 1, end: end ?? Number.MAX_SAFE_INTEGER }
+  if (asked.end >= asked.start && session.reads.covers(resolved.path, asked.start, asked.end)) {
+    progress(session, { current_action: `already read ${resolved.path}`, current_file: resolved.path })
+    let shownEnd = asked.end
+    if (shownEnd === Number.MAX_SAFE_INTEGER) {
+      try {
+        shownEnd = Math.max(asked.start, lineCountOf(readFileText(resolved.abs, resolved.path)))
+      } catch {
+        shownEnd = asked.start
+      }
+    }
+    return alreadyInContextNotice(resolved.path, asked.start, shownEnd)
+  }
   const content = readFileText(resolved.abs, resolved.path)
   let body = content
   let lines: { start: number; end: number } | undefined
@@ -501,7 +590,7 @@ function sliceFor(session: Session, resolved: Resolved, start: number | undefine
     body = slice.content
     lines = { start: from, end: slice.endLine }
   }
-  const range = lines ?? { start: 1, end: Math.max(1, content === '' ? 1 : content.split('\n').length - (content.endsWith('\n') ? 1 : 0)) }
+  const range = lines ?? { start: 1, end: lineCountOf(content) }
   const free = session.request.preInjected !== undefined && isPreInjected(session.request.preInjected, resolved.path, range.start, range.end)
   if (!free) {
     const spec = lines === undefined ? resolved.path : `${resolved.path}:${lines.start}-${lines.end}`
@@ -509,6 +598,7 @@ function sliceFor(session: Session, resolved: Resolved, start: number | undefine
     if (!meter.allow) throw new CswarmError(meter.code, meter.reason)
   }
   progress(session, { current_action: `reading ${resolved.path}`, current_file: resolved.path })
+  session.reads.noteRead(resolved.path, asked.start, asked.end)
   return `${fileHeader(resolved.path, 'read', lines)}${body}${fileFooter(body)}`
 }
 
@@ -581,6 +671,8 @@ function surgicalEdit(session: Session, args: { path: string; old_text: string; 
   const next = args.replace_all === true ? content.split(args.old_text).join(args.new_text) : content.replace(args.old_text, () => args.new_text)
   progress(session, { current_action: `editing ${target.path}`, current_file: target.path })
   writeFileSync(target.abs, next)
+  session.editVerify.noteMutation()
+  session.reads.noteMutation(target.path)
   return `ok: replaced ${args.replace_all === true ? occurrences : 1} occurrence(s) in ${target.path}`
 }
 
@@ -589,6 +681,8 @@ function writeTarget(session: Session, args: { path: string; content: string }):
   progress(session, { current_action: `editing ${target.path}`, current_file: target.path })
   mkdirSync(dirname(target.abs), { recursive: true })
   writeFileSync(target.abs, args.content)
+  session.editVerify.noteMutation()
+  session.reads.noteMutation(target.path)
   return `ok: wrote ${Buffer.byteLength(args.content, 'utf8')} bytes to ${target.path}`
 }
 
@@ -598,10 +692,30 @@ async function runVerify(session: Session): Promise<string> {
   progress(session, { current_action: `verifying: ${task.verify_cmd}` })
   const fingerprint = editTargetsFingerprint(session.request.cwd, task.edit_targets)
   const seq = session.verifyRuns.length + 1
-  const logPath = join(session.request.repoRoot, '.swarm', 'logs', `${session.request.agentRunId}-verify-${seq}.log`)
-  const run = await runDeterministicCommand({ cmd: task.verify_cmd, cwd: session.request.cwd, logPath, signal: session.abortController.signal })
-  session.verifyRuns.push({ cmd: task.verify_cmd, exitCode: run.exitCode, passed: run.exitCode === 0, excerpt: run.excerpt, logPath, fingerprint })
-  return `exit_code: ${run.exitCode}${run.timedOut ? ' (timed out)' : ''}\n${run.excerpt}`
+  const logPath = verifyLogPath(session.request.repoRoot, session.request.agentRunId, seq)
+  const run = await runDeterministicCommand({
+    cmd: task.verify_cmd,
+    cwd: session.request.cwd,
+    logPath,
+    signal: session.abortController.signal,
+    prependPath: toolchainBinDirs(session.request.cwd, session.request.repoRoot),
+  })
+  // The raw log holds every byte (0600). The anti-slack check reads it, never the compacted answer.
+  const raw = readLogForScan(logPath)
+  const vacuous = run.exitCode === 0 ? detectVacuousVerify({ cmd: task.verify_cmd, output: raw, taskMode: taskModeOf(task) }) : { vacuous: false as const }
+  const passed = run.exitCode === 0 && !vacuous.vacuous
+  session.verifyRuns.push({ cmd: task.verify_cmd, exitCode: run.exitCode, passed, excerpt: run.excerpt, logPath, fingerprint, ...(vacuous.vacuous ? { vacuous: true } : {}) })
+  session.editVerify.noteVerify(passed)
+  const answer = compactVerifyOutput({ exitCode: run.exitCode, durationMs: run.durationMs, timedOut: run.timedOut, raw, logPath: swarmRelativeLogPath(logPath) })
+  const note = vacuous.vacuous
+    ? `\nVACUOUS_VERIFY_NO_TESTS: the command exited 0 but ran no test ("${vacuous.marker}"); this run does not count as passing. Add the test at the task's test_seam so verify_cmd runs it.`
+    : ''
+  return `${answer}${note}`
+}
+
+/** `<repo>/.swarm/logs/verify-<agent_run_id>-<seq>.log`: the raw, uncompacted output of one run_verify. */
+export function verifyLogPath(repoRoot: string, agentRunId: string, seq: number): string {
+  return join(repoRoot, '.swarm', 'logs', `verify-${agentRunId}-${seq}.log`)
 }
 
 function summarizeMeasurement(result: unknown): string {
@@ -673,6 +787,8 @@ const candidateShape = {
   pickup_branch: z.string().optional(),
   pickup_pr: z.string().optional(),
   receipt_hash: z.string().describe("The receipt_hash measure_task answered ADMIT with, unchanged.").optional(),
+  task_mode: z.enum(TASK_MODES as [string, ...string[]]).describe('How the worker proves it: feature (default), bugfix, refactor or wiring.').optional(),
+  test_seam: z.string().max(TEST_SEAM_MAX_CHARS).describe('The public interface the tests cross: API, CLI, endpoint or package boundary.').optional(),
 }
 const candidateArg = z.object(candidateShape).loose()
 
@@ -701,7 +817,7 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
     write_target: () =>
       defineTool('write_target', 'Create or overwrite an edit target with the given content.', { path: pathArg, content: z.string().describe('The whole new file content.') }, async (args: { path: string; content: string }) => guarded(session, 'write_target', () => writeTarget(session, args))),
     run_verify: () =>
-      defineTool('run_verify', "Run the task's verify command in the worktree; returns the exit code and a bounded excerpt of the output.", {}, async () => guarded(session, 'run_verify', () => runVerify(session))),
+      defineTool('run_verify', "Run the task's verify command in the worktree; returns a one-line pass receipt, or the exit code and a compact failure digest (full output in raw_log).", {}, async () => guarded(session, 'run_verify', () => runVerify(session))),
     measure_task: () =>
       defineTool('measure_task', "Measure a candidate task's exact turn-1 context at the staging head: ADMIT with receipt_hash, or MUST_SPLIT with over_by and the largest pieces.", { candidate: candidateArg.describe('One candidate task.') }, async (args: { candidate: Record<string, unknown> }) => guarded(session, 'measure_task', () => measure(session, args.candidate))),
     plan_waves: () =>
@@ -736,12 +852,54 @@ export function checkAgentToolName(registered: readonly string[], toolName: stri
  * callback would never be asked about them (CLAUDE_SDK_CAN_USE_TOOL_SHADOWED). The hook sees
  * every call and denies anything but this run's own `mcp__cswarm-tools__*` tools.
  */
-export function preToolUseHook(registered: readonly string[]): HookCallback {
+export function preToolUseHook(registered: readonly string[], cwd?: string): HookCallback {
   return async input => {
     if (input.hook_event_name !== 'PreToolUse') return {}
     const decision = checkAgentToolName(registered, input.tool_name)
-    if (decision.allow) return {}
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: decision.reason } }
+    const deny = (reason: string) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason } })
+    if (!decision.allow) return deny(decision.reason)
+    const write = checkDependencyWrite(input.tool_name, (input as { tool_input?: unknown }).tool_input, cwd)
+    return write.allow ? {} : deny(write.reason)
+  }
+}
+
+/**
+ * surgical_edit / write_target on a path inside node_modules/ or vendor/ is refused before the
+ * tool runs: by its spelling, and (given the worktree) by its realpath, so `lib/link/x.js` where
+ * `lib/link` points into a dependency tree is refused too.
+ */
+export function checkDependencyWrite(toolName: string, toolInput: unknown, cwd?: string): { allow: true } | { allow: false; reason: string } {
+  if (toolName !== `${CSWARM_TOOL_NAME_PREFIX}surgical_edit` && toolName !== `${CSWARM_TOOL_NAME_PREFIX}write_target`) return { allow: true }
+  const raw = typeof toolInput === 'object' && toolInput !== null ? (toolInput as { path?: unknown }).path : undefined
+  if (typeof raw !== 'string') return { allow: true }
+  const path = raw.trim()
+  const refuse = { allow: false as const, reason: `${path} is inside a dependency tree (node_modules/ or vendor/); dependencies are never edited` }
+  if (isDependencyPath(path)) return refuse
+  if (cwd !== undefined && realDependencyPath(cwd, path)) return refuse
+  return { allow: true }
+}
+
+/** Does `path` (repo-relative to `cwd`) resolve, through its nearest existing ancestor, into a dependency tree? */
+export function realDependencyPath(cwd: string, path: string): boolean {
+  try {
+    const root = realpathSync(cwd)
+    let probe = join(root, ...path.replace(/^\.\//, '').split('/'))
+    while (probe !== root && !exists(probe)) probe = dirname(probe)
+    const real = realpathSync(probe)
+    const rel = relative(root, real).split(sep).join('/')
+    if (rel !== '' && !rel.startsWith('..') && isDependencyPath(`${rel}/x`)) return true
+    for (const dir of DEPENDENCY_DIRS) {
+      let target: string
+      try {
+        target = realpathSync(join(root, dir))
+      } catch {
+        continue
+      }
+      if (real === target || real.startsWith(target + sep)) return true
+    }
+    return false
+  } catch {
+    return false
   }
 }
 
@@ -771,7 +929,7 @@ export class SdkAgentTransport implements AgentTransport {
     if (ROLE_TIER[request.role] !== request.prompt.tier) throw new CswarmError('USAGE', `role ${request.role} runs at tier ${ROLE_TIER[request.role]}, not ${request.prompt.tier}`)
     const breaker = new CircuitBreaker({ policy, tier: request.prompt.tier, agentRunId: request.agentRunId, repoRoot: request.repoRoot, abortController })
     const maxTurns = request.maxTurns ?? breaker.limits.maxTurns
-    const session: Session = { request, breaker, abortController, verifyRuns: [], admitted: new Map(), planned: false }
+    const session: Session = { request, breaker, abortController, verifyRuns: [], editVerify: new EditVerifyTracker(), reads: new ReadLedger(), admitted: new Map(), planned: false }
     const tools = buildSessionTools(session)
     const registered = tools.map(tool => tool.name)
     const factory: McpServerFactory =
@@ -795,7 +953,7 @@ export class SdkAgentTransport implements AgentTransport {
       allowedTools: registered.map(name => CSWARM_TOOL_NAME_PREFIX + name),
       disallowedTools: [...DISALLOWED_BUILTIN_TOOLS],
       mcpServers: { [CSWARM_MCP_SERVER]: server },
-      hooks: { PreToolUse: [{ hooks: [preToolUseHook(registered)] }] },
+      hooks: { PreToolUse: [{ hooks: [preToolUseHook(registered, request.cwd)] }] },
     }
 
     const meter = new UsageMeter()
@@ -940,7 +1098,7 @@ export class SdkAgentTransport implements AgentTransport {
       ...(packet === undefined ? {} : { packet }),
       ledgerEntry,
       breaker: snapshot,
-      ...(request.role === 'sonnet_coder' ? { verifyRuns: session.verifyRuns } : {}),
+      ...(request.role === 'sonnet_coder' ? { verifyRuns: session.verifyRuns, editVerify: session.editVerify.ledger() } : {}),
       ...(snapshot.missing_files.length > 0 ? { missingFiles: snapshot.missing_files } : {}),
       ...(request.role === 'opus_orchestrator' ? { admitted: [...session.admitted.values()], planned: session.planned } : {}),
       ...(failure === undefined ? {} : { error: failure }),

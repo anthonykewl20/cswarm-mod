@@ -303,7 +303,7 @@ describe('harvest-telemetry: staging, idempotence, ignore, quarantine', () => {
     expect(first.candidates).toMatchObject({ new: 2, pending_total: 2 })
     expect(first.quarantined_leak_count).toBe(0)
     expect(first.calibration.findings).toEqual(['FALLBACK_UNDERESTIMATING pessimistic_fallback|.py'])
-    expect([...first.written].sort()).toEqual(['calibration/calibration-report.json', 'calibration/calibration-report.md', 'candidates/board-orchestration.candidates.json', 'corpus/outcomes.merged.jsonl', 'manifest.json'])
+    expect([...first.written].sort()).toEqual(['calibration/calibration-report.json', 'calibration/calibration-report.md', 'candidates/board-orchestration.candidates.json', 'corpus/lessons.merged.jsonl', 'corpus/outcomes.merged.jsonl', 'manifest.json'])
 
     const files = stagedFiles(out)
     for (const item of files) {

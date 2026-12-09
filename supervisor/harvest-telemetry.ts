@@ -1,6 +1,7 @@
-// The $0 multi-repo telemetry and eval harvester: finds cswarm telemetry in several repos (or
-// `.swarm` backups), anonymizes and double-scrubs it, and stages a merged corpus, eval candidates
-// and a cross-repo calibration report under `.eval-staging/` (0700 dirs, 0600 files). It never
+// The $0 multi-repo telemetry and eval harvester: finds cswarm telemetry and repo lessons in several
+// repos (or `.swarm` backups), anonymizes and double-scrubs them, and stages merged outcome and
+// lesson corpora, eval candidates and a cross-repo calibration report under `.eval-staging/` (0700
+// dirs, 0600 files). It never
 // calls a model, never touches the network, and never edits a skill, a policy or a committed eval.
 //
 //   harvest-telemetry [--repo <path>]... [--scan-root <dir>]... [--max-depth 3] [--out-dir <path>]
@@ -20,6 +21,8 @@ import { analyzeRows, loadPolicyFile, renderEstimatorMarkdown } from './analyze-
 import type { EstimatorReport, GroupMetrics, Proposal } from './analyze-telemetry'
 import { TARGET_SKILLS, collectPromotions, suitesOf } from './promote-failure-to-eval'
 import type { Promotion, TargetSkill } from './promote-failure-to-eval'
+import { isLessonRecord, lessonIdOf, oneLineRule, parseLessons } from './lessons-store'
+import type { LessonRecord } from './lessons-store'
 import { findLeaksDeep, scrubContextFor, scrubDeep } from './scrub'
 import { CswarmError, PLUGIN_ROOT, POLICY_PATH, errnoOf, errorJson, isEntryPoint, messageOf, sha256Hex, writeFileAtomic } from './support'
 import { readTelemetryOutcomes } from './telemetry'
@@ -61,7 +64,10 @@ export type HarvestSource = {
   root: string
   /** The directory that plays `.swarm`: `<root>/.swarm`, or the backup itself. */
   swarmDir: string
-  telemetryPath: string
+  /** `<swarmDir>/telemetry/outcomes.jsonl`, when it exists. */
+  telemetryPath?: string
+  /** `<swarmDir>/lessons.jsonl`, when it exists. */
+  lessonsPath?: string
   repo_tag: string
 }
 
@@ -79,7 +85,26 @@ function isFile(path: string): boolean {
   }
 }
 
-/** The telemetry source at `dir`, if any: a repo with `.swarm/telemetry/outcomes.jsonl`, or a `.swarm` backup. */
+function isDir(path: string): boolean {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/** The telemetry and lessons files of a directory that plays `.swarm` (either may be absent). */
+function swarmFilesOf(swarmDir: string): Pick<HarvestSource, 'telemetryPath' | 'lessonsPath'> {
+  const telemetry = join(swarmDir, 'telemetry', 'outcomes.jsonl')
+  const lessons = join(swarmDir, 'lessons.jsonl')
+  return { ...(isFile(telemetry) ? { telemetryPath: telemetry } : {}), ...(isFile(lessons) ? { lessonsPath: lessons } : {}) }
+}
+
+/**
+ * The source at `dir`, if any: a repo whose `.swarm/` holds `telemetry/outcomes.jsonl` or
+ * `lessons.jsonl`, or a `.swarm` backup holding either. A bare `lessons.jsonl` only marks a backup
+ * next to another `.swarm` marker (`telemetry/`, `receipt.key`, `archive/`, `board.json`).
+ */
 export function sourceAt(dir: string): HarvestSource | undefined {
   let root: string
   try {
@@ -87,10 +112,11 @@ export function sourceAt(dir: string): HarvestSource | undefined {
   } catch {
     return undefined
   }
-  const repoTelemetry = join(root, '.swarm', 'telemetry', 'outcomes.jsonl')
-  if (isFile(repoTelemetry)) return { kind: 'repo', root, swarmDir: join(root, '.swarm'), telemetryPath: repoTelemetry, repo_tag: repoTagOf(root) }
-  const backupTelemetry = join(root, 'telemetry', 'outcomes.jsonl')
-  if (isFile(backupTelemetry)) return { kind: 'backup', root, swarmDir: root, telemetryPath: backupTelemetry, repo_tag: repoTagOf(root) }
+  const repoFiles = swarmFilesOf(join(root, '.swarm'))
+  if (repoFiles.telemetryPath !== undefined || repoFiles.lessonsPath !== undefined) return { kind: 'repo', root, swarmDir: join(root, '.swarm'), ...repoFiles, repo_tag: repoTagOf(root) }
+  const backupFiles = swarmFilesOf(root)
+  const looksLikeSwarm = isDir(join(root, 'telemetry')) || isFile(join(root, 'receipt.key')) || isDir(join(root, 'archive')) || isFile(join(root, 'board.json'))
+  if (backupFiles.telemetryPath !== undefined || (backupFiles.lessonsPath !== undefined && looksLikeSwarm)) return { kind: 'backup', root, swarmDir: root, ...backupFiles, repo_tag: repoTagOf(root) }
   return undefined
 }
 
@@ -173,7 +199,16 @@ export type HarvestManifest = {
   repos: Record<string, RepoStats>
   outcome_ids: string[]
   candidate_status: Record<string, CandidateEntry>
+  /**
+   * Lesson occurrences already merged, per source lesson (`lk_` + sha256 of its raw signature and
+   * first_seen_at: one lesson in a repo and in its `.swarm` backup is one key). A re-run adds only
+   * the delta above the recorded count, so harvesting twice never double counts.
+   */
+  lesson_counts?: Record<string, number>
 }
+
+/** One merged, anonymized repo lesson in `corpus/lessons.merged.jsonl`. */
+export type MergedLesson = Omit<LessonRecord, 'last_mission_id'> & { repo_tags: string[] }
 
 export type CorpusLine = { outcome_id: string; repo_tag: string; outcome: TelemetryOutcome }
 
@@ -198,6 +233,50 @@ export function readManifest(outDir: string): HarvestManifest {
     throw new CswarmError('INVALID_STAGING', `manifest.json is not a schema ${MANIFEST_SCHEMA_VERSION} harvest manifest; move the staging directory aside`)
   }
   return { ...emptyManifest(), ...m, repos: m.repos ?? {}, outcome_ids: m.outcome_ids, candidate_status: m.candidate_status } as HarvestManifest
+}
+
+export function readLessonCorpus(outDir: string): Map<string, MergedLesson> {
+  let text: string
+  try {
+    text = readFileSync(join(outDir, 'corpus', 'lessons.merged.jsonl'), 'utf8')
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') return new Map()
+    throw new CswarmError('IO_ERROR', `cannot read the staged lessons corpus: ${messageOf(error)}`)
+  }
+  const out = new Map<string, MergedLesson>()
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue
+    try {
+      const parsed = JSON.parse(line) as MergedLesson
+      const { repo_tags: tags, ...rest } = parsed
+      if (Array.isArray(tags) && tags.every(tag => typeof tag === 'string') && isLessonRecord({ ...rest, last_mission_id: 'merged' })) out.set(parsed.signature, parsed)
+    } catch {
+      // A malformed staged line is rebuilt from the next source that still has it.
+    }
+  }
+  return out
+}
+
+/** A lesson as it may leave the repo: every string scrubbed, its id re-derived from the scrubbed signature, no mission id. */
+export function anonymizeLesson(lesson: LessonRecord, context: ReturnType<typeof scrubContextFor>, repoTag: string): MergedLesson {
+  const scrubbed = scrubDeep(lesson, context)
+  const signature = scrubbed.signature
+  return {
+    lesson_id: lessonIdOf(signature),
+    signature,
+    category: lesson.category,
+    trigger_code: scrubbed.trigger_code,
+    file_extensions: [...lesson.file_extensions],
+    rule: oneLineRule(scrubbed.rule),
+    occurrences: lesson.occurrences,
+    first_seen_at: lesson.first_seen_at,
+    last_seen_at: lesson.last_seen_at,
+    repo_tags: [repoTag],
+  }
+}
+
+export function lessonKeyOf(lesson: Pick<LessonRecord, 'signature' | 'first_seen_at'>): string {
+  return `lk_${sha256Hex(`${lesson.signature}|${lesson.first_seen_at}`).slice(0, 24)}`
 }
 
 export function readCorpus(outDir: string): { lines: CorpusLine[]; malformed: number } {
@@ -344,7 +423,18 @@ export function renderCalibrationMarkdown(report: CalibrationReport): string {
 // ---------------------------------------------------------------------------------------------
 // The harvest
 
-export type SourceReport = { repo_tag: string; kind: 'repo' | 'backup'; rows_read: number; malformed_lines: number; new_outcomes: number; updated_outcomes: number; duplicate_outcomes: number; unreadable: boolean }
+export type SourceReport = {
+  repo_tag: string
+  kind: 'repo' | 'backup'
+  rows_read: number
+  malformed_lines: number
+  new_outcomes: number
+  updated_outcomes: number
+  duplicate_outcomes: number
+  lessons_read: number
+  lessons_malformed: number
+  unreadable: boolean
+}
 
 export type HarvestReport = {
   ok: boolean
@@ -353,6 +443,8 @@ export type HarvestReport = {
   sources: SourceReport[]
   discovery: DiscoveryStats
   outcomes: { read: number; new: number; updated: number; duplicates: number; malformed_lines: number; invalid_after_scrub: number; corpus_total: number }
+  /** new: signatures first merged; updated: occurrences added to a merged one; duplicates: nothing new. */
+  lessons: { read: number; new: number; updated: number; duplicates: number; occurrences_added: number; malformed_lines: number; corpus_total: number }
   candidates: { new: number; duplicates: number; already_committed: number; ignored_skipped: number; pending_total: number; newly_ignored: string[]; by_skill: Partial<Record<TargetSkill, number>> }
   quarantined_leak_count: number
   quarantined_leak_kinds: string[]
@@ -382,6 +474,9 @@ export function harvest(options: HarvestOptions): HarvestReport {
   const corpus = readCorpus(outDir)
   const byId = new Map(corpus.lines.map(line => [line.outcome_id, line] as const))
   const knownIds = new Set([...manifest.outcome_ids, ...byId.keys()])
+  const mergedLessons = readLessonCorpus(outDir)
+  const lessonCounts: Record<string, number> = { ...(manifest.lesson_counts ?? {}) }
+  const lessonTally = { new: 0, updated: 0, duplicates: 0, occurrences_added: 0 }
   const { sources, stats } = discoverSources(options.repos, options.scanRoots, options.maxDepth)
 
   let quarantined = 0
@@ -391,8 +486,65 @@ export function harvest(options: HarvestOptions): HarvestReport {
   const promotions: (Promotion & { repo_tag: string })[] = []
 
   for (const source of sources) {
-    const report: SourceReport = { repo_tag: source.repo_tag, kind: source.kind, rows_read: 0, malformed_lines: 0, new_outcomes: 0, updated_outcomes: 0, duplicate_outcomes: 0, unreadable: false }
+    const report: SourceReport = {
+      repo_tag: source.repo_tag,
+      kind: source.kind,
+      rows_read: 0,
+      malformed_lines: 0,
+      new_outcomes: 0,
+      updated_outcomes: 0,
+      duplicate_outcomes: 0,
+      lessons_read: 0,
+      lessons_malformed: 0,
+      unreadable: false,
+    }
     sourceReports.push(report)
+    const context = scrubContextFor(source.root, { swarmDir: source.swarmDir, username: true, extraRoots: source.kind === 'backup' ? [dirname(source.root)] : [] })
+    const extras = { ...(context.username === undefined ? {} : { username: context.username }), literals: [source.root] }
+    if (source.lessonsPath !== undefined) {
+      let parsed: ReturnType<typeof parseLessons> | undefined
+      try {
+        parsed = parseLessons(readFileSync(source.lessonsPath, 'utf8'))
+      } catch {
+        report.unreadable = true
+      }
+      report.lessons_read = parsed?.lessons.length ?? 0
+      report.lessons_malformed = parsed?.malformed ?? 0
+      for (const lesson of parsed?.lessons ?? []) {
+        const line = anonymizeLesson(lesson, context, source.repo_tag)
+        const leaks = findLeaksDeep(line, extras)
+        if (leaks.length > 0) {
+          quarantined++
+          for (const kind of leaks) leakKinds.add(`lesson:${kind}`)
+          continue
+        }
+        const key = lessonKeyOf(lesson)
+        const before = lessonCounts[key] ?? 0
+        const delta = Math.max(0, lesson.occurrences - before)
+        lessonCounts[key] = Math.max(before, lesson.occurrences)
+        const merged = mergedLessons.get(line.signature)
+        if (merged === undefined) {
+          mergedLessons.set(line.signature, { ...line, occurrences: Math.max(1, delta) })
+          lessonTally.new++
+          lessonTally.occurrences_added += delta
+          continue
+        }
+        if (delta === 0) {
+          lessonTally.duplicates++
+          continue
+        }
+        merged.occurrences += delta
+        if (line.first_seen_at < merged.first_seen_at) merged.first_seen_at = line.first_seen_at
+        if (line.last_seen_at > merged.last_seen_at) {
+          merged.last_seen_at = line.last_seen_at
+          merged.rule = line.rule
+        }
+        if (!merged.repo_tags.includes(source.repo_tag)) merged.repo_tags = [...merged.repo_tags, source.repo_tag].sort()
+        lessonTally.updated++
+        lessonTally.occurrences_added += delta
+      }
+    }
+    if (source.telemetryPath === undefined) continue
     let read: ReturnType<typeof readTelemetryOutcomes>
     try {
       read = readTelemetryOutcomes(source.telemetryPath)
@@ -402,8 +554,6 @@ export function harvest(options: HarvestOptions): HarvestReport {
     }
     report.rows_read = read.rows.length
     report.malformed_lines = read.malformed_lines
-    const context = scrubContextFor(source.root, { swarmDir: source.swarmDir, username: true, extraRoots: source.kind === 'backup' ? [dirname(source.root)] : [] })
-    const extras = { ...(context.username === undefined ? {} : { username: context.username }), literals: [source.root] }
     for (const row of read.rows) {
       const id = outcomeIdOf(row)
       const outcome = anonymizeRow(row, context)
@@ -508,7 +658,9 @@ export function harvest(options: HarvestOptions): HarvestReport {
     repos: { ...manifest.repos },
     outcome_ids: [...knownIds].sort(),
     candidate_status: Object.fromEntries(Object.entries(status).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+    lesson_counts: Object.fromEntries(Object.entries(lessonCounts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
   }
+  const lessonLines = [...mergedLessons.values()].sort((a, b) => (a.lesson_id < b.lesson_id ? -1 : a.lesson_id > b.lesson_id ? 1 : a.signature < b.signature ? -1 : 1))
   for (const source of sourceReports) {
     const before = nextManifest.repos[source.repo_tag]
     nextManifest.repos[source.repo_tag] = {
@@ -524,6 +676,7 @@ export function harvest(options: HarvestOptions): HarvestReport {
   const files: [string, string][] = [
     ['manifest.json', `${JSON.stringify(nextManifest, null, 2)}\n`],
     [join('corpus', 'outcomes.merged.jsonl'), lines.map(line => `${canonicalJson(line)}\n`).join('')],
+    [join('corpus', 'lessons.merged.jsonl'), lessonLines.map(line => `${canonicalJson(line)}\n`).join('')],
     [join('calibration', 'calibration-report.json'), `${JSON.stringify(calibration, null, 2)}\n`],
     [join('calibration', 'calibration-report.md'), renderCalibrationMarkdown(calibration)],
     ...TARGET_SKILLS.filter(skill => suites[skill] !== undefined).map(skill => [join('candidates', `${skill}.candidates.json`), `${JSON.stringify(suites[skill], null, 2)}\n`] as [string, string]),
@@ -558,8 +711,8 @@ export function harvest(options: HarvestOptions): HarvestReport {
     }
   }
 
-  const totalMalformed = sourceReports.reduce((sum, item) => sum + item.malformed_lines, 0)
-  const sum = (key: 'rows_read' | 'new_outcomes' | 'updated_outcomes' | 'duplicate_outcomes') => sourceReports.reduce((acc, item) => acc + item[key], 0)
+  const totalMalformed = sourceReports.reduce((sum, item) => sum + item.malformed_lines + item.lessons_malformed, 0)
+  const sum = (key: 'rows_read' | 'new_outcomes' | 'updated_outcomes' | 'duplicate_outcomes' | 'lessons_read' | 'lessons_malformed') => sourceReports.reduce((acc, item) => acc + item[key], 0)
   const byPending = Object.fromEntries(TARGET_SKILLS.filter(skill => suites[skill] !== undefined).map(skill => [skill, suites[skill]?.evals.length ?? 0])) as Partial<Record<TargetSkill, number>>
   return {
     ok: !(options.strict && (quarantined > 0 || totalMalformed > 0)),
@@ -567,7 +720,16 @@ export function harvest(options: HarvestOptions): HarvestReport {
     out_dir: outDir,
     sources: sourceReports,
     discovery: stats,
-    outcomes: { read: sum('rows_read'), new: sum('new_outcomes'), updated: sum('updated_outcomes'), duplicates: sum('duplicate_outcomes'), malformed_lines: totalMalformed, invalid_after_scrub: invalidAfterScrub, corpus_total: lines.length },
+    outcomes: {
+      read: sum('rows_read'),
+      new: sum('new_outcomes'),
+      updated: sum('updated_outcomes'),
+      duplicates: sum('duplicate_outcomes'),
+      malformed_lines: sourceReports.reduce((acc, item) => acc + item.malformed_lines, 0),
+      invalid_after_scrub: invalidAfterScrub,
+      corpus_total: lines.length,
+    },
+    lessons: { read: sum('lessons_read'), ...lessonTally, malformed_lines: sum('lessons_malformed'), corpus_total: lessonLines.length },
     candidates: { new: candNew, duplicates: candDup, already_committed: candCommitted, ignored_skipped: candIgnored, pending_total: Object.values(byPending).reduce((a, b) => a + (b ?? 0), 0), newly_ignored: newlyIgnored, by_skill: byPending },
     quarantined_leak_count: quarantined,
     quarantined_leak_kinds: [...leakKinds].sort(),
@@ -591,9 +753,10 @@ export function renderHarvestSummary(report: HarvestReport, cwd = process.cwd())
   const k = report.calibration
   const lines = [
     `cswarm telemetry harvest${report.dry_run ? ' (dry run: nothing written)' : ''} -> ${shown.startsWith('..') ? report.out_dir : shown}`,
-    `sources: ${report.sources.length} (${report.sources.map(s => `${s.repo_tag} ${s.kind} ${s.rows_read} rows${s.unreadable ? ' UNREADABLE' : ''}`).join(', ') || 'none'})`,
+    `sources: ${report.sources.length} (${report.sources.map(s => `${s.repo_tag} ${s.kind} ${s.rows_read} rows ${s.lessons_read} lessons${s.unreadable ? ' UNREADABLE' : ''}`).join(', ') || 'none'})`,
     `discovery: ${report.discovery.dirs_scanned} dirs scanned, ${report.discovery.symlinks_skipped} symlinks skipped, ${report.discovery.skipped_dirs} excluded, ${report.discovery.unreadable_dirs} unreadable, ${report.discovery.repos_without_telemetry} --repo without telemetry`,
     `outcomes: read ${o.read}, new ${o.new}, updated ${o.updated}, duplicates ${o.duplicates}, malformed ${o.malformed_lines}, invalid after scrub ${o.invalid_after_scrub}; corpus ${o.corpus_total}`,
+    `lessons: read ${report.lessons.read}, new ${report.lessons.new}, updated ${report.lessons.updated} (+${report.lessons.occurrences_added} occurrences), duplicates ${report.lessons.duplicates}, malformed ${report.lessons.malformed_lines}; corpus ${report.lessons.corpus_total}`,
     `candidates: new ${c.new}, duplicates ${c.duplicates}, already committed ${c.already_committed}, ignored ${c.ignored_skipped}; pending ${c.pending_total}${c.newly_ignored.length === 0 ? '' : `; newly ignored ${c.newly_ignored.join(', ')}`}`,
     `leaks quarantined: ${report.quarantined_leak_count}${report.quarantined_leak_kinds.length === 0 ? '' : ` (${report.quarantined_leak_kinds.join(', ')})`}`,
     `calibration: ${k.outcomes} outcomes, ${k.groups} groups, ratio_samples ${k.ratio_samples} (${k.legacy_rows} legacy), ${k.proposals} policy proposals${k.findings.length === 0 ? '' : `; ${k.findings.join('; ')}`}`,

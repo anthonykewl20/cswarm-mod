@@ -167,6 +167,9 @@ function reviewPacket(request: AgentTransportRequest, verdict: 'PASS' | 'FAIL', 
   const entry = (id: string) => ({ id, status: verdict === 'PASS' ? ('PASS' as const) : ('FAIL' as const), evidence: `${id} checked in the diff` })
   return {
     verdict,
+    spec_verdict: verdict,
+    standards_verdict: 'PASS',
+    standards_findings: [],
     outcome_matrix: ids.filter(id => id.startsWith('OC-')).map(entry),
     invariant_matrix: ids.filter(id => id.startsWith('INV-')).map(id => ({ id, status: 'PASS' as const, evidence: 'json export untouched' })),
     proof_matrix: ids.filter(id => id.startsWith('PR-')).map(id => ({ id, status: 'PASS' as const, evidence: 'proof log exit 0' })),
@@ -374,7 +377,7 @@ describe('prompt builders', () => {
     expect(one.userMessage.indexOf('TASK T1')).toBeGreaterThan(one.userMessage.indexOf('GOAL:'))
     expect(one.userMessage).toContain('line2\nline3\n')
     expect(one.userMessage).not.toContain('line1')
-    expect(one).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'medium', tier: 'sonnet' })
+    expect(one).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'high', tier: 'sonnet' })
   })
 
   it('the reviewer gets the current wave first, prior files only while they fit, and the rest named', () => {
@@ -478,7 +481,7 @@ describe('SdkAgentTransport (fake SDK)', () => {
       expect((await call('read_slice', { path: '.git/config' })).text).toContain('PATH_REFUSED')
       expect((await call('read_slice', { path: '../../etc/passwd' })).isError).toBe(true)
       expect((await call('surgical_edit', { path: 'src/a.ts', old_text: 'export const a = 1', new_text: "export const a = 'fixed'" })).text).toContain('ok')
-      expect((await call('run_verify', {})).text).toContain('exit_code: 0')
+      expect((await call('run_verify', {})).text).toMatch(/^EXIT 0 \(\d+ms\) \| raw_log: \.swarm\/logs\/verify-w1-T1-1\.log$/)
       const hook = (options.hooks as { PreToolUse: { hooks: ((input: unknown, id: string, ctx: unknown) => Promise<Record<string, unknown>>)[] }[] }).PreToolUse[0]?.hooks[0]
       const denied = await hook?.({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {} }, 't1', { signal: new AbortController().signal })
       expect(denied).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
@@ -497,7 +500,7 @@ describe('SdkAgentTransport (fake SDK)', () => {
     const result = await transport.runAgent(workerRequest(repo, sonnetPacket(), { onUsage: event => usage.push(event) }))
 
     const options = fake.seen[0]?.options as Record<string, unknown>
-    expect(options).toMatchObject({ settingSources: [], strictMcpConfig: true, persistSession: false, includePartialMessages: true, tools: [], model: 'claude-sonnet-5-5', effort: 'medium', maxTurns: 8 })
+    expect(options).toMatchObject({ settingSources: [], strictMcpConfig: true, persistSession: false, includePartialMessages: true, tools: [], model: 'claude-sonnet-5-5', effort: 'high', maxTurns: 8 })
     expect(options.disallowedTools).toEqual([...DISALLOWED_BUILTIN_TOOLS])
     expect(options.allowedTools).toEqual(['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify'].map(name => `mcp__cswarm-tools__${name}`))
     expect(Object.keys(options.mcpServers as object)).toEqual(['cswarm-tools'])
@@ -761,7 +764,7 @@ describe('swarm engine', () => {
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]) })
     const { result, board, events } = await runMission(repo, mission, transport)
     expect(result.status).toBe('BLOCKED')
-    expect(result.reason).toMatch(/^REVIEW_FAILED: wave 1 failed review with no actionable fix \(reviewer verdict is FAIL; PR-1: FAIL in proof_matrix/)
+    expect(result.reason).toMatch(/^REVIEW_FAILED: wave 1 failed review with no actionable fix \(reviewer verdict is FAIL; spec axis: spec_verdict is FAIL; PR-1: FAIL in proof_matrix/)
     expect(board.waves[0]).toMatchObject({ review_verdict: 'FAIL', verify_passed: false, phase: 'BLOCKED' })
     const saved = JSON.parse(readFileSync(join(repo.root, '.swarm/results/reviewer-w1.json'), 'utf8')) as { effective: ReviewPacket }
     expect(saved.effective.proof_matrix).toEqual([{ id: 'PR-1', status: 'FAIL', evidence: `\`exit 3\` exited 3 (.swarm/proofs/${MISSION_ID}/wave-1/PR-1.log)` }])

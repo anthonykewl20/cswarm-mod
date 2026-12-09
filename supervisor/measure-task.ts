@@ -26,7 +26,7 @@ import type {
   UnlistedImport,
   WorkerTier,
 } from '../shared/schemas'
-import { readGoModule, scanLocalImports } from './import-scan'
+import { loadImportConfig, scanLocalImports } from './import-scan'
 import { GitObjectReader, WorkingTreeReader } from './repo-reader'
 import type { RepoReader } from './repo-reader'
 import {
@@ -44,7 +44,7 @@ import {
   isEntryPoint,
   writeFileAtomic,
 } from './support'
-import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, WORKER_HEADER_MAX_CHARS, fileFooter, fileHeader, reservePlaceholder, taskFraming } from './tier-prompts'
+import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, fileFooter, fileHeader, reservePlaceholder, taskFraming, workerHeaderMaxTokens } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 
 export const COUNT_TOKENS_URL = 'https://api.anthropic.com/v1/messages/count_tokens'
@@ -371,17 +371,13 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
 
   // Static 1-hop imports of existing edit targets that the manifest does not cover.
   const covered = new Set<string>([...manifest.edit_targets, ...manifest.read_only_refs.map(stripLineRange)])
-  let goModule: string | undefined
-  try {
-    goModule = readGoModule(reader)
-  } catch {
-    goModule = undefined
-  }
+  // tsconfig/jsconfig aliases, composer PSR-4 and go.mod, read once for this measurement.
+  const importConfig = loadImportConfig(reader)
   const unlisted = new Map<string, UnlistedImport>()
   for (const path of manifest.edit_targets) {
     const file = files.get(path)
     if (file === undefined) continue
-    for (const imported of scanLocalImports(reader, path, file.text, goModule)) {
+    for (const imported of scanLocalImports(reader, path, file.text, importConfig)) {
       if (covered.has(imported)) continue
       const known = unlisted.get(imported)
       if (known !== undefined) {
@@ -436,8 +432,8 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
       for (const piece of pieces) {
         if (piece.kind === 'framing') {
           const text = framingText + pieces.map(p => p.frame).join('')
-          // Plus the worst-case mission header and TASK / OUTCOMES lines the worker message opens with.
-          exactTokens.push((await counted(`text:${model}:${sha256Hex(text)}`, user(text))) + WORKER_HEADER_MAX_CHARS)
+          // Plus the worst-case mission header, TASK / OUTCOMES / MODE lines and (Sonnet) REPO_LESSONS block the worker message opens with.
+          exactTokens.push((await counted(`text:${model}:${sha256Hex(text)}`, user(text))) + workerHeaderMaxTokens(manifest.tier))
         } else if (piece.kind === 'upstream_reserve') {
           exactTokens.push(Math.ceil(UPSTREAM_CREATION_RESERVE_BYTES / 2))
         } else if (piece.content === '' || piece.cacheKey === undefined) {

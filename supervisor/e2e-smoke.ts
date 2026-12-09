@@ -69,6 +69,8 @@ import { SwarmEngine } from './swarm-engine'
 import { SdkAgentTransport, buildLedgerEntry } from './transport'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult } from './transport'
 import { initStagingWorktree, stagingWorktreePath } from './worktree-manager'
+import { compactVerifyOutput, swarmRelativeLogPath } from './deterministic-runner'
+import { lessonsPath, readLessons } from './lessons-store'
 
 export const SANDBOX_NAME = 'swarm-sandbox'
 export const MISSION_ID = 'clamp-percent'
@@ -517,7 +519,12 @@ function capsOf(tier: string): { softCap: number; hardCap: number } {
   return { softCap: entry.softCap, hardCap: entry.hardCap }
 }
 
-export type TranscriptEntry = { agentRunId: string; role: string; ledgerRole: string; wave: number; taskId?: string; cwd: string; contract?: string }
+export type TranscriptEntry = { agentRunId: string; role: string; ledgerRole: string; wave: number; taskId?: string; cwd: string; contract?: string; repoLessons?: string }
+
+/** The `<REPO_LESSONS>` block a prompt carries, if any. */
+function repoLessonsOf(userMessage: string): string | undefined {
+  return /<REPO_LESSONS>\n[\s\S]*?<\/REPO_LESSONS>\n/.exec(userMessage)?.[0]
+}
 
 export class SandboxTransport implements AgentTransport {
   readonly transcript: TranscriptEntry[] = []
@@ -536,6 +543,7 @@ export class SandboxTransport implements AgentTransport {
       ...(request.taskId === undefined ? {} : { taskId: request.taskId }),
       cwd: request.cwd,
       ...(request.task === undefined ? {} : { contract: request.task.contract }),
+      ...(repoLessonsOf(request.prompt.userMessage) === undefined ? {} : { repoLessons: repoLessonsOf(request.prompt.userMessage) }),
     })
     const startedAt = new Date().toISOString()
     const usage = this.usageOf(request)
@@ -734,6 +742,9 @@ export class SandboxTransport implements AgentTransport {
         : []
     const packet: ReviewPacket = {
       verdict: failed.length === 0 ? 'PASS' : 'FAIL',
+      spec_verdict: failed.length === 0 ? 'PASS' : 'FAIL',
+      standards_verdict: 'PASS',
+      standards_findings: [],
       outcome_matrix: outcome,
       invariant_matrix: invariant,
       proof_matrix: proof,
@@ -924,7 +935,7 @@ export async function dryRun(root: string): Promise<void> {
       // Control: the untouched packet passes the same gate, so the rejections above are specific.
       writeFileSync(taskPacketsPath(root), packetBytes)
       const lease = await gate.admit({ taskId: 'T-01', waveNumber: 1 })
-      expectEqual([lease.model, lease.effort, lease.stagingHead], ['claude-sonnet-5-5', 'medium', baseCommit], 'the untouched T-01 is admitted with its pinned model at base_commit')
+      expectEqual([lease.model, lease.effort, lease.stagingHead], ['claude-sonnet-5-5', 'high', baseCommit], 'the untouched T-01 is admitted with its pinned model at base_commit')
       lease.release()
     } finally {
       writeFileSync(boardPath(root), boardBytes)
@@ -934,7 +945,7 @@ export async function dryRun(root: string): Promise<void> {
     const worktrees = git(root, 'worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length))
     expectEqual(worktrees, [root, stagingWorktreePath(root)], 'no worker worktree was created by a rejected spawn')
     for (const line of gateResults) note(line)
-    note('control: the untouched T-01 packet is admitted (claude-sonnet-5-5 / medium), then released; board and packets restored byte for byte')
+    note('control: the untouched T-01 packet is admitted (claude-sonnet-5-5 / effort high), then released; board and packets restored byte for byte')
   })
 
   const events: SwarmEvent[] = []
@@ -974,7 +985,11 @@ export async function dryRun(root: string): Promise<void> {
     const wave2 = board.waves[1] as BoardState['waves'][number]
 
     // Wave 1 and its silent fix cycle.
-    expectEqual(transport.transcript.map(item => item.agentRunId), ['w1-T-01', 'w1-T-02', 'w1-T-03', 'reviewer-w1', 'w1-fix-w1-c1-1', 'reviewer-w1-c2', 'w2-T-04', 'reviewer-w2'], 'agent runs in order')
+    // The three wave-1 workers start concurrently; board-lock backoff may reorder their first transport
+    // call, so they compare as a set (sorted). Everything after them is strictly sequential.
+    const runs = transport.transcript.map(item => item.agentRunId)
+    const runOrder = [...runs.slice(0, 3).sort(), ...runs.slice(3)]
+    expectEqual(runOrder, ['w1-T-01', 'w1-T-02', 'w1-T-03', 'reviewer-w1', 'w1-fix-w1-c1-1', 'reviewer-w1-c2', 'w2-T-04', 'reviewer-w2'], 'agent runs in order (concurrent wave-1 workers as a set)')
     const first = transport.verdicts.get('reviewer-w1')
     expect(first?.verdict === 'FAIL' && first.outcome_matrix.some(item => item.id === 'OC-1' && item.status === 'FAIL'), 'reviewer-w1 fails OC-1')
     expect(first?.fixes.length === 1 && first.fixes[0]?.file === 'src/math-core.ts', 'reviewer-w1 asks for one fix in src/math-core.ts')
@@ -1011,6 +1026,26 @@ export async function dryRun(root: string): Promise<void> {
     expect(transport.verdicts.get('reviewer-w2')?.verdict === 'PASS', 'the fresh reviewer-w2 passes')
     expectEqual([wave2.phase, wave2.review_cycles, wave2.verify_passed], ['MERGED', 1, true], 'wave 2 merged on its first review')
 
+    // Repo lessons: reviewer-w1's OC-1 miss was recorded at $0 and reached every wave-2 prompt (not wave 1's: one snapshot per wave).
+    const lessons = readLessons(root).lessons
+    const ocLesson = lessons.find(item => item.category === 'spec_review' && item.trigger_code === 'OC-1')
+    expect(ocLesson !== undefined, `reviewer-w1's OC-1 FAIL became a lesson (${lessons.map(item => item.trigger_code).join(', ') || 'none'})`)
+    expectEqual([ocLesson.occurrences, ocLesson.file_extensions, statSync(lessonsPath(root)).mode & 0o777], [1, ['.ts'], 0o600], 'the OC-1 lesson: occurrences, extensions, 0600')
+    for (const id of ['w1-T-01', 'w1-T-02', 'w1-T-03', 'reviewer-w1', 'w1-fix-w1-c1-1', 'reviewer-w1-c2']) expect(transport.transcript.find(item => item.agentRunId === id)?.repoLessons === undefined, `${id} prompt has no <REPO_LESSONS> (wave 1 snapshot was empty)`)
+    const injected = transport.transcript.find(item => item.agentRunId === 'w2-T-04')?.repoLessons ?? ''
+    expect(injected.includes(`- [OC-1 x1] ${ocLesson.rule}\n`), `w2-T-04 sees the OC-1 lesson (${JSON.stringify(injected)})`)
+    expect(transport.transcript.find(item => item.agentRunId === 'reviewer-w2')?.repoLessons === injected, 'reviewer-w2 sees the same wave-2 block, byte for byte')
+    expect(Buffer.byteLength(injected, 'utf8') <= 700, `the block is ${Buffer.byteLength(injected, 'utf8')} <= 700 bytes`)
+
+    // run_verify compaction over T-04's real gate log: a one-line receipt, the raw log kept whole.
+    const gateLog = join(root, '.swarm', 'logs', 'w2-T-04-gate-verify.log')
+    const rawGate = readFileSync(gateLog, 'utf8')
+    const receipt = compactVerifyOutput({ exitCode: 0, durationMs: 0, raw: rawGate, logPath: swarmRelativeLogPath(gateLog) })
+    expect(/^EXIT 0 \(0ms\) \| pass \d+, fail 0 \| raw_log: \.swarm\/logs\/w2-T-04-gate-verify\.log$/.test(receipt), `T-04's pass receipt (${receipt})`)
+    expect(Buffer.byteLength(receipt, 'utf8') <= 160 && Buffer.byteLength(rawGate, 'utf8') > Buffer.byteLength(receipt, 'utf8') * 4, 'the receipt is <= 160 bytes and far smaller than the raw log')
+    const digest = compactVerifyOutput({ exitCode: 1, durationMs: 0, raw: rawGate, logPath: swarmRelativeLogPath(gateLog) })
+    expect(digest.startsWith('EXIT 1 (0ms) | raw_log: .swarm/logs/w2-T-04-gate-verify.log\n') && Buffer.byteLength(digest, 'utf8') <= 1_000, 'the failure digest form leads with its exit line and stays <= 1,000 bytes')
+
     // The ff-only merge_cmd landed everything on trunk and npm test passed there.
     const doneEvents = events.filter(event => event.type === 'DONE')
     expectEqual(doneEvents.length, 1, 'DONE events')
@@ -1025,11 +1060,13 @@ export async function dryRun(root: string): Promise<void> {
     expectEqual(onTrunk, { add: 5, clampNeg: 0, labelNeg: '0%' }, 'behavior on trunk after the merge')
     const tested = runShell('npm test', root)
     expect(tested.code === 0, `npm test on trunk after the merge exited ${tested.code}`)
-    note(`8 agent runs: ${transport.transcript.map(item => item.agentRunId).join(', ')}`)
+    note(`8 agent runs: ${runOrder.join(', ')}`)
     note(`reviewer-w1 FAIL on OC-1 (${first?.outcome_matrix.find(item => item.id === 'OC-1')?.evidence ?? ''}) -> silent fix-w1-c1-1 admitted (receipt ${fixPacket.receipt_hash.slice(0, 12)}) -> reviewer-w1-c2 PASS`)
     note(`trunk stayed at ${baseCommit.slice(0, 12)} while wave 1 merged at ${(wave1.merged_commit ?? '').slice(0, 12)}`)
     note(`T-04 receipt refreshed ${originalT04Hash.slice(0, 12)} -> ${t04.receipt_hash.slice(0, 12)} (git_head ${(wave1.merged_commit ?? '').slice(0, 12)}, ${oldReceipt.measured_initial} -> ${newReceipt.measured_initial} tokens)`)
     note(`merge_cmd \`${mission.merge_cmd ?? ''}\` fast-forwarded trunk to ${git(root, 'rev-parse', '--short=12', 'refs/heads/trunk')}; exactly 1 DONE`)
+    note(`lesson ${ocLesson.lesson_id} [OC-1 x1] recorded in wave 1, injected into w2-T-04 and reviewer-w2 only (${Buffer.byteLength(injected, 'utf8')} bytes)`)
+    note(`T-04 gate log compacted to \`${receipt.replace(/^EXIT 0 \(0ms\) \| /, '').replace(/ \| raw_log: .*$/, '')}\` (${Buffer.byteLength(receipt, 'utf8')}-byte receipt; failure digest <= 1,000 bytes)`)
     note(`T-02 verify_cmd ${LONG_VERIFY_CMD.length} chars: ${verifying.length} verifying action(s) clamped to <= 120 chars; the gate ran it for real (exit 0)`)
   })
 
@@ -1206,7 +1243,7 @@ function filesUnder(dir: string): { path: string; mode: number; dir: boolean }[]
 }
 
 export async function harvestStage(root: string): Promise<void> {
-  await stage('Multi-repo $0 harvest: 2 temp repos, idempotent 2nd pass, secret/path leak quarantine, 0600/0700 staging', note => {
+  await stage('Multi-repo $0 harvest: 2 temp repos, idempotent 2nd pass, lessons export, secret/path leak quarantine, 0600/0700 staging', note => {
     const other = makeTempDir('cswarm-e2e-repo-b-')
     const out = join(makeTempDir('cswarm-e2e-staging-'), '.eval-staging')
     const sandboxRows = readJsonl(join(root, '.swarm', 'telemetry', 'outcomes.jsonl')) as TelemetryOutcome[]
@@ -1233,6 +1270,11 @@ export async function harvestStage(root: string): Promise<void> {
     expectEqual(p1.quarantined_leak_count, 1, 'pass 1 quarantined the one unscrubbable candidate')
     expect(p1.quarantined_leak_kinds.includes('Bearer'), `the quarantined leak is the raw Bearer token (${p1.quarantined_leak_kinds.join(', ')})`)
     expect(p1.candidates.new >= 2 && p1.candidates.pending_total === p1.candidates.new, `pass 1 staged ${p1.candidates.new} candidates (>= 2), all pending`)
+    const sandboxLessons = readLessons(root).lessons.length
+    expect(sandboxLessons >= 1, `the sandbox kept its lessons across /swarm-reset (${sandboxLessons})`)
+    expectEqual([p1.lessons.read, p1.lessons.new, p1.lessons.corpus_total], [sandboxLessons, sandboxLessons, sandboxLessons], 'pass 1 lessons read / new / corpus')
+    const mergedLessons = readFileSync(join(out, 'corpus', 'lessons.merged.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { trigger_code: string; repo_tags: string[]; last_mission_id?: string })
+    expect(mergedLessons.some(item => item.trigger_code === 'OC-1') && mergedLessons.every(item => item.repo_tags.length === 1 && item.last_mission_id === undefined), 'the lessons corpus holds the OC-1 lesson, repo-tagged, without mission ids')
 
     // Byte-identical except the report's own generated-at stamp (the manifest is compared by its outcome_ids).
     const snapshot = (): Record<string, string> =>
@@ -1246,6 +1288,7 @@ export async function harvestStage(root: string): Promise<void> {
     expectEqual([p2.outcomes.new, p2.outcomes.updated, p2.outcomes.duplicates, p2.candidates.new, p2.candidates.duplicates], [0, 0, p1.outcomes.read, 0, p1.candidates.new], 'pass 2 new / updated / duplicate outcomes, new / duplicate candidates')
     expectEqual(snapshot(), before, 'pass 2 left the corpus, candidates and calibration identical (generated-at aside)')
     expectEqual(manifestIds(), idsBefore, 'pass 2 manifest outcome_ids')
+    expectEqual([p2.lessons.new, p2.lessons.updated, p2.lessons.duplicates, p2.lessons.occurrences_added], [0, 0, p1.lessons.read, 0], 'pass 2 lessons new / updated / duplicates / occurrences added')
 
     const strict = runNode(HARVEST_CLI, [...args, '--strict', '--dry-run'], root)
     expect(strict.code === 1 && strict.json.ok === false, `--strict exits 1 on a quarantined leak (got ${strict.code})`)
@@ -1259,6 +1302,7 @@ export async function harvestStage(root: string): Promise<void> {
       for (const raw of ['/tmp/', '/home/', '/Users/', root, other, 'sk-ant-', 'ghp_', 'Bearer $', '@example.invalid']) expect(!text.includes(raw), `${item.path.slice(out.length)} never contains ${raw}`)
       expect(username.length < 3 || !new RegExp(`\\b${username}\\b`).test(text), `${item.path.slice(out.length)} never contains the local username`)
     }
+    note(`lessons: pass 1 merged ${p1.lessons.new} into corpus/lessons.merged.jsonl; pass 2 0 new, ${p2.lessons.duplicates} duplicates`)
     note(`pass 1: 2 sources, ${p1.outcomes.new} outcomes, ${p1.candidates.new} candidates, 1 leak quarantined (${p1.quarantined_leak_kinds.join(', ')}); pass 2: 0 new outcomes, 0 new candidates, files identical`)
     note(`--strict exits 1 on the leak; ${staged.length} staged entries: dirs 0700, files 0600, 0 raw paths / secrets / username`)
   })

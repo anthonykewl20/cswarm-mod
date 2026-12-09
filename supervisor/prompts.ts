@@ -6,7 +6,7 @@
 // (mission context, the verbatim outcome anchor) and what is specific to this call last (the task
 // and its pre-injected slices, the board checkpoint, the wave diff).
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
-import { compareCodeUnits, extractBudgetManifestPayload, stripLineRange } from '../shared/schemas'
+import { compareCodeUnits, extractBudgetManifestPayload, stripLineRange, taskModeOf } from '../shared/schemas'
 import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPacket, WorkerTier } from '../shared/schemas'
 import { truncateDeterministic } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
@@ -15,7 +15,7 @@ import { GitObjectReader } from './repo-reader'
 import { PINNED_TIERS } from './spawn-gate'
 import type { Effort } from './spawn-gate'
 import { CswarmError } from './support'
-import { CSWARM_TOOL_PREFIX, MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS, TIER_SYSTEM_PROMPTS, fileFooter, fileHeader, taskFraming } from './tier-prompts'
+import { CSWARM_TOOL_PREFIX, ENGINEERING_CRAFT, MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS, REPO_LESSONS_MAX_BYTES, TIER_SYSTEM_PROMPTS, fileFooter, fileHeader, taskFraming, taskModeLine } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 
 export type AgentRole = 'opus_orchestrator' | 'haiku_grunt' | 'sonnet_coder' | 'opus_reviewer'
@@ -27,12 +27,15 @@ export const ROLE_TIER: Readonly<Record<AgentRole, BreakerTier>> = {
   opus_reviewer: 'opus_reviewer',
 }
 
-/** Model and effort each role runs at; the budget policy must agree. */
-export const PINNED_ROLES: Readonly<Record<AgentRole, { model: string; effort: Effort }>> = {
-  opus_orchestrator: { model: 'claude-opus-5-5', effort: 'medium' },
+/**
+ * Model and SDK effort each role runs at (scout: low, haiku: low, sonnet coders and fixers: high,
+ * orchestrator: medium, reviewer: high), and the `thinking` budget-policy.json must pin for it.
+ */
+export const PINNED_ROLES: Readonly<Record<AgentRole, { model: string; effort: Effort; policyThinking: Effort }>> = {
+  opus_orchestrator: { model: 'claude-opus-5-5', effort: 'medium', policyThinking: 'medium' },
   haiku_grunt: PINNED_TIERS.haiku,
   sonnet_coder: PINNED_TIERS.sonnet,
-  opus_reviewer: { model: 'claude-opus-5-5', effort: 'high' },
+  opus_reviewer: { model: 'claude-opus-5-5', effort: 'high', policyThinking: 'high' },
 }
 
 export type BuiltPrompt = {
@@ -56,8 +59,8 @@ export function assertRolePins(policy: BudgetPolicy): void {
   ]
   for (const [role, tier] of checks) {
     const pin = PINNED_ROLES[role]
-    if (tier.model !== pin.model || tier.thinking !== pin.effort) {
-      throw new CswarmError('POLICY_PIN_VIOLATION', `budget-policy.json pins ${role} to ${tier.model}/${tier.thinking}; it must be ${pin.model}/${pin.effort}`)
+    if (tier.model !== pin.model || tier.thinking !== pin.policyThinking) {
+      throw new CswarmError('POLICY_PIN_VIOLATION', `budget-policy.json pins ${role} to ${tier.model}/${tier.thinking}; it must be ${pin.model}/${pin.policyThinking}`)
     }
   }
 }
@@ -74,6 +77,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   'Task budgeting rules:',
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
   '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations" and "exclusive_resources". task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
+  '2b. Give every sonnet candidate "task_mode" (feature | bugfix | refactor | wiring; default feature) and "test_seam": one line of at most 160 chars naming the public interface the tests cross (exported API, CLI command, endpoint or package boundary), agreed before coding. wiring tasks prove themselves with build or typecheck; their verify_cmd runs no unit test.',
   '3. Tiers: haiku is read-only (edit_targets must be [], verify_cmd may be ""); sonnet edits and needs a verify_cmd. Paths are repo-relative; ":start-end" ranges only on read_only_refs.',
   '4. On MUST_SPLIT shrink by over_by, largest piece first: narrow whole-file refs to ":start-end" slices; scope the contract to one symbol; or split into sequential subtasks, where a later task lists a file an earlier one creates in upstream_creations and the creator in depends_on.',
   '5. For each unlisted_imports entry, add the slice the worker needs to read_only_refs and re-measure, or say in the contract why it is not needed.',
@@ -81,6 +85,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   '6. Never order waves by hand: call plan_waves with every admitted task. It refuses missing or stale receipts, uncovered OC-*/PR-* ids, unknown dependencies, cycles and unproduced upstream creations: fix every issue and call it again until it answers ok.',
   '7. Every OC-* must be satisfied by a task and every PR-* produced by a task. Two tasks share a wave only if neither edits what the other edits or reads; at most 3 per wave.',
   '8. If a tool answers SOFT_CAP_REACHED, stop and output a CHECKPOINT packet; a fresh orchestrator continues from it.',
+  '9. <REPO_LESSONS> are this repo\'s past mistakes: plan around them (refs workers lacked, verify_cmds that ran no test). Work silently: no narration between tool calls.',
   'Output: exactly one JSON object, no prose, no Markdown, no code fence:',
   '- planned: {"status":"PLANNED","total_waves":<n>,"task_ids":["..."]}',
   '- blocked: {"status":"BLOCKED","reason":"<one sentence>"}',
@@ -89,18 +94,22 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
 
 export const REVIEWER_SYSTEM_PROMPT = [
   'You are the cswarm wave reviewer (claude-opus-5-5, effort high). You start with no history and judge ONE wave of merged work against the mission\'s outcome anchor.',
-  'Review in this order:',
+  'Judge two axes separately; never let one excuse the other.',
+  'Axis 1, spec_verdict:',
   '1. Correctness: the diff does what each task\'s contract says, with no regressions, broken edge cases or dead code.',
-  '2. Scope & design: only the wave\'s edit targets changed, in the style of the surrounding code, with no unrelated changes.',
-  '3. Tests: changed behavior is covered and the proofs exercise it.',
-  '4. Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.',
-  '5. Outcome audit: for every required id give PASS only with concrete evidence from the diff or a proof log; FAIL when it is violated; UNPROVEN when it cannot be shown from what you were given.',
-  'The supervisor re-checks you mechanically: a proof whose command exited non-zero is FAIL whatever you write, a manual check is UNPROVEN, and a missing required id fails the wave.',
+  '2. Scope: only the wave\'s edit targets changed, with no unrelated changes. Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.',
+  '3. Outcome audit: for every required id give PASS only with concrete evidence from the diff or a proof log; FAIL when it is violated; UNPROVEN when it cannot be shown from what you were given.',
+  'spec_verdict is PASS only when every required OC-*, INV-* and PR-* id is PASS.',
+  'Axis 2, standards_verdict, against the engineering-craft rules below and each task\'s task_mode and test_seam:',
+  '4. Changed behavior is covered by tests that cross only the agreed test_seam (wiring: build or typecheck proves it); no mock of the repo\'s own modules; no tautological test (expected value computed by the code under test); no shallow pass-through wrapper or speculative extra; any <REPO_LESSONS> you are given are respected.',
+  'standards_verdict is PASS only when standards_findings is []; otherwise FAIL with one short finding per violation.',
+  'The supervisor re-checks you mechanically: a proof whose command exited non-zero is FAIL whatever you write, a manual check is UNPROVEN, a missing required id fails the wave, and the wave passes only when verdict, spec_verdict and standards_verdict are all PASS.',
   `When the diff is marked truncated you may read the staging tree with ${CSWARM_TOOL_PREFIX}read_staging_slice; you have no other tool.`,
-  'For each FAIL add one fix naming the file to change and the exact change required; fixes run as new worker tasks, one per file.',
+  'For each FAIL add one fix naming the file to change and the exact change required; fixes run as new worker tasks, one per file. A standards fix uses outcome_id "STD-<n>" for standards_findings[n-1].',
   'Output: exactly one JSON object, no prose, no Markdown, no code fence:',
-  '{"verdict":"PASS|FAIL","outcome_matrix":[{"id":"OC-..","status":"PASS|FAIL|UNPROVEN","evidence":"<short>"}],"invariant_matrix":[{"id":"INV-..","status":"...","evidence":"..."}],"proof_matrix":[{"id":"PR-..","status":"...","evidence":"..."}],"fixes":[{"outcome_id":"<OC/INV/PR id>","file":"<repo path>","line":<int, optional>,"issue":"<what is wrong>","required_fix":"<exact change>"}],"summary":"<one or two sentences>"}',
-  'verdict FAIL requires at least one fix.',
+  '{"verdict":"PASS|FAIL","spec_verdict":"PASS|FAIL","standards_verdict":"PASS|FAIL","standards_findings":["<short finding>"],"outcome_matrix":[{"id":"OC-..","status":"PASS|FAIL|UNPROVEN","evidence":"<short>"}],"invariant_matrix":[{"id":"INV-..","status":"...","evidence":"..."}],"proof_matrix":[{"id":"PR-..","status":"...","evidence":"..."}],"fixes":[{"outcome_id":"<OC/INV/PR id or STD-n>","file":"<repo path>","line":<int, optional>,"issue":"<what is wrong>","required_fix":"<exact change>"}],"summary":"<one or two sentences>"}',
+  'verdict is FAIL when either axis is FAIL, and any FAIL requires at least one fix. No narration and no prose outside the JSON.',
+  ENGINEERING_CRAFT,
 ].join('\n')
 
 /** The system prompt of a role: a constant, never built from call data. */
@@ -227,6 +236,17 @@ export type WorkerPromptInput = {
   task: TaskPacket
   /** From loadInjectedFiles at the staging commit. */
   files: readonly InjectedFile[]
+  /** The wave's `<REPO_LESSONS>` block (Sonnet only; '' or absent for none): identical for every sibling, so it stays in the shared prefix. */
+  lessons?: string
+}
+
+/** A `<REPO_LESSONS>` block as given, or '' (never more than REPO_LESSONS_MAX_BYTES). */
+function lessonsBlock(lessons: string | undefined): string {
+  if (lessons === undefined || lessons === '') return ''
+  if (Buffer.byteLength(lessons, 'utf8') > REPO_LESSONS_MAX_BYTES || !lessons.startsWith('<REPO_LESSONS>\n') || !lessons.endsWith('</REPO_LESSONS>\n')) {
+    throw new CswarmError('INVALID_REPO_LESSONS', `a <REPO_LESSONS> block must be one tagged block of at most ${REPO_LESSONS_MAX_BYTES} bytes`)
+  }
+  return lessons
 }
 
 function workerMessage(tier: WorkerTier, input: WorkerPromptInput): string {
@@ -237,8 +257,10 @@ function workerMessage(tier: WorkerTier, input: WorkerPromptInput): string {
   const ids = [...input.task.satisfies_outcomes, ...input.task.produces_proofs]
   return [
     workerMissionHeader(input.mission),
+    tier === 'sonnet' ? lessonsBlock(input.lessons) : '',
     `TASK ${input.task.task_id}: ${input.task.title}\n`,
     `${truncateDeterministic(`OUTCOMES: ${ids.length === 0 ? 'none' : ids.join(', ')}`, OUTCOMES_LINE_MAX_CHARS)}\n`,
+    tier === 'sonnet' ? taskModeLine(taskModeOf(input.task), input.task.test_seam) : '',
     framing.open,
     renderFiles(input.files),
     framing.close,
@@ -291,12 +313,16 @@ export type OrchestratorPromptInput = {
   base_commit: string
   staging_head: string
   mode: OrchestratorMode
+  /** The `<REPO_LESSONS>` block for this planning run ('' or absent for none). */
+  lessons?: string
 }
 
 export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPrompt {
+  const lessons = lessonsBlock(input.lessons)
   const staticPart = [
     `MISSION: ${missionJson(input.mission)}`,
     `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`,
+    ...(lessons === '' ? [] : [lessons.trimEnd()]),
     `BASE_COMMIT: ${input.base_commit}`,
   ].join('\n')
   const dynamic: string[] = [`STAGING_HEAD: ${input.staging_head} (measure_task measures here)`]
@@ -334,6 +360,8 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
             produces_proofs: task.produces_proofs,
             contract: task.contract,
             verify_cmd: task.verify_cmd,
+            ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode }),
+            ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
           })),
         )}`,
         'Re-measure every remaining task at STAGING_HEAD, split the oversized ones, then call plan_waves with the full remaining set (dependencies on DONE tasks are allowed).',
@@ -355,7 +383,7 @@ export type ReviewWaveScope = {
   wave_number: number
   /** 1 for the first review of the wave, 2 after one fix cycle, ... */
   review_cycle: number
-  tasks: readonly Pick<TaskPacket, 'task_id' | 'title' | 'edit_targets' | 'satisfies_outcomes' | 'produces_proofs'>[]
+  tasks: readonly Pick<TaskPacket, 'task_id' | 'title' | 'edit_targets' | 'satisfies_outcomes' | 'produces_proofs' | 'task_mode' | 'test_seam'>[]
   required_ids: readonly string[]
 }
 
@@ -372,6 +400,8 @@ export type ReviewerPromptInput = {
   /** `git diff <base_commit>...swarm/<mission_id>` */
   cumulative_diff: string
   max_inline_bytes?: number
+  /** The wave's `<REPO_LESSONS>` block, checked on the standards axis ('' or absent for none). */
+  lessons?: string
 }
 
 export type ReviewerPrompt = BuiltPrompt & {
@@ -431,7 +461,8 @@ export function boundReviewDiff(currentWave: string, cumulative: string, max = R
 
 export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPrompt {
   const bounded = boundReviewDiff(input.current_wave_diff, input.cumulative_diff, input.max_inline_bytes ?? REVIEW_INLINE_DIFF_MAX_BYTES)
-  const staticPart = [`MISSION: ${missionJson(input.mission)}`, `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`].join('\n')
+  const lessons = lessonsBlock(input.lessons)
+  const staticPart = [`MISSION: ${missionJson(input.mission)}`, `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`, ...(lessons === '' ? [] : [lessons.trimEnd()])].join('\n')
   const scope = canonicalJson({
     wave: input.wave.wave_number,
     review_cycle: input.wave.review_cycle,
@@ -442,6 +473,8 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
       edit_targets: task.edit_targets,
       satisfies_outcomes: task.satisfies_outcomes,
       produces_proofs: task.produces_proofs,
+      task_mode: taskModeOf(task),
+      ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
     })),
   })
   const proofs = input.proofs

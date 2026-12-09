@@ -779,8 +779,8 @@ describe('spawn-gate', () => {
   it('admits a valid task with the pinned model, effort and tools, matching the staging HEAD', async () => {
     const fx = await gateFixture()
     const gate = new SpawnGate({ repoRoot: fx.root })
-    const sonnet = await gate.admit({ taskId: 'T1', waveNumber: 1, requestedModel: 'claude-sonnet-5-5', requestedEffort: 'medium' })
-    expect(sonnet).toMatchObject({ taskId: 'T1', workerId: 'w1-T1', tier: 'sonnet', model: 'claude-sonnet-5-5', effort: 'medium', stagingHead: fx.stagingHead, editTargets: ['src/t1.ts'] })
+    const sonnet = await gate.admit({ taskId: 'T1', waveNumber: 1, requestedModel: 'claude-sonnet-5-5', requestedEffort: 'high' })
+    expect(sonnet).toMatchObject({ taskId: 'T1', workerId: 'w1-T1', tier: 'sonnet', model: 'claude-sonnet-5-5', effort: 'high', stagingHead: fx.stagingHead, editTargets: ['src/t1.ts'] })
     expect(sonnet.receipt.git_head).toBe(fx.stagingHead)
     const haiku = await gate.admit({ taskId: 'H1', waveNumber: 1 })
     expect(haiku).toMatchObject({ tier: 'haiku', model: 'claude-haiku-5-5', effort: 'low', editTargets: [], allowedTools: ['Read', 'Grep', 'Glob'] })

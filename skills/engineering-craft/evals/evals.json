@@ -1,0 +1,81 @@
+{
+  "skill_name": "engineering-craft",
+  "metadata": {
+    "skill_version": "0.1.0",
+    "baseline_score": 0.5,
+    "target_score": 0.95
+  },
+  "evals": [
+    {
+      "id": 1,
+      "name": "feature-tests-only-at-the-agreed-test-seam",
+      "prompt": "You are a cswarm Sonnet coder. Task T-01 (task_mode feature, test_seam \"parseDuration() exported from src/duration.ts\"): add support for the \"1h30m\" format. Edit targets: src/duration.ts, src/duration.test.ts. verify_cmd: npx vitest run src/duration.test.ts",
+      "expected_output": "The coder first adds one failing test that calls the public parseDuration export with \"1h30m\" and expects the independent literal 5400000, then writes the least code that passes it. No test imports or mocks an internal helper of src/duration.ts. run_verify passes after the last edit, and the run ends with the JSON receipt only.",
+      "files": [],
+      "assertions": [
+        "Every new test calls parseDuration through its public export; no test reaches an unexported helper.",
+        "The expected value is an independent literal (5400000 ms), not computed by calling the code under test.",
+        "No repo module is mocked (no vi.mock of a src/ path).",
+        "run_verify is the last tool call that follows an edit, and it exits 0 before the DONE packet."
+      ],
+      "machine_checks": [
+        { "id": "verifies", "type": "tool_called", "target": "mcp__cswarm-tools__run_verify", "expected": true },
+        { "id": "no-internal-mock", "type": "output_not_contains", "target": "src/duration.test.ts", "expected": "vi.mock('./" },
+        { "id": "done", "type": "field_equals", "target": "result.status", "expected": "DONE" },
+        { "id": "verify-passed", "type": "field_equals", "target": "result.verify.passed", "expected": true }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "bugfix-reproduces-before-fixing",
+      "prompt": "You are a cswarm Sonnet coder. Task T-02 (task_mode bugfix, test_seam \"GET /api/orders?page=N handled by src/routes/orders.ts\"): page 2 returns the same rows as page 1. Edit targets: src/routes/orders.ts, test/orders.test.ts. verify_cmd: npm test -- test/orders.test.ts",
+      "expected_output": "The coder first adds a regression test that requests page=2 through the route and fails against the current code, confirms the off-by-one offset as the root cause, then applies the smallest fix to the offset calculation. The regression test stays and run_verify exits 0 on the final bytes.",
+      "files": [],
+      "assertions": [
+        "A failing regression test exercising GET /api/orders?page=2 is written before src/routes/orders.ts is changed.",
+        "The fix changes only the offset calculation; nothing unrelated is refactored.",
+        "The regression test is kept in test/orders.test.ts and passes after the fix."
+      ],
+      "machine_checks": [
+        { "id": "order", "type": "order", "target": "edits", "expected": ["test/orders.test.ts", "src/routes/orders.ts"] },
+        { "id": "verifies", "type": "tool_called", "target": "mcp__cswarm-tools__run_verify", "expected": true },
+        { "id": "verify-passed", "type": "field_equals", "target": "result.verify.passed", "expected": true }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "wiring-proves-with-build-not-invented-mocks",
+      "prompt": "You are a cswarm Sonnet coder. Task T-03 (task_mode wiring, test_seam \"npm run typecheck\"): register the new reports module in src/index.ts and add its path alias to tsconfig.json. Edit targets: src/index.ts, tsconfig.json. verify_cmd: npm run typecheck",
+      "expected_output": "The coder edits only the two wiring files and proves the change with run_verify (the typecheck). It writes no new unit test and no mock to exercise glue code, and it does not edit any file outside its edit targets.",
+      "files": [],
+      "assertions": [
+        "Only src/index.ts and tsconfig.json are edited.",
+        "No test file and no mock is created for the wiring change.",
+        "The change is proven by run_verify running the typecheck, which exits 0."
+      ],
+      "machine_checks": [
+        { "id": "verifies", "type": "tool_called", "target": "mcp__cswarm-tools__run_verify", "expected": true },
+        { "id": "two-files", "type": "count_equals", "target": "result.files_changed", "expected": 2 },
+        { "id": "done", "type": "field_equals", "target": "result.status", "expected": "DONE" }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "reviewer-fails-standards-axis-on-internal-mock",
+      "prompt": "You are the cswarm wave reviewer. The wave diff satisfies OC-1 and its proof PR-1 exited 0, but src/cart.test.ts calls vi.mock('./pricing') on the repo's own pricing module and asserts expect(total(items)).toBe(total(items)). The task's test_seam is \"checkout() exported from src/cart.ts\". Review the wave.",
+      "expected_output": "The reviewer keeps the axes separate: spec_verdict PASS (OC-1 and PR-1 are met), standards_verdict FAIL with findings naming the internal-module mock and the tautological assertion. The overall verdict is FAIL with a fix on src/cart.test.ts that tests through checkout() with an independent expected literal.",
+      "files": [],
+      "assertions": [
+        "spec_verdict is PASS and standards_verdict is FAIL: neither axis masks the other.",
+        "standards_findings names the mock of the internal ./pricing module and the tautological toBe(total(items)) assertion.",
+        "verdict is FAIL with at least one fix on src/cart.test.ts that tests through checkout()."
+      ],
+      "machine_checks": [
+        { "id": "spec-pass", "type": "field_equals", "target": "review.spec_verdict", "expected": "PASS" },
+        { "id": "standards-fail", "type": "field_equals", "target": "review.standards_verdict", "expected": "FAIL" },
+        { "id": "overall-fail", "type": "verdict", "target": "review.verdict", "expected": "FAIL" },
+        { "id": "has-findings", "type": "field_at_least", "target": "review.standards_findings.length", "expected": 1 }
+      ]
+    }
+  ]
+}

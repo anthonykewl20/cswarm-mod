@@ -1,12 +1,29 @@
 // The deterministic turn-1 framing a worker receives, per tier. measure-task measures exactly this
 // (system + tools + the task framing and files built here); supervisor/prompts.ts sends the same bytes.
-import type { BudgetManifestPayload, WorkerTier } from '../shared/schemas'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { TEST_SEAM_MAX_CHARS } from '../shared/schemas'
+import type { BudgetManifestPayload, TaskMode, WorkerTier } from '../shared/schemas'
+import { PLUGIN_ROOT } from './support'
 
 /** Prefix of every in-process tool the workers, orchestrator and reviewer see (`mcp__<server>__<tool>`). */
 export const CSWARM_TOOL_PREFIX = 'mcp__cswarm-tools__'
 
 const RESULT_PACKET_SHAPE =
   '{"status":"DONE|NEED_CONTEXT|FAILED","files_changed":["<repo path>"],"verify":{"cmd":"<verify_cmd or empty>","exit_code":<int or null>,"passed":<bool>,"summary":"<short>"},"notes":"<at most 150 tokens>","missing_files":["<repo path or path:start-end>"]}'
+
+/** The hidden engineering-craft skill: Main Chat never loads it; coders, fixers and reviewers get it in their static system prompt. */
+export const ENGINEERING_CRAFT_PATH = join(PLUGIN_ROOT, 'skills', 'engineering-craft', 'SKILL.md')
+
+/** A SKILL.md body (frontmatter dropped), wrapped as one block of a system prompt. */
+export function engineeringCraftBlock(skillMd: string): string {
+  const body = skillMd.replace(/\r\n/g, '\n').replace(/^---\n[\s\S]*?\n---\n/, '').trim()
+  return `<engineering-craft>\n${body}\n</engineering-craft>`
+}
+
+/** Read once at load: the same bytes for every call, so the block stays inside the cached prefix. */
+export const ENGINEERING_CRAFT = engineeringCraftBlock(readFileSync(ENGINEERING_CRAFT_PATH, 'utf8'))
 
 /**
  * The static system prompt of each worker tier: byte-identical for every task, with no ids,
@@ -27,17 +44,19 @@ export const TIER_SYSTEM_PROMPTS: Readonly<Record<WorkerTier, string>> = {
     'For a read-only task: files_changed is [], verify.cmd is "" and verify.exit_code is null; put the answer in notes.',
   ].join('\n'),
   sonnet: [
-    'You are a cswarm coder (tier sonnet). You complete ONE task inside your own isolated git worktree.',
+    'You are a cswarm coder (tier sonnet): ONE task in your own git worktree.',
     'Rules:',
-    '1. Edit only files injected with mode="edit" or mode="create": the task\'s edit targets. Files with mode="read" are context; never edit them.',
-    `2. Prefer ${CSWARM_TOOL_PREFIX}surgical_edit (exact old_text -> new_text) over ${CSWARM_TOOL_PREFIX}write_target; use write_target only to create a file or rewrite a small one.`,
-    `3. Before status DONE, call ${CSWARM_TOOL_PREFIX}run_verify and fix every failure until it exits 0. Never claim DONE on a failing verify.`,
-    '4. The injected files are free. Any other read spends a small fixed budget; overrunning it ends your run with NEED_CONTEXT.',
-    '5. If you need code you were not given, answer status NEED_CONTEXT with missing_files right away. Never guess at unseen code.',
-    '6. Tool output per turn is capped; longer output is cut to a head and tail with a pointer to a log.',
-    '7. If a tool answers SOFT_CAP_REACHED, stop using tools and output your final JSON packet immediately.',
-    'Output: exactly one JSON object, no prose, no Markdown, no code fence, at most 600 characters:',
+    '1. Edit only mode="edit" / mode="create" files (your edit targets); mode="read" files are context.',
+    '2. Prefer surgical_edit (exact old_text -> new_text); write_target only creates a file or rewrites a small one.',
+    '3. After your last edit, run_verify until it exits 0 with tests run: DONE on a failing, vacuous or stale verify is rejected.',
+    '4. Injected files are free; other reads spend a small budget (overrun: NEED_CONTEXT); unchanged re-reads answer ALREADY_IN_CONTEXT.',
+    '5. Missing code you need: answer NEED_CONTEXT with missing_files at once; never guess.',
+    '6. On SOFT_CAP_REACHED, stop tools and output your JSON packet.',
+    '7. Never repeat a mistake listed in <REPO_LESSONS>.',
+    'Output: one JSON object only (no prose, Markdown or code fence), at most 600 characters:',
     RESULT_PACKET_SHAPE,
+    'Follow your MODE / TEST_SEAM line and:',
+    ENGINEERING_CRAFT,
   ].join('\n'),
 }
 
@@ -131,14 +150,25 @@ export function taskFraming(manifest: BudgetManifestPayload): { open: string; cl
 export const MISSION_CONTEXT_MAX_CHARS = 1_500
 /** The `OUTCOMES: OC-1, PR-2, ...` line of a worker's message, at most (cut deterministically). */
 export const OUTCOMES_LINE_MAX_CHARS = 240
+/** The longest task_mode name. */
+const TASK_MODE_MAX_CHARS = 'refactor'.length
+const NO_TEST_SEAM = '(none agreed: test at the narrowest public interface)'
+
+/** A Sonnet worker's `MODE: <task_mode> | TEST_SEAM: <seam>` line. */
+export function taskModeLine(mode: TaskMode, testSeam: string | undefined): string {
+  return `MODE: ${mode} | TEST_SEAM: ${testSeam === undefined ? NO_TEST_SEAM : testSeam.replace(/\s+/g, ' ').trim()}\n`
+}
+
+/** The MODE / TEST_SEAM line, at most. */
+export const TASK_MODE_LINE_MAX_CHARS = 'MODE:  | TEST_SEAM: \n'.length + TASK_MODE_MAX_CHARS + Math.max(TEST_SEAM_MAX_CHARS, NO_TEST_SEAM.length)
 const MISSION_ID_MAX_CHARS = 64
 const TASK_ID_MAX_CHARS = 64
 const TASK_TITLE_MAX = 90
 
 /**
  * The most characters the per-task lines ahead of the task framing can take in a worker's turn-1
- * message: `<cswarm-mission id>` + its <= 1,500-char body, the `TASK <id>: <title>` line and the
- * bounded OUTCOMES line. measure-task cannot see the mission, so exact mode adds this worst case
+ * message: `<cswarm-mission id>` + its <= 1,500-char body, the `TASK <id>: <title>` line, the
+ * bounded OUTCOMES line and (Sonnet) the MODE / TEST_SEAM line. measure-task cannot see the mission, so exact mode adds this worst case
  * to the framing piece at one token per character (pessimistic for ASCII and CJK alike); in
  * fallback mode it is covered by `basePromptFallbackTokens` (a spec checks it fits per tier).
  */
@@ -151,7 +181,26 @@ export const WORKER_HEADER_MAX_CHARS =
   TASK_ID_MAX_CHARS +
   TASK_TITLE_MAX +
   OUTCOMES_LINE_MAX_CHARS +
-  1
+  1 +
+  TASK_MODE_LINE_MAX_CHARS
+
+/**
+ * The wave's `<REPO_LESSONS>...</REPO_LESSONS>` block (tags included), at most: the repo's past
+ * mistakes, snapshotted once per wave and injected right after the mission header of every Sonnet
+ * worker and fixer, the orchestrator and the reviewer. Byte-capped, so its pessimistic token count
+ * is bytes / 2, like any injected file.
+ */
+export const REPO_LESSONS_MAX_BYTES = 700
+export const REPO_LESSONS_MAX_TOKENS = Math.ceil(REPO_LESSONS_MAX_BYTES / 2)
+
+/**
+ * Pessimistic turn-1 tokens a worker message holds beyond its measured framing and files: the
+ * WORKER_HEADER_MAX_CHARS lines at one token per character, plus (Sonnet) a full REPO_LESSONS block.
+ * measure-task adds this in exact mode; basePromptFallbackTokens must cover it in fallback mode.
+ */
+export function workerHeaderMaxTokens(tier: WorkerTier): number {
+  return WORKER_HEADER_MAX_CHARS + (tier === 'sonnet' ? REPO_LESSONS_MAX_TOKENS : 0)
+}
 
 /** A stand-in the size of an upstream creation's reserve, so its bytes are framed like any file. */
 export function reservePlaceholder(bytes: number): string {

@@ -1,12 +1,18 @@
 // Static 1-hop local import scanner: which repository files does an edit target import directly?
 // Heuristic by design (no parser): comments are stripped first so commented-out imports never
 // count, string literals are kept intact so `'http://x'` is not read as a comment.
+//
+// Relative imports need no config (TS/JS `./x`, Python `from .x`). Config-aware resolution, read
+// once per measurement by loadImportConfig and silently absent when the file is missing or
+// malformed: tsconfig.json / jsconfig.json `baseUrl` + `paths` aliases (JSONC, one local `extends`),
+// composer.json PSR-4 (`autoload` + `autoload-dev`) for PHP `use`, and go.mod's module path for Go.
+// A repo with none of them (a shell, Make or Incus CLI project) gets no assumption and no warning.
 import { posix } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
 import type { RepoReader } from './repo-reader'
 
-export type ImportLanguage = 'js' | 'python' | 'go'
+export type ImportLanguage = 'js' | 'python' | 'go' | 'php'
 
 const JS_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']
 
@@ -15,6 +21,7 @@ export function languageOf(path: string): ImportLanguage | undefined {
   if (JS_EXTENSIONS.includes(ext)) return 'js'
   if (ext === '.py') return 'python'
   if (ext === '.go') return 'go'
+  if (ext === '.php') return 'php'
   return undefined
 }
 
@@ -46,6 +53,14 @@ export function stripComments(text: string, language: ImportLanguage): string {
         continue
       }
     } else {
+      // PHP also has `#` line comments (but `#[...]` is an attribute).
+      if (language === 'php' && c === '#' && next !== '[') {
+        const end = text.indexOf('\n', i)
+        const stop = end === -1 ? n : end
+        out += blank(text.slice(i, stop))
+        i = stop
+        continue
+      }
       if (c === '/' && next === '/') {
         const end = text.indexOf('\n', i)
         const stop = end === -1 ? n : end
@@ -61,7 +76,7 @@ export function stripComments(text: string, language: ImportLanguage): string {
         continue
       }
     }
-    if (c === '"' || c === "'" || (c === '`' && language !== 'python')) {
+    if (c === '"' || c === "'" || (c === '`' && language !== 'python' && language !== 'php')) {
       // A Go raw string (`...`) has no escapes; everything else honours backslashes.
       const escapes = !(c === '`' && language === 'go')
       let j = i + 1
@@ -88,16 +103,22 @@ const JS_PATTERNS = [
   /\brequire\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
 ]
 
-/** Local (`./`, `../`) specifiers of a JS/TS file, in order of appearance, deduplicated. */
-export function jsLocalSpecifiers(stripped: string): string[] {
+/** Every module specifier of a JS/TS file, in order of appearance, deduplicated. */
+export function jsSpecifiers(stripped: string): string[] {
   const found = new Map<number, string>()
   for (const pattern of JS_PATTERNS) {
-    for (const match of stripped.matchAll(pattern)) {
-      const spec = match[2] as string
-      if (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../')) found.set(match.index ?? 0, spec)
-    }
+    for (const match of stripped.matchAll(pattern)) found.set(match.index ?? 0, match[2] as string)
   }
   return [...new Set([...found.entries()].sort((a, b) => a[0] - b[0]).map(([, spec]) => spec))]
+}
+
+function isRelativeSpecifier(spec: string): boolean {
+  return spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../')
+}
+
+/** Local (`./`, `../`) specifiers of a JS/TS file, in order of appearance, deduplicated. */
+export function jsLocalSpecifiers(stripped: string): string[] {
+  return jsSpecifiers(stripped).filter(isRelativeSpecifier)
 }
 
 /** Repo-relative join; undefined when the result leaves the repository or is not a safe path. */
@@ -136,16 +157,229 @@ function firstFile(reader: RepoReader, candidates: readonly string[]): string | 
   return candidates.find(candidate => reader.probe(candidate) === 'file')
 }
 
-function scanJs(reader: RepoReader, importer: string, stripped: string): string[] {
+function scanJs(reader: RepoReader, importer: string, stripped: string, aliases: TsAliases | undefined): string[] {
   const dir = posix.dirname(importer) === '.' ? '' : posix.dirname(importer)
+  const fromTs = TS_IMPORTERS.includes(posix.extname(importer))
   const out: string[] = []
-  for (const spec of jsLocalSpecifiers(stripped)) {
-    const base = repoJoin(dir, spec)
-    if (base === undefined) continue
-    const hit = firstFile(reader, jsCandidates(base, TS_IMPORTERS.includes(posix.extname(importer))))
+  for (const spec of jsSpecifiers(stripped)) {
+    if (isRelativeSpecifier(spec)) {
+      const base = repoJoin(dir, spec)
+      if (base === undefined) continue
+      const hit = firstFile(reader, jsCandidates(base, fromTs))
+      if (hit !== undefined) out.push(hit)
+      continue
+    }
+    if (aliases === undefined) continue
+    const hit = resolveTsAlias(reader, aliases, spec, fromTs)
     if (hit !== undefined) out.push(hit)
   }
   return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// tsconfig.json / jsconfig.json aliases
+
+/** `compilerOptions.paths` resolved to repo-relative bases (`@/*` -> `src/*`), and `baseUrl` (repo-relative, '' is the root). */
+export type TsAliases = { paths: { pattern: string; targets: string[] }[]; baseUrl?: string }
+
+/**
+ * JSONC -> JSON: `//` and `/* *\/` comments and trailing commas removed, strings untouched.
+ * Undefined when the result still does not parse.
+ */
+export function parseJsonc(text: string): unknown {
+  const stripped = stripComments(text.replace(/^\uFEFF/, ''), 'js')
+  let out = ''
+  for (let i = 0; i < stripped.length; i++) {
+    const c = stripped[i] as string
+    if (c === '"') {
+      let j = i + 1
+      while (j < stripped.length && stripped[j] !== '"') j += stripped[j] === '\\' ? 2 : 1
+      out += stripped.slice(i, j + 1)
+      i = j
+      continue
+    }
+    if (c === ',') {
+      const rest = /^\s*([}\]])/.exec(stripped.slice(i + 1))
+      if (rest !== null) continue
+    }
+    out += c
+  }
+  try {
+    return JSON.parse(out) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+function readJsonc(reader: RepoReader, path: string): Record<string, unknown> | undefined {
+  if (reader.probe(path) !== 'file') return undefined
+  const parsed = parseJsonc(reader.read(path).toString('utf8'))
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined
+}
+
+type CompilerOptions = { baseUrl?: string; paths?: Record<string, unknown>; dir: string; pathsDir: string }
+
+function compilerOptionsOf(config: Record<string, unknown>, dir: string): CompilerOptions {
+  const options = config.compilerOptions
+  const out: CompilerOptions = { dir, pathsDir: dir }
+  if (typeof options !== 'object' || options === null) return out
+  const o = options as Record<string, unknown>
+  if (typeof o.baseUrl === 'string') {
+    const base = repoJoin(dir, o.baseUrl === '' ? '.' : o.baseUrl)
+    out.baseUrl = base ?? (posix.normalize(posix.join(dir === '' ? '.' : dir, o.baseUrl)) === '.' ? '' : undefined)
+  }
+  if (typeof o.paths === 'object' && o.paths !== null && !Array.isArray(o.paths)) out.paths = o.paths as Record<string, unknown>
+  return out
+}
+
+/**
+ * The repo's TS/JS path aliases: `tsconfig.json` (else `jsconfig.json`) at the root, merged over at
+ * most one local relative `extends` file inside the repo (the child's baseUrl / paths win; paths
+ * resolve against baseUrl, else against the file that declares them). Undefined with no config,
+ * no alias, or anything malformed.
+ */
+export function readTsAliases(reader: RepoReader): TsAliases | undefined {
+  try {
+    const name = reader.probe('tsconfig.json') === 'file' ? 'tsconfig.json' : reader.probe('jsconfig.json') === 'file' ? 'jsconfig.json' : undefined
+    if (name === undefined) return undefined
+    const config = readJsonc(reader, name)
+    if (config === undefined) return undefined
+    const own = compilerOptionsOf(config, '')
+    let parent: CompilerOptions | undefined
+    const extendsList = Array.isArray(config.extends) ? config.extends : [config.extends]
+    const local = extendsList.find((item): item is string => typeof item === 'string' && (item.startsWith('./') || item.startsWith('../')))
+    if (local !== undefined) {
+      const path = repoJoin('', local)
+      const file = path === undefined ? undefined : [path, `${path}.json`].find(candidate => reader.probe(candidate) === 'file')
+      const parentConfig = file === undefined ? undefined : readJsonc(reader, file)
+      if (file !== undefined && parentConfig !== undefined) parent = compilerOptionsOf(parentConfig, posix.dirname(file) === '.' ? '' : posix.dirname(file))
+    }
+    const baseUrl = own.baseUrl ?? parent?.baseUrl
+    const declared = own.paths !== undefined ? own : parent?.paths !== undefined ? parent : undefined
+    const pathsBase = baseUrl ?? declared?.dir ?? ''
+    const paths: TsAliases['paths'] = []
+    for (const [pattern, raw] of Object.entries(declared?.paths ?? {})) {
+      if ((pattern.match(/\*/g) ?? []).length > 1 || !Array.isArray(raw)) continue
+      const targets = raw.filter((item): item is string => typeof item === 'string' && (item.match(/\*/g) ?? []).length <= 1)
+      if (targets.length > 0) paths.push({ pattern, targets: targets.map(target => (pathsBase === '' ? target : `${pathsBase}/${target}`)) })
+    }
+    if (paths.length === 0 && baseUrl === undefined) return undefined
+    return { paths, ...(baseUrl === undefined ? {} : { baseUrl }) }
+  } catch {
+    return undefined
+  }
+}
+
+/** The repo file a non-relative specifier names through `paths` (then `baseUrl`), if any. */
+export function resolveTsAlias(reader: RepoReader, aliases: TsAliases, spec: string, fromTypeScript = true): string | undefined {
+  for (const { pattern, targets } of aliases.paths) {
+    const star = pattern.indexOf('*')
+    let captured: string | undefined
+    if (star === -1) captured = spec === pattern ? '' : undefined
+    else {
+      const prefix = pattern.slice(0, star)
+      const suffix = pattern.slice(star + 1)
+      if (spec.length >= prefix.length + suffix.length && spec.startsWith(prefix) && spec.endsWith(suffix)) captured = spec.slice(prefix.length, spec.length - suffix.length)
+    }
+    if (captured === undefined) continue
+    for (const target of targets) {
+      const base = repoJoin('', target.replace('*', captured))
+      if (base === undefined) continue
+      const hit = firstFile(reader, jsCandidates(base, fromTypeScript))
+      if (hit !== undefined) return hit
+    }
+  }
+  if (aliases.baseUrl !== undefined) {
+    const base = repoJoin(aliases.baseUrl, spec)
+    if (base !== undefined) return firstFile(reader, jsCandidates(base, fromTypeScript))
+  }
+  return undefined
+}
+
+// ---------------------------------------------------------------------------------------------
+// composer.json PSR-4
+
+/** Namespace prefix (`App\\`) -> repo directories, longest prefix first. */
+export type Psr4Map = { prefix: string; dirs: string[] }[]
+
+/** composer.json `autoload["psr-4"]` and `autoload-dev["psr-4"]`; undefined when absent or malformed. */
+export function readPsr4Map(reader: RepoReader): Psr4Map | undefined {
+  try {
+    if (reader.probe('composer.json') !== 'file') return undefined
+    const parsed = JSON.parse(reader.read('composer.json').toString('utf8')) as Record<string, unknown>
+    const map = new Map<string, string[]>()
+    for (const section of ['autoload', 'autoload-dev']) {
+      const psr4 = (parsed[section] as Record<string, unknown> | undefined)?.['psr-4']
+      if (typeof psr4 !== 'object' || psr4 === null) continue
+      for (const [prefix, raw] of Object.entries(psr4 as Record<string, unknown>)) {
+        const dirs = (Array.isArray(raw) ? raw : [raw]).filter((item): item is string => typeof item === 'string')
+        const normalized = prefix.replace(/^\\+/, '')
+        const list = map.get(normalized) ?? []
+        for (const dir of dirs) {
+          const clean = dir.replace(/\/+$/, '')
+          const joined = clean === '' || clean === '.' ? '' : repoJoin('', clean)
+          if (joined !== undefined && !list.includes(joined)) list.push(joined)
+        }
+        if (list.length > 0) map.set(normalized, list)
+      }
+    }
+    if (map.size === 0) return undefined
+    return [...map.entries()].map(([prefix, dirs]) => ({ prefix, dirs })).sort((a, b) => b.prefix.length - a.prefix.length || (a.prefix < b.prefix ? -1 : 1))
+  } catch {
+    return undefined
+  }
+}
+
+/** Fully qualified class names a PHP file `use`s: plain, aliased, comma-separated and grouped (`use A\\{B, C\\D as E};`). */
+export function phpUseNames(stripped: string): string[] {
+  const out: string[] = []
+  for (const match of stripped.matchAll(/^[ \t]*use[ \t]+(?!function\b|const\b)([^;]+);/gm)) {
+    const body = (match[1] as string).replace(/\s+/g, ' ').trim()
+    const brace = body.indexOf('{')
+    const items = brace === -1 ? body.split(',').map(item => item.trim()) : body.slice(brace + 1, body.lastIndexOf('}')).split(',').map(item => `${body.slice(0, brace).trim()}${item.trim()}`)
+    for (const item of items) {
+      const name = item.split(/\s+as\s+/i)[0]?.trim().replace(/^\\+/, '') ?? ''
+      if (/^[A-Za-z_][\w]*(?:\\[A-Za-z_][\w]*)+$/.test(name)) out.push(name)
+    }
+  }
+  return [...new Set(out)]
+}
+
+function scanPhp(reader: RepoReader, stripped: string, psr4: Psr4Map | undefined): string[] {
+  if (psr4 === undefined) return []
+  const out: string[] = []
+  for (const name of phpUseNames(stripped)) {
+    const entry = psr4.find(item => item.prefix === '' || name.startsWith(item.prefix))
+    if (entry === undefined) continue
+    const rest = name.slice(entry.prefix.length).split('\\').join('/')
+    for (const dir of entry.dirs) {
+      const file = repoJoin(dir, `${rest}.php`)
+      if (file !== undefined && reader.probe(file) === 'file') {
+        out.push(file)
+        break
+      }
+    }
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Config, read once per measurement
+
+/** What import resolution may know about the repo; every part is optional and absent configs cost nothing. */
+export type ImportConfig = { goModule?: string; tsAliases?: TsAliases; psr4?: Psr4Map }
+
+/** tsconfig/jsconfig aliases, composer PSR-4 and the go.mod module; a missing or malformed file is simply left out. */
+export function loadImportConfig(reader: RepoReader): ImportConfig {
+  let goModule: string | undefined
+  try {
+    goModule = readGoModule(reader)
+  } catch {
+    goModule = undefined
+  }
+  const tsAliases = readTsAliases(reader)
+  const psr4 = readPsr4Map(reader)
+  return { ...(goModule === undefined ? {} : { goModule }), ...(tsAliases === undefined ? {} : { tsAliases }), ...(psr4 === undefined ? {} : { psr4 }) }
 }
 
 const PY_FROM = /^[ \t]*from[ \t]+(\.+)([A-Za-z_][\w.]*)?[ \t]+import[ \t]+(\([^)]*\)|[^\n]+)/gm
@@ -224,17 +458,22 @@ function scanGo(reader: RepoReader, importer: string, stripped: string, goModule
   return out
 }
 
-/** Existing repository files the importer imports directly (one hop), deduplicated, excluding itself. */
-export function scanLocalImports(
-  reader: RepoReader,
-  importer: string,
-  text: string,
-  goModule: string | undefined,
-): string[] {
+/**
+ * Existing repository files the importer imports directly (one hop), deduplicated, excluding
+ * itself. `config` is loadImportConfig's answer (a bare string is the go.mod module, as before).
+ */
+export function scanLocalImports(reader: RepoReader, importer: string, text: string, config: ImportConfig | string | undefined): string[] {
   const language = languageOf(importer)
   if (language === undefined) return []
+  const resolved: ImportConfig = typeof config === 'string' ? { goModule: config } : (config ?? {})
   const stripped = stripComments(text, language)
   const found =
-    language === 'js' ? scanJs(reader, importer, stripped) : language === 'python' ? scanPython(reader, importer, stripped) : scanGo(reader, importer, stripped, goModule)
+    language === 'js'
+      ? scanJs(reader, importer, stripped, resolved.tsAliases)
+      : language === 'python'
+        ? scanPython(reader, importer, stripped)
+        : language === 'php'
+          ? scanPhp(reader, stripped, resolved.psr4)
+          : scanGo(reader, importer, stripped, resolved.goModule)
   return [...new Set(found)].filter(path => path !== importer)
 }

@@ -11,7 +11,7 @@ Never order waves by hand. A deterministic script checks the plan and packs it.
 
 ## Run
 
-1. Write every admitted task to `.swarm/tasks.json` as `{ "tasks": [...] }`. Each task has `task_id` (a slug), a human-readable `title` (5..90 chars), `tier`, `read_only_refs`, `edit_targets`, `exclusive_resources` (optional), `depends_on`, `satisfies_outcomes`, `produces_proofs`, `contract`, `verify_cmd` and `receipt_hash`.
+1. Write every admitted task to `.swarm/tasks.json` as `{ "tasks": [...] }`. Each task has `task_id` (a slug), a human-readable `title` (5..90 chars), `tier`, `read_only_refs`, `edit_targets`, `exclusive_resources` (optional), `depends_on`, `satisfies_outcomes`, `produces_proofs`, `contract`, `verify_cmd` and `receipt_hash`. Give each Sonnet task `task_mode` (`feature` | `bugfix` | `refactor` | `wiring`, default `feature`) and `test_seam`: one line of at most 160 chars naming the public interface its tests cross (exported API, CLI, endpoint, package boundary). A `wiring` task proves itself with build or typecheck.
 2. Run: `node "${CLAUDE_SKILL_DIR}/scripts/plan-waves.mjs" --tasks .swarm/tasks.json --board .swarm/board.json --out .swarm/execution-plan.md --max-per-wave 3`
 3. Exit 0: the board, `.swarm/task-packets.json` and the plan are written. Exit 1: read `error.details`, fix every issue, run again. Exit 2: bad flags.
 
@@ -33,7 +33,7 @@ A task runs only after every task it depends on has merged in an earlier wave. R
 
 ## Closure gates, every wave, in order
 
-1. `reviewer-w<N>` on `claude-opus-5-5`, starting from a fresh context with no history. It runs the 3-axis review, a security pass and the Outcome Audit Matrix.
+1. `reviewer-w<N>` on `claude-opus-5-5`, starting from a fresh context with no history. It gives two unblended verdicts: `spec_verdict` (every `OC-*`, `INV-*`, `PR-*` id, via the Outcome Audit Matrix) and `standards_verdict` with `standards_findings` (tests only at `test_seam`, no internal mocks or tautological tests, no pass-through bloat). The wave passes only when both are `PASS` and every proof passed; either failing starts a silent fix cycle (at most 2 reviews).
 2. The deterministic merge & proof gate: `merge_cmd`, then that wave's `PR-*` proofs.
 
 Wave N's worker contexts retire only after both gates pass. Later waves start with fresh workers and a receipt refresh.

@@ -566,7 +566,7 @@ export function finalizeActiveLedger(ledger: readonly AgentTokenLedgerEntry[], l
 
 /** Board statuses no supervisor resumes: such a board is archived before the next mission starts. */
 export const ARCHIVABLE_BOARD_STATUSES: readonly BoardStatus[] = ['DONE', 'BLOCKED', 'FAILED', 'ABORTED']
-/** The run files that move into `.swarm/archive/<mission_id>-<ts>/` (telemetry, cache and the key stay). */
+/** The run files that move into `.swarm/archive/<mission_id>-<ts>/` (telemetry, cache, lessons.jsonl and the key stay). */
 export const ARCHIVED_RUN_FILES = ['board.json', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal'] as const
 
 export function archiveRoot(repoRoot: string): string {
@@ -616,8 +616,8 @@ function relativeTo(root: string, path: string): string {
  * Moves a finished run out of the way so the next mission can start: `board.json`,
  * `task-packets.json`, `execution-plan.md`, its own `proposed-mission.json` and `abort.signal` go
  * into `.swarm/archive/<mission_id>-<compact_utc_ts>/`, and `.swarm/wt/_staging` is removed while
- * the `swarm/<mission_id>` branch stays. `.swarm/telemetry/`, `.swarm/cache/` and the receipt key
- * are never touched.
+ * the `swarm/<mission_id>` branch stays. `.swarm/telemetry/`, `.swarm/cache/`, `.swarm/lessons.jsonl`
+ * and the receipt key are never touched.
  *
  * Refuses (SWARM_ALREADY_RUNNING) an active board whose supervisor is alive. An active board whose
  * supervisor is gone is archived only with `allowOrphaned`, after its worker worktrees are saved as

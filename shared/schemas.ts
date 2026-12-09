@@ -81,7 +81,6 @@ const TOKEN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const OC_ID = /^OC-[A-Za-z0-9][A-Za-z0-9_-]*$/
 const INV_ID = /^INV-[A-Za-z0-9][A-Za-z0-9_-]*$/
 const PR_ID = /^PR-[A-Za-z0-9][A-Za-z0-9_-]*$/
-const ANY_ANCHOR_ID = /^(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*$/
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
@@ -597,6 +596,20 @@ export type TaskPacket = {
   /** Required for Sonnet; may be empty for Haiku. */
   verify_cmd: string
   receipt_hash: string
+  /** How the worker proves the change; absent means "feature". Not a budget field: receipts ignore it. */
+  task_mode?: TaskMode
+  /** The public interface the tests cross (API, CLI, endpoint, package boundary); <= 160 chars, one line. */
+  test_seam?: string
+}
+
+export type TaskMode = 'feature' | 'bugfix' | 'refactor' | 'wiring'
+export const TASK_MODES: readonly TaskMode[] = ['feature', 'bugfix', 'refactor', 'wiring']
+export const DEFAULT_TASK_MODE: TaskMode = 'feature'
+export const TEST_SEAM_MAX_CHARS = 160
+
+/** A packet's task_mode, "feature" when the orchestrator left it out. */
+export function taskModeOf(task: Pick<TaskPacket, 'task_mode'>): TaskMode {
+  return task.task_mode ?? DEFAULT_TASK_MODE
 }
 
 export const WORKER_TIERS: readonly WorkerTier[] = ['haiku', 'sonnet']
@@ -637,7 +650,7 @@ const TASK_FIELDS = [
 ] as const
 
 function checkTaskPacket(value: unknown, path: string, errors: Errors): void {
-  const task = readObject(value, path, errors, TASK_FIELDS, ['exclusive_resources'])
+  const task = readObject(value, path, errors, TASK_FIELDS, ['exclusive_resources', 'task_mode', 'test_seam'])
   if (task === undefined) return
   const taskId = readString(task.task_id, child(path, 'task_id'), errors, { pattern: TOKEN_ID, patternName: 'task id' })
   readTaskTitle(task.title, child(path, 'title'), errors)
@@ -673,6 +686,11 @@ function checkTaskPacket(value: unknown, path: string, errors: Errors): void {
     pattern: HEX64,
     patternName: '64-char lowercase hex hash',
   })
+  if (task.task_mode !== undefined) readEnum(task.task_mode, child(path, 'task_mode'), errors, TASK_MODES)
+  if (task.test_seam !== undefined) {
+    const seam = readString(task.test_seam, child(path, 'test_seam'), errors, { nonEmpty: true, maxLength: TEST_SEAM_MAX_CHARS })
+    if (seam !== undefined && /[\x00-\x1f\x7f]/.test(seam)) errors.push(`${child(path, 'test_seam')}: must be one line with no control characters`)
+  }
 
   if (tier === 'haiku' && Array.isArray(task.edit_targets) && task.edit_targets.length > 0) {
     errors.push(`${path}.edit_targets: must be empty for tier "haiku" (read-only), got ${task.edit_targets.length}`)
@@ -807,7 +825,9 @@ export function validateResultPacket(value: unknown): ValidationResult<ResultPac
 
 export type MatrixStatus = 'PASS' | 'FAIL' | 'UNPROVEN'
 export type MatrixEntry = { id: string; status: MatrixStatus; evidence: string }
+/** `outcome_id` names the OC-*, INV-* or PR-* id a fix restores, or `STD-<n>`: standards_findings[n - 1]. */
 export type ReviewFix = { outcome_id: string; file: string; line?: number; issue: string; required_fix: string }
+export type ReviewAxisVerdict = 'PASS' | 'FAIL'
 
 export type ReviewPacket = {
   verdict: 'PASS' | 'FAIL'
@@ -816,22 +836,51 @@ export type ReviewPacket = {
   proof_matrix: MatrixEntry[]
   fixes: ReviewFix[]
   summary: string
+  /**
+   * Axis 1, strict OC-* / INV-* / PR-* compliance. Axis 2, engineering standards: tests cross only
+   * the agreed test_seam, no mocks of the repo's own modules, no tautological tests, no
+   * pass-through bloat, repo lessons respected. The axes are never blended: the wave passes only
+   * when both are PASS (reviewFailureReasons). Optional so packets written before 0.1.12 still
+   * parse; a packet without them never passes the gate.
+   */
+  spec_verdict?: ReviewAxisVerdict
+  standards_verdict?: ReviewAxisVerdict
+  standards_findings?: string[]
 }
 
 export const MATRIX_STATUSES: readonly MatrixStatus[] = ['PASS', 'FAIL', 'UNPROVEN']
+export const REVIEW_AXIS_VERDICTS: readonly ReviewAxisVerdict[] = ['PASS', 'FAIL']
+export const STANDARDS_FINDINGS_MAX = 20
+export const STANDARDS_FINDING_MAX_CHARS = 400
+const FIX_REF_ID = /^(?:(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*|STD-[1-9][0-9]*)$/
 
 export function validateReviewPacket(value: unknown): ValidationResult<ReviewPacket> {
   const errors: Errors = []
-  const packet = readObject(value, '$', errors, [
-    'verdict',
-    'outcome_matrix',
-    'invariant_matrix',
-    'proof_matrix',
-    'fixes',
-    'summary',
-  ])
+  const packet = readObject(
+    value,
+    '$',
+    errors,
+    ['verdict', 'outcome_matrix', 'invariant_matrix', 'proof_matrix', 'fixes', 'summary'],
+    ['spec_verdict', 'standards_verdict', 'standards_findings'],
+  )
   if (packet !== undefined) {
     const verdict = readEnum(packet.verdict, '$.verdict', errors, ['PASS', 'FAIL'] as const)
+    const specVerdict = packet.spec_verdict === undefined ? undefined : readEnum(packet.spec_verdict, '$.spec_verdict', errors, REVIEW_AXIS_VERDICTS)
+    const standardsVerdict = packet.standards_verdict === undefined ? undefined : readEnum(packet.standards_verdict, '$.standards_verdict', errors, REVIEW_AXIS_VERDICTS)
+    const findings =
+      packet.standards_findings === undefined
+        ? undefined
+        : readStringArray(packet.standards_findings, '$.standards_findings', errors, { item: { nonEmpty: true, maxLength: STANDARDS_FINDING_MAX_CHARS } })
+    if (findings !== undefined && findings.length > STANDARDS_FINDINGS_MAX) errors.push(`$.standards_findings: at most ${STANDARDS_FINDINGS_MAX} items, got ${findings.length}`)
+    if ((packet.standards_verdict === undefined) !== (packet.standards_findings === undefined)) {
+      errors.push('$.standards_findings: standards_verdict and standards_findings come together')
+    }
+    if (standardsVerdict === 'FAIL' && findings !== undefined && findings.length === 0) {
+      errors.push('$.standards_findings: standards_verdict "FAIL" requires at least one finding')
+    }
+    for (const [name, axis] of [['spec_verdict', specVerdict], ['standards_verdict', standardsVerdict]] as const) {
+      if (axis === 'FAIL' && Array.isArray(packet.fixes) && packet.fixes.length === 0) errors.push(`$.fixes: ${name} "FAIL" requires at least one fix`)
+    }
     const matrices: [string, RegExp, string][] = [
       ['outcome_matrix', OC_ID, 'OC-* id'],
       ['invariant_matrix', INV_ID, 'INV-* id'],
@@ -862,10 +911,13 @@ export function validateReviewPacket(value: unknown): ValidationResult<ReviewPac
       const itemPath = `$.fixes[${index}]`
       const fix = readObject(item, itemPath, errors, ['outcome_id', 'file', 'issue', 'required_fix'], ['line'])
       if (fix === undefined) return
-      readString(fix.outcome_id, `${itemPath}.outcome_id`, errors, {
-        pattern: ANY_ANCHOR_ID,
-        patternName: 'OC-*/INV-*/PR-* id',
+      const ref = readString(fix.outcome_id, `${itemPath}.outcome_id`, errors, {
+        pattern: FIX_REF_ID,
+        patternName: 'OC-*/INV-*/PR-* or STD-<n> id',
       })
+      if (ref?.startsWith('STD-') === true && Number(ref.slice(4)) > (findings?.length ?? 0)) {
+        errors.push(`${itemPath}.outcome_id: ${ref} names no standards_findings entry`)
+      }
       if (fix.file !== undefined) {
         readRepoPath(fix.file, `${itemPath}.file`, errors, { allowLineRange: false, allowGlobs: false })
       }
@@ -882,14 +934,24 @@ export function validateReviewPacket(value: unknown): ValidationResult<ReviewPac
 }
 
 /**
- * Why a review cannot pass, mechanically: the reviewer's own FAIL, any required id missing from
- * its matrix or not PASS (FAIL or UNPROVEN), any matrix entry that FAILs, or no required ids.
- * Empty means the review passes.
+ * Why a review cannot pass, mechanically: the reviewer's own FAIL, a spec or standards axis that
+ * is not PASS (missing counts as not PASS), any required id missing from its matrix or not PASS
+ * (FAIL or UNPROVEN), any matrix entry that FAILs, or no required ids. Empty means the review passes.
  */
 export function reviewFailureReasons(packet: ReviewPacket, requiredIds: readonly string[]): string[] {
   const reasons: string[] = []
   if (packet.verdict !== 'PASS') {
     reasons.push(`reviewer verdict is ${packet.verdict}`)
+  }
+  // Two unblended axes: a PASS on one never masks a FAIL (or a silence) on the other.
+  if (packet.spec_verdict !== 'PASS') {
+    reasons.push(`spec axis: ${packet.spec_verdict === undefined ? 'spec_verdict missing' : `spec_verdict is ${packet.spec_verdict}`}`)
+  }
+  if (packet.standards_verdict !== 'PASS') {
+    const first = packet.standards_findings?.[0]
+    reasons.push(
+      `standards axis: ${packet.standards_verdict === undefined ? 'standards_verdict missing' : `standards_verdict is ${packet.standards_verdict}`}${first === undefined ? '' : ` (${first})`}`,
+    )
   }
   if (requiredIds.length === 0) {
     reasons.push('no required ids were given')
@@ -1868,6 +1930,8 @@ export const CANDIDATE_EXTRA_FIELDS = [
   'pickup_branch',
   'pickup_pr',
   'receipt_hash',
+  'task_mode',
+  'test_seam',
 ] as const
 
 /** The file part of a canonical spec: `src/a.ts:3-9` -> `src/a.ts`. */

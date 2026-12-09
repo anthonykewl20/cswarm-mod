@@ -27,6 +27,7 @@ import type {
   BudgetPolicy,
   BudgetReceipt,
   OutcomeAnchor,
+  TaskMode,
   TaskPacket,
   TaskProgressRecord,
   WaveProofGate,
@@ -202,6 +203,9 @@ function packetOf(task: Record<string, unknown>, payload: BudgetManifestPayload,
     contract: payload.contract,
     verify_cmd: payload.verify_cmd,
     receipt_hash: task.receipt_hash as string,
+    // Not budget fields: the receipt does not cover them, the packet carries them to the worker and reviewer.
+    ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode as TaskMode }),
+    ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam as string }),
   }
 }
 

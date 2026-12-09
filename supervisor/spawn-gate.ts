@@ -15,10 +15,16 @@ export const DEFAULT_MAX_CONCURRENT_WORKERS = 3
 
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
-/** What each worker tier runs as. The policy must agree; callers may not override it. */
-export const PINNED_TIERS: Readonly<Record<WorkerTier, { model: string; effort: Effort }>> = {
-  haiku: { model: 'claude-haiku-5-5', effort: 'low' },
-  sonnet: { model: 'claude-sonnet-5-5', effort: 'medium' },
+/**
+ * What each worker tier runs as; callers may not override it. `effort` is what the Agent SDK is
+ * asked for. `policyThinking` is the effort budget-policy.json pins the tier's budget at (its
+ * `thinking`, inside policy_hash): the policy must agree with it. Sonnet coders and fixers route one
+ * level above their budget pin (`high`): decisive turns waste fewer retries, while the budget, the
+ * policy and every signed receipt stay exactly as they were.
+ */
+export const PINNED_TIERS: Readonly<Record<WorkerTier, { model: string; effort: Effort; policyThinking: Effort }>> = {
+  haiku: { model: 'claude-haiku-5-5', effort: 'low', policyThinking: 'low' },
+  sonnet: { model: 'claude-sonnet-5-5', effort: 'high', policyThinking: 'medium' },
 }
 
 export const READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob'] as const
@@ -149,8 +155,8 @@ export class SpawnGate {
     const tier = task.tier
     const tierPolicy = policy[tier]
     const pinned = PINNED_TIERS[tier]
-    if (tierPolicy.model !== pinned.model || tierPolicy.thinking !== pinned.effort) {
-      fail('POLICY_PIN_VIOLATION', `budget-policy.json pins ${tier} to ${tierPolicy.model}/${tierPolicy.thinking}; it must be ${pinned.model}/${pinned.effort}`)
+    if (tierPolicy.model !== pinned.model || tierPolicy.thinking !== pinned.policyThinking) {
+      fail('POLICY_PIN_VIOLATION', `budget-policy.json pins ${tier} to ${tierPolicy.model}/${tierPolicy.thinking}; it must be ${pinned.model}/${pinned.policyThinking}`)
     }
     if (request.requestedModel !== undefined && request.requestedModel !== pinned.model) {
       fail('MODEL_OVERRIDE_FORBIDDEN', `${tier} workers run ${pinned.model}; ${JSON.stringify(request.requestedModel)} was requested`)

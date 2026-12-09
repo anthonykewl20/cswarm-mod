@@ -66,7 +66,8 @@ function pidAlive(pid: number): boolean {
 
 const sleep = (ms: number) => new Promise<void>(done => setTimeout(done, ms))
 
-async function withAppendLock<T>(lockPath: string, fn: () => T, timeoutMs = TELEMETRY_LOCK_TIMEOUT_MS): Promise<T> {
+/** Runs `fn` while holding the exclusive lockfile `lockPath` (stale locks of dead pids are broken). */
+export async function withAppendLock<T>(lockPath: string, fn: () => T, timeoutMs = TELEMETRY_LOCK_TIMEOUT_MS): Promise<T> {
   const token = randomBytes(16).toString('hex')
   const deadline = Date.now() + timeoutMs
   for (let attempt = 0; ; attempt++) {
@@ -168,7 +169,7 @@ const MERGE_CODES = new Set(['MERGE_CONFLICT', 'MERGE_FAILED', 'UNAUTHORIZED_FIL
 /** The telemetry category of a stop code (`VERIFY_FAILED` -> VERIFY_FAIL, ...). */
 export function failureCategoryOfCode(code: string): TelemetryFailureCategory {
   if (code === 'ABORTED') return 'ABORTED'
-  if (code === 'VERIFY_FAILED') return 'VERIFY_FAIL'
+  if (code === 'VERIFY_FAILED' || code === 'UNVERIFIED_FINAL_EDIT' || code === 'VACUOUS_VERIFY_NO_TESTS' || code === 'UNFINISHED_STUB_MARKER') return 'VERIFY_FAIL'
   if (code === 'HARD_CAP_BREACH') return 'CONTEXT_CAP'
   if (code === 'REPEATED_NEED_CONTEXT' || code === 'OVERSIZED_NEED_CONTEXT') return 'NEED_CONTEXT'
   if (MERGE_CODES.has(code)) return 'MERGE_CONFLICT'

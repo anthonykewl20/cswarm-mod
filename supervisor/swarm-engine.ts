@@ -19,6 +19,7 @@ import {
   computeEffectiveReviewVerdict,
   requiredAnchorIds,
   reviewFailureReasons,
+  taskModeOf,
   telemetryArtifactDir,
   telemetryRecordId,
   validateMissionPacket,
@@ -63,8 +64,12 @@ import {
   writeBoardAtomic,
   writeTaskPackets,
 } from './board-store'
+import { ANTI_SLACK_CODES, addedLinesOfDiff, addedLinesOfNewFile, anchorPermitsPlaceholders, detectVacuousVerify, isUnverifiedFinalEdit, readLogForScan, scanStubMarkers } from './anti-slack'
+import type { AddedLine } from './anti-slack'
 import { capResultPacket, truncateDeterministic } from './circuit-breaker'
-import { runDeterministicCommand } from './deterministic-runner'
+import { runDeterministicCommand, stripVerifyNoise, toolchainBinDirs } from './deterministic-runner'
+import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, repoLessonsBlock, specReviewLesson, standardsReviewLesson } from './lessons-store'
+import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask } from './measure-task'
 import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
@@ -113,6 +118,10 @@ export const ABORT_SIGNAL_FILE = 'abort.signal'
 const ABORT_POLL_MS = 250
 const PROGRESS_MESSAGE_MAX = 200
 const CONTRACT_MAX_CHARS = 4_000
+/** At most this many lessons are recorded from one failed review. */
+const REVIEW_LESSONS_MAX = 6
+/** Gate stops charged to the verify step in telemetry: a failing verify, and the three anti-slacking checks. */
+const VERIFY_GATE_CODES: ReadonlySet<string> = new Set(['VERIFY_FAILED', ...ANTI_SLACK_CODES])
 
 export function abortSignalPath(repoRoot: string): string {
   return join(repoRoot, '.swarm', ABORT_SIGNAL_FILE)
@@ -222,6 +231,8 @@ export class SwarmEngine {
   private telemetry: TelemetryRecorder | undefined
   /** MUST_SPLIT verdicts per task id this supervisor measured, for telemetry's splits_before_admit. */
   private readonly splits = new Map<string, number>()
+  /** The `<REPO_LESSONS>` block snapshotted once per wave: every agent of the wave gets the same bytes. */
+  private lessonsSnapshot: { wave: number; block: string } | undefined
 
   constructor(options: SwarmEngineOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
@@ -587,6 +598,36 @@ export class SwarmEngine {
     }
   }
 
+  /**
+   * The wave's `<REPO_LESSONS>` block, read from `.swarm/lessons.jsonl` the first time the wave
+   * asks and reused for the rest of it (orchestrator re-plan, workers, fixers, reviewer), so a
+   * lesson learned mid-wave reaches the next wave, and siblings share one prompt prefix.
+   */
+  private lessonsForWave(wave: number): string {
+    if (this.lessonsSnapshot?.wave === wave) return this.lessonsSnapshot.block
+    let extensions: string[] = []
+    try {
+      const board = readBoard(this.repoRoot)
+      const ids = new Set(board.waves[wave - 1]?.task_ids ?? [])
+      extensions = lessonExtensionsOf(readTaskPackets(this.repoRoot).packets.filter(packet => ids.has(packet.task_id)).flatMap(packet => packet.edit_targets))
+    } catch {
+      extensions = []
+    }
+    const block = repoLessonsBlock(this.repoRoot, extensions)
+    this.lessonsSnapshot = { wave, block }
+    return block
+  }
+
+  /** Records a lesson at $0. Lessons are advice: a failure here never touches the run. */
+  private async learn(input: LessonInput | undefined): Promise<void> {
+    if (input === undefined) return
+    try {
+      await recordLesson(this.repoRoot, input, { now: this.now() })
+    } catch {
+      // recordLesson never throws; this guard keeps it that way.
+    }
+  }
+
   private stagingHead(): string {
     const out = git(this.repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/swarm/${this.missionId}^{commit}`])
     const head = out.stdout.toString('utf8').trim()
@@ -625,6 +666,8 @@ export class SwarmEngine {
    */
   private async runOrchestrator(wave: number, initial: OrchestratorMode): Promise<'PLANNED' | Stop> {
     const baseId = `orch-w${wave}`
+    // Initial planning sees every lesson (no wave yet); a wave re-plan sees the wave's snapshot.
+    const lessons = initial.kind === 'WAVE_REPLAN' ? this.lessonsForWave(wave) : repoLessonsBlock(this.repoRoot, [])
     let checkpoint: OrchestratorCheckpoint | undefined
     const admitted = new Map<string, Record<string, unknown>>()
     for (let attempt = 0; attempt <= MAX_ORCHESTRATOR_ROLLOVERS; attempt++) {
@@ -633,7 +676,7 @@ export class SwarmEngine {
       const board = readBoard(this.repoRoot)
       const stagingHead = this.stagingHead()
       const mode: OrchestratorMode = checkpoint === undefined ? initial : { kind: 'CONTINUATION', checkpoint, board_decisions: board.decisions }
-      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode })
+      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons })
       let planned = false
       const ledgerWave = initial.kind === 'INITIAL' ? 0 : wave
       const result = await this.runAgent({
@@ -729,6 +772,7 @@ export class SwarmEngine {
   private async waveBoundary(wave: number): Promise<void> {
     const board = readBoard(this.repoRoot)
     checkAnchorIntegrity(board)
+    this.lessonsForWave(wave)
     const head = this.stagingHead()
     const entry = board.waves[wave - 1]
     if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
@@ -982,7 +1026,7 @@ export class SwarmEngine {
       await this.setTask(taskId, { status: 'ACTIVE', current_action: 'starting', turn: 0, step_context_tokens: 0 }, `${taskId}: started (${runId})`)
       const board = readBoard(this.repoRoot)
       const files = loadInjectedFiles(this.repoRoot, lease.stagingHead, packet)
-      const input = { mission: this.missionContext(board), task: packet, files }
+      const input = { mission: this.missionContext(board), task: packet, files, lessons: this.lessonsForWave(wave) }
       const prompt = packet.tier === 'haiku' ? buildHaikuGruntPrompt(input) : buildSonnetCoderPrompt(input)
       const live = { ...(board.tasks[taskId] as TaskProgressRecord) }
       result = await this.runAgent({
@@ -1094,6 +1138,7 @@ export class SwarmEngine {
     if (needContext) {
       const missing = [...new Set([...(result.missingFiles ?? []), ...(capped.ok ? (capped.packet.missing_files ?? []) : [])])]
       await this.setTask(taskId, { status: 'NEED_CONTEXT', current_action: '', ...peak }, `${taskId}: needs ${missing.join(', ') || 'more context'}`)
+      await this.learn(needContextLesson({ category: classifyNeedContext(missing), missing, edit_targets: packet.edit_targets, mission_id: this.missionId }))
       return { kind: 'NEED_CONTEXT', taskId, missing }
     }
     if (result.outcome === 'FAILED' && isRateLimitText(result.error)) {
@@ -1118,11 +1163,14 @@ export class SwarmEngine {
       return { kind: 'READY', taskId, lease }
     }
 
-    // Sonnet: verify exactly what will be committed (reuse the worker's own passing run on identical bytes).
+    // Sonnet: verify exactly what will be committed. The worker's own passing run on identical bytes
+    // is reused, unless it edited after its last passing run_verify (UNVERIFIED_FINAL_EDIT): then
+    // the gate verifies on its behalf and a failure is charged to the unverified edit.
     await this.setTask(taskId, { status: 'VERIFYING', current_action: `verifying: ${packet.verify_cmd}`, ...peak }, `${taskId}: verifying`)
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
     const fingerprint = editTargetsFingerprint(worktree, packet.edit_targets)
-    const reused = (result.verifyRuns ?? []).filter(run => run.passed && run.fingerprint === fingerprint).pop()
+    const unverified = isUnverifiedFinalEdit(result.editVerify)
+    const reused = unverified ? undefined : (result.verifyRuns ?? []).filter(run => run.passed && run.fingerprint === fingerprint).pop()
     let exitCode = reused?.exitCode ?? -1
     let logPath = reused?.logPath
     if (reused === undefined) {
@@ -1133,6 +1181,7 @@ export class SwarmEngine {
         cwd: worktree,
         logPath,
         signal: this.controller.signal,
+        prependPath: toolchainBinDirs(worktree, this.repoRoot),
         onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
       })
       probe.verifyDurationMs = Math.max(0, Date.now() - verifyStarted)
@@ -1144,10 +1193,39 @@ export class SwarmEngine {
     }
     probe.verifyExit = exitCode
     if (logPath !== undefined) probe.verifyLog = relative(this.repoRoot, logPath)
+    const logRel = logPath === undefined ? undefined : relative(this.repoRoot, logPath)
     if (exitCode !== 0) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify exited ${exitCode}`)
-      const logRel = logPath === undefined ? undefined : relative(this.repoRoot, logPath)
-      return { kind: 'STOP', stop: new Stop('FAILED', `VERIFY_FAILED: ${taskId}: \`${packet.verify_cmd}\` exited ${exitCode} (log ${logRel ?? ''}); nothing was merged`, taskId, logRel) }
+      const reason = unverified
+        ? `UNVERIFIED_FINAL_EDIT: ${taskId}: the worker edited after its last passing run_verify and \`${packet.verify_cmd}\` now exits ${exitCode} (log ${logRel ?? ''}); nothing was merged`
+        : `VERIFY_FAILED: ${taskId}: \`${packet.verify_cmd}\` exited ${exitCode} (log ${logRel ?? ''}); nothing was merged`
+      const logText = logPath === undefined ? '' : stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
+      await this.learn(gateStopLesson(unverified ? 'UNVERIFIED_FINAL_EDIT' : 'VERIFY_FAILED', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, log_text: logText, exit_code: exitCode }))
+      return { kind: 'STOP', stop: new Stop('FAILED', reason, taskId, logRel) }
+    }
+    const vacuous = reused === undefined && logPath !== undefined ? detectVacuousVerify({ cmd: packet.verify_cmd, output: readLogForScan(logPath), taskMode: taskModeOf(packet) }) : { vacuous: false as const }
+    if (vacuous.vacuous) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify ran no test`)
+      await this.learn(gateStopLesson('VACUOUS_VERIFY_NO_TESTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }))
+      return {
+        kind: 'STOP',
+        stop: new Stop('FAILED', `VACUOUS_VERIFY_NO_TESTS: ${taskId}: \`${packet.verify_cmd}\` exited 0 but ran no test ("${oneLine(vacuous.marker, 80)}", log ${logRel ?? ''}); nothing was merged`, taskId, logRel),
+      }
+    }
+    const board = readBoard(this.repoRoot)
+    if (!anchorPermitsPlaceholders(anchorTexts(board))) {
+      const stubs = scanStubMarkers(addedLinesOfTargets(worktree, lease.stagingHead, packet.edit_targets))
+      if (stubs.length > 0) {
+        await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: unfinished stub marker`)
+        const where = stubs.slice(0, 3).map(hit => `${hit.file}:${hit.line} ${hit.marker}`).join(', ')
+        await this.learn(gateStopLesson('UNFINISHED_STUB_MARKER', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...(stubs[0] === undefined ? {} : { marker: stubs[0].marker }) }))
+        return { kind: 'STOP', stop: new Stop('FAILED', `UNFINISHED_STUB_MARKER: ${taskId}: added lines still hold ${stubs.length} unfinished marker(s): ${oneLine(where, 300)}; nothing was merged`, taskId, logRef) }
+      }
+    }
+    if (unverified) {
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`UNVERIFIED_FINAL_EDIT: ${runId} edited after its last passing run_verify; the gate verified the final bytes itself (exit 0)`, 600) })
+      })
     }
     const commit = commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`)
     await this.setTask(taskId, { status: 'VERIFYING', current_action: commit.committed ? 'verified; awaiting merge' : 'verified; no changes' }, `${taskId}: verified`)
@@ -1189,7 +1267,7 @@ export class SwarmEngine {
     const maxTurns = Math.max(1, lease.maxTurns)
     const stopCode = verdict.kind === 'STOP' ? failureCodeOf(verdict.stop.reason) : undefined
     const category =
-      status === 'NEED_CONTEXT' ? 'NEED_CONTEXT' : status === 'HARD_CAPPED' ? 'CONTEXT_CAP' : status === 'ABORTED' ? 'ABORTED' : stopCode === 'VERIFY_FAILED' ? 'VERIFY_FAIL' : status === 'FAILED' ? 'TRANSPORT_ERROR' : 'NONE'
+      status === 'NEED_CONTEXT' ? 'NEED_CONTEXT' : status === 'HARD_CAPPED' ? 'CONTEXT_CAP' : status === 'ABORTED' ? 'ABORTED' : stopCode !== undefined && VERIFY_GATE_CODES.has(stopCode) ? 'VERIFY_FAIL' : status === 'FAILED' ? 'TRANSPORT_ERROR' : 'NONE'
     const missing = verdict.kind === 'NEED_CONTEXT' ? verdict.missing : []
     const row: TelemetryOutcome = {
       record_id: telemetryRecordId(this.missionId, wave, lease.taskId, attempt),
@@ -1305,6 +1383,7 @@ export class SwarmEngine {
         cwd: stagingWorktreePath(this.repoRoot),
         logPath: join(this.repoRoot, ...log.split('/')),
         signal: this.controller.signal,
+        prependPath: toolchainBinDirs(stagingWorktreePath(this.repoRoot), this.repoRoot),
         onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
       })
       this.throwIfAborted()
@@ -1364,6 +1443,7 @@ export class SwarmEngine {
       wave_base_head: waveBase,
       current_wave_diff: diff(`${waveBase}...${board.staging_branch}`),
       cumulative_diff: diff(`${board.base_commit}...${board.staging_branch}`),
+      lessons: this.lessonsForWave(wave),
     })
     if (prompt.current_wave_too_large) {
       throw new Stop('BLOCKED', `REVIEW_DIFF_TOO_LARGE: wave ${wave}'s own diff is ${prompt.current_wave_diff_bytes} bytes, over the reviewer's 160,000-byte inline limit`)
@@ -1403,6 +1483,10 @@ export class SwarmEngine {
       draft.decisions.push({ at: this.now().toISOString(), by: 'reviewer', decision: oneLine(`REVIEW ${runId}: ${verdict}${reasons.length > 0 ? ` (${reasons.slice(0, 4).join('; ')})` : ''} - ${effective.summary}`, 600) })
     })
     await this.telemetrySafe(recorder => recorder.noteReview(wave, verdict, failureCategoryOfReview(effective, required)))
+    if (verdict !== 'PASS') {
+      const waveTargets = entry.task_ids.flatMap(id => packets.find(packet => packet.task_id === id)?.edit_targets ?? [])
+      for (const lesson of reviewLessons(effective, required, waveTargets, this.missionId)) await this.learn(lesson)
+    }
     if (verdict === 'PASS') {
       for (const item of [...effective.outcome_matrix, ...effective.invariant_matrix, ...effective.proof_matrix]) this.matrix.set(item.id, item)
       this.writeResult(runId, { verdict, effective })
@@ -1478,6 +1562,9 @@ export class SwarmEngine {
           contract: measured.manifest.contract,
           verify_cmd: measured.manifest.verify_cmd,
           receipt_hash: (measured as { receipt_hash: string }).receipt_hash,
+          // A fix proves itself the way its owner did, at the same seam.
+          ...(owner.task_mode === undefined ? {} : { task_mode: owner.task_mode }),
+          ...(owner.test_seam === undefined ? {} : { test_seam: owner.test_seam }),
         }
         const record: TaskProgressRecord = {
           task_id: taskId,
@@ -1645,8 +1732,60 @@ function relative(root: string, path: string): string {
 }
 
 /**
+ * The lessons a failed review teaches, at most REVIEW_LESSONS_MAX: each spec id (OC-*, INV-*, PR-*)
+ * that is required and not PASS when spec_verdict is not PASS, worded from its fix (else its
+ * matrix evidence), then each standards finding (STD-<n>) when standards_verdict is FAIL.
+ */
+export function reviewLessons(packet: ReviewPacket, requiredIds: readonly string[], waveTargets: readonly string[], missionId: string): LessonInput[] {
+  const out: LessonInput[] = []
+  const targetsOf = (ref: string): string[] => {
+    const file = packet.fixes.find(fix => fix.outcome_id === ref)?.file
+    return file === undefined ? [...waveTargets] : [file]
+  }
+  if (packet.spec_verdict !== 'PASS') {
+    const entries = [...packet.outcome_matrix, ...packet.invariant_matrix, ...packet.proof_matrix]
+    for (const id of requiredIds) {
+      const entry = entries.find(item => item.id === id)
+      if (entry !== undefined && entry.status === 'PASS') continue
+      const issue = packet.fixes.find(fix => fix.outcome_id === id)?.issue ?? entry?.evidence ?? `${id} has no PASS evidence`
+      out.push(specReviewLesson({ id, issue, edit_targets: targetsOf(id), mission_id: missionId }))
+    }
+  }
+  if (packet.standards_verdict === 'FAIL') {
+    for (const [index, finding] of (packet.standards_findings ?? []).entries()) {
+      out.push(standardsReviewLesson({ index: index + 1, finding, edit_targets: targetsOf(`STD-${index + 1}`), mission_id: missionId }))
+    }
+  }
+  return out.slice(0, REVIEW_LESSONS_MAX)
+}
+
+/** What the mission anchor and the mission's constraints say, for anchorPermitsPlaceholders. */
+function anchorTexts(board: BoardState): string[] {
+  const anchor = board.outcome_anchor
+  return [anchor.final_outcome_summary, ...anchor.must_be_true.map(item => item.assertion), ...anchor.must_not_break.map(item => item.invariant), ...board.mission.constraints]
+}
+
+/** The lines a worker added to its edit targets, against the staging commit it forked from (a new file: every line). */
+export function addedLinesOfTargets(worktree: string, base: string, targets: readonly string[]): AddedLine[] {
+  const out: AddedLine[] = []
+  for (const path of targets) {
+    const abs = join(worktree, ...path.split('/'))
+    if (!existsSync(abs)) continue
+    if (git(worktree, ['cat-file', '-e', `${base}:${path}`]).status !== 0) {
+      out.push(...addedLinesOfNewFile(path, readFileSync(abs, 'utf8')))
+      continue
+    }
+    const diff = git(worktree, ['diff', '--no-color', '--no-ext-diff', '-U0', base, '--', path])
+    if (diff.status !== 0) throw new CswarmError('GIT_FAILED', `git diff ${base} -- ${path} failed: ${diff.stderr}`)
+    out.push(...addedLinesOfDiff(diff.stdout.toString('utf8')))
+  }
+  return out
+}
+
+/**
  * The reviewer's packet with what the supervisor knows for certain forced in: a proof whose
- * command exited non-zero is FAIL, a manual check is UNPROVEN, whatever the reviewer wrote.
+ * command exited non-zero is FAIL (and so is the spec axis), a manual check is UNPROVEN, whatever
+ * the reviewer wrote. The standards axis is the reviewer's alone and is never raised here.
  */
 export function applyMechanicalOverrides(packet: ReviewPacket, proofs: readonly ProofLogExcerpt[]): ReviewPacket {
   const proofMatrix = packet.proof_matrix.map(entry => ({ ...entry }))
@@ -1660,7 +1799,7 @@ export function applyMechanicalOverrides(packet: ReviewPacket, proofs: readonly 
     else proofMatrix[at] = forced
   }
   const failed = proofs.some(proof => proof.type !== 'manual_check' && proof.exit_code !== 0)
-  return { ...packet, proof_matrix: proofMatrix, verdict: failed ? 'FAIL' : packet.verdict }
+  return { ...packet, proof_matrix: proofMatrix, verdict: failed ? 'FAIL' : packet.verdict, ...(failed ? { spec_verdict: 'FAIL' as const } : {}) }
 }
 
 export type { MissionPacket }

@@ -2,6 +2,37 @@
 
 All notable changes to cswarm-mod are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.12] - 2026-12-10
+
+Production craft, verify compaction, repo lessons and polyglot calibration. `skill_version` stays `0.1.0` and `budget-policy.json` is byte-for-byte unchanged, so the policy hash (`9da97320…651a5b`) and every v0.1.10 / v0.1.11 `ADMIT` receipt remain valid.
+
+### Added
+
+- **`FEAT-30` hidden `engineering-craft` skill** (`disable-model-invocation: true`, `user-invocable: false`; 27 lines, 4 evals). Main Chat spends 0 tokens on it. The supervisor reads it once and appends it to the static system prompt of Sonnet coders, fixers and the Opus reviewer, so it stays inside the cached prefix. It covers deep modules and the deletion test, testing only at the agreed `test_seam`, red-green slices, independent expected values, mocking only external boundaries, and a zero-filler output contract. The deep-module, seam, TDD and dual-axis review ideas draw on the MIT-licensed [`mattpocock/skills`](https://github.com/mattpocock/skills).
+- **`task_mode` and `test_seam` on task packets:** `task_mode` is `feature` (the default), `bugfix`, `refactor` or `wiring`; `test_seam` is one line of at most 160 characters. Both are optional, are outside the budget manifest (receipts ignore them), reach the Sonnet worker as a `MODE: ... | TEST_SEAM: ...` line counted in `WORKER_HEADER_MAX_CHARS`, and carry over to fix tasks and wave re-plans.
+- **Dual-axis review:** the reviewer packet gains `spec_verdict`, `standards_verdict` and `standards_findings`, and a standards fix may cite `STD-<n>`. A wave passes only when both axes and every mechanical `OC-*`/`INV-*`/`PR-*` check are `PASS`, so neither axis can mask the other. A failed proof forces `spec_verdict` to `FAIL`. Packets without the axes still parse but never pass.
+- **Mechanical anti-slacking checks** (`supervisor/anti-slack.ts`, 0 tokens):
+  - `UNVERIFIED_FINAL_EDIT`: the worker edited after its last passing `run_verify`, so the gate verifies the final bytes itself. A failure is charged to the edit, and a pass is logged in the board's decisions.
+  - `VACUOUS_VERIFY_NO_TESTS`: a test runner (Vitest, Jest, Mocha, `node --test`, pytest, unittest, Go, Cargo, .NET, Maven/Gradle, RSpec, PHPUnit, ...) exited 0 but ran no test. This never applies to `wiring` tasks, and a `go test ./...` run where any package ran tests is not vacuous. `run_verify` says so, and the run never counts as passing.
+  - `UNFINISHED_STUB_MARKER`: lines added to the edit targets carry `TODO:`, `FIXME:`, `XXX:` or a "not implemented" stub. Test description lines are skipped, and the check is waived only when the anchor or the mission constraints explicitly allow placeholders.
+
+- **`FEAT-31` `run_verify` compaction:** every run spills 100% of its raw output to `.swarm/logs/verify-<agent_run_id>-<seq>.log` (`0600`). The model gets a compact answer instead: ANSI codes, `\r` spinner overwrites and progress bars are stripped, and framework stack frames (`node_modules/`, `vendor/`, `pkg/mod/`, `site-packages/`, `node:internal/*`) fold into `... (<N> internal frames omitted)`. A pass is a one-line receipt of at most 160 bytes (`EXIT 0 (<ms>ms) | <runner summary> | raw_log: ...`). A failure is a digest of at most 1,000 bytes (hard cap 2,000): the `EXIT <code>` line, then the prioritized diagnostics (failure headers, compiler errors, assertions, repo-local frames), then the cleaned tail. The vacuous-run check still reads the raw log.
+- **`FEAT-31` duplicate-read guard:** each agent session keeps a `read_slice` ledger (path to mutation epoch and merged line ranges; a whole-file read covers every line). A re-read the ledger already covers returns `ALREADY_IN_CONTEXT: <path>:<start>-<end> is unchanged since your earlier read in this session. Use the slice already in context.` and costs nothing. A successful `surgical_edit` or `write_target` bumps the epoch and clears the ranges. `read_staging_slice` shares the guard.
+- **`FEAT-32` repo lessons (`supervisor/lessons-store.ts`):** `.swarm/lessons.jsonl` (`0600`, lockfile, atomic rewrite) records lessons at $0 from anti-slack stops, verify failures, `NEED_CONTEXT` escalations and failed review axes (spec ids and `STD-<n>` findings). Each lesson is keyed by a signature (`L-` + 8 hex of its sha256), deduplicated into an occurrence count, scrubbed and cut to a 140-character rule, and tagged with at most 6 file extensions. `/swarm-reset` keeps the file.
+- **`FEAT-32` `<REPO_LESSONS>` injection:** once per wave the supervisor snapshots the best 6 lessons for the wave's extensions (overlap, then occurrences, then recency, then id), at most 700 bytes / 350 tokens. It injects that one block right after `MISSION` + `OUTCOME_ANCHOR` for the orchestrator (initial plan and wave re-plan), Sonnet workers and fixers, and the reviewer. Haiku never gets it, and an empty store adds nothing. The Sonnet worker's worst-case header budget includes the full block, so `measure-task` never underestimates.
+- **`FEAT-32` lessons harvest:** `telemetry:harvest` also finds `lessons.jsonl` in repos and `.swarm` backups (a repo with only lessons counts as a source). It scrubs each lesson, quarantines anything the leak verifier still flags (`--strict` exits 1), and merges by signature into `.eval-staging/corpus/lessons.merged.jsonl` (`0600`, `repo_tags`, no mission ids). The manifest records occurrences already merged per source lesson, so a second harvest, or a backup of the same `.swarm`, adds nothing.
+- **`FEAT-33` config-aware import calibration:** `measure-task`'s unlisted-import scan reads the repo's config once per measurement: `tsconfig.json` / `jsconfig.json` (JSONC, at most one local `extends`, `baseUrl` and `paths` wildcards), `composer.json` PSR-4 (`autoload` and `autoload-dev`; plain, aliased and grouped `use`; PHP `#` comments), and `go.mod` module packages. A repo with none of them is a no-op.
+- **`FEAT-33` worktree toolchain:** staging and worker worktrees symlink `node_modules` / `vendor` from the repo root when it has them, the worktree does not, and git does not track them. `/node_modules` and `/vendor` go into the worktree's `info/exclude` under one idempotent `# cswarm-worktree-deps` block, and teardown unlinks the symlinks (lstat, then unlink) before removing the worktree. `run_verify`, the gate's re-verify and wave proofs put `<wt>/node_modules/.bin`, `<root>/node_modules/.bin`, `<wt>/vendor/bin` and `<root>/vendor/bin` first on `PATH`.
+
+### Changed
+
+- **`FEAT-31` effort routing:** workers and agents now pass an SDK `effort` per role: scout and Haiku `low`, Sonnet `high`, the Opus orchestrator `medium`, the Opus reviewer `high`. The policy's `thinking` fields are unchanged; the spawn gate checks them against a separate `policyThinking` pin.
+- **`FEAT-31` zero-filler prompts:** the Sonnet system prompt is shorter, the orchestrator, worker, fixer and reviewer prompts forbid narration between tool calls and prose echoes of code, and `engineering-craft` ends with the compact receipt only.
+- `run_verify` answers with the compact receipt or digest instead of `exit_code: N` plus an excerpt.
+- `surgical_edit` / `write_target` refuse paths inside `node_modules/` or `vendor/`, both by spelling and by realpath, in the tool and in the `PreToolUse` hook.
+- `code-review-check` accepts hidden skills whose description ends "Used by the cswarm supervisor only."
+- E2E smoke: the two-wave run now checks that the wave-1 review miss becomes a lesson that only wave-2 prompts carry, compacts the real wave-2 gate log, and exports lessons in the harvest stage (equal digests under `--repeat 2`).
+
 ## [0.1.11] - 2026-12-09
 
 Production estimator instrumentation, a multi-repo $0 telemetry and eval harvester, and a $0 mechanical review gate. `skill_version` stays `0.1.0`, so the `budget-policy` hash and existing `ADMIT` receipts remain valid.
@@ -41,5 +72,6 @@ First public release. The version is below 1.0.0, so under Semantic Versioning t
 - **$0 telemetry and evals:** `analyze-telemetry` proposes budget-policy diffs from `.swarm/telemetry/outcomes.jsonl`, and `promote-failure-to-eval` turns failed attempts into secret-scrubbed eval candidates. Neither calls a model.
 - An offline end-to-end smoke test (`npm run test:e2e`) that makes zero model calls.
 
+[0.1.12]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.12
 [0.1.11]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.11
 [0.1.10]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.10

@@ -4,8 +4,8 @@
 //   workers   refs/heads/swarm-wt/<mission_id>/<worker_id>  checked out at <repo>/.swarm/wt/<worker_id>
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
 import type { TaskPacket } from '../shared/schemas'
@@ -186,6 +186,92 @@ function stagingHeadOf(repoRoot: string, missionId: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Dependency trees: linked, never copied, never committed, never deleted through the link
+
+/** Dependency directories a worktree borrows from the primary checkout when they are untracked there. */
+export const DEPENDENCY_LINK_DIRS = ['node_modules', 'vendor'] as const
+/** Marks the block cswarm owns in `info/exclude`. */
+export const DEPS_EXCLUDE_MARKER = '# cswarm-worktree-deps'
+
+function lexists(path: string): boolean {
+  try {
+    lstatSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isTrackedIn(repoRoot: string, dir: string): boolean {
+  const out = runGit(repoRoot, ['ls-files', '--cached', '--', literalPathspec(dir)])
+  return out.status !== 0 || out.stdout.trim() !== ''
+}
+
+/**
+ * Symlinks `<worktree>/node_modules -> <repoRoot>/node_modules` (and `vendor`) when the repo root
+ * has the directory, the worktree does not, and git does not track it: local vitest, tsc, vite,
+ * eslint, phpunit, pest and phpstan then run inside `.swarm/wt/*` with no install. Each linked
+ * name is excluded as `/<dir>` (no trailing slash: `node_modules/` never matches a symlink) so
+ * status, merges and partial diffs stay clean. Returns the names linked. Best effort per entry.
+ */
+export function linkWorktreeDependencies(repoRoot: string, worktreePath: string): string[] {
+  const linked: string[] = []
+  for (const dir of DEPENDENCY_LINK_DIRS) {
+    const source = join(repoRoot, dir)
+    const target = join(worktreePath, dir)
+    try {
+      if (!statSync(source).isDirectory() || lexists(target) || isTrackedIn(repoRoot, dir)) continue
+      symlinkSync(source, target, 'dir')
+      linked.push(dir)
+    } catch {
+      // A filesystem without symlinks just runs without the shortcut.
+    }
+  }
+  if (linked.length > 0) ensureDependencyExcludes(worktreePath, linked)
+  return linked
+}
+
+/** Adds `/<dir>` for each name to the worktree's `info/exclude` under DEPS_EXCLUDE_MARKER, once. */
+export function ensureDependencyExcludes(worktreePath: string, dirs: readonly string[]): string {
+  const raw = mustGit(worktreePath, ['rev-parse', '--git-path', 'info/exclude']).trim()
+  const path = isAbsolute(raw) ? raw : resolve(worktreePath, raw)
+  let text = ''
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch {
+    text = ''
+  }
+  const lines = text.split('\n')
+  const wanted = dirs.map(dir => `/${dir}`)
+  const missing = wanted.filter(entry => !lines.includes(entry))
+  if (missing.length === 0) return path
+  const at = lines.indexOf(DEPS_EXCLUDE_MARKER)
+  let next: string
+  if (at === -1) next = `${text === '' || text.endsWith('\n') ? text : `${text}\n`}${DEPS_EXCLUDE_MARKER}\n${missing.join('\n')}\n`
+  else next = [...lines.slice(0, at + 1), ...missing, ...lines.slice(at + 1)].join('\n')
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, next)
+  return path
+}
+
+/** Removes the dependency symlinks of a worktree (the links only: lstat, then unlink), before the worktree goes. */
+export function unlinkWorktreeDependencies(worktreePath: string): string[] {
+  const removed: string[] = []
+  for (const dir of DEPENDENCY_LINK_DIRS) {
+    const target = join(worktreePath, dir)
+    try {
+      if (lstatSync(target).isSymbolicLink()) {
+        unlinkSync(target)
+        removed.push(dir)
+      }
+    } catch {
+      // Absent: nothing to unlink.
+    }
+  }
+  return removed
+}
+
+// ---------------------------------------------------------------------------------------------
 // Staging
 
 export type StagingWorktree = { worktreePath: string; branchName: string; head: string; reused: boolean }
@@ -215,6 +301,7 @@ export function initStagingWorktree(
       throw new CswarmError('STAGING_BRANCH_EXISTS', `refs/heads/${branch} already exists; pass reuseExisting to resume the mission`)
     }
     if (!existsSync(path)) mustGit(repoRoot, ['worktree', 'add', '--quiet', path, branch], 'STAGING_WORKTREE_FAILED')
+    linkWorktreeDependencies(repoRoot, path)
     const head = stagingHeadOf(repoRoot, missionId)
     const dirty = dirtyPaths(path)
     if (dirty.length > 0) throw new CswarmError('STAGING_WORKTREE_DIRTY', `${path} has uncommitted changes`, dirty)
@@ -226,6 +313,7 @@ export function initStagingWorktree(
 
   if (existsSync(path)) throw new CswarmError('STAGING_WORKTREE_EXISTS', `${path} exists but ${branch} does not; remove it first`)
   mustGit(repoRoot, ['worktree', 'add', '--quiet', '-b', branch, path, base], 'STAGING_WORKTREE_FAILED')
+  linkWorktreeDependencies(repoRoot, path)
   return { worktreePath: path, branchName: branch, head: stagingHeadOf(repoRoot, missionId), reused: false }
 }
 
@@ -246,6 +334,7 @@ export function createWorkerWorktree(repoRootInput: string, missionId: string, w
   if (refExists(repoRoot, `refs/heads/${branch}`)) throw new CswarmError('WORKER_BRANCH_EXISTS', `refs/heads/${branch} already exists`)
   if (existsSync(path)) throw new CswarmError('WORKER_WORKTREE_EXISTS', `${path} already exists`)
   mustGit(repoRoot, ['worktree', 'add', '--quiet', '-b', branch, path, stagingHead], 'WORKER_WORKTREE_FAILED')
+  linkWorktreeDependencies(repoRoot, path)
   return { worktreePath: path, branchName: branch, baseCommit: stagingHead }
 }
 
@@ -357,6 +446,8 @@ function removeWorker(repoRoot: string, missionId: string, workerId: string): { 
   const branch = workerBranchName(missionId, workerId)
   let removedWorktree = false
   if (existsSync(path)) {
+    // The links first: removal must never walk into <repoRoot>/node_modules or vendor.
+    unlinkWorktreeDependencies(path)
     const out = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
     if (out.status !== 0) {
       // Not a registered worktree (or its metadata is gone): the directory is ours under .swarm/wt.
@@ -614,6 +705,7 @@ export function teardownStagingWorktree(
   const path = stagingWorktreePath(repoRoot)
   let removedWorktree = false
   if (existsSync(path)) {
+    unlinkWorktreeDependencies(path)
     const out = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
     if (out.status !== 0) rmSync(path, { recursive: true, force: true })
     removedWorktree = true

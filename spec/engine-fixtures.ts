@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 
 import { anchorHashPreimage, validateSwarmEvent } from '../shared/schemas'
 import type { BoardState, MissionPacket, OutcomeAnchor, ProofContract, ReviewPacket, SwarmEvent, TaskPacket } from '../shared/schemas'
+import type { EditVerifyLedger } from '../supervisor/anti-slack'
 import { readBoard } from '../supervisor/board-store'
 import { loadPolicy, sha256Hex } from '../supervisor/support'
 import { SwarmEngine } from '../supervisor/swarm-engine'
@@ -91,7 +92,17 @@ export function repoWith(files: Record<string, string> = {}): TempRepo {
 // ---------------------------------------------------------------------------------------------
 // A scripted transport: deterministic agents with real ledger rows
 
-export type Partial_ = { outcome?: AgentOutcome; packet?: unknown; finalText?: string; peak?: number; missingFiles?: string[]; planned?: boolean; admitted?: Record<string, unknown>[] }
+export type Partial_ = {
+  outcome?: AgentOutcome
+  packet?: unknown
+  finalText?: string
+  peak?: number
+  missingFiles?: string[]
+  planned?: boolean
+  admitted?: Record<string, unknown>[]
+  /** Workers: the run's edit / verify order (absent: the worker made no tracked call). */
+  editVerify?: EditVerifyLedger
+}
 export type Handler = (request: AgentTransportRequest, nth: number) => Promise<Partial_> | Partial_
 
 export function capsOf(tier: string): { softCap: number; hardCap: number } {
@@ -122,7 +133,7 @@ export function finalize(request: AgentTransportRequest, partial: Partial_): Age
     finalText,
     ...(partial.packet === undefined ? {} : { packet: partial.packet }),
     ledgerEntry,
-    ...(request.role === 'sonnet_coder' ? { verifyRuns: [] } : {}),
+    ...(request.role === 'sonnet_coder' ? { verifyRuns: [], ...(partial.editVerify === undefined ? {} : { editVerify: partial.editVerify }) } : {}),
     ...(partial.missingFiles === undefined ? {} : { missingFiles: partial.missingFiles }),
     ...(request.role === 'opus_orchestrator' ? { admitted: partial.admitted ?? [], planned: partial.planned ?? false } : {}),
   }
@@ -152,6 +163,9 @@ export function reviewPacket(request: AgentTransportRequest, verdict: 'PASS' | '
   const entry = (id: string) => ({ id, status: verdict === 'PASS' ? ('PASS' as const) : ('FAIL' as const), evidence: `${id} checked in the diff` })
   return {
     verdict,
+    spec_verdict: verdict,
+    standards_verdict: 'PASS',
+    standards_findings: [],
     outcome_matrix: ids.filter(id => id.startsWith('OC-')).map(entry),
     invariant_matrix: ids.filter(id => id.startsWith('INV-')).map(id => ({ id, status: 'PASS' as const, evidence: 'json export untouched' })),
     proof_matrix: ids.filter(id => id.startsWith('PR-')).map(id => ({ id, status: 'PASS' as const, evidence: 'proof log exit 0' })),

@@ -104,7 +104,8 @@ export function scanSkillMd(file: string, text: string): Finding[] {
     const value = fields.get(key)
     if (value !== undefined && value !== 'true' && value !== 'false') add(1, `${key} must be true or false, got ${JSON.stringify(value)}`)
   }
-  if (/orchestrator only/i.test(fields.get('description') ?? '')) {
+  // Hidden skills (Main Chat spends 0 tokens on them): the orchestrator's, and those the supervisor preloads into workers.
+  if (/(?:orchestrator|supervisor) only/i.test(fields.get('description') ?? '')) {
     if (fields.get('disable-model-invocation') !== 'true') add(1, 'an orchestrator-only skill needs disable-model-invocation: true')
     if (fields.get('user-invocable') !== 'false') add(1, 'an orchestrator-only skill needs user-invocable: false')
   } else if (fields.get('disable-model-invocation') === 'true') {
