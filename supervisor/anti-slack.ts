@@ -222,24 +222,33 @@ const WAIVER_PHRASES: Readonly<Record<WaivableGate, readonly RegExp[]>> = {
     /\bno\s+(?:new\s+|additional\s+|added\s+)?(?:regression|unit)[- ]tests?\s+(?:are\s+|is\s+)?(?:required|needed)\b/gi,
     /\b(?:regression|unit)[- ]tests?(?:\s+additions?)?\s+(?:is\s+|are\s+)?(?:waived|not\s+required|not\s+needed|exempt(?:ed)?)\b/gi,
   ],
+  // "mutation" alone is not enough: the phrase must name mutation testing ("no mutation" never waives).
   mutation: [
-    /\b(?:waive[sd]?|skip(?:s|ped)?|disable[sd]?|no)\s+(?:the\s+)?mutation(?:[- ]test(?:ing|s)?)?\b/gi,
-    /\bmutation(?:[- ]test(?:ing|s)?)?\s+(?:is\s+|are\s+)?(?:waived|skipped|disabled|not\s+required|not\s+needed|exempt(?:ed)?|off)\b/gi,
+    /\b(?:waive[sd]?|skip(?:s|ped)?|disable[sd]?)\s+(?:the\s+)?mutation[- ]test(?:ing|s)?\b/gi,
+    /\bmutation[- ]test(?:ing|s)?\s+(?:is\s+|are\s+)?(?:waived|skipped|disabled|not\s+required|not\s+needed|exempt(?:ed)?|off)\b/gi,
   ],
 }
 
+const NEGATION = /\b(?:no|not|never|without|nor|unless|except|cannot)\b|n't\b/i
+
 /**
- * Does the anchor or a mission constraint EXPLICITLY waive a proof gate ("regression tests are
- * waived", "no new unit tests required", "skip mutation testing")? A phrase negated earlier in its
- * own clause ("must not skip mutation testing", "never waive regression tests") does not count.
+ * Does a mission CONSTRAINT explicitly waive a proof gate ("regression tests are waived", "no new
+ * unit tests required", "skip mutation testing")? Only the constraints the person approved count:
+ * the anchor's assertions and invariants never waive anything. Fail-closed: a sentence that is a
+ * question, or that holds any other negation outside the matched phrase ("must not skip mutation
+ * testing", "regression tests are waived unless ..."), does not waive.
  */
-export function anchorWaivesGate(texts: readonly string[], gate: WaivableGate): boolean {
-  const negated = /\b(?:no|not|never|without|nor)\b|n't\b/i
-  for (const text of texts) {
+export function constraintsWaiveGate(constraints: readonly string[], gate: WaivableGate): boolean {
+  for (const text of constraints) {
     for (const phrase of WAIVER_PHRASES[gate]) {
       for (const hit of text.matchAll(phrase)) {
-        const before = text.slice(0, hit.index).split(/[.;\n]/).pop()?.slice(-24) ?? ''
-        if (!negated.test(before)) return true
+        const at = hit.index ?? 0
+        const start = Math.max(...['.', ';', '!', '?', '\n'].map(mark => text.lastIndexOf(mark, at - 1))) + 1
+        const ends = ['.', ';', '!', '?', '\n'].map(mark => text.indexOf(mark, at + hit[0].length)).filter(index => index !== -1)
+        const end = ends.length === 0 ? text.length : Math.min(...ends)
+        const rest = `${text.slice(start, at)} ${text.slice(at + hit[0].length, end)}`
+        if (text[end] === '?' || NEGATION.test(rest)) continue
+        return true
       }
     }
   }

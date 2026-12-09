@@ -72,7 +72,7 @@ import {
   addedLinesOfDiff,
   addedLinesOfNewFile,
   anchorPermitsPlaceholders,
-  anchorWaivesGate,
+  constraintsWaiveGate,
   detectVacuousVerify,
   isTestFilePath,
   isTestRunnerCommand,
@@ -153,7 +153,7 @@ const CONTRACT_MAX_CHARS = 4_000
 /** At most this many lessons are recorded from one failed review. */
 const REVIEW_LESSONS_MAX = 6
 /** v0.1.13 zero-trust proof-gate stops (red-on-base and the micro-mutator). */
-export const PROOF_GATE_CODES = ['BUGFIX_MISSING_REGRESSION_TEST', 'BUGFIX_TEST_PASSED_ON_BASE', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS'] as const
+export const PROOF_GATE_CODES = ['BUGFIX_MISSING_REGRESSION_TEST', 'BUGFIX_TEST_PASSED_ON_BASE', 'BUGFIX_RED_CHECK_INCONCLUSIVE', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS'] as const
 /** Gate stops charged to the verify step in telemetry: a failing verify, the anti-slacking checks and the proof gates. */
 const VERIFY_GATE_CODES: ReadonlySet<string> = new Set(['VERIFY_FAILED', ...ANTI_SLACK_CODES, ...PROOF_GATE_CODES])
 /** A cycle-2 review is skipped when the fix cycle left `_staging` unchanged without verified disputes, or a proof failed identically. */
@@ -1375,7 +1375,7 @@ export class SwarmEngine {
     const taskId = lease.taskId
     const packet = lease.packet
     const mode = taskModeOf(packet)
-    const texts = anchorTexts(board)
+    const constraints = board.mission.constraints
     const ledger = this.ledger()
     const fail = async (code: string, detail: string, logRel: string | undefined, lesson: { operator?: string } = {}): Promise<WorkerOutcome> => {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${code}`)
@@ -1392,8 +1392,8 @@ export class SwarmEngine {
 
     // 1. Red-on-base: the bugfix's own test must fail without the production fix.
     if (mode === 'bugfix') {
-      if (anchorWaivesGate(texts, 'regression_test')) {
-        this.waive(taskId, 'red_on_base', 'anchor_waiver')
+      if (constraintsWaiveGate(constraints, 'regression_test')) {
+        this.waive(taskId, 'red_on_base', 'constraint_waiver')
       } else {
         const tests = testFilesOf(changedEditTargets(worktree, lease.stagingHead, packet.edit_targets))
         if (tests.length === 0) {
@@ -1415,12 +1415,16 @@ export class SwarmEngine {
         })
         if (red.aborted || this.controller.signal.aborted) return aborted()
         const logRel = relative(this.repoRoot, logPath)
-        if (red.passedOnBase) {
+        if (red.verdict === 'PASSED_ON_BASE') {
           return fail('BUGFIX_TEST_PASSED_ON_BASE', `\`${packet.verify_cmd}\` exited 0 on the staging base with only ${tests.join(', ')} overlaid, so the test does not catch the bug (log ${logRel})`, logRel)
+        }
+        if (red.verdict === 'INCONCLUSIVE') {
+          const why = red.timedOut ? `timed out after ${Math.round(red.durationMs)} ms` : `exited ${red.exitCode} (the command could not run)`
+          return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` ${why} on the staging base with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})`, logRel)
         }
         ledger.mutation_summary.red_on_base_verified += 1
         await this.transact(draft => {
-          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`RED_ON_BASE ${runId}: ${tests.join(', ')} ${red.timedOut ? 'timed out' : `exited ${red.exitCode}`} on the staging base without the fix (log ${logRel})`, 600) })
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`RED_ON_BASE ${runId}: ${tests.join(', ')} exited ${red.exitCode} on the staging base without the fix (log ${logRel})`, 600) })
         })
       }
     }
@@ -1429,8 +1433,8 @@ export class SwarmEngine {
     if (mode === 'wiring') {
       this.waive(taskId, 'micro_mutation', 'wiring_task')
     } else if (mode === 'feature' || mode === 'bugfix') {
-      const waiver = anchorWaivesGate(texts, 'mutation')
-        ? 'anchor_waiver'
+      const waiver = constraintsWaiveGate(constraints, 'mutation')
+        ? 'constraint_waiver'
         : !isTestRunnerCommand(packet.verify_cmd)
           ? 'non_test_verify_cmd'
           : input.baselineMs === undefined

@@ -276,7 +276,7 @@ export function waiverTag(reason: string): string {
   if (reason.startsWith('slow_verify')) return 'slow'
   const tags: Record<string, string> = {
     wiring_task: 'wiring',
-    anchor_waiver: 'anchor',
+    constraint_waiver: 'constraint',
     insufficient_mutable_operators: 'few-ops',
     non_test_verify_cmd: 'no-runner',
     no_baseline_duration: 'no-baseline',

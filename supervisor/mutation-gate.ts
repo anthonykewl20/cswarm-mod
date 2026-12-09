@@ -69,7 +69,11 @@ export function testFilesOf(changed: readonly ChangedTarget[]): string[] {
 // ---------------------------------------------------------------------------------------------
 // Red-on-base
 
+export type RedCheckVerdict = 'RED' | 'PASSED_ON_BASE' | 'INCONCLUSIVE'
+
 export type RedCheckResult = {
+  /** RED, PASSED_ON_BASE or INCONCLUSIVE (see redCheckVerdict). */
+  verdict: RedCheckVerdict
   /** verify_cmd's exit on the base with only the test files overlaid (null: it never ran). */
   exitCode: number | null
   timedOut: boolean
@@ -81,6 +85,21 @@ export type RedCheckResult = {
   overlaid: string[]
   /** `_redcheck-<worker_id>` was removed afterwards. */
   cleanedUp: boolean
+}
+
+/** Exit codes a shell gives when the command itself could not run (126 not executable, 127 not found or spawn error). */
+const CANNOT_RUN_EXITS: ReadonlySet<number> = new Set([126, 127])
+
+/**
+ * Fail-closed reading of a red-on-base run. RED only for a run that completed and failed: a
+ * non-zero exit, no timeout, no abort, no signal, and not a shell "could not run" code. Exit 0 is
+ * PASSED_ON_BASE; anything else (a timeout, a spawn error, a missing binary, a kill) proves nothing
+ * and is INCONCLUSIVE, which blocks the task like a pass on base would.
+ */
+export function redCheckVerdict(run: Pick<DeterministicRunResult, 'exitCode' | 'timedOut' | 'aborted' | 'signal'>): RedCheckVerdict {
+  if (run.timedOut || run.aborted || run.signal !== null) return 'INCONCLUSIVE'
+  if (run.exitCode === 0) return 'PASSED_ON_BASE'
+  return CANNOT_RUN_EXITS.has(run.exitCode) || run.exitCode < 0 ? 'INCONCLUSIVE' : 'RED'
 }
 
 /**
@@ -131,6 +150,7 @@ export async function runRedOnBaseCheck(input: {
     aborted: run.aborted,
     durationMs: run.durationMs,
     passedOnBase: run.exitCode === 0 && !run.timedOut && !run.aborted,
+    verdict: redCheckVerdict(run),
     logPath: input.logPath,
     overlaid: [...input.testFiles],
     cleanedUp,

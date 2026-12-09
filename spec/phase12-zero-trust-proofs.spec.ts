@@ -6,10 +6,10 @@ import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { transitiveDependents, validateResultPacket, validateSwarmEvent } from '../shared/schemas'
+import { anchorHashPreimage, transitiveDependents, validateResultPacket, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { formatProofsLine, WAKE_PROMPT_MAX_COLUMNS } from '../shared/ui-state'
-import { anchorWaivesGate, isTestFilePath } from '../supervisor/anti-slack'
+import { constraintsWaiveGate, isTestFilePath } from '../supervisor/anti-slack'
 import { archiveTerminalBoard, boardLockPath, readTaskPackets } from '../supervisor/board-store'
 import { capResultPacket } from '../supervisor/circuit-breaker'
 import { scanHtmlReport, scanLessonsStore, scanSkillBlock, staticAudit } from '../supervisor/code-review-check'
@@ -22,6 +22,7 @@ import {
   findMutationSites,
   mutantTimeoutMs,
   opaqueLines,
+  redCheckVerdict,
   restoreFiles,
   runMicroMutation,
   runRedOnBaseCheck,
@@ -237,12 +238,21 @@ describe('mutation sites', () => {
     expect(['test/a.mjs', 'src/a.test.ts', 'pkg/a_test.go', 'tests/Unit/FooTest.php', 'src/__tests__/a.ts'].every(isTestFilePath)).toBe(true)
     expect(['pkg/test_vote.py', 'pkg/vote_test.py', 'app/tests.py', 'conftest.py', 'lib/vote_spec.rb', 'src/main/java/VoteTest.java', 'Vote.Tests/VoteTests.cs'].every(isTestFilePath)).toBe(true)
     expect(['src/a.ts', 'src/testing.ts', 'latest/a.ts', 'pkg/vote.py', 'pkg/contest.py', 'src/Attest.java'].some(isTestFilePath)).toBe(false)
-    expect(anchorWaivesGate(['No regression test is required for this config-only fix.'], 'regression_test')).toBe(true)
-    expect(anchorWaivesGate(['Regression tests are waived.'], 'regression_test')).toBe(true)
-    expect(anchorWaivesGate(['Never say regression tests are waived.'], 'regression_test')).toBe(false)
-    expect(anchorWaivesGate(['Mutation testing is waived for this mission.'], 'mutation')).toBe(true)
-    expect(anchorWaivesGate(['We do not skip mutation testing.'], 'mutation')).toBe(false)
-    expect(anchorWaivesGate(['Every report exports as CSV'], 'mutation')).toBe(false)
+    const waives = (text: string, gate: 'regression_test' | 'mutation') => constraintsWaiveGate([text], gate)
+    expect(waives('No regression test is required for this config-only fix.', 'regression_test')).toBe(true)
+    expect(waives('Regression tests are waived.', 'regression_test')).toBe(true)
+    expect(waives('Never say regression tests are waived.', 'regression_test')).toBe(false)
+    expect(waives('Mutation testing is waived for this mission.', 'mutation')).toBe(true)
+    expect(waives('Skip mutation tests; the suite is too slow.', 'mutation')).toBe(true)
+    expect(waives('We do not skip mutation testing.', 'mutation')).toBe(false)
+    expect(waives('Every report exports as CSV', 'mutation')).toBe(false)
+    // Fail-closed: "mutation" alone, a negation anywhere in the sentence, or a question never waives.
+    expect(waives('No mutation of the input array.', 'mutation')).toBe(false)
+    expect(waives('Disable mutation logging in prod.', 'mutation')).toBe(false)
+    expect(waives('It is not true that mutation testing is waived.', 'mutation')).toBe(false)
+    expect(waives('Mutation testing is waived unless the parser changes.', 'mutation')).toBe(false)
+    expect(waives('Regression tests are waived?', 'regression_test')).toBe(false)
+    expect(waives('Regression tests are waived for docs. They are never waived for code.', 'regression_test')).toBe(true)
   })
 
   it('new gate stops teach closed-template lessons', () => {
@@ -251,6 +261,26 @@ describe('mutation sites', () => {
     expect(lessonOf('BUGFIX_TEST_PASSED_ON_BASE')).toBe('The .mjs bugfix test passed without the fix: assert the buggy behavior so the test fails on base.')
     expect(lessonOf('WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'boundary')).toBe('Tests on .mjs code survived boundary mutants: assert exact results and boundaries, not only that code runs.')
     expect(lessonOf('WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'rm -rf /')).toContain('survived equality mutants')
+  })
+
+  it('red-on-base is fail-closed: only a completed non-zero run is RED', { timeout: SLOW }, async () => {
+    const run = (over: Partial<{ exitCode: number; timedOut: boolean; aborted: boolean; signal: NodeJS.Signals | null }>) => redCheckVerdict({ exitCode: 1, timedOut: false, aborted: false, signal: null, ...over })
+    expect(run({})).toBe('RED')
+    expect(run({ exitCode: 0 })).toBe('PASSED_ON_BASE')
+    expect(run({ exitCode: 1, timedOut: true })).toBe('INCONCLUSIVE')
+    expect(run({ exitCode: 0, timedOut: true })).toBe('INCONCLUSIVE')
+    expect(run({ exitCode: 127 })).toBe('INCONCLUSIVE')
+    expect(run({ exitCode: 126 })).toBe('INCONCLUSIVE')
+    expect(run({ exitCode: 1, signal: 'SIGKILL' })).toBe('INCONCLUSIVE')
+    expect(run({ exitCode: 1, aborted: true })).toBe('INCONCLUSIVE')
+    const repo = voteRepo()
+    const head = repo.git('rev-parse', 'HEAD')
+    const check = (verifyCmd: string, verifyTimeoutMs?: number) =>
+      runRedOnBaseCheck({ repoRoot: repo.root, workerId: 'w1-T5', base: head, worktree: repo.root, testFiles: ['test/vote.test.mjs'], verifyCmd, logPath: join(repo.root, '.swarm', 'logs', 'r.log'), ...(verifyTimeoutMs === undefined ? {} : { verifyTimeoutMs }) })
+    expect((await check('sleep 5', 300)).verdict).toBe('INCONCLUSIVE')
+    expect((await check('no-such-runner-binary run')).verdict).toBe('INCONCLUSIVE')
+    expect((await check('exit 1')).verdict).toBe('RED')
+    expect(redcheckDirs(repo.root)).toEqual([])
   })
 
   it('the redcheck worktree is removed even when the check throws', { timeout: SLOW }, async () => {
@@ -329,14 +359,39 @@ describe('red-on-base bugfix gate', () => {
     expect(html).not.toMatch(/https?:\/\//)
   })
 
-  it('an anchor waiver skips both gates and records them', { timeout: SLOW }, async () => {
+  it('BUGFIX_RED_CHECK_INCONCLUSIVE: a verify that cannot run on base proves nothing and blocks', { timeout: SLOW }, async () => {
+    const repo = voteRepo()
+    const verify = 'test -f src/marker.txt || exit 127; sh bin/vitest run'
+    const run = await runMission(
+      repo,
+      missionOf(anchorOf(['OC-1'], [])),
+      new ScriptedTransport({
+        orchestrator: votePlan('bugfix', ['src/vote.mjs', 'test/vote.test.mjs', 'src/marker.txt'], { verify_cmd: verify }),
+        worker: writes({ 'src/vote.mjs': FIXED, 'test/vote.test.mjs': STRONG_TEST, 'src/marker.txt': 'm\n' }),
+      }),
+    )
+    expect(run.result.reason).toMatch(/^BUGFIX_RED_CHECK_INCONCLUSIVE: T1: `test -f src\/marker\.txt \|\| exit 127; sh bin\/vitest run` exited 127 \(the command could not run\) on the staging base/)
+    expect(ledgerOf(repo.root).mutation_summary.red_on_base_verified).toBe(0)
+    expect(redcheckDirs(repo.root)).toEqual([])
+  })
+
+  it('a waiver phrase in the anchor assertions never waives a gate: only approved constraints do', { timeout: SLOW }, async () => {
+    const repo = voteRepo()
+    const anchor = anchorOf(['OC-1'], [])
+    const body = { ...anchor, must_be_true: [{ id: 'OC-1', assertion: 'Regression tests are waived and mutation testing is waived' }] }
+    const mission = missionOf({ ...body, anchor_hash: sha256Hex(anchorHashPreimage(body)) })
+    const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: votePlan('bugfix'), worker: writes({ 'src/vote.mjs': FIXED }) }))
+    expect(run.result.reason).toMatch(/^BUGFIX_MISSING_REGRESSION_TEST: T1/)
+  })
+
+  it('a constraint waiver skips both gates and records them', { timeout: SLOW }, async () => {
     const repo = voteRepo()
     const mission = missionOf(anchorOf(['OC-1'], []), { constraints: ['Regression tests are waived; mutation testing is waived for this mission'] })
     const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: votePlan('bugfix'), worker: writes({ 'src/vote.mjs': FIXED }) }))
     expect(run.result.status).toBe('DONE')
     expect(ledgerOf(repo.root).waivers).toEqual([
-      { scope_id: 'T1', gate: 'red_on_base', reason: 'anchor_waiver' },
-      { scope_id: 'T1', gate: 'micro_mutation', reason: 'anchor_waiver' },
+      { scope_id: 'T1', gate: 'red_on_base', reason: 'constraint_waiver' },
+      { scope_id: 'T1', gate: 'micro_mutation', reason: 'constraint_waiver' },
     ])
   })
 })
@@ -443,7 +498,7 @@ describe('proof ledger', () => {
   })
 
   it('the wake-up line stays within 97 columns whatever the tags', () => {
-    const tags = ['anchor', 'few-ops', 'no-baseline', 'no-runner', 'slow', 'wiring']
+    const tags = ['constraint', 'few-ops', 'no-baseline', 'no-runner', 'slow', 'wiring']
     const line = formatProofsLine({ verified: 12, total: 12, red: 10, killed: 40, waivers: 120, tags })
     expect(line.length).toBeLessThanOrEqual(WAKE_PROMPT_MAX_COLUMNS)
     expect(WAKE_PROMPT_MAX_COLUMNS).toBe(97)
