@@ -126,6 +126,11 @@ describe('cswarm-mod scaffold', () => {
     for (const surface of SURFACES) {
       const ui = await $.ui.mount(pane(surface))
       expect((await ui.find({ text: /No swarm running/ }))?.text).toContain('/swarm starts one')
+      expect(await ui.find({ type: 'Button', key: 'tab-PROGRESS' })).toBeDefined()
+      expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.text).toContain('2: Token Ledger')
+      expect(await ui.find({ text: /Haiku 80k\/95k · Sonnet & Opus 120k\/150k · Scout 40k/ })).toBeDefined()
+      expect(await ui.find({ text: /\/swarm <goal>/ })).toBeDefined()
+      expect((await ui.find({ type: 'Button', key: 'hide' }))?.text).toContain('Hide (Esc)')
     }
   })
 

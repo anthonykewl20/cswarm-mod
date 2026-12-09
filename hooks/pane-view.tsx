@@ -77,10 +77,31 @@ export function renderDashboard(
   }
 
   if (state.phase === 'IDLE') {
+    const idleTab = (tab: SwarmTab, hotkey: string, text: string) => (
+      <Button
+        key={`tab-${tab}`}
+        label={`${state.activeTab === tab ? '▸ ' : ''}[ ${hotkey}: ${text} ]`}
+        hotkey={hotkey}
+        onPress={() => actions.selectTab(tab)}
+      />
+    )
     return (
       <Box flexDirection="column">
-        <Text bold color="claude">cswarm</Text>
+        <Text bold color="claude">cswarm · ready</Text>
         <Text dimColor>No swarm running. /swarm starts one.</Text>
+        <Box flexDirection="row" gap={1}>
+          {idleTab('PROGRESS', '1', 'Live Progress')}
+          {idleTab('TOKENS', '2', 'Token Ledger')}
+        </Box>
+        <Box flexDirection="column">
+          <Text bold>{state.activeTab === 'TOKENS' ? 'Token Ledger: empty until a swarm runs' : 'Live Progress: waiting for a mission'}</Text>
+          <Text dimColor>Context caps per agent (soft/hard):</Text>
+          <Text>  Haiku 80k/95k · Sonnet &amp; Opus 120k/150k · Scout 40k</Text>
+          <Text dimColor>Quick start: /swarm &lt;goal&gt;</Text>
+        </Box>
+        <Box flexDirection="row" gap={1}>
+          <Button key="hide" label="Hide (Esc)" onPress={() => actions.hide()} />
+        </Box>
       </Box>
     )
   }

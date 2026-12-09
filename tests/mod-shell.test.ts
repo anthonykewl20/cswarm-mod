@@ -121,7 +121,7 @@ type Piece = { stream: 'stdout' | 'stderr'; text: string } | { exit: { code: num
  * supervisor child and its output, status lines, toasts, logs, opened panes and every prompt
  * that reached the session (the plugin's own wake-ups included).
  */
-function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}) {
+function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, options: { isPlaced?: boolean } = {}) {
   const clock: MockClock = mock.clock(on, { now: 1_000 })
   const runs: string[][] = []
   const stdins: (string | undefined)[] = []
@@ -160,7 +160,7 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}) {
   on('ui.toast', (_, e) => (toasts.push({ text: e.text, ...(e.key === undefined ? {} : { key: e.key }) }), { value: undefined }))
   on('ui.log', (_, e) => (logs.push(e.text), { value: undefined }))
   on('ui.notice', () => ({ value: undefined }))
-  on('ui.open', (_, e) => (opens.push(e.id), { value: { isPlaced: true } }))
+  on('ui.open', (_, e) => (opens.push(e.id), { value: options.isPlaced === false ? { isPlaced: false, reason: 'no surface' } : { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => (origins.push(e.origin), prompts.push({ text: e.text, context: e.context ?? [] }), { text: e.text }))
 
@@ -176,7 +176,7 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}) {
 }
 
 const cliOf = (runs: string[][]) => runs.map(argv => argv[2])
-const start = ($: Engine) => $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
+const start = ($: Engine, isInteractive = true) => $.session.start({ cwd: CWD, surface: 'terminal', isInteractive })
 const proposeOk = { json: { ok: true, mission_id: MISSION_ID, mission_hash: MISSION_HASH, anchor_hash: ANCHOR_HASH, base_branch: 'main', base_commit: BASE_COMMIT, proposal_path: '.swarm/proposed-mission.json' } }
 const approvalOk = { json: { ok: true, mission_id: MISSION_ID, mission_hash: MISSION_HASH, base_commit: BASE_COMMIT, base_branch: 'main', proposal_path: '.swarm/proposed-mission.json' } }
 type Answer = { result?: unknown; isError?: true; deny?: string }
@@ -205,7 +205,7 @@ describe('session start', () => {
   })
 
   test('an orphaned board hydrates ORPHAN_RECOVERY with its ledger and a status line', async ($, on) => {
-    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: true, supervisorAlive: false, board: ORPHAN_BOARD } } })
+    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: true, supervisorAlive: false, board: ORPHAN_BOARD } } }, { isPlaced: false })
     await start($)
     expect(h.statuses[h.statuses.length - 1]).toBe('cswarm · found an orphaned run · /swarm-status')
     const ui = await $.ui.mount(PANE)
@@ -500,14 +500,16 @@ describe('zero-token commands and pane controls', () => {
   test('/swarm-status and /swarm-tokens answer from state without a model turn', async ($, on) => {
     const h = harness(on)
     await start($)
-    expect((await slash($, 'swarm-status')).text).toContain('no swarm is running')
-    expect((await slash($, 'swarm-tokens')).text).toContain('cswarm token ledger')
+    expect(await slash($, 'swarm-status')).toEqual({ text: 'cswarm · dashboard open (Progress).', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'cswarm · dashboard open (Token Ledger).', isTextDisplayOnly: true })
+    expect(h.opens).toEqual(['cswarm-dashboard', 'cswarm-dashboard'])
     expect(h.prompts).toHaveLength(0)
     expect((await slash($, 'swarm-abort')).text).toContain('nothing to abort')
   })
 
   test('/swarm-abort signals the process group, runs the CLI abort and ends ABORTED without a wake-up', async ($, on) => {
-    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: ['.swarm/logs/T1.partial.diff'] } } })
+    const placement = { isPlaced: true }
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: ['.swarm/logs/T1.partial.diff'] } } }, placement)
     await start($)
     await say($, 'add csv export')
     okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
@@ -522,6 +524,7 @@ describe('zero-token commands and pane controls', () => {
     expect(h.statuses[h.statuses.length - 1]).toContain('cswarm · aborted')
     expect(h.prompts).toHaveLength(1)
     // The live row the run left is closed as partial: its streamed tokens still count.
+    placement.isPlaced = false
     const ledger = (await slash($, 'swarm-tokens')).text ?? ''
     expect(ledger).toContain('Whole run: 30.4k tok')
     expect(ledger).toContain('1 partial on abort')
@@ -623,35 +626,61 @@ describe('/swarm-reset and idle disk hydration', () => {
     expect(cliOf(h.runs)).toContain('reset')
   })
 
-  test('while IDLE, /swarm-status and /swarm-tokens render the newest archived run from disk at 0 tokens', async ($, on) => {
+  test('while IDLE, /swarm-status and /swarm-tokens open the pane on the newest archived run at 0 tokens', async ($, on) => {
     const h = harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: archivedBoard, formattedLedger: '' } } } })
+    await start($)
+    expect(await slash($, 'swarm-status')).toEqual({ text: 'cswarm · dashboard open (Progress).', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'cswarm · dashboard open (Token Ledger).', isTextDisplayOnly: true })
+    expect(h.opens).toEqual(['cswarm-dashboard', 'cswarm-dashboard'])
+    expect(cliOf(h.runs).filter(sub => sub === 'status').length).toBeGreaterThanOrEqual(2)
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('while IDLE with the pane unplaced, the archived run is answered as full text', async ($, on) => {
+    const h = harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: archivedBoard, formattedLedger: '' } } } }, { isPlaced: false })
     await start($)
     const status = await slash($, 'swarm-status')
     expect(status.isTextDisplayOnly).toBe(true)
     expect(status.text).toContain(`last run ${MISSION_ID} · board DONE · from ${ARCHIVE_DIR}`)
     expect(status.text).toContain(`## cswarm · ${MISSION_ID} · DONE`)
-    expect(status.text).toContain('Wave 1')
     const tokens = await slash($, 'swarm-tokens')
     expect(tokens.isTextDisplayOnly).toBe(true)
     expect(tokens.text).toContain(ARCHIVE_DIR)
     expect(tokens.text).toContain('orch-w1')
     expect(tokens.text).toContain('w1-T1')
-    expect(cliOf(h.runs).filter(sub => sub === 'status').length).toBeGreaterThanOrEqual(3)
+    expect(h.opens).toEqual(['cswarm-dashboard', 'cswarm-dashboard'])
     expect(h.prompts).toHaveLength(0)
-    // Reading the past never opens the pane or changes the phase.
-    expect(h.opens).toHaveLength(0)
-    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
   })
 
-  test('while IDLE, a finished board still on disk is rendered too; an invalid one falls back to idle text', async ($, on) => {
-    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: false, supervisorAlive: false, board: archivedBoard } } })
+  test('while IDLE with nothing on disk, an unplaced pane answers the idle text', async ($, on) => {
+    const h = harness(on, {}, { isPlaced: false })
+    await start($)
+    expect((await slash($, 'swarm-status')).text).toContain('no swarm is running')
+    expect((await slash($, 'swarm-tokens')).text).toContain('cswarm token ledger')
+    expect(h.opens).toHaveLength(2)
+  })
+
+  test('a non-interactive session never opens the pane and answers full text', async ($, on) => {
+    const h = harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: archivedBoard, formattedLedger: '' } } } })
+    await start($, false)
+    const status = await slash($, 'swarm-status')
+    expect(status.isTextDisplayOnly).toBe(true)
+    expect(status.text).toContain(`last run ${MISSION_ID}`)
+    expect((await slash($, 'swarm-tokens')).text).toContain('w1-T1')
+    expect(h.opens).toHaveLength(0)
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('while IDLE, a finished board still on disk opens the pane too', async ($, on) => {
+    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: false, supervisorAlive: false, board: archivedBoard } } }, { isPlaced: false })
     await start($)
     expect((await slash($, 'swarm-status')).text).toContain('from .swarm/board.json')
+    expect(h.opens).toEqual(['cswarm-dashboard'])
     expect(h.prompts).toHaveLength(0)
   })
 
   test('an archived board that does not validate is never rendered', async ($, on) => {
-    harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: { status: 'DONE' } } } } })
+    harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: { status: 'DONE' } } } } }, { isPlaced: false })
     await start($)
     expect((await slash($, 'swarm-status')).text).toContain('no swarm is running')
     expect((await slash($, 'swarm-tokens')).text).not.toContain(ARCHIVE_DIR)

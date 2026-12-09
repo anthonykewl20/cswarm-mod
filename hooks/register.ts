@@ -393,8 +393,41 @@ async function diskRun($: Dollar, idle: SwarmUiState): Promise<DiskRun | null> {
 
 async function openDashboard($: Dollar, tab: 'PROGRESS' | 'TOKENS'): Promise<SwarmUiState> {
   await dispatch($, { type: 'TAB_SELECTED', tab })
-  const placed = await $.ui.open({ id: DASHBOARD_PANE_ID, title: 'cswarm', closeOnEscape: true }).catch(() => ({ isPlaced: false as const }))
+  // The dock is a third of the terminal by default; ask for a readable block and Esc to hide it.
+  const placed = await $.ui
+    .open({ id: DASHBOARD_PANE_ID, title: 'cswarm', closeOnEscape: true, rows: 22, columns: 72 })
+    .catch(() => ({ isPlaced: false as const }))
   return dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
+}
+
+/**
+ * /swarm-status and /swarm-tokens (0 model tokens). Interactive sessions open the dashboard pane
+ * even while IDLE, after loading the finished or archived run from disk when there is one; the
+ * reply is a one-line confirmation. Without a placed pane the full text is the answer.
+ */
+async function dashboardCommand(
+  $: Dollar,
+  tab: 'PROGRESS' | 'TOKENS',
+  label: string,
+  format: (state: SwarmUiState) => string,
+): Promise<{ text: string; isTextDisplayOnly: true }> {
+  const before = await read($, ui)
+  const isIdle = before.phase === 'IDLE' && before.pendingApproval === null && before.agentLedger.length === 0
+  const disk = isIdle && live === null ? await diskRun($, before) : null
+  const header = disk === null ? '' : `${disk.header}\n\n`
+  const textOf = (state: SwarmUiState) => `${header}${format(state)}`
+
+  if (!before.isInteractive) {
+    await dispatch($, { type: 'TAB_SELECTED', tab })
+    const after = await dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: false })
+    return { text: textOf(disk?.state ?? after), isTextDisplayOnly: true as const }
+  }
+  let after = await openDashboard($, tab)
+  // Only a placed pane shows the past run; an unplaced one is answered as text and the session stays IDLE.
+  if (disk !== null && after.paneMode === 'OPEN') after = await dispatch($, { type: 'DISK_RUN_LOADED', state: disk.state })
+  return after.paneMode === 'OPEN'
+    ? { text: `cswarm · dashboard open (${label}).`, isTextDisplayOnly: true as const }
+    : { text: textOf(disk === null ? after : { ...disk.state, paneMode: after.paneMode, activeTab: after.activeTab }), isTextDisplayOnly: true as const }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -869,45 +902,12 @@ export const register: Register = on => {
     isTextDisplayOnly: true as const,
   }))
 
-  on('command.run', { command: 'swarm-status' }, async $ => {
-    const state = await read($, ui)
-    if (state.phase === 'IDLE' && state.pendingApproval === null) {
-      const disk = live === null ? await diskRun($, state) : null
-      return {
-        text: disk === null ? formatProgressSnapshot(state) : `${disk.header}\n\n${formatProgressSnapshot(disk.state)}`,
-        isTextDisplayOnly: true as const,
-      }
-    }
-    const after = await openDashboard($, 'PROGRESS')
-    return after.paneMode === 'OPEN'
-      ? {
-          text: 'cswarm · dashboard open (Progress).',
-          isTextDisplayOnly: true as const,
-        }
-      : {
-          text: formatProgressSnapshot(after),
-          isTextDisplayOnly: true as const,
-        }
-  }).catch(() => ({
+  on('command.run', { command: 'swarm-status' }, async $ => dashboardCommand($, 'PROGRESS', 'Progress', formatProgressSnapshot)).catch(() => ({
     text: 'cswarm · status unavailable.',
     isTextDisplayOnly: true as const,
   }))
 
-  on('command.run', { command: 'swarm-tokens' }, async $ => {
-    const state = await read($, ui)
-    if (state.phase === 'IDLE' && state.agentLedger.length === 0) {
-      const disk = live === null ? await diskRun($, state) : null
-      return {
-        text: disk === null ? formatTokenLedgerReport(state) : `${disk.header}\n\n${formatTokenLedgerReport(disk.state)}`,
-        isTextDisplayOnly: true as const,
-      }
-    }
-    const after = await openDashboard($, 'TOKENS')
-    return {
-      text: formatTokenLedgerReport(after),
-      isTextDisplayOnly: true as const,
-    }
-  }).catch(() => ({
+  on('command.run', { command: 'swarm-tokens' }, async $ => dashboardCommand($, 'TOKENS', 'Token Ledger', formatTokenLedgerReport)).catch(() => ({
     text: 'cswarm · token ledger unavailable.',
     isTextDisplayOnly: true as const,
   }))

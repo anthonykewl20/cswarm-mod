@@ -133,6 +133,8 @@ export type SwarmUiAction =
   /** The supervisor process ended; `terminalSeen` says whether it sent DONE / BLOCKED / NEEDS_USER first. */
   | { type: 'SUPERVISOR_EXITED'; code: number | null; signal: string | null; at: string; terminalSeen: boolean; detail?: string }
   | { type: 'PANE_OPEN_RESULT'; isPlaced: boolean }
+  /** An IDLE session shows the finished or archived run read from disk (0 tokens); ignored once a run is live. */
+  | { type: 'DISK_RUN_LOADED'; state: SwarmUiState }
   /** Esc, the close mark, the Hide button or an unload: hides the pane, never stops the run. */
   | { type: 'PANE_CLOSED'; origin: 'person' | 'plugin' | 'unload' }
   | { type: 'TAB_SELECTED'; tab: SwarmTab }
@@ -765,6 +767,9 @@ export function reduceUiState(state: SwarmUiState, action: SwarmUiAction): Swarm
     }
     case 'PANE_OPEN_RESULT':
       return { ...state, paneMode: action.isPlaced ? 'OPEN' : 'UNPLACED_FALLBACK' }
+    case 'DISK_RUN_LOADED':
+      if (state.phase !== 'IDLE' || state.pendingApproval !== null || state.agentLedger.length > 0) return state
+      return { ...action.state, isInteractive: state.isInteractive, paneMode: state.paneMode, activeTab: state.activeTab }
     case 'PANE_CLOSED':
       return { ...state, paneMode: 'HIDDEN', confirmingAbort: false }
     case 'TAB_SELECTED':

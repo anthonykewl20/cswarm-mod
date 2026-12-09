@@ -1,1 +1,27 @@
-{"name":"cswarm-live-try","type":"module","scripts":{"test":"node --test"}}
+{
+  "name": "cswarm-mod",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Mission-anchored agent swarm for Claude Code.",
+  "license": "MIT",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && node scripts/build.mjs",
+    "test:unit": "vitest run",
+    "test:mod": "claude plugin test .",
+    "test:e2e": "node scripts/e2e-smoke.mjs --dry-run",
+    "validate:mod": "claude plugin validate --strict .",
+    "check": "npm run build && npm run test:unit && npm run test:mod && npm run test:e2e && npm run validate:mod"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.339",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
