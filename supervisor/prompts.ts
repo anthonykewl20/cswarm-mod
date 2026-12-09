@@ -240,10 +240,24 @@ export type WorkerPromptInput = {
   lessons?: string
 }
 
-/** A `<REPO_LESSONS>` block as given, or '' (never more than REPO_LESSONS_MAX_BYTES). */
+const LESSON_LINE = /^- \[[A-Za-z0-9_-]{1,64} x\d{1,9}\] [^<>\n]{1,140}$/
+
+/**
+ * A `<REPO_LESSONS>` block as given, or '' (never more than REPO_LESSONS_MAX_BYTES). Only the
+ * first and last lines may hold a tag; every line between is one `- [TRIGGER xN] rule` line with
+ * no `<` or `>`, so nothing inside can close the block or open another.
+ */
 function lessonsBlock(lessons: string | undefined): string {
   if (lessons === undefined || lessons === '') return ''
-  if (Buffer.byteLength(lessons, 'utf8') > REPO_LESSONS_MAX_BYTES || !lessons.startsWith('<REPO_LESSONS>\n') || !lessons.endsWith('</REPO_LESSONS>\n')) {
+  const lines = lessons.endsWith('\n') ? lessons.slice(0, -1).split('\n') : []
+  const body = lines.slice(1, -1)
+  if (
+    Buffer.byteLength(lessons, 'utf8') > REPO_LESSONS_MAX_BYTES ||
+    lines[0] !== '<REPO_LESSONS>' ||
+    lines[lines.length - 1] !== '</REPO_LESSONS>' ||
+    body.length === 0 ||
+    !body.every(line => LESSON_LINE.test(line))
+  ) {
     throw new CswarmError('INVALID_REPO_LESSONS', `a <REPO_LESSONS> block must be one tagged block of at most ${REPO_LESSONS_MAX_BYTES} bytes`)
   }
   return lessons

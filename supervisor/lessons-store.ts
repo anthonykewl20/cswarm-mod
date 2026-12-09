@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { canonicalJson } from '../shared/canonical'
 import { stripLineRange } from '../shared/schemas'
 import { findLeaks, scrubContextFor, scrubText } from './scrub'
-import { ensureSwarmRoot, errnoOf, sha256Hex, writeFileAtomic } from './support'
+import { ensureSwarmRoot, errnoOf, git, sha256Hex, writeFileAtomic } from './support'
 import { withAppendLock } from './telemetry'
 import { REPO_LESSONS_MAX_BYTES, REPO_LESSONS_MAX_TOKENS } from './tier-prompts'
 
@@ -76,7 +76,10 @@ export function lessonRecordErrors(value: unknown): string[] {
   if (!LESSON_CATEGORIES.includes(record.category as LessonCategory)) errors.push(`category: one of ${LESSON_CATEGORIES.join(', ')}`)
   const trigger = text('trigger_code', TRIGGER_MAX_CHARS)
   if (trigger !== undefined && !/^[A-Za-z0-9_-]+$/.test(trigger)) errors.push('trigger_code: letters, digits, _ and - only')
-  text('rule', LESSON_RULE_MAX_CHARS)
+  // The write-side rule shape, enforced on read too: a hand-edited or harvested line can never
+  // carry tag characters or a second line into a prompt.
+  const rule = text('rule', LESSON_RULE_MAX_CHARS)
+  if (rule !== undefined && (/[<>]/.test(rule) || rule !== oneLineRule(rule))) errors.push('rule: one normalized line without < or >')
   text('last_mission_id', 64)
   const exts = record.file_extensions
   if (!Array.isArray(exts) || exts.length > LESSON_MAX_EXTENSIONS || exts.some(ext => typeof ext !== 'string' || !/^\.[a-z0-9]{1,16}$/.test(ext))) {
@@ -267,16 +270,30 @@ const CLOSE_TAG = '</REPO_LESSONS>\n'
 export function renderRepoLessons(lessons: readonly LessonRecord[]): string {
   let body = ''
   for (const lesson of lessons) {
-    const line = `- [${lesson.trigger_code} x${lesson.occurrences}] ${lesson.rule}\n`
+    // Re-normalized at render time as well (defense in depth behind lessonRecordErrors).
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(lesson.trigger_code) || !Number.isSafeInteger(lesson.occurrences)) continue
+    const rule = oneLineRule(lesson.rule)
+    if (rule === '') continue
+    const line = `- [${lesson.trigger_code} x${lesson.occurrences}] ${rule}\n`
     if (Buffer.byteLength(OPEN_TAG + body + line + CLOSE_TAG, 'utf8') > REPO_LESSONS_MAX_BYTES) break
     body += line
   }
   return body === '' ? '' : `${OPEN_TAG}${body}${CLOSE_TAG}`
 }
 
-/** The wave's `<REPO_LESSONS>` block from the repo's store; '' when there is none or it cannot be read. */
+/**
+ * Is `.swarm/lessons.jsonl` tracked by git? A committed store came from whoever wrote the commit,
+ * not from this machine's own runs, so it is never injected into a prompt.
+ */
+export function lessonsFileTracked(repoRoot: string): boolean {
+  const out = git(repoRoot, ['ls-files', '--cached', '--', `.swarm/${LESSONS_FILE}`])
+  return out.status !== 0 || out.stdout.toString('utf8').trim() !== ''
+}
+
+/** The wave's `<REPO_LESSONS>` block from the repo's store; '' when there is none, it cannot be read, or git tracks it. */
 export function repoLessonsBlock(repoRoot: string, waveExtensions: readonly string[]): string {
   try {
+    if (lessonsFileTracked(repoRoot)) return ''
     return renderRepoLessons(selectRepoLessons(readLessons(repoRoot).lessons, waveExtensions))
   } catch {
     return ''
