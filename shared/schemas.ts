@@ -2471,7 +2471,7 @@ export type SwarmEvent =
       partial_diff_path?: string
       proof_summary?: ProofSummaryFacts
     })
-  | (EventBase & { type: 'NEEDS_USER'; question: string })
+  | (EventBase & { type: 'NEEDS_USER'; question: string; proof_summary?: ProofSummaryFacts })
   | (EventBase & {
       type: 'DONE'
       staging_branch: string
@@ -2977,7 +2977,7 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
       ['task_id', 'max_turns', 'delta', 'model_usage', 'current_action', 'current_file'],
     ],
     BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path', 'proof_summary']],
-    NEEDS_USER: [['question'], []],
+    NEEDS_USER: [['question'], ['proof_summary']],
     DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], ['proof_summary']],
   }
   const [required, optional] = shapes[type]
@@ -3016,6 +3016,7 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
       break
     case 'NEEDS_USER':
       readString(event.question, '$.question', errors, { nonEmpty: true })
+      if (event.proof_summary !== undefined) checkProofSummary(event.proof_summary, '$.proof_summary', errors)
       break
     case 'DONE': {
       readString(event.staging_branch, '$.staging_branch', errors, { pattern: GIT_REF, patternName: 'git branch name' })

@@ -1846,7 +1846,7 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
       break
     }
   }
-  const proofs = event.type === 'DONE' || event.type === 'BLOCKED' ? event.proof_summary : undefined
+  const proofs = event.type === 'DONE' || event.type === 'BLOCKED' || event.type === 'NEEDS_USER' ? event.proof_summary : undefined
   if (proofs !== undefined) lines.push(formatProofsLine(proofs))
   lines.push(
     '',

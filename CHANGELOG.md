@@ -29,6 +29,7 @@ Enterprise scale hardening and a $0 soak suite. `skill_version` stays `0.1.0` an
 
 ### Fixed
 
+- **Missing proofs line on manual-check stops:** a run that finished with manual checks due sent a `NEEDS_USER` event with no `proof_summary`, so the wake-up had no `Proofs:` line. A "no verification" run, which always lists a manual check, never said `NOTHING WAS VERIFIED` in its wake-up. `NEEDS_USER` now carries an optional `proof_summary`, validated like `DONE`'s (found in a live tmux run).
 - **Pane height:** a run with more than 20 body rows (for example 26 ledger rows, which take 52 lines on Tab 2) overflowed the 20-row pane, and the Abort controls could scroll out of view.
 - **Slice drift:** a later wave's line-ranged read-only refs were re-sliced by stale line numbers after an earlier wave inserted or removed lines above them, so the worker silently received shifted code.
 

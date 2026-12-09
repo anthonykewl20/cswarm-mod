@@ -12,7 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { canonicalJson } from '../shared/canonical'
 import { briefSaysNoVerification, saysNoVerification, validateMissionPacket, validateSwarmEvent, validateTelemetryOutcome } from '../shared/schemas'
 import type { MissionPacket, TaskPacket } from '../shared/schemas'
-import { NOTHING_VERIFIED_PROOFS_LINE, VERIFICATION_DISABLED_BRIEF_LINE, WAKE_PROMPT_MAX_COLUMNS, formatMissionBrief, formatProofsLine } from '../shared/ui-state'
+import { NOTHING_VERIFIED_PROOFS_LINE, VERIFICATION_DISABLED_BRIEF_LINE, WAKE_PROMPT_MAX_COLUMNS, formatMissionBrief, formatProofsLine, formatWakePrompt, initialUiState } from '../shared/ui-state'
 import { readBoard } from '../supervisor/board-store'
 import { PROMPT_AUDIT_SOURCES, scanPromptAudit, staticAudit } from '../supervisor/code-review-check'
 import { DIRECT_PLANNER_DECISION, directPlanTask, directScopeFiles, inferTaskMode } from '../supervisor/direct-planner'
@@ -376,6 +376,22 @@ describe('FEAT-40 coverage gate and waivers', () => {
     const html = readFileSync(reportPath(repo.root), 'utf8')
     expect(NOTHING_VERIFIED_BANNER).toBe('Nothing was verified — verification was disabled in the mission brief.')
     expect(html).toContain(`<p class="banner">${NOTHING_VERIFIED_BANNER}</p>`)
+  })
+
+  it('v0.1.15 live finding: a "no verification" run that ends on a manual check still wakes with NOTHING WAS VERIFIED', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/vote.mjs': 'export function canVote(age) {\n  return true\n}\n' })
+    const t1 = { ...cand('T1', { edit_targets: ['src/vote.mjs'], verify_cmd: 'true', produces_proofs: ['PR-1', 'PR-2'] }), task_mode: 'refactor' }
+    const anchor = anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }, { id: 'PR-2', cmd: 'git diff src/vote.mjs', type: 'manual_check' }])
+    const mission = missionOf(anchor, { goal: 'Add a comment to canVote, no verification', verification_mode: 'disabled' })
+    const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: plan([t1]), worker: writes({ 'src/vote.mjs': '// Everyone may vote.\nexport function canVote(age) {\n  return true\n}\n' }) }))
+    expect(run.result.status, run.result.reason).toBe('NEEDS_USER')
+    const needs = ofType(run.events, 'NEEDS_USER')[0]
+    expect(needs?.proof_summary?.verification_disabled).toBe(true)
+    expect(validateSwarmEvent({ ...needs }).ok).toBe(true)
+    const state = { ...initialUiState(true), missionId: 'm' }
+    const wake = formatWakePrompt(needs!, state, 'nonce').split('\n')
+    expect(wake).toContain(NOTHING_VERIFIED_PROOFS_LINE)
+    for (const line of wake) expect(line.length).toBeLessThanOrEqual(WAKE_PROMPT_MAX_COLUMNS)
   })
 
   it('the standard wake-up line carries the tiers and stays within 97 columns', () => {

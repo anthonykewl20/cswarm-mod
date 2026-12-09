@@ -2316,7 +2316,10 @@ export class SwarmEngine {
         draft.escalation = { at: this.now().toISOString(), reason: 'MANUAL_CHECKS', question }
       })
       this.writeReport()
-      this.emit({ type: 'NEEDS_USER', question })
+      // The wake-up's Proofs line (and NOTHING WAS VERIFIED for a "no verification" brief) rides
+      // on this NEEDS_USER exactly as on DONE: manual checks are the usual end of an opted-out run.
+      const proofSummary = this.proofSummary()
+      this.emit({ type: 'NEEDS_USER', question, ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }) })
       return
     }
     const mergeCmd = board.mission.merge_cmd
