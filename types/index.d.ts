@@ -202,7 +202,25 @@ export type TelemetryOutcome = {
   user_aborted_after_dispatch: boolean
   /** Repo-relative POSIX: `.swarm/telemetry/artifacts/<mission_id>/<task_id>`. */
   artifact_dir: string
+  // Production-calibration fields (v0.1.11+). Optional: v0.1.10 rows carry none of them.
+  /** How the ADMIT receipt counted turn 1. */
+  estimate_mode?: TelemetryEstimateMode
+  /** The receipt's measured_initial (turn-1 tokens measure-task admitted). */
+  admitted_initial_tokens?: number
+  /** Bytes of the admitted files and slices (the receipt breakdown, framing excluded). */
+  admitted_slice_bytes?: number
+  /** Turn-1 context actually seen (fresh_input + cache_read + cache_write); null if aborted before any usage. */
+  turn1_actual_tokens?: number | null
+  /** Wall-clock ms of the post-worker gate's verify_cmd; null when it did not run (Haiku, reuse, a stop). */
+  verify_duration_ms?: number | null
+  /** The shape of what a NEED_CONTEXT escalation asked for (never the path itself); null otherwise. */
+  need_context_category?: TelemetryNeedContextCategory | null
+  /** Deduplicated lowercase extensions of edit_targets (max 8, no file names). */
+  file_extensions?: string[]
 }
+
+export type TelemetryEstimateMode = 'count_tokens' | 'pessimistic_fallback'
+export type TelemetryNeedContextCategory = 'alias_or_config' | 'barrel_or_reexport' | 'test_fixture' | 'relative_import' | 'other'
 
 // ---------------------------------------------------------------------------------------------
 // Skill eval suites: `skills/*/evals/evals.json`, in the format Claude Code's local `skill-creator`

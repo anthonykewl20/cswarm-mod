@@ -13,13 +13,15 @@ shared/                pure TS shared by the Mod and Node: schemas + validators,
 types/index.d.ts       the plugin's public type contract (run data, telemetry, eval suites, UI state)
 supervisor/            Node 24 supervisor, bundled to dist/*.mjs:
                        measure-task, plan-waves, SpawnGate, SwarmEngine, worktree manager,
-                       circuit breaker, SDK transport, scout, telemetry, eval promotion, e2e smoke
+                       circuit breaker, SDK transport, scout, telemetry, eval promotion,
+                       multi-repo harvest, the $0 review gate, e2e smoke
 skills/                intent-triage (Main Chat), task-budgeting + board-orchestration
                        (orchestrator only: not user- or model-invocable from Main Chat)
 agents/orchestrator.md the Opus orchestrator
 tests/                 claude plugin test suites only ('claude-code/testing')
 spec/                  vitest specs for the supervisor and shared code
-scripts/               build, vitest setup, e2e-smoke wrapper
+scripts/               build, vitest setup, thin wrappers (e2e-smoke, harvest-telemetry, code-review-check)
+.claude/commands/      contributor-only /code-review protocol (repo-local; not part of the plugin or the package)
 ```
 
 `hooks/`, `types/`, `tests/` and `shared/` import no Node built-ins and no npm packages, and use extensionless relative imports only. Everything that touches the filesystem, git or the Agent SDK lives in `supervisor/` and runs as a child process (`dist/supervisor-cli.mjs`), which streams NDJSON events back to the Mod.
@@ -45,8 +47,9 @@ A run, end to end:
 
 ```bash
 npm ci
-npm run check      # build (typecheck + bundle) -> test:unit -> test:mod -> test:e2e -> validate:mod
-npm run test:e2e   # node scripts/e2e-smoke.mjs --dry-run
+npm run check          # build (typecheck + bundle) -> test:unit -> test:mod -> test:e2e -> validate:mod
+npm run test:e2e       # node scripts/e2e-smoke.mjs --dry-run
+npm run review:check   # the $0 mechanical review gate (below)
 ```
 
 | Script | What it runs |
@@ -55,20 +58,27 @@ npm run test:e2e   # node scripts/e2e-smoke.mjs --dry-run
 | `npm run test:unit` | `vitest run` over `spec/**/*.spec.ts` |
 | `npm run test:mod` | `claude plugin test .` over `tests/` |
 | `npm run test:e2e` | sandbox end-to-end smoke, offline (below) |
+| `npm run test:e2e:idempotent` | the same smoke twice from scratch (`--repeat 2 --compact`), requiring equal scenario digests |
 | `npm run validate:mod` | `claude plugin validate --strict .` |
+| `npm run telemetry:harvest` | the multi-repo $0 telemetry and eval harvester (below) |
+| `npm run review:check` | the $0 mechanical review gate (below) |
 
 ### The E2E smoke (`scripts/e2e-smoke.mjs`)
 
-`--dry-run` is the default. It makes zero model calls and zero network calls (no API key reaches any child, and `fetch` is disabled). It rebuilds a real git repository at `<realpath /tmp>/swarm-sandbox` on branch `trunk`, then:
+`--dry-run` is the default, also when no flag is given. It makes zero model calls and zero network calls: model credentials and `CLAUDECODE` / `CLAUDE_CODE_*` are removed from the environment, `TZ` is pinned to UTC, and any `fetch` throws `UNEXPECTED_NETWORK_IN_DRY_RUN`. It rebuilds a real git repository at `<realpath /tmp>/swarm-sandbox` on branch `trunk`, then:
 
 - checks admission (`MUST_SPLIT` for a ~270 KB module on both tiers, `unlisted_imports`, line-range slices) and wave planning;
 - proves the `SpawnGate` rejects an unreceipted task and a manifest mutated after it was measured;
-- runs a 2-wave `SwarmEngine` whose scripted agents make real edits. That includes one silent review-fix cycle, real `npm test` gates, a receipt refresh before wave 2, and `git merge --ff-only swarm/<id> && npm test` on `trunk`;
-- streams the NDJSON through the UI reducer and checks the telemetry, eval promotion, and the archival of a finished board before the next mission.
+- runs a 2-wave `SwarmEngine` whose scripted agents make real edits. That includes one silent review-fix cycle, real `npm test` gates, a `verify_cmd` over 450 characters that the gate clamps in every `current_action` write, a receipt refresh before wave 2, and `git merge --ff-only swarm/<id> && npm test` on `trunk`;
+- streams the NDJSON through the UI reducer and checks the telemetry (with the turn-1 estimator fields), eval promotion, and `/swarm-reset`;
+- runs a second mission end to end on the same repo after the reset;
+- harvests two temp repos with `telemetry:harvest`, twice: the second pass adds nothing, and a secret the scrubber cannot parse is quarantined (`--strict` exits 1);
+- checks the TUI geometry: pane text within 64 columns, the ledger and wake-up Markdown within 97, the lockdown refusal within 95 characters, no `U+FFFD` and no `[[`.
 
-The sandbox is removed after a passing run.
+The sandbox and every temp directory it made are removed afterwards, pass or fail.
 
 ```bash
+node scripts/e2e-smoke.mjs --dry-run --repeat 2 --compact  # twice from scratch, equal digests, <= 25 lines
 node scripts/e2e-smoke.mjs --dry-run --keep-sandbox   # keep /tmp/swarm-sandbox for inspection
 node scripts/e2e-smoke.mjs --live-smoke               # MANUAL, billed: 1 real Haiku scout + 1 one-turn SDK worker
 ```
@@ -151,6 +161,33 @@ node skills/task-budgeting/scripts/promote-failure-to-eval.mjs --repo <repo> [--
 
 - **`analyze-telemetry`** groups attempts by skill version, policy hash and tier. It proposes budget-policy changes as validated JSON diffs for a person to apply, and never writes `budget-policy.json` itself.
 - **`promote-failure-to-eval`** turns failed or risky attempts into eval cases for the skill that should have prevented them. It scrubs secrets and machine paths (`<REPO_ROOT>`, `<HOME>`, `<TMP_PATH>`), and it refuses to write into a committed `evals.json`.
+
+Since v0.1.11 each attempt also records production-calibration fields (all optional, so v0.1.10 rows still read): `estimate_mode` (`count_tokens` or `pessimistic_fallback`), `admitted_initial_tokens`, `admitted_slice_bytes`, `turn1_actual_tokens` (fresh input + cache read + cache write on turn 1), `verify_duration_ms`, `need_context_category` (from the shape of what a `NEED_CONTEXT` asked for, never the path) and `file_extensions` (of the edit targets, no file names). `analyze-telemetry` turns them into **turn-1 estimator accuracy**: `inflation_ratio = admitted_initial_tokens / turn1_actual_tokens` by mode and primary extension (p50, p95, min, max). It flags `FALLBACK_OVERCONSERVATIVE` (at least `--min-samples` rows, p50 above 1.45, no cap breach; it names a safe bytes-per-token divisor) and `FALLBACK_UNDERESTIMATING` (any ratio under 0.90). Rows without the fields count as legacy rows (`ratio_samples: 0`).
+
+### Multi-repo harvest (`npm run telemetry:harvest`)
+
+```bash
+npm run telemetry:harvest -- --repo <repo-or-.swarm-backup> --scan-root <dir> [--max-depth 3] \
+  [--out-dir .eval-staging] [--min-samples 5] [--ignore-candidate <cand_id>] [--dry-run] [--json] [--strict]
+```
+
+The harvester finds `.swarm/telemetry/outcomes.jsonl` in repos, and `telemetry/outcomes.jsonl` in `.swarm` backups, under each `--scan-root`. The walk is bounded by depth. It never follows symlinks, skips `.git`, `node_modules`, `.swarm`, `dist`, `build`, `coverage`, `vendor`, `.next`, `target` and `.eval-staging`, and counts unreadable directories and malformed lines instead of failing. Each source is staged only as `repo_<sha256(realpath)[:10]>`, and commit ids are hashed. Every staged string is scrubbed, then checked again by a leak verifier. A record that still holds a secret prefix, a host path (`/home/`, `/Users/`, `/tmp/`, `C:\Users\`), an email or the local username is quarantined, and `--strict` then exits 1. It writes, with `0700` directories and `0600` files:
+
+- `.eval-staging/manifest.json`: anonymous repo stats, harvested outcome ids, and each candidate's status (`pending_review`, `promoted` or `ignored`);
+- `.eval-staging/corpus/outcomes.merged.jsonl`: deduplicated across repos, so the same attempt in a repo and its backup is stored once;
+- `.eval-staging/candidates/<skill>.candidates.json`: `skill-creator` suites, deduplicated against the committed `skills/<skill>/evals/evals.json` and against everything already staged or ignored (`--ignore-candidate` makes a dismissal stick);
+- `.eval-staging/calibration/calibration-report.{json,md}`: cross-repo groups, turn-1 estimator accuracy, Warm Reuse % and Net Cache % per tier, and read-only `budget-policy.json` diff proposals.
+
+A second harvest of the same sources adds nothing. `.eval-staging/` is gitignored and never in the npm package.
+
+## Contributor review (`npm run review:check`, `/code-review`)
+
+`npm run review:check` is the $0 mechanical review gate. It makes no model calls, and its children run with network opt-outs. It prints a scorecard of at most 35 lines, and shows a check's full output only if that check fails:
+
+1. **Static Mod and safety audit.** `hooks/`, `shared/`, `types/` and `tests/` must have no Node or npm imports, no `.ts`/`.js` import suffixes, no `h`/`Fragment` imports, no `$.theme.set/clear`, no `backgroundColor`, and a `next.called` check in every block-bodied `.catch`. Each `skills/*/SKILL.md` must be under 60 lines with the right visibility flags. Every `current_action` write in `supervisor/` must go through `clampCurrentAction`, and `.eval-staging/` must be gitignored and outside `"files"`.
+2. **Build, validator and double-pass test gate.** It runs `npm run build`, both `tsc --noEmit` configs, and `claude plugin validate --strict` for the plugin and the standalone `marketplace.json` (0 errors, 0 warnings, 0 advice). Then the Vitest suite, `claude plugin test .`, the E2E dry run twice with equal digests, and `npm pack --dry-run` (no `.eval-staging/`). Last, it checks that `git status --porcelain` is unchanged.
+
+`.claude/commands/code-review.md` is the contributor protocol for `/code-review`. Step 1 runs `npm run review:check` and stops on any failure. Step 2 is a fresh, read-only Opus review of the diff. The file is repo-local: `claude plugin validate --strict .` reports nothing for it (0 errors, 0 warnings, 0 advice), and it is not in the package. In this repo it takes the place of Claude Code's built-in `/code-review`. `dist/code-review-check.mjs` and `scripts/code-review-check.mjs` are contributor tooling and are not shipped either.
 
 ## Skill evals
 

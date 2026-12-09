@@ -1,6 +1,6 @@
 {
   "name": "cswarm-mod",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "type": "module",
   "description": "Mission-anchored agent swarm for Claude Code.",
@@ -26,8 +26,15 @@
     "shared/",
     "types/",
     "skills/",
-    "dist/*.mjs",
+    "dist/supervisor-cli.mjs",
+    "dist/measure-task.mjs",
+    "dist/plan-waves.mjs",
+    "dist/analyze-telemetry.mjs",
+    "dist/promote-failure-to-eval.mjs",
+    "dist/e2e-smoke.mjs",
+    "dist/harvest-telemetry.mjs",
     "scripts/e2e-smoke.mjs",
+    "scripts/harvest-telemetry.mjs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -37,7 +44,10 @@
     "test:unit": "vitest run",
     "test:mod": "claude plugin test .",
     "test:e2e": "node scripts/e2e-smoke.mjs --dry-run",
+    "test:e2e:idempotent": "node scripts/e2e-smoke.mjs --dry-run --repeat 2 --compact",
     "validate:mod": "claude plugin validate --strict .",
+    "telemetry:harvest": "node scripts/harvest-telemetry.mjs",
+    "review:check": "node scripts/code-review-check.mjs",
     "check": "npm run build && npm run test:unit && npm run test:mod && npm run test:e2e && npm run validate:mod"
   },
   "dependencies": {

@@ -13,7 +13,7 @@ import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
 import { validateBudgetPolicy } from '../shared/schemas'
-import type { BudgetPolicy, TelemetryOutcome, WorkerTier } from '../shared/schemas'
+import type { BudgetPolicy, TelemetryEstimateMode, TelemetryOutcome, WorkerTier } from '../shared/schemas'
 import { CswarmError, PLUGIN_ROOT, POLICY_PATH, errorJson, isEntryPoint, messageOf, sha256Hex, writeFileAtomic } from './support'
 import { outcomesPath, readTelemetryOutcomes } from './telemetry'
 
@@ -33,6 +33,12 @@ export const OVER_SPLIT_AVG = 2
 export const TURN_OUTPUT_STEP = 1_024
 export const HAIKU_REVIEW_FAIL_LIMIT = 0.15
 export const MISSING_SPEC_RATE_LIMIT = 0.1
+/** p50 turn-1 inflation above this (with no cap breach) means the fallback over-reserves. */
+export const FALLBACK_OVERCONSERVATIVE_RATIO = 1.45
+/** Any ratio under this means real turn 1 was bigger than the fallback admitted. */
+export const FALLBACK_UNDERESTIMATING_RATIO = 0.9
+/** measure-task's offline fallback: tokens = ceil(bytes / 2). */
+export const FALLBACK_BYTES_PER_TOKEN = 2
 
 export type AnalyzeFormat = 'json' | 'markdown' | 'both'
 
@@ -92,11 +98,47 @@ export type Proposal = {
   unified_diff: string
 }
 
+/** Turn-1 estimator accuracy for one (estimate_mode, primary extension) group. */
+export type EstimatorGroup = {
+  estimate_mode: TelemetryEstimateMode
+  /** The first edit-target extension, or `(none)` (read-only tasks). */
+  primary_extension: string
+  n: number
+  sample_confidence: 'OK' | 'INSUFFICIENT_SAMPLES'
+  /** inflation_ratio = admitted_initial_tokens / turn1_actual_tokens. */
+  p50_inflation_ratio: number
+  p95_inflation_ratio: number
+  min_inflation_ratio: number
+  max_inflation_ratio: number
+  cap_breaches: number
+  triggers: EstimatorTriggerId[]
+  suppressed_triggers: EstimatorTriggerId[]
+  /**
+   * FALLBACK_OVERCONSERVATIVE only: the bytes-per-token divisor that would have admitted these
+   * samples at the smallest observed ratio with a 10% margin (the fallback divides by 2 today).
+   */
+  safe_bytes_per_token?: number
+}
+
+export type EstimatorTriggerId = 'FALLBACK_OVERCONSERVATIVE' | 'FALLBACK_UNDERESTIMATING'
+
+export type EstimatorFinding = { trigger: EstimatorTriggerId; group: string; message: string }
+
+export type EstimatorReport = {
+  /** Rows with admitted_initial_tokens and turn1_actual_tokens > 0. */
+  ratio_samples: number
+  /** Rows without the v0.1.11 fields (v0.1.10 telemetry), skipped for ratios. */
+  legacy_rows: number
+  groups: EstimatorGroup[]
+  findings: EstimatorFinding[]
+}
+
 export type AnalyzeReport = {
   total_records: number
   malformed_lines: number
   groups: GroupMetrics[]
   proposals: Proposal[]
+  estimator?: EstimatorReport
   raw_lines?: number
   duplicates_dropped?: number
   warnings?: string[]
@@ -377,9 +419,86 @@ export function proposalsFor(group: GroupMetrics, policy: BudgetPolicy, currentH
 }
 
 // ---------------------------------------------------------------------------------------------
+// Turn-1 estimator accuracy
+
+/** The admitted / actual turn-1 ratio of a row, or undefined for a legacy row or an empty turn 1. */
+export function inflationRatioOf(row: TelemetryOutcome): number | undefined {
+  const admitted = row.admitted_initial_tokens
+  const actual = row.turn1_actual_tokens
+  if (admitted === undefined || actual === undefined || actual === null || actual <= 0) return undefined
+  return admitted / actual
+}
+
+export function computeEstimator(rows: readonly TelemetryOutcome[], minSamples: number): EstimatorReport {
+  const byGroup = new Map<string, { mode: TelemetryEstimateMode; ext: string; ratios: number[]; breaches: number }>()
+  let samples = 0
+  let legacy = 0
+  for (const row of rows) {
+    if (row.admitted_initial_tokens === undefined || row.turn1_actual_tokens === undefined) legacy++
+    const ratio = inflationRatioOf(row)
+    if (ratio === undefined) continue
+    samples++
+    const mode: TelemetryEstimateMode = row.estimate_mode ?? (row.prediction.measurement_mode === 'exact_count_tokens' ? 'count_tokens' : 'pessimistic_fallback')
+    const ext = row.file_extensions?.[0] ?? '(none)'
+    const key = `${mode}|${ext}`
+    const entry = byGroup.get(key) ?? { mode, ext, ratios: [], breaches: 0 }
+    entry.ratios.push(ratio)
+    if (row.actual.soft_cap_hit || row.actual.hard_cap_hit) entry.breaches++
+    byGroup.set(key, entry)
+  }
+  const groups: EstimatorGroup[] = []
+  const findings: EstimatorFinding[] = []
+  for (const key of [...byGroup.keys()].sort()) {
+    const { mode, ext, ratios, breaches } = byGroup.get(key) as { mode: TelemetryEstimateMode; ext: string; ratios: number[]; breaches: number }
+    const sorted = [...ratios].sort((a, b) => a - b)
+    const group: EstimatorGroup = {
+      estimate_mode: mode,
+      primary_extension: ext,
+      n: ratios.length,
+      sample_confidence: ratios.length >= minSamples ? 'OK' : 'INSUFFICIENT_SAMPLES',
+      p50_inflation_ratio: round(nearestRank(ratios, 50)),
+      p95_inflation_ratio: round(nearestRank(ratios, 95)),
+      min_inflation_ratio: round(sorted[0] as number),
+      max_inflation_ratio: round(sorted[sorted.length - 1] as number),
+      cap_breaches: breaches,
+      triggers: [],
+      suppressed_triggers: [],
+    }
+    if (mode === 'pessimistic_fallback') {
+      if (group.p50_inflation_ratio > FALLBACK_OVERCONSERVATIVE_RATIO && breaches === 0) {
+        if (group.sample_confidence === 'OK') {
+          // A divisor this large would still have admitted the tightest sample with 10% to spare.
+          const safe = Math.max(FALLBACK_BYTES_PER_TOKEN, Math.floor(((FALLBACK_BYTES_PER_TOKEN * group.min_inflation_ratio) / 1.1) * 20) / 20)
+          group.safe_bytes_per_token = round(safe, 2)
+          group.triggers.push('FALLBACK_OVERCONSERVATIVE')
+          findings.push({
+            trigger: 'FALLBACK_OVERCONSERVATIVE',
+            group: key,
+            message: `pessimistic_fallback admitted p50 ${group.p50_inflation_ratio}x the real turn-1 tokens (${ext}, n ${group.n}, 0 cap breaches): a bytes/${group.safe_bytes_per_token} divisor (today bytes/${FALLBACK_BYTES_PER_TOKEN}) would still cover the tightest sample with a 10% margin.`,
+          })
+        } else {
+          group.suppressed_triggers.push('FALLBACK_OVERCONSERVATIVE')
+        }
+      }
+      // Safety: one under-estimate is enough, whatever --min-samples says.
+      if (group.min_inflation_ratio < FALLBACK_UNDERESTIMATING_RATIO) {
+        group.triggers.push('FALLBACK_UNDERESTIMATING')
+        findings.push({
+          trigger: 'FALLBACK_UNDERESTIMATING',
+          group: key,
+          message: `real turn-1 tokens exceeded the pessimistic_fallback estimate (${ext}, min ratio ${group.min_inflation_ratio} < ${FALLBACK_UNDERESTIMATING_RATIO}): the fallback is not pessimistic for these files; measure with count_tokens or narrow the slices.`,
+        })
+      }
+    }
+    groups.push(group)
+  }
+  return { ratio_samples: samples, legacy_rows: legacy, groups, findings }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Analysis
 
-function loadPolicyFile(path: string): { policy: BudgetPolicy; hash: string } {
+export function loadPolicyFile(path: string): { policy: BudgetPolicy; hash: string } {
   let text: string
   try {
     text = readFileSync(path, 'utf8')
@@ -397,6 +516,26 @@ function loadPolicyFile(path: string): { policy: BudgetPolicy; hash: string } {
   return { policy: check.value, hash: sha256Hex(canonicalJson(check.value)) }
 }
 
+/** Groups, proposals and turn-1 estimator accuracy for already-read rows (also the harvester's corpus). */
+export function analyzeRows(rows: readonly TelemetryOutcome[], policy: BudgetPolicy, hash: string, minSamples: number): { groups: GroupMetrics[]; proposals: Proposal[]; estimator: EstimatorReport } {
+  const byGroup = new Map<string, TelemetryOutcome[]>()
+  for (const row of rows) byGroup.set(groupKey(row), [...(byGroup.get(groupKey(row)) ?? []), row])
+  const keys = [...byGroup.keys()].sort()
+  const groups = keys.map(key => {
+    const list = byGroup.get(key) as TelemetryOutcome[]
+    return computeGroup(list, policy[(list[0] as TelemetryOutcome).tier].softCap, minSamples)
+  })
+  const proposals = new Map<string, Proposal>()
+  for (const group of groups) {
+    for (const proposal of proposalsFor(group, policy, hash)) {
+      const seen = proposals.get(proposal.id)
+      if (seen === undefined) proposals.set(proposal.id, proposal)
+      else seen.groups = [...new Set([...seen.groups, ...proposal.groups])]
+    }
+  }
+  return { groups, proposals: [...proposals.values()], estimator: computeEstimator(rows, minSamples) }
+}
+
 export function analyzeTelemetry(options: AnalyzeOptions): AnalyzeReport {
   const repo = resolve(options.repo)
   const telemetryPath = options.telemetryPath === undefined ? outcomesPath(repo) : resolve(options.telemetryPath)
@@ -407,26 +546,13 @@ export function analyzeTelemetry(options: AnalyzeOptions): AnalyzeReport {
   }
   if (read.rows.length === 0 && read.malformed_lines === 0) return { total_records: 0, malformed_lines: 0, groups: [], proposals: [] }
   const { policy, hash } = loadPolicyFile(options.policyPath ?? POLICY_PATH)
-  const byGroup = new Map<string, TelemetryOutcome[]>()
-  for (const row of read.rows) byGroup.set(groupKey(row), [...(byGroup.get(groupKey(row)) ?? []), row])
-  const keys = [...byGroup.keys()].sort()
-  const groups = keys.map(key => {
-    const rows = byGroup.get(key) as TelemetryOutcome[]
-    return computeGroup(rows, policy[(rows[0] as TelemetryOutcome).tier].softCap, minSamples)
-  })
-  const proposals = new Map<string, Proposal>()
-  for (const group of groups) {
-    for (const proposal of proposalsFor(group, policy, hash)) {
-      const seen = proposals.get(proposal.id)
-      if (seen === undefined) proposals.set(proposal.id, proposal)
-      else seen.groups = [...new Set([...seen.groups, ...proposal.groups])]
-    }
-  }
+  const { groups, proposals, estimator } = analyzeRows(read.rows, policy, hash, minSamples)
   return {
     total_records: read.rows.length,
     malformed_lines: read.malformed_lines,
     groups,
-    proposals: [...proposals.values()],
+    proposals,
+    estimator,
     raw_lines: read.raw_lines,
     duplicates_dropped: read.duplicates_dropped,
     warnings: read.warnings,
@@ -434,6 +560,22 @@ export function analyzeTelemetry(options: AnalyzeOptions): AnalyzeReport {
     policy_hash: hash,
     telemetry_path: telemetryPath,
   }
+}
+
+export function renderEstimatorMarkdown(estimator: EstimatorReport | undefined): string[] {
+  const lines = ['## Turn-1 estimator accuracy', '']
+  if (estimator === undefined || estimator.ratio_samples === 0) {
+    lines.push(`No ratio samples (ratio_samples: 0; ${estimator?.legacy_rows ?? 0} legacy row(s) without turn-1 fields).`)
+    return lines
+  }
+  lines.push(`Samples: ${estimator.ratio_samples} (${estimator.legacy_rows} legacy row(s) skipped). inflation_ratio = admitted_initial_tokens / turn1_actual_tokens.`, '')
+  lines.push('| mode | ext | n | confidence | p50 | p95 | min | max | cap breaches | triggers |', '|---|---|---|---|---|---|---|---|---|---|')
+  for (const g of estimator.groups) {
+    const triggers = [...g.triggers, ...g.suppressed_triggers.map(id => `(${id})`)].join(' ') || '-'
+    lines.push(`| ${g.estimate_mode} | ${g.primary_extension} | ${g.n} | ${g.sample_confidence} | ${g.p50_inflation_ratio} | ${g.p95_inflation_ratio} | ${g.min_inflation_ratio} | ${g.max_inflation_ratio} | ${g.cap_breaches} | ${triggers} |`)
+  }
+  for (const finding of estimator.findings) lines.push('', `- **${finding.trigger}** (${finding.group}): ${finding.message}`)
+  return lines
 }
 
 const pct = (value: number | null): string => (value === null ? 'n/a' : `${round(value * 100, 1)}%`)
@@ -451,6 +593,7 @@ export function renderMarkdown(report: AnalyzeReport): string {
       `| ${g.skill_version} | ${g.policy_hash.slice(0, 12)} | ${g.tier} | ${g.n} | ${g.sample_confidence} | ${g.p50_peak_context} | ${g.p95_peak_context} | ${g.p50_headroom_waste} | ${g.avg_splits} | ${pct(g.soft_cap_breach_rate)} | ${pct(g.hard_cap_breach_rate)} | ${pct(g.need_context_rate)} | ${pct(g.haiku_review_fail_rate)} | ${g.haiku_over_95k_count} | ${pct(g.missing_spec_escalation_rate)} | ${pct(g.abort_rate)} | ${pct(g.cache_hit_ratio)} | ${triggers} |`,
     )
   }
+  lines.push('', ...renderEstimatorMarkdown(report.estimator))
   lines.push('', '## Proposals (not applied: review, then edit by hand)', '')
   if (report.proposals.length === 0) lines.push('None.')
   for (const p of report.proposals) {

@@ -81,7 +81,7 @@ import type { MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLog
 import { SpawnGate } from './spawn-gate'
 import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, resolveRepoRoot } from './support'
-import { TelemetryRecorder, failureCategoryOfReview } from './telemetry'
+import { TelemetryRecorder, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
 import { buildLedgerEntry, cleanTitle } from './transport'
 import {
@@ -968,7 +968,9 @@ export class SwarmEngine {
     }
     let keepWorktree = false
     const runId = attempt === 0 ? lease.workerId : `${lease.workerId}-retry${attempt}`
-    const probe: GateProbe = { verifyExit: null }
+    const probe: GateProbe = { verifyExit: null, verifyDurationMs: null }
+    // Turn-1 context actually seen: the first usage that reports a context size (calibration only).
+    let turn1Actual: number | null = null
     let result: AgentTransportResult | undefined
     let peak = { turn: 0, step_context_tokens: 0, peak_step_context_tokens: 0 }
     let verdict: WorkerOutcome | undefined
@@ -999,6 +1001,7 @@ export class SwarmEngine {
         maxTurns: lease.maxTurns,
         signal: this.controller.signal,
         onUsage: event => {
+          if (turn1Actual === null && event.turn <= 1 && event.step_context_tokens > 0) turn1Actual = event.step_context_tokens
           // The first usage of turn 1 means the shared prompt prefix is cached: release the siblings.
           if (firstUsage !== undefined) {
             const release = firstUsage
@@ -1032,7 +1035,7 @@ export class SwarmEngine {
       // Every worker that ran is recorded, whatever the gate did (a throw included).
       if (result !== undefined && verdict !== undefined) {
         const ran = { result, verdict }
-        await this.telemetrySafe(recorder => this.recordAttempt(recorder, { wave, lease, role, attempt, runId, result: ran.result, peak, probe, verdict: ran.verdict, startedMs }))
+        await this.telemetrySafe(recorder => this.recordAttempt(recorder, { wave, lease, role, attempt, runId, result: ran.result, peak, probe, verdict: ran.verdict, startedMs, turn1Actual }))
       }
       if (!keepWorktree) {
         try {
@@ -1124,6 +1127,7 @@ export class SwarmEngine {
     let logPath = reused?.logPath
     if (reused === undefined) {
       logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-gate-verify.log`)
+      const verifyStarted = Date.now()
       const run = await runDeterministicCommand({
         cmd: packet.verify_cmd,
         cwd: worktree,
@@ -1131,6 +1135,7 @@ export class SwarmEngine {
         signal: this.controller.signal,
         onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
       })
+      probe.verifyDurationMs = Math.max(0, Date.now() - verifyStarted)
       if (run.aborted || this.controller.signal.aborted) {
         await this.setTask(taskId, { status: 'ABORTED', current_action: '' }, `${taskId}: aborted during verify`)
         return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
@@ -1167,6 +1172,7 @@ export class SwarmEngine {
       probe: GateProbe
       verdict: WorkerOutcome
       startedMs: number
+      turn1Actual: number | null
     },
   ): Promise<void> {
     const { wave, lease, attempt, runId, result, peak, probe, verdict } = input
@@ -1229,6 +1235,14 @@ export class SwarmEngine {
       escalated_for_missing_spec: verdict.kind === 'NEED_CONTEXT' && missing.length === 0,
       user_aborted_after_dispatch: false,
       artifact_dir: telemetryArtifactDir(this.missionId, lease.taskId),
+      // Production calibration (0 tokens): the receipt's estimate next to what turn 1 really held.
+      estimate_mode: estimateModeOf(receipt?.measurement_mode ?? 'pessimistic_fallback'),
+      admitted_initial_tokens: receipt?.measured_initial ?? measuredFallback,
+      ...(receipt?.slice_bytes === undefined ? {} : { admitted_slice_bytes: receipt.slice_bytes }),
+      turn1_actual_tokens: input.turn1Actual,
+      verify_duration_ms: probe.verifyDurationMs ?? null,
+      need_context_category: verdict.kind === 'NEED_CONTEXT' ? classifyNeedContext(missing) : null,
+      file_extensions: fileExtensionsOf(packet.edit_targets),
     }
     await recorder.recordAttempt(row, {
       manifest: {
@@ -1578,7 +1592,7 @@ export class SwarmEngine {
 // ---------------------------------------------------------------------------------------------
 // Helpers
 
-type GateProbe = { verifyExit: number | null; verifyLog?: string }
+type GateProbe = { verifyExit: number | null; verifyLog?: string; /** Wall-clock ms of the gate's own verify run (null: none ran). */ verifyDurationMs?: number | null }
 
 type ReceiptPrediction = {
   measured_initial: number
@@ -1587,6 +1601,8 @@ type ReceiptPrediction = {
   measurement_mode: 'exact_count_tokens' | 'pessimistic_fallback'
   git_head: string
   policy_hash: string
+  /** Bytes of the admitted files and slices (breakdown pieces other than framing). */
+  slice_bytes?: number
 }
 
 /** The prediction fields of a stored ADMIT receipt, or undefined when it cannot be read. */
@@ -1601,7 +1617,20 @@ function readReceiptPrediction(repoRoot: string, receiptHash: string): ReceiptPr
     if (measured === undefined || reserve === undefined || max === undefined || measured > max) return undefined
     if (mode !== 'exact_count_tokens' && mode !== 'pessimistic_fallback') return undefined
     if (typeof raw.git_head !== 'string' || typeof raw.policy_hash !== 'string') return undefined
-    return { measured_initial: measured, dynamic_reserve: reserve, max_initial_allowed: max, measurement_mode: mode, git_head: raw.git_head, policy_hash: raw.policy_hash }
+    const pieces = Array.isArray(raw.largest_first_breakdown) ? (raw.largest_first_breakdown as unknown[]) : undefined
+    const sliceBytes = pieces?.reduce<number>((sum, piece) => {
+      const p = piece as { kind?: unknown; bytes?: unknown }
+      return p.kind === 'framing' || typeof p.bytes !== 'number' || !Number.isSafeInteger(p.bytes) ? sum : sum + p.bytes
+    }, 0)
+    return {
+      measured_initial: measured,
+      dynamic_reserve: reserve,
+      max_initial_allowed: max,
+      measurement_mode: mode,
+      git_head: raw.git_head,
+      policy_hash: raw.policy_hash,
+      ...(sliceBytes === undefined ? {} : { slice_bytes: sliceBytes }),
+    }
   } catch {
     return undefined
   }

@@ -1647,6 +1647,53 @@ export function formatProgressSnapshot(state: SwarmUiState): string {
   return lines.join('\n')
 }
 
+/** The widest line a wake-up prompt may have (the Main Chat ledger width). */
+export const WAKE_PROMPT_MAX_COLUMNS = LEDGER_REPORT_MAX_COLUMNS
+
+/**
+ * Soft-wraps Markdown prose to `width` columns at spaces (a word longer than the width is split).
+ * Table rows (`|`), fenced code and lines already within the width are kept as they are; a list
+ * item's continuation lines are indented under its text.
+ */
+export function wrapMarkdown(text: string, width = WAKE_PROMPT_MAX_COLUMNS): string {
+  const out: string[] = []
+  let fenced = false
+  for (const line of text.split('\n')) {
+    if (line.trimStart().startsWith('```')) fenced = !fenced
+    if (fenced || line.length <= width || line.trimStart().startsWith('|') || line.trimStart().startsWith('```')) {
+      out.push(line)
+      continue
+    }
+    const indent = /^(\s*(?:[-*+] |\d+\. )?)/.exec(line)?.[1] ?? ''
+    const hanging = ' '.repeat(indent.length)
+    let current = indent
+    // True while `current` holds only the indent or list marker (no word yet).
+    let fresh = true
+    for (const word of line.slice(indent.length).split(' ')) {
+      if (word === '') continue
+      let rest = word
+      while (rest !== '') {
+        const prefix = fresh ? current : `${current} `
+        if (prefix.length + rest.length <= width) {
+          current = prefix + rest
+          fresh = false
+          rest = ''
+        } else if (!fresh) {
+          out.push(current)
+          current = hanging
+          fresh = true
+        } else {
+          const room = Math.max(1, width - current.length)
+          out.push(current + rest.slice(0, room))
+          rest = rest.slice(room)
+        }
+      }
+    }
+    if (!fresh) out.push(current)
+  }
+  return out.join('\n')
+}
+
 /** The first line of every wake-up prompt; the nonce lets the prompt.submit hook recognize it. */
 export function wakeMarker(nonce: string): string {
   return `[cswarm wake-up ${nonce}]`
@@ -1693,7 +1740,7 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
     '',
     'Report this to the user concisely. Never call dispatch_swarm again without a new approval.',
   )
-  return lines.join('\n')
+  return wrapMarkdown(lines.join('\n'))
 }
 
 /** Well under 90 tokens: the turn's routing hint for Main Chat, by what the Mod knows now. */

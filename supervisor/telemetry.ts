@@ -10,8 +10,8 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
-import { telemetryArtifactDir, telemetryRecordId, validateTelemetryOutcome } from '../shared/schemas'
-import type { ReviewPacket, TelemetryFailureCategory, TelemetryOutcome, TelemetryReviewVerdict } from '../shared/schemas'
+import { TELEMETRY_MAX_FILE_EXTENSIONS, stripLineRange, telemetryArtifactDir, telemetryRecordId, validateTelemetryOutcome } from '../shared/schemas'
+import type { ReviewPacket, TelemetryEstimateMode, TelemetryFailureCategory, TelemetryNeedContextCategory, TelemetryOutcome, TelemetryReviewVerdict } from '../shared/schemas'
 import { CswarmError, PLUGIN_ROOT, ensureSwarmRoot, errnoOf, messageOf, writeFileAtomic } from './support'
 
 export const OUTCOMES_FILE = 'outcomes.jsonl'
@@ -186,6 +186,58 @@ export function failureCategoryOfReview(packet: Pick<ReviewPacket, 'outcome_matr
   if (missed(packet.invariant_matrix, 'INV-')) return 'INVARIANT_BREAK'
   if (missed(packet.proof_matrix, 'PR-')) return 'PROOF_FAIL'
   return 'OUTCOME_MISS'
+}
+
+// ---------------------------------------------------------------------------------------------
+// Production-calibration fields (pure, 0 tokens)
+
+/** The receipt's measurement mode in telemetry's vocabulary. */
+export function estimateModeOf(mode: 'exact_count_tokens' | 'pessimistic_fallback'): TelemetryEstimateMode {
+  return mode === 'exact_count_tokens' ? 'count_tokens' : 'pessimistic_fallback'
+}
+
+const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.kt', '.rb', '.php', '.cs', '.swift', '.c', '.h', '.cc', '.cpp', '.hpp', '.vue', '.svelte'])
+const CONFIG_BASENAME = /^(?:package\.json|tsconfig(?:\.[\w-]+)?\.json|jsconfig\.json|\.babelrc(?:\.\w+)?|\.env(?:\.[\w-]+)?|[\w-]+\.config\.[cm]?[jt]s|[\w.-]+\.(?:ya?ml|toml|ini))$/i
+const BARREL_BASENAME = /^index\.[cm]?[jt]sx?$|^__init__\.py$|^mod\.rs$/i
+const TEST_FIXTURE = /(?:^|\/)(?:__fixtures__|fixtures?|__mocks__|mocks?|testdata|__tests__|tests?|spec)\/|\.(?:test|spec)\.[\w]+$/i
+
+/** The lowercase extension of one specifier ('' when none). */
+function extensionOf(spec: string): string {
+  const base = stripLineRange(spec).split('/').pop() ?? ''
+  const dot = base.lastIndexOf('.')
+  return dot <= 0 ? '' : base.slice(dot).toLowerCase()
+}
+
+function categoryOf(spec: string): TelemetryNeedContextCategory {
+  const path = stripLineRange(spec.trim())
+  const base = path.split('/').pop() ?? path
+  if (/^(?:@\/|~\/|#)/.test(path) || CONFIG_BASENAME.test(base)) return 'alias_or_config'
+  if (BARREL_BASENAME.test(base)) return 'barrel_or_reexport'
+  if (TEST_FIXTURE.test(path)) return 'test_fixture'
+  if (/^\.\.?\//.test(path) || CODE_EXTENSIONS.has(extensionOf(path))) return 'relative_import'
+  return 'other'
+}
+
+const CATEGORY_ORDER: readonly TelemetryNeedContextCategory[] = ['alias_or_config', 'barrel_or_reexport', 'test_fixture', 'relative_import', 'other']
+
+/**
+ * The shape of what a NEED_CONTEXT escalation asked for, from specifier shape and extension only
+ * (no path is stored). With several files, the most specific category wins; none named is `other`.
+ */
+export function classifyNeedContext(missing: readonly string[]): TelemetryNeedContextCategory {
+  const found = new Set(missing.filter(item => item.trim() !== '').map(categoryOf))
+  return CATEGORY_ORDER.find(category => found.has(category)) ?? 'other'
+}
+
+/** Deduplicated lowercase extensions of the edit targets, first-seen order, at most 8. */
+export function fileExtensionsOf(editTargets: readonly string[]): string[] {
+  const out: string[] = []
+  for (const target of editTargets) {
+    const ext = extensionOf(target)
+    if (/^\.[a-z0-9]{1,16}$/.test(ext) && !out.includes(ext)) out.push(ext)
+    if (out.length === TELEMETRY_MAX_FILE_EXTENSIONS) break
+  }
+  return out
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -5,14 +5,15 @@
 //
 //   promote-failure-to-eval --repo <path> [--telemetry <jsonl-path>]
 //                           [--skill task-budgeting|board-orchestration|intent-triage|all] [--out <json-path>]
-import { homedir } from 'node:os'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
 import { stripLineRange, validateEvalSuite } from '../shared/schemas'
 import type { EvalCase, EvalSuite, TelemetryOutcome } from '../shared/schemas'
 import { CswarmError, PLUGIN_ROOT, errorJson, isEntryPoint, writeFileAtomic } from './support'
+import { scrubContextFor, scrubDeep } from './scrub'
+import type { ScrubContext } from './scrub'
 import { outcomesPath, readTelemetryOutcomes } from './telemetry'
 
 export const PROMOTE_USAGE = 'usage: promote-failure-to-eval --repo <path> [--telemetry <jsonl-path>] [--skill task-budgeting|board-orchestration|intent-triage|all] [--out <json-path>]'
@@ -21,84 +22,10 @@ export const TARGET_SKILLS = ['task-budgeting', 'board-orchestration', 'intent-t
 export type TargetSkill = (typeof TARGET_SKILLS)[number]
 
 // ---------------------------------------------------------------------------------------------
-// Scrubbing
+// Scrubbing lives in ./scrub (shared with harvest-telemetry); re-exported for existing callers.
 
-export type ScrubContext = { repoRoots: string[]; home?: string; secrets?: string[] }
-
-const REDACTED = '<REDACTED_SECRET>'
-
-/** Secret patterns, most specific first (a JWT before a generic token, sk-ant before sk-). */
-const SECRET_RULES: readonly [RegExp, string][] = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, REDACTED],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g, REDACTED],
-  [/eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED],
-  [/sk-ant-[A-Za-z0-9_-]+/g, REDACTED],
-  [/sk-[A-Za-z0-9_-]{16,}/g, REDACTED],
-  [/github_pat_[A-Za-z0-9_]+/g, REDACTED],
-  [/gh[pousr]_[A-Za-z0-9_]+/g, REDACTED],
-  [/AKIA[0-9A-Z]{16}/g, REDACTED],
-  [/xox[baprs]-[A-Za-z0-9-]+/g, REDACTED],
-  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, `$1 ${REDACTED}`],
-  [/\b(x-api-key)(\s*[:=]\s*)["']?[^\s"',;]+["']?/gi, `$1$2${REDACTED}`],
-  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, `$1${REDACTED}@`],
-  [/\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Za-z0-9_]*)(\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"'&;,]+)/gi, `$1$2${REDACTED}`],
-]
-
-const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g
-const TMP_PATH = /\/tmp\/[A-Za-z0-9._/-]+/g
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-/** Redacts secrets, then normalizes paths and emails, in one string. */
-export function scrubText(text: string, context: ScrubContext): string {
-  let out = text
-  for (const secret of context.secrets ?? []) if (secret.length >= 16) out = out.split(secret).join(REDACTED)
-  for (const [pattern, replacement] of SECRET_RULES) out = out.replace(pattern, replacement)
-  // Longest root first, so a realpath never leaves a prefix of a longer literal behind.
-  const roots = [...new Set(context.repoRoots.filter(root => root.length > 1))].sort((a, b) => b.length - a.length)
-  for (const root of roots) out = out.replace(new RegExp(`${escapeRegExp(root)}(?=$|[/\\s"'\`:),\\]])`, 'g'), '<REPO_ROOT>')
-  if (context.home !== undefined && context.home.length > 1) out = out.replace(new RegExp(`${escapeRegExp(context.home)}(?=$|[/\\s"'\`:),\\]])`, 'g'), '<HOME>')
-  out = out.replace(TMP_PATH, '<TMP_PATH>')
-  out = out.replace(EMAIL, '<EMAIL>')
-  return out
-}
-
-/** Scrubs every string in a JSON value (keys included), recursively. */
-export function scrubDeep<T>(value: T, context: ScrubContext): T {
-  if (typeof value === 'string') return scrubText(value, context) as T
-  if (Array.isArray(value)) return value.map(item => scrubDeep(item, context)) as T
-  if (typeof value === 'object' && value !== null) {
-    const out: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) out[scrubText(key, context)] = scrubDeep(item, context)
-    return out as T
-  }
-  return value
-}
-
-export function scrubContextFor(repo: string): ScrubContext {
-  const roots = [repo, resolve(repo)]
-  try {
-    roots.push(realpathSync(repo))
-  } catch {
-    // A repo that is gone still has its literal path scrubbed.
-  }
-  const secrets: string[] = []
-  try {
-    const key = readFileSync(join(repo, '.swarm', 'receipt.key'), 'utf8').trim()
-    if (/^[0-9a-f]{64}$/.test(key)) secrets.push(key)
-  } catch {
-    // No key, nothing to redact.
-  }
-  let home: string | undefined
-  try {
-    home = process.env.HOME ?? homedir()
-  } catch {
-    home = undefined
-  }
-  return { repoRoots: roots, ...(home === undefined ? {} : { home }), secrets }
-}
+export { scrubContextFor, scrubDeep, scrubText } from './scrub'
+export type { ScrubContext } from './scrub'
 
 // ---------------------------------------------------------------------------------------------
 // Selection and routing
@@ -126,9 +53,12 @@ export function routeFailure(row: TelemetryOutcome): TargetSkill {
 
 type Artifacts = { manifest?: Record<string, unknown>; failure?: Record<string, unknown> }
 
-function readArtifact(repo: string, row: TelemetryOutcome, name: string): Record<string, unknown> | undefined {
+/** `row.artifact_dir` is `.swarm/...`: resolved against the swarm directory (a repo's `.swarm` or a backup of it). */
+function readArtifact(swarmDir: string, row: TelemetryOutcome, name: string): Record<string, unknown> | undefined {
+  const parts = row.artifact_dir.split('/')
+  if (parts[0] !== '.swarm' || parts.includes('..')) return undefined
   try {
-    const parsed = JSON.parse(readFileSync(join(repo, ...row.artifact_dir.split('/'), name), 'utf8')) as unknown
+    const parsed = JSON.parse(readFileSync(join(swarmDir, ...parts.slice(1), name), 'utf8')) as unknown
     return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined
   } catch {
     return undefined
@@ -252,6 +182,61 @@ function caseFor(skill: TargetSkill, row: TelemetryOutcome, artifacts: Artifacts
 
 export type PromoteOptions = { repo: string; telemetryPath?: string; skill?: TargetSkill | 'all'; out?: string }
 
+/** One promotable attempt, scrubbed, with its dedup signature (skill | tier | category | files). */
+export type Promotion = { skill: TargetSkill; signature: string; record_id: string; skill_version: string; draft: Omit<EvalCase, 'id'> }
+
+/**
+ * The promotable attempts among `rows`, deduplicated by signature, each draft scrubbed with
+ * `context`. Artifacts are read from `swarmDir` (`<repo>/.swarm`, or a backup of it).
+ */
+export function collectPromotions(rows: readonly TelemetryOutcome[], options: { swarmDir: string; context: ScrubContext; skills?: readonly TargetSkill[] }): { promotions: Promotion[]; selected: number; duplicates: number } {
+  const wanted = options.skills ?? TARGET_SKILLS
+  const seen = new Set<string>()
+  const promotions: Promotion[] = []
+  let selected = 0
+  let duplicates = 0
+  for (const row of rows) {
+    if (!isPromotable(row)) continue
+    const skill = routeFailure(row)
+    if (!wanted.includes(skill)) continue
+    selected++
+    const artifacts: Artifacts = {}
+    const manifest = readArtifact(options.swarmDir, row, 'manifest.json')
+    const failure = readArtifact(options.swarmDir, row, 'failure.json')
+    if (manifest !== undefined) artifacts.manifest = manifest
+    if (failure !== undefined) artifacts.failure = failure
+    const files = normalizedFiles(artifacts)
+    const signature = signatureOf(skill, row, files)
+    if (seen.has(signature)) {
+      duplicates++
+      continue
+    }
+    seen.add(signature)
+    promotions.push({ skill, signature, record_id: row.record_id, skill_version: row.skill_version, draft: scrubDeep(caseFor(skill, row, artifacts, files), options.context) })
+  }
+  return { promotions, selected, duplicates }
+}
+
+/** Promotions as skill-creator suites (ids 1..N, names unique per suite), each validated. */
+export function suitesOf(promotions: readonly Pick<Promotion, 'skill' | 'skill_version' | 'draft'>[]): Partial<Record<TargetSkill, EvalSuite>> {
+  const suites: Partial<Record<TargetSkill, EvalSuite>> = {}
+  for (const skill of TARGET_SKILLS) {
+    const items = promotions.filter(item => item.skill === skill)
+    if (items.length === 0) continue
+    const used = new Map<string, number>()
+    const evals: EvalCase[] = items.map(({ draft }, index) => {
+      const count = (used.get(draft.name) ?? 0) + 1
+      used.set(draft.name, count)
+      return { id: index + 1, ...draft, name: count === 1 ? draft.name : `${draft.name}-${count}` }
+    })
+    const suite: EvalSuite = { skill_name: skill, metadata: { skill_version: (items[0] as { skill_version: string }).skill_version, baseline_score: 0, target_score: 1 }, evals }
+    const check = validateEvalSuite(suite)
+    if (!check.ok) throw new CswarmError('INVALID_EVAL_SUITE', `the promoted ${skill} cases fail validateEvalSuite`, check.errors)
+    suites[skill] = suite
+  }
+  return suites
+}
+
 export type PromoteReport = {
   ok: true
   scanned: number
@@ -267,47 +252,9 @@ export function promoteFailures(options: PromoteOptions): PromoteReport {
   const telemetryPath = options.telemetryPath === undefined ? outcomesPath(repo) : resolve(options.telemetryPath)
   const read = readTelemetryOutcomes(telemetryPath)
   const context = scrubContextFor(options.repo)
-  const wanted = options.skill === undefined || options.skill === 'all' ? TARGET_SKILLS : [options.skill]
-  const seen = new Set<string>()
-  const drafts = new Map<TargetSkill, { draft: Draft; version: string }[]>()
-  let selected = 0
-  let duplicates = 0
-  for (const row of read.rows) {
-    if (!isPromotable(row)) continue
-    const skill = routeFailure(row)
-    if (!wanted.includes(skill)) continue
-    selected++
-    const artifacts: Artifacts = {}
-    const manifest = readArtifact(repo, row, 'manifest.json')
-    const failure = readArtifact(repo, row, 'failure.json')
-    if (manifest !== undefined) artifacts.manifest = manifest
-    if (failure !== undefined) artifacts.failure = failure
-    const files = normalizedFiles(artifacts)
-    const signature = signatureOf(skill, row, files)
-    if (seen.has(signature)) {
-      duplicates++
-      continue
-    }
-    seen.add(signature)
-    const draft = scrubDeep(caseFor(skill, row, artifacts, files), context)
-    drafts.set(skill, [...(drafts.get(skill) ?? []), { draft, version: row.skill_version }])
-  }
-  const suites: Partial<Record<TargetSkill, EvalSuite>> = {}
-  for (const skill of TARGET_SKILLS) {
-    const items = drafts.get(skill)
-    if (items === undefined || items.length === 0) continue
-    // Names stay unique inside a suite.
-    const used = new Map<string, number>()
-    const evals: EvalCase[] = items.map(({ draft }, index) => {
-      const count = (used.get(draft.name) ?? 0) + 1
-      used.set(draft.name, count)
-      return { id: index + 1, ...draft, name: count === 1 ? draft.name : `${draft.name}-${count}` }
-    })
-    const suite: EvalSuite = { skill_name: skill, metadata: { skill_version: (items[0] as { version: string }).version, baseline_score: 0, target_score: 1 }, evals }
-    const check = validateEvalSuite(suite)
-    if (!check.ok) throw new CswarmError('INVALID_EVAL_SUITE', `the promoted ${skill} cases fail validateEvalSuite`, check.errors)
-    suites[skill] = suite
-  }
+  const skills = options.skill === undefined || options.skill === 'all' ? TARGET_SKILLS : [options.skill]
+  const { promotions, selected, duplicates } = collectPromotions(read.rows, { swarmDir: join(repo, '.swarm'), context, skills })
+  const suites = suitesOf(promotions)
   const promoted = Object.values(suites).reduce((sum, suite) => sum + (suite?.evals.length ?? 0), 0)
   return { ok: true, scanned: read.rows.length, malformed_lines: read.malformed_lines, selected, promoted, duplicates_skipped: duplicates, suites }
 }

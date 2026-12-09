@@ -1,18 +1,26 @@
 // Sandbox end-to-end smoke for cswarm-mod, bundled to dist/e2e-smoke.mjs and run by
 // scripts/e2e-smoke.mjs.
 //
-// --dry-run (default): zero model tokens and zero network. A real git repository at
-// <realpath /tmp>/swarm-sandbox (branch `trunk`) goes through the whole pipeline: measure-task
-// admission and splitting, plan-waves, SpawnGate rejection proofs, a 2-wave SwarmEngine run whose
-// scripted agents make real edits (including one silent review-fix cycle), real `npm test` gates,
-// the ff-only merge_cmd, NDJSON -> UI state, telemetry, eval promotion and board archival.
+// --dry-run (default, also without any flag): zero model tokens and zero network (a fetch
+// tripwire throws UNEXPECTED_NETWORK_IN_DRY_RUN; model credentials and CLAUDECODE / CLAUDE_CODE_*
+// are removed from the environment; TZ=UTC). A real git repository at <realpath /tmp>/swarm-sandbox
+// (branch `trunk`) goes through the whole pipeline: measure-task admission and splitting,
+// plan-waves, SpawnGate rejection proofs, a 2-wave SwarmEngine run whose scripted agents make real
+// edits (one silent review-fix cycle, one >450-char verify_cmd the gate clamps), real `npm test`
+// gates, the ff-only merge_cmd, NDJSON -> UI state, telemetry with the turn-1 estimator fields,
+// eval promotion, /swarm-reset and a second mission on the same repo, a two-repo telemetry harvest
+// (idempotent second pass, leak quarantine) and the TUI geometry invariants.
 //
+// --repeat <N>: run the dry run N times from scratch and require equal scenario digests.
+// --compact: print a <= 25-line summary unless an assertion fails (then the full log).
 // --live-smoke: manual only. One real read-only Haiku scout (runScout) and one 2-turn Haiku worker
 // through SdkAgentTransport against the same sandbox. Billed; never run by `npm run check`.
 //
-// --keep-sandbox: keep the sandbox after a passing run. A failing run always keeps it.
+// --keep-sandbox: keep the sandbox afterwards. Otherwise the sandbox and every temp directory this
+// run made are removed in a finally, pass or fail.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -33,7 +41,23 @@ import type {
   TaskPacket,
   TelemetryOutcome,
 } from '../shared/schemas'
-import { computeRunTokenSummary, formatTokenLedgerReport, initialUiState, reduceUiState, shouldWakeMainChat } from '../shared/ui-state'
+import {
+  LEDGER_REPORT_MAX_COLUMNS,
+  PANE_TEXT_WIDTH,
+  computeRunTokenSummary,
+  formatTokenLedgerReport,
+  formatWakePrompt,
+  initialUiState,
+  paneFooterLines,
+  paneHeaderLines,
+  paneIdleLines,
+  paneProgressLines,
+  paneTokenLines,
+  reduceUiState,
+  shouldWakeMainChat,
+} from '../shared/ui-state'
+import type { SwarmUiState } from '../shared/ui-state'
+import type { HarvestReport } from './harvest-telemetry'
 import { boardPath, readBoard, readTaskPackets, taskPacketsPath } from './board-store'
 import { measureTask } from './measure-task'
 import { buildHaikuGruntPrompt, loadInjectedFiles, preInjectedSpecs } from './prompts'
@@ -49,13 +73,23 @@ import { initStagingWorktree, stagingWorktreePath } from './worktree-manager'
 export const SANDBOX_NAME = 'swarm-sandbox'
 export const MISSION_ID = 'clamp-percent'
 export const SECOND_MISSION_ID = 'service-labels'
-export const E2E_USAGE = 'usage: e2e-smoke [--dry-run | --live-smoke] [--keep-sandbox]'
+export const E2E_USAGE = 'usage: e2e-smoke [--dry-run | --live-smoke] [--keep-sandbox] [--repeat <1..10>] [--compact]'
 
 const MEASURE_CLI = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'scripts', 'measure-task.mjs')
 const PLAN_CLI = join(PLUGIN_ROOT, 'skills', 'board-orchestration', 'scripts', 'plan-waves.mjs')
 const ANALYZE_CLI = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'scripts', 'analyze-telemetry.mjs')
 const PROMOTE_CLI = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'scripts', 'promote-failure-to-eval.mjs')
 const SUPERVISOR_CLI = join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs')
+const HARVEST_CLI = join(PLUGIN_ROOT, 'scripts', 'harvest-telemetry.mjs')
+
+/** Temp directories this process made (besides the sandbox): always removed in main's finally. */
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), prefix))
+  tempDirs.push(dir)
+  return dir
+}
 
 /** `<realpath of /tmp>/swarm-sandbox`: realpath so git, worktrees and the scrubber all see one spelling. */
 export function sandboxRoot(): string {
@@ -80,21 +114,46 @@ function expectEqual<T>(actual: T, expected: T, message: string): void {
   expect(a === b, `${message}: expected ${b}, got ${a}`)
 }
 
-type StageLog = { title: string; lines: string[]; ms: number }
+type StageLog = { title: string; lines: string[]; ms: number; checks: number }
 const stages: StageLog[] = []
+
+/** Where progress goes: stdout, or a buffer that --compact prints only when something fails. */
+let verbose: string[] | undefined
+function out(text: string): void {
+  if (verbose === undefined) process.stdout.write(text)
+  else verbose.push(text)
+}
 
 async function stage(title: string, body: (note: (line: string) => void) => Promise<void> | void): Promise<void> {
   const lines: string[] = []
   const started = Date.now()
   const before = checks
-  process.stdout.write(`\n[${stages.length + 1}] ${title}\n`)
+  out(`\n[${stages.length + 1}] ${title}\n`)
   await body(line => {
     lines.push(line)
-    process.stdout.write(`    - ${line}\n`)
+    out(`    - ${line}\n`)
   })
   const ms = Date.now() - started
-  stages.push({ title, lines, ms })
-  process.stdout.write(`    ok: ${checks - before} assertions in ${(ms / 1000).toFixed(1)}s\n`)
+  stages.push({ title, lines, ms, checks: checks - before })
+  out(`    ok: ${checks - before} assertions in ${(ms / 1000).toFixed(1)}s\n`)
+}
+
+/**
+ * The run's scenario digest: stage titles, notes and assertion counts with the parts that may
+ * differ between equal runs (hashes, timestamps, temp names, the timing-dependent grand token
+ * total) normalized. Equal runs, equal digest, in one process or across processes.
+ */
+export function scenarioDigest(logs: readonly Pick<StageLog, 'title' | 'lines' | 'checks'>[]): string {
+  const normalize = (text: string): string =>
+    text
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<TS>')
+      .replace(/\b\d{8}T\d{6,9}Z?\b/g, '<TS>')
+      .replace(/\b[0-9a-f]{7,64}\b/g, '<HEX>')
+      .replace(/cswarm-e2e-[\w-]+?-[A-Za-z0-9]{6}\b/g, '<TMP>')
+      // Reviewer prompts embed npm test proof logs whose node:test `duration_ms` lines vary in
+      // length, so the run's grand total moves by a few tokens: timing, not ordering.
+      .replace(/\b\d+ tokens \(cache hit [\d.]+%\)/g, '<N> tokens (cache hit <P>%)')
+  return sha256Hex(logs.map(log => [normalize(log.title), String(log.checks), ...log.lines.map(normalize)].join('\n')).join('\n--\n')).slice(0, 16)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -315,6 +374,28 @@ function missionTwo(): MissionPacket {
   }
 }
 
+/**
+ * T-02's gate command: over 450 characters, so `verifying: <cmd>` must be clamped (the 120-char
+ * current_action limit) on every board write, never fail one. It still runs for real and exits 0.
+ */
+export const LONG_VERIFY_CMD = `npm test && node -e "const steps = [${Array.from({ length: 40 }, (_, i) => `'gate-step-${String(i + 1).padStart(2, '0')}'`).join(', ')}]; process.exit(steps.length === 40 ? 0 : 1)"`
+
+/** Mission 2's one task: a custom label suffix in src/service.ts, after /swarm-reset. */
+export function missionTwoCandidate(): Candidate {
+  return {
+    task_id: 'T-05',
+    title: 'Let completionLabel take a custom suffix',
+    tier: 'sonnet',
+    read_only_refs: ['src/math-core.ts'],
+    edit_targets: ['src/service.ts', 'test/service.test.ts'],
+    depends_on: [],
+    satisfies_outcomes: ['OC-1'],
+    produces_proofs: ['PR-1'],
+    contract: "Give completionLabel(report, suffix = '%') in src/service.ts an optional suffix that replaces the percent sign; without it the label is unchanged. Add a node:test case for completionLabel({ done: 3, total: 4 }, ' pct') === '75 pct' to test/service.test.ts.",
+    verify_cmd: 'npm test',
+  }
+}
+
 type Candidate = {
   task_id: string
   title: string
@@ -352,7 +433,7 @@ export function candidates(): Candidate[] {
       satisfies_outcomes: ['OC-2'],
       produces_proofs: [],
       contract: "Export formatPercent(value: number): string from src/formatter.ts returning `${value}%`. Leave formatNumber and formatLabel unchanged.",
-      verify_cmd: 'npm test',
+      verify_cmd: LONG_VERIFY_CMD,
     },
     {
       task_id: 'T-03',
@@ -569,6 +650,14 @@ export class SandboxTransport implements AgentTransport {
       writeFileSync(at('test/service.test.ts'), `${tests}${T04_TEST_ADDITION}`)
       return done('Added completionLabel and its tests.')
     }
+    if (task.task_id === 'T-05') {
+      const service = readFileSync(at('src/service.ts'), 'utf8')
+        .replace('export function completionLabel(report: Report): string {', "export function completionLabel(report: Report, suffix = '%'): string {")
+        .replace('return `${clampPercent(completion(report) * 100)}%`', 'return `${clampPercent(completion(report) * 100)}${suffix}`')
+      writeFileSync(at('src/service.ts'), service)
+      writeFileSync(at('test/service.test.ts'), `${readFileSync(at('test/service.test.ts'), 'utf8')}\ntest('completionLabel takes a custom suffix', () => {\n  assert.equal(completionLabel({ done: 3, total: 4 }, ' pct'), '75 pct')\n})\n`)
+      return done('completionLabel takes an optional suffix (default %), with a node:test case.')
+    }
     if (task.task_id.startsWith('fix-') && task.edit_targets.length === 1 && task.edit_targets[0] === 'src/math-core.ts') {
       // The reviewer's fix: clamp the lower bound and add the negative case to the table the tests run.
       const before = readFileSync(at('src/math-core.ts'), 'utf8')
@@ -601,19 +690,26 @@ export class SandboxTransport implements AgentTransport {
         "out.pct = fn(fmt, 'formatPercent')?.(42) ?? null",
         "out.label = fn(svc, 'completionLabel')?.({ done: 3, total: 4 }) ?? null",
         "out.labelNeg = fn(svc, 'completionLabel')?.({ done: -1, total: 4 }) ?? null",
+        "out.labelPct = fn(svc, 'completionLabel')?.({ done: 3, total: 4 }, ' pct') ?? null",
       ].join('\n'),
     )
-    const verdictOf: Record<string, { pass: boolean; evidence: string }> = {
-      'OC-1': {
-        pass: facts.clampNeg === 0 && facts.clampHigh === 100 && facts.clampMid === 42,
-        evidence: `clampPercent(-5)=${String(facts.clampNeg)}, clampPercent(150)=${String(facts.clampHigh)}, clampPercent(42.4)=${String(facts.clampMid)}`,
-      },
-      'OC-2':
-        request.wave === 1
-          ? { pass: facts.pct === '42%', evidence: `formatPercent(42)=${JSON.stringify(facts.pct)}` }
-          : { pass: facts.label === '75%' && facts.labelNeg === '0%', evidence: `completionLabel(3/4)=${JSON.stringify(facts.label)}, completionLabel(-1/4)=${JSON.stringify(facts.labelNeg)}` },
-      'INV-1': { pass: facts.add === 5 && facts.ratio === 0.25 && facts.ratioZero === 0, evidence: `add(2,3)=${String(facts.add)}, ratio(1,4)=${String(facts.ratio)}, ratio(1,0)=${String(facts.ratioZero)}` },
-    }
+    const second = request.missionId === SECOND_MISSION_ID
+    const verdictOf: Record<string, { pass: boolean; evidence: string }> = second
+      ? {
+          'OC-1': { pass: facts.labelPct === '75 pct', evidence: `completionLabel(3/4, ' pct')=${JSON.stringify(facts.labelPct)}` },
+          'INV-1': { pass: facts.label === '75%' && facts.labelNeg === '0%', evidence: `completionLabel(3/4)=${JSON.stringify(facts.label)}, completionLabel(-1/4)=${JSON.stringify(facts.labelNeg)}` },
+        }
+      : {
+          'OC-1': {
+            pass: facts.clampNeg === 0 && facts.clampHigh === 100 && facts.clampMid === 42,
+            evidence: `clampPercent(-5)=${String(facts.clampNeg)}, clampPercent(150)=${String(facts.clampHigh)}, clampPercent(42.4)=${String(facts.clampMid)}`,
+          },
+          'OC-2':
+            request.wave === 1
+              ? { pass: facts.pct === '42%', evidence: `formatPercent(42)=${JSON.stringify(facts.pct)}` }
+              : { pass: facts.label === '75%' && facts.labelNeg === '0%', evidence: `completionLabel(3/4)=${JSON.stringify(facts.label)}, completionLabel(-1/4)=${JSON.stringify(facts.labelNeg)}` },
+          'INV-1': { pass: facts.add === 5 && facts.ratio === 0.25 && facts.ratioZero === 0, evidence: `add(2,3)=${String(facts.add)}, ratio(1,4)=${String(facts.ratio)}, ratio(1,0)=${String(facts.ratioZero)}` },
+        }
     const entry = (id: string): { id: string; status: 'PASS' | 'FAIL'; evidence: string } => {
       if (id.startsWith('PR-')) return { id, status: 'PASS', evidence: `${id} proof log read (the supervisor enforces its exit code)` }
       const known = verdictOf[id]
@@ -687,12 +783,28 @@ function readJsonl(path: string): unknown[] {
     .map(line => JSON.parse(line) as unknown)
 }
 
+/** Removes model credentials and Claude Code session markers from the environment, and pins TZ. */
+export function sanitizeDryRunEnv(env: NodeJS.ProcessEnv = process.env): void {
+  for (const key of Object.keys(env)) {
+    if (key === 'ANTHROPIC_API_KEY' || key === 'ANTHROPIC_AUTH_TOKEN' || key === 'CLAUDECODE' || key.startsWith('CLAUDE_CODE_')) delete env[key]
+  }
+  env.TZ = 'UTC'
+}
+
+/** Any fetch in a dry run is a bug: it throws UNEXPECTED_NETWORK_IN_DRY_RUN. Returns the restorer. */
+export function installFetchTripwire(): () => void {
+  const original = globalThis.fetch
+  globalThis.fetch = ((input: unknown) => {
+    throw new CswarmError('UNEXPECTED_NETWORK_IN_DRY_RUN', `the --dry-run E2E smoke tried to reach the network (${String(input).slice(0, 80)})`)
+  }) as typeof fetch
+  return () => {
+    globalThis.fetch = original
+  }
+}
+
 export async function dryRun(root: string): Promise<void> {
   // Belt and braces: nothing in this process may reach the network or a model.
-  for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']) delete process.env[key]
-  globalThis.fetch = (() => {
-    throw new Error('network access is forbidden in the --dry-run E2E smoke')
-  }) as typeof fetch
+  sanitizeDryRunEnv()
 
   const mission = missionOne()
   const cands = candidates()
@@ -852,6 +964,11 @@ export async function dryRun(root: string): Promise<void> {
     })
     const result = await engine.runFromBoard()
     expect(result.status === 'DONE', `the run ends DONE (got ${result.status}${result.reason === undefined ? '' : `: ${result.reason}`})`)
+    // T-02's >450-char verify_cmd went through postWorkerGate: every `verifying: ...` write was clamped.
+    expect(LONG_VERIFY_CMD.length > 450, `T-02's verify_cmd is ${LONG_VERIFY_CMD.length} chars (> 450)`)
+    const verifying = events.flatMap(event => (event.type === 'PROGRESS' && event.task?.task_id === 'T-02' && event.task.current_action.startsWith('verifying: ') ? [event.task.current_action] : []))
+    expect(verifying.length >= 1, 'T-02 reported a verifying: action')
+    expect(verifying.every(action => action.length <= 120 && action.endsWith('…')), `every T-02 verifying action is clamped to 120 chars with an ellipsis (${verifying.map(action => action.length).join(', ')})`)
     const board = readBoard(root)
     const wave1 = board.waves[0] as BoardState['waves'][number]
     const wave2 = board.waves[1] as BoardState['waves'][number]
@@ -913,9 +1030,11 @@ export async function dryRun(root: string): Promise<void> {
     note(`trunk stayed at ${baseCommit.slice(0, 12)} while wave 1 merged at ${(wave1.merged_commit ?? '').slice(0, 12)}`)
     note(`T-04 receipt refreshed ${originalT04Hash.slice(0, 12)} -> ${t04.receipt_hash.slice(0, 12)} (git_head ${(wave1.merged_commit ?? '').slice(0, 12)}, ${oldReceipt.measured_initial} -> ${newReceipt.measured_initial} tokens)`)
     note(`merge_cmd \`${mission.merge_cmd ?? ''}\` fast-forwarded trunk to ${git(root, 'rev-parse', '--short=12', 'refs/heads/trunk')}; exactly 1 DONE`)
+    note(`T-02 verify_cmd ${LONG_VERIFY_CMD.length} chars: ${verifying.length} verifying action(s) clamped to <= 120 chars; the gate ran it for real (exit 0)`)
   })
 
-  await stage('NDJSON -> UI state, token ledger, telemetry, eval promotion and consecutive-mission archival', note => {
+  let finalUi = initialUiState(true)
+  await stage('NDJSON -> UI state, token ledger, telemetry (turn-1 estimator fields), eval promotion, /swarm-reset', note => {
     // The raw stream in uneven chunks, as $.process.spawn delivers it.
     const text = `${lines.join('\n')}\n`
     const buffer = new NdjsonLineBuffer()
@@ -940,6 +1059,7 @@ export async function dryRun(root: string): Promise<void> {
       }
     }
     expectEqual(buffer.flush(), [], 'nothing left in the NDJSON buffer')
+    finalUi = ui
     expectEqual(parsed, events.length, 'every event crossed the NDJSON stream')
     expectEqual([wakes, woke], [1, ['DONE']], 'shouldWakeMainChat fired once, for DONE')
     const counts = (type: SwarmEvent['type']) => events.filter(event => event.type === type).length
@@ -971,10 +1091,22 @@ export async function dryRun(root: string): Promise<void> {
     for (const id of ['T-01', 'T-02', 'T-03', 'fix-w1-c1-1']) expectEqual(byTask.get(id)?.review.fix_cycles, 1, `${id} fix_cycles`)
     expectEqual([byTask.get('fix-w1-c1-1')?.role, byTask.get('T-04')?.review.fix_cycles, byTask.get('T-04')?.review.opus_verdict], ['fix_worker', 0, 'PASS'], 'fix row role and wave-2 review')
     for (const row of rows.values()) expect(row.review.opus_verdict !== 'SKIPPED', `${row.task_id} row is finalized with a review verdict`)
+    // v0.1.11 production-calibration fields, at 0 tokens.
+    for (const row of rows.values()) {
+      const sonnet = row.tier === 'sonnet'
+      expectEqual([row.estimate_mode, row.admitted_initial_tokens, row.need_context_category], ['pessimistic_fallback', row.prediction.measured_initial, null], `${row.task_id} estimate_mode / admitted_initial_tokens / need_context_category`)
+      expect(typeof row.turn1_actual_tokens === 'number' && row.turn1_actual_tokens > 0, `${row.task_id} turn1_actual_tokens > 0 (got ${String(row.turn1_actual_tokens)})`)
+      expect(typeof row.admitted_slice_bytes === 'number' && row.admitted_slice_bytes > 0, `${row.task_id} admitted_slice_bytes > 0 (got ${String(row.admitted_slice_bytes)})`)
+      expectEqual(row.file_extensions, sonnet ? ['.ts'] : [], `${row.task_id} file_extensions`)
+      expect(sonnet ? typeof row.verify_duration_ms === 'number' && row.verify_duration_ms >= 0 : row.verify_duration_ms === null, `${row.task_id} verify_duration_ms (got ${String(row.verify_duration_ms)})`)
+    }
     const analyzed = runNode(ANALYZE_CLI, ['--repo', root, '--strict'], root)
     expect(analyzed.code === 0, `analyze-telemetry --strict exited ${analyzed.code}: ${analyzed.stdout.slice(0, 400)}${analyzed.stderr}`)
     expectEqual(analyzed.json.malformed_lines, 0, 'analyze-telemetry malformed_lines')
-    note(`telemetry: ${rows.size} rows (wave-1 fix_cycles 1); analyze-telemetry --strict exit 0, malformed_lines 0`)
+    const estimator = analyzed.json.estimator as { ratio_samples: number; legacy_rows: number; groups: { estimate_mode: string; p50_inflation_ratio: number }[] }
+    expectEqual([estimator.ratio_samples, estimator.legacy_rows], [rows.size, 0], 'analyze-telemetry estimator ratio_samples / legacy_rows')
+    const ratios = estimator.groups.map(group => `${group.estimate_mode} p50 ${group.p50_inflation_ratio}`)
+    note(`telemetry: ${rows.size} rows (wave-1 fix_cycles 1) with turn-1 estimator fields; analyze-telemetry --strict exit 0, ratio_samples ${estimator.ratio_samples} (${ratios.join('; ')})`)
 
     // Promotion: candidates are scrubbed of the sandbox path and valid as eval suites.
     const promoted = runNode(PROMOTE_CLI, ['--repo', root], root)
@@ -994,19 +1126,172 @@ export async function dryRun(root: string): Promise<void> {
     const placeholders = (promoted.stdout.match(/<REPO_ROOT>|<TMP_PATH>/g) ?? []).length
     note(`promote-failure-to-eval: scanned ${String(promoted.json.scanned)}, promoted ${promotedCount} (${Object.keys(suites).join(', ') || 'none'}); 0 raw absolute paths, ${placeholders} <REPO_ROOT>/<TMP_PATH> placeholders; every suite validates`)
 
-    // A second mission on the same repo archives the finished board first.
+    // /swarm-reset (the supervisor's `reset`) archives the finished board; mission 2 then validates on the same repo.
     const outcomesBefore = sha256Hex(readFileSync(outcomes, 'utf8'))
+    const reset = runNode(SUPERVISOR_CLI, ['reset', '--repo', root, '--json'], root)
+    expect(reset.code === 0 && reset.json.ok === true && reset.json.archived === true, `reset exited ${reset.code}: ${reset.stdout}`)
+    const archived = String(reset.json.archive_dir ?? '')
+    expect(archived.startsWith(`.swarm/archive/${MISSION_ID}-`), `mission 1 archived by reset (got ${archived || 'nothing'})`)
+    const archivedBoard = JSON.parse(readFileSync(join(root, archived, 'board.json'), 'utf8')) as BoardState
+    expectEqual([archivedBoard.mission.mission_id, archivedBoard.status], [MISSION_ID, 'DONE'], 'the archived board')
+    expect(!existsSync(boardPath(root)) && !existsSync(stagingWorktreePath(root)), 'the live board and _staging are gone')
+    expectEqual(sha256Hex(readFileSync(outcomes, 'utf8')), outcomesBefore, 'outcomes.jsonl after reset')
     writeFile(root, '.swarm/inbox/mission-2.json', `${JSON.stringify(missionTwo(), null, 2)}\n`)
     const validated = runNode(SUPERVISOR_CLI, ['validate-mission', '--repo', root, '--mission', '.swarm/inbox/mission-2.json'], root)
     expect(validated.code === 0 && validated.json.ok === true, `validate-mission for mission 2 exited ${validated.code}: ${validated.stdout}`)
     expect(!validated.stdout.includes('BOARD_EXISTS'), 'no BOARD_EXISTS')
-    const archived = String(validated.json.archived_board ?? '')
-    expect(archived.startsWith(`.swarm/archive/${MISSION_ID}-`), `mission 1 archived (got ${archived || 'nothing'})`)
-    const archivedBoard = JSON.parse(readFileSync(join(root, archived, 'board.json'), 'utf8')) as BoardState
-    expectEqual([archivedBoard.mission.mission_id, archivedBoard.status], [MISSION_ID, 'DONE'], 'the archived board')
-    expect(!existsSync(boardPath(root)) && !existsSync(stagingWorktreePath(root)), 'the live board and _staging are gone')
-    expectEqual(sha256Hex(readFileSync(outcomes, 'utf8')), outcomesBefore, 'outcomes.jsonl after archival')
-    note(`validate-mission (mission ${SECOND_MISSION_ID}): ok, archived ${archived}; telemetry intact`)
+    note(`/swarm-reset archived ${MISSION_ID} as .swarm/archive/${MISSION_ID}-<ts>; validate-mission (mission ${SECOND_MISSION_ID}) ok; telemetry intact`)
+  })
+
+  await stage(`Mission 2 (${SECOND_MISSION_ID}) on the same repo after /swarm-reset: measure, plan-waves, SwarmEngine, telemetry appended`, async note => {
+    const outcomes = join(root, '.swarm', 'telemetry', 'outcomes.jsonl')
+    const rowsBefore = new Set((readJsonl(outcomes) as TelemetryOutcome[]).map(row => row.record_id))
+    const trunkHead = git(root, 'rev-parse', 'refs/heads/trunk')
+    const cand = missionTwoCandidate()
+    const measured = measureCli(root, cand.task_id, cand)
+    expectEqual(measured.verdict, 'ADMIT', `${cand.task_id} (mission 2)`)
+    const mission2 = missionTwo()
+    writeFile(root, '.swarm/tasks.json', `${JSON.stringify({ tasks: [{ ...cand, receipt_hash: measured.receipt_hash as string }] }, null, 2)}\n`)
+    writeFile(root, '.swarm/board.json', `${JSON.stringify({ mission: mission2, outcome_anchor: mission2.outcome_anchor, base_branch: 'trunk', status: 'APPROVED' }, null, 2)}\n`)
+    const plan = runNode(PLAN_CLI, ['--tasks', '.swarm/tasks.json', '--board', '.swarm/board.json', '--out', '.swarm/execution-plan.md', '--max-per-wave', '3'], root)
+    expect(plan.code === 0, `plan-waves (mission 2) exited ${plan.code}: ${plan.stdout}${plan.stderr}`)
+    expectEqual((plan.json.waves as { task_ids: string[] }[]).map(wave => wave.task_ids), [['T-05']], 'mission 2 waves')
+    const board = readBoard(root)
+    expectEqual([board.mission.mission_id, board.base_commit, board.staging_branch], [SECOND_MISSION_ID, trunkHead, `swarm/${SECOND_MISSION_ID}`], 'mission 2 board starts at the merged trunk')
+    initStagingWorktree(root, SECOND_MISSION_ID, board.base_commit)
+    const transport2 = new SandboxTransport(root)
+    const engine = new SwarmEngine({
+      repoRoot: root,
+      transport: transport2,
+      cacheStaggerMs: 0,
+      measure: { offlineFallback: true },
+      onEvent: event => {
+        const check = validateSwarmEvent(event)
+        if (!check.ok) throw new Error(`invalid event: ${check.errors.join('; ')}`)
+      },
+    })
+    const result = await engine.runFromBoard()
+    expect(result.status === 'DONE', `mission 2 ends DONE (got ${result.status}${result.reason === undefined ? '' : `: ${result.reason}`})`)
+    expectEqual(transport2.transcript.map(item => item.agentRunId), ['w1-T-05', 'reviewer-w1'], 'mission 2 agent runs')
+    expect(transport2.verdicts.get('reviewer-w1')?.verdict === 'PASS', 'the mission 2 reviewer passes OC-1 and INV-1')
+    const staged = git(root, 'show', `refs/heads/swarm/${SECOND_MISSION_ID}:src/service.ts`)
+    expect(staged.includes("suffix = '%'"), 'swarm/service-labels holds the suffix change')
+    const rows = new Map((readJsonl(outcomes) as TelemetryOutcome[]).map(row => [row.record_id, row] as const))
+    const added = [...rows.keys()].filter(id => !rowsBefore.has(id))
+    expectEqual(added, [`${SECOND_MISSION_ID}:w1:T-05:a0`], 'telemetry rows mission 2 appended')
+    const t05 = rows.get(`${SECOND_MISSION_ID}:w1:T-05:a0`) as TelemetryOutcome
+    expectEqual([t05.review.opus_verdict, t05.estimate_mode, t05.file_extensions], ['PASS', 'pessimistic_fallback', ['.ts']], 'mission 2 row')
+    const reset = runNode(SUPERVISOR_CLI, ['reset', '--repo', root, '--json'], root)
+    expect(reset.code === 0 && String(reset.json.archive_dir ?? '').startsWith(`.swarm/archive/${SECOND_MISSION_ID}-`), `second reset exited ${reset.code}: ${reset.stdout}`)
+    expect(!existsSync(boardPath(root)), 'no live board after the second reset')
+    note(`mission 2: T-05 ADMIT ${String(measured.measured_initial)}/${String(measured.max_initial_allowed)}, 1 wave, reviewer PASS, DONE on swarm/${SECOND_MISSION_ID}; telemetry ${rowsBefore.size} -> ${rows.size} rows; reset archived it`)
+  })
+
+  await harvestStage(root)
+  await geometryStage(finalUi, events)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multi-repo harvest and TUI geometry (dry run)
+
+/** Every file under `dir` with its mode, recursively (no symlinks are created here). */
+function filesUnder(dir: string): { path: string; mode: number; dir: boolean }[] {
+  const out: { path: string; mode: number; dir: boolean }[] = [{ path: dir, mode: statSync(dir).mode & 0o777, dir: true }]
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...filesUnder(path))
+    else out.push({ path, mode: statSync(path).mode & 0o777, dir: false })
+  }
+  return out
+}
+
+export async function harvestStage(root: string): Promise<void> {
+  await stage('Multi-repo $0 harvest: 2 temp repos, idempotent 2nd pass, secret/path leak quarantine, 0600/0700 staging', note => {
+    const other = makeTempDir('cswarm-e2e-repo-b-')
+    const out = join(makeTempDir('cswarm-e2e-staging-'), '.eval-staging')
+    const sandboxRows = readJsonl(join(root, '.swarm', 'telemetry', 'outcomes.jsonl')) as TelemetryOutcome[]
+    const template = sandboxRows.find(row => row.task_id === 'T-02') as TelemetryOutcome
+    const probeMission = 'harvest-probe'
+    // Repo B: two failed attempts. One carries secrets and paths the scrubber knows; one a token it cannot recognize.
+    const crafted = (taskId: string, file: string, contract: string): TelemetryOutcome => {
+      const artifactDir = `.swarm/telemetry/artifacts/${probeMission}/${taskId}`
+      writeFile(other, `${artifactDir}/manifest.json`, `${JSON.stringify({ manifest: { tier: 'sonnet', edit_targets: [file], read_only_refs: [], contract, verify_cmd: 'npm test' } })}\n`)
+      writeFile(other, `${artifactDir}/failure.json`, `${JSON.stringify({ reason: `review FAIL; log at ${other}/.swarm/logs/${taskId}.log` })}\n`)
+      return { ...template, mission_id: probeMission, task_id: taskId, record_id: `${probeMission}:w1:${taskId}:a0`, wave: 1, attempt: 0, artifact_dir: artifactDir, review: { opus_verdict: 'FAIL', fix_cycles: 1, failure_category: 'OUTCOME_MISS' } }
+    }
+    const clean = crafted('H-01', 'src/clean.ts', `Use ANTHROPIC_API_KEY=sk-ant-api03-${'q'.repeat(24)} from ${other}/notes.txt and mail ops@example.invalid; never ghp_${'Z'.repeat(36)}.`)
+    const leaky = crafted('H-02', 'src/leaky.ts', 'Call the API with curl -H "Authorization: Bearer $(cat ~/.token)" against the staging host.')
+    writeFile(other, '.swarm/telemetry/outcomes.jsonl', `${canonicalJson(clean)}\n${canonicalJson(leaky)}\n`)
+    writeFile(other, '.swarm/receipt.key', `${'ab'.repeat(32)}\n`)
+
+    const args = ['--repo', root, '--repo', other, '--out-dir', out, '--json']
+    const first = runNode(HARVEST_CLI, args, root)
+    expect(first.code === 0, `harvest pass 1 exited ${first.code}: ${first.stdout.slice(0, 600)}${first.stderr}`)
+    const p1 = first.json as unknown as HarvestReport
+    expectEqual(p1.sources.length, 2, 'harvest sources')
+    expectEqual([p1.outcomes.new, p1.outcomes.duplicates, p1.outcomes.malformed_lines], [sandboxRows.length === 0 ? 0 : new Set(sandboxRows.map(row => row.record_id)).size + 2, 0, 0], 'pass 1 outcomes new / duplicates / malformed')
+    expectEqual(p1.quarantined_leak_count, 1, 'pass 1 quarantined the one unscrubbable candidate')
+    expect(p1.quarantined_leak_kinds.includes('Bearer'), `the quarantined leak is the raw Bearer token (${p1.quarantined_leak_kinds.join(', ')})`)
+    expect(p1.candidates.new >= 2 && p1.candidates.pending_total === p1.candidates.new, `pass 1 staged ${p1.candidates.new} candidates (>= 2), all pending`)
+
+    // Byte-identical except the report's own generated-at stamp (the manifest is compared by its outcome_ids).
+    const snapshot = (): Record<string, string> =>
+      Object.fromEntries(filesUnder(out).filter(item => !item.dir && !item.path.endsWith('manifest.json')).map(item => [item.path.slice(out.length), readFileSync(item.path, 'utf8').replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, '<TS>')]))
+    const manifestIds = (): string[] => (JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')) as { outcome_ids: string[] }).outcome_ids
+    const before = snapshot()
+    const idsBefore = manifestIds()
+    const second = runNode(HARVEST_CLI, args, root)
+    expect(second.code === 0, `harvest pass 2 exited ${second.code}: ${second.stdout.slice(0, 600)}`)
+    const p2 = second.json as unknown as HarvestReport
+    expectEqual([p2.outcomes.new, p2.outcomes.updated, p2.outcomes.duplicates, p2.candidates.new, p2.candidates.duplicates], [0, 0, p1.outcomes.read, 0, p1.candidates.new], 'pass 2 new / updated / duplicate outcomes, new / duplicate candidates')
+    expectEqual(snapshot(), before, 'pass 2 left the corpus, candidates and calibration identical (generated-at aside)')
+    expectEqual(manifestIds(), idsBefore, 'pass 2 manifest outcome_ids')
+
+    const strict = runNode(HARVEST_CLI, [...args, '--strict', '--dry-run'], root)
+    expect(strict.code === 1 && strict.json.ok === false, `--strict exits 1 on a quarantined leak (got ${strict.code})`)
+
+    const username = userInfo().username
+    const staged = filesUnder(out)
+    for (const item of staged) {
+      expectEqual(item.mode, item.dir ? 0o700 : 0o600, `${item.path.slice(out.length) || '.eval-staging'} mode`)
+      if (item.dir) continue
+      const text = readFileSync(item.path, 'utf8')
+      for (const raw of ['/tmp/', '/home/', '/Users/', root, other, 'sk-ant-', 'ghp_', 'Bearer $', '@example.invalid']) expect(!text.includes(raw), `${item.path.slice(out.length)} never contains ${raw}`)
+      expect(username.length < 3 || !new RegExp(`\\b${username}\\b`).test(text), `${item.path.slice(out.length)} never contains the local username`)
+    }
+    note(`pass 1: 2 sources, ${p1.outcomes.new} outcomes, ${p1.candidates.new} candidates, 1 leak quarantined (${p1.quarantined_leak_kinds.join(', ')}); pass 2: 0 new outcomes, 0 new candidates, files identical`)
+    note(`--strict exits 1 on the leak; ${staged.length} staged entries: dirs 0700, files 0600, 0 raw paths / secrets / username`)
+  })
+}
+
+export async function geometryStage(ui: SwarmUiState, events: readonly SwarmEvent[]): Promise<void> {
+  await stage('TUI geometry invariants: 64-col pane, 97-col ledger and wake-up Markdown, 95-char lockdown refusal', note => {
+    const texts: string[] = []
+    let paneLines = 0
+    for (const state of [ui, { ...ui, activeTab: 'TOKENS' as const }, { ...ui, activeTab: 'PROGRESS' as const }]) {
+      for (const line of [...paneHeaderLines(state), ...paneProgressLines(state), ...paneTokenLines(state), ...paneFooterLines(state)]) {
+        expect(line.text.length <= PANE_TEXT_WIDTH, `pane line is ${line.text.length} > ${PANE_TEXT_WIDTH} cols: ${line.text}`)
+        texts.push(line.text)
+        paneLines++
+      }
+    }
+    const idle = paneIdleLines(initialUiState(true))
+    for (const line of [...idle.head, ...idle.body]) {
+      expect(line.text.length <= PANE_TEXT_WIDTH, `idle pane line is ${line.text.length} cols`)
+      texts.push(line.text)
+    }
+    const ledger = formatTokenLedgerReport(ui).split('\n')
+    for (const line of ledger) expect(line.length <= LEDGER_REPORT_MAX_COLUMNS, `ledger line is ${line.length} > ${LEDGER_REPORT_MAX_COLUMNS} cols`)
+    const done = events.find(event => event.type === 'DONE') as Extract<SwarmEvent, { type: 'DONE' }>
+    const wake = formatWakePrompt(done, ui, 'e2e-nonce').split('\n')
+    for (const line of wake) expect(line.length <= LEDGER_REPORT_MAX_COLUMNS, `wake-up line is ${line.length} > ${LEDGER_REPORT_MAX_COLUMNS} cols: ${line}`)
+    const register = readFileSync(join(PLUGIN_ROOT, 'hooks', 'register.ts'), 'utf8')
+    const lockdown = /export const LOCKDOWN_MESSAGE = '([^']*)'/.exec(register)?.[1] ?? ''
+    expect(lockdown.length > 0 && lockdown.length <= 95, `LOCKDOWN_MESSAGE is ${lockdown.length} chars (1..95)`)
+    texts.push(...ledger, ...wake, lockdown)
+    expectEqual(texts.filter(text => text.includes('\uFFFD')).length, 0, 'lines with U+FFFD')
+    expectEqual(texts.filter(text => text.includes('[[')).length, 0, 'lines with a double bracket')
+    note(`${paneLines} pane lines <= ${PANE_TEXT_WIDTH} cols, ${ledger.length} ledger + ${wake.length} wake-up lines <= ${LEDGER_REPORT_MAX_COLUMNS} cols, lockdown refusal ${lockdown.length} <= 95 chars; 0 U+FFFD, 0 [[`)
   })
 }
 
@@ -1070,12 +1355,15 @@ export async function liveSmoke(root: string): Promise<void> {
 // ---------------------------------------------------------------------------------------------
 // CLI
 
-export type E2eOptions = { mode: 'dry-run' | 'live-smoke'; keepSandbox: boolean }
+export type E2eOptions = { mode: 'dry-run' | 'live-smoke'; keepSandbox: boolean; repeat: number; compact: boolean }
 
 export function parseE2eArgs(argv: readonly string[]): E2eOptions {
   let mode: E2eOptions['mode'] | undefined
   let keepSandbox = false
-  for (const arg of argv) {
+  let compact = false
+  let repeat: number | undefined
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string
     if (arg === '--dry-run' || arg === '--live-smoke') {
       const next = arg === '--dry-run' ? 'dry-run' : 'live-smoke'
       if (mode !== undefined) throw new CswarmError('USAGE', mode === next ? `${arg} given twice` : '--dry-run and --live-smoke are mutually exclusive')
@@ -1083,12 +1371,36 @@ export function parseE2eArgs(argv: readonly string[]): E2eOptions {
     } else if (arg === '--keep-sandbox') {
       if (keepSandbox) throw new CswarmError('USAGE', '--keep-sandbox given twice')
       keepSandbox = true
+    } else if (arg === '--compact') {
+      if (compact) throw new CswarmError('USAGE', '--compact given twice')
+      compact = true
+    } else if (arg === '--repeat') {
+      if (repeat !== undefined) throw new CswarmError('USAGE', '--repeat given twice')
+      const value = Number(argv[i + 1])
+      if (!Number.isSafeInteger(value) || value < 1 || value > 10) throw new CswarmError('USAGE', '--repeat needs an integer 1..10')
+      repeat = value
+      i++
     } else {
       throw new CswarmError('USAGE', `unknown argument ${JSON.stringify(arg)}`)
     }
   }
-  return { mode: mode ?? 'dry-run', keepSandbox }
+  if (mode === 'live-smoke' && repeat !== undefined && repeat > 1) throw new CswarmError('USAGE', '--repeat is for --dry-run only (--live-smoke is billed)')
+  return { mode: mode ?? 'dry-run', keepSandbox, repeat: repeat ?? 1, compact }
 }
+
+function cleanup(root: string, keepSandbox: boolean): string[] {
+  const problems: string[] = []
+  for (const dir of [...(keepSandbox ? [] : [root]), ...tempDirs.splice(0)]) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch (error) {
+      problems.push(`could not remove ${dir}: ${messageOf(error)}`)
+    }
+  }
+  return problems
+}
+
+const fit = (text: string, width = 96): string => (text.length <= width ? text : `${text.slice(0, width - 1)}…`)
 
 export async function main(argv: readonly string[]): Promise<number> {
   let options: E2eOptions
@@ -1100,38 +1412,73 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   const root = sandboxRoot()
   const started = Date.now()
-  checks = 0
-  stages.length = 0
-  let failed = false
-  process.stdout.write(`cswarm-mod E2E smoke (${options.mode}${options.mode === 'dry-run' ? ': 0 model tokens, no network' : ': LIVE, billed'})\n`)
+  const digests: string[] = []
+  const runs: { checks: number; ms: number; stages: StageLog[] }[] = []
+  let failure: string | undefined
+  verbose = options.compact ? [] : undefined
+  let restoreFetch = (): void => undefined
+  if (options.mode === 'dry-run') {
+    sanitizeDryRunEnv()
+    restoreFetch = installFetchTripwire()
+  }
+  const header = `cswarm-mod E2E smoke (${options.mode}${options.mode === 'dry-run' ? ': 0 model tokens, no network' : ': LIVE, billed'})${options.repeat > 1 ? ` x${options.repeat}` : ''}`
+  out(`${header}\n`)
   try {
-    if (options.mode === 'dry-run') await dryRun(root)
-    else await liveSmoke(root)
-  } catch (error) {
-    failed = true
-    const kind = error instanceof E2eAssertionError ? 'ASSERTION FAILED' : 'ERROR'
-    process.stdout.write(`\n${kind}: ${messageOf(error)}\n`)
-    if (!(error instanceof E2eAssertionError) && error instanceof Error && error.stack !== undefined) process.stdout.write(`${error.stack}\n`)
-    if (error instanceof CswarmError && error.details !== undefined) process.stdout.write(`details: ${JSON.stringify(error.details)}\n`)
-  } finally {
-    if (failed || options.keepSandbox) {
-      process.stdout.write(`\nsandbox kept for inspection: ${root}\n`)
-    } else {
+    for (let run = 1; run <= options.repeat && failure === undefined; run++) {
+      checks = 0
+      stages.length = 0
+      const runStarted = Date.now()
+      if (options.repeat > 1) out(`\n=== run ${run}/${options.repeat} ===\n`)
       try {
-        rmSync(root, { recursive: true, force: true })
+        if (options.mode === 'dry-run') await dryRun(root)
+        else await liveSmoke(root)
       } catch (error) {
-        process.stdout.write(`could not remove ${root}: ${messageOf(error)}\n`)
-        failed = true
+        const kind = error instanceof E2eAssertionError ? 'ASSERTION FAILED' : 'ERROR'
+        failure = `${kind}: ${messageOf(error)}`
+        out(`\n${failure}\n`)
+        if (!(error instanceof E2eAssertionError) && error instanceof Error && error.stack !== undefined) out(`${error.stack}\n`)
+        if (error instanceof CswarmError && error.details !== undefined) out(`details: ${JSON.stringify(error.details)}\n`)
+      }
+      runs.push({ checks, ms: Date.now() - runStarted, stages: [...stages] })
+      if (failure !== undefined) break
+      digests.push(scenarioDigest(stages))
+      out(`run ${run}: digest ${digests[digests.length - 1] as string}\n`)
+      // Each repeat starts from nothing: a fresh sandbox, no leftover temp dirs.
+      if (run < options.repeat) {
+        const problems = cleanup(root, false)
+        if (problems.length > 0) failure = problems.join('; ')
       }
     }
+    if (failure === undefined && new Set(digests).size > 1) failure = `ASSERTION FAILED: scenario digests differ across repeats (${digests.join(' != ')}): an ordering or race regression`
+  } finally {
+    restoreFetch()
+    const problems = cleanup(root, options.keepSandbox)
+    if (problems.length > 0 && failure === undefined) failure = problems.join('; ')
   }
   const seconds = ((Date.now() - started) / 1000).toFixed(1)
+  const total = runs.reduce((sum, run) => sum + run.checks, 0)
+  if (failure !== undefined && verbose !== undefined) {
+    // --compact hides progress only while everything passes.
+    process.stdout.write(verbose.join(''))
+    verbose = undefined
+  }
+  if (verbose !== undefined) {
+    verbose = undefined
+    const first = runs[0]
+    const lines = [header]
+    for (const [i, item] of (first?.stages ?? []).entries()) lines.push(fit(`[${i + 1}] ok ${String(item.checks).padStart(3)} checks ${(item.ms / 1000).toFixed(1).padStart(5)}s  ${item.title}`))
+    for (const [i, run] of runs.entries()) lines.push(`run ${i + 1}/${options.repeat}: ${run.stages.length} stages, ${run.checks} assertions, ${(run.ms / 1000).toFixed(1)}s, digest ${digests[i] ?? '-'}`)
+    if (options.repeat > 1) lines.push(`digest equality: ${digests.length} runs, ${new Set(digests).size === 1 ? 'all equal' : 'DIFFER'} (${digests[0] ?? '-'})`)
+    lines.push(`E2E ${options.mode} PASSED: ${options.repeat} run(s), ${total} assertions, ${seconds}s; sandbox and temp dirs ${options.keepSandbox ? 'kept (sandbox) / removed (temp)' : 'removed'}`)
+    process.stdout.write(`${lines.slice(0, 25).join('\n')}\n`)
+    return 0
+  }
   process.stdout.write(
-    failed
-      ? `\nE2E ${options.mode} FAILED after ${checks} assertions (${seconds}s)\n`
-      : `\nE2E ${options.mode} PASSED: ${stages.length} stages, ${checks} assertions, ${seconds}s${options.keepSandbox ? '' : `; ${root} removed`}\n`,
+    failure !== undefined
+      ? `\nE2E ${options.mode} FAILED after ${total} assertions (${seconds}s); sandbox ${options.keepSandbox ? `kept at ${root}` : 'removed (rerun with --keep-sandbox to inspect)'}\n`
+      : `\nE2E ${options.mode} PASSED: ${options.repeat > 1 ? `${options.repeat} runs (digests ${new Set(digests).size === 1 ? 'equal' : 'DIFFER'}: ${digests[0] ?? '-'}), ` : ''}${stages.length} stages, ${total} assertions, ${seconds}s${options.keepSandbox ? '' : `; ${root} removed`}\n`,
   )
-  return failed ? 1 : 0
+  return failure !== undefined ? 1 : 0
 }
 
 if (isEntryPoint(import.meta.url, ['e2e-smoke'])) {

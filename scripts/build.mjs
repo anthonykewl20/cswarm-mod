@@ -8,6 +8,8 @@ const entries = {
   'analyze-telemetry': 'supervisor/analyze-telemetry.ts',
   'promote-failure-to-eval': 'supervisor/promote-failure-to-eval.ts',
   'e2e-smoke': 'supervisor/e2e-smoke.ts',
+  'harvest-telemetry': 'supervisor/harvest-telemetry.ts',
+  'code-review-check': 'supervisor/code-review-check.ts',
 }
 
 for (const [name, entry] of Object.entries(entries)) {

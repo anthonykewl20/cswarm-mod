@@ -18,7 +18,9 @@ import type {
   TaskProgressRecord,
   TaskProgressStatus,
   TelemetryActual,
+  TelemetryEstimateMode,
   TelemetryFailureCategory,
+  TelemetryNeedContextCategory,
   TelemetryOutcome,
   TelemetryPrediction,
   TelemetryReview,
@@ -48,7 +50,9 @@ export type {
   TaskProgressRecord,
   TaskProgressStatus,
   TelemetryActual,
+  TelemetryEstimateMode,
   TelemetryFailureCategory,
+  TelemetryNeedContextCategory,
   TelemetryOutcome,
   TelemetryPrediction,
   TelemetryReview,
@@ -2362,6 +2366,13 @@ export function telemetryArtifactDir(missionId: string, taskId: string): string 
   return `.swarm/telemetry/artifacts/${missionId}/${taskId}`
 }
 
+export const TELEMETRY_ESTIMATE_MODES: readonly TelemetryEstimateMode[] = ['count_tokens', 'pessimistic_fallback']
+export const TELEMETRY_NEED_CONTEXT_CATEGORIES: readonly TelemetryNeedContextCategory[] = ['alias_or_config', 'barrel_or_reexport', 'test_fixture', 'relative_import', 'other']
+export const TELEMETRY_MAX_FILE_EXTENSIONS = 8
+const FILE_EXTENSION = /^\.[a-z0-9]{1,16}$/
+/** Optional on every row: v0.1.10 rows have none of them and still validate. */
+const TELEMETRY_CALIBRATION_FIELDS = ['estimate_mode', 'admitted_initial_tokens', 'admitted_slice_bytes', 'turn1_actual_tokens', 'verify_duration_ms', 'need_context_category', 'file_extensions'] as const
+
 function checkTelemetry(value: unknown, errors: Errors): void {
   const row = readObject(value, '$', errors, [
     'record_id',
@@ -2382,7 +2393,7 @@ function checkTelemetry(value: unknown, errors: Errors): void {
     'escalated_for_missing_spec',
     'user_aborted_after_dispatch',
     'artifact_dir',
-  ])
+  ], TELEMETRY_CALIBRATION_FIELDS)
   if (row === undefined) return
   const missionId = readString(row.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug' })
   const wave = readInt(row.wave, '$.wave', errors, { min: 1 })
@@ -2475,6 +2486,20 @@ function checkTelemetry(value: unknown, errors: Errors): void {
   const dir = readString(row.artifact_dir, '$.artifact_dir', errors, { nonEmpty: true })
   if (dir !== undefined && missionId !== undefined && taskId !== undefined && dir !== telemetryArtifactDir(missionId, taskId)) {
     errors.push(`$.artifact_dir: ${JSON.stringify(dir)} != ${JSON.stringify(telemetryArtifactDir(missionId, taskId))}`)
+  }
+  checkTelemetryCalibration(row, errors)
+}
+
+function checkTelemetryCalibration(row: Record<string, unknown>, errors: Errors): void {
+  if (row.estimate_mode !== undefined) readEnum(row.estimate_mode, '$.estimate_mode', errors, TELEMETRY_ESTIMATE_MODES)
+  if (row.admitted_initial_tokens !== undefined) readInt(row.admitted_initial_tokens, '$.admitted_initial_tokens', errors, { min: 0 })
+  if (row.admitted_slice_bytes !== undefined) readInt(row.admitted_slice_bytes, '$.admitted_slice_bytes', errors, { min: 0 })
+  if (row.turn1_actual_tokens !== undefined && row.turn1_actual_tokens !== null) readInt(row.turn1_actual_tokens, '$.turn1_actual_tokens', errors, { min: 0 })
+  if (row.verify_duration_ms !== undefined && row.verify_duration_ms !== null) readInt(row.verify_duration_ms, '$.verify_duration_ms', errors, { min: 0 })
+  if (row.need_context_category !== undefined && row.need_context_category !== null) readEnum(row.need_context_category, '$.need_context_category', errors, TELEMETRY_NEED_CONTEXT_CATEGORIES)
+  if (row.file_extensions !== undefined) {
+    const list = readStringArray(row.file_extensions, '$.file_extensions', errors, { unique: true, item: { pattern: FILE_EXTENSION, patternName: 'lowercase file extension' } })
+    if (list !== undefined && list.length > TELEMETRY_MAX_FILE_EXTENSIONS) errors.push(`$.file_extensions: at most ${TELEMETRY_MAX_FILE_EXTENSIONS} items, got ${list.length}`)
   }
 }
 
