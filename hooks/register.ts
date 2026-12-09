@@ -9,6 +9,7 @@ import {
   SCOUTING_STATUS,
   classifyApprovalReply,
   formatMissionBrief,
+  formatPlanReadyLine,
   formatPlanSummary,
   formatProgressSnapshot,
   formatRoutingHint,
@@ -45,10 +46,11 @@ const MAIN_CHAT_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Skill'
 const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-reset', 'swarm-status', 'swarm-tokens'])
 const PERSON_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
 
-export const LOCKDOWN_MESSAGE =
-  'cswarm-mod: Main Chat does not read, edit, run or delegate. Follow the flow: ' +
-  'mcp__cswarm-mod__scout_repo for repo facts -> AskUserQuestion for open outcome questions -> ' +
-  'mcp__cswarm-mod__propose_mission -> the user approves (/approve or an unambiguous reply) -> mcp__cswarm-mod__dispatch_swarm.'
+/**
+ * The deny reason Main Chat sees for any tool outside the allow-list. At most 95 characters, so
+ * Claude Code's transcript shows it whole (a longer one is cut mid-tool-name).
+ */
+export const LOCKDOWN_MESSAGE = 'Blocked by cswarm-mod: use scout_repo for repo facts, or propose_mission -> /approve.'
 
 type Dollar = EngineInterface
 
@@ -243,7 +245,8 @@ async function onLine($: Dollar, run: LiveRun, line: string): Promise<void> {
   if (event.type === 'PROGRESS' && event.plan !== undefined && run.plan === null) {
     const plan = await readExecutionPlan($, event.plan, state.missionId)
     settlePlan(run, plan)
-    if (run.launchedVia === 'command') $.ui.log(plan)
+    // One clean line: $.ui.log draws newlines as U+FFFD and cuts at 2,000 chars. The plan stays on disk.
+    if (run.launchedVia === 'command') $.ui.log(formatPlanReadyLine(event.plan, state.missionId))
   }
   if (event.type === 'WAVE_ROLLOVER' && state.paneMode !== 'OPEN') {
     $.ui.toast(`cswarm · wave ${event.from_wave} -> ${event.to_wave} of ${event.total_waves}: fresh orchestrator`, { place: 'bar', key: 'cswarm-wave', priority: 'low' })
@@ -724,10 +727,10 @@ export const register: Register = on => {
     const tool = String(e.tool)
     if (e.agentId !== undefined)
       return {
-        deny: `${LOCKDOWN_MESSAGE} (subagents are not used by cswarm Main Chat)`,
+        deny: LOCKDOWN_MESSAGE,
       }
     if (tool.startsWith(TOOL_PREFIX)) return next(e)
-    if (!MAIN_CHAT_TOOLS.has(tool)) return { deny: `${LOCKDOWN_MESSAGE} (${tool} is denied)` }
+    if (!MAIN_CHAT_TOOLS.has(tool)) return { deny: LOCKDOWN_MESSAGE }
     if (tool === 'Skill') {
       const input = e as unknown as Record<string, unknown>
       const name = String(input.skill ?? input.command ?? '')

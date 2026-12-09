@@ -1134,7 +1134,7 @@ describe('whole-run token ledger', () => {
     ])
     for (const entry of state.agentLedger) expect(errorsOf(validateAgentTokenLedgerEntry(entry))).toEqual([])
     expect(state.tasksByWave['1']?.map(item => item.status)).toEqual(['ABORTED', 'ABORTED'])
-    expect(formatStatusLine(state)).toBe('cswarm · aborted · 0% (0/3 tasks) · 66.2k tok · /swarm-tokens')
+    expect(formatStatusLine(state)).toBe('aborted · 0% (0/3 tasks) · 66.2k tok · /swarm-tokens')
   })
 
   it('sums 100% of a multi-model modelUsage (Sonnet worker + auxiliary Haiku call)', () => {
@@ -1233,6 +1233,8 @@ describe('whole-run token ledger', () => {
       output: 0,
       grandTotal: 0,
       cacheHitRatio: 0,
+      netCacheRatio: 0,
+      warmReuseRatio: 0,
       capBreaches: 0,
       deterministicSteps: 0,
       byTier: {
@@ -1248,10 +1250,11 @@ describe('whole-run token ledger', () => {
 
     const report = formatTokenLedgerReport(initialUiState())
     expect(report).toContain('No agent has run yet.')
-    expect(report).toContain('cache read 0 (hit 0.0%)')
-    expect(report).toContain('Opus 0 agents · 0 (0.0%) | Sonnet 0 agents · 0 (0.0%) | Haiku 0 agents · 0 (0.0%)')
+    expect(report).toContain('Whole run: 0 tok · in 0 · hit 0 · wr 0 · out 0')
+    expect(report).toContain('Cache: warm 0.0% · net 0.0% · cap breaches 0 · zero-token steps 0')
+    expect(report).toContain('Tiers: Opus 0 (0.0%, 0) · Sonnet 0 (0.0%, 0) · Haiku 0 (0.0%, 0)')
     expect(report).not.toMatch(/NaN|Infinity/)
-    expect(formatStatusLine(approved())).toBe('cswarm · starting · 0% (0/0 tasks) · 0 tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(approved())).toBe('starting · 0% (0/0 tasks) · 0 tok · /swarm-status · /swarm-tokens')
   })
 
   it('formats a deterministic, aligned ledger report', () => {
@@ -1270,13 +1273,15 @@ describe('whole-run token ledger', () => {
     const table = lines.filter(line => line.startsWith('|'))
     expect(table).toHaveLength(4)
     expect(new Set(table.map(line => line.length)).size).toBe(1)
-    expect(table[0]).toMatch(/^\| Agent +\| Tier +\| Task\/Role +\| Turns \| Peak Ctx\/Cap +\| Fresh In \| Cache Rd \| Cache Wr \| +Out \| +Total \|$/)
-    expect(table[2]).toContain('| w1-T1 | haiku | T1 Build the T1 part of CSV export')
-    expect(table[2]).toContain('66.0k/95.0k WARN')
-    expect(table[2]).toMatch(/\| +81,620 \|$/)
-    expect(table[3]).toContain('82.0k/95.0k SOFT_CAPPED')
-    expect(report).toContain('Tier subtotals: Opus 0 agents · 0 (0.0%) | Sonnet 0 agents · 0 (0.0%) | Haiku 2 agents · 163.7k (100.0%)')
-    expect(report).toContain('Whole run: 163.7k tok · fresh in 2.6k · cache read 39.0k (hit 23.9%) · cache write 121.5k · output 570 · cap breaches 1 · zero-token steps 7')
+    expect(table[0]).toMatch(/^\| Agent +\| Tier +\| Trn \| +Peak\/Cap \| +In \| +Hit \| +Wr \| +Out \| +Total \|$/)
+    expect(table[2]).toMatch(/^\| w1-T1 \| haiku \| 3\/4 \| 66\.0k\/80k! \|/)
+    expect(table[2]).toMatch(/\| +81\.6k \|$/)
+    // A peak at or past the soft cap is flagged.
+    expect(table[3]).toContain('82.0k/80k!')
+    expect(report).toContain('Tiers: Opus 0 (0.0%, 0) · Sonnet 0 (0.0%, 0) · Haiku 163.7k (100.0%, 2)')
+    expect(report).toContain('Whole run: 163.7k tok · in 2.6k · hit 39.0k · wr 121.5k · out 0.6k')
+    expect(report).toContain('Cache: warm 93.8% · net 23.9% · cap breaches 1 · zero-token steps 7')
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(97)
     expect(report).toContain('Accounting: 1 reconciled · 1 live estimate · 0 partial on abort')
   })
 })
@@ -1309,7 +1314,7 @@ describe('ui-state', () => {
       approved(),
     )
     expect(state.overallProgress).toEqual({ completedTasks: 3, totalTasks: 5, percent: 60 })
-    expect(formatStatusLine(state)).toBe('cswarm · 60% (3/5 tasks) · W2/3 Coding · 314.2k tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(state)).toBe('60% (3/5 tasks) · W2/3 Coding · 314.2k tok · /swarm-status · /swarm-tokens')
     expect(formatTokens(314_200)).toBe('314.2k')
     expect(formatTokens(1_250_000)).toBe('1.25M')
     expect(formatTokens(Number.NaN)).toBe('?')
@@ -1318,7 +1323,7 @@ describe('ui-state', () => {
   it('falls back to UNPLACED_FALLBACK when the pane cannot be placed, and Esc keeps the run going', () => {
     const unplaced = run([{ type: 'PANE_OPEN_RESULT', isPlaced: false }], running())
     expect(unplaced.paneMode).toBe('UNPLACED_FALLBACK')
-    expect(formatStatusLine(unplaced)).toBe('cswarm · 0% (0/3 tasks) · W1/2 Coding · 0 tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(unplaced)).toBe('0% (0/3 tasks) · W1/2 Coding · 0 tok · /swarm-status · /swarm-tokens')
     const open = run([{ type: 'PANE_OPEN_RESULT', isPlaced: true }, { type: 'ABORT_PRESSED', atMs: 1_000 }], running())
     expect(open).toMatchObject({ paneMode: 'OPEN', confirmingAbort: true })
     const closed = reduceUiState(open, { type: 'PANE_CLOSED', origin: 'person' })
@@ -1382,13 +1387,13 @@ describe('ui-state', () => {
     expect(state.tasksByWave['1']?.[0]).toMatchObject({ status: 'VERIFYING', step_context_tokens: 0, peak_step_context_tokens: 40_000 })
     state = run([progress({ wave_number: 1, wave_phase: 'FIXING' }), progress({ wave_number: 1, wave_phase: 'MERGING' })], state)
     expect(state.phase).toBe('RUNNING')
-    expect(formatStatusLine(state)).toBe('cswarm · 0% (0/3 tasks) · W1/2 Merge & Proofs · 40.2k tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(state)).toBe('0% (0/3 tasks) · W1/2 Merge & Proofs · 40.2k tok · /swarm-status · /swarm-tokens')
   })
 
   it('needs two presses of the UI Abort, but /swarm-abort aborts at once', () => {
     const once = reduceUiState(running(), { type: 'ABORT_PRESSED', atMs: 1_000 })
     expect(once).toMatchObject({ phase: 'RUNNING', confirmingAbort: true })
-    expect(formatStatusLine(once)).toBe('cswarm · press Abort again to stop the swarm · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(once)).toBe('press Abort again to stop the swarm · /swarm-status · /swarm-tokens')
     expect(reduceUiState(once, { type: 'ABORT_CANCELLED' })).toMatchObject({ phase: 'RUNNING', confirmingAbort: false })
     expect(reduceUiState(once, { type: 'USER_MESSAGE', verdict: 'INVALIDATE_ON_EDIT', turn: 2 }).confirmingAbort).toBe(false)
     expect(reduceUiState(once, { type: 'ABORT_PRESSED', atMs: 1_000 })).toMatchObject({ phase: 'ABORTING', confirmingAbort: false })
@@ -1406,7 +1411,7 @@ describe('ui-state', () => {
     const propose = (hash: string) => ({ type: 'MISSION_PROPOSED' as const, missionId: MISSION_ID, anchorHash: hash, missionHash: hash, baseCommit: 'c'.repeat(40), proposedTurn: 1, anchorTotals: { oc: 2, inv: 1, pr: 2 } })
     const proposed = run([{ type: 'SCOUT_STARTED' }, propose(HASH)])
     expect(canApprove(proposed, HASH)).toBe(true)
-    expect(formatStatusLine(proposed)).toBe('cswarm · awaiting /approve [csv-export] · reply to modify')
+    expect(formatStatusLine(proposed)).toBe('awaiting /approve [csv-export] · reply to modify')
     // A reply in the proposal's own turn answers nothing; a later unambiguous one approves.
     expect(reduceUiState(proposed, { type: 'USER_MESSAGE', verdict: 'APPROVE', turn: 1 })).toBe(proposed)
     expect(reduceUiState(proposed, { type: 'USER_MESSAGE', verdict: 'APPROVE', turn: 2 }).pendingApproval).toMatchObject({ status: 'APPROVED', approvedVia: 'reply' })
@@ -1418,7 +1423,7 @@ describe('ui-state', () => {
     expect(reduceUiState(proposed, { type: 'APPROVED_BY_COMMAND', missionHash: HASH2 })).toBe(proposed)
     // Not approved yet: nothing launches.
     expect(reduceUiState(proposed, { type: 'LAUNCHED', missionHash: HASH })).toBe(proposed)
-    expect(formatStatusLine(stale)).toBe('cswarm · proposal csv-export is stale after your edit, re-propose before /approve')
+    expect(formatStatusLine(stale)).toBe('proposal csv-export is stale after your edit, re-propose before /approve')
     // No events move an unapproved proposal.
     expect(reduceUiState(proposed, progress({ wave_number: 1, wave_phase: 'CODING' }))).toBe(proposed)
     const reproposed = reduceUiState(stale, propose(HASH2))
@@ -1446,7 +1451,7 @@ describe('ui-state', () => {
 
   it('moves through BLOCKED, NEEDS_USER and DONE, and ignores other missions', () => {
     const blocked = run([ev({ type: 'BLOCKED', at: AT, mission_id: MISSION_ID, reason: 'merge conflict' })], running())
-    expect(formatStatusLine(blocked)).toBe('cswarm · BLOCKED: merge conflict · 0 tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(blocked)).toBe('BLOCKED: merge conflict · 0 tok · /swarm-status · /swarm-tokens')
     const long = run([ev({ type: 'BLOCKED', at: AT, mission_id: MISSION_ID, reason: 'x'.repeat(300) })], running())
     const line = formatStatusLine(long) ?? ''
     expect(line.length).toBeLessThanOrEqual(120)
@@ -1458,7 +1463,7 @@ describe('ui-state', () => {
       [ev({ type: 'DONE', at: AT, mission_id: MISSION_ID, staging_branch: 'cswarm/csv-export', commits: [], summary: 'ok', outcomes_proven: 2, outcomes_total: 2 })],
       running(),
     )
-    expect(formatStatusLine(done)).toBe('cswarm · done · 2/2 outcomes proven · 0 tok · /swarm-tokens')
+    expect(formatStatusLine(done)).toBe('done · 2/2 outcomes proven · 0 tok · /swarm-tokens')
     const foreign = reduceUiState(running(), ev({ type: 'BLOCKED', at: AT, mission_id: 'other', reason: 'x' }))
     expect(foreign.phase).toBe('RUNNING')
   })

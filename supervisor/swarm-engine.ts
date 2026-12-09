@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import {
+  clampCurrentAction,
   computeEffectiveReviewVerdict,
   requiredAnchorIds,
   reviewFailureReasons,
@@ -79,7 +80,7 @@ import {
 import type { MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt } from './prompts'
 import { SpawnGate } from './spawn-gate'
 import type { SpawnLease } from './spawn-gate'
-import { CswarmError, ensureSwarmDir, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
+import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, resolveRepoRoot } from './support'
 import { TelemetryRecorder, failureCategoryOfReview } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
 import { buildLedgerEntry, cleanTitle } from './transport'
@@ -97,7 +98,14 @@ import {
   workerForkPoint,
 } from './worktree-manager'
 
-export const DEFAULT_CACHE_STAGGER_MS = 2_000
+/**
+ * The longest a same-tier sibling waits for the tier leader's turn-1 prompt-cache write before it
+ * starts anyway. The barrier opens as soon as the leader's first usage event arrives (its prompt is
+ * processed and cached), or when the leader settles or errors.
+ */
+export const DEFAULT_CACHE_WARMUP_TIMEOUT_MS = 12_000
+/** @deprecated the blind stagger was replaced by the warm-up barrier; kept as an alias. */
+export const DEFAULT_CACHE_STAGGER_MS = DEFAULT_CACHE_WARMUP_TIMEOUT_MS
 export const MAX_ORCHESTRATOR_ROLLOVERS = 2
 export const MAX_NEED_CONTEXT_RETRIES = 1
 export const FIX_BATCH_SIZE = 3
@@ -115,7 +123,13 @@ export type MeasureSettings = { offlineFallback?: boolean; apiKey?: string; fetc
 export type SwarmEngineOptions = {
   repoRoot: string
   transport: AgentTransport
-  /** Delay between same-tier worker starts, so later siblings hit the first one's prompt cache. */
+  /**
+   * Safety timeout of the per-tier warm-up barrier: same-tier siblings start once the tier's first
+   * worker has committed its turn-1 prompt cache, or after this many ms. 0 starts them at once
+   * (offline tests). Defaults to DEFAULT_CACHE_WARMUP_TIMEOUT_MS.
+   */
+  cacheWarmupTimeoutMs?: number
+  /** @deprecated alias of cacheWarmupTimeoutMs. */
   cacheStaggerMs?: number
   signal?: AbortSignal
   onEvent?: (event: SwarmEvent) => void
@@ -189,7 +203,7 @@ function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
 export class SwarmEngine {
   readonly repoRoot: string
   private readonly transport: AgentTransport
-  private readonly staggerMs: number
+  private readonly warmupTimeoutMs: number
   private readonly onEvent: ((event: SwarmEvent) => void) | undefined
   private readonly measureSettings: MeasureSettings
   private readonly policyPath: string | undefined
@@ -212,7 +226,7 @@ export class SwarmEngine {
   constructor(options: SwarmEngineOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
     this.transport = options.transport
-    this.staggerMs = options.cacheStaggerMs ?? DEFAULT_CACHE_STAGGER_MS
+    this.warmupTimeoutMs = Math.max(0, options.cacheWarmupTimeoutMs ?? options.cacheStaggerMs ?? DEFAULT_CACHE_WARMUP_TIMEOUT_MS)
     this.onEvent = options.onEvent
     this.measureSettings = options.measure ?? {}
     this.policyPath = options.policyPath
@@ -364,9 +378,10 @@ export class SwarmEngine {
           draft.status = status
           const wave = draft.waves[draft.wave_number - 1]
           if (wave !== undefined && wave.phase !== 'MERGED') wave.phase = 'BLOCKED'
+          // A terminal board never shows a task still running: the faulting task FAILED, the rest ABORTED.
           for (const task of Object.values(draft.tasks)) {
             if (task.status === 'ACTIVE' || task.status === 'VERIFYING' || task.status === 'FIXING') {
-              task.status = stop.kind === 'ABORTED' ? 'ABORTED' : task.status === 'VERIFYING' ? 'ABORTED' : task.status
+              task.status = stop.kind !== 'ABORTED' && task.task_id === stop.taskId ? 'FAILED' : 'ABORTED'
               task.current_action = ''
             }
           }
@@ -462,7 +477,7 @@ export class SwarmEngine {
     const board = await this.transact(draft => {
       const task = draft.tasks[taskId]
       if (task === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${taskId} is not on the board`)
-      Object.assign(task, patch)
+      Object.assign(task, patch.current_action === undefined ? patch : { ...patch, current_action: clampCurrentAction(patch.current_action) })
       if (task.turn > task.max_turns) task.turn = task.max_turns
       if (task.peak_step_context_tokens < task.step_context_tokens) task.peak_step_context_tokens = task.step_context_tokens
     })
@@ -559,7 +574,17 @@ export class SwarmEngine {
 
   private missionContext(board: BoardState): MissionContext {
     const m = board.mission
-    return { mission_id: m.mission_id, goal: m.goal, scope: m.scope, non_goals: m.non_goals, constraints: m.constraints, acceptance: m.acceptance, ...(m.merge_cmd === undefined ? {} : { merge_cmd: m.merge_cmd }) }
+    const a = board.outcome_anchor
+    return {
+      mission_id: m.mission_id,
+      goal: m.goal,
+      scope: m.scope,
+      non_goals: m.non_goals,
+      constraints: m.constraints,
+      acceptance: m.acceptance,
+      ...(m.merge_cmd === undefined ? {} : { merge_cmd: m.merge_cmd }),
+      outcome_anchor: { final_outcome_summary: a.final_outcome_summary, must_be_true: a.must_be_true, must_not_break: a.must_not_break },
+    }
   }
 
   private stagingHead(): string {
@@ -639,6 +664,7 @@ export class SwarmEngine {
       if (planned || result.planned === true) return 'PLANNED'
       if (result.outcome === 'ABORTED' || this.controller.signal.aborted) return new Stop('ABORTED', 'ABORTED: the run was stopped')
       if (result.outcome === 'HARD_CAPPED') return new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
+      if (result.outcome === 'FAILED' && isRateLimitText(result.error)) return new Stop('BLOCKED', rateLimitReason(runId, result.error))
       if (!softCapped) {
         const packet = result.packet as { status?: unknown; reason?: unknown } | undefined
         const why = packet?.status === 'BLOCKED' && typeof packet.reason === 'string' ? packet.reason : (result.error ?? 'the orchestrator ended without writing a plan')
@@ -805,18 +831,28 @@ export class SwarmEngine {
   // -------------------------------------------------------------------------------------------
   // Workers
 
-  /** Runs `taskIds` (same-tier starts staggered), then merges the ready ones in task order. */
+  /**
+   * Runs `taskIds` behind a per-tier prompt-cache warm-up barrier, then merges the ready ones in
+   * task order. The first worker of each tier starts at once; its same-tier siblings start the
+   * moment it reports its turn-1 usage (the shared system + tools + mission prefix is cached by
+   * then), when it settles or errors, or after the warm-up timeout, whichever comes first.
+   */
   private async runAndMerge(wave: number, taskIds: readonly string[], role: LedgerRole): Promise<void> {
     const order = [...taskIds]
-    const tierIndex = new Map<string, number>()
-    const delays = new Map<string, number>()
-    for (const id of order) {
+    const barriers = new Map<string, Promise<void>>()
+    const jobs = order.map(id => {
       const tier = this.packetOf(id).tier
-      const index = tierIndex.get(tier) ?? 0
-      tierIndex.set(tier, index + 1)
-      delays.set(id, index * this.staggerMs)
-    }
-    const settled = await Promise.all(order.map(id => this.runWorkerWithRetry(wave, id, role, delays.get(id) ?? 0)))
+      const leaderWarm = barriers.get(tier)
+      if (leaderWarm === undefined) {
+        let open: () => void = () => undefined
+        barriers.set(tier, new Promise<void>(resolve => (open = resolve)))
+        return this.runWorkerWithRetry(wave, id, role, open).finally(open)
+      }
+      // No barrier (offline tests): start in task order, exactly as the leader did.
+      if (this.warmupTimeoutMs <= 0) return this.runWorkerWithRetry(wave, id, role)
+      return this.awaitCacheWarmup(leaderWarm).then(() => this.runWorkerWithRetry(wave, id, role))
+    })
+    const settled = await Promise.all(jobs)
     const ready = settled.filter((item): item is Extract<WorkerOutcome, { kind: 'READY' }> => item.kind === 'READY')
     const stops = settled.flatMap(item => (item.kind === 'STOP' ? [item.stop] : []))
     if (stops.length > 0 || this.controller.signal.aborted) {
@@ -859,9 +895,22 @@ export class SwarmEngine {
     await this.setTask(lease.taskId, { status: 'ABORTED', current_action: '' }, `${lease.taskId}: ${why}`)
   }
 
-  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, delayMs: number): Promise<WorkerOutcome> {
-    await sleep(delayMs, this.controller.signal)
-    let outcome = await this.runWorker(wave, taskId, role, 0)
+  /** Resolves when the tier leader's cache write committed, the timeout passed, or the run stopped. */
+  private async awaitCacheWarmup(leaderWarm: Promise<void>): Promise<void> {
+    if (this.warmupTimeoutMs <= 0) return
+    const stopWait = new AbortController()
+    const onAbort = (): void => stopWait.abort()
+    this.controller.signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      await Promise.race([leaderWarm, sleep(this.warmupTimeoutMs, stopWait.signal)])
+    } finally {
+      stopWait.abort()
+      this.controller.signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, onFirstUsage?: () => void): Promise<WorkerOutcome> {
+    let outcome = await this.runWorker(wave, taskId, role, 0, onFirstUsage)
     for (let attempt = 1; outcome.kind === 'NEED_CONTEXT'; attempt++) {
       if (attempt > MAX_NEED_CONTEXT_RETRIES) {
         return { kind: 'STOP', stop: new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} still needs ${outcome.missing.join(', ') || 'unnamed files'} after ${MAX_NEED_CONTEXT_RETRIES} re-measured retry`, taskId) }
@@ -908,7 +957,7 @@ export class SwarmEngine {
     return undefined
   }
 
-  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number): Promise<WorkerOutcome> {
+  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number, onFirstUsage?: () => void): Promise<WorkerOutcome> {
     if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
     let lease: SpawnLease
     try {
@@ -918,18 +967,23 @@ export class SwarmEngine {
       return { kind: 'STOP', stop: new Stop('BLOCKED', `SPAWN_REFUSED: ${code}: ${oneLine(messageOf(error), 300)}`, taskId) }
     }
     let keepWorktree = false
+    const runId = attempt === 0 ? lease.workerId : `${lease.workerId}-retry${attempt}`
+    const probe: GateProbe = { verifyExit: null }
+    let result: AgentTransportResult | undefined
+    let peak = { turn: 0, step_context_tokens: 0, peak_step_context_tokens: 0 }
+    let verdict: WorkerOutcome | undefined
+    const startedMs = this.now().getTime()
+    let firstUsage = onFirstUsage
     try {
       const packet = lease.packet
       const worktree = createWorkerWorktree(this.repoRoot, this.missionId, lease.workerId)
-      const runId = attempt === 0 ? lease.workerId : `${lease.workerId}-retry${attempt}`
       await this.setTask(taskId, { status: 'ACTIVE', current_action: 'starting', turn: 0, step_context_tokens: 0 }, `${taskId}: started (${runId})`)
       const board = readBoard(this.repoRoot)
       const files = loadInjectedFiles(this.repoRoot, lease.stagingHead, packet)
       const input = { mission: this.missionContext(board), task: packet, files }
       const prompt = packet.tier === 'haiku' ? buildHaikuGruntPrompt(input) : buildSonnetCoderPrompt(input)
       const live = { ...(board.tasks[taskId] as TaskProgressRecord) }
-      const startedMs = this.now().getTime()
-      const result = await this.runAgent({
+      result = await this.runAgent({
         role: packet.tier === 'haiku' ? 'haiku_grunt' : 'sonnet_coder',
         agentRunId: runId,
         ledgerRole: role,
@@ -944,20 +998,42 @@ export class SwarmEngine {
         preInjected: preInjectedSpecs(packet),
         maxTurns: lease.maxTurns,
         signal: this.controller.signal,
-        onUsage: event => this.emit(event),
+        onUsage: event => {
+          // The first usage of turn 1 means the shared prompt prefix is cached: release the siblings.
+          if (firstUsage !== undefined) {
+            const release = firstUsage
+            firstUsage = undefined
+            release()
+          }
+          this.emit(event)
+        },
         onProgress: patch => this.liveProgress(live, patch),
       })
+      peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
       await this.recordLedger(result.ledgerEntry)
-      const peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
-      const probe: GateProbe = { verifyExit: null }
-      const verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe)
+      verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe)
       keepWorktree = verdict.kind === 'READY'
-      await this.telemetrySafe(recorder => this.recordAttempt(recorder, { wave, lease, role, attempt, runId, result, peak, probe, verdict, startedMs }))
       return verdict
     } catch (error) {
-      if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
-      return { kind: 'STOP', stop: new Stop('BLOCKED', `WORKER_ERROR: ${taskId}: ${oneLine(messageOf(error), 300)}`, taskId) }
+      keepWorktree = false
+      const message = messageOf(error)
+      if (this.controller.signal.aborted) verdict = { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+      else if (isRateLimitText(message)) verdict = { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, message), taskId) }
+      else verdict = { kind: 'STOP', stop: new Stop('BLOCKED', `WORKER_ERROR: ${taskId}: ${oneLine(message, 300)}`, taskId) }
+      // Never leave the faulting task ACTIVE / VERIFYING on the board.
+      try {
+        await this.setTask(taskId, { status: verdict.stop.kind === 'ABORTED' ? 'ABORTED' : 'FAILED', current_action: '' }, `${taskId}: ${failureCodeOf(verdict.stop.reason)}`)
+      } catch {
+        // finishStopped closes it as well.
+      }
+      return verdict
     } finally {
+      firstUsage?.()
+      // Every worker that ran is recorded, whatever the gate did (a throw included).
+      if (result !== undefined && verdict !== undefined) {
+        const ran = { result, verdict }
+        await this.telemetrySafe(recorder => this.recordAttempt(recorder, { wave, lease, role, attempt, runId, result: ran.result, peak, probe, verdict: ran.verdict, startedMs }))
+      }
       if (!keepWorktree) {
         try {
           abortAndCleanupWorker(this.repoRoot, this.missionId, taskId, lease.workerId, lease.stagingHead, lease.editTargets)
@@ -970,7 +1046,7 @@ export class SwarmEngine {
   }
 
   private liveProgress(live: TaskProgressRecord, patch: ProgressPatch): void {
-    if (patch.current_action !== undefined) live.current_action = truncateDeterministic(patch.current_action, 120)
+    if (patch.current_action !== undefined) live.current_action = clampCurrentAction(patch.current_action)
     if (patch.current_file !== undefined) {
       const parsed = normalizeRepoPath(patch.current_file, { allowLineRange: true, allowGlobs: false })
       if (parsed.ok) live.current_file = parsed.canonicalSpec
@@ -1016,6 +1092,10 @@ export class SwarmEngine {
       const missing = [...new Set([...(result.missingFiles ?? []), ...(capped.ok ? (capped.packet.missing_files ?? []) : [])])]
       await this.setTask(taskId, { status: 'NEED_CONTEXT', current_action: '', ...peak }, `${taskId}: needs ${missing.join(', ') || 'more context'}`)
       return { kind: 'NEED_CONTEXT', taskId, missing }
+    }
+    if (result.outcome === 'FAILED' && isRateLimitText(result.error)) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: rate limited`)
+      return { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, result.error), taskId, logRef) }
     }
     if (result.outcome === 'FAILED' && !capped.ok) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: agent failed`)
@@ -1292,6 +1372,7 @@ export class SwarmEngine {
     await this.recordLedger(result.ledgerEntry)
     this.throwIfAborted()
     if (result.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
+    if (result.outcome === 'FAILED' && isRateLimitText(result.error)) throw new Stop('BLOCKED', rateLimitReason(runId, result.error))
     const parsed = validateReviewPacket(result.packet)
     if (!parsed.ok) throw new Stop('BLOCKED', `REVIEW_INVALID: ${runId} returned no valid review packet (${oneLine(parsed.errors.slice(0, 3).join('; '), 300)})`)
 

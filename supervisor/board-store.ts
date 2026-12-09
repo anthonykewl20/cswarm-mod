@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import { canonicalJson } from '../shared/canonical'
 import {
   anchorHashPreimage,
+  clampCurrentAction,
   validateAgentTokenLedgerEntry,
   validateBoardState,
   validateMissionPacket,
@@ -235,6 +236,10 @@ function fsyncDir(dir: string): void {
  * The caller must hold the board lock (`withBoardLock`).
  */
 export function writeBoardAtomic(repoRoot: string, board: BoardState): void {
+  // A display string never blocks a run: every task's current_action is clamped before validation.
+  for (const task of Object.values(board.tasks ?? {})) {
+    if (typeof task?.current_action === 'string') task.current_action = clampCurrentAction(task.current_action)
+  }
   const verdict = validateBoardState(board)
   if (!verdict.ok) throw new CswarmError('INVALID_BOARD_STATE', 'refusing to write an invalid board', verdict.errors)
   const target = boardPath(repoRoot)

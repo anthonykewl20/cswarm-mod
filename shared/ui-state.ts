@@ -384,12 +384,28 @@ export type RunTokenSummary = {
   cacheWrite: number
   output: number
   grandTotal: number
-  /** cacheRead / (freshInput + cacheRead + cacheWrite), 0..1; 0 (never NaN) when no input was billed. */
+  /** Net Cache: cacheRead / (freshInput + cacheRead + cacheWrite), 0..1; 0 (never NaN) when no input was billed. */
   cacheHitRatio: number
+  /** Same as cacheHitRatio, by its display name. */
+  netCacheRatio: number
+  /** Warm Reuse: cacheRead / (cacheRead + freshInput), 0..1 (writes excluded); 0 when nothing was read. */
+  warmReuseRatio: number
   /** Agent runs whose peak reached their soft or hard cap. */
   capBreaches: number
   deterministicSteps: number
   byTier: Record<SwarmTier, TierSubtotal>
+}
+
+/** Warm Reuse: cache reads over the input that was not a cache write. Zero-safe. */
+export function warmReuseRatioOf(counts: { freshInput: number; cacheRead: number }): number {
+  const base = counts.freshInput + counts.cacheRead
+  return base > 0 && Number.isFinite(base) ? counts.cacheRead / base : 0
+}
+
+/** Net Cache: cache reads over every billed input token, writes included. Zero-safe. */
+export function netCacheRatioOf(counts: { freshInput: number; cacheRead: number; cacheWrite: number }): number {
+  const base = counts.freshInput + counts.cacheRead + counts.cacheWrite
+  return base > 0 && Number.isFinite(base) ? counts.cacheRead / base : 0
 }
 
 function emptySubtotal(): TierSubtotal {
@@ -422,7 +438,7 @@ export function computeRunTokenSummary(ledger: readonly AgentTokenLedgerEntry[],
   const output = sum(tier => tier.output)
   const grandTotal = sum(tier => tier.total)
   for (const tier of tiers) tier.sharePercent = grandTotal > 0 ? (tier.total / grandTotal) * 100 : 0
-  const inputTotal = freshInput + cacheRead + cacheWrite
+  const net = netCacheRatioOf({ freshInput, cacheRead, cacheWrite })
   return {
     agents: ledger.length,
     freshInput,
@@ -430,7 +446,9 @@ export function computeRunTokenSummary(ledger: readonly AgentTokenLedgerEntry[],
     cacheWrite,
     output,
     grandTotal,
-    cacheHitRatio: inputTotal > 0 ? cacheRead / inputTotal : 0,
+    cacheHitRatio: net,
+    netCacheRatio: net,
+    warmReuseRatio: warmReuseRatioOf({ freshInput, cacheRead }),
     capBreaches,
     deterministicSteps: Number.isSafeInteger(deterministicSteps) && deterministicSteps > 0 ? deterministicSteps : 0,
     byTier,
@@ -748,7 +766,8 @@ export function reduceUiState(state: SwarmUiState, action: SwarmUiAction): Swarm
     }
     case 'LAUNCHED':
       if (!canLaunch(state, action.missionHash)) return state
-      return { ...state, phase: 'STARTING', pendingApproval: null, attention: null, blocker: null, confirmingAbort: false, abortArmedAtMs: null }
+      // A new run always opens on Progress, never on a stale Token Ledger tab.
+      return { ...state, phase: 'STARTING', activeTab: 'PROGRESS', pendingApproval: null, attention: null, blocker: null, confirmingAbort: false, abortArmedAtMs: null }
     case 'SUPERVISOR_EXITED': {
       if (state.phase === 'ABORTING') return reduceUiState(state, { type: 'ABORT_COMPLETED', at: action.at })
       if (action.terminalSeen || isSettled(state.phase) || state.phase === 'BLOCKED' || state.phase === 'NEEDS_USER') return state
@@ -987,7 +1006,8 @@ function waveSegment(state: SwarmUiState): string | undefined {
 /**
  * The plugin's one status-line text: `undefined` while IDLE (no noise in normal chat), otherwise
  * one line of at most 120 characters, e.g.
- * `cswarm · 60% (3/5 tasks) · W2/3 Coding · 314.2k tok · /swarm-status · /swarm-tokens`.
+ * `60% (3/5 tasks) · W2/3 Coding · 314.2k tok · /swarm-status · /swarm-tokens`. No `cswarm · `
+ * prefix: Claude Code already draws `cswarm-mod: ` before it.
  */
 export function formatStatusLine(state: SwarmUiState): string | undefined {
   if (state.phase === 'IDLE') return undefined
@@ -998,24 +1018,24 @@ export function formatStatusLine(state: SwarmUiState): string | undefined {
   let hints = RUN_HINTS
 
   if (state.confirmingAbort) {
-    parts = ['cswarm', 'press Abort again to stop the swarm']
+    parts = ['press Abort again to stop the swarm']
   } else if (approval?.status === 'STALE_ON_EDIT') {
-    parts = ['cswarm', `proposal ${approval.missionId} is stale after your edit, re-propose before /approve`]
+    parts = [`proposal ${approval.missionId} is stale after your edit, re-propose before /approve`]
     hints = ''
   } else if (approval?.status === 'PENDING_APPROVAL') {
-    parts = ['cswarm', `awaiting /approve [${approval.missionId}]`, 'reply to modify']
+    parts = [`awaiting /approve [${approval.missionId}]`, 'reply to modify']
     hints = ''
   } else if (approval?.status === 'APPROVED') {
-    parts = ['cswarm', `mission ${approval.missionId} approved, launching`]
+    parts = [`mission ${approval.missionId} approved, launching`]
     hints = ''
   } else {
     switch (state.phase) {
       case 'SCOUTING':
-        parts = ['cswarm', 'scouting', tokens]
+        parts = ['scouting', tokens]
         hints = ''
         break
       case 'MISSION_PROPOSED':
-        parts = ['cswarm', 'mission proposed']
+        parts = ['mission proposed']
         hints = ''
         break
       case 'STARTING':
@@ -1023,30 +1043,30 @@ export function formatStatusLine(state: SwarmUiState): string | undefined {
       case 'REVIEWING':
       case 'WAVE_ROLLOVER': {
         const wave = waveSegment(state)
-        parts = ['cswarm', progressSegment(state), ...(wave !== undefined ? [wave] : []), tokens]
-        if (state.phase === 'STARTING') parts.splice(1, 0, 'starting')
-        if (state.phase === 'WAVE_ROLLOVER') parts.splice(1, 0, 'rollover')
+        parts = [progressSegment(state), ...(wave !== undefined ? [wave] : []), tokens]
+        if (state.phase === 'STARTING') parts.unshift('starting')
+        if (state.phase === 'WAVE_ROLLOVER') parts.unshift('rollover')
         break
       }
       case 'BLOCKED':
-        parts = ['cswarm', `BLOCKED: ${state.attention ?? 'see /swarm-status'}`, tokens]
+        parts = [`BLOCKED: ${state.attention ?? 'see /swarm-status'}`, tokens]
         break
       case 'NEEDS_USER':
-        parts = ['cswarm', `needs you: ${state.attention ?? 'see /swarm-status'}`, tokens]
+        parts = [`needs you: ${state.attention ?? 'see /swarm-status'}`, tokens]
         break
       case 'ABORTING':
-        parts = ['cswarm', 'aborting', tokens]
+        parts = ['aborting', tokens]
         break
       case 'ABORTED':
-        parts = ['cswarm', 'aborted', progressSegment(state), tokens]
+        parts = ['aborted', progressSegment(state), tokens]
         hints = RESULT_HINTS
         break
       case 'DONE':
-        parts = ['cswarm', 'done', `${state.anchorProgress.oc.done}/${state.anchorProgress.oc.total} outcomes proven`, tokens]
+        parts = ['done', `${state.anchorProgress.oc.done}/${state.anchorProgress.oc.total} outcomes proven`, tokens]
         hints = RESULT_HINTS
         break
       case 'ORPHAN_RECOVERY':
-        parts = ['cswarm', 'found an orphaned run']
+        parts = ['found an orphaned run']
         hints = ' · /swarm-status'
         break
     }
@@ -1057,50 +1077,85 @@ export function formatStatusLine(state: SwarmUiState): string | undefined {
 // ---------------------------------------------------------------------------------------------
 // The token ledger table (/swarm-tokens, the TOKENS tab, the final summary)
 
-export const LEDGER_COLUMNS = [
-  'Agent',
-  'Tier',
-  'Task/Role',
-  'Turns',
-  'Peak Ctx/Cap',
-  'Fresh In',
-  'Cache Rd',
-  'Cache Wr',
-  'Out',
-  'Total',
-] as const
+/** The Main Chat ledger table's columns: compact `k` units, so a row fits a split ~105-col chat. */
+export const LEDGER_COLUMNS = ['Agent', 'Tier', 'Trn', 'Peak/Cap', 'In', 'Hit', 'Wr', 'Out', 'Total'] as const
 
 /** Columns that hold numbers, right-aligned. */
-const NUMERIC_COLUMNS = new Set<number>([3, 5, 6, 7, 8, 9])
-const TASK_ROLE_MAX = 36
+const NUMERIC_COLUMNS = new Set<number>([2, 3, 4, 5, 6, 7, 8])
+/** No ledger report line is wider than this (Main Chat beside the 72-col pane on a 180-col screen). */
+export const LEDGER_REPORT_MAX_COLUMNS = 97
+const REPORT_AGENT_MAX = 14
+const REPORT_CELL_MAX = 12
 
 const TIER_LABELS: Readonly<Record<LedgerTier, string>> = {
   scout: 'scout',
   haiku: 'haiku',
   sonnet: 'sonnet',
-  opus_orchestrator: 'opus-orch',
-  opus_reviewer: 'opus-review',
+  opus_orchestrator: 'opus-or',
+  opus_reviewer: 'opus-rv',
 }
 
-/** One row of cells per ledger entry, in ledger order. */
+/** `0`, `48`, `0.6k`, `4.9k`, `114.1k`, `1.25M`: compact token units for tight columns. */
+export function formatTokensK(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 0) return '?'
+  if (tokens < 100) return String(Math.round(tokens))
+  if (tokens < 999_950) return `${(tokens / 1000).toFixed(1)}k`
+  return `${(tokens / 1_000_000).toFixed(2)}M`
+}
+
+/** A cap: `120k`, `95k`, `40k` (whole thousands without the `.0`). */
+export function formatCap(tokens: number): string {
+  if (Number.isFinite(tokens) && tokens >= 1000 && tokens % 1000 === 0 && tokens < 1_000_000) return `${tokens / 1000}k`
+  return formatTokensK(tokens)
+}
+
+/**
+ * The short id a person reads for an agent run: `scout-mxg5ottc-14eb43` -> `scout-1` (by order
+ * among the ledger's scouts), `reviewer-w1-c2` -> `rev-w1-c2`; anything else as is.
+ */
+export function displayAgentId(agentRunId: string, ledger: readonly Pick<AgentTokenLedgerEntry, 'agent_run_id' | 'role'>[] = []): string {
+  if (/^scout-/.test(agentRunId) || ledger.some(entry => entry.agent_run_id === agentRunId && entry.role === 'scout')) {
+    const scouts = ledger.filter(entry => entry.role === 'scout' || /^scout-/.test(entry.agent_run_id)).map(entry => entry.agent_run_id)
+    const at = scouts.indexOf(agentRunId)
+    return `scout-${at === -1 ? 1 : at + 1}`
+  }
+  return agentRunId.replace(/^reviewer-/, 'rev-')
+}
+
+/** A title without the role prefixes a scout or orchestrator row repeats (`scout: Scout: ...`). */
+export function cleanAgentTitle(title: string): string {
+  let text = title.replace(/\s+/g, ' ').trim()
+  for (;;) {
+    const next = text.replace(/^(scout|orchestrator|reviewer|worker|fix[_ ]worker|planner)\s*:\s*/i, '')
+    if (next === text) break
+    text = next
+  }
+  return text === '' ? title.trim() : text
+}
+
+/** Peak context over the soft cap, `!` once the soft or hard cap was reached. */
+function peakOfEntry(entry: AgentTokenLedgerEntry): string {
+  return `${formatTokensK(entry.peak_step_context_tokens)}/${formatCap(entry.soft_cap)}${entry.cap_status === 'OK' ? '' : '!'}`
+}
+
+function turnsOfEntry(entry: AgentTokenLedgerEntry): string {
+  return entry.max_turns !== undefined ? `${entry.turns_completed}/${entry.max_turns}` : String(entry.turns_completed)
+}
+
+/** One row of cells per ledger entry, in ledger order (the Main Chat table). */
 export function ledgerTableRows(ledger: readonly AgentTokenLedgerEntry[]): string[][] {
-  return ledger.map(entry => {
-    const subject = entry.task_id !== undefined ? `${entry.task_id} ${entry.task_title}` : `${entry.role}: ${entry.task_title}`
-    const turns = entry.max_turns !== undefined ? `${entry.turns_completed}/${entry.max_turns}` : String(entry.turns_completed)
-    const peak = `${formatTokens(entry.peak_step_context_tokens)}/${formatTokens(entry.hard_cap)}${entry.cap_status === 'OK' ? '' : ` ${entry.cap_status}`}`
-    return [
-      entry.agent_run_id,
-      TIER_LABELS[entry.tier],
-      clip(subject, TASK_ROLE_MAX),
-      turns,
-      peak,
-      groupDigits(entry.fresh_input_tokens),
-      groupDigits(entry.cache_read_input_tokens),
-      groupDigits(entry.cache_creation_input_tokens),
-      groupDigits(entry.output_tokens),
-      groupDigits(entry.total_tokens),
-    ]
-  })
+  return ledger.map(entry => [
+    // Main Chat has room for full ids (reviewer-w1-c2); only random scout ids are shortened.
+    clip(/^scout-/.test(entry.agent_run_id) || entry.role === 'scout' ? displayAgentId(entry.agent_run_id, ledger) : entry.agent_run_id, REPORT_AGENT_MAX),
+    TIER_LABELS[entry.tier],
+    clip(turnsOfEntry(entry), 5),
+    clip(peakOfEntry(entry), REPORT_CELL_MAX),
+    formatTokensK(entry.fresh_input_tokens),
+    formatTokensK(entry.cache_read_input_tokens),
+    formatTokensK(entry.cache_creation_input_tokens),
+    formatTokensK(entry.output_tokens),
+    formatTokensK(entry.total_tokens),
+  ])
 }
 
 /** Pads every cell to its column's width (numbers right, text left). */
@@ -1118,38 +1173,44 @@ export function formatTierSubtotals(summary: RunTokenSummary): string {
     ['Sonnet', summary.byTier.sonnet],
     ['Haiku', summary.byTier.haiku],
   ]
-  return tiers
-    .map(([name, tier]) => `${name} ${tier.agents} agent${tier.agents === 1 ? '' : 's'} · ${formatTokens(tier.total)} (${formatPercent(tier.sharePercent)})`)
-    .join(' | ')
+  return tiers.map(([name, tier]) => `${name} ${formatTokensK(tier.total)} (${formatPercent(tier.sharePercent)}, ${tier.agents})`).join(' · ')
 }
 
+/** `114.1k tok · in 8.7k · hit 67.5k · wr 27.8k · out 10.1k`. */
 export function formatRunTotals(summary: RunTokenSummary): string {
   return [
     `${formatTokens(summary.grandTotal)} tok`,
-    `fresh in ${formatTokens(summary.freshInput)}`,
-    `cache read ${formatTokens(summary.cacheRead)} (hit ${formatPercent(summary.cacheHitRatio * 100)})`,
-    `cache write ${formatTokens(summary.cacheWrite)}`,
-    `output ${formatTokens(summary.output)}`,
+    `in ${formatTokensK(summary.freshInput)}`,
+    `hit ${formatTokensK(summary.cacheRead)}`,
+    `wr ${formatTokensK(summary.cacheWrite)}`,
+    `out ${formatTokensK(summary.output)}`,
+  ].join(' · ')
+}
+
+/** `warm 88.6% · net 65.0% · cap breaches 0 · zero-token steps 1`. */
+export function formatCacheLine(summary: RunTokenSummary): string {
+  return [
+    `warm ${formatPercent(summary.warmReuseRatio * 100)}`,
+    `net ${formatPercent(summary.netCacheRatio * 100)}`,
     `cap breaches ${summary.capBreaches}`,
     `zero-token steps ${summary.deterministicSteps}`,
   ].join(' · ')
 }
 
 /**
- * A deterministic Markdown report of the whole ledger, aligned so it also reads as plain text:
- * for `/swarm-tokens` (no model call) and the final DONE / BLOCKED summary.
+ * A deterministic Markdown report of the whole ledger for `/swarm-tokens` (no model call) and the
+ * final DONE / BLOCKED wake-up: compact `k` units, and no line wider than 97 columns, so no table
+ * row wraps in a Main Chat split beside the pane.
  */
 export function formatTokenLedgerReport(state: SwarmUiState): string {
   const summary = computeRunTokenSummary(state.agentLedger, state.deterministicSteps)
-  const lines = [`## cswarm token ledger · ${state.missionId ?? 'no mission'} · ${state.phase}`, '']
+  const lines = [clip(`## cswarm token ledger · ${state.missionId ?? 'no mission'} · ${state.phase}`, LEDGER_REPORT_MAX_COLUMNS), '']
   if (state.agentLedger.length === 0) {
     lines.push('No agent has run yet.')
   } else {
     const aligned = alignColumns([[...LEDGER_COLUMNS], ...ledgerTableRows(state.agentLedger)])
     const widths = (aligned[0] ?? []).map(cell => cell.length)
-    const rule = widths.map((width, index) =>
-      NUMERIC_COLUMNS.has(index) ? `${'-'.repeat(Math.max(2, width - 1))}:` : '-'.repeat(Math.max(3, width)),
-    )
+    const rule = widths.map((width, index) => (NUMERIC_COLUMNS.has(index) ? `${'-'.repeat(Math.max(2, width - 1))}:` : '-'.repeat(Math.max(3, width))))
     const row = (cells: readonly string[]) => `| ${cells.join(' | ')} |`
     lines.push(row(aligned[0] ?? []), row(rule), ...aligned.slice(1).map(row))
   }
@@ -1157,11 +1218,345 @@ export function formatTokenLedgerReport(state: SwarmUiState): string {
   for (const entry of state.agentLedger) sources[entry.accounting_source] += 1
   lines.push(
     '',
-    `Tier subtotals: ${formatTierSubtotals(summary)}`,
     `Whole run: ${formatRunTotals(summary)}`,
+    `Cache: ${formatCacheLine(summary)}`,
+    `Tiers: ${formatTierSubtotals(summary)}`,
     `Accounting: ${sources.RECONCILED_MODEL_USAGE} reconciled · ${sources.LIVE_STREAM_ESTIMATE} live estimate · ${sources.PARTIAL_ON_ABORT} partial on abort`,
   )
-  return lines.join('\n')
+  return lines.map(line => clip(line, LEDGER_REPORT_MAX_COLUMNS)).join('\n')
+}
+
+// ---------------------------------------------------------------------------------------------
+// The dashboard pane, line by line (pure: hooks/pane-view.tsx draws these; specs check widths)
+
+/** Every pane text line fits this many columns (a 72-col pane, its frame and 1-col padding). */
+export const PANE_TEXT_WIDTH = 64
+
+export type PaneTone = 'claude' | 'success' | 'warning' | 'error'
+export type PaneLine = {
+  key: string
+  text: string
+  tone?: PaneTone
+  bold?: boolean
+  dim?: boolean
+  /** A wave header: pressing it folds or unfolds that wave's tasks. */
+  waveToggle?: number
+}
+
+/** Cut to `width` columns with `…`. */
+export function fitLine(text: string, width = PANE_TEXT_WIDTH): string {
+  return clip(text.replace(/[\u0000-\u001f\u007f]/g, ' '), width)
+}
+
+/** Word-wrapped to `width`, at most `maxLines` lines (the last cut with `…`). */
+export function wrapLine(text: string, width = PANE_TEXT_WIDTH, maxLines = 6): string[] {
+  const words = text.replace(/\s+/g, ' ').trim().split(' ').filter(word => word !== '')
+  const lines: string[] = []
+  let line = ''
+  for (let word of words) {
+    while (word.length > width) {
+      if (line !== '') {
+        lines.push(line)
+        line = ''
+      }
+      lines.push(word.slice(0, width))
+      word = word.slice(width)
+    }
+    if (line === '') line = word
+    else if (line.length + 1 + word.length <= width) line = `${line} ${word}`
+    else {
+      lines.push(line)
+      line = word
+    }
+  }
+  if (line !== '') lines.push(line)
+  if (lines.length <= maxLines) return lines
+  const kept = lines.slice(0, maxLines)
+  kept[maxLines - 1] = clip(`${kept[maxLines - 1] ?? ''} ${lines.slice(maxLines).join(' ')}`, width)
+  return kept
+}
+
+/** `━━━━━━━━░░░░`: `width` cells, filled up to `ratio` (0..1). */
+export function unicodeBar(ratio: number, width: number): string {
+  const cells = Math.max(1, Math.floor(width))
+  const filled = Math.round((Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0) * cells)
+  return '━'.repeat(filled) + '░'.repeat(cells - filled)
+}
+
+const WAVE_BADGES: Readonly<Record<WavePhase, string>> = {
+  QUEUED: 'STARTING',
+  CODING: 'CODING',
+  VERIFYING: 'VERIFYING',
+  REVIEWING: 'REVIEWING',
+  FIXING: 'FIXING',
+  MERGING: 'MERGING',
+  MERGED: 'MERGED',
+  BLOCKED: 'BLOCKED',
+}
+
+/** The header's semantic badge: READY, PLANNING, `W1/2 · CODING`, REVIEWING, DONE, BLOCKED, ... */
+export function phaseBadge(state: SwarmUiState): string {
+  switch (state.phase) {
+    case 'IDLE':
+      return 'READY'
+    case 'SCOUTING':
+      return 'SCOUTING'
+    case 'MISSION_PROPOSED':
+      return state.pendingApproval?.status === 'STALE_ON_EDIT' ? 'STALE PROPOSAL' : 'AWAITING /approve'
+    case 'STARTING':
+      return 'PLANNING'
+    case 'WAVE_ROLLOVER':
+      return state.currentWave > 0 ? `W${state.currentWave}/${Math.max(state.totalWaves, state.currentWave)} · PLANNING` : 'PLANNING'
+    case 'RUNNING':
+    case 'REVIEWING': {
+      if (state.currentWave < 1) return 'PLANNING'
+      const wave = currentWaveView(state)
+      const label = state.phase === 'REVIEWING' && wave?.phase !== 'FIXING' ? 'REVIEWING' : wave !== undefined ? WAVE_BADGES[wave.phase] : 'CODING'
+      return `W${state.currentWave}/${Math.max(state.totalWaves, state.currentWave)} · ${label}`
+    }
+    case 'BLOCKED':
+      return 'BLOCKED'
+    case 'NEEDS_USER':
+      return 'NEEDS YOU'
+    case 'ABORTING':
+      return 'ABORTING'
+    case 'ABORTED':
+      return 'ABORTED'
+    case 'DONE':
+      return 'DONE'
+    case 'ORPHAN_RECOVERY':
+      return 'ORPHANED'
+  }
+}
+
+function badgeTone(state: SwarmUiState): PaneTone {
+  switch (state.phase) {
+    case 'DONE':
+      return 'success'
+    case 'BLOCKED':
+    case 'ABORTED':
+    case 'ABORTING':
+      return 'error'
+    case 'NEEDS_USER':
+    case 'ORPHAN_RECOVERY':
+    case 'MISSION_PROPOSED':
+      return 'warning'
+    default:
+      return 'claude'
+  }
+}
+
+const TIER_NAMES: Readonly<Record<LedgerTier, string>> = {
+  scout: 'Scout',
+  haiku: 'Haiku',
+  sonnet: 'Sonnet',
+  opus_orchestrator: 'Opus',
+  opus_reviewer: 'Opus',
+}
+
+/** The tab buttons' labels (the terminal draws the `[ ]` itself). */
+export function paneTabLabels(state: SwarmUiState): { progress: string; tokens: string } {
+  const total = computeRunTokenSummary(state.agentLedger, state.deterministicSteps).grandTotal
+  const mark = (tab: SwarmTab) => (state.activeTab === tab ? '▸ ' : '')
+  return {
+    progress: `${mark('PROGRESS')}1: Progress`,
+    tokens: `${mark('TOKENS')}2: Tokens${state.phase === 'IDLE' || total <= 0 ? '' : ` · ${formatTokens(total)}`}`,
+  }
+}
+
+/** The idle screen's lines above and below the tab row. */
+export function paneIdleLines(state: SwarmUiState): { head: PaneLine[]; body: PaneLine[] } {
+  const head: PaneLine[] = [
+    { key: 'title', text: 'cswarm · READY', tone: 'claude', bold: true },
+    { key: 'sub', text: 'No swarm running. /swarm <goal> starts one.', dim: true },
+  ]
+  const body: PaneLine[] =
+    state.activeTab === 'TOKENS'
+      ? [
+          { key: 'what', text: 'Token ledger: empty until a swarm runs.', bold: true },
+          { key: 'warm', text: 'Warm Reuse % = hit / (hit + in)', dim: true },
+          { key: 'net', text: 'Net Cache % = hit / (in + hit + wr)', dim: true },
+        ]
+      : [
+          { key: 'what', text: 'Progress: waiting for a mission.', bold: true },
+          { key: 'caps', text: 'Context caps per agent (soft / hard):', dim: true },
+          { key: 'caps-1', text: '  Haiku 80k/95k · Sonnet 120k/150k · Opus 120k/150k' },
+          { key: 'caps-2', text: '  Scout 40k hard · at most 3 workers per wave' },
+          { key: 'quick', text: 'Quick start: /swarm <goal>, then /approve', dim: true },
+        ]
+  return { head, body: body.map(line => ({ ...line, text: fitLine(line.text) })) }
+}
+
+/** The running header: mission · badge, branch + tasks, a progress bar, and any blocker. */
+export function paneHeaderLines(state: SwarmUiState): PaneLine[] {
+  const { completedTasks, totalTasks, percent } = state.overallProgress
+  const branch = state.stagingBranch ?? (state.missionId !== null ? `swarm/${state.missionId}` : 'no branch yet')
+  const lines: PaneLine[] = [
+    { key: 'title', text: fitLine(`${state.missionId ?? 'mission'} · ${phaseBadge(state)}`), tone: badgeTone(state), bold: true },
+    { key: 'branch', text: fitLine(`${branch} · ${completedTasks}/${totalTasks} tasks (${percent}%)`), dim: true },
+    { key: 'bar', text: `${unicodeBar(percent / 100, PANE_TEXT_WIDTH - 5)} ${String(percent).padStart(3)}%`, tone: state.phase === 'DONE' ? 'success' : 'claude' },
+  ]
+  const blocked = state.phase === 'BLOCKED' || state.phase === 'ABORTED' || state.phase === 'NEEDS_USER' || state.phase === 'ORPHAN_RECOVERY'
+  const why = state.attention ?? state.blocker?.reason ?? null
+  if (why !== null) {
+    const tone: PaneTone = state.phase === 'BLOCKED' || state.phase === 'ABORTED' ? 'error' : 'warning'
+    wrapLine(why, PANE_TEXT_WIDTH, 6).forEach((text, index) => lines.push({ key: `why-${index}`, text, tone }))
+  }
+  if (blocked && state.phase !== 'NEEDS_USER') {
+    const where = state.blocker?.partialDiffPath ?? null
+    if (where !== null) lines.push({ key: 'diff', text: fitLine(`Partial diff: ${where}`), dim: true })
+    lines.push({ key: 'hint', text: fitLine('Next: /swarm-reset archives the run (branch + diffs kept).'), dim: true })
+  }
+  const pending = state.pendingApproval
+  if (pending !== null) {
+    const text =
+      pending.status === 'PENDING_APPROVAL'
+        ? `Awaiting /approve of ${pending.missionId} (or reply to modify)`
+        : pending.status === 'APPROVED'
+          ? `${pending.missionId} approved: launching`
+          : 'Proposal is stale after your edit: re-propose first'
+    lines.push({ key: 'approval', text: fitLine(text), tone: pending.status === 'STALE_ON_EDIT' ? 'error' : 'warning' })
+  }
+  return lines
+}
+
+const TASK_MARKS: Readonly<Record<TaskProgressRecord['status'], { mark: string; word: string; tone?: PaneTone; dim?: true }>> = {
+  QUEUED: { mark: '○', word: 'queued', dim: true },
+  ACTIVE: { mark: '●', word: 'coding', tone: 'claude' },
+  VERIFYING: { mark: '●', word: 'verifying', tone: 'claude' },
+  FIXING: { mark: '●', word: 'fixing', tone: 'claude' },
+  DONE: { mark: '✓', word: 'done', tone: 'success' },
+  NEED_CONTEXT: { mark: '?', word: 'needs context', tone: 'warning' },
+  SOFT_CAPPED: { mark: '?', word: 'soft cap', tone: 'warning' },
+  HARD_CAPPED: { mark: '✗', word: 'hard cap', tone: 'error' },
+  FAILED: { mark: '✗', word: 'failed', tone: 'error' },
+  ABORTED: { mark: '✗', word: 'aborted', tone: 'error' },
+}
+
+/** Two lines per live agent: who and what [tier · turn], then a context bar and the current action. */
+export function paneAgentCardLines(state: SwarmUiState, agent: SwarmActiveAgent): PaneLine[] {
+  const id = agent.taskId ?? displayAgentId(agent.agentRunId, state.agentLedger)
+  const title = cleanAgentTitle(agent.title)
+  const suffix = ` [${TIER_NAMES[agent.tier]} · T${agent.turn}${agent.maxTurns !== null ? `/${agent.maxTurns}` : ''}]`
+  const head = `${fitLine(`● ${id} · ${title}`, PANE_TEXT_WIDTH - suffix.length)}${suffix}`
+  const gauge = agent.gauge
+  const used = `${formatTokensK(gauge.stepContextTokens)}/${formatCap(gauge.softCap)}`
+  const action = agent.currentAction ?? (agent.role === 'orchestrator' ? 'planning waves & budgets' : 'working')
+  const tone: PaneTone | undefined = gauge.zone === 'HEALTHY' ? undefined : gauge.color
+  return [
+    { key: `agent-${agent.agentRunId}`, text: head, tone: 'claude' },
+    { key: `agent-${agent.agentRunId}-bar`, text: fitLine(`  ${unicodeBar(gauge.softCap > 0 ? gauge.stepContextTokens / gauge.softCap : 0, 12)} ${used} · ${action}`), ...(tone === undefined ? { dim: true } : { tone }) },
+  ]
+}
+
+/** Tab 1: live agents, then the wave checklist with each wave's tasks, then the anchor footer. */
+export function paneProgressLines(state: SwarmUiState): PaneLine[] {
+  const lines: PaneLine[] = []
+  const agents = state.activeAgents
+  if (agents.length > 0 || state.phase === 'STARTING' || state.phase === 'WAVE_ROLLOVER') {
+    lines.push({ key: 'active', text: 'Active', bold: true })
+    if (agents.length === 0) lines.push({ key: 'active-none', text: fitLine('● Opus orchestrator · planning waves & budgets…'), tone: 'claude' })
+    for (const agent of agents) lines.push(...paneAgentCardLines(state, agent))
+  }
+  if (state.waves.length > 0) {
+    lines.push({ key: 'waves', text: 'Waves', bold: true })
+    for (const wave of state.waves) {
+      const tasks = state.tasksByWave[String(wave.waveNumber)] ?? []
+      const done = tasks.filter(task => task.status === 'DONE').length
+      const isCurrent = wave.waveNumber === state.currentWave
+      const mark = wave.phase === 'MERGED' ? '✓' : wave.phase === 'BLOCKED' ? '✗' : isCurrent && state.phase !== 'DONE' ? '●' : '○'
+      const tone: PaneTone | undefined = wave.phase === 'MERGED' ? 'success' : wave.phase === 'BLOCKED' ? 'error' : isCurrent ? 'claude' : undefined
+      const open = state.expandedWaves.includes(wave.waveNumber)
+      lines.push({
+        key: `wave-toggle-${wave.waveNumber}`,
+        text: fitLine(`${mark} Wave ${wave.waveNumber} · ${wavePhaseLabel(wave.phase)} · ${done}/${tasks.length}${open || tasks.length === 0 ? '' : ' ▸'}`),
+        ...(tone === undefined ? { dim: true } : { tone }),
+        bold: isCurrent,
+        waveToggle: wave.waveNumber,
+      })
+      if (!open) continue
+      for (const task of tasks) {
+        const look = TASK_MARKS[task.status]
+        const suffix = ` · ${look.word}`
+        lines.push({
+          key: `task-${task.task_id}`,
+          text: `${fitLine(`  ${look.mark} ${task.task_id} · ${task.title}`, PANE_TEXT_WIDTH - suffix.length)}${suffix}`,
+          ...(look.tone === undefined ? {} : { tone: look.tone }),
+          ...(look.dim === true ? { dim: true } : {}),
+        })
+      }
+    }
+  }
+  return lines
+}
+
+/** The anchor tally above the footer buttons. */
+export function paneFooterLines(state: SwarmUiState): PaneLine[] {
+  const { oc, inv, pr } = state.anchorProgress
+  const lines: PaneLine[] = [
+    { key: 'anchors', text: fitLine(`OC ${oc.done}/${oc.total} · INV ${inv.done}/${inv.total} · PR ${pr.done}/${pr.total} · review ${state.reviewCycle.current}/${state.reviewCycle.max}`), dim: true },
+  ]
+  if (state.confirmingAbort) lines.push({ key: 'confirm', text: fitLine('Press Confirm abort within 4 s to stop every agent.'), tone: 'error' })
+  return lines
+}
+
+/** Tab 2: the run summary, two-line per-agent cards, and tier subtotals; every line <= 64 cols. */
+export function paneTokenLines(state: SwarmUiState): PaneLine[] {
+  const summary = computeRunTokenSummary(state.agentLedger, state.deterministicSteps)
+  const pct = (ratio: number) => formatPercent(ratio * 100)
+  const lines: PaneLine[] = [
+    {
+      key: 'sum-1',
+      text: fitLine(`Total ${formatTokensK(summary.grandTotal)} · Warm ${pct(summary.warmReuseRatio)} · Net ${pct(summary.netCacheRatio)} · ${summary.capBreaches} cap hit${summary.capBreaches === 1 ? '' : 's'}`),
+      bold: true,
+      ...(summary.capBreaches > 0 ? { tone: 'warning' as const } : {}),
+    },
+    {
+      key: 'sum-2',
+      text: fitLine(`In ${formatTokensK(summary.freshInput)} · Hit ${formatTokensK(summary.cacheRead)} · Wr ${formatTokensK(summary.cacheWrite)} · Out ${formatTokensK(summary.output)} · 0-tok steps: ${summary.deterministicSteps}`),
+      dim: true,
+    },
+  ]
+  lines.push({ key: 'agents', text: 'Per agent', bold: true })
+  if (state.agentLedger.length === 0) {
+    lines.push({ key: 'agents-none', text: 'No agent has run yet.', dim: true })
+  } else {
+    const row = (agent: string, tier: string, turns: string, peak: string, total: string, warm: string) =>
+      `${clip(agent, 12).padEnd(12)} ${clip(tier, 7).padEnd(7)} ${clip(turns, 5).padStart(5)} ${clip(peak, 13).padStart(13)} ${clip(total, 8).padStart(8)} ${clip(warm, 6).padStart(6)}`
+    lines.push({ key: 'agents-head', text: row('Agent', 'Tier', 'Trn', 'Peak/Cap', 'Total', 'Warm'), dim: true })
+    for (const entry of state.agentLedger) {
+      const warm = warmReuseRatioOf({ freshInput: entry.fresh_input_tokens, cacheRead: entry.cache_read_input_tokens })
+      const id = displayAgentId(entry.agent_run_id, state.agentLedger)
+      lines.push({
+        key: `ledger-${entry.agent_run_id}`,
+        text: row(id, TIER_NAMES[entry.tier], turnsOfEntry(entry), peakOfEntry(entry), formatTokensK(entry.total_tokens), formatPercent(warm * 100)),
+        ...(entry.cap_status === 'OK' ? {} : { tone: entry.cap_status === 'HARD_CAPPED' ? ('error' as const) : ('warning' as const) }),
+      })
+      const subject = entry.task_id !== undefined ? `${entry.task_id} ${cleanAgentTitle(entry.task_title)}` : cleanAgentTitle(entry.task_title)
+      lines.push({
+        key: `ledger-${entry.agent_run_id}-detail`,
+        text: fitLine(`  in ${formatTokensK(entry.fresh_input_tokens)} · hit ${formatTokensK(entry.cache_read_input_tokens)} · wr ${formatTokensK(entry.cache_creation_input_tokens)} · out ${formatTokensK(entry.output_tokens)} · ${subject}`),
+        dim: true,
+      })
+    }
+  }
+  lines.push({ key: 'tiers', text: 'Tiers', bold: true })
+  const tiers: [string, TierSubtotal][] = [
+    ['Opus', summary.byTier.opus],
+    ['Sonnet', summary.byTier.sonnet],
+    ['Haiku', summary.byTier.haiku],
+  ]
+  for (const [name, tier] of tiers) {
+    lines.push({
+      key: `tier-${name}`,
+      text: fitLine(`${name.padEnd(7)}${unicodeBar(tier.sharePercent / 100, 20)} ${formatPercent(tier.sharePercent).padStart(6)} · ${tier.agents} agent${tier.agents === 1 ? '' : 's'} · ${formatTokensK(tier.total)}`),
+      ...(tier.agents === 0 ? { dim: true } : { tone: 'claude' as const }),
+    })
+  }
+  const sources = { RECONCILED_MODEL_USAGE: 0, LIVE_STREAM_ESTIMATE: 0, PARTIAL_ON_ABORT: 0 }
+  for (const entry of state.agentLedger) sources[entry.accounting_source] += 1
+  lines.push({ key: 'accounting', text: fitLine(`${sources.RECONCILED_MODEL_USAGE} reconciled · ${sources.LIVE_STREAM_ESTIMATE} live · ${sources.PARTIAL_ON_ABORT} partial on abort`), dim: true })
+  return lines
 }
 
 const WAKING_EVENTS: readonly SwarmEventType[] = ['BLOCKED', 'NEEDS_USER', 'DONE']
@@ -1175,7 +1570,7 @@ export function shouldWakeMainChat(event: Pick<SwarmEvent, 'type'>): boolean {
 // Texts the Mod shell shows or hands Main Chat (all deterministic, no model)
 
 /** The status line while the read-only scout runs. */
-export const SCOUTING_STATUS = 'cswarm · scouting repo (Haiku 5.5 · <=40k cap)'
+export const SCOUTING_STATUS = 'scouting repo (Haiku 5.5 · <=40k cap)'
 
 export type ProposalFacts = {
   mission_hash: string
@@ -1296,7 +1691,7 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
     '',
     formatTokenLedgerReport(state),
     '',
-    'Report this to the user concisely. Do not call dispatch_swarm again unless the user approves a new proposal.',
+    'Report this to the user concisely. Never call dispatch_swarm again without a new approval.',
   )
   return lines.join('\n')
 }
@@ -1319,6 +1714,17 @@ export function formatRoutingHint(state: SwarmUiState): string {
     hint = 'cswarm: triage with the intent-triage skill. Repo facts: mcp__cswarm-mod__scout_repo. Changes: propose_mission, wait for approval, then dispatch_swarm.'
   }
   return estimateTokens(hint) < ROUTING_HINT_MAX_TOKENS ? hint : hint.slice(0, ROUTING_HINT_MAX_TOKENS * 3)
+}
+
+/**
+ * The one line /approve logs when the plan is ready, with no newline in it:
+ * `plan ready: 2 waves, 4 tasks on swarm/todo-cli (.swarm/execution-plan.md)`.
+ */
+export function formatPlanReadyLine(plan: NonNullable<ProgressEvent['plan']>, missionId: string | null): string {
+  const tasks = plan.waves.reduce((count, wave) => count + wave.task_ids.length, 0)
+  const branch = plan.staging_branch.trim() !== '' ? plan.staging_branch : `swarm/${missionId ?? 'mission'}`
+  const line = `plan ready: ${plan.total_waves} wave${plan.total_waves === 1 ? '' : 's'}, ${tasks} task${tasks === 1 ? '' : 's'} on ${branch} (.swarm/execution-plan.md)`
+  return line.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
 }
 
 /** The execution plan as the plan-ready event carries it (when `.swarm/execution-plan.md` cannot be read). */

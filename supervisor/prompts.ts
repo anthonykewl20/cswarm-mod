@@ -125,7 +125,11 @@ function built(role: AgentRole, userMessage: string): BuiltPrompt {
 // ---------------------------------------------------------------------------------------------
 // Static mission context
 
-export type MissionContext = Pick<MissionPacket, 'mission_id' | 'goal' | 'scope' | 'non_goals' | 'constraints' | 'acceptance'> & { merge_cmd?: string }
+export type MissionContext = Pick<MissionPacket, 'mission_id' | 'goal' | 'scope' | 'non_goals' | 'constraints' | 'acceptance'> & {
+  merge_cmd?: string
+  /** The verbatim outcome anchor: in every worker's shared header, after the mission. */
+  outcome_anchor?: Pick<OutcomeAnchor, 'final_outcome_summary' | 'must_be_true' | 'must_not_break'>
+}
 
 /** Bounded so the unmeasured mission header never eats into a worker's dynamic reserve. */
 export { MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS } from './tier-prompts'
@@ -134,8 +138,14 @@ function bullets(items: readonly string[]): string {
   return items.length === 0 ? '- none' : items.map(item => `- ${item.replace(/\s+/g, ' ').trim()}`).join('\n')
 }
 
-/** Identical for every worker of the mission: goal, constraints, non-goals, scope. */
+/**
+ * Identical for every worker of the mission, and the first bytes of its user message: goal,
+ * constraints, non-goals, scope, then the OUTCOME_ANCHOR (summary, OC-*, INV-*). Same-tier workers
+ * of every wave therefore share system + tools + this block as one prompt-cache prefix; the task
+ * and its file slices follow. Bounded by MISSION_CONTEXT_MAX_CHARS (measure-task's worst case).
+ */
 export function workerMissionHeader(mission: MissionContext): string {
+  const anchor = mission.outcome_anchor
   const body = [
     `GOAL: ${mission.goal.replace(/\s+/g, ' ').trim()}`,
     'CONSTRAINTS:',
@@ -143,6 +153,12 @@ export function workerMissionHeader(mission: MissionContext): string {
     'NON_GOALS:',
     bullets(mission.non_goals),
     `SCOPE: ${mission.scope.join(', ')}`,
+    ...(anchor === undefined
+      ? []
+      : [
+          `OUTCOME_ANCHOR: ${anchor.final_outcome_summary.replace(/\s+/g, ' ').trim()}`,
+          bullets([...anchor.must_be_true.map(item => `${item.id}: ${item.assertion}`), ...anchor.must_not_break.map(item => `${item.id}: ${item.invariant}`)]),
+        ]),
   ].join('\n')
   return `<cswarm-mission id="${mission.mission_id}">\n${truncateDeterministic(body, MISSION_CONTEXT_MAX_CHARS)}\n</cswarm-mission>\n`
 }

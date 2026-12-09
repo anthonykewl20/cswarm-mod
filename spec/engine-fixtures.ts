@@ -210,11 +210,13 @@ export class ScriptedTransport implements AgentTransport {
 
 export type Run = { result: EngineResult; events: SwarmEvent[]; board: BoardState }
 
-export function engineFor(repo: TempRepo, transport: AgentTransport, events: SwarmEvent[], extra: { cacheStaggerMs?: number } = {}): SwarmEngine {
+export type EngineExtra = { cacheStaggerMs?: number; cacheWarmupTimeoutMs?: number }
+
+export function engineFor(repo: TempRepo, transport: AgentTransport, events: SwarmEvent[], extra: EngineExtra = {}): SwarmEngine {
   return new SwarmEngine({
     repoRoot: repo.root,
     transport,
-    cacheStaggerMs: extra.cacheStaggerMs ?? 0,
+    cacheWarmupTimeoutMs: extra.cacheWarmupTimeoutMs ?? extra.cacheStaggerMs ?? 0,
     measure: { offlineFallback: true },
     onEvent: event => {
       const check = validateSwarmEvent(event)
@@ -224,7 +226,7 @@ export function engineFor(repo: TempRepo, transport: AgentTransport, events: Swa
   })
 }
 
-export async function runMission(repo: TempRepo, mission: MissionPacket, transport: AgentTransport, extra: { cacheStaggerMs?: number } = {}): Promise<Run> {
+export async function runMission(repo: TempRepo, mission: MissionPacket, transport: AgentTransport, extra: EngineExtra = {}): Promise<Run> {
   const events: SwarmEvent[] = []
   const result = await engineFor(repo, transport, events, extra).runMission(mission)
   return { result, events, board: readBoard(repo.root) }

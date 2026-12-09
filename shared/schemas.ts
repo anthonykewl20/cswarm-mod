@@ -972,7 +972,20 @@ export const LEDGER_TOKEN_FIELDS = [
   'output_tokens',
 ] as const satisfies readonly (keyof LedgerTokenCounts)[]
 
-const CURRENT_ACTION_MAX_CHARS = 120
+/** The most characters a task's `current_action` may hold on the board and in PROGRESS events. */
+export const CURRENT_ACTION_MAX_CHARS = 120
+
+/**
+ * A `current_action` that always validates: control characters and newlines become spaces,
+ * runs of whitespace collapse, and anything past CURRENT_ACTION_MAX_CHARS is cut with `…`.
+ * Pure and deterministic, so a 500-char `node -e` verify_cmd can never fail a board write.
+ */
+export function clampCurrentAction(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  const flat = String(text).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim()
+  if (flat.length <= CURRENT_ACTION_MAX_CHARS) return flat
+  return `${flat.slice(0, CURRENT_ACTION_MAX_CHARS - 1).trimEnd()}…`
+}
 const MODEL_ID = /^claude-[a-z0-9-]+$/
 
 /** The tiers each role may run at. */

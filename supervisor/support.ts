@@ -10,16 +10,35 @@ import { canonicalJson } from '../shared/canonical'
 import { validateBudgetPolicy } from '../shared/schemas'
 import type { BudgetPolicy } from '../shared/schemas'
 
-/** A fail-closed refusal with a stable machine-readable code. */
+/** How many field errors a message carries inline (the rest are counted). */
+const DETAIL_LINES_IN_MESSAGE = 3
+
+/** `a: x; b: y (+2 more)` from a validator's error list; '' when there is none. */
+export function formatErrorDetails(details: unknown): string {
+  const list = Array.isArray(details) ? details.filter(item => item !== undefined && item !== null).map(item => String(item).replace(/\s+/g, ' ').trim()).filter(item => item !== '') : []
+  if (list.length === 0) return ''
+  const shown = list.slice(0, DETAIL_LINES_IN_MESSAGE).join('; ')
+  return list.length > DETAIL_LINES_IN_MESSAGE ? `${shown} (+${list.length - DETAIL_LINES_IN_MESSAGE} more)` : shown
+}
+
+/**
+ * A fail-closed refusal with a stable machine-readable code. When `details` is a non-empty list
+ * of validator errors, the message carries them (`refusing to write an invalid board:
+ * $.tasks["T1"].current_action: ...`), so no catch block that keeps only the message loses why.
+ */
 export class CswarmError extends Error {
   readonly code: string
   readonly details: unknown
+  /** The message without the appended details. */
+  readonly headline: string
 
   constructor(code: string, message: string, details?: unknown) {
-    super(message)
+    const detail = formatErrorDetails(details)
+    super(detail === '' || message.includes(detail) ? message : `${message}: ${detail}`)
     this.name = 'CswarmError'
     this.code = code
     this.details = details
+    this.headline = message
   }
 }
 
@@ -78,8 +97,25 @@ export function readJsonFile(path: string, code: string, what: string): unknown 
   }
 }
 
+/** An error's message; validator details an error carries are appended when its message lacks them. */
 export function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  if (!(error instanceof Error)) return String(error)
+  const detail = formatErrorDetails((error as { details?: unknown }).details)
+  if (detail === '' || error.message.includes(detail)) return error.message
+  return `${error.message}: ${detail}`
+}
+
+/** Subscription / API throttling in an SDK error or result text (429, rate_limit, 5-hour limit, overloaded). */
+const RATE_LIMIT_PATTERN = /rate[ _-]?limit|usage limit|\b\d+-hour limit\b|\b429\b|overloaded|too many requests/i
+
+export function isRateLimitText(text: string | undefined | null): boolean {
+  return typeof text === 'string' && RATE_LIMIT_PATTERN.test(text)
+}
+
+/** The BLOCKED reason a throttled agent run ends with: actionable, the cause kept, one line. */
+export function rateLimitReason(runId: string, detail: string | undefined): string {
+  const cause = (detail ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+  return `RATE_LIMITED: ${runId} hit a model rate/usage limit${cause === '' ? '' : ` (${cause})`}; partial diffs are kept in .swarm/logs. Wait for the limit to reset, then /swarm-reset and approve the mission again`
 }
 
 export function errnoOf(error: unknown): string | undefined {

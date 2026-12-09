@@ -7,7 +7,7 @@
 // PreToolUse hook allows only the `mcp__cswarm-tools__*` tools registered for the role. The prompt
 // is a stream, so a soft cap can push exactly one wrap-up message; a hard cap aborts on the spot.
 import { spawnSync } from 'node:child_process'
-import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, sep } from 'node:path'
 
 import type { HookCallback, McpServerConfig, Options, SDKUserMessage, SdkMcpToolDefinition, query as sdkQuery } from '@anthropic-ai/claude-agent-sdk'
@@ -15,7 +15,7 @@ import { z } from 'zod'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { deriveCapStatus } from '../shared/context-zone'
-import { TASK_TITLE_MAX_CHARS, ledgerCountsFromModelUsage, sumTokenCounts, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
+import { TASK_TITLE_MAX_CHARS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket } from '../shared/schemas'
 import {
   CircuitBreaker,
@@ -48,7 +48,34 @@ export const GREP_MAX_PATTERN_CHARS = 200
 export const LIST_MAX_FILES = 200
 const GREP_MAX_FILE_BYTES = 1024 * 1024
 const GREP_MAX_SCANNED_BYTES = 32 * 1024 * 1024
-const CURRENT_ACTION_MAX_CHARS = 120
+
+/**
+ * The one working directory every orchestrator, worker and reviewer CLI child runs in:
+ * `<repo>/.swarm/cache/agent-cwd` (0700, empty). Their only tools are the in-process
+ * `mcp__cswarm-tools__*` handlers, which resolve paths against the request's own `cwd` (a worker
+ * worktree or `_staging`) in Node, so the CLI's cwd is never read. One shared directory keeps the
+ * CLI's working-directory and git context identical across agents, so same-tier siblings and
+ * later waves share one prompt-cache prefix. GIT_CEILING_DIRECTORIES stops git above it.
+ */
+export function agentCwdOf(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'cache', 'agent-cwd')
+}
+
+export function ensureAgentCwd(repoRoot: string): string {
+  const dir = agentCwdOf(repoRoot)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    chmodSync(dir, 0o700)
+  } catch {
+    // Best effort: a filesystem without modes still works.
+  }
+  return dir
+}
+
+/** The child env: sanitized, quiet, and git-free in the shared agent cwd. */
+export function buildAgentChildEnv(repoRoot: string, baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return { ...buildSanitizedWorkerEnv(baseEnv), GIT_CEILING_DIRECTORIES: join(repoRoot, '.swarm', 'cache') }
+}
 
 export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'measure_task' | 'plan_waves' | 'read_staging_slice'
 
@@ -429,7 +456,7 @@ function text(body: string, isError = false): CallToolResult {
 }
 
 function progress(session: Session, patch: ProgressPatch): void {
-  if (patch.current_action !== undefined) patch.current_action = truncateDeterministic(patch.current_action, CURRENT_ACTION_MAX_CHARS)
+  if (patch.current_action !== undefined) patch.current_action = clampCurrentAction(patch.current_action)
   try {
     session.request.onProgress?.(patch)
   } catch {
@@ -760,8 +787,9 @@ export class SdkAgentTransport implements AgentTransport {
       strictMcpConfig: true,
       persistSession: false,
       includePartialMessages: true,
-      cwd: request.cwd,
-      env: buildSanitizedWorkerEnv(),
+      // Never the worktree: see agentCwdOf. Tools still resolve against request.cwd.
+      cwd: ensureAgentCwd(request.repoRoot),
+      env: buildAgentChildEnv(request.repoRoot),
       abortController,
       tools: [],
       allowedTools: registered.map(name => CSWARM_TOOL_NAME_PREFIX + name),

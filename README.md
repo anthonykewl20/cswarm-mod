@@ -68,12 +68,30 @@ node scripts/e2e-smoke.mjs --live-smoke               # MANUAL, billed: 1 real H
 
 `--live-smoke` is never run by `npm run check`.
 
-## Load it in Claude Code
+## Install
+
+From a marketplace that lists it (Claude Code 2.1.275 or later):
+
+```
+/plugin install cswarm-mod --marketplace <owner>/<repo>
+```
+
+From a local checkout:
 
 ```bash
-npm run build
+npm install && npm run build
 claude --plugin-dir "$(pwd)"
 ```
+
+## Prompt caching
+
+Every orchestrator, worker and reviewer CLI child runs in one shared, git-free directory
+(`.swarm/cache/agent-cwd`, mode 0700) with a static per-tier system prompt, so the CLI's
+working-directory and git context is identical across agents. Worker messages open with the
+mission and its outcome anchor before the task and its file slices. Within a wave, the first worker
+of each tier starts at once and its same-tier siblings start as soon as its turn-1 usage arrives
+(its prompt prefix is cached by then), when it ends, or after 12 s. The token ledger shows two
+cache figures: **Warm Reuse** (`hit / (hit + in)`) and **Net Cache** (`hit / (in + hit + wr)`).
 
 ## Slash commands
 

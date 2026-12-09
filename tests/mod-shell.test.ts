@@ -207,9 +207,10 @@ describe('session start', () => {
   test('an orphaned board hydrates ORPHAN_RECOVERY with its ledger and a status line', async ($, on) => {
     const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: true, supervisorAlive: false, board: ORPHAN_BOARD } } }, { isPlaced: false })
     await start($)
-    expect(h.statuses[h.statuses.length - 1]).toBe('cswarm · found an orphaned run · /swarm-status')
+    expect(h.statuses[h.statuses.length - 1]).toBe('found an orphaned run · /swarm-status')
     const ui = await $.ui.mount(PANE)
-    expect(await ui.find({ text: /ORPHAN_RECOVERY/ })).toBeDefined()
+    expect(await ui.find({ text: /^csv-export · ORPHANED$/ })).toBeDefined()
+    expect(await ui.find({ text: /\/swarm-abort cleans up/ })).toBeDefined()
     // The ledger the dead run left is all there, its live row included.
     const tokens = (await slash($, 'swarm-tokens')).text ?? ''
     expect(tokens).toContain('orch-w1')
@@ -251,7 +252,18 @@ describe('Main Chat lockdown', () => {
     for (const skill of ['approve', '/approve', 'cswarm-mod:approve', 'swarm', 'swarm-abort', 'swarm-reset', 'cswarm-mod:swarm-reset']) {
       expect((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').toContain("user's to run")
     }
-    expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'a1' } as never)).deny ?? '').toContain('subagents')
+    expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'a1' } as never)).deny ?? '').toContain('Blocked by cswarm-mod')
+  })
+
+  test('every lockdown deny reason fits 95 columns, so the transcript never cuts it mid-tool-name', async ($, on) => {
+    harness(on)
+    await start($)
+    for (const tool of ['Read', 'Edit', 'Bash', 'Agent', 'mcp__other__thing_with_a_very_long_name_indeed']) {
+      const deny = (await $.tool.call({ tool, file_path: '/repo/a.ts' } as never)).deny ?? ''
+      expect(deny).toBe('Blocked by cswarm-mod: use scout_repo for repo facts, or propose_mission -> /approve.')
+      expect(deny.length).toBeLessThanOrEqual(95)
+    }
+    for (const skill of ['approve', 'cswarm-mod:swarm-reset']) expect(((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').length).toBeLessThanOrEqual(95)
   })
 })
 
@@ -264,7 +276,7 @@ describe('approval state machine', () => {
     expect(okText(brief)).toContain('Mission & Outcome Brief')
     expect(okText(brief)).toContain('STOP here')
     expect(h.stdins.some(stdin => stdin?.includes(MISSION_ID) === true)).toBe(true)
-    expect(h.statuses[h.statuses.length - 1]).toBe(`cswarm · awaiting /approve [${MISSION_ID}] · reply to modify`)
+    expect(h.statuses[h.statuses.length - 1]).toBe(`awaiting /approve [${MISSION_ID}] · reply to modify`)
 
     // Self-approval: the turn that proposed cannot dispatch.
     expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('NOT_APPROVED')
@@ -319,9 +331,25 @@ describe('approval state machine', () => {
     expect(approved).toEqual({ text: expect.stringContaining('approved and launched csv-export'), isTextDisplayOnly: true })
     expect(h.opened).toHaveLength(1)
     await h.feed(planEvent)
-    expect(h.logs.join('\n')).toContain('T1 Build the T1 part of CSV export')
+    // One clean line: $.ui.log draws a newline as U+FFFD and cuts past 2,000 characters.
+    expect(h.logs).toEqual(['plan ready: 1 wave, 1 task on cswarm/csv-export (.swarm/execution-plan.md)'])
+    expect(h.logs.every(line => !/[\n\r\uFFFD]/.test(line))).toBe(true)
     // No model turn was started by any of it.
     expect(h.prompts.map(prompt => prompt.text)).toEqual(['add csv export'])
+  })
+
+  test('/approve always opens the pane on Progress, even after the Tokens tab was last shown', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    expect((await slash($, 'swarm-tokens')).text).toContain('Token Ledger')
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    const ui = await $.ui.mount(PANE)
+    expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.text).toBe('▸ 1: Progress')
+    expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.text).not.toContain('▸')
+    expect(await ui.find({ text: /^csv-export · W1\/1 · CODING$/ })).toBeDefined()
   })
 
   test('/swarm fast-tracks a proposal made in the goal turn only', async ($, on) => {
@@ -458,13 +486,25 @@ describe('event pump and wake-ups', () => {
     const h = await launched($, on)
     await h.feed(progressEvent, usageEvent, rolloverEvent)
     expect(h.prompts).toHaveLength(1)
-    expect(h.statuses.some(line => line?.startsWith('cswarm · ') === true && line.includes('tok')) ).toBe(true)
+    expect(h.statuses.some(line => line?.startsWith('0% (0/1 tasks)') === true && line.includes('tok'))).toBe(true)
+    expect(h.statuses.some(line => line?.startsWith('cswarm') === true)).toBe(false)
     await h.feed(doneEvent, doneEvent, { exit: { code: 0, signal: null } })
     expect(h.prompts).toHaveLength(2)
     const wake = h.prompts[1]?.text ?? ''
     expect(wake).toMatch(/^\[cswarm wake-up [a-z0-9]+\]/)
     expect(wake).toContain('Outcome & Proof Audit Matrix')
     expect(wake).toContain('cswarm token ledger')
+  })
+
+  test('the DONE wake-up ledger fits a split Main Chat: no line over 98 columns', async ($, on) => {
+    const h = await launched($, on)
+    const long = { ...usageEvent, agent_run_id: 'w1-fix-w1-c1-1', task_title: 'A very long fix task title that would have wrapped the old table' }
+    await h.feed(progressEvent, usageEvent, long, doneEvent)
+    const wake = h.prompts[1]?.text ?? ''
+    const ledger = wake.slice(wake.indexOf('## cswarm token ledger'))
+    expect(ledger).toContain('| Agent')
+    expect(ledger).toContain('w1-fix-w1-c1-1')
+    for (const line of ledger.split('\n')) expect(line.length).toBeLessThanOrEqual(98)
   })
 
   test('the rollover toast shows on the bar while the pane is closed', async ($, on) => {
@@ -521,7 +561,7 @@ describe('zero-token commands and pane controls', () => {
     expect(h.signals).toEqual(['SIGTERM:group'])
     expect(cliOf(h.runs)).toContain('abort')
     await h.feed({ ...blockedEvent, reason: 'ABORTED: by request', code: 'ABORTED', board_status: 'ABORTED' }, { exit: { code: null, signal: 'SIGTERM' } })
-    expect(h.statuses[h.statuses.length - 1]).toContain('cswarm · aborted')
+    expect(h.statuses[h.statuses.length - 1]).toContain('aborted · ')
     expect(h.prompts).toHaveLength(1)
     // The live row the run left is closed as partial: its streamed tokens still count.
     placement.isPlaced = false
@@ -539,9 +579,9 @@ describe('zero-token commands and pane controls', () => {
     await h.feed(planEvent, progressEvent)
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: 'abort' })
-    expect((await ui.find({ type: 'Button', key: 'abort' }))?.text).toContain('[Confirm Abort?]')
+    expect((await ui.find({ type: 'Button', key: 'abort' }))?.text).toBe('Confirm abort?')
     await h.clock.advance(4_001)
-    expect((await ui.find({ type: 'Button', key: 'abort' }))?.text).toContain('Abort Swarm')
+    expect((await ui.find({ type: 'Button', key: 'abort' }))?.text).toBe('Abort')
     expect(h.signals).toEqual([])
     await ui.press({ key: 'abort' })
     await h.clock.advance(1_000)
@@ -610,7 +650,7 @@ describe('/swarm-reset and idle disk hydration', () => {
       reset: { json: { ...resetOk.json, orphaned: true, status: 'ABORTED', partial_diffs: ['.swarm/logs/T1.partial.diff'] } },
     })
     await start($)
-    expect(h.statuses[h.statuses.length - 1]).toBe('cswarm · found an orphaned run · /swarm-status')
+    expect(h.statuses[h.statuses.length - 1]).toBe('found an orphaned run · /swarm-status')
     const reset = await slash($, 'swarm-reset')
     expect(reset.text).toContain('orphaned run ended')
     expect(reset.text).toContain('T1.partial.diff')

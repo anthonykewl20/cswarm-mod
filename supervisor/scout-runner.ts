@@ -77,7 +77,15 @@ export function buildSanitizedWorkerEnv(baseEnv: NodeJS.ProcessEnv = process.env
     if (STRIPPED_NAMES.has(key) || STRIPPED_PREFIXES.some(prefix => key.startsWith(prefix))) continue
     if (KEPT_NAMES.has(key) || KEPT_PREFIXES.some(prefix => key.startsWith(prefix))) env[key] = value
   }
-  return env
+  // Ours, set after the strip: no telemetry, update checks or auxiliary model calls (title or
+  // topic detection) that would bill uncached input on every turn.
+  return { ...env, ...QUIET_CHILD_ENV }
+}
+
+/** Set on every scout / worker child: cuts the CLI's non-essential traffic and auxiliary model calls. */
+export const QUIET_CHILD_ENV: Readonly<Record<string, string>> = {
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  DISABLE_NON_ESSENTIAL_MODEL_CALLS: '1',
 }
 
 // ---------------------------------------------------------------------------------------------

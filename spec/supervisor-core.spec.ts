@@ -925,8 +925,10 @@ describe('scout-runner and supervisor-cli', () => {
       CLAUDE_SKILL_DIR: '/skills/y',
       RANDOM_PARENT_VAR: 'leak',
     })
-    expect(Object.keys(env).sort()).toEqual(['ANTHROPIC_API_KEY', 'HOME', 'LANG', 'LC_ALL', 'LOGNAME', 'PATH', 'SSH_AUTH_SOCK', 'TMPDIR', 'USER', 'XDG_CONFIG_HOME'])
-    expect(buildSanitizedWorkerEnv({ HOME: '/h' })).toEqual({ HOME: '/h' })
+    expect(Object.keys(env).sort()).toEqual(['ANTHROPIC_API_KEY', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'DISABLE_NON_ESSENTIAL_MODEL_CALLS', 'HOME', 'LANG', 'LC_ALL', 'LOGNAME', 'PATH', 'SSH_AUTH_SOCK', 'TMPDIR', 'USER', 'XDG_CONFIG_HOME'])
+    expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe('1')
+    expect(env.DISABLE_NON_ESSENTIAL_MODEL_CALLS).toBe('1')
+    expect(buildSanitizedWorkerEnv({ HOME: '/h' })).toEqual({ HOME: '/h', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_NON_ESSENTIAL_MODEL_CALLS: '1' })
     const runner = buildRunnerEnv({ PATH: '/bin', CLAUDECODE: '1', CLAUDE_EFFORT: 'high', CLAUDE_CODE_X: 'y' })
     expect(runner).toEqual({ PATH: '/bin', CI: '1', NO_COLOR: '1', FORCE_COLOR: '0', GIT_TERMINAL_PROMPT: '0' })
   })
@@ -1003,7 +1005,7 @@ describe('scout-runner and supervisor-cli', () => {
     const env = captured.options?.env as Record<string, string>
     expect(env.CLAUDE_EFFORT).toBeUndefined()
     expect(env.CLAUDECODE).toBeUndefined()
-    expect(Object.keys(env).filter(key => key.startsWith('CLAUDE_CODE_'))).toEqual([])
+    expect(Object.keys(env).filter(key => key.startsWith('CLAUDE_CODE_') && key !== 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC')).toEqual([])
     expect(captured.prompt).toContain('Where should CSV export live?')
     expect(decisions).toMatchObject({ write: 'deny', key: 'deny', gitConfig: 'deny', outside: 'deny', climb: 'deny', ok: 'allow' })
     expect(decisions.canUseTool).toBeUndefined()
