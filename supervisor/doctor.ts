@@ -154,8 +154,8 @@ export function checkLessons(root: string): DoctorCheck {
   if (bad.length > 0) {
     const first = bad[0] as { line: number; errors: string[] }
     const lines = bad.length === 1 ? `line ${first.line}` : `lines ${bad.slice(0, 6).map(item => item.line).join(', ')}${bad.length > 6 ? ', …' : ''}`
-    const why = bad.length === 1 ? `is invalid (${first.errors[0] ?? 'invalid'})` : `are invalid (line ${first.line}: ${first.errors[0] ?? 'invalid'})`
-    problems.push(`INVALID_REPO_LESSONS: ${lines} of .swarm/lessons.jsonl ${why}; they are never injected. Fix or delete ${bad.length === 1 ? 'it' : 'them'}`)
+    const why = bad.length === 1 ? `is invalid (${first.errors[0] ?? 'invalid'}); it is never injected. Fix or delete it` : `are invalid (line ${first.line}: ${first.errors[0] ?? 'invalid'}); they are never injected. Fix or delete them`
+    problems.push(`INVALID_REPO_LESSONS: ${lines} of .swarm/lessons.jsonl ${why}`)
   }
   if (problems.length === 0) return pass('lessons', 'lessons store untracked, every line valid')
   const [detail, ...issues] = problems as [string, ...string[]]
@@ -227,8 +227,11 @@ export function formatDoctorText(report: DoctorReport): string {
   ].join('\n')
 }
 
-/** No /swarm-doctor reply line is wider than this, the host's `cswarm-mod: ` prefix included (97 hard). */
-export const DOCTOR_LINE_MAX = 95
+/**
+ * No /swarm-doctor reply line is wider than this, the host's `cswarm-mod: ` prefix included. Claude
+ * Code indents a command's reply by 5 columns (`  ⎿  `), so 88 + 5 = 93 fits a 96-column terminal.
+ */
+export const DOCTOR_LINE_MAX = 88
 /** What Claude Code draws before a command's first line. */
 const HOST_PREFIX = 'cswarm-mod: '
 

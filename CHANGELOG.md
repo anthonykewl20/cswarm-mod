@@ -4,7 +4,7 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
-Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`). `budget-policy.json` is unchanged (policy hash `9da97320…651a5b`). The Sonnet worker prefix is unchanged: its worst case is 4,650 tokens, leaving 350 spare. The Opus reviewer system prompt gains one line (3,704 → 3,871 bytes).
+Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and its live re-verification (`.eval-staging/TUI_DOCTOR_REVERIFY.md`). `budget-policy.json` is unchanged (policy hash `9da97320…651a5b`). The Sonnet worker prefix is unchanged: its worst case is 4,650 tokens, leaving 350 spare. The Opus reviewer system prompt gains one line (3,704 → 3,871 bytes).
 
 ### Fixed
 
@@ -22,15 +22,17 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`). `budg
   - Ledger table columns align, and reviewers read `rev-wN`.
 - **Doctor (FEAT-38):**
   - The `lessons` check also validates every `.swarm/lessons.jsonl` line (`INVALID_REPO_LESSONS`).
-  - WARN and FAIL list every issue: FAIL items (`✗`) come first, then WARN items (`⚠`), wrapped at 95 columns.
+  - WARN and FAIL list every issue: FAIL items (`✗`) come first, then WARN items (`⚠`). Every line is at most 88 columns, the host's `cswarm-mod: ` prefix included, so with Claude Code's 5-column `  ⎿  ` indent a 96-column terminal never re-wraps one (no orphan `JSON);` line).
+  - `INVALID_REPO_LESSONS` agrees in number: one bad line `is invalid (…); it is never injected. Fix or delete it`; two or more `are invalid (…); they are never injected. Fix or delete them`.
   - WARN and FAIL raise a bar toast; FAIL also exits 1. PASS stays one line.
 - **Pane (FEAT-09/11/43):**
   - Every open is 72x22. The frame is a fixed 20 rows: the head, branch, bar, a new wave stepper (`✓ Plan · ▸ Code · ○ Verify · ○ Review · ○ Merge`) and the tab row are pinned, the Active slot has a fixed height, and the button row comes last.
   - The header shows LAUNCHING after `/approve` and VERIFYING while the worker verifies; DONE shows `review ✓ (n cyc)`.
+  - VERIFYING is latched per wave: when the verifying worker's card retires, the header, stepper and wave row stay on VERIFYING instead of dipping to CODING for one frame before the supervisor's own VERIFYING arrives. Only a new review-fix cycle that codes again reads CODING.
   - `[ Abort ]` shows only while a supervisor runs.
   - `scout_repo` keeps READY.
   - Only the active tab is highlighted, and task titles are cut at one fixed column.
-  - An inline box says `+N more lines`.
+  - The 96x24 inline (`UNPLACED_FALLBACK`) box keeps the title, the tab row (`[ ▸ 1: Progress ] [ 2: Tokens … ]`), the `OC/INV/PR` footer and the button row; the bar, stepper and body rows fold first into `+N more lines`.
 - **Anchor tallies:** DONE, BLOCKED and NEEDS_USER carry the engine's exact `anchor_progress`, and the board records it at every merge and stop. The footer reads `INV y/y` on a real DONE even when INV rows were rerouted or repaired, when a PROGRESS event was missed, and when a fresh session hydrates the board from disk.
 - **Tab 2 ledger:** every agent row outranks the tier bars, so DONE never hides `scout-1` behind `+N more`. The Agent column is 15 wide, so `rev-w1-repair` shows in full.
 

@@ -4,7 +4,7 @@
 //   2. FEAT-12/20/35: every terminal wake-up states the staging branch's git state, with no
 //      model-targeted trailer, no duplicate DONE sentence, plain plurals and a plain proofs line;
 //   3. FEAT-38: /swarm-doctor lists every non-passing check, validates lessons.jsonl lines and
-//      wraps at 95 columns;
+//      wraps at 88 columns (v0.1.16 micro-polish; it was 95);
 //   4. FEAT-09/11/43: a fixed 72x22 pane whose top rows, tab row and button row never move.
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
@@ -375,7 +375,7 @@ describe('FEAT-38 /swarm-doctor', () => {
     expect(formatDoctorLine(report(passes(11)))).toBe('Doctor PASS · 11/11 pass · 11 ms')
   })
 
-  it('WARN lists every non-passing check and issue, each line within 95 columns after the host prefix', () => {
+  it('WARN lists every non-passing check and issue, each line within 88 columns after the host prefix', () => {
     const r = report([
       ...passes(9),
       { id: 'board_lock', status: 'WARN', detail: 'stale board.json.lock: pid 999999 is dead; the next writer breaks it' },
@@ -387,9 +387,9 @@ describe('FEAT-38 /swarm-doctor', () => {
     expect(text).toContain('⚠ board_lock: stale board.json.lock: pid 999999 is dead')
     expect(text).toContain('⚠ lessons: .swarm/lessons.jsonl is tracked by git')
     expect(text).toContain('⚠ lessons: INVALID_REPO_LESSONS: line 2')
-    expect(DOCTOR_LINE_MAX).toBe(95)
-    expect(`cswarm-mod: ${lines[0]}`.length).toBeLessThanOrEqual(95)
-    for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(95)
+    expect(DOCTOR_LINE_MAX).toBe(88)
+    expect(`cswarm-mod: ${lines[0]}`.length).toBeLessThanOrEqual(88)
+    for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(88)
   })
 
   it('FAIL marks errors apart from warnings, errors first', () => {
@@ -422,7 +422,7 @@ describe('FEAT-38 /swarm-doctor', () => {
     expect(text).toContain('board_lock')
     expect(text).toContain('tracked by git')
     expect(text).toContain('INVALID_REPO_LESSONS')
-    for (const line of text.split('\n')) expect(line.length).toBeLessThanOrEqual(95)
+    for (const line of text.split('\n')) expect(line.length).toBeLessThanOrEqual(88)
   })
 
   it('an untracked store with only valid lines passes', () => {
@@ -580,7 +580,8 @@ describe('FEAT-09/11/43 fixed 72x22 pane', () => {
   it('an inline box with fewer rows says how many lines it elided', () => {
     const ascii = paneAsciiFrame(frames().idle, 6)
     expect(ascii).toHaveLength(6)
-    expect(ascii[4]).toMatch(/^\+\d+ more lines/)
+    expect(ascii[3]).toMatch(/^\+\d+ more lines/)
+    expect(ascii[4]).toBe('Quick start: /swarm <goal>, then /approve')
     expect(ascii[5]).toBe('[ Hide (Esc) ]')
   })
 })
@@ -644,5 +645,128 @@ describe('pre-flight: INV y/y on DONE (rerouted, repaired, hydrated) and an unhi
     const tierCols = new Set(ascii.filter(line => /^(?:Agent|scout-|orch-|w1-|rev-)/.test(line)).map(line => line.search(/ (?:Tier|Haiku|Opus|Sonnet|Scout) /)))
     expect(tierCols.size).toBe(1)
     for (const line of ascii) expect(line.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// 6. Live re-verify micro-polish (.eval-staging/TUI_DOCTOR_REVERIFY.md §3.1-3.4), failing-first
+
+describe('micro-polish: a monotonic VERIFYING latch per wave', () => {
+  const header = (state: SwarmUiState) => paneAsciiFrame(state)[0]
+  const stepper = (state: SwarmUiState) => paneAsciiFrame(state)[3]
+
+  it('the worker card clearing never dips the wave back to CODING before the supervisor says VERIFYING', () => {
+    const verifying = usage(frames().coding, 'verifying: npm test')
+    expect(header(verifying)).toBe('strings-truncate · W1/1 · VERIFYING')
+    // The worker's final usage event retires its card; the supervisor's VERIFYING arrives a frame later.
+    const cleared = usage(verifying, 'done', 'DONE')
+    expect(cleared.activeAgents).toHaveLength(0)
+    expect(header(cleared)).toBe('strings-truncate · W1/1 · VERIFYING')
+    expect(stepper(cleared)).toContain('▸ Verify')
+    expect(phaseBadge(cleared)).toBe('W1/1 · VERIFYING')
+    // A repeated CODING snapshot inside the same cycle does not undo the latch either.
+    const resent = progress(cleared, 'CODING', task('T-01', 'ACTIVE', 'done'))
+    expect(header(resent)).toBe('strings-truncate · W1/1 · VERIFYING')
+    expect(header(progress(resent, 'VERIFYING'))).toBe('strings-truncate · W1/1 · VERIFYING')
+  })
+
+  it('only a new review-fix cycle that starts coding again reads CODING', () => {
+    const latched = usage(usage(frames().coding, 'verifying: npm test'), 'done', 'DONE')
+    const fixing = progress(progress(progress(latched, 'VERIFYING'), 'REVIEWING'), 'FIXING')
+    expect(header(fixing)).toBe('strings-truncate · W1/1 · FIXING')
+    const recoding = usage(progress(fixing, 'CODING', task('T-01', 'ACTIVE', 'editing src/strings.js')), 'editing src/strings.js')
+    expect(header(recoding)).toBe('strings-truncate · W1/1 · CODING')
+    expect(stepper(recoding)).toContain('▸ Code')
+  })
+
+  it('a wave that never verified still reads CODING', () => {
+    expect(header(frames().coding)).toBe('strings-truncate · W1/1 · CODING')
+    expect(header(usage(frames().coding, 'done', 'DONE'))).toBe('strings-truncate · W1/1 · CODING')
+  })
+})
+
+describe('micro-polish: /swarm-doctor fits a 96-column terminal', () => {
+  /** The live re-verify's 3-issue WARN, issue texts from the real checks. */
+  const live = (): DoctorReport => {
+    const repo = tempRepo()
+    writeFileSync(join(repo.root, 'package.json'), '{}\n')
+    repo.write('.swarm/lessons.jsonl', '{"bad json\n')
+    execFileSync('git', ['-C', repo.root, 'add', '-f', '.swarm/lessons.jsonl'])
+    const lessons = checkLessons(repo.root)
+    return report([
+      ...passes(9),
+      { id: 'board_lock', status: 'WARN', detail: 'stale board.json.lock: pid 999999 is dead; the next writer breaks it' },
+      lessons,
+    ], 11)
+  }
+
+  it('every formatted line is <= 88 columns, the first one with the host\'s `cswarm-mod: ` prefix', () => {
+    expect(DOCTOR_LINE_MAX).toBe(88)
+    const lines = formatDoctorLine(live()).split('\n')
+    expect(lines[0]).toBe('Doctor WARN · 9/11 pass · 11 ms · 3 issues')
+    expect(`cswarm-mod: ${lines[0]}`.length).toBeLessThanOrEqual(88)
+    for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(88)
+  })
+
+  it('with the host\'s 5-column `  ⎿  ` indent a 96x24 terminal never re-wraps a line (no orphan `JSON);`)', () => {
+    const lines = formatDoctorLine(live()).split('\n')
+    const drawn = [`  ⎿  cswarm-mod: ${lines[0]}`, ...lines.slice(1).map(line => `     ${line}`)]
+    for (const line of drawn) expect(line.length, line).toBeLessThanOrEqual(93)
+    for (const line of lines.slice(1)) expect(line.trim(), line).not.toMatch(/^\S+\);?$/)
+    expect(lines[lines.length - 1]).toBe('    JSON); it is never injected. Fix or delete it')
+  })
+})
+
+describe('micro-polish: INVALID_REPO_LESSONS grammar', () => {
+  const issueOf = (content: string) => {
+    const repo = tempRepo()
+    repo.write('.swarm/lessons.jsonl', content)
+    const check = checkLessons(repo.root)
+    expect(check.status).toBe('WARN')
+    return check.detail
+  }
+
+  it('one bad line: "it is never injected. Fix or delete it"', () => {
+    expect(issueOf('{"bad json\n')).toBe('INVALID_REPO_LESSONS: line 1 of .swarm/lessons.jsonl is invalid (not valid JSON); it is never injected. Fix or delete it')
+  })
+
+  it('two or more bad lines: "they are never injected. Fix or delete them"', () => {
+    const text = issueOf('{"bad json\n{"not":"a lesson"}\n')
+    expect(text).toMatch(/^INVALID_REPO_LESSONS: lines 1, 2 of \.swarm\/lessons\.jsonl are invalid \(line 1: not valid JSON\); they are never injected\. Fix or delete them$/)
+  })
+})
+
+describe('micro-polish: the 96x24 UNPLACED_FALLBACK box keeps its tab row and OC/INV/PR footer', () => {
+  it('DONE in 6 rows: title, tabs, an elision note, the footer and Hide', () => {
+    const ascii = paneAsciiFrame(frames().done, 6)
+    expect(ascii).toHaveLength(6)
+    expect(ascii[0]).toBe('strings-truncate · DONE')
+    expect(ascii.some(line => line.startsWith('[ ▸ 1: Progress ] [ 2: Tokens'))).toBe(true)
+    expect(ascii.find(line => /^\+\d+ more lines/.test(line))).toBeDefined()
+    expect(ascii[4]).toMatch(/^OC \d+\/\d+ · INV \d+\/\d+ · PR \d+\/\d+ · review ✓/)
+    expect(ascii[5]).toBe('[ Hide (Esc) ]')
+    const order = ['[ ▸ 1: Progress ]', '+', 'OC ', '[ Hide'].map(prefix => ascii.findIndex(line => line.startsWith(prefix)))
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+  })
+
+  it('a running wave keeps the tab row, footer and Abort; the bar and stepper fold first', () => {
+    const ascii = paneAsciiFrame(frames().coding, 6)
+    expect(ascii).toHaveLength(6)
+    expect(ascii[0]).toBe('strings-truncate · W1/1 · CODING')
+    expect(ascii.some(line => line.startsWith('[ ▸ 1: Progress ] [ 2: Tokens'))).toBe(true)
+    expect(ascii.some(line => line.startsWith('OC 0/5 · INV 0/2 · PR 0/1'))).toBe(true)
+    expect(ascii[5]).toBe('[ Hide (Esc) ] [ Abort ]')
+    expect(ascii.some(line => line.includes('━') || line.includes('░░░░'))).toBe(false)
+  })
+
+  it('the box tightens to 3 rows and still keeps the title, the tab row and the buttons', () => {
+    const ascii = paneAsciiFrame(frames().done, 3)
+    expect(ascii).toEqual(['strings-truncate · DONE', expect.stringMatching(/^\[ ▸ 1: Progress \]/), '[ Hide (Esc) ]'])
+  })
+
+  it('the full 20-row pane is unchanged', () => {
+    const ascii = paneAsciiFrame(frames().done)
+    expect(ascii).toHaveLength(20)
+    expect(ascii[PANE_TAB_ROW]).toMatch(/^\[ ▸ 1: Progress \]/)
   })
 })

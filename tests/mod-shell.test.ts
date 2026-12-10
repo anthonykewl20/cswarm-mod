@@ -900,3 +900,26 @@ describe('v0.1.16 TUI and doctor fixes', () => {
     expect(h.toasts.slice(toasts)).toEqual([{ text: '', key: 'cswarm-doctor' }])
   })
 })
+
+describe('v0.1.16 micro-polish: the 96x24 inline fallback box', () => {
+  const INLINE = { ...PANE, props: { ...PANE.props, bodyColumns: 92, placement: 'inline' as const, scroll: { offset: 0, bodyRows: 6 } } }
+
+  test('an unplaced pane renders inline with both tab buttons, the OC/INV/PR footer and the button row', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk }, { isPlaced: false })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    const ui = await $.ui.mount(INLINE)
+    expect(await ui.find({ text: /^csv-export · W1\/1 · CODING$/ })).toBeDefined()
+    expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.text).toBe('▸ 1: Progress')
+    expect(await ui.find({ type: 'Button', key: 'tab-TOKENS' })).toBeDefined()
+    expect(await ui.find({ text: /^OC 0\/1 · INV 0\/1 · PR 0\/1 · review / })).toBeDefined()
+    expect(await ui.find({ text: /^\+\d+ more lines · a wider terminal shows the pane$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'abort' })).toBeDefined()
+    await ui.press({ key: 'tab-TOKENS' })
+    expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.props.variant).toBe('primary')
+    await h.feed(doneEvent, { exit: { code: 0, signal: null } })
+  })
+})

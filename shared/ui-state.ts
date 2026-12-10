@@ -727,6 +727,31 @@ function applyEvent(state: SwarmUiState, event: SwarmEvent): SwarmUiState {
 const UNFINISHED_TASK_STATUSES: readonly TaskProgressRecord['status'][] = ['QUEUED', 'ACTIVE', 'VERIFYING', 'FIXING']
 
 export function reduceUiState(state: SwarmUiState, action: SwarmUiAction): SwarmUiState {
+  const next = reduceUiStateOnce(state, action)
+  return next === state ? state : latchVerifying(next)
+}
+
+/**
+ * The VERIFYING latch (v0.1.16): a CODING wave that reads VERIFYING keeps it; any other wave phase
+ * (VERIFYING, REVIEWING, FIXING, ...) clears it, so only a new cycle that codes again reads CODING.
+ */
+function latchVerifying(state: SwarmUiState): SwarmUiState {
+  let changed = false
+  const waves = state.waves.map(wave => {
+    if (wave.phase !== 'CODING') {
+      if (wave.verifyLatched !== true) return wave
+      changed = true
+      const { verifyLatched: _cleared, ...rest } = wave
+      return rest
+    }
+    if (wave.verifyLatched === true || effectiveWavePhase(state, wave) !== 'VERIFYING') return wave
+    changed = true
+    return { ...wave, verifyLatched: true }
+  })
+  return changed ? { ...state, waves } : state
+}
+
+function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiState {
   switch (action.type) {
     case 'SESSION_STARTED':
       return { ...state, isInteractive: action.isInteractive }
@@ -1323,10 +1348,13 @@ const WAVE_BADGES: Readonly<Record<WavePhase, string>> = {
 /**
  * The wave phase the person should read (v0.1.16): a CODING wave whose worker is running its
  * verify command reads VERIFYING, so the header, stepper, wave row and task row never disagree
- * with the worker card's `verifying: ...`.
+ * with the worker card's `verifying: ...`. The reading is monotonic: once shown, VERIFYING is
+ * latched on the wave (`verifyLatched`) until the wave's own phase moves on, so the worker card
+ * retiring never dips the header back to CODING for the frame before the supervisor's VERIFYING.
  */
 export function effectiveWavePhase(state: SwarmUiState, wave: SwarmWaveView): WavePhase {
   if (wave.phase !== 'CODING') return wave.phase
+  if (wave.verifyLatched === true) return 'VERIFYING'
   const verifying = (action: string | null | undefined) => typeof action === 'string' && /^verifying\b/i.test(action)
   const tasks = state.tasksByWave[String(wave.waveNumber)] ?? []
   const byTask = tasks.some(task => task.status === 'VERIFYING' || (task.status === 'ACTIVE' && verifying(task.current_action)))
@@ -1720,7 +1748,9 @@ export function paneButtonsText(state: SwarmUiState): string {
  * The whole pane, row by row (v0.1.16, FEAT-09/11): exactly `rows` lines (20 in the 72x22 pane).
  * Rows 0-3 are the pinned head, row 4 the tab row (`key: 'tabs'`), then the body padded to its
  * fixed height, the footer, and the button row last (`key: 'buttons'`), in every state. An inline
- * box with fewer rows keeps its first rows and says how many lines it elided.
+ * box with fewer rows (the 96x24 UNPLACED_FALLBACK box has 6) keeps, in this order of priority,
+ * the buttons, the title, the tab row, the OC/INV/PR footer and a `+N more lines` note, then as
+ * many of the other rows as fit, top first; the bar and stepper fold before the tab row does.
  */
 export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS): PaneLine[] {
   const head = paneHeaderLines(state)
@@ -1733,10 +1763,28 @@ export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS): Pan
   const full = [...head, tabs, ...padded, ...footer, buttons]
   if (rows >= full.length) return full
   const content = full.filter(line => line.key !== 'buttons' && line.text.trim() !== '')
-  const keep = Math.max(0, Math.floor(rows) - 2)
-  if (content.length <= keep + 1) return [...content, buttons]
-  const elided = content.length - keep
-  return [...content.slice(0, keep), { key: 'inline-more', text: fitLine(`+${elided} more lines · a wider terminal shows the pane`), dim: true }, buttons]
+  const room = Math.max(1, Math.floor(rows)) - 1
+  if (content.length <= room) return [...content, buttons]
+  // Must-keep rows first, by priority; then a note for what folds; then the rest, top first.
+  const title = content[0] as PaneLine
+  const pinned = [title, tabs, ...footer.filter(line => line.text.trim() !== '')].slice(0, room)
+  const kept = new Set<PaneLine>(pinned)
+  const others = content.filter(line => !kept.has(line))
+  const noteRoom = room - pinned.length
+  if (noteRoom >= 1) {
+    const extra = others.slice(0, noteRoom - 1)
+    for (const line of extra) kept.add(line)
+  }
+  const elided = content.filter(line => !kept.has(line)).length
+  const note: PaneLine = { key: 'inline-more', text: fitLine(`+${elided} more lines · a wider terminal shows the pane`), dim: true }
+  const out: PaneLine[] = []
+  for (const line of content) {
+    if (!kept.has(line)) continue
+    if (footer.includes(line) && noteRoom >= 1 && !out.includes(note)) out.push(note)
+    out.push(line)
+  }
+  if (noteRoom >= 1 && !out.includes(note)) out.push(note)
+  return [...out, buttons]
 }
 
 /** The pane as plain text (specs, the soak and the audit): one string per row, each <= 64 columns. */

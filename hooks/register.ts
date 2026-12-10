@@ -962,7 +962,7 @@ export const register: Register = on => {
   }))
 
   // $0, offline: dist freshness, node, git, versions, policy, and this repo's .swarm/ state. PASS is
-  // one line; WARN / FAIL list every issue (wrapped at 95 columns by the CLI) and raise a bar toast
+  // one line; WARN / FAIL list every issue (wrapped at 88 columns by the CLI) and raise a bar toast
   // marked ⚠ / ✗, and a FAIL exits 1 when the command is a headless run's whole prompt.
   on('command.run', { command: 'swarm-doctor' }, async $ => {
     const cwd = await cwdOf($)

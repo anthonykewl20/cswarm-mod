@@ -351,6 +351,11 @@ export type SwarmWaveView = {
   verifyPassed: boolean | null
   /** v0.1.16: the furthest stepper step the wave reached (0 Plan .. 4 Merge, 5 merged), for BLOCKED's ✗. */
   reachedStep?: number
+  /**
+   * v0.1.16: set once a worker on this CODING wave showed `verifying`, so the wave keeps reading
+   * VERIFYING after the worker card retires; cleared when the wave's own phase leaves CODING.
+   */
+  verifyLatched?: boolean
 }
 
 /** A card in the pane: the orchestrator, the reviewer, or a worker with its task. */
