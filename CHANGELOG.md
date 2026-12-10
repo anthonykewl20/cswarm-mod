@@ -196,6 +196,7 @@ First public release. The version is below 1.0.0, so under Semantic Versioning t
 - **$0 telemetry and evals:** `analyze-telemetry` proposes budget-policy diffs from `.swarm/telemetry/outcomes.jsonl`, and `promote-failure-to-eval` turns failed attempts into secret-scrubbed eval candidates. Neither calls a model.
 - An offline end-to-end smoke test (`npm run test:e2e`) that makes zero model calls.
 
+[0.1.15]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.15
 [0.1.14]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.14
 [0.1.13]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.13
 [0.1.12]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.12
