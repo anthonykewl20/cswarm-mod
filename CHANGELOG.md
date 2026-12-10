@@ -6,6 +6,8 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 Enterprise scale hardening and a $0 soak suite. `skill_version` stays `0.1.0` and `budget-policy.json` is unchanged, so the policy hash (`9da97320…651a5b`) and existing `ADMIT` receipts stay valid; the Sonnet base prompt keeps its 350 spare tokens.
 
+Release gate (offline, $0): `npm run review:check` passes 20/20 with 551 unit tests and 54 Mod tests. The E2E dry run makes 1,358 assertions (`--repeat 2` digest `f691d5cb10aff4ed`), and the soak makes 3,207 assertions per run (`--repeat 2` digest `77be93e914f4beca`). The `npm pack` tarball holds 43 files (905.9 kB packed, 3.9 MB unpacked).
+
 ### Added
 
 - **`npm run test:soak`** (`supervisor/enterprise-soak.ts`, `dist/enterprise-soak.mjs`, `scripts/enterprise-soak.mjs`; contributor tooling, not packaged): an offline $0 soak with a fetch tripwire and `--repeat 2` digest equality. It covers:
