@@ -970,18 +970,33 @@ describe('v0.1.16 real-world UX: third-party MCP, gh_read and /swarm-mode', () =
     const h = harness(on, { 'gh-read': { json: { ok: true, output: '#412 Fix checkout\n', truncated: false } } })
     await start($)
     expect(h.tools).toContain('gh_read')
-    const schema = h.schemas.gh_read as { properties: Record<string, unknown>; required: string[] }
-    expect(Object.keys(schema.properties)).toEqual(['args', 'gh_user', 'repo'])
-    expect(schema.required).toEqual(['args'])
+    const schema = h.schemas.gh_read as { properties: Record<string, unknown>; required?: string[] }
+    expect(Object.keys(schema.properties)).toEqual(['cmd', 'args', 'gh_user', 'repo'])
+    expect(schema.required).toBeUndefined()
     const before = h.runs.length
     for (const args of [['pr', 'merge', '7'], ['api', '-X', 'POST', 'repos/o/r/issues'], ['auth', 'token'], []]) {
       expect(errText(await $.tool.call({ tool: TOOL('gh_read'), args } as never)), args.join(' ')).toMatch(/gh_read refused: GH_/)
     }
     expect(errText(await $.tool.call({ tool: TOOL('gh_read'), args: ['issue', 'list'], gh_user: '$(whoami)' } as never))).toContain('GH_INVALID_USER')
     expect(h.runs.length).toBe(before)
-    expect(okText(await $.tool.call({ tool: TOOL('gh_read'), args: ['issue', 'list', '--milestone', '26'], gh_user: 'mightybox-bot' } as never))).toBe('#412 Fix checkout\n')
+    expect(okText(await $.tool.call({ tool: TOOL('gh_read'), args: ['issue', 'list', '--milestone', '26'], gh_user: 'mightybox-bot' } as never))).toBe('#412 Fix checkout')
     expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['gh-read', '--repo', CWD, '--args-json', '["issue","list","--milestone","26"]', '--gh-user', 'mightybox-bot'])
     expect(h.prompts).toHaveLength(0)
+  })
+
+  test('gh_read takes one cmd string, refuses shell syntax before any process, and reuses gh_user for the session', async ($, on) => {
+    const h = harness(on, { 'gh-read': { json: { ok: true, output: '[]', truncated: false, argv: ['issue', 'list', '--milestone', 'Milestone 26', '-R', 'o/r'], repo: 'o/r' } } })
+    await start($)
+    const before = h.runs.length
+    for (const cmd of ['issue list | head', 'issue list; pr merge 7', 'issue list --search "x', 'pr merge 7', '']) {
+      expect(errText(await $.tool.call({ tool: TOOL('gh_read'), cmd } as never)), cmd).toMatch(/gh_read refused: GH_/)
+    }
+    expect(errText(await $.tool.call({ tool: TOOL('gh_read'), cmd: 'issue list', args: ['issue', 'list'] } as never))).toContain('not both')
+    expect(h.runs.length).toBe(before)
+    expect(okText(await $.tool.call({ tool: TOOL('gh_read'), cmd: 'issue list --milestone "Milestone 26"', gh_user: 'mightybox-bot' } as never))).toBe('0 results · issue list · o/r')
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['gh-read', '--repo', CWD, '--args-json', '["issue","list","--milestone","Milestone 26"]', '--gh-user', 'mightybox-bot'])
+    await $.tool.call({ tool: TOOL('gh_read'), cmd: 'gh pr list' } as never)
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['gh-read', '--repo', CWD, '--args-json', '["pr","list"]', '--gh-user', 'mightybox-bot'])
   })
 
   test('a gh failure is an error string carrying gh output and the multi-account hint', async ($, on) => {

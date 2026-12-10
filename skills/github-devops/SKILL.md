@@ -32,7 +32,8 @@ user-invocable: false
 - Containers: multi-stage builds, a non-root `USER`, pinned base digests, `.dockerignore` for secrets and `.git`.
 
 ## 4. Reading GitHub with gh_read (read-only, $0)
-- Multi-account: pass `gh_user` when `CLAUDE.md` names the account; `repo` when the remote uses an SSH host alias.
+- One `cmd` string, quoted like a shell line: `cmd: 'issue list --milestone "Milestone 26" --state all --json number,title,state'`. No pipes; plain `--json` fields beat a `--jq` template (rows come back one per item under a count line).
+- Multi-account: pass `gh_user` once when `CLAUDE.md` names the account (later calls reuse it); `repo` only for another repository.
 - CI failures: `run list --workflow <file> --limit 5`, then `run view <id> --log-failed` or `--job <id> --log`.
 - Projects v2 and sub-issues: `api graphql -f query='query($endCursor: String) { ... first: 100, after: $endCursor ... }' --paginate`.
 - PR review threads: GraphQL `pullRequest(number: N) { reviewThreads(first: 50) { nodes { isResolved comments(first: 5) { nodes { body path } } } } }`.

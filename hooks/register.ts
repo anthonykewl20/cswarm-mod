@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, Register } from 'claude-code'
 
 import { flatMissionToPacket, isFlatMissionInput } from '../shared/flat-mission'
+import { formatGhReadAnswer, ghArgsOf } from '../shared/gh-format'
 import { checkGhReadRequest } from '../shared/gh-policy'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
@@ -101,6 +102,8 @@ type LiveRun = {
   stderrTail: string
 }
 let live: LiveRun | null = null
+/** gh_read's account for this session: the last gh_user given, reused when a call omits it. */
+let stickyGhUser: string | undefined
 
 type CliOutcome = {
   exitCode: number
@@ -524,21 +527,26 @@ const SCOUT_TOOL = {
 
 const GH_READ_TOOL = {
   description:
-    'Run a strictly read-only GitHub CLI (`gh`) query at $0 token cost: issue list/view/status, pr list/view/status/checks/diff, run list/view (--log-failed, --job), workflow list/view, release list/view, repo view, ruleset list/view/check, project list/view/field-list/item-list, label list, cache list, variable list/get, secret list, search issues/prs/commits/code/repos, status, `api` REST GET endpoints (with --jq), or `api graphql -f query=...` read-only queries (Projects v2, sub-issues, review threads). If CLAUDE.md specifies a GitHub account (e.g. `gh auth token --user <name>`), pass gh_user: "<name>" instead of shell $(). Pass repo "owner/name" for another repository.',
+    'Run a strictly read-only GitHub CLI (`gh`) query at $0 token cost: issue list/view/status, pr list/view/status/checks/diff, run list/view (--log-failed, --job), workflow list/view, release list/view, repo view, ruleset list/view/check, project list/view/field-list/item-list, label list, cache list, variable list/get, secret list, search issues/prs/commits/code/repos, status, `api` REST GET endpoints, or `api graphql -f query=...` read-only queries (Projects v2, sub-issues, review threads). Pass the command as one cmd string without "gh" (no shell: no pipes or $()). JSON answers come back as a count line, then one row per item, so plain --json fields usually beat a --jq template. If CLAUDE.md specifies a GitHub account (e.g. `gh auth token --user <name>`), pass gh_user: "<name>" once; later calls in the session reuse it. Pass repo "owner/name" only for a repository other than this checkout\'s remote.',
   inputSchema: {
     type: 'object',
     properties: {
+      cmd: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 8000,
+        description: 'The gh command without "gh", quoted like a shell line, e.g. issue list --milestone "Milestone 26" --state all --json number,title,state',
+      },
       args: {
         type: 'array',
         minItems: 1,
         maxItems: 64,
         items: { type: 'string' },
-        description: 'gh arguments without "gh", e.g. ["issue", "list", "--milestone", "Milestone 26", "--json", "number,title,labels"].',
+        description: 'Legacy alternative to cmd: the gh arguments as an array. Prefer cmd.',
       },
-      gh_user: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9-]{0,38}$', description: 'Optional GitHub login whose gh token to use (multi-account setups).' },
-      repo: { type: 'string', description: 'Optional "owner/name"; default: the repo of the upstream/origin git remote (SSH host aliases understood).' },
+      gh_user: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9-]{0,38}$', description: 'Optional GitHub login whose gh token to use (multi-account setups); remembered for the session.' },
+      repo: { type: 'string', description: 'Optional "owner/name" for another repository; omit for this checkout (upstream/origin remote, SSH host aliases understood).' },
     },
-    required: ['args'],
     additionalProperties: false,
   },
   isDeferred: false,
@@ -650,6 +658,7 @@ export const register: Register = on => {
     }))
     // Every session starts in auto: /swarm-mode strict and off are the person's, per session.
     await update($, governance, () => ({ mode: 'auto' as GovernanceMode }))
+    stickyGhUser = undefined
     await $.tool.register({ name: 'scout_repo', ...SCOUT_TOOL }).catch(() => undefined)
     await $.tool.register({ name: 'gh_read', ...GH_READ_TOOL }).catch(() => undefined)
     await $.tool.register({ name: 'propose_mission', ...PROPOSE_TOOL }).catch(() => undefined)
@@ -833,8 +842,13 @@ export const register: Register = on => {
   // $0, read-only GitHub: refused here before any process when the request is not read-only.
   on('tool.call', { tool: 'mcp__cswarm-mod__gh_read' }, ($, e) => answering('gh_read', 'nothing was queried', async () => {
     const input = e as unknown as Record<string, unknown>
-    const check = checkGhReadRequest(input.args, input.gh_user, input.repo)
+    const asked = ghArgsOf(input)
+    if (!asked.ok) return toolError('gh_read refused: GH_INVALID_ARGS', [asked.message])
+    // gh_user once per session: a later call without one reuses the last account given.
+    const ghUser = input.gh_user === undefined || input.gh_user === null || input.gh_user === '' ? stickyGhUser : input.gh_user
+    const check = checkGhReadRequest(asked.argv, ghUser, input.repo)
     if (!check.ok) return toolError(`gh_read refused: ${check.code}`, [check.message])
+    if (check.ghUser !== undefined) stickyGhUser = check.ghUser
     const cwd = await cwdOf($)
     const out = await cli(
       $,
@@ -844,7 +858,7 @@ export const register: Register = on => {
         '--repo',
         cwd,
         '--args-json',
-        JSON.stringify(input.args),
+        JSON.stringify(asked.argv),
         ...(check.ghUser === undefined ? [] : ['--gh-user', check.ghUser]),
         ...(check.repo === undefined ? [] : ['--gh-repo', check.repo]),
       ],
@@ -853,7 +867,9 @@ export const register: Register = on => {
     const json = out.json
     if (json?.ok === true) {
       const output = typeof json.output === 'string' ? json.output : ''
-      return toolOk(output === '' ? '(gh printed nothing)' : output)
+      const argv = Array.isArray(json.argv) && json.argv.every(arg => typeof arg === 'string') ? (json.argv as string[]) : check.argv
+      const repo = typeof json.repo === 'string' ? json.repo : check.repo
+      return toolOk(formatGhReadAnswer(output, { argv, truncated: json.truncated === true, ...(repo === undefined ? {} : { repo }) }))
     }
     const code = typeof json?.code === 'string' ? json.code : errorOf(json).code
     const message = typeof json?.message === 'string' ? json.message : errorOf(json).message
