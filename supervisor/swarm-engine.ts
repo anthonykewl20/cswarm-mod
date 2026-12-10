@@ -10,6 +10,9 @@
 // only the edit targets) -> merges in task order -> proofs -> Opus review with mechanical overrides
 // -> silent fix cycles -> MERGED. The engine itself never asks a model to decide anything the
 // supervisor can check.
+import { BLOCKER_SUMMARY_MAX_CHARS } from './transport'
+import { contextFileRel } from './preflight'
+import { ORCHESTRATOR_MAX_TURNS, clipAtWord } from '../shared/task-audit'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -225,7 +228,7 @@ export type SwarmEngineOptions = {
 
 export type EngineResult = { status: BoardStatus; reason?: string; board: BoardState }
 
-type StopKind = 'ABORTED' | 'FAILED' | 'BLOCKED'
+type StopKind = 'ABORTED' | 'FAILED' | 'BLOCKED' | 'NEEDS_USER'
 class Stop extends Error {
   constructor(
     readonly kind: StopKind,
@@ -233,6 +236,8 @@ class Stop extends Error {
     readonly taskId?: string,
     /** Repo-relative log of the failing step (a verify log, a worker's result record). */
     readonly logPath?: string,
+    /** NEEDS_USER (v0.1.16): what the person is asked. */
+    readonly question?: string,
   ) {
     super(reason)
   }
@@ -263,7 +268,19 @@ function capsFor(policy: ReturnType<typeof loadPolicy>['policy'], tier: string):
 type WorkerOutcome =
   | { kind: 'READY'; taskId: string; lease: SpawnLease }
   | { kind: 'NEED_CONTEXT'; taskId: string; missing: string[] }
-  | { kind: 'STOP'; stop: Stop }
+  | { kind: 'STOP'; stop: Stop; blockerKind?: WorkerBlockerKind }
+  /** v0.1.16: stopped before its first edit because a sibling hit a systemic blocker. */
+  | { kind: 'CANCELLED'; taskId: string }
+
+/** A wave sibling's cancel handle: its own abort, the lease once admitted, and whether it settled. */
+type SiblingSlot = { taskId: string; controller: AbortController; lease?: SpawnLease; settled: boolean }
+
+/** report_blocker kinds every sibling of the wave will hit as well: a missing tool, env, credential or spec. */
+const SYSTEMIC_BLOCKERS: ReadonlySet<string> = new Set(['missing_env_or_cred', 'broken_toolchain', 'contradictory_spec'])
+export const SIBLING_CANCEL_REASON = 'SIBLING_BLOCKED'
+/** A function, so TypeScript does not narrow a signal that another task may abort meanwhile. */
+const isCancelled = (slot: SiblingSlot | undefined): boolean => slot?.controller.signal.aborted === true
+export const PARTIAL_WAVE_MERGE_DECISION = 'PARTIAL_WAVE_MERGE'
 
 const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
   new Promise(resolve => {
@@ -464,7 +481,7 @@ export class SwarmEngine {
    * board that cannot be written still gets its BLOCKED event.
    */
   private async finishStopped(stop: Stop): Promise<EngineResult> {
-    const status: BoardStatus = stop.kind === 'ABORTED' ? 'ABORTED' : stop.kind === 'FAILED' ? 'FAILED' : 'BLOCKED'
+    const status: BoardStatus = stop.kind === 'ABORTED' ? 'ABORTED' : stop.kind === 'FAILED' ? 'FAILED' : stop.kind === 'NEEDS_USER' ? 'NEEDS_USER' : 'BLOCKED'
     const at = this.now().toISOString()
     let board: BoardState | undefined
     try {
@@ -481,7 +498,7 @@ export class SwarmEngine {
             }
           }
           draft.agent_ledger = finalizeActiveLedger(draft.agent_ledger, stop.kind === 'ABORTED' ? 'ABORTED' : 'FAILED', at)
-          draft.escalation = { at, reason: stop.reason }
+          draft.escalation = { at, reason: stop.reason, ...(stop.question === undefined ? {} : { question: stop.question }) }
           draft.anchor_progress = this.anchorProgress(draft)
         },
         { allowFromAborting: true },
@@ -511,6 +528,12 @@ export class SwarmEngine {
     if (board !== undefined) this.writeReport()
     const proofSummary = board === undefined ? undefined : this.proofSummary()
     const staging = board === undefined ? undefined : this.stagingFacts(board)
+    if (stop.kind === 'NEEDS_USER' && !this.terminalEmitted) {
+      // v0.1.16: the orchestrator's report_plan_blocker: the person answers, nothing ran.
+      this.emit({ type: 'NEEDS_USER', question: stop.question ?? stop.reason, ...(staging === undefined ? {} : { staging }), ...(board === undefined ? {} : { anchor_progress: board.anchor_progress ?? this.anchorProgress(board) }) })
+      if (board === undefined) throw new CswarmError('BOARD_MISSING', `the run stopped (${stop.reason}) and its board could not be read`)
+      return { status: board.status, reason: stop.reason, board }
+    }
     this.emitTerminalBlocked({
       reason: stop.reason,
       code: failureCodeOf(stop.reason),
@@ -683,6 +706,16 @@ export class SwarmEngine {
     return files.length === 0 ? undefined : auditDevopsFiles(stagingWorktreePath(this.repoRoot), files, { touched: true })
   }
 
+  /** v0.1.16: `.swarm/context/<mission_id>-context.md`, as propose_mission hydrated it, or undefined. */
+  private hydratedContext(): string | undefined {
+    try {
+      const text = readFileSync(join(this.repoRoot, ...contextFileRel(this.missionId).split('/')), 'utf8')
+      return text.trim() === '' ? undefined : text
+    } catch {
+      return undefined
+    }
+  }
+
   private missionContext(board: BoardState): MissionContext {
     const m = board.mission
     const a = board.outcome_anchor
@@ -848,7 +881,8 @@ export class SwarmEngine {
       const board = readBoard(this.repoRoot)
       const stagingHead = this.stagingHead()
       const mode: OrchestratorMode = checkpoint === undefined ? initial : { kind: 'CONTINUATION', checkpoint, board_decisions: board.decisions }
-      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons })
+      const context = this.hydratedContext()
+      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons, ...(context === undefined ? {} : { context }) })
       let planned = false
       const ledgerWave = initial.kind === 'INITIAL' ? 0 : wave
       const result = await this.runAgent({
@@ -861,6 +895,8 @@ export class SwarmEngine {
         prompt,
         repoRoot: this.repoRoot,
         cwd: stagingWorktreePath(this.repoRoot),
+        // v0.1.16: planning is bounded: feasibility on turn 1, the tools freeze from turn 5.
+        maxTurns: ORCHESTRATOR_MAX_TURNS,
         signal: this.controller.signal,
         onUsage: event => this.emit(event),
         orchestrator: {
@@ -877,6 +913,14 @@ export class SwarmEngine {
       const entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : result.ledgerEntry
       await this.recordLedger(entry)
       if (planned || result.planned === true) return 'PLANNED'
+      if (result.planBlocker !== undefined) {
+        const blocker = result.planBlocker
+        const missing = blocker.missing_items.length > 0 ? ` Missing: ${blocker.missing_items.join('; ')}.` : ''
+        await this.transact(draft => {
+          draft.decisions.push({ at: this.now().toISOString(), by: 'orchestrator', decision: oneLine(`PLAN_BLOCKER ${blocker.code}: ${blocker.reason}`, 600) })
+        })
+        return new Stop('NEEDS_USER', `PLAN_BLOCKER_${blocker.code}: ${blocker.reason}`, undefined, undefined, clipAtWord(`${blocker.reason}${missing} No worker started. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch.`, 1_500))
+      }
       if (result.outcome === 'ABORTED' || this.controller.signal.aborted) return new Stop('ABORTED', 'ABORTED: the run was stopped')
       if (result.outcome === 'HARD_CAPPED') return new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
       if (result.outcome === 'FAILED' && isRateLimitText(result.error)) return new Stop('BLOCKED', rateLimitReason(runId, result.error))
@@ -1108,26 +1152,44 @@ export class SwarmEngine {
   private async runAndMerge(wave: number, taskIds: readonly string[], role: LedgerRole): Promise<void> {
     const order = [...taskIds]
     const barriers = new Map<string, Promise<void>>()
+    const slots = new Map<string, SiblingSlot>(order.map(id => [id, { taskId: id, controller: new AbortController(), settled: false }]))
+    // v0.1.16: a systemic blocker (missing tool, env, credential or spec) stops every sibling that has
+    // not edited a file yet: they would hit the same wall. Siblings with edits finish and may merge.
+    const onSettled = (id: string, outcome: WorkerOutcome): WorkerOutcome => {
+      const slot = slots.get(id)
+      if (slot !== undefined) slot.settled = true
+      if (outcome.kind === 'STOP' && outcome.blockerKind !== undefined && SYSTEMIC_BLOCKERS.has(outcome.blockerKind)) this.cancelUneditedSiblings(wave, id, slots)
+      return outcome
+    }
     const jobs = order.map(id => {
       const tier = this.packetOf(id).tier
+      const slot = slots.get(id) as SiblingSlot
       const leaderWarm = barriers.get(tier)
       if (leaderWarm === undefined) {
         let open: () => void = () => undefined
         barriers.set(tier, new Promise<void>(resolve => (open = resolve)))
-        return this.runWorkerWithRetry(wave, id, role, open).finally(open)
+        return this.runWorkerWithRetry(wave, id, role, open, slot).finally(open).then(outcome => onSettled(id, outcome))
       }
       // No barrier (offline tests): start in task order, exactly as the leader did.
-      if (this.warmupTimeoutMs <= 0) return this.runWorkerWithRetry(wave, id, role)
-      return this.awaitCacheWarmup(leaderWarm).then(() => this.runWorkerWithRetry(wave, id, role))
+      if (this.warmupTimeoutMs <= 0) return this.runWorkerWithRetry(wave, id, role, undefined, slot).then(outcome => onSettled(id, outcome))
+      return this.awaitCacheWarmup(leaderWarm).then(() => this.runWorkerWithRetry(wave, id, role, undefined, slot)).then(outcome => onSettled(id, outcome))
     })
     const settled = await Promise.all(jobs)
     const ready = settled.filter((item): item is Extract<WorkerOutcome, { kind: 'READY' }> => item.kind === 'READY')
     const stops = settled.flatMap(item => (item.kind === 'STOP' ? [item.stop] : []))
     if (stops.length > 0 || this.controller.signal.aborted) {
-      // Nothing of a failed wave merges: verified siblings are saved as partial diffs.
-      for (const item of ready) await this.discardWorker(item.lease, 'not merged: the wave stopped')
-      const rank: Record<StopKind, number> = { ABORTED: 0, FAILED: 1, BLOCKED: 2 }
-      const first = this.controller.signal.aborted ? new Stop('ABORTED', 'ABORTED: the run was stopped') : [...stops].sort((a, b) => rank[a.kind] - rank[b.kind])[0]
+      const rank: Record<StopKind, number> = { ABORTED: 0, FAILED: 1, BLOCKED: 2, NEEDS_USER: 3 }
+      const first = this.controller.signal.aborted ? new Stop('ABORTED', 'ABORTED: the run was stopped') : ([...stops].sort((a, b) => rank[a.kind] - rank[b.kind])[0] as Stop)
+      // Only a prerequisite blocker (report_blocker, or the person's answer) keeps verified siblings; a
+      // failing verify or a gate error keeps the old contract: nothing of the wave merges.
+      const prerequisite = first.kind === 'NEEDS_USER' || (first.kind === 'BLOCKED' && first.reason.startsWith('WORKER_BLOCKER_'))
+      if (this.controller.signal.aborted || !prerequisite) {
+        for (const item of ready) await this.discardWorker(item.lease, 'not merged: the wave stopped')
+        throw first
+      }
+      // v0.1.16 PARTIAL_WAVE_MERGE: a sibling that passed every mechanical gate keeps its work on
+      // swarm/<mission_id> (task DONE, commit on the board) before the run halts on the blocker.
+      await this.mergeVerifiedSiblings(wave, order, ready, first)
       throw first
     }
     for (const id of order) {
@@ -1154,6 +1216,58 @@ export class SwarmEngine {
     }
   }
 
+  /** Cancels every unsettled sibling of `blockedId` that has not edited a file (a queued one included). */
+  private cancelUneditedSiblings(wave: number, blockedId: string, slots: ReadonlyMap<string, SiblingSlot>): void {
+    const cancelled: string[] = []
+    for (const slot of slots.values()) {
+      if (slot.taskId === blockedId || slot.settled || slot.controller.signal.aborted) continue
+      if (slot.lease !== undefined && this.workerHasEdits(slot.lease)) continue
+      slot.controller.abort(SIBLING_CANCEL_REASON)
+      cancelled.push(slot.taskId)
+    }
+    if (cancelled.length > 0) this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`${blockedId} hit a systemic blocker; cancelled unedited sibling(s) ${cancelled.join(', ')}`) })
+  }
+
+  /** Whether a running worker changed any file in its worktree yet (0 edits: safe to cancel). */
+  private workerHasEdits(lease: SpawnLease): boolean {
+    try {
+      const out = git(join(this.repoRoot, '.swarm', 'wt', lease.workerId), ['status', '--porcelain', '--untracked-files=all'])
+      return out.status !== 0 || out.stdout.toString('utf8').trim() !== ''
+    } catch {
+      return true
+    }
+  }
+
+  /** Merges a stopped wave's verified siblings in task order; the first merge failure discards the rest. */
+  private async mergeVerifiedSiblings(wave: number, order: readonly string[], ready: readonly Extract<WorkerOutcome, { kind: 'READY' }>[], stop: Stop): Promise<void> {
+    let failed = false
+    for (const id of order) {
+      const item = ready.find(entry => entry.taskId === id)
+      if (item === undefined) continue
+      if (failed || item.lease.packet.tier === 'haiku') {
+        await this.discardWorker(item.lease, 'not merged: the wave stopped')
+        continue
+      }
+      const result = mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet)
+      if (!result.ok) {
+        failed = true
+        await this.discardWorker(item.lease, `not merged: ${result.code}`)
+        continue
+      }
+      await this.transact(draft => {
+        const task = draft.tasks[id]
+        if (task !== undefined) {
+          task.status = 'DONE'
+          task.current_action = ''
+        }
+        if (result.merged && !draft.completed_commits.includes(result.mergedCommit)) draft.completed_commits.push(result.mergedCommit)
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${PARTIAL_WAVE_MERGE_DECISION} ${id}: verified; merged${result.merged ? ` at ${result.mergedCommit.slice(0, 12)}` : ' (no changes)'} while wave ${wave} stopped on ${failureCodeOf(stop.reason)}`, 600) })
+      })
+      const task = readBoard(this.repoRoot).tasks[id] as TaskProgressRecord
+      this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`${id}: kept (verified) on the staging branch while the wave stopped`), task })
+    }
+  }
+
   private async discardWorker(lease: SpawnLease, why: string): Promise<void> {
     try {
       abortAndCleanupWorker(this.repoRoot, this.missionId, lease.taskId, lease.workerId, lease.stagingHead, lease.editTargets)
@@ -1177,15 +1291,15 @@ export class SwarmEngine {
     }
   }
 
-  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, onFirstUsage?: () => void): Promise<WorkerOutcome> {
-    let outcome = await this.runWorker(wave, taskId, role, 0, onFirstUsage)
+  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, onFirstUsage?: () => void, slot?: SiblingSlot): Promise<WorkerOutcome> {
+    let outcome = await this.runWorker(wave, taskId, role, 0, onFirstUsage, slot)
     for (let attempt = 1; outcome.kind === 'NEED_CONTEXT'; attempt++) {
       if (attempt > MAX_NEED_CONTEXT_RETRIES) {
         return { kind: 'STOP', stop: new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} still needs ${outcome.missing.join(', ') || 'unnamed files'} after ${MAX_NEED_CONTEXT_RETRIES} re-measured retry`, taskId) }
       }
       const resized = await this.remeasureWithMissing(taskId, outcome.missing)
       if (resized !== undefined) return { kind: 'STOP', stop: resized }
-      outcome = await this.runWorker(wave, taskId, role, attempt)
+      outcome = await this.runWorker(wave, taskId, role, attempt, undefined, slot)
     }
     return outcome
   }
@@ -1225,8 +1339,13 @@ export class SwarmEngine {
     return undefined
   }
 
-  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number, onFirstUsage?: () => void): Promise<WorkerOutcome> {
+  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number, onFirstUsage?: () => void, slot?: SiblingSlot): Promise<WorkerOutcome> {
     if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+    if (slot?.controller.signal.aborted === true) {
+      onFirstUsage?.()
+      await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling hit a blocker first' }, `${taskId}: cancelled before it started`)
+      return { kind: 'CANCELLED', taskId }
+    }
     let lease: SpawnLease
     try {
       lease = await this.gate.admit({ taskId, waveNumber: wave })
@@ -1235,6 +1354,8 @@ export class SwarmEngine {
       return { kind: 'STOP', stop: new Stop('BLOCKED', `SPAWN_REFUSED: ${code}: ${oneLine(messageOf(error), 300)}`, taskId) }
     }
     let keepWorktree = false
+    if (slot !== undefined) slot.lease = lease
+    const signal = slot === undefined ? this.controller.signal : AbortSignal.any([this.controller.signal, slot.controller.signal])
     const runId = attempt === 0 ? lease.workerId : `${lease.workerId}-retry${attempt}`
     const probe: GateProbe = { verifyExit: null, verifyDurationMs: null }
     // Turn-1 context actually seen: the first usage that reports a context size (calibration only).
@@ -1267,7 +1388,7 @@ export class SwarmEngine {
         task: packet,
         preInjected: preInjectedSpecs(packet),
         maxTurns: lease.maxTurns,
-        signal: this.controller.signal,
+        signal,
         onUsage: event => {
           if (turn1Actual === null && event.turn <= 1 && event.step_context_tokens > 0) turn1Actual = event.step_context_tokens
           // The first usage of turn 1 means the shared prompt prefix is cached: release the siblings.
@@ -1282,6 +1403,12 @@ export class SwarmEngine {
       })
       peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
       await this.recordLedger(result.ledgerEntry)
+      if (isCancelled(slot) && !this.controller.signal.aborted) {
+        // Cancelled by a sibling's systemic blocker: its worktree (no edits) is cleaned below.
+        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling hit a blocker first', ...peak }, `${taskId}: cancelled (sibling blocker)`)
+        verdict = { kind: 'CANCELLED', taskId }
+        return verdict
+      }
       verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe, role)
       keepWorktree = verdict.kind === 'READY'
       return verdict
@@ -1368,7 +1495,7 @@ export class SwarmEngine {
       const code = workerBlockerCode(blocker.kind)
       await this.setTask(taskId, { status: 'FAILED', current_action: `blocked: ${blocker.kind}: ${blocker.summary}`, ...peak }, `${taskId}: ${code}`)
       await this.learn(workerBlockerLesson({ kind: blocker.kind, edit_targets: packet.edit_targets, mission_id: this.missionId }))
-      return { kind: 'STOP', stop: new Stop('BLOCKED', `${code}: ${taskId}: ${oneLine(blocker.summary, 300)}; the worker stopped and nothing was merged`, taskId, logRef) }
+      return { kind: 'STOP', stop: new Stop('BLOCKED', `${code}: ${taskId}: ${clipAtWord(blocker.summary, BLOCKER_SUMMARY_MAX_CHARS)}`, taskId, logRef), blockerKind: blocker.kind }
     }
     const needContext = result.outcome === 'NEED_CONTEXT' || blocker?.kind === 'missing_slice' || (capped.ok && capped.packet.status === 'NEED_CONTEXT')
     if (needContext) {
@@ -1771,7 +1898,7 @@ export class SwarmEngine {
     const breaker = result.breaker
     const entry = result.ledgerEntry
     const status: TelemetryTaskStatus =
-      verdict.kind === 'READY' ? 'DONE' : verdict.kind === 'NEED_CONTEXT' ? 'NEED_CONTEXT' : result.outcome === 'HARD_CAPPED' ? 'HARD_CAPPED' : verdict.stop.kind === 'ABORTED' ? 'ABORTED' : 'FAILED'
+      verdict.kind === 'READY' ? 'DONE' : verdict.kind === 'NEED_CONTEXT' ? 'NEED_CONTEXT' : verdict.kind === 'CANCELLED' ? 'ABORTED' : result.outcome === 'HARD_CAPPED' ? 'HARD_CAPPED' : verdict.stop.kind === 'ABORTED' ? 'ABORTED' : 'FAILED'
     const peakContext = Math.max(peak.peak_step_context_tokens, breaker?.peak_step_context_tokens ?? 0, entry.peak_step_context_tokens)
     const maxTurns = Math.max(1, lease.maxTurns)
     const stopCode = verdict.kind === 'STOP' ? failureCodeOf(verdict.stop.reason) : undefined

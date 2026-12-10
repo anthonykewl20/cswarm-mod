@@ -14,6 +14,7 @@ Never guess a token count. Every task is measured by a deterministic script, and
 1. Write one candidate to `.swarm/candidate.json`:
    `{ "task_id", "title", "tier", "read_only_refs", "edit_targets", "contract", "verify_cmd", "depends_on", "satisfies_outcomes", "produces_proofs" }`, plus `upstream_creations` and `exclusive_resources` when needed.
 2. Run: `node "${CLAUDE_SKILL_DIR}/scripts/measure-task.mjs" --manifest .swarm/candidate.json --repo .`
+   Several candidates: put them in one JSON array and pass `--batch <file>` instead (one receipt each, one call).
 3. Read the JSON on stdout. Exit 1 or 2 means the manifest, a file or a flag is invalid: fix the cause it names, never work around it.
 
 ## Caps (soft/hard)

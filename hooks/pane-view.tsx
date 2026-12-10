@@ -1,7 +1,7 @@
 import type { ElementTable, RenderElement } from 'claude-code'
 
 import type { SwarmTab, SwarmUiState } from '../types'
-import { PANE_INNER_ROWS, formatStatusLine, paneFrameLines, phaseBadge, paneTabLabels, showsAbortButton, showsPlanButtons } from '../shared/ui-state'
+import { PANE_INNER_ROWS, formatStatusLine, paneFrameLines, paneTextWidth, phaseBadge, paneTabLabels, showsAbortButton, showsPlanButtons } from '../shared/ui-state'
 import type { GovernanceMode, PaneLine } from '../shared/ui-state'
 
 export const DASHBOARD_PANE_ID = 'cswarm-dashboard'
@@ -28,12 +28,14 @@ export type DashboardPlacement = 'dock' | 'inline' | 'widget' | 'full'
  * Theme keys only (`claude`, `success`, `warning`, `error`), `dimColor` and Button `variant`, and
  * no background fills, so it follows the person's theme: a bold title, muted metadata, and the
  * accent only on the active tab and the primary button (Approve while a plan is staged). An
- * inline box (`bodyRows` < 20) keeps its first rows and says how many lines it elided.
+ * inline box (`bodyRows` < 20) keeps its first rows and says how many lines it elided. A body
+ * narrower than 66 columns refits every line to it (v0.1.16): the rule is redrawn exactly, status
+ * words stay whole, and nothing is left for the terminal to cut with `...`.
  */
 export function renderDashboard(
   elements: ElementTable,
   state: SwarmUiState,
-  _bodyColumns: number,
+  bodyColumns: number,
   actions: DashboardActions,
   placement: DashboardPlacement = 'dock',
   bodyRows?: number,
@@ -82,7 +84,7 @@ export function renderDashboard(
   const rows = placement === 'inline' && bodyRows !== undefined && Number.isFinite(bodyRows) ? Math.max(3, Math.min(PANE_INNER_ROWS, Math.floor(bodyRows))) : PANE_INNER_ROWS
   return (
     <Box flexDirection="column" paddingLeft={1} paddingRight={1}>
-      {paneFrameLines(state, rows, governance).map(row)}
+      {paneFrameLines(state, rows, governance, paneTextWidth(bodyColumns)).map(row)}
     </Box>
   )
 }

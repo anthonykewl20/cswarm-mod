@@ -1,7 +1,7 @@
 // The $0 enterprise soak (`npm run test:soak`): offline, no model, a fetch tripwire armed.
 //   (a) an 8-wave, 20-task milestone with 26+ ledger rows rendered through hooks/pane-view.tsx on
 //       both tabs at every wave: <= 20 inner rows of the 72x22 pane, <= 64 text columns, the
-//       header first and the Abort button last; the ledger report and wake-up <= 97 columns;
+//       header first and the Abort button last; the ledger report <= 97 columns and the wake-up <= 74 (its table <= 58);
 //   (b) a 3,500-line monolith sliced across waves: wave 1 inserts +120 lines and straddles a
 //       slice's end; ranged refs are re-anchored through real `git diff -U0` (never fed shifted
 //       lines) and a fully deleted slice is dropped. Then the real SwarmEngine, driven by a scripted
@@ -31,6 +31,8 @@ import {
   PANE_TEXT_WIDTH,
   formatTokenLedgerReport,
   formatWakePrompt,
+  WAKE_PROSE_COLUMNS,
+  WAKE_TABLE_MAX_COLUMNS,
   initialUiState,
   reduceUiState,
 } from '../shared/ui-state'
@@ -424,7 +426,7 @@ async function loadPaneView(): Promise<RenderDashboard> {
 }
 
 async function milestoneStage(): Promise<void> {
-  await stage('(a) 8-wave, 20-task milestone: pane-view.tsx <= 20 inner rows x <= 64 cols, ledger + wake-up <= 97 cols', async note => {
+  await stage('(a) 8-wave, 20-task milestone: pane-view.tsx <= 20 inner rows x <= 64 cols, ledger <= 97 + wake-up <= 74 cols', async note => {
     const render = await loadPaneView()
     const elements = { Box: 'Box', Text: 'Text', Button: 'Button' }
     let renders = 0
@@ -445,8 +447,8 @@ async function milestoneStage(): Promise<void> {
               expect([...text].length <= PANE_TEXT_WIDTH, `wave ${wave} ${tab}: ${[...text].length} cols > ${PANE_TEXT_WIDTH}: ${text}`)
               expect(!text.includes('�') && !text.includes('[['), `wave ${wave} ${tab}: U+FFFD or [[ in ${text}`)
             }
-            // v0.1.16: the title is `Swarm · <phase>`; the mission id leads the muted sub line under it.
-            expect(/^Swarm · \S/.test(laid.rows[0] ?? '') && (laid.rows[1] ?? '').startsWith('enterprise-billing-ledger-migration'), `wave ${wave} ${tab}: the title row is not first`)
+            // v0.1.16: the title is `Swarm · <phase>`; the run's branch (or the mission id) leads the muted sub line under it.
+            expect(/^Swarm · \S/.test(laid.rows[0] ?? '') && /^(swarm\/)?enterprise-billing-ledger-migration/.test(laid.rows[1] ?? ''), `wave ${wave} ${tab}: the title row is not first`)
             const last = laid.rows[laid.rows.length - 1] ?? ''
             expect(last.includes('[ Hide (Esc) ]') && (last.includes('[ Abort ]') || last.includes('[ Confirm abort? ]')), `wave ${wave} ${tab}: the Abort control is not on the last row: ${last}`)
             if (laid.rows.some(row => /^\+\d+ more/.test(row))) folded++
@@ -461,9 +463,10 @@ async function milestoneStage(): Promise<void> {
     for (const line of report) expect(line.length <= LEDGER_REPORT_MAX_COLUMNS, `ledger report line ${line.length} > ${LEDGER_REPORT_MAX_COLUMNS}: ${line}`)
     const done = { type: 'DONE', at: AT, mission_id: 'enterprise-billing-ledger-migration', staging_branch: 'swarm/enterprise-billing-ledger-migration', commits: [], summary: 'migrated 20 billing slices across 8 waves', outcomes_proven: 6, outcomes_total: 6, proof_summary: { verified: 5, total: 5, red: 0, killed: 3, waivers: 0, tags: [] } } as unknown as Extract<SwarmEvent, { type: 'DONE' }>
     const wake = formatWakePrompt(done, state, 'soak-nonce').split('\n')
-    for (const line of wake) expect(line.length <= LEDGER_REPORT_MAX_COLUMNS, `wake-up line ${line.length} > ${LEDGER_REPORT_MAX_COLUMNS}: ${line}`)
+    for (const line of wake) expect(line.length <= WAKE_PROSE_COLUMNS, `wake-up line ${line.length} > ${WAKE_PROSE_COLUMNS}: ${line}`)
+    for (const line of wake.filter(item => item.startsWith('|'))) expect(line.length <= WAKE_TABLE_MAX_COLUMNS, `wake-up table line ${line.length} > ${WAKE_TABLE_MAX_COLUMNS}: ${line}`)
     note(`${renders} renders (8 waves x 2 tabs x attention x abort latch): max ${maxRows}/${PANE_INNER_ROWS} rows, max ${maxCols}/${PANE_TEXT_WIDTH} cols, ${folded} folded`)
-    note(`${state.agentLedger.length} ledger rows: report ${report.length} lines, wake-up ${wake.length} lines, all <= ${LEDGER_REPORT_MAX_COLUMNS} cols`)
+    note(`${state.agentLedger.length} ledger rows: report ${report.length} lines, wake-up ${wake.length} lines <= ${WAKE_PROSE_COLUMNS} cols`)
   })
 }
 

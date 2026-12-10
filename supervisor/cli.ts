@@ -23,7 +23,7 @@ import { archiveIfTerminal, archiveTerminalBoard } from './board-store'
 import { formatDoctorLine, formatDoctorText, runDoctor } from './doctor'
 import { writeRunReport } from './html-report'
 import { normalizeMissionInput, validateMission } from './mission-validate'
-import { preflightMission } from './preflight'
+import { preflightAndHydrate, preflightMission } from './preflight'
 import { preflightCodes } from '../shared/preflight'
 import { runScout } from './scout-runner'
 import { runGhRead } from './gh-read'
@@ -198,10 +198,19 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       const top = typeof given === 'object' && given !== null && !Array.isArray(given) ? (given as Record<string, unknown>) : {}
       const extra = flags['--preflight-json'] === undefined ? {} : (parseJsonFlag(flags['--preflight-json'], '--preflight-json', 'USAGE') as Record<string, unknown> | null) ?? {}
       const envVerified = typeof extra.env_verified === 'string' ? extra.env_verified : typeof top.env_verified === 'string' ? top.env_verified : undefined
-      const preflight = staging
-        ? preflightMission(repo, raw, { ...(envVerified === undefined ? {} : { env_verified: envVerified }), allow_large_scope: extra.allow_large_scope === true || top.allow_large_scope === true })
-        : undefined
+      // v0.1.16 hermetic bridge: tickets and spec_file ride along; a structurally valid plan that
+      // passes the $0 rules also has its tickets fetched read-only into .swarm/context/<id>-context.md.
+      const ticketsOf = (value: unknown) => (Array.isArray(value) ? value.filter((n): n is number => typeof n === 'number') : undefined)
+      const tickets = ticketsOf(extra.tickets) ?? ticketsOf(top.tickets)
+      const specFile = typeof extra.spec_file === 'string' ? extra.spec_file : typeof top.spec_file === 'string' ? top.spec_file : undefined
+      const extras = {
+        ...(envVerified === undefined ? {} : { env_verified: envVerified }),
+        allow_large_scope: extra.allow_large_scope === true || top.allow_large_scope === true,
+        ...(tickets === undefined ? {} : { tickets }),
+        ...(specFile === undefined ? {} : { spec_file: specFile }),
+      }
       const checked = validateMission(repo, raw)
+      const preflight = !staging ? undefined : checked.ok ? await preflightAndHydrate(repo, raw, extras) : preflightMission(repo, raw, extras)
       if (preflight !== undefined && !preflight.ok) {
         // The structural gate's errors first (as before), then every readiness problem.
         const codes = preflightCodes(preflight.failures)

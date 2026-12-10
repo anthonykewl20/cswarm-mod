@@ -61,6 +61,8 @@ export type FetchLike = (url: string, init: { method: string; headers: Record<st
 export type MeasureOptions = {
   /** Path of the candidate manifest JSON (or pass `manifest`). */
   manifestPath?: string
+  /** CLI only (v0.1.16): a JSON array of manifests measured in one call. */
+  batchPath?: string
   manifest?: unknown
   repo: string
   commit?: string
@@ -524,7 +526,32 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
 // ---------------------------------------------------------------------------------------------
 // CLI
 
-export const MEASURE_USAGE = 'usage: measure-task --manifest <path> --repo <path> [--commit <sha>] [--offline-fallback] [--strict-exact]'
+export const MEASURE_USAGE = 'usage: measure-task (--manifest <path> | --batch <manifests.json>) --repo <path> [--commit <sha>] [--offline-fallback] [--strict-exact]'
+
+/** Manifests one --batch call measures. */
+export const MEASURE_BATCH_MAX = 32
+
+export type BatchItem = { ok: true; result: MeasureResult } | { ok: false; error: { code: string; message: string } }
+
+/**
+ * v0.1.16: every manifest of a JSON array measured in one invocation (one orchestrator turn instead
+ * of N), each answered exactly as `--manifest` would answer it (an ADMIT receipt is written and
+ * HMAC-signed per item). One bad manifest is reported in its slot; the rest still measure.
+ */
+export async function measureBatch(options: Omit<MeasureOptions, 'manifestPath' | 'manifest'> & { manifests: readonly unknown[] }): Promise<BatchItem[]> {
+  if (options.manifests.length === 0) throw new CswarmError('USAGE', '--batch needs a non-empty JSON array of manifests')
+  if (options.manifests.length > MEASURE_BATCH_MAX) throw new CswarmError('USAGE', `--batch takes at most ${MEASURE_BATCH_MAX} manifests, got ${options.manifests.length}`)
+  const out: BatchItem[] = []
+  for (const manifest of options.manifests) {
+    const { manifests: _all, ...rest } = options
+    try {
+      out.push({ ok: true, result: await measureTask({ ...rest, manifest }) })
+    } catch (error) {
+      out.push({ ok: false, error: { code: error instanceof CswarmError ? error.code : 'INTERNAL_ERROR', message: error instanceof Error ? error.message : String(error) } })
+    }
+  }
+  return out
+}
 
 export function parseMeasureArgs(argv: readonly string[]): MeasureOptions {
   const options: Partial<MeasureOptions> = {}
@@ -543,6 +570,9 @@ export function parseMeasureArgs(argv: readonly string[]): MeasureOptions {
       case '--manifest':
         options.manifestPath = value()
         break
+      case '--batch':
+        options.batchPath = value()
+        break
       case '--repo':
         options.repo = value()
         break
@@ -559,7 +589,7 @@ export function parseMeasureArgs(argv: readonly string[]): MeasureOptions {
         throw new CswarmError('USAGE', `unknown argument ${JSON.stringify(flag)}`)
     }
   }
-  if (options.manifestPath === undefined || options.repo === undefined) throw new CswarmError('USAGE', '--manifest and --repo are required')
+  if ((options.manifestPath === undefined) === (options.batchPath === undefined) || options.repo === undefined) throw new CswarmError('USAGE', 'exactly one of --manifest or --batch, and --repo, are required')
   if (options.strictExact === true && options.offlineFallback === true) {
     throw new CswarmError('USAGE', '--strict-exact and --offline-fallback contradict each other')
   }
@@ -578,6 +608,15 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   try {
     const key = process.env.ANTHROPIC_API_KEY
+    if (options.batchPath !== undefined) {
+      const { batchPath, ...rest } = options
+      const parsed: unknown = JSON.parse(readFileSync(batchPath, 'utf8'))
+      const manifests = Array.isArray(parsed) ? parsed : typeof parsed === 'object' && parsed !== null && Array.isArray((parsed as { manifests?: unknown }).manifests) ? (parsed as { manifests: unknown[] }).manifests : undefined
+      if (manifests === undefined) throw new CswarmError('USAGE', '--batch must name a JSON array of manifests (or { "manifests": [...] })')
+      const results = await measureBatch({ ...rest, manifests, ...(key === undefined ? {} : { apiKey: key }) })
+      process.stdout.write(`${canonicalJson({ ok: results.every(item => item.ok), count: results.length, admitted: results.filter(item => item.ok && item.result.verdict === 'ADMIT').length, results })}\n`)
+      return results.every(item => item.ok) ? 0 : 1
+    }
     const result = await measureTask({ ...options, ...(key === undefined ? {} : { apiKey: key }) })
     process.stdout.write(`${canonicalJson({ ok: true, ...result })}\n`)
     return 0

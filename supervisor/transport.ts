@@ -15,6 +15,8 @@ import { z } from 'zod'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { deriveCapStatus } from '../shared/context-zone'
+import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS, PLAN_BLOCKER_CODES, clipAtWord } from '../shared/task-audit'
+import type { PlanBlocker, PlanBlockerCode } from '../shared/task-audit'
 import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket, WorkerBlockerKind } from '../shared/schemas'
 import { EditVerifyTracker, detectVacuousVerify, readLogForScan } from './anti-slack'
@@ -82,7 +84,7 @@ export function buildAgentChildEnv(repoRoot: string, baseEnv: NodeJS.ProcessEnv 
   return { ...buildSanitizedWorkerEnv(baseEnv), GIT_CEILING_DIRECTORIES: join(repoRoot, '.swarm', 'cache') }
 }
 
-export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'plan_waves' | 'read_staging_slice' | 'gh_read'
+export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'plan_waves' | 'read_staging_slice' | 'gh_read' | 'report_plan_blocker'
 
 /** The tools each role is given (read_staging_slice only when the reviewer's diff was truncated). */
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
@@ -90,7 +92,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
   sonnet_coder: ['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify', 'diff_worktree', 'report_blocker'],
   // gh_read (v0.1.16) is Opus-only: the Haiku/Sonnet worker tool schemas, and so their measured
   // turn-1 prefix, stay exactly as they were.
-  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves', 'gh_read'],
+  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves', 'gh_read', 'report_plan_blocker'],
   opus_reviewer: ['read_staging_slice', 'gh_read'],
 }
 
@@ -110,6 +112,7 @@ const TOOL_KIND: Readonly<Record<ToolName, ToolKind>> = {
   measure_task: 'plan',
   plan_waves: 'plan',
   gh_read: 'read',
+  report_plan_blocker: 'plan',
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -180,6 +183,8 @@ export type AgentTransportResult = {
   admitted?: Record<string, unknown>[]
   /** Orchestrator: plan_waves answered ok during this run. */
   planned?: boolean
+  /** Orchestrator (v0.1.16): report_plan_blocker ended planning; no worker may start. */
+  planBlocker?: PlanBlocker
   error?: string
 }
 
@@ -191,7 +196,9 @@ export type WorkerBlocker = { kind: WorkerBlockerKind; summary: string; requeste
  */
 export const AGENT_CLOCK_BUDGET_SEC: Readonly<Record<AgentRole, number>> = { haiku_grunt: 300, sonnet_coder: 900, opus_orchestrator: 900, opus_reviewer: 600 }
 export const DIFF_WORKTREE_MAX_BYTES = 2_400
-export const BLOCKER_SUMMARY_MAX_CHARS = 300
+export const BLOCKER_SUMMARY_MAX_CHARS = 500
+export const PLAN_BLOCKER_REASON_MAX_CHARS = 500
+export const PLAN_BLOCKER_ABORT_REASON = 'PLAN_BLOCKER'
 export const BLOCKER_PATHS_MAX = 10
 export const WORKER_BLOCKER_ABORT_REASON = 'WORKER_BLOCKER'
 
@@ -561,6 +568,8 @@ type Session = {
   maxTurns?: number
   /** Set by report_blocker: the run stops right after the call. */
   blocker?: WorkerBlocker
+  /** Set by report_plan_blocker (orchestrator): planning stops right after the call. */
+  planBlocker?: PlanBlocker
   /** For specs: the clock the footer reads. */
   nowMs?: () => number
 }
@@ -587,6 +596,10 @@ function progress(session: Session, patch: ProgressPatch): void {
 
 /** Gate, run and bound one tool call. Denials and errors go back to the model as error text. */
 async function guarded(session: Session, name: ToolName, run: () => Promise<string> | string): Promise<CallToolResult> {
+  // v0.1.16: from turn 5 the orchestrator may only finish: measure, plan_waves or report_plan_blocker.
+  if (orchestratorToolFrozen(session.request.role, session.breaker.currentTurn, name)) {
+    return text(`TURN_FREEZE: turn ${session.breaker.currentTurn} of ${ORCHESTRATOR_MAX_TURNS}; ${name} is closed. Call plan_waves with the admitted tasks now, or report_plan_blocker.${sessionClock(session)}`, true)
+  }
   const gate = session.breaker.checkTool(TOOL_KIND[name])
   if (!gate.allow) return text(gate.reason, true)
   let body: string
@@ -805,7 +818,7 @@ function diffWorktree(session: Session, rawPath: unknown, statOnly: boolean): st
  */
 function reportBlocker(session: Session, args: { kind: string; summary: string; requested_paths?: string[] }): string {
   if (!(WORKER_BLOCKER_KINDS as readonly string[]).includes(args.kind)) throw new CswarmError('INVALID_BLOCKER', `kind must be one of ${WORKER_BLOCKER_KINDS.join(', ')}`)
-  const summary = args.summary.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, BLOCKER_SUMMARY_MAX_CHARS)
+  const summary = clipAtWord(args.summary, BLOCKER_SUMMARY_MAX_CHARS)
   if (summary === '') throw new CswarmError('INVALID_BLOCKER', 'summary must say what blocks the task; name the missing file, command or decision in one sentence')
   const paths: string[] = []
   for (const raw of (args.requested_paths ?? []).slice(0, BLOCKER_PATHS_MAX)) {
@@ -818,6 +831,25 @@ function reportBlocker(session: Session, args: { kind: string; summary: string; 
     setImmediate(() => session.abortController.abort(WORKER_BLOCKER_ABORT_REASON))
   }
   return `BLOCKER_RECORDED: ${args.kind}. Your run ends now; the supervisor takes it from here.`
+}
+
+/** v0.1.16: from ORCHESTRATOR_FREEZE_TURN the orchestrator's survey tools close; only finishing ones answer. */
+export function orchestratorToolFrozen(role: AgentRole, turn: number, name: ToolName): boolean {
+  return role === 'opus_orchestrator' && turn >= ORCHESTRATOR_FREEZE_TURN && name !== 'measure_task' && name !== 'plan_waves' && name !== 'report_plan_blocker'
+}
+
+/** report_plan_blocker: the orchestrator stops planning; the engine ends the run NEEDS_USER with 0 workers. */
+function reportPlanBlocker(session: Session, args: { code: string; reason: string; missing_items?: string[] }): string {
+  if (!(PLAN_BLOCKER_CODES as readonly string[]).includes(args.code)) throw new CswarmError('INVALID_BLOCKER', `code must be one of ${PLAN_BLOCKER_CODES.join(', ')}`)
+  const reason = clipAtWord(args.reason, PLAN_BLOCKER_REASON_MAX_CHARS)
+  if (reason === '') throw new CswarmError('INVALID_BLOCKER', 'reason must say what the mission lacks, in one or two sentences')
+  const missing = (args.missing_items ?? []).map(item => clipAtWord(item, 160)).filter(item => item !== '').slice(0, 10)
+  if (session.planBlocker === undefined) {
+    session.planBlocker = { code: args.code as PlanBlockerCode, reason, missing_items: missing }
+    progress(session, { current_action: `plan blocked: ${args.code}` })
+    setImmediate(() => session.abortController.abort(PLAN_BLOCKER_ABORT_REASON))
+  }
+  return `PLAN_BLOCKER_RECORDED: ${args.code}. Planning ends now; no worker starts and the user is asked.`
 }
 
 /** `<repo>/.swarm/logs/verify-<agent_run_id>-<seq>.log`: the raw, uncompacted output of one run_verify. */
@@ -898,6 +930,8 @@ const candidateShape = {
   test_seam: z.string().max(TEST_SEAM_MAX_CHARS).describe('The public interface the tests cross: API, CLI, endpoint or package boundary.').optional(),
 }
 const candidateArg = z.object(candidateShape).loose()
+/** Candidates one batched measure_task call takes. */
+export const MEASURE_BATCH_MAX = 12
 
 /** One typed adapter: the SDK validates args against `inputSchema` before calling the handler. */
 function defineTool<A>(name: ToolName, description: string, inputSchema: Record<string, z.ZodType>, handler: (args: A) => Promise<CallToolResult>): SdkMcpToolDefinition {
@@ -949,7 +983,27 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
         async (args: { kind: string; summary: string; requested_paths?: string[] }) => guarded(session, 'report_blocker', () => reportBlocker(session, args)),
       ),
     measure_task: () =>
-      defineTool('measure_task', "Measure a candidate task's exact turn-1 context at the staging head: ADMIT with receipt_hash, or MUST_SPLIT with over_by and the largest pieces.", { candidate: candidateArg.describe('One candidate task.') }, async (args: { candidate: Record<string, unknown> }) => guarded(session, 'measure_task', () => measure(session, args.candidate))),
+      defineTool(
+        'measure_task',
+        "Measure candidate tasks' exact turn-1 context at the staging head: ADMIT with receipt_hash, or MUST_SPLIT with over_by and the largest pieces. Pass every candidate in candidates for one call.",
+        { candidate: candidateArg.describe('One candidate task.').optional(), candidates: z.array(candidateArg).min(1).max(MEASURE_BATCH_MAX).describe('Every candidate task, measured in one call.').optional() },
+        async (args: { candidate?: Record<string, unknown>; candidates?: Record<string, unknown>[] }) =>
+          guarded(session, 'measure_task', async () => {
+            const list = [...(args.candidate === undefined ? [] : [args.candidate]), ...(args.candidates ?? [])]
+            if (list.length === 0) throw new CswarmError('USAGE', 'give candidate or candidates')
+            if (list.length === 1) return measure(session, list[0] as Record<string, unknown>)
+            const out: string[] = []
+            for (const candidate of list) out.push(`${typeof candidate.task_id === 'string' ? candidate.task_id : '?'}: ${await measure(session, candidate).catch(error => `${error instanceof CswarmError ? error.code : 'ERROR'}: ${messageOf(error)}`)}`)
+            return out.join('\n')
+          }),
+      ),
+    report_plan_blocker: () =>
+      defineTool(
+        'report_plan_blocker',
+        'Stop planning before any worker starts and hand the mission back to the user.',
+        { code: z.enum(PLAN_BLOCKER_CODES as unknown as [string, ...string[]]), reason: z.string().min(1).max(2_000), missing_items: z.array(z.string()).max(20).optional() },
+        async (args: { code: string; reason: string; missing_items?: string[] }) => guarded(session, 'report_plan_blocker', () => reportPlanBlocker(session, args)),
+      ),
     plan_waves: () =>
       defineTool('plan_waves', 'Verify receipts, coverage and dependencies of every admitted task, pack them into waves and write the board.', { tasks: z.array(candidateArg).min(1).describe('Every admitted task, each with its receipt_hash.') }, async (args: { tasks: Record<string, unknown>[] }) => guarded(session, 'plan_waves', () => plan(session, args.tasks))),
   }
@@ -1188,6 +1242,7 @@ export class SdkAgentTransport implements AgentTransport {
     if (breaker.isHardCapped || reason === HARD_CAP_ABORT_REASON) outcome = 'HARD_CAPPED'
     else if (breaker.isFastFailed) outcome = 'NEED_CONTEXT'
     else if (session.blocker !== undefined) outcome = session.blocker.kind === 'missing_slice' ? 'NEED_CONTEXT' : 'FAILED'
+    else if (session.planBlocker !== undefined) outcome = 'FAILED'
     else if (wrapUpExceeded) outcome = 'SOFT_CAPPED'
     else if (abortController.signal.aborted) outcome = 'ABORTED'
     else if (failure !== undefined || lastResult === undefined) outcome = 'FAILED'
@@ -1233,6 +1288,7 @@ export class SdkAgentTransport implements AgentTransport {
       ...(request.role === 'sonnet_coder' ? { verifyRuns: session.verifyRuns, editVerify: session.editVerify.ledger() } : {}),
       ...(snapshot.missing_files.length > 0 ? { missingFiles: snapshot.missing_files } : {}),
       ...(session.blocker === undefined ? {} : { blocker: session.blocker }),
+      ...(session.planBlocker === undefined ? {} : { planBlocker: session.planBlocker }),
       ...(request.role === 'opus_orchestrator' ? { admitted: [...session.admitted.values()], planned: session.planned } : {}),
       ...(failure === undefined ? {} : { error: failure }),
     }

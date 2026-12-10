@@ -2,6 +2,7 @@
 // wave, every dependency DONE), a receipt whose HMAC, policy, staging commit and manifest all
 // still hold, and the model, effort and tools the policy pins for its tier. Nothing here asks a
 // model anything.
+import { auditTaskPacket } from '../shared/task-audit'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -171,6 +172,10 @@ export class SpawnGate {
       const extra = request.requestedTools.filter(tool => !allowedTools.includes(tool))
       if (extra.length > 0) fail('TOOL_OVERRIDE_FORBIDDEN', `${tier} workers may not use ${extra.join(', ')}`, extra)
     }
+
+    // v0.1.16 hermetic bridge: the last check before a worker starts (a packet plan-waves never saw included).
+    const audit = auditTaskPacket(task)
+    if (audit[0] !== undefined) fail(audit[0].code, audit.map(issue => issue.message).join('; '))
 
     const stagingHead = this.stagingHead(board.staging_branch)
     const receipt = await this.verifyReceipt(task, policy, policyHash, stagingHead)

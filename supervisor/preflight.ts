@@ -2,11 +2,15 @@
 // an existing file or a valid greenfield target, every verify command's executable, package script
 // and script file exist, and an untracked root .env is noted. The text rules live in
 // shared/preflight.ts (the Mod runs those too, before it spawns anything).
-import { accessSync, constants, lstatSync, readFileSync, statSync } from 'node:fs'
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { delimiter, isAbsolute, join, posix } from 'node:path'
 
 import { UNTRACKED_ENV_NOTE, preflightPlanOf, preflightText } from '../shared/preflight'
 import type { PreflightFailure, PreflightPlan } from '../shared/preflight'
+import { runGhRead } from './gh-read'
+import type { GhExec } from './gh-read'
+import { discoverRepoProfile } from './repo-profile'
+import { scrubSecrets } from './scrub'
 import { git, resolveRepoRoot } from './support'
 
 export type PreflightSummary = {
@@ -20,6 +24,8 @@ export type PreflightSummary = {
   notes: string[]
   /** What Main Chat said it probed, as given (one line). */
   env_verified?: string
+  /** The hydrated cross-tier context the orchestrator reads on turn 1 (tickets and spec_file). */
+  context?: { path: string; tickets: number[]; bytes: number }
 }
 
 export type PreflightResult = { ok: boolean; failures: PreflightFailure[]; summary: PreflightSummary }
@@ -266,8 +272,6 @@ function classifyFiles(repoRoot: string, files: readonly string[]): { summary: P
   const clean = files.map(file => file.replace(/^\.\//, '').replace(/:\d+(?:-\d+)?$/, ''))
   clean.forEach((file, index) => {
     if (file === '' || /[*?[\]]|\.\.\.|…/.test(file) || file.endsWith('/')) return // reported by the text rules
-    // Absolute, `..`, .swarm/ and .git/ paths: the structural gate (checkScope) reports those.
-    if (file.startsWith('/') || file.split('/').some(part => part === '..' || part === '.git') || file === '.swarm' || file.startsWith('.swarm/')) return
     const abs = join(repoRoot, ...file.split('/'))
     if (isDir(abs)) {
       problems.push(`files[${index}] ${JSON.stringify(files[index])} is a directory; list the files in it the workers will edit`)
@@ -307,11 +311,12 @@ function classifyFiles(repoRoot: string, files: readonly string[]): { summary: P
  * then the files, the verify commands and the .env note. `extras` carries env_verified and
  * allow_large_scope when they travel apart from the packet (the Mod sends the packet it built).
  */
-export function preflightMission(repo: string, input: unknown, extras: { env_verified?: string; allow_large_scope?: boolean } = {}, pathEnv: string = process.env.PATH ?? ''): PreflightResult {
+export function preflightMission(repo: string, input: unknown, extras: PreflightExtras = {}, pathEnv: string = process.env.PATH ?? ''): PreflightResult {
   const repoRoot = resolveRepoRoot(repo)
   const base = preflightPlanOf(input)
   const plan: PreflightPlan = {
     ...base,
+    tickets: [...new Set([...base.tickets, ...(extras.tickets ?? []).filter(n => Number.isSafeInteger(n) && n > 0)])].sort((a, b) => a - b),
     ...(extras.env_verified === undefined ? {} : { envVerified: extras.env_verified }),
     ...(extras.allow_large_scope === true ? { allowLargeScope: true } : {}),
   }
@@ -323,7 +328,7 @@ export function preflightMission(repo: string, input: unknown, extras: { env_ver
     for (const detail of verifyProblems(ctx, cmd, index)) failures.push({ code: 'PREFLIGHT_VERIFY_INVALID', detail })
   })
   // Keep the codes in the gate's own order (text rules first, then scope, then verify).
-  const order = ['PREFLIGHT_UNRESOLVED_REQUIREMENTS', 'PREFLIGHT_HEDGED_PLAN', 'PREFLIGHT_SCOPE_INVALID', 'PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_HOST_DELIVERY_IN_WORKER', 'PREFLIGHT_VERIFY_INVALID', 'PREFLIGHT_ENV_UNPROBED']
+  const order = ['PREFLIGHT_UNRESOLVED_REQUIREMENTS', 'PREFLIGHT_HEDGED_PLAN', 'PREFLIGHT_SCOPE_INVALID', 'PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX', 'PREFLIGHT_VERIFY_INVALID', 'PREFLIGHT_UNRESOLVED_TICKETS']
   failures.sort((a, b) => order.indexOf(a.code) - order.indexOf(b.code))
   const env = (plan.envVerified ?? '').replace(/\s+/g, ' ').trim()
   return {
@@ -337,3 +342,115 @@ export function preflightMission(repo: string, input: unknown, extras: { env_ver
   }
 }
 
+
+/** What travels beside the packet: Main Chat's probe note, the batch override, tickets and spec_file. */
+export type PreflightExtras = { env_verified?: string; allow_large_scope?: boolean; tickets?: readonly number[]; spec_file?: string }
+
+/** The hydrated context file's caps: per ticket body, and the whole file the orchestrator reads. */
+export const TICKET_BODY_MAX_CHARS = 6_000
+export const CONTEXT_FILE_MAX_CHARS = 24_000
+export const SPEC_FILE_MAX_BYTES = 64 * 1024
+
+/** `.swarm/context/<mission_id>-context.md`, repo-relative. */
+export function contextFileRel(missionId: string): string {
+  return `.swarm/context/${missionId}-context.md`
+}
+
+/** The issue numbers a spec file documents under a Markdown heading (`## #3923 ...`, `### GH-3923`). */
+export function documentedTickets(spec: string): Set<number> {
+  const out = new Set<number>()
+  for (const line of spec.split('\n')) {
+    if (!/^#{1,6}\s/.test(line)) continue
+    for (const hit of line.matchAll(/(?:#|GH-|issues\/)(\d{1,7})\b/g)) out.add(Number(hit[1]))
+  }
+  return out
+}
+
+function missionIdOf(input: unknown): string | undefined {
+  const top = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {}
+  const packet = typeof top.mission === 'object' && top.mission !== null ? (top.mission as Record<string, unknown>) : top
+  const id = typeof packet.mission_id === 'string' ? packet.mission_id : typeof packet.id === 'string' ? packet.id : undefined
+  return id !== undefined && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) ? id : undefined
+}
+
+/** A spec_file: repo-relative, inside the repo, a file of at most SPEC_FILE_MAX_BYTES. */
+function readSpecFile(repoRoot: string, rel: string): { ok: true; text: string } | { ok: false; detail: string } {
+  const clean = rel.replace(/^\.\//, '')
+  if (clean === '' || isAbsolute(clean) || clean.split('/').includes('..')) return { ok: false, detail: `spec_file ${JSON.stringify(rel)} must be a repo-relative path (e.g. .swarm/specs/batch-1.md)` }
+  const abs = join(repoRoot, ...clean.split('/'))
+  if (!isFile(abs)) return { ok: false, detail: `spec_file ${JSON.stringify(rel)} does not exist: write it first (Write tool), then call propose_mission` }
+  const size = statSync(abs).size
+  if (size > SPEC_FILE_MAX_BYTES) return { ok: false, detail: `spec_file ${JSON.stringify(rel)} is ${size} bytes; keep it under ${SPEC_FILE_MAX_BYTES}` }
+  return { ok: true, text: readFileSync(abs, 'utf8') }
+}
+
+type FetchedTicket = { number: number; title: string; state: string; labels: string[]; body: string }
+
+function cap(text: string, max: number): string {
+  if (text.length <= max) return text
+  const cut = text.slice(0, max - 1)
+  const at = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf(' '))
+  return `${(at > max / 2 ? cut.slice(0, at) : cut).trimEnd()}…`
+}
+
+/**
+ * The full gate (v0.1.16 hermetic bridge): the $0 text and disk rules, then ticket hydration. Every
+ * issue the plan cites (tickets, or #NNNN / GH-NNNN / issue URLs in goal, checks and guards) is
+ * either documented under a heading in spec_file or fetched with gh_read (shell: false, the repo
+ * profile's account when Main Chat named none) and written, scrubbed and capped, to
+ * `.swarm/context/<mission_id>-context.md` for the orchestrator's first turn. A ticket that is
+ * neither is PREFLIGHT_UNRESOLVED_TICKETS. Nothing is fetched when the $0 rules already refused.
+ */
+export async function preflightAndHydrate(repo: string, input: unknown, extras: PreflightExtras = {}, deps: { exec?: GhExec; env?: Record<string, string | undefined>; pathEnv?: string } = {}): Promise<PreflightResult> {
+  const repoRoot = resolveRepoRoot(repo)
+  const result = preflightMission(repoRoot, input, extras, deps.pathEnv ?? process.env.PATH ?? '')
+  const missionId = missionIdOf(input)
+  const tickets = [...new Set([...preflightPlanOf(input).tickets, ...(extras.tickets ?? [])])].filter(n => Number.isSafeInteger(n) && n > 0).sort((a, b) => a - b)
+  if (!result.ok) return result
+  let spec: string | undefined
+  if (extras.spec_file !== undefined && extras.spec_file.trim() !== '') {
+    const read = readSpecFile(repoRoot, extras.spec_file.trim())
+    if (!read.ok) return { ok: false, failures: [{ code: 'PREFLIGHT_UNRESOLVED_TICKETS', detail: read.detail }], summary: result.summary }
+    spec = read.text
+  }
+  const documented = spec === undefined ? new Set<number>() : documentedTickets(spec)
+  const fetched: FetchedTicket[] = []
+  const failures: PreflightFailure[] = []
+  const ghUser = discoverRepoProfile(repoRoot).defaultGhUser
+  for (const n of tickets.filter(t => !documented.has(t))) {
+    const out = await runGhRead({ repoRoot, args: ['issue', 'view', String(n), '--json', 'number,title,state,labels,body'], ...(ghUser === undefined ? {} : { ghUser }), ...(deps.exec === undefined ? {} : { exec: deps.exec }), ...(deps.env === undefined ? {} : { env: deps.env }) })
+    let parsed: Record<string, unknown> | undefined
+    if (out.ok) {
+      try {
+        parsed = JSON.parse(out.output) as Record<string, unknown>
+      } catch {
+        parsed = undefined
+      }
+    }
+    if (parsed === undefined || typeof parsed.title !== 'string') {
+      const why = out.ok ? 'gh answered no issue JSON' : `${out.code}: ${out.message}`
+      failures.push({ code: 'PREFLIGHT_UNRESOLVED_TICKETS', detail: `#${n} could not be fetched (${why}) and spec_file has no heading for it` })
+      continue
+    }
+    const labels = Array.isArray(parsed.labels) ? parsed.labels.map(item => (typeof item === 'object' && item !== null && typeof (item as { name?: unknown }).name === 'string' ? (item as { name: string }).name : '')).filter(name => name !== '') : []
+    fetched.push({ number: n, title: parsed.title, state: typeof parsed.state === 'string' ? parsed.state : '?', labels, body: typeof parsed.body === 'string' ? parsed.body : '' })
+  }
+  if (failures.length > 0) return { ok: false, failures, summary: result.summary }
+  if (missionId === undefined) return result
+  const rel = contextFileRel(missionId)
+  const abs = join(repoRoot, ...rel.split('/'))
+  if (spec === undefined && fetched.length === 0) {
+    // A plan with no tickets and no spec leaves no stale context from an earlier plan of the same id.
+    rmSync(abs, { force: true })
+    return result
+  }
+  const parts = [`# Mission context: ${missionId}`, '', 'Hydrated by propose_mission (Main Chat). Workers cannot read GitHub: copy the concrete files, symbols and behavior each task needs into its contract.', '']
+  if (spec !== undefined) parts.push(`## spec_file: ${extras.spec_file?.trim()}`, '', scrubSecrets(spec).trim(), '')
+  for (const ticket of fetched) {
+    parts.push(`## #${ticket.number} ${ticket.title.replace(/\s+/g, ' ').trim()} (${ticket.state.toLowerCase()}${ticket.labels.length > 0 ? `; ${ticket.labels.join(', ')}` : ''})`, '', cap(scrubSecrets(ticket.body).trim() || '(no description)', TICKET_BODY_MAX_CHARS), '')
+  }
+  const text = `${cap(parts.join('\n'), CONTEXT_FILE_MAX_CHARS).trimEnd()}\n`
+  mkdirSync(join(repoRoot, '.swarm', 'context'), { recursive: true, mode: 0o700 })
+  writeFileSync(abs, text, { mode: 0o600 })
+  return { ...result, summary: { ...result.summary, context: { path: rel, tickets, bytes: Buffer.byteLength(text) } } }
+}

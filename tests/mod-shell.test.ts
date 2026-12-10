@@ -520,7 +520,7 @@ describe('event pump and wake-ups', () => {
     expect(wake.split('\n').filter(line => line.startsWith('## '))).toEqual([])
   })
 
-  test('DONE and BLOCKED wake-ups carry the proof ledger summary in plain words (lines at most 97 columns)', async ($, on) => {
+  test('DONE and BLOCKED wake-ups carry the proof ledger summary in plain words (lines at most 74 columns)', async ($, on) => {
     const h = await launched($, on)
     const proof_summary = { verified: 2, total: 3, red: 1, killed: 2, waivers: 2, tags: ['few-ops', 'wiring'], tiers: { exhaustive: 1, bounded: 0, sampled: 1 } }
     await h.feed({ ...doneEvent, proof_summary } as SwarmEvent, { exit: { code: 0, signal: null } })
@@ -529,17 +529,17 @@ describe('event pump and wake-ups', () => {
     // One line would be 111 columns: the gates move to a second line, waiver tags intact.
     expect(line).toBe('Proofs: 2/3 verified (1 exhaustive, 1 sampled) · red-on-base 1')
     expect(wake).toContain(`${line}\nProof gates: mutants 2 killed · waivers 2 (few-ops, wiring)`)
-    expect(line.length).toBeLessThanOrEqual(97)
+    expect(line.length).toBeLessThanOrEqual(74)
   })
 
-  test('a "no verification" run wakes with NOTHING WAS VERIFIED, verbatim (at most 97 columns)', async ($, on) => {
+  test('a "no verification" run wakes with NOTHING WAS VERIFIED, verbatim (at most 74 columns)', async ($, on) => {
     const h = await launched($, on)
     const proof_summary = { verified: 1, total: 1, red: 0, killed: 0, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 0 }, verification_disabled: true }
     await h.feed({ ...doneEvent, proof_summary } as SwarmEvent, { exit: { code: 0, signal: null } })
     const wake = h.prompts[1]?.text ?? ''
     const line = wake.split('\n').find(item => item.startsWith('Proofs: ')) ?? ''
     expect(line).toBe('Proofs: NOTHING WAS VERIFIED (disabled via "no verification" in brief)')
-    expect(line.length).toBeLessThanOrEqual(97)
+    expect(line.length).toBeLessThanOrEqual(74)
   })
 
   test('a BLOCKED wake-up with no waivers says none', async ($, on) => {
@@ -873,7 +873,7 @@ describe('v0.1.16 TUI and doctor fixes', () => {
     expect(wake).toContain('Branch: swarm/csv-export (1 commit ahead of main; main untouched)')
     expect(wake).not.toContain('Report this to the user')
     expect(wake).not.toMatch(/commit\(s\)|wave\(s\)/)
-    for (const line of wake.split('\n')) expect(line.length).toBeLessThanOrEqual(97)
+    for (const line of wake.split('\n')) expect(line.length).toBeLessThanOrEqual(74)
   })
 
   test('only the active tab is drawn as primary; the other is dim', async ($, on) => {
@@ -1185,7 +1185,7 @@ describe('v0.1.16 native UX: auto governance, quiet drafts, flat plans, plain to
     expect((await ui.find({ type: 'Button', key: 'dismiss' }))?.text).toBe('Dismiss')
     const schema = h.schemas.propose_mission as { required: string[]; properties: Record<string, unknown> }
     expect(schema.required).toEqual(['id', 'goal', 'files', 'checks', 'verify'])
-    expect(Object.keys(schema.properties)).toEqual(['id', 'goal', 'files', 'checks', 'verify', 'guards', 'env_verified', 'allow_large_scope', 'fast_track', 'no_verification'])
+    expect(Object.keys(schema.properties)).toEqual(['id', 'goal', 'files', 'checks', 'verify', 'guards', 'tickets', 'spec_file', 'env_verified', 'allow_large_scope', 'fast_track', 'no_verification'])
     expect(JSON.stringify(schema).length).toBeLessThan(2_000)
   })
 
@@ -1342,5 +1342,77 @@ describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /appr
     const ui = await $.ui.mount(PANE)
     expect((await ui.find({ text: /^Draft set aside/ }))?.text).toBe(`Draft set aside · ${MISSION_ID}`)
     expect(await ui.find({ text: /not appr|was set aside/ })).toBeUndefined()
+  })
+})
+
+describe('v0.1.16 hermetic bridge: readiness gate, worker capabilities, split-screen wake-ups', () => {
+  const STAGING = { branch: 'swarm/csv-export', base_branch: 'main', base_commit: BASE_COMMIT, head_commit: 'e'.repeat(40), commits_ahead: 1, staged: ['T1'], base_untouched: true }
+  const ticketPlan = { id: 'g2-verdicts', goal: 'Fix health verdicts for #3923', files: ['src/verdict.ts'], checks: ['verdictOf returns fail on two probe timeouts'], verify: ['npm test'] }
+  const refused = {
+    exitCode: 1,
+    json: {
+      ok: false,
+      code: 'PREFLIGHT_OUT_OF_SANDBOX',
+      codes: ['PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX'],
+      errors: ['PREFLIGHT_BATCH_TOO_LARGE: 7 tickets in one batch (#3923, #3924, #3927, #3928, #3937, #3938, #3939); the limit is 5.', 'PREFLIGHT_OUT_OF_SANDBOX: verify[0] "scripts/safe-merge --dry-run" needs safe-merge, which workers do not have.'],
+    },
+  }
+
+  test('propose_mission sends tickets, spec_file and env_verified as --preflight-json; a PREFLIGHT refusal stages nothing', async ($, on) => {
+    const h = harness(on, { 'validate-mission': refused })
+    await start($)
+    const text = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...ticketPlan, tickets: [3923], spec_file: '.swarm/specs/g2.md', env_verified: 'docker compose ps: db healthy' } as never))
+    const argv = h.runs[h.runs.length - 1] ?? []
+    expect(argv.slice(2, 6)).toEqual(['validate-mission', '--repo', argv[4] ?? '', '--stdin'])
+    const at = argv.indexOf('--preflight-json')
+    expect(JSON.parse(argv[at + 1] ?? '{}')).toEqual({ tickets: [3923], spec_file: '.swarm/specs/g2.md', env_verified: 'docker compose ps: db healthy' })
+    expect(text.replace(/\n {2}/g, ' ')).toMatch(/^propose_mission refused: PREFLIGHT_BATCH_TOO_LARGE, PREFLIGHT_OUT_OF_SANDBOX/)
+    expect(text).toContain('7 tickets in one batch')
+    expect(text).toContain('Next (PREFLIGHT_OUT_OF_SANDBOX):')
+    for (const line of text.split('\n')) expect(line.length, line).toBeLessThanOrEqual(88)
+    expect(h.opens).not.toContain('cswarm-dashboard')
+    const ui = await $.ui.mount(PANE)
+    expect(await ui.find({ type: 'Button', key: 'approve' })).toBeUndefined()
+  })
+
+  test('after /clear (no fresh session.start) propose_mission reads the host cwd instead of failing closed', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk })
+    on('session.cwd' as never, (() => ({ value: CWD })) as never)
+    const text = okText(await $.tool.call({ tool: TOOL('propose_mission'), ...ticketPlan, id: MISSION_ID } as never))
+    expect(text).toContain('Staged plan')
+    expect(h.runs[h.runs.length - 1]?.slice(2, 5)).toEqual(['validate-mission', '--repo', CWD])
+  })
+
+  test('the routing block tells Main Chat what workers have and lack, and how to recover from BLOCKED', async ($, on) => {
+    harness(on)
+    on('prompt.context', (_, e) => ({ blocks: e.blocks }))
+    await start($)
+    const context = await $.prompt.context({ blocks: [] })
+    const policy = context.blocks.find(block => block.name === 'cswarmRouting')?.text ?? ''
+    expect(policy).toContain('isolated git worktree')
+    expect(policy).toContain('gh or GitHub ticket bodies, SSH, VPN, live DEV')
+    expect(policy).toContain('/swarm-reset')
+  })
+
+  test('a worker-blocker wake-up: 5-column ledger <= 58, prose <= 74, a whole-word reason with no stale suffix', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'fix the verdicts')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    // Three agents with long ids and six-figure totals: the widest ledger the wake-up must still fit.
+    const orch = { ...usageEvent, agent_run_id: 'orch-w1', role: 'orchestrator', tier: 'opus_orchestrator', primary_model: 'claude-opus-5-5', task_id: undefined, task_title: 'Plan mission waves', turn: 6, max_turns: 6, step_context_tokens: 118_400 } as SwarmEvent
+    const sibling = { ...usageEvent, agent_run_id: 'w1-G2-verdicts-admin-badge', task_id: 'G2-verdicts-admin-badge', step_context_tokens: 111_900 } as SwarmEvent
+    await h.feed(planEvent, progressEvent, orch, usageEvent, sibling)
+    const reason = 'WORKER_BLOCKER_MISSING_ENV_OR_CRED: T1: The seven issues exist only on GitHub. I have no gh, shell or scripts/safe-merge in this worktree, so I cannot read their acceptance criteria.'
+    await h.feed({ ...blockedEvent, code: 'WORKER_BLOCKER_MISSING_ENV_OR_CRED', reason, staging: STAGING } as SwarmEvent, { exit: { code: 1, signal: null } })
+    const wake = h.prompts[1]?.text ?? ''
+    expect(wake).not.toContain('nothing was merged')
+    expect(wake).toContain('acceptance criteria.')
+    const table = wake.split('\n').filter(line => line.startsWith('|'))
+    expect(table.length).toBeGreaterThanOrEqual(3)
+    expect(table[0]).toMatch(/^\| Agent +\| Model +\| Trn \| +Peak \| Tokens \|$/)
+    for (const line of table) expect(line.length, line).toBeLessThanOrEqual(58)
+    for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(74)
   })
 })

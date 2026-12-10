@@ -5,14 +5,16 @@
 // depends on an unprobed external stack is refused before anything is staged. These are the text
 // rules; supervisor/preflight.ts adds the disk rules (files, executables, package scripts, .env).
 
+import { outOfSandbox, ticketRefs } from './task-audit'
+
 export type PreflightCode =
   | 'PREFLIGHT_UNRESOLVED_REQUIREMENTS'
   | 'PREFLIGHT_HEDGED_PLAN'
   | 'PREFLIGHT_SCOPE_INVALID'
   | 'PREFLIGHT_BATCH_TOO_LARGE'
-  | 'PREFLIGHT_HOST_DELIVERY_IN_WORKER'
+  | 'PREFLIGHT_OUT_OF_SANDBOX'
   | 'PREFLIGHT_VERIFY_INVALID'
-  | 'PREFLIGHT_ENV_UNPROBED'
+  | 'PREFLIGHT_UNRESOLVED_TICKETS'
 
 export type PreflightFailure = { code: PreflightCode; detail: string }
 
@@ -24,23 +26,26 @@ export type PreflightPlan = {
   verify: readonly string[]
   guards: readonly string[]
   openQuestions: readonly string[]
+  /** Issue numbers the plan covers: its `tickets` plus every `#NNNN` its goal, checks and guards cite. */
+  tickets: readonly number[]
   envVerified?: string
   allowLargeScope?: boolean
 }
 
 export const PREFLIGHT_MAX_FILES = 12
 export const ENV_VERIFIED_MAX = 120
+/** Tickets one batch may cover without allow_large_scope. */
+export const PREFLIGHT_MAX_TICKETS = 5
 
 /** One line per code: what Main Chat does next. */
 export const PREFLIGHT_GUIDANCE: Readonly<Record<PreflightCode, string>> = {
   PREFLIGHT_UNRESOLVED_REQUIREMENTS: 'Resolve every open question first: probe the repo and environment (Read/Grep/Glob, read-only Bash, scout_repo) or ask the user with AskUserQuestion, then call propose_mission.',
   PREFLIGHT_HEDGED_PLAN: '/approve runs unattended: a plan may not defer a prerequisite or guess its scope. Probe the repo/environment or ask the user via AskUserQuestion BEFORE calling propose_mission; do not stage a plan with caveats.',
   PREFLIGHT_SCOPE_INVALID: 'List every file the workers will edit or create, one repo-relative file path each (no directories, globs or "..."); inspect them first. A typo or a guessed path fails the PreToolUse scope lock after /approve.',
-  PREFLIGHT_BATCH_TOO_LARGE: `Split the milestone into focused, file-complete batches (1-5 tickets, <= ${PREFLIGHT_MAX_FILES} files per mission) whose files you have inspected, and stage one batch at a time; pass allow_large_scope: true only when the user asked for one large batch.`,
-  PREFLIGHT_HOST_DELIVERY_IN_WORKER: 'Workers verify code inside isolated .swarm/worktrees/* checkouts on swarm/<id>; run PR creation, scripts/safe-merge, pushes and live-DEV deployment checks in Main Chat after the swarm reaches DONE.',
-  PREFLIGHT_VERIFY_INVALID: 'Each verify command must run in a fresh worktree as given: its executable on PATH or in node_modules/.bin, vendor/bin or .venv/bin, its npm/pnpm/yarn/composer script defined, its script file present. Read package.json / composer.json / scripts/ first.',
-  PREFLIGHT_ENV_UNPROBED:
-    'Verify command depends on external stack/network/E2E. Probe the actual script, stack, and target reachability in Main Chat first (or ask the user via AskUserQuestion), then pass a 1-line env_verified summary—or keep worker verify to worktree-runnable tests and run live-DEV E2E in Main Chat after DONE.',
+  PREFLIGHT_BATCH_TOO_LARGE: `Split the milestone into focused, file-complete batches (1-${PREFLIGHT_MAX_TICKETS} tickets, <= ${PREFLIGHT_MAX_FILES} files per mission) whose files you have inspected, and stage one batch at a time; pass allow_large_scope: true only when the user asked for one large batch.`,
+  PREFLIGHT_OUT_OF_SANDBOX: 'Workers run in an isolated worktree with no gh, SSH, VPN, live DEV or host scripts. Do that work in Main Chat (gh_read, probes) before the swarm, or after DONE (gh pr create, scripts/safe-merge, live-DEV checks); keep verify to worktree tests, build and typecheck.',
+  PREFLIGHT_UNRESOLVED_TICKETS: 'Workers cannot read GitHub. Each cited #NNNN must be fetched (gh_read issue view, or pass gh_user) or documented under a heading naming it in spec_file (.swarm/specs/<name>.md); then call propose_mission again.',
+  PREFLIGHT_VERIFY_INVALID: 'Each verify command must run in a fresh worktree as given: its executable on PATH or in node_modules/.bin, vendor/bin or .venv/bin, its npm/pnpm/yarn/composer script defined, its script file present. A Docker/Playwright/E2E/network verify also needs env_verified (one line on what you probed). Read package.json / composer.json / scripts/ first.',
 }
 
 type Rule = { pattern: RegExp; label: string }
@@ -65,8 +70,6 @@ const CONDITIONAL_SKIPS: readonly Rule[] = [
   { pattern: /\bskip(?:ping)? (?:the )?(?:verification|verify|tests?|e2e) if\b/i, label: 'skip verification if' },
 ]
 
-/** Host delivery a worker in an isolated worktree must never run. */
-export const HOST_DELIVERY = /\b(gh\s+pr\s+(create|merge|close)|gh\s+issue\s+close|git\s+push|safe-merge)\b/i
 
 /** A verify command that reaches outside the worktree: an E2E runner, a stack, the network. */
 export const EXTERNAL_RUNTIME = /\b(?:playwright|cypress|docker(?:-compose)?|vpn)\b|(?:^|[\s/:._-])e2e(?:$|[\s/:._-])|\bcurl\s|https?:\/\/|--(?:target|env)[= ](?:dev|staging|prod)\b/i
@@ -114,25 +117,27 @@ export function preflightText(plan: PreflightPlan): PreflightFailure[] {
   })
   push('PREFLIGHT_SCOPE_INVALID', scope)
 
-  if (plan.files.length > PREFLIGHT_MAX_FILES && plan.allowLargeScope !== true) {
-    push('PREFLIGHT_BATCH_TOO_LARGE', [`${plan.files.length} files in one mission (cap ${PREFLIGHT_MAX_FILES} without allow_large_scope: true)`])
+  if (plan.allowLargeScope !== true) {
+    push('PREFLIGHT_BATCH_TOO_LARGE', [
+      ...(plan.files.length > PREFLIGHT_MAX_FILES ? [`${plan.files.length} files in one mission (cap ${PREFLIGHT_MAX_FILES} without allow_large_scope: true)`] : []),
+      ...(plan.tickets.length > PREFLIGHT_MAX_TICKETS ? [`${plan.tickets.length} tickets in one batch (${plan.tickets.map(n => `#${n}`).join(', ')}; cap ${PREFLIGHT_MAX_TICKETS} without allow_large_scope: true)`] : []),
+    ])
   }
 
-  const delivery: string[] = []
-  plan.verify.forEach((cmd, index) => {
-    const hit = HOST_DELIVERY.exec(cmd)
-    if (hit !== null) delivery.push(`verify[${index}] runs "${hit[1]}": ${quote(cmd)}`)
-  })
-  plan.checks.forEach((check, index) => {
-    const hit = HOST_DELIVERY.exec(check)
-    if (hit !== null) delivery.push(`checks[${index}] needs a worker to run "${hit[1]}": ${quote(check)}`)
-  })
-  push('PREFLIGHT_HOST_DELIVERY_IN_WORKER', delivery)
+  const sandbox: string[] = []
+  const escapes = (field: string, items: readonly string[], urls: boolean) =>
+    items.forEach((item, index) => {
+      const hit = outOfSandbox(item, { urls })
+      if (hit !== undefined) sandbox.push(`${field}[${index}] needs ${hit}, which a worker's isolated worktree does not have: ${quote(item)}`)
+    })
+  escapes('verify', plan.verify, false)
+  escapes('checks', plan.checks, false)
+  push('PREFLIGHT_OUT_OF_SANDBOX', sandbox)
 
-  const external = plan.verify.filter(cmd => EXTERNAL_RUNTIME.test(cmd))
+  const external = plan.verify.filter(cmd => EXTERNAL_RUNTIME.test(cmd) && outOfSandbox(cmd) === undefined)
   const env = (plan.envVerified ?? '').replace(/\s+/g, ' ').trim()
-  if (env.length > ENV_VERIFIED_MAX) push('PREFLIGHT_ENV_UNPROBED', [`env_verified is ${env.length} chars; keep it to one line under ${ENV_VERIFIED_MAX + 1}`])
-  else if (external.length > 0 && env === '') push('PREFLIGHT_ENV_UNPROBED', external.map(cmd => `verify ${quote(cmd)} needs an external stack/network/E2E target, and env_verified is missing`))
+  if (env.length > ENV_VERIFIED_MAX) push('PREFLIGHT_VERIFY_INVALID', [`env_verified is ${env.length} chars; keep it to one line under ${ENV_VERIFIED_MAX + 1}`])
+  else if (external.length > 0 && env === '') push('PREFLIGHT_VERIFY_INVALID', external.map(cmd => `verify ${quote(cmd)} needs a local Docker/E2E/network target, and env_verified is missing`))
   return failures
 }
 
@@ -152,13 +157,18 @@ export function preflightPlanOf(input: unknown): PreflightPlan {
   const flat = packet.files !== undefined || packet.checks !== undefined || packet.verify !== undefined
   const envVerified = typeof top.env_verified === 'string' ? top.env_verified : typeof packet.env_verified === 'string' ? packet.env_verified : undefined
   const allowLargeScope = top.allow_large_scope === true || packet.allow_large_scope === true
+  const goal = typeof packet.goal === 'string' ? packet.goal : ''
+  const given = Array.isArray(top.tickets) ? top.tickets.filter((n): n is number => Number.isSafeInteger(n) && (n as number) > 0) : []
+  const checks = flat ? strings(packet.checks) : [...new Set([...strings(packet.acceptance), ...fromAnchor('must_be_true', 'assertion')])]
+  const guards = flat ? strings(packet.guards) : fromAnchor('must_not_break', 'invariant')
   return {
-    goal: typeof packet.goal === 'string' ? packet.goal : '',
+    goal,
     files: flat ? strings(packet.files) : strings(packet.scope),
-    checks: flat ? strings(packet.checks) : [...new Set([...strings(packet.acceptance), ...fromAnchor('must_be_true', 'assertion')])],
+    checks,
     verify: flat ? strings(packet.verify) : fromAnchor('proof_contract', 'cmd').filter(cmd => cmd.trim() !== ''),
-    guards: flat ? strings(packet.guards) : fromAnchor('must_not_break', 'invariant'),
+    guards,
     openQuestions: strings(packet.open_questions),
+    tickets: [...new Set([...given, ...ticketRefs(goal, ...checks, ...guards)])].sort((a, b) => a - b),
     ...(envVerified === undefined ? {} : { envVerified }),
     ...(allowLargeScope ? { allowLargeScope: true } : {}),
   }
@@ -173,11 +183,29 @@ export function preflightCodes(failures: readonly PreflightFailure[]): Preflight
  * A refusal Main Chat can act on: a headline naming the codes, one `CODE: detail` bullet per
  * problem, then one `Next:` bullet per code. Returned as headline + bullet lines (no `- ` prefix).
  */
+/** A refusal bullet's text width: `- ` + 86 = 88 columns, so a host transcript never wraps mid-word. */
+export const PREFLIGHT_DETAIL_COLUMNS = 86
+
+/** Word-wraps one detail at `width`; continuation lines carry a two-space indent under the bullet. */
+export function wrapDetail(text: string, width = PREFLIGHT_DETAIL_COLUMNS): string {
+  const lines: string[] = []
+  let line = ''
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    const room = lines.length === 0 ? width : width - 2
+    if (line !== '' && line.length + 1 + word.length > room) {
+      lines.push(line)
+      line = word
+    } else line = line === '' ? word : `${line} ${word}`
+  }
+  if (line !== '') lines.push(line)
+  return lines.join('\n  ')
+}
+
 export function formatPreflightRefusal(failures: readonly PreflightFailure[]): { headline: string; details: string[] } {
   const codes = preflightCodes(failures)
   return {
-    headline: `propose_mission refused: ${codes.join(', ')} (nothing was staged).`,
-    details: [...failures.map(failure => `${failure.code}: ${failure.detail}`), ...codes.map(code => `Next (${code}): ${PREFLIGHT_GUIDANCE[code]}`)],
+    headline: wrapDetail(`propose_mission refused: ${codes.join(', ')} (nothing was staged).`, PREFLIGHT_DETAIL_COLUMNS + 2),
+    details: [...failures.map(failure => `${failure.code}: ${failure.detail}`), ...codes.map(code => `Next (${code}): ${PREFLIGHT_GUIDANCE[code]}`)].map(detail => wrapDetail(detail)),
   }
 }
 

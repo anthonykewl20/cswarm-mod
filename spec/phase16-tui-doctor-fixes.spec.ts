@@ -291,10 +291,10 @@ describe('FEAT-12/20/35 wake-up text', () => {
     expect(wake).not.toContain('Outcomes and proofs:')
     expect(wake).not.toMatch(/commit\(s\)|wave\(s\)|0E\/0B|Red\/Mut|^## /m)
     expect(wake).toContain('0/5 checks · 0/2 guards · 1/1 verified')
-    expect(wake).toContain('Proofs: 1/1 verified (1 sampled) · mutants 1/1 killed · waivers 1 (few-ops)')
+    expect(wake).toContain('Proofs: 1/1 verified (1 sampled)\nProof gates: mutants 1/1 killed · waivers 1 (few-ops)')
     expect(wake).toContain('| rev-w1 ')
     expect(wake.split('\n').filter(line => line.startsWith('|')).join('\n')).not.toContain('reviewer-w1')
-    for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(97)
+    for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(74)
   })
 
   it('a 0-commit run says nothing was merged; 2 commits are plural; a moved base is named', () => {
@@ -304,7 +304,7 @@ describe('FEAT-12/20/35 wake-up text', () => {
     expect(formatStagingLine({ ...staging1, head_commit: null, commits_ahead: 0, staged: [] })).toBe('Branch: swarm/strings-slugify does not exist (nothing merged)')
     const many = formatStagingLine({ ...staging1, commits_ahead: 20, staged: Array.from({ length: 20 }, (_, i) => `T-${String(i + 1).padStart(2, '0')}`) })
     expect(many).toBe('Branch: swarm/strings-slugify (20 commits ahead of main; main untouched)')
-    expect(formatStagingLine(undefined, 'swarm/x')).toBe('Branch: swarm/x (not reported: the supervisor stopped first; check git log)')
+    expect(formatStagingLine(undefined, 'swarm/x')).toBe('Branch: swarm/x (not reported; check git log)')
   })
 
   it('the DONE wake-up has one DONE sentence, singular nouns, the staging line and a blank line before Proofs', () => {
@@ -331,7 +331,7 @@ describe('FEAT-12/20/35 wake-up text', () => {
     const aborted = blockedEvent({ code: 'ABORTED', board_status: 'ABORTED', reason: 'ABORTED: the board was marked ABORTING' })
     expect(formatWakePrompt(aborted, blockedState(), 'n')).toContain('Branch: swarm/strings-slugify (1 commit ahead of main')
     const exit = formatWakePrompt({ type: 'SUPERVISOR_UNEXPECTED_EXIT', reason: 'SUPERVISOR_UNEXPECTED_EXIT: signal SIGSEGV' }, blockedState(), 'n')
-    expect(exit).toContain('Branch: swarm/strings-slugify (not reported: the supervisor stopped first; check git log)')
+    expect(exit).toContain('Branch: swarm/strings-slugify (not reported; check git log)')
   })
 
   it('the proofs line is plain words, names exhaustive / bounded / red-on-base, and keeps NOTHING WAS VERIFIED', () => {

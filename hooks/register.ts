@@ -6,6 +6,7 @@ import { formatGhReadAnswer, ghArgsOf } from '../shared/gh-format'
 import { ENV_VERIFIED_MAX, PREFLIGHT_MAX_FILES, formatPreflightRefusal, preflightPlanOf, preflightText } from '../shared/preflight'
 import type { PreflightCode, PreflightFailure } from '../shared/preflight'
 import { checkGhReadRequest } from '../shared/gh-policy'
+import { WORKER_CAPABILITIES } from '../shared/task-audit'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
@@ -146,10 +147,18 @@ async function isSwarmBusy($: Dollar): Promise<boolean> {
   return live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED'
 }
 
+/**
+ * The session's directory: the one session.start stored, else the host's own answer. `/clear`
+ * starts a fresh session store without a new session.start (v0.1.16 live finding), so the tools
+ * read `$.session.cwd()` and store it again instead of failing closed.
+ */
 async function cwdOf($: Dollar): Promise<string> {
   const info = await read($, sessionInfo)
-  if (info.cwd === '') throw new Error('cswarm-mod: the session has not started')
-  return info.cwd
+  if (info.cwd !== '') return info.cwd
+  const cwd = await $.session.cwd().catch(() => '')
+  if (cwd === '') throw new Error('cswarm-mod: the session has not started')
+  await update($, sessionInfo, current => ({ ...current, cwd }))
+  return cwd
 }
 
 /** Runs the supervisor CLI once and reads its last JSON line. No model, no network of its own. */
@@ -564,7 +573,7 @@ const SHORT_LINES = (description: string, minItems: number, maxItems: number, ma
  */
 const PROPOSE_TOOL = {
   description:
-    'Stage a swarm plan for the user to approve. Use it only for changes across 2+ files, cross-module features or refactors, risky stateful bugfixes, parallel ticket batches, or when the user asks for /swarm. Do not use it for questions, model tests, showing the panel (open_swarm_panel) or a small one-file edit (do that natively). /approve runs it unattended, so first inspect every file, read the scripts verify runs, probe any stack it needs, and ask the user about any gap; a hedged, guessed or oversized plan is refused (PREFLIGHT_*). Answers two plain lines; then stop: the user runs /approve or replies.',
+    'Stage a swarm plan for the user to approve. Use it only for changes across 2+ files, cross-module features or refactors, risky stateful bugfixes, parallel ticket batches, or when the user asks for /swarm. Do not use it for questions, model tests, showing the panel (open_swarm_panel) or a small one-file edit (do that natively). /approve runs it unattended in isolated worktrees (no gh, SSH, VPN or host scripts), so inspect every file and probe verify first; cited tickets are fetched for the workers, and a hedged, out-of-sandbox, unresolved or oversized plan is refused (PREFLIGHT_*). Answers two plain lines; then stop: the user runs /approve or replies.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -580,8 +589,10 @@ const PROPOSE_TOOL = {
         description: 'Runnable commands that prove it, e.g. ["npm test"]. Prefer the repo\'s test/build runner over ad-hoc grep | wc -l scripts.',
       },
       guards: SHORT_LINES('Optional 1-3 things that must keep working (default: nothing outside the files changes).', 1, 3, 100),
-      env_verified: { type: 'string', minLength: 1, maxLength: ENV_VERIFIED_MAX, description: 'Required when verify needs Docker, E2E, a URL or a VPN: one line on what you probed this session, e.g. "Probed: Docker up on :3000; e2e exited 0".' },
-      allow_large_scope: { type: 'boolean', description: `Only when the user asked for one batch of more than ${PREFLIGHT_MAX_FILES} files.` },
+      tickets: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'integer', minimum: 1 }, description: 'GitHub issues in this batch (1-5); bodies are fetched for workers.' },
+      spec_file: { type: 'string', minLength: 1, maxLength: 200, description: 'Optional repo Markdown spec you wrote; a "## #1234" heading documents that ticket.' },
+      env_verified: { type: 'string', minLength: 1, maxLength: ENV_VERIFIED_MAX, description: 'What you probed when verify needs Docker, Playwright or E2E.' },
+      allow_large_scope: { type: 'boolean', description: `Only when the user asked for one batch over ${PREFLIGHT_MAX_FILES} files or 5 tickets.` },
       fast_track: { type: 'boolean', description: 'Only when the goal came from /swarm in this same turn.' },
       no_verification: { type: 'boolean', description: 'Only when the user wrote "no verification".' },
     },
@@ -632,7 +643,8 @@ const toolOk = (text: string): ToolAnswer => ({ result: text })
 
 /** An error the model can act on: a headline, then one bullet per problem. */
 function toolError(headline: string, details: readonly string[] = []): ToolAnswer {
-  const bullets = details.map(line => `- ${line.replace(/\s*\n\s*/g, ' ')}`)
+  // A pre-wrapped detail keeps its `\n  ` continuations (v0.1.16); any other newline is flattened.
+  const bullets = details.map(line => `- ${line.split('\n  ').map(part => part.replace(/\s*\n\s*/g, ' ').trim()).join('\n  ')}`)
   return { isError: true, result: [headline, ...bullets].join('\n') }
 }
 
@@ -764,7 +776,7 @@ export const register: Register = on => {
   on('prompt.context', async ($, e, next) => {
     const result = await next(e)
     if (result.blocks.some(block => block.name === ROUTING_POLICY_BLOCK)) return result
-    return { ...result, blocks: [...result.blocks, { name: ROUTING_POLICY_BLOCK, text: ROUTING_POLICY }] }
+    return { ...result, blocks: [...result.blocks, { name: ROUTING_POLICY_BLOCK, text: `${ROUTING_POLICY}\n${WORKER_CAPABILITIES}` }] }
   }).catch(($, e, next) => next(e))
 
   // Main Chat governance (v0.1.16). Every mode: worker tools stay out, the person-only commands
@@ -902,7 +914,13 @@ export const register: Register = on => {
       const refusal = formatPreflightRefusal(hedged)
       return toolError(refusal.headline, refusal.details)
     }
-    const extras = { ...(gate.envVerified === undefined ? {} : { env_verified: gate.envVerified }), ...(gate.allowLargeScope === true ? { allow_large_scope: true } : {}) }
+    // v0.1.16 hermetic bridge: tickets and spec_file reach the CLI, which fetches the tickets read-only.
+    const extras = {
+      ...(gate.envVerified === undefined ? {} : { env_verified: gate.envVerified }),
+      ...(gate.allowLargeScope === true ? { allow_large_scope: true } : {}),
+      ...(Array.isArray(input.tickets) ? { tickets: input.tickets.filter(n => typeof n === 'number') } : {}),
+      ...(typeof input.spec_file === 'string' ? { spec_file: input.spec_file } : {}),
+    }
     const cwd = await cwdOf($)
     const out = await cli($, cwd, ['validate-mission', '--repo', cwd, '--stdin', ...(Object.keys(extras).length > 0 ? ['--preflight-json', JSON.stringify(extras)] : [])], { stdin: JSON.stringify(mission ?? null) })
     const json = out.json

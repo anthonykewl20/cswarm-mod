@@ -6,6 +6,7 @@
 import { execFile } from 'node:child_process'
 
 import { capGhOutput, checkGhReadRequest, compactRunLog, looksLikeAuthFailure, missingScopeHint, multiAccountHint, parseGhAccounts, remoteSlug, withRepo } from '../shared/gh-policy'
+import { discoverRepoProfile } from './repo-profile'
 import { scrubSecrets } from './scrub'
 
 export type GhExecResult = { code: number | null; stdout: string; stderr: string; error?: 'ENOENT' | 'TIMEOUT' }
@@ -62,7 +63,10 @@ export async function resolveRepoSlug(repoRoot: string, exec: GhExec = execGh, e
 }
 
 export async function runGhRead(options: GhReadOptions): Promise<GhReadResult> {
-  const check = checkGhReadRequest(options.args, options.ghUser, options.repo)
+  // v0.1.16: an omitted gh_user falls back to the account CLAUDE.md / AGENTS.md names ($0 profile).
+  const omitted = options.ghUser === undefined || options.ghUser === null || options.ghUser === ''
+  const ghUser = omitted ? discoverRepoProfile(options.repoRoot).defaultGhUser : options.ghUser
+  const check = checkGhReadRequest(options.args, ghUser, options.repo)
   if (!check.ok) return { ok: false, code: check.code, message: check.message }
   const exec = options.exec ?? execGh
   const base = { ...(options.env ?? process.env) }

@@ -49,6 +49,8 @@ import {
   displayAgentId,
   formatTokenLedgerReport,
   formatWakePrompt,
+  WAKE_PROSE_COLUMNS,
+  WAKE_TABLE_MAX_COLUMNS,
   initialUiState,
   paneFooterLines,
   paneHeaderLines,
@@ -1211,8 +1213,8 @@ export async function dryRun(root: string): Promise<void> {
     const doneEvent = events.find(event => event.type === 'DONE')
     const proofSummary = summarizeProofLedger(ledger, anchorProofs)
     expectEqual(doneEvent?.type === 'DONE' ? doneEvent.proof_summary : undefined, proofSummary, 'the DONE event carries the ledger summary')
-    const proofsLine = formatProofsLine(proofSummary)
-    expect(proofsLine.length <= 97, `the Proofs wake-up line is ${proofsLine.length} <= 97 columns`)
+    const proofsLine = formatProofsLine(proofSummary, WAKE_PROSE_COLUMNS)
+    for (const part of proofsLine.split('\n')) expect(part.length <= WAKE_PROSE_COLUMNS, `the Proofs wake-up line is ${part.length} <= ${WAKE_PROSE_COLUMNS} columns`)
     const ms = ledger.mutation_summary
     note(`proof ledger: ${proofsLine}; ${ms.tasks_checked} task(s) mutation-checked, ${ms.mutants_killed}/${ms.mutants_tested} mutants killed, ${ledger.cached_reuse_count} cached reuse(s); waivers ${ledger.waivers.map(item => `${item.scope_id}:${item.gate}:${item.reason}`).join(', ') || 'none'}`)
 
@@ -1479,8 +1481,8 @@ export async function directPlannerStage(root: string): Promise<void> {
     const done = events.find(event => event.type === 'DONE')
     const summary = done?.type === 'DONE' ? done.proof_summary : undefined
     expect(summary !== undefined && summary.tiers?.exhaustive === 1, 'the DONE summary counts 1 exhaustive proof')
-    const line = formatProofsLine(summary)
-    expect(line.length <= 97, `the Proofs line is ${line.length} <= 97 columns`)
+    const line = formatProofsLine(summary, WAKE_PROSE_COLUMNS)
+    for (const part of line.split('\n')) expect(part.length <= WAKE_PROSE_COLUMNS, `the Proofs line is ${part.length} <= ${WAKE_PROSE_COLUMNS} columns`)
     expect(readFileSync(reportPath(root), 'utf8').includes('<h2>Assurance Tiers</h2>'), 'report.html has Assurance Tiers')
     const reset = runNode(SUPERVISOR_CLI, ['reset', '--repo', root, '--json'], root)
     expect(reset.code === 0 && reset.json.archived === true, `third reset exited ${reset.code}: ${reset.stdout}`)
@@ -1571,7 +1573,7 @@ export async function harvestStage(root: string): Promise<void> {
 }
 
 export async function geometryStage(ui: SwarmUiState, events: readonly SwarmEvent[]): Promise<void> {
-  await stage('TUI geometry invariants: 64-col pane, 97-col ledger and wake-up Markdown, 95-char lockdown refusal', note => {
+  await stage('TUI geometry invariants: 64-col pane, 97-col ledger, 74-col wake-up (58-col table), 95-char lockdown refusal', note => {
     const texts: string[] = []
     let paneLines = 0
     for (const state of [ui, { ...ui, activeTab: 'TOKENS' as const }, { ...ui, activeTab: 'PROGRESS' as const }]) {
@@ -1590,14 +1592,15 @@ export async function geometryStage(ui: SwarmUiState, events: readonly SwarmEven
     for (const line of ledger) expect(line.length <= LEDGER_REPORT_MAX_COLUMNS, `ledger line is ${line.length} > ${LEDGER_REPORT_MAX_COLUMNS} cols`)
     const done = events.find(event => event.type === 'DONE') as Extract<SwarmEvent, { type: 'DONE' }>
     const wake = formatWakePrompt(done, ui, 'e2e-nonce').split('\n')
-    for (const line of wake) expect(line.length <= LEDGER_REPORT_MAX_COLUMNS, `wake-up line is ${line.length} > ${LEDGER_REPORT_MAX_COLUMNS} cols: ${line}`)
+    for (const line of wake) expect(line.length <= WAKE_PROSE_COLUMNS, `wake-up line is ${line.length} > ${WAKE_PROSE_COLUMNS} cols: ${line}`)
+    for (const line of wake.filter(item => item.startsWith('|'))) expect(line.length <= WAKE_TABLE_MAX_COLUMNS, `wake-up table line is ${line.length} > ${WAKE_TABLE_MAX_COLUMNS} cols`)
     const register = readFileSync(join(PLUGIN_ROOT, 'hooks', 'register.ts'), 'utf8')
     const lockdown = /export const LOCKDOWN_MESSAGE = '([^']*)'/.exec(register)?.[1] ?? ''
     expect(lockdown.length > 0 && lockdown.length <= 95, `LOCKDOWN_MESSAGE is ${lockdown.length} chars (1..95)`)
     texts.push(...ledger, ...wake, lockdown)
     expectEqual(texts.filter(text => text.includes('\uFFFD')).length, 0, 'lines with U+FFFD')
     expectEqual(texts.filter(text => text.includes('[[')).length, 0, 'lines with a double bracket')
-    note(`${paneLines} pane lines <= ${PANE_TEXT_WIDTH} cols, ${ledger.length} ledger + ${wake.length} wake-up lines <= ${LEDGER_REPORT_MAX_COLUMNS} cols, lockdown refusal ${lockdown.length} <= 95 chars; 0 U+FFFD, 0 [[`)
+    note(`${paneLines} pane lines <= ${PANE_TEXT_WIDTH} cols, ${ledger.length} ledger lines <= ${LEDGER_REPORT_MAX_COLUMNS} cols, ${wake.length} wake-up lines <= ${WAKE_PROSE_COLUMNS}, lockdown refusal ${lockdown.length} <= 95 chars; 0 U+FFFD, 0 [[`)
   })
 }
 

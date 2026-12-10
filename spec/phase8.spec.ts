@@ -456,7 +456,7 @@ describe('pane lines stay inside the 64-column budget', () => {
     // v0.1.16: the title is the phase in sentence case; the (long) mission id moves to the muted sub line.
     expect(paneHeaderLines(busy)[0]?.text).toBe('Swarm · Wave 1/2 · Verifying')
     expect(paneHeaderLines(busy)[1]?.text.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
-    expect(paneHeaderLines(busy)[1]?.text).toMatch(/^a-very-long-mission-identifier/)
+    expect(paneHeaderLines(busy)[1]?.text).toMatch(/^swarm\/a-very-long-mission-identifier/)
     const short = { ...busy, missionId: 'todo-cli' }
     expect(paneHeaderLines({ ...short, phase: 'STARTING', currentWave: 0 })[0]?.text).toBe('Swarm · Planning')
     expect(paneHeaderLines({ ...short, phase: 'DONE' })[0]?.text).toBe('Swarm · Done')

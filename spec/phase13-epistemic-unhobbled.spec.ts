@@ -620,7 +620,7 @@ describe('FEAT-41 worker pacing tools', () => {
     expect(calls).toBe(1)
     expect(run.result.status).toBe('BLOCKED')
     expect(workerBlockerCode('broken_toolchain')).toBe('WORKER_BLOCKER_BROKEN_TOOLCHAIN')
-    expect(run.result.reason).toBe('WORKER_BLOCKER_BROKEN_TOOLCHAIN: T1: vitest is not installed; the worker stopped and nothing was merged')
+    expect(run.result.reason).toBe('WORKER_BLOCKER_BROKEN_TOOLCHAIN: T1: vitest is not installed')
     const blocked = ofType(run.events, 'BLOCKED')
     expect(blocked).toHaveLength(1)
     expect(blocked[0]?.code).toBe('WORKER_BLOCKER_BROKEN_TOOLCHAIN')

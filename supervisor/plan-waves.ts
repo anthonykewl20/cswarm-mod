@@ -1,6 +1,7 @@
 // Wave planner and conflict engine: verifies every task's signed ADMIT receipt, 100% OC-*/PR-*
 // coverage and an acyclic dependency graph, then packs tasks into waves deterministically,
 // writes `.swarm/board.json` and renders the execution plan, all with zero model tokens.
+import { auditTaskPacket } from '../shared/task-audit'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
@@ -166,6 +167,12 @@ function parseTasks(list: readonly unknown[], issues: PlanIssue[]): Candidate[] 
     }
     if (errors.length > 0 || !payload.ok) {
       issues.push({ code: 'INVALID_TASK', message: `task ${id} is invalid: ${[...new Set(errors)].join('; ')}`, task_id: id })
+      return
+    }
+    // v0.1.16 hermetic bridge: a worker only knows its packet and only reaches its worktree.
+    const audit = auditTaskPacket({ task_id: id, contract: payload.value.contract, verify_cmd: payload.value.verify_cmd })
+    if (audit.length > 0) {
+      for (const issue of audit) issues.push({ code: issue.code, message: issue.message, task_id: id })
       return
     }
     out.push({

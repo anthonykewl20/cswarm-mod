@@ -157,7 +157,7 @@ describe('cswarm-mod scaffold', () => {
       expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.text).toBe('▸ Progress')
       expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.text).toBe('Usage · 66.7k')
       expect(await ui.find({ text: /^Swarm · Wave 1\/2 · Coding$/ })).toBeDefined()
-      expect(await ui.find({ text: /^csv-export · cswarm\/csv-export · 1\/3 tasks$/ })).toBeDefined()
+      expect(await ui.find({ text: /^cswarm\/csv-export · 1\/3 tasks$/ })).toBeDefined()
       expect(await ui.find({ text: /^━+─+  33%$/ })).toBeDefined()
       expect(await ui.find({ text: /^✓ Plan {2}▸ Code {2}· Verify {2}· Review {2}· Merge$/ })).toBeDefined()
       expect(await ui.find({ text: /^● T2 · Build the T2 part of CSV export \[Haiku · T2\/4\]$/ })).toBeDefined()

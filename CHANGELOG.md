@@ -2,22 +2,51 @@
 
 All notable changes to cswarm-mod are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.1.16] - 2026-12-10
+## [0.1.16] - 2026-12-11
 
 Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. `docs/assets/` is not in the npm package.
 
-Release gate (offline, $0): `npm run review:check` passes 20/20 with 711 unit tests and 83 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 643 assertions per run (`--repeat 5` gives 5 equal digests `4fd46b299a2de833` over 3,215 assertions). The soak makes 3,204 assertions per run (`--repeat 2` digest `d720ebb16e2ad0ff`, 6,408 in total). The `npm pack` tarball holds 48 files (1022.8 kB packed, 4.3 MB unpacked).
+Release gate (offline, $0): `npm run review:check` passes 20/20 with 696 unit tests and 82 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 657 assertions per run (`--repeat 5` gives 5 equal digests `bf726f5179d021ab` over 3,285 assertions). The soak makes 3,235 assertions per run (`--repeat 2` digest `37400facbf583970`, 6,470 in total). The `npm pack` tarball holds 49 files (1.0 MB packed, 4.4 MB unpacked). Every hermetic-bridge fix was mutation-checked: 23 of 23 deliberate reverts make a test fail. A live 180x48 tmux run covered the panel, a casual question, the `health-m26-grouped` request shape (refused with `PREFLIGHT_*`, nothing staged) and a valid 2-task batch (DONE, 2 merges on `swarm/<id>`, 75.4k tokens, orchestrator 4/6 turns).
 
 ### Pre-Proposal Readiness Gate
 
 A real-project dry run staged 30 tickets at once with a guessed 17-file scope ("only a starting point... workers will touch more files"), an unprobed `scripts/run-e2e.sh` and `scripts/safe-merge` in worker verify, and the caveat "If either is unavailable, workers should report the ticket as unvalidated". `/approve` is unattended execution, so such a plan is now refused mechanically ($0, `shell: false`, under 100 ms) before `PENDING_APPROVAL` is written.
 
-- **Text rules (`shared/preflight.ts`, run by the Mod before any CLI call and again by the supervisor):** `PREFLIGHT_UNRESOLVED_REQUIREMENTS` for a non-empty legacy `open_questions`; `PREFLIGHT_HEDGED_PLAN` for scope guesses (`starting point`, `touch more files`, `additional files as needed`, `etc.` in files or checks, `TBD`, `TODO:`) and deferred prerequisites (`if unavailable`, `if blocked`, `if docker`, `if vpn`, `when available`, `report/mark as unvalidated`, `skip verification if`) in the goal, checks, verify or guards; `PREFLIGHT_SCOPE_INVALID` for empty files, directories, globs and `...`; `PREFLIGHT_BATCH_TOO_LARGE` above 12 files without `allow_large_scope: true`; `PREFLIGHT_HOST_DELIVERY_IN_WORKER` for `gh pr create|merge|close`, `gh issue close`, `git push` or `safe-merge` in verify or checks; `PREFLIGHT_ENV_UNPROBED` when verify uses Playwright, Cypress, E2E, Docker, VPN, `curl`, a URL or `--target/--env=dev` and `env_verified` (at most 120 characters) is missing.
+- **Text rules (`shared/preflight.ts`, run by the Mod before any CLI call and again by the supervisor):** `PREFLIGHT_UNRESOLVED_REQUIREMENTS` for a non-empty legacy `open_questions`; `PREFLIGHT_HEDGED_PLAN` for scope guesses (`starting point`, `touch more files`, `additional files as needed`, `etc.` in files or checks, `TBD`, `TODO:`) and deferred prerequisites (`if unavailable`, `if blocked`, `if docker`, `if vpn`, `when available`, `report/mark as unvalidated`, `skip verification if`) in the goal, checks, verify or guards; `PREFLIGHT_SCOPE_INVALID` for empty files, directories, globs and `...`; `PREFLIGHT_BATCH_TOO_LARGE` above 12 files without `allow_large_scope: true`; `PREFLIGHT_OUT_OF_SANDBOX` (was `PREFLIGHT_HOST_DELIVERY_IN_WORKER`; widened by the hermetic bridge below) for `gh pr create|merge|close`, `gh issue close`, `git push` or `safe-merge` in verify or checks; `PREFLIGHT_VERIFY_INVALID` (was `PREFLIGHT_ENV_UNPROBED`) when verify uses Playwright, Cypress, E2E, Docker, VPN, `curl`, a URL or `--target/--env=dev` and `env_verified` (at most 120 characters) is missing.
 - **Disk rules (`supervisor/preflight.ts`):** each file is existing, greenfield (its directory exists, its new directory sits under an existing one, or another listed file shares it) or missing; the summary lists all three. Each verify segment (split at `&&`, `||`, `;`, `|`, following `cd` and `NAME=value`) needs its executable on `PATH` or in `node_modules/.bin`, `vendor/bin` or `.venv/bin`, its `npm run`/`npm test`/`pnpm`/`yarn`/`composer` script in that directory's `package.json` or `composer.json` (workspace and filter flags skipped), and its script path on disk or in the file list (`PREFLIGHT_VERIFY_INVALID`). An untracked root `.env` adds a one-line note.
 - **Wiring:** `propose_mission` gains optional `env_verified` and `allow_large_scope`; `validate-mission --stdin | --mission-json` runs the gate (`--preflight-json` carries the two fields) after the structural gate and reports both; `--mission <file>` (a person's file, Mode A) is not gated. New `supervisor-cli propose --repo <path> (--stdin | --plan-json <json>)`. Refusals read `propose_mission refused: <CODES> (nothing was staged).`, one `CODE: detail` bullet per problem and one `Next (CODE):` bullet per code.
 - **Main Chat checklist:** the `prompt.context` routing policy and `intent-triage` (58 lines) carry the pre-plan `/approve` checklist: gather and probe first, stop and ask on any gap, batch 1–5 tickets (12 files at most) and keep PR creation, `safe-merge` and live-DEV checks in Main Chat after `DONE`.
 - **Pane:** a set-aside draft reads `Draft set aside · <id>` (at most 54 characters for a 36-character id; it used to clip as `not appr...` at 64 columns); the Plan Preview adds muted `Env` rows (the probe summary word-wrapped to 2 rows, and `root .env untracked · not in worktrees`) and cuts long rows at a word boundary, so no word is clipped mid-way.
 - **Fixed:** the supervisor event pump catches a rejection after its session is gone, which made a Mod test fail intermittently with `$.clock.now refused`.
+
+### Hermetic bridge
+
+Fixes from the `health-m26-grouped` autopsy: 525.9k tokens and 0 commits. Main Chat staged seven bare ticket numbers (`#3923..#3939`) and host-only steps (`scripts/safe-merge`, `scripts/dev-session.sh`, SSH to `mb-dev`) for workers that run in isolated worktrees. The wake-up then wrapped an 87-column table and cut the blocker mid-word.
+
+- **$0 repo profile** (`supervisor/repo-profile.ts`). `discoverRepoProfile` reads `CLAUDE.md`, `AGENTS.md` and `.claude/CLAUDE.md` for the GitHub account (`gh auth token --user X`, `gh_user: X`, `GH_USER=X`). It also finds the integration branch, whether the root `.env` is tracked, test env files, and the defined npm/composer scripts plus `scripts/*`. `gh_read` uses that account when `gh_user` is omitted.
+- **The readiness gate, extended.** `propose_mission` also takes `tickets[]` and `spec_file`, carried in `--preflight-json`. The codes changed:
+  - `PREFLIGHT_BATCH_TOO_LARGE` also counts tickets: more than 5 tickets or 12 files, unless `allow_large_scope`. Every `#NNNN` in the goal, checks and guards counts.
+  - `PREFLIGHT_OUT_OF_SANDBOX` replaces `PREFLIGHT_HOST_DELIVERY_IN_WORKER` and also covers any gh call, dev-session, SSH/SCP/VPN, live DEV and dev servers.
+  - `PREFLIGHT_VERIFY_INVALID` absorbs `PREFLIGHT_ENV_UNPROBED`: a Docker, Playwright or E2E verify needs `env_verified`.
+  - New: `PREFLIGHT_UNRESOLVED_TICKETS` for a cited ticket that can be neither fetched nor found under a heading in `spec_file`.
+
+  The $0 rules run first, so a refused plan makes 0 gh calls. Refusal lines wrap at word boundaries within 88 columns.
+- **Ticket hydration.** Each ticket that `spec_file` does not document under a `## #N` heading is fetched read-only with `gh issue view` through the profile account. The text is scrubbed and capped, then written to `.swarm/context/<id>-context.md` (0600). The orchestrator gets it as `<MISSION_CONTEXT>` in its cacheable prefix.
+- **Self-contained task packets.** `plan_waves` and the SpawnGate refuse:
+  - `TASK_PACKET_OUT_OF_SANDBOX`: a contract or verify that needs a host tool or a remote URL.
+  - `TASK_PACKET_UNEXPANDED_TICKET_REF`: a contract that cites tickets with fewer than 80 characters of behavior beyond the references.
+- **Bounded planning.** `measure_task` takes `candidates[]` (up to 12 in one call), and `measure-task --batch <file>` signs up to 32 receipts in one run. A new orchestrator tool, `report_plan_blocker` (`MISSING_TICKET_SPEC`, `NEEDS_HOST_OR_LIVE_ENV`, `SCOPE_TOO_BROAD`, `AMBIGUOUS_REQUIREMENT`), ends planning with `NEEDS_USER`, and no worker starts. The orchestrator runs at most 6 turns. From turn 5 only `measure_task`, `plan_waves` and `report_plan_blocker` answer; the others return `TURN_FREEZE`.
+- **Fast cancel and partial wave merge.** A systemic worker blocker (`missing_env_or_cred`, `broken_toolchain`, `contradictory_spec`) cancels siblings that have not edited a file yet. Siblings that already passed verify are merged onto `swarm/<id>` (`PARTIAL_WAVE_MERGE` decision). A failing verify or a gate error still merges nothing.
+- **Split-screen wake-ups.**
+  - The ledger table has 5 columns (`| Agent | Model | Trn | Peak | Tokens |`) and is at most 58 columns wide.
+  - Prose wraps at 74, and `Whole run:` and `Tiers:` lines follow the table.
+  - Blocker text is cut at a word boundary within 500 characters, without the old "the worker stopped and nothing was merged" suffix.
+  - `BLOCKED` and `NEEDS_USER` wake-ups end with a `Next:` line.
+- **Pane.**
+  - The run subheader reads `swarm/<id> · 0/6 tasks`.
+  - A narrower pane body redraws the progress rule exactly and keeps the task status word whole.
+- **Main Chat knows the worker sandbox.** The routing block and `intent-triage` say what workers have (an isolated worktree, the repo's tests, build and typecheck) and lack (gh, ticket bodies, SSH, VPN, live DEV, host scripts). They also cover how to recover from `BLOCKED` with `/swarm-reset`.
+- **Fixed from the live run:** after `/clear`, tools read the host's `$.session.cwd()` instead of failing with "the session has not started".
 
 ### Native UX
 

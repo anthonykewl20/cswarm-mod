@@ -1305,6 +1305,34 @@ export type PaneLine = {
   dim?: boolean
   /** A wave header: pressing it folds or unfolds that wave's tasks. */
   waveToggle?: number
+  /** v0.1.16: a status word the line ends with (` · failed`): kept whole when the line is refit. */
+  suffix?: string
+}
+
+/**
+ * One pane line refit to a narrower body (v0.1.16 split screen): the progress rule is redrawn at
+ * exactly `width` cells (never cut to `...`), a status suffix is reserved first and the title cut
+ * on its left, and any other line is cut with `…` before the terminal would cut it.
+ */
+export function refitPaneLine(line: PaneLine, width: number): PaneLine {
+  if (width >= PANE_TEXT_WIDTH || line.text.length <= width) return line
+  if (line.key === 'bar') {
+    const percent = Number(/(\d+)%$/.exec(line.text)?.[1] ?? '0')
+    const cells = Math.max(1, width - 5)
+    const filled = Math.round((Math.min(100, Math.max(0, percent)) / 100) * cells)
+    return { ...line, text: `${'━'.repeat(filled)}${'─'.repeat(cells - filled)} ${String(percent).padStart(3)}%` }
+  }
+  if (line.suffix !== undefined && line.text.endsWith(` · ${line.suffix}`)) {
+    const head = line.text.slice(0, line.text.length - line.suffix.length - 3).trimEnd()
+    return { ...line, text: `${fitLine(head, Math.max(4, width - line.suffix.length - 3))} · ${line.suffix}` }
+  }
+  return { ...line, text: fitLine(line.text, width) }
+}
+
+/** The text width inside the pane's 1-col padding for a host body of `bodyColumns`, at most 64. */
+export function paneTextWidth(bodyColumns: number | undefined): number {
+  if (bodyColumns === undefined || !Number.isFinite(bodyColumns) || bodyColumns <= 0) return PANE_TEXT_WIDTH
+  return Math.max(24, Math.min(PANE_TEXT_WIDTH, Math.floor(bodyColumns) - 2))
 }
 
 /** Cut to `width` columns with `…`. */
@@ -1544,9 +1572,9 @@ export function paneStepperLine(state: SwarmUiState): PaneLine {
 }
 
 /** `━━━━━━━━──────── 60%`: a slim bar the full text width. */
-export function paneProgressBarLine(state: SwarmUiState): PaneLine {
+export function paneProgressBarLine(state: SwarmUiState, width = PANE_TEXT_WIDTH): PaneLine {
   const { percent } = state.overallProgress
-  const cells = PANE_TEXT_WIDTH - 5
+  const cells = Math.max(1, width - 5)
   const filled = Math.round((Math.min(100, Math.max(0, percent)) / 100) * cells)
   return { key: 'bar', text: `${'━'.repeat(filled)}${'─'.repeat(cells - filled)} ${String(percent).padStart(3)}%`, tone: state.phase === 'DONE' ? 'success' : state.phase === 'BLOCKED' || state.phase === 'ABORTED' ? 'error' : 'claude' }
 }
@@ -1562,8 +1590,9 @@ export function paneHeaderLines(state: SwarmUiState, governance: GovernanceMode 
   const mission = state.missionId ?? 'mission'
   let sub: string
   if (isReadyView(state)) sub = `Nothing running · mode ${governance}`
-  else if (isPlanView(state)) sub = state.pendingApproval?.status === 'APPROVED' ? `${mission} · approved, starting` : `${mission} · staged, waiting for your approval`
-  else sub = `${mission} · ${branch} · ${completedTasks}/${totalTasks} tasks`
+  else if (isPlanView(state)) sub = state.pendingApproval?.status === 'APPROVED' ? `${mission} · approved, starting` : `${mission} · awaiting /approve`
+  // v0.1.16: the branch names the mission once (<= 56 cols even for a 36-char slug).
+  else sub = `${branch} · ${completedTasks}/${totalTasks} tasks`
   return [
     { key: 'title', text: fitLine(`Swarm · ${phaseBadge(state)}`), tone: isReadyView(state) || isPlanView(state) ? 'claude' : badgeTone(state), bold: true },
     { key: 'sub', text: fitLine(sub), dim: true },
@@ -1757,6 +1786,7 @@ export function paneProgressLines(state: SwarmUiState, maxLines = Number.POSITIV
             key: `task-${task.task_id}`,
             // The title is cut at one fixed column, so a status change never re-cuts it.
             text: `${fitLine(`  ${look.mark} ${task.task_id} · ${task.title}`, TASK_TITLE_COLUMNS)} · ${look.word}`,
+            suffix: look.word,
             ...(look.tone === undefined ? {} : { tone: look.tone }),
             ...(look.dim === true ? { dim: true } : {}),
           },
@@ -1890,7 +1920,12 @@ export function paneButtonsText(state: SwarmUiState): string {
  * buttons, the title, the tab row, the footer and a `+N more lines` note, then as many of the
  * other rows as fit, top first.
  */
-export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'auto'): PaneLine[] {
+export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'auto', width = PANE_TEXT_WIDTH): PaneLine[] {
+  const lines = paneFrameLinesAt64(state, rows, governance)
+  return width >= PANE_TEXT_WIDTH ? lines : lines.map(line => (line.key === 'tabs' || line.key === 'buttons' ? line : refitPaneLine(line, width)))
+}
+
+function paneFrameLinesAt64(state: SwarmUiState, rows: number, governance: GovernanceMode): PaneLine[] {
   const head = paneHeaderLines(state, governance)
   const footer = paneFooterLines(state)
   const budget = paneBodyBudget(state)
@@ -1926,8 +1961,8 @@ export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, gove
 }
 
 /** The pane as plain text (specs, the soak and the audit): one string per row, each <= 64 columns. */
-export function paneAsciiFrame(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'auto'): string[] {
-  return paneFrameLines(state, rows, governance).map(line => line.text)
+export function paneAsciiFrame(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'auto', width = PANE_TEXT_WIDTH): string[] {
+  return paneFrameLines(state, rows, governance, width).map(line => line.text)
 }
 
 /** Tab 2's Agent column: wide enough for `rev-w1-repair` and `w1-fix-w1-c1-1` (row stays <= 59 cols). */
@@ -2128,6 +2163,42 @@ export function formatProgressSnapshot(state: SwarmUiState): string {
 
 /** The widest line a wake-up prompt may have (the Main Chat ledger width). */
 export const WAKE_PROMPT_MAX_COLUMNS = LEDGER_REPORT_MAX_COLUMNS
+/**
+ * v0.1.16 split screen: beside the docked 72-col pane, a 145-180 col terminal leaves Main Chat
+ * ~66-85 usable columns (its own gutter included). Wake-up prose wraps at 74 and the wake-up
+ * ledger table is at most 58 columns, so neither ever wraps there.
+ */
+export const WAKE_PROSE_COLUMNS = 74
+export const WAKE_TABLE_MAX_COLUMNS = 58
+/** The wake-up ledger's columns: the four token buckets move to the summary line below it. */
+export const WAKE_LEDGER_COLUMNS = ['Agent', 'Model', 'Trn', 'Peak', 'Tokens'] as const
+
+/** The compact Main Chat wake-up ledger: a <= 58-col 5-column table, then <= 74-col summary lines. */
+export function formatWakeLedger(state: SwarmUiState): string {
+  const summary = computeRunTokenSummary(state.agentLedger, state.deterministicSteps)
+  const lines = [`Token usage · ${state.missionId ?? 'no mission'} · ${state.phase}`, '']
+  if (state.agentLedger.length === 0) {
+    lines.push('No agent has run yet.')
+  } else {
+    const rows = state.agentLedger.map(entry => [
+      clip(displayAgentId(entry.agent_run_id, state.agentLedger), REPORT_AGENT_MAX),
+      TIER_LABELS[entry.tier],
+      clip(turnsOfEntry(entry), 5),
+      `${formatTokensK(entry.peak_step_context_tokens)}${entry.cap_status === 'OK' ? '' : '!'}`,
+      formatTokensK(entry.total_tokens),
+    ])
+    const aligned = alignColumns([[...WAKE_LEDGER_COLUMNS], ...rows])
+    const widths = (aligned[0] ?? []).map(cell => cell.length)
+    const rule = widths.map((width, index) => (NUMERIC_COLUMNS.has(index) ? `${'-'.repeat(width - 1)}:` : '-'.repeat(width)))
+    const row = (cells: readonly string[]) => `| ${cells.join(' | ')} |`
+    lines.push(row(aligned[0] ?? []), row(rule), ...aligned.slice(1).map(row))
+  }
+  lines.push('', `Whole run: ${formatRunTotals(summary)}`, `Tiers: ${formatTierSubtotals(summary)}`)
+  return lines.join('\n')
+}
+
+/** What Main Chat does after a BLOCKED or NEEDS_USER wake-up (never "workers cannot run tests"). */
+export const WAKE_NEXT_STEP = 'Next: resolve the named prerequisite in Main Chat (gh_read the ticket, probe the env, or ask the user), run /swarm-reset, then stage a clean, self-contained batch. Workers do run tests in their worktrees.'
 
 /**
  * Soft-wraps Markdown prose to `width` columns at spaces (a word longer than the width is split).
@@ -2195,7 +2266,7 @@ export function pluralize(count: number, noun: string): string {
  * waiver gates move to a second `Proof gates:` line, and waiver tags are dropped from the end.
  * A "no verification" run gets NOTHING_VERIFIED_PROOFS_LINE.
  */
-export function formatProofsLine(summary: ProofSummaryFacts): string {
+export function formatProofsLine(summary: ProofSummaryFacts, width = WAKE_PROMPT_MAX_COLUMNS): string {
   if (summary.verification_disabled === true) return NOTHING_VERIFIED_PROOFS_LINE
   const t = summary.tiers ?? { exhaustive: 0, bounded: 0, sampled: summary.verified }
   const tiers = ([['exhaustive', t.exhaustive], ['bounded', t.bounded], ['sampled', t.sampled]] as const).filter(([, n]) => n > 0).map(([name, n]) => `${n} ${name}`)
@@ -2207,14 +2278,14 @@ export function formatProofsLine(summary: ProofSummaryFacts): string {
   const fit = (lead: string): string | undefined => {
     for (let n = tags.length; n >= 0; n--) {
       const line = `${lead}${mutants} · ${waivers(n)}`
-      if (line.length <= WAKE_PROMPT_MAX_COLUMNS) return line
+      if (line.length <= width) return line
     }
     return undefined
   }
   // One line when it fits with every tag; else the gates move to a second line before any tag is dropped.
   const one = `${verified} · ${mutants} · ${waivers(tags.length)}`
-  if (one.length <= WAKE_PROMPT_MAX_COLUMNS) return one
-  return `${clip(verified, WAKE_PROMPT_MAX_COLUMNS)}\n${fit('Proof gates: ') ?? clip(`Proof gates: ${mutants} · ${waivers(0)}`, WAKE_PROMPT_MAX_COLUMNS)}`
+  if (one.length <= width) return one
+  return `${clip(verified, width)}\n${fit('Proof gates: ') ?? clip(`Proof gates: ${mutants} · ${waivers(0)}`, width)}`
 }
 
 /**
@@ -2223,7 +2294,7 @@ export function formatProofsLine(summary: ProofSummaryFacts): string {
  * Undefined facts (a supervisor that died first) say so.
  */
 export function formatStagingLine(staging: StagingFacts | undefined, branch?: string): string {
-  if (staging === undefined) return clip(`Branch: ${branch ?? 'swarm/<mission>'} (not reported: the supervisor stopped first; check git log)`, WAKE_PROMPT_MAX_COLUMNS)
+  if (staging === undefined) return clip(`Branch: ${branch ?? 'swarm/<mission>'} (not reported; check git log)`, WAKE_PROMPT_MAX_COLUMNS)
   if (staging.head_commit === null) return clip(`Branch: ${staging.branch} does not exist (nothing merged)`, WAKE_PROMPT_MAX_COLUMNS)
   const base = staging.base_untouched ? `${staging.base_branch} untouched` : `${staging.base_branch} moved since launch`
   const ahead = staging.commits_ahead === 0 ? 'nothing merged' : `${pluralize(staging.commits_ahead, 'commit')} ahead of ${staging.base_branch}`
@@ -2263,7 +2334,7 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
       break
     }
     case 'NEEDS_USER':
-      lines.push(`Swarm paused ${mission}: it needs your answer.`, formatStagingLine(staging, branch), '', `Question: ${event.question}`, '', anchors)
+      lines.push(`Swarm paused ${mission}: it needs your answer.`, formatStagingLine(staging, branch), '', `Question: ${event.question}`, '', WAKE_NEXT_STEP, '', anchors)
       break
     case 'BLOCKED':
     case 'SUPERVISOR_UNEXPECTED_EXIT': {
@@ -2276,14 +2347,15 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
         if (blocker.logPath !== null) lines.push(`Log: ${blocker.logPath}`)
         if (blocker.partialDiffPath !== null) lines.push(`Partial diff: ${blocker.partialDiffPath}`)
       }
+      if (!aborted) lines.push('', WAKE_NEXT_STEP)
       lines.push('', anchors)
       break
     }
   }
   const proofs = event.type === 'SUPERVISOR_UNEXPECTED_EXIT' ? undefined : event.proof_summary
-  if (proofs !== undefined) lines.push(...(event.type === 'DONE' ? [''] : []), formatProofsLine(proofs))
-  lines.push('', formatTokenLedgerReport(state))
-  return wrapMarkdown(lines.join('\n'))
+  if (proofs !== undefined) lines.push(...(event.type === 'DONE' ? [''] : []), formatProofsLine(proofs, WAKE_PROSE_COLUMNS))
+  lines.push('', formatWakeLedger(state))
+  return wrapMarkdown(lines.join('\n'), WAKE_PROSE_COLUMNS)
 }
 
 /** Well under 90 tokens: the turn's routing hint for Main Chat, by what the Mod knows now. */

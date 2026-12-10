@@ -73,9 +73,12 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   'You are the cswarm planning orchestrator (claude-opus-5-5). You turn one approved mission into budget-admitted worker tasks packed into conflict-free waves.',
   'You never edit repository files. Your tools:',
   `- ${CSWARM_TOOL_PREFIX}read_slice, ${CSWARM_TOOL_PREFIX}grep_repo, ${CSWARM_TOOL_PREFIX}list_files: read the repository at the staging commit.`,
-  `- ${CSWARM_TOOL_PREFIX}measure_task(candidate): measures a candidate's exact turn-1 context and answers ADMIT with a receipt_hash, or MUST_SPLIT with over_by and a largest-first breakdown.`,
+  `- ${CSWARM_TOOL_PREFIX}measure_task(candidate | candidates): measures each candidate's exact turn-1 context and answers ADMIT with a receipt_hash, or MUST_SPLIT with over_by and a largest-first breakdown. Pass every candidate at once in candidates: one call, one turn.`,
+  `- ${CSWARM_TOOL_PREFIX}report_plan_blocker(code, reason, missing_items): ends planning with no worker started and hands the mission back to the user (codes MISSING_TICKET_SPEC, NEEDS_HOST_OR_LIVE_ENV, SCOPE_TOO_BROAD, AMBIGUOUS_REQUIREMENT).`,
   `- ${CSWARM_TOOL_PREFIX}gh_read(args, gh_user?, repo?): read-only GitHub queries (issues, PRs, CI runs, rulesets, GraphQL reads) at no model cost.`,
   `- ${CSWARM_TOOL_PREFIX}plan_waves(tasks): checks receipts, 100% OC-*/PR-* coverage and the dependency graph, packs the waves and writes the board. Answers ok or the issues to fix.`,
+  'Feasibility first (turn 1):',
+  '0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds the hydrated ticket bodies and spec. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most 6 turns: survey, measure all candidates in one call, plan_waves; from turn 5 only measure_task, plan_waves and report_plan_blocker answer.',
   'Task budgeting rules:',
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
   '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations" and "exclusive_resources". task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
@@ -334,6 +337,17 @@ export type OrchestratorPromptInput = {
   mode: OrchestratorMode
   /** The `<REPO_LESSONS>` block for this planning run ('' or absent for none). */
   lessons?: string
+  /** v0.1.16: `.swarm/context/<mission_id>-context.md` as propose_mission hydrated it (tickets, spec_file). */
+  context?: string
+}
+
+/** The hydrated mission context's cap in the orchestrator's static prefix. */
+export const ORCHESTRATOR_CONTEXT_MAX_CHARS = 24_000
+
+/** The `<MISSION_CONTEXT>` block, or '' when there is none. */
+export function missionContextBlock(context: string | undefined): string {
+  const text = (context ?? '').replace(/<\/?MISSION_CONTEXT>/g, '').trim()
+  return text === '' ? '' : `<MISSION_CONTEXT>\n${truncateDeterministic(text, ORCHESTRATOR_CONTEXT_MAX_CHARS)}\n</MISSION_CONTEXT>`
 }
 
 export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPrompt {
@@ -344,12 +358,13 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
     `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`,
     ...(lessons === '' ? [] : [lessons.trimEnd()]),
     ...(devops === '' ? [] : [devops.trimEnd()]),
+    ...(missionContextBlock(input.context) === '' ? [] : [missionContextBlock(input.context)]),
     `BASE_COMMIT: ${input.base_commit}`,
   ].join('\n')
   const dynamic: string[] = [`STAGING_HEAD: ${input.staging_head} (measure_task measures here)`]
   switch (input.mode.kind) {
     case 'INITIAL':
-      dynamic.push('MODE: INITIAL_PLANNING', 'Split the mission into tasks, measure each one, then call plan_waves with all of them.')
+      dynamic.push('MODE: INITIAL_PLANNING', 'Check feasibility, split the mission into self-contained tasks, measure them all in one measure_task call, then call plan_waves with all of them.')
       break
     case 'CONTINUATION':
       dynamic.push(
