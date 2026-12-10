@@ -213,7 +213,7 @@ describe('FEAT-24 engine: routing, one bounded schema repair, then REVIEW_INVALI
     // The wake-up now tells Main Chat the work is on the staging branch.
     const state = stateAfter(run.events)
     const wake = formatWakePrompt(blocked as Extract<SwarmEvent, { type: 'BLOCKED' }>, state, 'n0nce')
-    expect(wake).toContain('Staging: swarm/csv-export has 1 commit ahead of main (T1 committed; base branch untouched).')
+    expect(wake).toContain('Branch: swarm/csv-export (1 commit ahead of main; main untouched)')
   })
 })
 
@@ -285,13 +285,12 @@ describe('FEAT-12/20/35 wake-up text', () => {
     expect(validateSwarmEvent(event).ok).toBe(true)
     const state = reduceUiState(blockedState(), { type: 'SWARM_EVENT', event })
     const wake = formatWakePrompt(event, state, 'n0nce')
-    // The audit's mission id is long: the 97-column limit picks `main untouched` over `base branch untouched`.
-    expect(wake).toContain('Staging: swarm/strings-slugify has 1 commit ahead of main (T-01 committed; main untouched).')
+    expect(wake.split('\n').slice(1, 3)).toEqual(['Swarm stopped strings-slugify: blocked.', 'Branch: swarm/strings-slugify (1 commit ahead of main; main untouched)'])
     expect(wake).not.toContain('Report this to the user')
     expect(wake).not.toContain('dispatch_swarm')
-    expect(wake).not.toContain('Outcome & Proof Audit Matrix')
-    expect(wake).not.toMatch(/commit\(s\)|wave\(s\)|0E\/0B|Red\/Mut/)
-    expect(wake).toContain('Anchors: OC 0/5 · INV 0/2 · PR 1/1 proven')
+    expect(wake).not.toContain('Outcomes and proofs:')
+    expect(wake).not.toMatch(/commit\(s\)|wave\(s\)|0E\/0B|Red\/Mut|^## /m)
+    expect(wake).toContain('0/5 checks · 0/2 guards · 1/1 verified')
     expect(wake).toContain('Proofs: 1/1 verified (1 sampled) · mutants 1/1 killed · waivers 1 (few-ops)')
     expect(wake).toContain('| rev-w1 ')
     expect(wake.split('\n').filter(line => line.startsWith('|')).join('\n')).not.toContain('reviewer-w1')
@@ -299,16 +298,13 @@ describe('FEAT-12/20/35 wake-up text', () => {
   })
 
   it('a 0-commit run says nothing was merged; 2 commits are plural; a moved base is named', () => {
-    expect(formatStagingLine({ ...staging1, commits_ahead: 0, staged: [], head_commit: staging1.base_commit })).toBe('Staging: swarm/strings-slugify has 0 commits ahead of main (nothing merged).')
-    expect(formatStagingLine({ ...staging1, branch: 'swarm/slugify', commits_ahead: 2, staged: ['T-01', 'T-02'] })).toBe('Staging: swarm/slugify has 2 commits ahead of main (T-01, T-02 committed; base branch untouched).')
-    expect(formatStagingLine({ ...staging1, branch: 'swarm/slugify', base_untouched: false })).toBe('Staging: swarm/slugify has 1 commit ahead of main (T-01 committed; main moved since launch).')
-    expect(formatStagingLine({ ...staging1, base_untouched: false })).toBe('Staging: swarm/strings-slugify has 1 commit ahead of main (T-01 committed; main moved).')
-    expect(formatStagingLine({ ...staging1, commits_ahead: 2, staged: ['T-01', 'T-02'] })).toBe('Staging: swarm/strings-slugify has 2 commits ahead of main (2 tasks committed; main untouched).')
-    expect(formatStagingLine({ ...staging1, head_commit: null, commits_ahead: 0, staged: [] })).toBe('Staging: swarm/strings-slugify does not exist (nothing merged).')
+    expect(formatStagingLine({ ...staging1, commits_ahead: 0, staged: [], head_commit: staging1.base_commit })).toBe('Branch: swarm/strings-slugify (nothing merged; main untouched)')
+    expect(formatStagingLine({ ...staging1, branch: 'swarm/slugify', commits_ahead: 2, staged: ['T-01', 'T-02'] })).toBe('Branch: swarm/slugify (2 commits ahead of main; main untouched)')
+    expect(formatStagingLine({ ...staging1, branch: 'swarm/slugify', base_untouched: false })).toBe('Branch: swarm/slugify (1 commit ahead of main; main moved since launch)')
+    expect(formatStagingLine({ ...staging1, head_commit: null, commits_ahead: 0, staged: [] })).toBe('Branch: swarm/strings-slugify does not exist (nothing merged)')
     const many = formatStagingLine({ ...staging1, commits_ahead: 20, staged: Array.from({ length: 20 }, (_, i) => `T-${String(i + 1).padStart(2, '0')}`) })
-    expect(many.length).toBeLessThanOrEqual(97)
-    expect(many).toMatch(/T-01, .*\+\d+ more committed|20 tasks committed/)
-    expect(formatStagingLine(undefined, 'swarm/x')).toBe('Staging: not reported (the supervisor stopped first); check git log swarm/x.')
+    expect(many).toBe('Branch: swarm/strings-slugify (20 commits ahead of main; main untouched)')
+    expect(formatStagingLine(undefined, 'swarm/x')).toBe('Branch: swarm/x (not reported: the supervisor stopped first; check git log)')
   })
 
   it('the DONE wake-up has one DONE sentence, singular nouns, the staging line and a blank line before Proofs', () => {
@@ -317,10 +313,11 @@ describe('FEAT-12/20/35 wake-up text', () => {
     expect(validateSwarmEvent(event).ok).toBe(true)
     const state = { ...blockedState(), phase: 'DONE' as const, missionId: 'strings-truncate' }
     const wake = formatWakePrompt(event, state, 'n0nce')
-    expect(wake.match(/is (?:DONE|done)\b/g)).toHaveLength(1)
-    expect(wake).toContain('cswarm supervisor: mission strings-truncate is DONE (5/5 outcomes proven, 1 wave, 1 commit).')
-    expect(wake).toContain('Staging: swarm/strings-truncate has 1 commit ahead of main (T-01 committed; main untouched).')
-    expect(wake).toContain('## Outcome & Proof Audit Matrix')
+    expect(wake.match(/\b(?:DONE|done|finished)\b/g)?.filter(word => word !== 'DONE')).toHaveLength(1)
+    expect(wake).toContain('Swarm finished strings-truncate: 5/5 outcomes proven, 1 wave, 1 commit.')
+    expect(wake).toContain('Branch: swarm/strings-truncate (1 commit ahead of main; main untouched)')
+    expect(wake).toContain('Outcomes and proofs:')
+    expect(wake).not.toMatch(/^## /m)
     expect(wake).toContain('- PR-1: PASS - npm test exited 0\n\nProofs: 1/1 verified (1 sampled) · mutants 1/1 killed · waivers 0')
     expect(wake).not.toContain('Report this to the user')
     const two = formatWakePrompt({ ...event, commits: ['c'.repeat(40), 'd'.repeat(40)] }, { ...state, totalWaves: 2 }, 'n')
@@ -330,11 +327,11 @@ describe('FEAT-12/20/35 wake-up text', () => {
   it('NEEDS_USER, ABORTED and an unexpected exit carry a Staging line too', () => {
     const needs: Extract<SwarmEvent, { type: 'NEEDS_USER' }> = { type: 'NEEDS_USER', at: AT, mission_id: 'strings-slugify', question: 'Confirm PR-2 manually.', staging: staging1 }
     expect(validateSwarmEvent(needs).ok).toBe(true)
-    expect(formatWakePrompt(needs, blockedState(), 'n')).toContain('Staging: swarm/strings-slugify has 1 commit ahead of main')
+    expect(formatWakePrompt(needs, blockedState(), 'n')).toContain('Branch: swarm/strings-slugify (1 commit ahead of main')
     const aborted = blockedEvent({ code: 'ABORTED', board_status: 'ABORTED', reason: 'ABORTED: the board was marked ABORTING' })
-    expect(formatWakePrompt(aborted, blockedState(), 'n')).toContain('Staging: swarm/strings-slugify has 1 commit ahead of main')
+    expect(formatWakePrompt(aborted, blockedState(), 'n')).toContain('Branch: swarm/strings-slugify (1 commit ahead of main')
     const exit = formatWakePrompt({ type: 'SUPERVISOR_UNEXPECTED_EXIT', reason: 'SUPERVISOR_UNEXPECTED_EXIT: signal SIGSEGV' }, blockedState(), 'n')
-    expect(exit).toContain('Staging: not reported (the supervisor stopped first); check git log swarm/strings-slugify.')
+    expect(exit).toContain('Branch: swarm/strings-slugify (not reported: the supervisor stopped first; check git log)')
   })
 
   it('the proofs line is plain words, names exhaustive / bounded / red-on-base, and keeps NOTHING WAS VERIFIED', () => {
@@ -372,7 +369,7 @@ const passes = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `c${i}`
 
 describe('FEAT-38 /swarm-doctor', () => {
   it('PASS stays one crisp line', () => {
-    expect(formatDoctorLine(report(passes(11)))).toBe('Doctor PASS · 11/11 pass · 11 ms')
+    expect(formatDoctorLine(report(passes(11)))).toBe('Swarm doctor passed (11/11 checks, 11 ms)')
   })
 
   it('WARN lists every non-passing check and issue, each line within 88 columns after the host prefix', () => {
@@ -383,7 +380,7 @@ describe('FEAT-38 /swarm-doctor', () => {
     ], 12)
     const text = formatDoctorLine(r)
     const lines = text.split('\n')
-    expect(lines[0]).toBe('Doctor WARN · 9/11 pass · 12 ms · 3 issues')
+    expect(lines[0]).toBe('Swarm doctor found 3 issues (9/11 passed, 12 ms)')
     expect(text).toContain('⚠ board_lock: stale board.json.lock: pid 999999 is dead')
     expect(text).toContain('⚠ lessons: .swarm/lessons.jsonl is tracked by git')
     expect(text).toContain('⚠ lessons: INVALID_REPO_LESSONS: line 2')
@@ -395,7 +392,7 @@ describe('FEAT-38 /swarm-doctor', () => {
   it('FAIL marks errors apart from warnings, errors first', () => {
     const text = formatDoctorLine(report([...passes(9), { id: 'toolchains', status: 'WARN', detail: 'none' }, { id: 'node', status: 'FAIL', detail: 'node 20.1.0; cswarm needs >= 24' }]))
     const lines = text.split('\n')
-    expect(lines[0]).toMatch(/^Doctor FAIL · 9\/11 pass · 11 ms · 2 issues$/)
+    expect(lines[0]).toBe('Swarm doctor found 2 issues (9/11 passed, 11 ms)')
     expect(lines[1]).toBe('  ✗ node: node 20.1.0; cswarm needs >= 24')
     expect(lines[2]).toBe('  ⚠ toolchains: none')
   })
@@ -488,25 +485,27 @@ const frames = () => {
 }
 
 describe('FEAT-09/11/43 fixed 72x22 pane', () => {
-  it('every state and both tabs draw exactly 20 rows of at most 64 columns, tabs pinned at row 4, buttons at row 19', () => {
+  it('every state and both tabs draw exactly 20 rows of at most 64 columns, tabs pinned at row 3, buttons at row 19', () => {
     for (const [name, state] of Object.entries(frames())) {
       for (const tab of ['PROGRESS', 'TOKENS'] as const) {
         const ascii = paneAsciiFrame({ ...state, activeTab: tab })
         expect(ascii, `${name}/${tab}`).toHaveLength(20)
         for (const line of ascii) expect(line.length, `${name}/${tab}: ${line}`).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
-        expect(PANE_TAB_ROW).toBe(4)
-        expect(ascii[PANE_TAB_ROW], `${name}/${tab}`).toMatch(/^\[ (?:▸ )?1: Progress \] \[ (?:▸ )?2: Tokens/)
-        expect(ascii[19], `${name}/${tab}`).toMatch(/^\[ Hide \(Esc\) \]/)
+        expect(PANE_TAB_ROW).toBe(3)
+        expect(ascii[PANE_TAB_ROW], `${name}/${tab}`).toMatch(/^\[ (?:▸ )?Progress \] {2}\[ (?:▸ )?Usage/)
+        expect(ascii[0], `${name}/${tab}`).toMatch(/^Swarm · [A-Z][a-z]/)
+        expect(ascii.join('\n'), `${name}/${tab}`).not.toMatch(/\[\[|\uFFFD|[A-Z]{4,} · |^#/m)
+        expect(ascii[19], `${name}/${tab}`).toMatch(/^(?:\[ Approve \] {2}\[ Dismiss \] {2})?\[ Hide \(Esc\) \]/)
       }
     }
   })
 
   it('the 4-phase wave stepper keeps a durable ✓ through sub-200 ms VERIFYING → MERGING → MERGED', () => {
     const f = frames()
-    expect(paneFrameLines(f.coding)[3]?.text).toBe('W1/1  ✓ Plan · ▸ Code · ○ Verify · ○ Review · ○ Merge')
-    expect(paneFrameLines(f.reviewing)[3]?.text).toBe('W1/1  ✓ Plan · ✓ Code · ✓ Verify · ▸ Review · ○ Merge')
-    expect(paneFrameLines(f.done)[3]?.text).toBe('W1/1  ✓ Plan · ✓ Code · ✓ Verify · ✓ Review · ✓ Merge')
-    expect(paneFrameLines(f.blocked)[3]?.text).toBe('W1/1  ✓ Plan · ✓ Code · ✓ Verify · ✗ Review · ○ Merge')
+    expect(paneFrameLines(f.coding)[5]?.text).toBe('✓ Plan  ▸ Code  · Verify  · Review  · Merge')
+    expect(paneFrameLines(f.reviewing)[5]?.text).toBe('✓ Plan  ✓ Code  ✓ Verify  ▸ Review  · Merge')
+    expect(paneFrameLines(f.done)[5]?.text).toBe('✓ Plan  ✓ Code  ✓ Verify  ✓ Review  ✓ Merge')
+    expect(paneFrameLines(f.blocked)[5]?.text).toBe('✓ Plan  ✓ Code  ✓ Verify  ✗ Review  · Merge')
   })
 
   it('the Waves heading sits on the same row with and without the Active card', () => {
@@ -520,14 +519,15 @@ describe('FEAT-09/11/43 fixed 72x22 pane', () => {
   it('header and state sync: LAUNCHING once approved, VERIFYING while the worker verifies, review ✓ on DONE, PR from the proof ledger on BLOCKED', () => {
     const f = frames()
     const approved = reduceUiState(f.awaiting, { type: 'APPROVED_BY_COMMAND', missionHash: 'b'.repeat(64) })
-    expect(phaseBadge(approved)).toBe('LAUNCHING')
+    expect(phaseBadge(approved)).toBe('Launching')
+    expect(paneAsciiFrame(approved).join('\n')).not.toContain('/approve')
     const verifying = usage(progress(planned(), 'CODING', task('T-01', 'ACTIVE', 'verifying: npm test')), 'verifying: npm test')
-    expect(phaseBadge(verifying)).toBe('W1/1 · VERIFYING')
+    expect(phaseBadge(verifying)).toBe('Wave 1/1 · Verifying')
     const ascii = paneAsciiFrame(verifying)
-    expect(ascii.some(line => line.includes('Wave 1 · Verify'))).toBe(true)
+    expect(ascii.some(line => line.includes('Wave 1 · Verifying'))).toBe(true)
     expect(ascii.some(line => /T-01 · .* · verifying$/.test(line))).toBe(true)
-    expect(paneAsciiFrame(f.done)[18]).toBe('OC 5/5 · INV 0/2 · PR 1/1 · review ✓ (1 cyc)')
-    expect(paneAsciiFrame(f.blocked)[18]).toMatch(/PR 1\/1/)
+    expect(paneAsciiFrame(f.done)[18]).toBe('5/5 checks · 0/2 guards · 1/1 verified')
+    expect(paneAsciiFrame(f.blocked)[18]).toMatch(/1\/1 verified$/)
   })
 
   it('[ Abort ] shows only while a supervisor launches or runs', () => {
@@ -536,7 +536,8 @@ describe('FEAT-09/11/43 fixed 72x22 pane', () => {
     expect(showsAbortButton({ ...f.coding, phase: 'STARTING' })).toBe(true)
     for (const state of [f.idle, f.awaiting, f.blocked, f.done, { ...f.blocked, phase: 'NEEDS_USER' as const }, { ...f.blocked, phase: 'ABORTED' as const }]) expect(showsAbortButton(state)).toBe(false)
     expect(paneAsciiFrame(f.blocked)[19]).toBe('[ Hide (Esc) ]')
-    expect(paneAsciiFrame(f.coding)[19]).toBe('[ Hide (Esc) ] [ Abort ]')
+    expect(paneAsciiFrame(f.coding)[19]).toBe('[ Hide (Esc) ]  [ Abort ]')
+    expect(paneAsciiFrame(f.awaiting)[19]).toBe('[ Approve ]  [ Dismiss ]  [ Hide (Esc) ]')
   })
 
   it('a Main Chat scout keeps the pane READY with a subtle Scout line and logs scout-1 in Tab 2', () => {
@@ -544,13 +545,13 @@ describe('FEAT-09/11/43 fixed 72x22 pane', () => {
     const scouting = reduceUiState(idle, { type: 'SCOUT_STARTED' })
     expect(scouting.phase).toBe('IDLE')
     const ascii = paneAsciiFrame(scouting)
-    expect(ascii[0]).toBe('cswarm · READY')
-    expect(ascii.join('\n')).toContain('Scout: scanning repo…')
+    expect(ascii[0]).toBe('Swarm · Ready')
+    expect(ascii.join('\n')).toContain('Scout · scanning repo (read-only, Haiku 5.5)')
     expect(ascii.join('\n')).not.toMatch(/mission · |0\/0 tasks|Abort/)
     const entry = { ...ledgerRow('scout-mxg5ottc-14eb43', 'scout', 'scout', 7_200), soft_cap: 40_000, hard_cap: 40_000 }
     const after = reduceUiState(scouting, { type: 'SCOUT_FINISHED', entry })
     expect(after.phase).toBe('IDLE')
-    expect(paneAsciiFrame(after).join('\n')).not.toContain('Scout: scanning')
+    expect(paneAsciiFrame(after).join('\n')).not.toContain('Scout · scanning')
     expect(paneAsciiFrame({ ...after, activeTab: 'TOKENS' }).some(line => line.startsWith('scout-1 '))).toBe(true)
     // A finished run gives way to READY; a BLOCKED one keeps its frame.
     const fromBlocked = reduceUiState(frames().blocked, { type: 'SCOUT_STARTED' })
@@ -581,7 +582,7 @@ describe('FEAT-09/11/43 fixed 72x22 pane', () => {
     const ascii = paneAsciiFrame(frames().idle, 6)
     expect(ascii).toHaveLength(6)
     expect(ascii[3]).toMatch(/^\+\d+ more lines/)
-    expect(ascii[4]).toBe('Quick start: /swarm <goal>, then /approve')
+    expect(ascii[4]).toBe('Quick start: describe a change, or /swarm <goal>')
     expect(ascii[5]).toBe('[ Hide (Esc) ]')
   })
 })
@@ -616,7 +617,7 @@ describe('pre-flight: INV y/y on DONE (rerouted, repaired, hydrated) and an unhi
       // Every event, in order: the footer reads INV 1/1.
       let live: SwarmUiState = proposed()
       for (const event of run.events) live = reduceUiState(live, { type: 'SWARM_EVENT', event })
-      expect(footer(live)).toBe('OC 1/1 · INV 1/1 · PR 1/1 · review ✓ (1 cyc)')
+      expect(footer(live)).toBe('1/1 checks · 1/1 guards · 1/1 verified')
       // A pump that coalesced away every PROGRESS event still lands on INV 1/1 from DONE alone.
       const onlyDone = reduceUiState({ ...proposed(), phase: 'RUNNING' }, { type: 'SWARM_EVENT', event: done as SwarmEvent })
       expect(onlyDone.anchorProgress.inv).toEqual({ done: 1, total: 1 })
@@ -640,9 +641,11 @@ describe('pre-flight: INV y/y on DONE (rerouted, repaired, hydrated) and an unhi
     expect(ascii).toHaveLength(20)
     for (const id of ['scout-1', 'orch-w1', 'w1-T-01', 'rev-w1', 'rev-w1-repair', 'w1-fix-w1-c1-1', 'rev-w1-c2']) expect(ascii.some(line => line.startsWith(`${id} `)), id).toBe(true)
     expect(ascii.join('\n')).not.toMatch(/…/)
-    expect(ascii.find(line => line.startsWith('+'))).not.toMatch(/agent/)
-    // The Agent column is one width: Tier starts at the same column on every row.
-    const tierCols = new Set(ascii.filter(line => /^(?:Agent|scout-|orch-|w1-|rev-)/.test(line)).map(line => line.search(/ (?:Tier|Haiku|Opus|Sonnet|Scout) /)))
+    expect(ascii.find(line => line.startsWith('+')) ?? '').not.toMatch(/agent/)
+    // v0.1.16: the per-tier bars became one split line, so all seven agents fit without a fold.
+    expect(ascii.some(line => /^Opus \d+% · Sonnet \d+% · Haiku \d+%$/.test(line))).toBe(true)
+    // The Agent column is one width: Model starts at the same column on every row.
+    const tierCols = new Set(ascii.filter(line => /^(?:Agent|scout-|orch-|w1-|rev-)/.test(line)).map(line => line.search(/ (?:Model|Haiku|Opus|Sonnet|Scout) /)))
     expect(tierCols.size).toBe(1)
     for (const line of ascii) expect(line.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
   })
@@ -653,35 +656,35 @@ describe('pre-flight: INV y/y on DONE (rerouted, repaired, hydrated) and an unhi
 
 describe('micro-polish: a monotonic VERIFYING latch per wave', () => {
   const header = (state: SwarmUiState) => paneAsciiFrame(state)[0]
-  const stepper = (state: SwarmUiState) => paneAsciiFrame(state)[3]
+  const stepper = (state: SwarmUiState) => paneAsciiFrame(state)[5]
 
   it('the worker card clearing never dips the wave back to CODING before the supervisor says VERIFYING', () => {
     const verifying = usage(frames().coding, 'verifying: npm test')
-    expect(header(verifying)).toBe('strings-truncate · W1/1 · VERIFYING')
+    expect(header(verifying)).toBe('Swarm · Wave 1/1 · Verifying')
     // The worker's final usage event retires its card; the supervisor's VERIFYING arrives a frame later.
     const cleared = usage(verifying, 'done', 'DONE')
     expect(cleared.activeAgents).toHaveLength(0)
-    expect(header(cleared)).toBe('strings-truncate · W1/1 · VERIFYING')
+    expect(header(cleared)).toBe('Swarm · Wave 1/1 · Verifying')
     expect(stepper(cleared)).toContain('▸ Verify')
-    expect(phaseBadge(cleared)).toBe('W1/1 · VERIFYING')
+    expect(phaseBadge(cleared)).toBe('Wave 1/1 · Verifying')
     // A repeated CODING snapshot inside the same cycle does not undo the latch either.
     const resent = progress(cleared, 'CODING', task('T-01', 'ACTIVE', 'done'))
-    expect(header(resent)).toBe('strings-truncate · W1/1 · VERIFYING')
-    expect(header(progress(resent, 'VERIFYING'))).toBe('strings-truncate · W1/1 · VERIFYING')
+    expect(header(resent)).toBe('Swarm · Wave 1/1 · Verifying')
+    expect(header(progress(resent, 'VERIFYING'))).toBe('Swarm · Wave 1/1 · Verifying')
   })
 
   it('only a new review-fix cycle that starts coding again reads CODING', () => {
     const latched = usage(usage(frames().coding, 'verifying: npm test'), 'done', 'DONE')
     const fixing = progress(progress(progress(latched, 'VERIFYING'), 'REVIEWING'), 'FIXING')
-    expect(header(fixing)).toBe('strings-truncate · W1/1 · FIXING')
+    expect(header(fixing)).toBe('Swarm · Wave 1/1 · Fixing')
     const recoding = usage(progress(fixing, 'CODING', task('T-01', 'ACTIVE', 'editing src/strings.js')), 'editing src/strings.js')
-    expect(header(recoding)).toBe('strings-truncate · W1/1 · CODING')
+    expect(header(recoding)).toBe('Swarm · Wave 1/1 · Coding')
     expect(stepper(recoding)).toContain('▸ Code')
   })
 
   it('a wave that never verified still reads CODING', () => {
-    expect(header(frames().coding)).toBe('strings-truncate · W1/1 · CODING')
-    expect(header(usage(frames().coding, 'done', 'DONE'))).toBe('strings-truncate · W1/1 · CODING')
+    expect(header(frames().coding)).toBe('Swarm · Wave 1/1 · Coding')
+    expect(header(usage(frames().coding, 'done', 'DONE'))).toBe('Swarm · Wave 1/1 · Coding')
   })
 })
 
@@ -703,7 +706,7 @@ describe('micro-polish: /swarm-doctor fits a 96-column terminal', () => {
   it('every formatted line is <= 88 columns, the first one with the host\'s `cswarm-mod: ` prefix', () => {
     expect(DOCTOR_LINE_MAX).toBe(88)
     const lines = formatDoctorLine(live()).split('\n')
-    expect(lines[0]).toBe('Doctor WARN · 9/11 pass · 11 ms · 3 issues')
+    expect(lines[0]).toBe('Swarm doctor found 3 issues (9/11 passed, 11 ms)')
     expect(`cswarm-mod: ${lines[0]}`.length).toBeLessThanOrEqual(88)
     for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(88)
   })
@@ -736,37 +739,37 @@ describe('micro-polish: INVALID_REPO_LESSONS grammar', () => {
   })
 })
 
-describe('micro-polish: the 96x24 UNPLACED_FALLBACK box keeps its tab row and OC/INV/PR footer', () => {
-  it('DONE in 6 rows: title, tabs, an elision note, the footer and Hide', () => {
+describe('micro-polish: the 96x24 UNPLACED_FALLBACK box keeps its tab row and checks/guards/verified footer', () => {
+  it('DONE in 6 rows: title, sub line, tabs, an elision note, the footer and Hide', () => {
     const ascii = paneAsciiFrame(frames().done, 6)
     expect(ascii).toHaveLength(6)
-    expect(ascii[0]).toBe('strings-truncate · DONE')
-    expect(ascii.some(line => line.startsWith('[ ▸ 1: Progress ] [ 2: Tokens'))).toBe(true)
+    expect(ascii[0]).toBe('Swarm · Done')
+    expect(ascii.some(line => line.startsWith('[ ▸ Progress ]  [ Usage'))).toBe(true)
     expect(ascii.find(line => /^\+\d+ more lines/.test(line))).toBeDefined()
-    expect(ascii[4]).toMatch(/^OC \d+\/\d+ · INV \d+\/\d+ · PR \d+\/\d+ · review ✓/)
+    expect(ascii[4]).toMatch(/^\d+\/\d+ checks · \d+\/\d+ guards · \d+\/\d+ verified$/)
     expect(ascii[5]).toBe('[ Hide (Esc) ]')
-    const order = ['[ ▸ 1: Progress ]', '+', 'OC ', '[ Hide'].map(prefix => ascii.findIndex(line => line.startsWith(prefix)))
+    const order = ['[ ▸ Progress ]', '+', '5/5 checks', '[ Hide'].map(prefix => ascii.findIndex(line => line.startsWith(prefix)))
     expect(order).toEqual([...order].sort((a, b) => a - b))
   })
 
   it('a running wave keeps the tab row, footer and Abort; the bar and stepper fold first', () => {
     const ascii = paneAsciiFrame(frames().coding, 6)
     expect(ascii).toHaveLength(6)
-    expect(ascii[0]).toBe('strings-truncate · W1/1 · CODING')
-    expect(ascii.some(line => line.startsWith('[ ▸ 1: Progress ] [ 2: Tokens'))).toBe(true)
-    expect(ascii.some(line => line.startsWith('OC 0/5 · INV 0/2 · PR 0/1'))).toBe(true)
-    expect(ascii[5]).toBe('[ Hide (Esc) ] [ Abort ]')
-    expect(ascii.some(line => line.includes('━') || line.includes('░░░░'))).toBe(false)
+    expect(ascii[0]).toBe('Swarm · Wave 1/1 · Coding')
+    expect(ascii.some(line => line.startsWith('[ ▸ Progress ]  [ Usage'))).toBe(true)
+    expect(ascii.some(line => line === '0/5 checks · 0/2 guards · 0/1 verified')).toBe(true)
+    expect(ascii[5]).toBe('[ Hide (Esc) ]  [ Abort ]')
+    expect(ascii.some(line => line.includes('━') || line.includes('─────'))).toBe(false)
   })
 
   it('the box tightens to 3 rows and still keeps the title, the tab row and the buttons', () => {
     const ascii = paneAsciiFrame(frames().done, 3)
-    expect(ascii).toEqual(['strings-truncate · DONE', expect.stringMatching(/^\[ ▸ 1: Progress \]/), '[ Hide (Esc) ]'])
+    expect(ascii).toEqual(['Swarm · Done', expect.stringMatching(/^\[ ▸ Progress \]/), '[ Hide (Esc) ]'])
   })
 
   it('the full 20-row pane is unchanged', () => {
     const ascii = paneAsciiFrame(frames().done)
     expect(ascii).toHaveLength(20)
-    expect(ascii[PANE_TAB_ROW]).toMatch(/^\[ ▸ 1: Progress \]/)
+    expect(ascii[PANE_TAB_ROW]).toMatch(/^\[ ▸ Progress \]/)
   })
 })

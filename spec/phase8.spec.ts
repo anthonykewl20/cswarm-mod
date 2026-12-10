@@ -299,6 +299,7 @@ import {
   paneFooterLines,
   paneFrameLines,
   paneHeaderLines,
+  paneProgressBarLine,
   paneNoticeLines,
   paneIdleLines,
   paneProgressLines,
@@ -452,12 +453,15 @@ describe('pane lines stay inside the 64-column budget', () => {
 
   it('shows clean agent ids and titles, semantic badges and Unicode bars', () => {
     const busy = busyState()
-    expect(paneHeaderLines(busy)[0]?.text).toBe('a-very-long-mission-identifier-that-keeps-going-and-going-on · …')
+    // v0.1.16: the title is the phase in sentence case; the (long) mission id moves to the muted sub line.
+    expect(paneHeaderLines(busy)[0]?.text).toBe('Swarm · Wave 1/2 · Verifying')
+    expect(paneHeaderLines(busy)[1]?.text.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
+    expect(paneHeaderLines(busy)[1]?.text).toMatch(/^a-very-long-mission-identifier/)
     const short = { ...busy, missionId: 'todo-cli' }
-    expect(paneHeaderLines(short)[0]?.text).toBe('todo-cli · W1/2 · VERIFYING')
-    expect(paneHeaderLines({ ...short, phase: 'STARTING', currentWave: 0 })[0]?.text).toBe('todo-cli · PLANNING')
-    expect(paneHeaderLines({ ...short, phase: 'DONE' })[0]?.text).toBe('todo-cli · DONE')
-    expect(paneHeaderLines(short)[2]?.text).toMatch(/^░+ {3}0%$/)
+    expect(paneHeaderLines({ ...short, phase: 'STARTING', currentWave: 0 })[0]?.text).toBe('Swarm · Planning')
+    expect(paneHeaderLines({ ...short, phase: 'DONE' })[0]?.text).toBe('Swarm · Done')
+    expect(paneHeaderLines(short)[2]?.text).toBe('')
+    expect(paneProgressBarLine(short).text).toMatch(/^─+ {3}0%$/)
     expect(displayAgentId('scout-mxg5ottc-14eb43', busy.agentLedger)).toBe('scout-1')
     expect(displayAgentId('reviewer-w1-c2')).toBe('rev-w1-c2')
     const tokens = paneTokenLines(busy).map(line => line.text)
@@ -466,7 +470,7 @@ describe('pane lines stay inside the 64-column budget', () => {
     const progress = paneProgressLines({ ...busy, activeTab: 'PROGRESS' }).map(line => line.text)
     expect(progress.some(line => /^ {2}━+ 130\.0k\/120k · verifying: node -e/.test(line))).toBe(true)
     expect(progress.some(line => /^● T1-store-with-a-long-id · .*\[Sonnet · T2\/8\]$/.test(line))).toBe(true)
-    expect(progress.some(line => line.startsWith('● Wave 1 · Verify · 0/2'))).toBe(true)
+    expect(progress.some(line => line.startsWith('● Wave 1 · Verifying · 0/2'))).toBe(true)
     expect(progress.some(line => line.startsWith('○ Wave 2 · Queued · 0/2'))).toBe(true)
   })
 })

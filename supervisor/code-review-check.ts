@@ -110,8 +110,10 @@ export function scanSkillMd(file: string, text: string): Finding[] {
   if (/(?:orchestrator|supervisor) only/i.test(fields.get('description') ?? '')) {
     if (fields.get('disable-model-invocation') !== 'true') add(1, 'an orchestrator-only skill needs disable-model-invocation: true')
     if (fields.get('user-invocable') !== 'false') add(1, 'an orchestrator-only skill needs user-invocable: false')
-  } else if (fields.get('disable-model-invocation') === 'true') {
-    add(1, 'a Main Chat skill must stay model-invocable (no disable-model-invocation: true)')
+  } else if (fields.get('disable-model-invocation') === 'true' && !/injected by the cswarm mod/i.test(fields.get('description') ?? '')) {
+    // v0.1.16: a Main Chat skill the Mod injects as context (prompt.context) is hidden on purpose,
+    // so Main Chat never shows a Skill call to route a message. Any other must stay model-invocable.
+    add(1, 'a Main Chat skill must stay model-invocable (no disable-model-invocation: true) unless the Mod injects it')
   }
   return findings
 }

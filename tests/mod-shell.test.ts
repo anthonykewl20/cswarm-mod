@@ -196,22 +196,22 @@ const say = ($: Engine, text: string) => $.prompt.submit({ text, wait: true, ori
 const slash = ($: Engine, command: string, args = '') => $.command.run({ command, args, origin: { kind: 'composer' }, presentation: PRESENTATION })
 
 describe('session start', () => {
-  test('registers the four always-loaded tools and eight commands, and stays idle with no board', async ($, on) => {
+  test('registers the five always-loaded tools and eight commands, and stays idle with no board', async ($, on) => {
     const h = harness(on)
     await start($)
-    expect(h.tools).toEqual(['scout_repo', 'gh_read', 'propose_mission', 'dispatch_swarm'])
+    expect(h.tools).toEqual(['scout_repo', 'gh_read', 'propose_mission', 'dispatch_swarm', 'open_swarm_panel'])
     expect(h.commands).toEqual(['approve', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm-mode', 'swarm'])
     expect(cliOf(h.runs)).toEqual(['status'])
     expect(h.runs[0]?.slice(3)).toEqual(['--repo', CWD, '--json'])
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
   })
 
-  test('an orphaned board hydrates ORPHAN_RECOVERY with its ledger and a status line', async ($, on) => {
+  test('an orphaned board hydrates ORPHAN_RECOVERY with its ledger, and no status-line nag', async ($, on) => {
     const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: true, supervisorAlive: false, board: ORPHAN_BOARD } } }, { isPlaced: false })
     await start($)
-    expect(h.statuses[h.statuses.length - 1]).toBe('found an orphaned run · /swarm-status')
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     const ui = await $.ui.mount(PANE)
-    expect(await ui.find({ text: /^csv-export · ORPHANED$/ })).toBeDefined()
+    expect(await ui.find({ text: /^Swarm · Orphaned run$/ })).toBeDefined()
     expect(await ui.find({ text: /\/swarm-abort cleans up/ })).toBeDefined()
     // The ledger the dead run left is all there, its live row included.
     const tokens = (await slash($, 'swarm-tokens')).text ?? ''
@@ -229,15 +229,17 @@ describe('session start', () => {
   })
 })
 
-const READ_REFUSAL = 'Blocked by cswarm-mod: use scout_repo for local repo facts, or propose_mission -> /approve.'
-const HOST_REFUSAL = 'Blocked by cswarm-mod: use propose_mission -> /approve, or /swarm-mode unlocked for host ops.'
-const GH_REFUSAL = 'Blocked by cswarm-mod: use mcp__cswarm-mod__gh_read (supports gh_user) for GitHub queries.'
+const READ_REFUSAL = 'Strict mode: ask scout_repo for repo facts, or run /swarm-mode auto.'
+const HOST_REFUSAL = 'Strict mode: stage the change with propose_mission, or run /swarm-mode auto.'
+const GH_REFUSAL = 'Strict mode: use gh_read for GitHub queries, or run /swarm-mode auto.'
+const WORKER_REFUSAL = 'Swarm worker tools run only inside the swarm.'
 
-describe('Main Chat lockdown', () => {
+describe('Main Chat lockdown (/swarm-mode strict)', () => {
   test('denies every read, edit, shell and subagent tool with a refusal that names the way out', async ($, on) => {
     harness(on)
     on('tool.call', () => ({ result: 'reached the engine' }))
     await start($)
+    await slash($, 'swarm-mode', 'strict')
     for (const tool of ['Read', 'Grep', 'Glob', 'Agent', 'Task']) expect((await $.tool.call({ tool, pattern: '*', file_path: '/repo/a.ts' } as never)).deny, tool).toBe(READ_REFUSAL)
     for (const tool of ['Edit', 'Write', 'NotebookEdit', 'MultiEdit']) expect((await $.tool.call({ tool, file_path: '/repo/a.ts' } as never)).deny, tool).toBe(HOST_REFUSAL)
     expect((await $.tool.call({ tool: 'Bash', command: 'ls -la' } as never)).deny).toBe(HOST_REFUSAL)
@@ -250,22 +252,24 @@ describe('Main Chat lockdown', () => {
     harness(on)
     on('tool.call', () => ({ result: 'reached the engine' }))
     await start($)
+    await slash($, 'swarm-mode', 'locked')
     for (const skill of ['approve', '/approve', 'cswarm-mod:approve', 'swarm', 'swarm-abort', 'swarm-reset', 'cswarm-mod:swarm-reset', 'swarm-status', 'swarm-tokens', 'swarm-doctor', '/swarm-doctor', 'cswarm-mod:swarm-doctor', 'swarm-mode', '/swarm-mode', 'cswarm-mod:swarm-mode']) {
       expect((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '', skill).toContain("user's to run")
     }
-    expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'a1' } as never)).deny ?? '').toContain('Blocked by cswarm-mod')
+    expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'a1' } as never)).deny ?? '').toBe(READ_REFUSAL)
   })
 
-  test('every lockdown deny reason fits 95 columns, so the transcript never cuts it mid-tool-name', async ($, on) => {
+  test('every strict deny reason fits 90 columns, so the transcript never cuts it mid-tool-name', async ($, on) => {
     harness(on)
     await start($)
+    await slash($, 'swarm-mode', 'strict')
     for (const [tool, input] of [['Read', {}], ['Edit', {}], ['Bash', { command: 'npm test' }], ['Bash', { command: 'gh issue list' }], ['Agent', {}], ['mcp__cswarm-tools__surgical_edit', {}]] as const) {
       const deny = (await $.tool.call({ tool, file_path: '/repo/a.ts', ...input } as never)).deny ?? ''
-      expect(deny).toMatch(/^Blocked by cswarm-mod: /)
-      expect(deny.length).toBeLessThanOrEqual(95)
+      expect(deny).toMatch(/^(Strict mode: |Swarm worker tools)/)
+      expect(deny.length).toBeLessThanOrEqual(90)
     }
-    expect([READ_REFUSAL.length, HOST_REFUSAL.length, GH_REFUSAL.length]).toEqual([91, 93, 90])
-    for (const skill of ['approve', 'cswarm-mod:swarm-reset', 'swarm-mode']) expect(((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').length).toBeLessThanOrEqual(95)
+    expect([READ_REFUSAL.length, HOST_REFUSAL.length, GH_REFUSAL.length]).toEqual([68, 76, 69])
+    for (const skill of ['approve', 'cswarm-mod:swarm-reset', 'swarm-mode']) expect(((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').length).toBeLessThanOrEqual(90)
   })
 })
 
@@ -288,16 +292,16 @@ describe('approval state machine', () => {
     await start($)
     await say($, 'add csv export to reports')
     const brief = await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never)
-    expect(okText(brief)).toContain('Mission & Outcome Brief')
-    expect(okText(brief)).toContain('STOP here')
+    expect(okText(brief)).toBe('Staged plan "csv-export" (1 file, 1 check, 1 verify cmd).\nReview in the Swarm panel — run /approve to start, or reply to adjust.')
     expect(h.stdins.some(stdin => stdin?.includes(MISSION_ID) === true)).toBe(true)
-    expect(h.statuses[h.statuses.length - 1]).toBe(`awaiting /approve [${MISSION_ID}] · reply to modify`)
+    // Awaiting /approve is the person's move: no status line (Claude Code would draw it with ⚠).
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
 
     // Self-approval: the turn that proposed cannot dispatch.
     expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('NOT_APPROVED')
     // A modification makes it stale; nothing launches.
     await say($, 'yes but also add a header row')
-    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('propose_mission again')
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('STALE_ON_EDIT')
     expect(h.opened).toHaveLength(0)
 
     // Re-proposed, then an unambiguous reply in a later turn approves it.
@@ -343,7 +347,7 @@ describe('approval state machine', () => {
     await say($, 'add csv export')
     okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
     const approved = await slash($, 'approve')
-    expect(approved).toEqual({ text: expect.stringContaining('approved and launched csv-export'), isTextDisplayOnly: true })
+    expect(approved).toEqual({ text: 'Approved csv-export; the swarm is starting. /swarm-status shows progress', isTextDisplayOnly: true })
     expect(h.opened).toHaveLength(1)
     await h.feed(planEvent)
     // One clean line: $.ui.log draws a newline as U+FFFD and cuts past 2,000 characters.
@@ -356,21 +360,21 @@ describe('approval state machine', () => {
   test('/approve always opens the pane on Progress, even after the Tokens tab was last shown', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
     await start($)
-    expect((await slash($, 'swarm-tokens')).text).toContain('Token Ledger')
+    expect((await slash($, 'swarm-tokens')).text).toBe('Opened Swarm panel (Usage)')
     await say($, 'add csv export')
     okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
     await slash($, 'approve')
     await h.feed(planEvent, progressEvent)
     const ui = await $.ui.mount(PANE)
-    expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.text).toBe('▸ 1: Progress')
+    expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.text).toBe('▸ Progress')
     expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.text).not.toContain('▸')
-    expect(await ui.find({ text: /^csv-export · W1\/1 · CODING$/ })).toBeDefined()
+    expect(await ui.find({ text: /^Swarm · Wave 1\/1 · Coding$/ })).toBeDefined()
   })
 
   test('/swarm fast-tracks a proposal made in the goal turn only', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
     await start($)
-    expect((await slash($, 'swarm', '   ')).text).toContain('usage')
+    expect((await slash($, 'swarm', '   ')).text).toBe('Usage: /swarm <goal>')
     await slash($, 'swarm', 'add csv export')
     await h.clock.settle()
     expect(h.prompts[0]?.text).toContain('add csv export')
@@ -397,7 +401,7 @@ describe('approval state machine', () => {
     await start($)
     const result = await $.tool.call({ tool: TOOL('propose_mission'), mission: mission({ open_questions: ['Which reports?'] }) } as never)
     expect(errText(result)).toContain('open question')
-    expect((await slash($, 'approve')).text).toContain('no mission awaits approval')
+    expect((await slash($, 'approve')).text).toBe('No plan is waiting for approval.')
     expect(h.opened).toHaveLength(0)
   })
 
@@ -414,12 +418,12 @@ describe('approval state machine', () => {
 describe('custom tool output shape (string results only)', () => {
   const report = { answer: 'The todo CLI lives in todo.mjs and stores todos in memory.', relevant_files: ['todo.mjs'], existing_patterns: ['ESM modules'], unknowns: [] }
 
-  test('scout_repo answers its report as pretty JSON text', async ($, on) => {
-    const h = harness(on, { scout: { json: { ok: true, report } } })
+  test('scout_repo answers its report as plain text (answer, then Files), never JSON', async ($, on) => {
+    const h = harness(on, { scout: { json: { ok: true, report: { ...report, existing_patterns: ['ESM modules'] } } } })
     await start($)
     const text = okText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What files exist?', hints: ['todo.mjs'] } as never))
-    expect(JSON.parse(text)).toEqual(report)
-    expect(text).toContain('\n  "answer"')
+    expect(text).toBe('The todo CLI lives in todo.mjs and stores todos in memory.\nFiles: todo.mjs\nPatterns: ESM modules')
+    expect(text).not.toMatch(/[{}"]/)
     expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['scout', '--repo', CWD, '--question', 'What files exist?', '--hints-json', '["todo.mjs"]'])
   })
 
@@ -443,7 +447,7 @@ describe('custom tool output shape (string results only)', () => {
     expect(errText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What files exist?' } as never))).toContain('scout report')
   })
 
-  test('propose_mission renders the mission the supervisor locked, with full mission_hash and anchor_hash', async ($, on) => {
+  test('propose_mission (legacy { mission }) stages the mission the supervisor locked, its full hash kept for dispatch', async ($, on) => {
     const locked = mission({ scope: ['todo.mjs'], acceptance: ['Every report exports as CSV'] })
     const h = harness(on, { 'validate-mission': { json: { ...proposeOk.json, mission: locked } } })
     await start($)
@@ -452,11 +456,13 @@ describe('custom tool output shape (string results only)', () => {
     const { anchor_hash: _hash, ...anchor } = mission().outcome_anchor
     const { acceptance: _acceptance, ...given } = mission({ scope: ['/repo/todo.mjs'], outcome_anchor: anchor as MissionPacket['outcome_anchor'] })
     const brief = okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: given } as never))
-    expect(brief).toContain('Mission & Outcome Brief')
-    expect(brief).toContain(`mission_hash: \`${MISSION_HASH}\``)
-    expect(brief).toContain(`anchor_hash: \`${ANCHOR_HASH}\``)
-    expect(brief).toContain('todo.mjs')
+    expect(brief.split('\n')[0]).toBe('Staged plan "csv-export" (1 file, 1 check, 1 verify cmd).')
     expect(h.stdins.some(stdin => stdin?.includes('/repo/todo.mjs') === true)).toBe(true)
+    // The pane previews the locked scope; the hash reaches Main Chat only once approved.
+    const ui = await $.ui.mount(PANE)
+    expect(await ui.find({ text: /^Files {4}todo\.mjs$/ })).toBeDefined()
+    await say($, 'approve')
+    expect(h.prompts[h.prompts.length - 1]?.context.join(' ') ?? '').toContain(MISSION_HASH)
   })
 
   test('propose_mission and dispatch_swarm refusals are bulleted strings', async ($, on) => {
@@ -469,18 +475,19 @@ describe('custom tool output shape (string results only)', () => {
     expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('NO_PROPOSAL')
   })
 
-  test('the registered input schemas spell out the nested MissionPacket', async ($, on) => {
+  test('the registered input schemas are short and flat: propose_mission takes id, goal, files, checks, verify, guards', async ($, on) => {
     const { schemas: specs } = harness(on)
     await start($)
-    const missionSchema = (specs.propose_mission?.properties as Record<string, Record<string, unknown>>).mission as { required: string[]; properties: Record<string, Record<string, unknown>> }
-    expect(missionSchema.required).not.toContain('acceptance')
-    expect(String(missionSchema.properties.scope?.description)).toContain('Repo-relative POSIX file paths ONLY')
-    const anchor = missionSchema.properties.outcome_anchor as { type: string; required: string[]; properties: Record<string, { items?: { required?: string[]; properties?: Record<string, { enum?: string[] }> } }> }
-    expect(anchor.type).toBe('object')
-    expect(anchor.required).toEqual(['final_outcome_summary', 'must_be_true', 'must_not_break', 'proof_contract'])
-    expect(anchor.properties.must_be_true?.items?.required).toEqual(['id', 'assertion'])
-    expect(anchor.properties.must_not_break?.items?.required).toEqual(['id', 'invariant'])
-    expect(anchor.properties.proof_contract?.items?.properties?.type?.enum).toEqual(['automated_test', 'build', 'live_dev_proof', 'manual_check'])
+    const propose = specs.propose_mission as { required: string[]; properties: Record<string, { maxLength?: number; maxItems?: number; items?: { maxLength?: number }; description?: string }> }
+    expect(propose.required).toEqual(['id', 'goal', 'files', 'checks', 'verify'])
+    expect(propose.properties.id?.maxLength).toBe(36)
+    expect(propose.properties.goal?.maxLength).toBe(140)
+    expect([propose.properties.checks?.maxItems, propose.properties.checks?.items?.maxLength]).toEqual([5, 100])
+    expect(propose.properties.verify?.maxItems).toBe(4)
+    expect(propose.properties.guards?.maxItems).toBe(3)
+    expect(String(propose.properties.files?.description)).toContain('Repo-relative POSIX file paths ONLY')
+    expect(propose.properties).not.toHaveProperty('mission')
+    expect(specs.open_swarm_panel?.properties).toEqual({ tab: { type: 'string', enum: ['progress', 'usage'], description: 'Which tab to show (default progress).' } })
     expect(specs.scout_repo?.required).toEqual(['question'])
     expect(specs.dispatch_swarm?.required).toEqual(['mission_hash'])
   })
@@ -501,14 +508,16 @@ describe('event pump and wake-ups', () => {
     const h = await launched($, on)
     await h.feed(progressEvent, usageEvent, rolloverEvent)
     expect(h.prompts).toHaveLength(1)
-    expect(h.statuses.some(line => line?.startsWith('0% (0/1 tasks)') === true && line.includes('tok'))).toBe(true)
+    expect(h.statuses.some(line => line?.startsWith('Swarm · Wave 1/1 · Coding · 0/1 tasks · ') === true && line.endsWith('tokens'))).toBe(true)
     expect(h.statuses.some(line => line?.startsWith('cswarm') === true)).toBe(false)
     await h.feed(doneEvent, doneEvent, { exit: { code: 0, signal: null } })
     expect(h.prompts).toHaveLength(2)
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     const wake = h.prompts[1]?.text ?? ''
     expect(wake).toMatch(/^\[cswarm wake-up [a-z0-9]+\]/)
-    expect(wake).toContain('Outcome & Proof Audit Matrix')
-    expect(wake).toContain('cswarm token ledger')
+    expect(wake).toContain('Outcomes and proofs:')
+    expect(wake).toContain('Token usage · csv-export')
+    expect(wake.split('\n').filter(line => line.startsWith('## '))).toEqual([])
   })
 
   test('DONE and BLOCKED wake-ups carry the proof ledger summary in plain words (lines at most 97 columns)', async ($, on) => {
@@ -544,7 +553,7 @@ describe('event pump and wake-ups', () => {
     const long = { ...usageEvent, agent_run_id: 'w1-fix-w1-c1-1', task_title: 'A very long fix task title that would have wrapped the old table' }
     await h.feed(progressEvent, usageEvent, long, doneEvent)
     const wake = h.prompts[1]?.text ?? ''
-    const ledger = wake.slice(wake.indexOf('## cswarm token ledger'))
+    const ledger = wake.slice(wake.indexOf('Token usage · '))
     expect(ledger).toContain('| Agent')
     expect(ledger).toContain('w1-fix-w1-c1-1')
     for (const line of ledger.split('\n')) expect(line.length).toBeLessThanOrEqual(98)
@@ -573,7 +582,8 @@ describe('event pump and wake-ups', () => {
     await h.feed(progressEvent, { stream: 'stderr', text: 'Segmentation fault\n' }, { exit: { code: null, signal: 'SIGSEGV' } })
     expect(h.prompts).toHaveLength(2)
     expect(h.prompts[1]?.text).toContain('SUPERVISOR_UNEXPECTED_EXIT')
-    expect(h.statuses[h.statuses.length - 1]).toContain('BLOCKED')
+    // Blocked is the person's move: the status line is cleared, the pane and the wake-up say why.
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     await h.clock.advance(60_000)
     expect(h.prompts).toHaveLength(2)
   })
@@ -583,11 +593,11 @@ describe('zero-token commands and pane controls', () => {
   test('/swarm-status and /swarm-tokens answer from state without a model turn', async ($, on) => {
     const h = harness(on)
     await start($)
-    expect(await slash($, 'swarm-status')).toEqual({ text: 'dashboard open (Progress).', isTextDisplayOnly: true })
-    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'dashboard open (Token Ledger).', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-status')).toEqual({ text: 'Opened Swarm panel (Progress)', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'Opened Swarm panel (Usage)', isTextDisplayOnly: true })
     expect(h.opens).toEqual(['cswarm-dashboard', 'cswarm-dashboard'])
     expect(h.prompts).toHaveLength(0)
-    expect((await slash($, 'swarm-abort')).text).toContain('nothing to abort')
+    expect((await slash($, 'swarm-abort')).text).toBe('Nothing to abort: no swarm is running')
   })
 
   test('/swarm-abort signals the process group, runs the CLI abort and ends ABORTED without a wake-up', async ($, on) => {
@@ -598,13 +608,13 @@ describe('zero-token commands and pane controls', () => {
     okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
     await slash($, 'approve')
     await h.feed(planEvent, progressEvent, usageEvent)
-    expect((await slash($, 'swarm-status')).text).toContain('dashboard open')
+    expect((await slash($, 'swarm-status')).text).toBe('Opened Swarm panel (Progress)')
     const aborted = await slash($, 'swarm-abort')
-    expect(aborted.text).toContain('T1.partial.diff')
+    expect(aborted.text).toMatch(/^Swarm aborted \(board aborted; partial diffs: .*T1\.partial\.diff\)/)
     expect(h.signals).toEqual(['SIGTERM:group'])
     expect(cliOf(h.runs)).toContain('abort')
     await h.feed({ ...blockedEvent, reason: 'ABORTED: by request', code: 'ABORTED', board_status: 'ABORTED' }, { exit: { code: null, signal: 'SIGTERM' } })
-    expect(h.statuses[h.statuses.length - 1]).toContain('aborted · ')
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     expect(h.prompts).toHaveLength(1)
     // The live row the run left is closed as partial: its streamed tokens still count.
     placement.isPlaced = false
@@ -679,8 +689,7 @@ describe('/swarm-reset and idle disk hydration', () => {
     const prompts = h.prompts.length
     const reset = await slash($, 'swarm-reset')
     expect(reset.isTextDisplayOnly).toBe(true)
-    expect(reset.text).toContain(`archived to ${ARCHIVE_DIR}`)
-    expect(reset.text).toContain(`branch swarm/${MISSION_ID} kept`)
+    expect(reset.text).toBe(`Archived swarm board and reset panel to ready\n  ${MISSION_ID} (done) is in ${ARCHIVE_DIR}; branch swarm/${MISSION_ID} kept`)
     expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['reset', '--repo', CWD, '--json'])
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     expect(h.prompts).toHaveLength(prompts)
@@ -693,7 +702,7 @@ describe('/swarm-reset and idle disk hydration', () => {
       reset: { json: { ...resetOk.json, orphaned: true, status: 'ABORTED', partial_diffs: ['.swarm/logs/T1.partial.diff'] } },
     })
     await start($)
-    expect(h.statuses[h.statuses.length - 1]).toBe('found an orphaned run · /swarm-status')
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     const reset = await slash($, 'swarm-reset')
     expect(reset.text).toContain('orphaned run ended')
     expect(reset.text).toContain('T1.partial.diff')
@@ -705,15 +714,15 @@ describe('/swarm-reset and idle disk hydration', () => {
     const h = harness(on, { reset: { exitCode: 1, json: { ok: false, error: { code: 'SWARM_ALREADY_RUNNING', message: 'mission csv-export is RUNNING under live supervisor pid 7' } } } })
     await start($)
     const refused = await slash($, 'swarm-reset')
-    expect(refused.text).toContain('not reset: SWARM_ALREADY_RUNNING')
+    expect(refused.text).toContain('Not reset: SWARM_ALREADY_RUNNING')
     expect(cliOf(h.runs)).toContain('reset')
   })
 
   test('while IDLE, /swarm-status and /swarm-tokens open the pane on the newest archived run at 0 tokens', async ($, on) => {
     const h = harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: archivedBoard, formattedLedger: '' } } } })
     await start($)
-    expect(await slash($, 'swarm-status')).toEqual({ text: 'dashboard open (Progress).', isTextDisplayOnly: true })
-    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'dashboard open (Token Ledger).', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-status')).toEqual({ text: 'Opened Swarm panel (Progress)', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-tokens')).toEqual({ text: 'Opened Swarm panel (Usage)', isTextDisplayOnly: true })
     expect(h.opens).toEqual(['cswarm-dashboard', 'cswarm-dashboard'])
     expect(cliOf(h.runs).filter(sub => sub === 'status').length).toBeGreaterThanOrEqual(2)
     expect(h.prompts).toHaveLength(0)
@@ -724,8 +733,8 @@ describe('/swarm-reset and idle disk hydration', () => {
     await start($)
     const status = await slash($, 'swarm-status')
     expect(status.isTextDisplayOnly).toBe(true)
-    expect(status.text).toContain(`last run ${MISSION_ID} · board DONE · from ${ARCHIVE_DIR}`)
-    expect(status.text).toContain(`## cswarm · ${MISSION_ID} · DONE`)
+    expect(status.text).toContain(`Last run ${MISSION_ID} (done), read from ${ARCHIVE_DIR}`)
+    expect(status.text).toContain(`Swarm · Done · ${MISSION_ID}`)
     const tokens = await slash($, 'swarm-tokens')
     expect(tokens.isTextDisplayOnly).toBe(true)
     expect(tokens.text).toContain(ARCHIVE_DIR)
@@ -738,8 +747,8 @@ describe('/swarm-reset and idle disk hydration', () => {
   test('while IDLE with nothing on disk, an unplaced pane answers the idle text', async ($, on) => {
     const h = harness(on, {}, { isPlaced: false })
     await start($)
-    expect((await slash($, 'swarm-status')).text).toContain('no swarm is running')
-    expect((await slash($, 'swarm-tokens')).text).toContain('cswarm token ledger')
+    expect((await slash($, 'swarm-status')).text).toContain('nothing running')
+    expect((await slash($, 'swarm-tokens')).text).toContain('Token usage')
     expect(h.opens).toHaveLength(2)
   })
 
@@ -748,7 +757,7 @@ describe('/swarm-reset and idle disk hydration', () => {
     await start($, false)
     const status = await slash($, 'swarm-status')
     expect(status.isTextDisplayOnly).toBe(true)
-    expect(status.text).toContain(`last run ${MISSION_ID}`)
+    expect(status.text).toContain(`Last run ${MISSION_ID}`)
     expect((await slash($, 'swarm-tokens')).text).toContain('w1-T1')
     expect(h.opens).toHaveLength(0)
     expect(h.prompts).toHaveLength(0)
@@ -765,13 +774,13 @@ describe('/swarm-reset and idle disk hydration', () => {
   test('an archived board that does not validate is never rendered', async ($, on) => {
     harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: { status: 'DONE' } } } } }, { isPlaced: false })
     await start($)
-    expect((await slash($, 'swarm-status')).text).toContain('no swarm is running')
+    expect((await slash($, 'swarm-status')).text).toContain('nothing running')
     expect((await slash($, 'swarm-tokens')).text).not.toContain(ARCHIVE_DIR)
   })
 })
 
 describe('/swarm-doctor', () => {
-  const doctorLine = 'Doctor WARN · 10/11 pass · 41 ms · WARN board_lock: stale board.json.lock: pid 999 is dead; the next writer breaks it'
+  const doctorLine = 'Swarm doctor found 1 issue (10/11 passed, 41 ms)'
 
   test('answers in one line from the CLI at 0 LLM turns, scoped to the session repo', async ($, on) => {
     const h = harness(on, { doctor: { json: { ok: true, status: 'WARN', checks: [], line: doctorLine } } })
@@ -784,20 +793,20 @@ describe('/swarm-doctor', () => {
   })
 
   test('a FAIL still answers with its line; an unreadable answer names the error', async ($, on) => {
-    const h = harness(on, { doctor: { exitCode: 1, json: { ok: false, status: 'FAIL', checks: [], line: 'Doctor FAIL · 5/6 pass · 12 ms · FAIL dist: dist/supervisor-cli.mjs missing. Run npm run build in /p' } } })
+    const h = harness(on, { doctor: { exitCode: 1, json: { ok: false, status: 'FAIL', checks: [], line: 'Swarm doctor found 1 issue (5/6 passed, 12 ms)\n  ✗ dist: dist/supervisor-cli.mjs missing. Run npm run build in /p' } } })
     await start($)
-    expect((await slash($, 'swarm-doctor')).text).toContain('FAIL dist')
+    expect((await slash($, 'swarm-doctor')).text).toContain('✗ dist')
     expect(h.prompts).toHaveLength(0)
   })
 
   test('works while a swarm is running (read-only)', async ($, on) => {
-    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, doctor: { json: { ok: true, status: 'PASS', checks: [], line: 'Doctor PASS · 11/11 pass · 30 ms' } } })
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, doctor: { json: { ok: true, status: 'PASS', checks: [], line: 'Swarm doctor passed (11/11 checks, 30 ms)' } } })
     await start($)
     await say($, 'add csv export')
     okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
     await slash($, 'approve')
     await h.feed(planEvent, progressEvent)
-    expect((await slash($, 'swarm-doctor')).text).toBe('Doctor PASS · 11/11 pass · 30 ms')
+    expect((await slash($, 'swarm-doctor')).text).toBe('Swarm doctor passed (11/11 checks, 30 ms)')
     expect(h.prompts).toHaveLength(1)
   })
 })
@@ -805,7 +814,7 @@ describe('/swarm-doctor', () => {
 describe('v0.1.16 TUI and doctor fixes', () => {
   const STAGING = { branch: 'swarm/csv-export', base_branch: 'main', base_commit: BASE_COMMIT, head_commit: 'e'.repeat(40), commits_ahead: 1, staged: ['T1'], base_untouched: true }
   const doctorWarn = [
-    'Doctor WARN · 9/11 pass · 12 ms · 2 issues',
+    'Swarm doctor found 2 issues (9/11 passed, 12 ms)',
     '  ⚠ board_lock: stale board.json.lock: pid 999999 is dead; the next writer breaks it',
     '  ⚠ lessons: .swarm/lessons.jsonl is tracked by git: it is never injected; untrack it',
   ].join('\n')
@@ -840,7 +849,7 @@ describe('v0.1.16 TUI and doctor fixes', () => {
     await slash($, 'swarm-status')
     const ui = await $.ui.mount(PANE)
     okText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What is the package name?' } as never))
-    expect(await ui.find({ text: /^cswarm · READY$/ })).toBeDefined()
+    expect(await ui.find({ text: /^Swarm · Ready$/ })).toBeDefined()
     expect(await ui.find({ text: /SCOUTING|mission · / })).toBeUndefined()
     expect(await ui.find({ type: 'Button', key: 'abort' })).toBeUndefined()
     await ui.press({ key: 'tab-TOKENS' })
@@ -861,7 +870,7 @@ describe('v0.1.16 TUI and doctor fixes', () => {
     await h.feed({ ...blockedEvent, staging: STAGING } as SwarmEvent, { exit: { code: 1, signal: null } })
     expect(await ui.find({ type: 'Button', key: 'abort' })).toBeUndefined()
     const wake = h.prompts[1]?.text ?? ''
-    expect(wake).toContain('Staging: swarm/csv-export has 1 commit ahead of main (T1 committed; base branch untouched).')
+    expect(wake).toContain('Branch: swarm/csv-export (1 commit ahead of main; main untouched)')
     expect(wake).not.toContain('Report this to the user')
     expect(wake).not.toMatch(/commit\(s\)|wave\(s\)/)
     for (const line of wake.split('\n')) expect(line.length).toBeLessThanOrEqual(97)
@@ -888,14 +897,14 @@ describe('v0.1.16 TUI and doctor fixes', () => {
     expect(warn.text).toContain('board_lock')
     expect(warn.text).toContain('lessons')
     expect(warn.exitCode).toBeUndefined()
-    expect(h.toasts).toContainEqual({ text: '⚠ Doctor WARN: 2 issues (see /swarm-doctor output)', key: 'cswarm-doctor' })
-    answers.doctor = { json: { ok: false, status: 'FAIL', checks: [], line: 'Doctor FAIL · 10/11 pass · 9 ms · 1 issue\n  ✗ node: node 20.1.0; cswarm needs >= 24' } }
+    expect(h.toasts).toContainEqual({ text: 'Swarm doctor found 2 issues (see /swarm-doctor)', key: 'cswarm-doctor' })
+    answers.doctor = { json: { ok: false, status: 'FAIL', checks: [], line: 'Swarm doctor found 1 issue (10/11 passed, 9 ms)\n  ✗ node: node 20.1.0; cswarm needs >= 24' } }
     const failed = await slash($, 'swarm-doctor')
     expect(failed.exitCode).toBe(1)
-    expect(h.toasts).toContainEqual({ text: '✗ Doctor FAIL: 1 issue (see /swarm-doctor output)', key: 'cswarm-doctor' })
+    expect(h.toasts).toContainEqual({ text: 'Swarm doctor found 1 issue (see /swarm-doctor)', key: 'cswarm-doctor' })
     const toasts = h.toasts.length
-    answers.doctor = { json: { ok: true, status: 'PASS', checks: [], line: 'Doctor PASS · 11/11 pass · 11 ms' } }
-    expect(await slash($, 'swarm-doctor')).toEqual({ text: 'Doctor PASS · 11/11 pass · 11 ms', isTextDisplayOnly: true })
+    answers.doctor = { json: { ok: true, status: 'PASS', checks: [], line: 'Swarm doctor passed (11/11 checks, 11 ms)' } }
+    expect(await slash($, 'swarm-doctor')).toEqual({ text: 'Swarm doctor passed (11/11 checks, 11 ms)', isTextDisplayOnly: true })
     // PASS raises no toast of its own; it only takes the stale WARN / FAIL one off the bar ('' is a removal).
     expect(h.toasts.slice(toasts)).toEqual([{ text: '', key: 'cswarm-doctor' }])
   })
@@ -904,7 +913,7 @@ describe('v0.1.16 TUI and doctor fixes', () => {
 describe('v0.1.16 micro-polish: the 96x24 inline fallback box', () => {
   const INLINE = { ...PANE, props: { ...PANE.props, bodyColumns: 92, placement: 'inline' as const, scroll: { offset: 0, bodyRows: 6 } } }
 
-  test('an unplaced pane renders inline with both tab buttons, the OC/INV/PR footer and the button row', async ($, on) => {
+  test('an unplaced pane renders inline with both tab buttons, the checks/guards/verified footer and the button row', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk }, { isPlaced: false })
     await start($)
     await say($, 'add csv export')
@@ -912,10 +921,10 @@ describe('v0.1.16 micro-polish: the 96x24 inline fallback box', () => {
     await slash($, 'approve')
     await h.feed(planEvent, progressEvent)
     const ui = await $.ui.mount(INLINE)
-    expect(await ui.find({ text: /^csv-export · W1\/1 · CODING$/ })).toBeDefined()
-    expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.text).toBe('▸ 1: Progress')
+    expect(await ui.find({ text: /^Swarm · Wave 1\/1 · Coding$/ })).toBeDefined()
+    expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.text).toBe('▸ Progress')
     expect(await ui.find({ type: 'Button', key: 'tab-TOKENS' })).toBeDefined()
-    expect(await ui.find({ text: /^OC 0\/1 · INV 0\/1 · PR 0\/1 · review / })).toBeDefined()
+    expect(await ui.find({ text: /^0\/1 checks · 0\/1 guards · 0\/1 verified$/ })).toBeDefined()
     expect(await ui.find({ text: /^\+\d+ more lines · a wider terminal shows the pane$/ })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'abort' })).toBeDefined()
     await ui.press({ key: 'tab-TOKENS' })
@@ -926,12 +935,13 @@ describe('v0.1.16 micro-polish: the 96x24 inline fallback box', () => {
 
 describe('v0.1.16 real-world UX: third-party MCP, gh_read and /swarm-mode', () => {
   const reached = (on: On) => on('tool.call', () => ({ result: 'reached the engine' }))
-  const UNLOCK_REFUSAL = 'Cannot unlock host tools while a swarm is actively running; wait for completion or /swarm-abort.'
+  const RUNNING = 'Swarm is running in the background. Wait for completion or run /swarm-abort first.'
 
-  test('locked Main Chat keeps third-party MCP servers, web reads and session checklists; worker tools stay out', async ($, on) => {
+  test('strict Main Chat keeps third-party MCP servers, web reads and session checklists; worker tools stay out', async ($, on) => {
     harness(on)
     reached(on)
     await start($)
+    await slash($, 'swarm-mode', 'strict')
     for (const tool of [
       'mcp__ai-memory__memory_query',
       'mcp__playwright__browser_navigate',
@@ -950,7 +960,7 @@ describe('v0.1.16 real-world UX: third-party MCP, gh_read and /swarm-mode', () =
     ]) {
       expect((await $.tool.call({ tool, query: 'x' } as never)).result, tool).toBe('reached the engine')
     }
-    expect((await $.tool.call({ tool: 'mcp__cswarm-tools__read_slice', path: 'a.ts' } as never)).deny).toBe(READ_REFUSAL)
+    expect((await $.tool.call({ tool: 'mcp__cswarm-tools__read_slice', path: 'a.ts' } as never)).deny).toBe(WORKER_REFUSAL)
     for (const command of ['gh issue list --milestone 26', 'GH_TOKEN=$(gh auth token --user mightybox-bot) gh pr list', 'cd web && gh pr view 7']) {
       expect((await $.tool.call({ tool: 'Bash', command } as never)).deny, command).toBe(GH_REFUSAL)
     }
@@ -984,50 +994,251 @@ describe('v0.1.16 real-world UX: third-party MCP, gh_read and /swarm-mode', () =
     expect(text).toContain(hint)
   })
 
-  test('/swarm-mode shows status by default; unlocked lets host tools through; locked restores the lockdown; 0 tokens', async ($, on) => {
+  test('/swarm-mode shows the mode by default; off lets host tools through; strict restores the lockdown; 0 tokens', async ($, on) => {
     const h = harness(on)
     reached(on)
     await start($)
-    expect((await slash($, 'swarm-mode')).text).toContain('locked')
-    expect((await slash($, 'swarm-mode', 'status')).text).toContain('locked')
-    const unlocked = await slash($, 'swarm-mode', 'unlocked')
-    expect(unlocked.isTextDisplayOnly).toBe(true)
-    expect(unlocked.text).toContain('UNLOCKED')
-    expect(h.statuses[h.statuses.length - 1]).toBe('cswarm UNLOCKED · host tools on · /swarm-mode locked')
+    expect((await slash($, 'swarm-mode')).text).toBe('Swarm mode is auto (native tools for quick tasks, swarm for multi-file changes)')
+    expect((await slash($, 'swarm-mode', 'status')).text).toContain('auto')
+    const off = await slash($, 'swarm-mode', 'unlocked')
+    expect(off.isTextDisplayOnly).toBe(true)
+    expect(off.text).toBe('Swarm mode set to off (native tools only; a swarm runs only when you type /swarm)')
+    // No mode ever parks a status line: Claude Code would draw it as a warning.
+    expect(h.statuses.filter(status => status !== undefined)).toEqual([])
     for (const [tool, input] of [['Bash', { command: 'npx playwright test' }], ['Bash', { command: 'gh pr create --fill' }], ['Read', { file_path: '/repo/a.ts' }], ['Edit', { file_path: '/repo/a.ts' }], ['Agent', { prompt: 'x' }]] as const) {
       expect((await $.tool.call({ tool, ...input } as never)).result, tool).toBe('reached the engine')
     }
     expect((await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts', agentId: 'a1' } as never)).result).toBe('reached the engine')
     // Still person-only, and the swarm's worker tools still never run in Main Chat.
     for (const skill of ['swarm-mode', 'approve', 'swarm']) expect((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '', skill).toContain("user's to run")
-    expect((await $.tool.call({ tool: 'mcp__cswarm-tools__surgical_edit' } as never)).deny).toBe(READ_REFUSAL)
-    expect((await slash($, 'swarm-mode', 'status')).text).toContain('UNLOCKED')
-    expect((await slash($, 'swarm-mode', 'sideways')).text).toContain('usage: /swarm-mode [locked | unlocked | status]')
-    expect((await slash($, 'swarm-mode', 'locked')).text).toContain('locked')
+    expect((await $.tool.call({ tool: 'mcp__cswarm-tools__surgical_edit' } as never)).deny).toBe(WORKER_REFUSAL)
+    expect((await slash($, 'swarm-mode', 'status')).text).toContain('off')
+    expect((await slash($, 'swarm-mode', 'sideways')).text).toBe('Usage: /swarm-mode [auto | strict | off]')
+    expect((await slash($, 'swarm-mode', 'locked')).text).toContain('strict')
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     expect((await $.tool.call({ tool: 'Bash', command: 'npx playwright test' } as never)).deny).toBe(HOST_REFUSAL)
     expect(h.prompts).toHaveLength(0)
   })
 
-  test('/swarm-mode unlocked is refused while a swarm runs; /approve and /swarm re-lock', async ($, on) => {
+  test('in every mode a running swarm holds Main Chat edits and shell; the mode itself never changes on /approve or /swarm', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
     reached(on)
     await start($)
-    await slash($, 'swarm-mode', 'unlocked')
+    await slash($, 'swarm-mode', 'off')
     await say($, 'add csv export')
     okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
     await slash($, 'approve')
-    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(HOST_REFUSAL)
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(RUNNING)
     await h.feed(planEvent, progressEvent)
-    expect((await slash($, 'swarm-mode', 'unlocked')).text).toBe(UNLOCK_REFUSAL)
-    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(HOST_REFUSAL)
+    expect((await slash($, 'swarm-mode')).text).toContain('off')
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(RUNNING)
+    expect((await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts' } as never)).result).toBe('reached the engine')
     await h.feed(doneEvent, { exit: { code: 0, signal: null } })
-    expect((await slash($, 'swarm-mode', 'unlocked')).text).toContain('UNLOCKED')
     expect((await $.tool.call({ tool: 'Bash', command: 'scripts/safe-merge' } as never)).result).toBe('reached the engine')
     const ui = await $.ui.mount(PANE)
-    expect(await ui.find({ text: /UNLOCKED/ })).toBeDefined()
+    expect(await ui.find({ text: /^Swarm · Done$/ })).toBeDefined()
     await slash($, 'swarm', 'next batch: tickets 3 and 4')
+    expect((await slash($, 'swarm-mode')).text).toContain('off')
+    await slash($, 'swarm-mode', 'strict')
     expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(HOST_REFUSAL)
-    expect((await slash($, 'swarm-mode')).text).toContain('locked')
+  })
+})
+
+describe('v0.1.16 native UX: auto governance, quiet drafts, flat plans, plain tool text', () => {
+  const reached = (on: On) => on('tool.call', () => ({ result: 'reached the engine' }))
+  const RUNNING = 'Swarm is running in the background. Wait for completion or run /swarm-abort first.'
+  const flatPlan = { id: MISSION_ID, goal: 'Add CSV export to every report', files: ['src/report.ts', 'src/csv.ts'], checks: ['Every report exports as CSV', 'The header row names every column'], verify: ['npm test'] }
+  const STAGED = 'Staged plan "csv-export" (2 files, 2 checks, 1 verify cmd).\nReview in the Swarm panel — run /approve to start, or reply to adjust.'
+  const MUTATING = ['Edit', 'Write', 'NotebookEdit', 'Bash', 'Agent'] as const
+
+  test('a session starts in auto: native tools run while idle; five tools include open_swarm_panel', async ($, on) => {
+    const h = harness(on)
+    reached(on)
+    await start($)
+    expect(h.tools).toEqual(['scout_repo', 'gh_read', 'propose_mission', 'dispatch_swarm', 'open_swarm_panel'])
+    expect((await slash($, 'swarm-mode')).text).toBe('Swarm mode is auto (native tools for quick tasks, swarm for multi-file changes)')
+    for (const [tool, input] of [['Read', { file_path: '/repo/a.ts' }], ['Grep', { pattern: 'x' }], ['Glob', { pattern: '*' }], ['Edit', { file_path: '/repo/a.ts' }], ['Write', { file_path: '/repo/b.ts' }], ['Bash', { command: 'git status' }], ['Bash', { command: 'gh pr list' }], ['Agent', { prompt: 'x' }], ['WebFetch', { url: 'x' }], ['mcp__linear__list_issues', {}], ['TaskCreate', {}]] as const) {
+      expect((await $.tool.call({ tool, ...input } as never)).result, tool).toBe('reached the engine')
+    }
+    expect((await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts', agentId: 'a1' } as never)).result).toBe('reached the engine')
+    expect((await $.tool.call({ tool: 'mcp__cswarm-tools__surgical_edit' } as never)).deny).toBe('Swarm worker tools run only inside the swarm.')
+    expect(h.statuses.filter(text => text !== undefined)).toEqual([])
+  })
+
+  test('auto blocks Edit, Write, NotebookEdit, Bash and Agent while a swarm launches or runs, then reopens them', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    reached(on)
+    await start($)
+    await say($, 'add csv export to every report')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    for (const tool of MUTATING) expect((await $.tool.call({ tool, command: 'ls', file_path: '/repo/a.ts' } as never)).deny, tool).toBe(RUNNING)
+    expect((await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts', agentId: 'a1' } as never)).deny).toBe(RUNNING)
+    expect(RUNNING.length).toBeLessThanOrEqual(90)
+    expect((await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts' } as never)).result).toBe('reached the engine')
+    // The status line is set only while the swarm works, and cleared once it is done.
+    expect(h.statuses[h.statuses.length - 1]).toMatch(/^Swarm · Wave 1\/1 · Coding/)
+    await h.feed(doneEvent, { exit: { code: 0, signal: null } })
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+    for (const tool of MUTATING) expect((await $.tool.call({ tool, command: 'ls', file_path: '/repo/a.ts' } as never)).result, tool).toBe('reached the engine')
+  })
+
+  test('strict (alias locked) blocks host reads, edits, shell and subagents with clean <= 90-char lines; off (alias unlocked, direct) allows them', async ($, on) => {
+    harness(on)
+    reached(on)
+    await start($)
+    for (const arg of ['strict', 'locked']) {
+      expect((await slash($, 'swarm-mode', arg)).text).toMatch(/^Swarm mode set to strict \(/)
+      for (const tool of ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'NotebookEdit', 'Bash', 'Agent']) {
+        const deny = (await $.tool.call({ tool, command: 'ls', file_path: '/repo/a.ts' } as never)).deny ?? ''
+        expect(deny, tool).toMatch(/^Strict mode: .*(scout_repo|propose_mission).*\/swarm-mode auto\.$/)
+        expect(deny.length, tool).toBeLessThanOrEqual(90)
+      }
+      expect((await $.tool.call({ tool: 'Bash', command: 'gh issue list' } as never)).deny).toBe('Strict mode: use gh_read for GitHub queries, or run /swarm-mode auto.')
+      expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)).result).toBe('reached the engine')
+      expect((await $.tool.call({ tool: TOOL('gh_read'), args: ['issue', 'list'] } as never)).deny).toBeUndefined()
+    }
+    for (const arg of ['off', 'unlocked', 'direct']) {
+      expect((await slash($, 'swarm-mode', arg)).text).toMatch(/^Swarm mode set to off \(/)
+      expect((await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts' } as never)).result, arg).toBe('reached the engine')
+    }
+    expect((await slash($, 'swarm-mode', 'auto')).text).toBe('Swarm mode set to auto (native tools for quick tasks, swarm for multi-file changes)')
+    expect((await slash($, 'swarm-mode', 'sideways')).text).toBe('Usage: /swarm-mode [auto | strict | off]')
+  })
+
+  test('all 8 slash commands stay Skill-blocked in every mode', async ($, on) => {
+    harness(on)
+    reached(on)
+    await start($)
+    for (const mode of ['auto', 'strict', 'off']) {
+      await slash($, 'swarm-mode', mode)
+      for (const skill of ['approve', 'swarm', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm-mode', '/approve', 'cswarm-mod:swarm-mode']) {
+        const deny = (await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? ''
+        expect(deny, `${mode} ${skill}`).toMatch(/^\/[a-z-]+ is the user's to run; Claude may not run it\.$/)
+      }
+    }
+  })
+
+  test('routing is injected once per conversation and the per-turn hint names no skill', async ($, on) => {
+    const h = harness(on)
+    on('prompt.context', (_, e) => ({ blocks: e.blocks }))
+    await start($)
+    const context = await $.prompt.context({ blocks: [{ name: 'currentDate', text: 'today' }] })
+    expect(context.blocks.map(block => block.name)).toEqual(['currentDate', 'cswarmRouting'])
+    const policy = context.blocks[1]?.text ?? ''
+    for (const needle of ['open_swarm_panel', 'testing sonnet', '2+ files', '/approve']) expect(policy, needle).toContain(needle)
+    await say($, 'i want to see how you call cswarm mod I want to see the tui')
+    const hint = h.prompts[h.prompts.length - 1]?.context.join(' ') ?? ''
+    expect(hint).not.toMatch(/skill|intent-triage/i)
+    expect(hint).toContain('cswarm (auto)')
+  })
+
+  test('"show me the TUI" opens the 72x22 panel at 0 tokens and stages nothing', async ($, on) => {
+    const h = harness(on)
+    await start($)
+    const before = h.runs.length
+    expect(okText(await $.tool.call({ tool: TOOL('open_swarm_panel') } as never))).toBe('Opened Swarm panel.')
+    expect(h.openArgs[h.openArgs.length - 1]).toEqual({ id: 'cswarm-dashboard', rows: 22, columns: 72 })
+    expect(okText(await $.tool.call({ tool: TOOL('open_swarm_panel'), tab: 'usage' } as never))).toBe('Opened Swarm panel.')
+    expect(h.runs.length).toBe(before)
+    expect(h.stdins.filter(stdin => stdin !== undefined)).toEqual([])
+    const ui = await $.ui.mount(PANE)
+    expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.text).toBe('▸ Usage')
+    expect(await ui.find({ text: /^Swarm · Ready$/ })).toBeDefined()
+    expect(h.statuses.filter(text => text !== undefined)).toEqual([])
+  })
+
+  test('a flat propose_mission answers two plain lines, opens the Plan Preview, and sets no status line', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk })
+    await start($)
+    await say($, 'add csv export to every report and its header')
+    const text = okText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan } as never))
+    expect(text).toBe(STAGED)
+    const sent = JSON.parse(h.stdins[h.stdins.length - 1] ?? '{}') as MissionPacket
+    expect(sent.mission_id).toBe(MISSION_ID)
+    expect(sent.scope).toEqual(flatPlan.files)
+    expect(sent.outcome_anchor.must_be_true.map(item => item.id)).toEqual(['OC-1', 'OC-2'])
+    expect(sent.outcome_anchor.must_not_break.map(item => item.id)).toEqual(['INV-1'])
+    expect(sent.outcome_anchor.proof_contract).toEqual([{ id: 'PR-1', type: 'automated_test', cmd: 'npm test', expected: 'npm test exits 0' }])
+    expect(h.opens).toContain('cswarm-dashboard')
+    expect(h.statuses.filter(status => status !== undefined)).toEqual([])
+    const ui = await $.ui.mount(PANE)
+    expect(await ui.find({ text: /^Swarm · Plan ready$/ })).toBeDefined()
+    expect(await ui.find({ text: /^Checks {3}1 {2}Every report exports as CSV$/ })).toBeDefined()
+    expect((await ui.find({ type: 'Button', key: 'approve' }))?.text).toBe('Approve')
+    expect((await ui.find({ type: 'Button', key: 'dismiss' }))?.text).toBe('Dismiss')
+    const schema = h.schemas.propose_mission as { required: string[]; properties: Record<string, unknown> }
+    expect(schema.required).toEqual(['id', 'goal', 'files', 'checks', 'verify'])
+    expect(Object.keys(schema.properties)).toEqual(['id', 'goal', 'files', 'checks', 'verify', 'guards', 'fast_track', 'no_verification'])
+    expect(JSON.stringify(schema).length).toBeLessThan(2_000)
+  })
+
+  test('a flat plan out of bounds is refused before any CLI run, one short line per problem', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk })
+    await start($)
+    const before = h.runs.length
+    const text = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, id: 'Not a slug', checks: [] } as never))
+    expect(text.split('\n')[0]).toBe('propose_mission refused: fix the plan and call propose_mission again.')
+    expect(text).toContain('- id: ')
+    expect(text).toContain('- checks: ')
+    expect(h.runs.length).toBe(before)
+  })
+
+  test('"I am testing sonnet now" sets an unapproved plan aside quietly: no nag, no re-proposal hint', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'add csv export to every report')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan } as never))
+    await say($, 'I am testing sonnet now')
+    const hint = h.prompts[h.prompts.length - 1]?.context.join(' ') ?? ''
+    expect(hint).toContain('set aside')
+    expect(hint).not.toMatch(/propose_mission again|re-propose|Apply the edit/)
+    expect(h.statuses.filter(status => status !== undefined)).toEqual([])
+    const ui = await $.ui.mount(PANE)
+    expect(await ui.find({ text: /^Swarm · Ready$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'approve' })).toBeUndefined()
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).toContain('STALE_ON_EDIT')
+    expect((await slash($, 'approve')).text).toBe(`Plan ${MISSION_ID} was set aside (stale); ask Claude to stage it again.`)
+    expect(h.opened).toHaveLength(0)
+  })
+
+  test('the Plan Preview buttons: Dismiss returns to Ready; Approve launches at 0 tokens like /approve', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan } as never))
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'dismiss' })
+    expect(await ui.find({ text: /^Swarm · Ready$/ })).toBeDefined()
+    expect((await slash($, 'approve')).text).toBe('No plan is waiting for approval.')
+    await say($, 'add csv export again')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan } as never))
+    expect((await ui.find({ type: 'Button', key: 'approve' }))?.text).toBe('Approve')
+    await ui.press({ key: 'approve' })
+    await h.clock.settle()
+    expect(h.opened).toHaveLength(1)
+    expect(h.logs[h.logs.length - 1]).toBe(`Approved ${MISSION_ID}; the swarm is starting. /swarm-status shows progress`)
+    expect(h.prompts.map(prompt => prompt.text)).toEqual(['add csv export', 'add csv export again'])
+  })
+
+  test('scout_repo answers plain text: the answer, then Files (no JSON braces)', async ($, on) => {
+    const report = { answer: 'The todo CLI lives in todo.mjs and stores todos in memory.', relevant_files: ['todo.mjs'], existing_patterns: [], unknowns: [] }
+    const h = harness(on, { scout: { json: { ok: true, report } } })
+    await start($)
+    const text = okText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'Where is the todo CLI?' } as never))
+    expect(text).toBe('The todo CLI lives in todo.mjs and stores todos in memory.\nFiles: todo.mjs')
+    expect(h.statuses).toContain('Scout · scanning repo')
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+  })
+
+  test('slash copy matches native Claude Code: /swarm-doctor, /swarm-reset, /swarm-status', async ($, on) => {
+    const resetOk = { json: { ok: true, archived: true, orphaned: false, mission_id: MISSION_ID, status: 'DONE', archive_dir: '.swarm/archive/x', staging_branch: `swarm/${MISSION_ID}`, partial_diffs: [] } }
+    const h = harness(on, { doctor: { json: { ok: true, status: 'PASS', checks: [], line: 'Swarm doctor passed (12/12 checks, 11 ms)' } }, reset: resetOk })
+    await start($)
+    expect((await slash($, 'swarm-doctor')).text).toBe('Swarm doctor passed (12/12 checks, 11 ms)')
+    expect(((await slash($, 'swarm-reset')).text ?? '').split('\n')[0]).toBe('Archived swarm board and reset panel to ready')
+    expect((await slash($, 'swarm-status')).text).toBe('Opened Swarm panel (Progress)')
+    for (const text of h.logs) expect(text).not.toMatch(/^cswarm-mod: /)
   })
 })

@@ -626,7 +626,7 @@ describe('swarm engine', () => {
     const done = ofType(events, 'DONE')[0]
     expect(done?.summary).toContain('## Outcome matrix')
     expect(done?.summary).toContain('- OC-1: PASS')
-    expect(done?.summary).toContain('## cswarm token ledger')
+    expect(done?.summary).toContain('Token usage · csv-export')
     expect(done).toMatchObject({ outcomes_proven: 2, outcomes_total: 2, staging_branch: `swarm/${MISSION_ID}` })
 
     expect(board.status).toBe('DONE')
@@ -945,7 +945,7 @@ describe('swarm engine', () => {
 
     const status = await runCli(CLI, ['status', '--repo', repo.root], repo.root)
     expect(status.json).toMatchObject({ status: 'ABORTED', mission_id: MISSION_ID, supervisor_alive: false })
-    expect(String(status.json.ledger_report)).toContain('## cswarm token ledger')
+    expect(String(status.json.ledger_report)).toContain('Token usage · csv-export')
     // Aborting a finished run changes nothing.
     expect((await runCli(CLI, ['abort', '--repo', repo.root], repo.root)).json).toMatchObject({ status: 'ABORTED', signalled: false })
   })

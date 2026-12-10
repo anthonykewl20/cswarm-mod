@@ -1,6 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, Register } from 'claude-code'
 
+import { flatMissionToPacket, isFlatMissionInput } from '../shared/flat-mission'
 import { checkGhReadRequest } from '../shared/gh-policy'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
@@ -9,13 +10,17 @@ import {
   ABORT_LATCH_MS,
   PANE_OPEN_SIZE,
   SCOUTING_STATUS,
+  ROUTING_POLICY,
+  ROUTING_POLICY_BLOCK,
   classifyApprovalReply,
-  formatMissionBrief,
   formatPlanReadyLine,
   formatPlanSummary,
   formatProgressSnapshot,
+  formatProposalStaged,
   formatRoutingHint,
+  formatScoutAnswer,
   formatStatusLine,
+  formatSwarmModeText,
   formatTokenLedgerReport,
   formatWakePrompt,
   hydrateFromBoard,
@@ -23,6 +28,8 @@ import {
   initialUiState,
   isAbortable,
   isRunActive,
+  parseGovernanceMode,
+  planPreviewOf,
   reduceUiState,
 } from '../shared/ui-state'
 import type { GovernanceMode, SwarmUiAction, SwarmUiState } from '../shared/ui-state'
@@ -30,11 +37,11 @@ import type { SwarmControl, SwarmGovernance, SwarmPhase, SwarmSessionInfo } from
 import { DASHBOARD_PANE_ID, renderDashboard } from './pane-view'
 
 // Bump a shape when its value's type changes: a value an older version stored reads as initial.
-const ui = atom({ plugin: 'cswarm-mod', key: 'ui' } as const, initialUiState(), { shape: 'ui-4' })
+const ui = atom({ plugin: 'cswarm-mod', key: 'ui' } as const, initialUiState(), { shape: 'ui-5' })
 const sessionInfo = atom({ plugin: 'cswarm-mod', key: 'session' } as const, { cwd: '', surface: null, isInteractive: false } as SwarmSessionInfo, { shape: 'session-1' })
 const control = atom({ plugin: 'cswarm-mod', key: 'control' } as const, initialControl(), { shape: 'control-1' })
-/** v0.1.16 /swarm-mode: whether the person opened Main Chat's host tools. Locked at every session start. */
-const governance = atom({ plugin: 'cswarm-mod', key: 'governance' } as const, { mode: 'locked' } as SwarmGovernance, { shape: 'governance-1' })
+/** v0.1.16 /swarm-mode: auto (every session's start), strict or off. */
+const governance = atom({ plugin: 'cswarm-mod', key: 'governance' } as const, { mode: 'auto' } as SwarmGovernance, { shape: 'governance-2' })
 
 const TOOL_PREFIX = 'mcp__cswarm-mod__'
 const CLI_PATH = 'dist/supervisor-cli.mjs'
@@ -46,31 +53,34 @@ const PLAN_WAIT_MS = 15 * 60_000
 const STDERR_TAIL_CHARS = 2_000
 
 /**
- * Main Chat triages, asks and looks things up; while locked it never reads, edits, runs or
- * delegates on the host. Allowed besides these: every cswarm-mod tool and every third-party MCP
- * server's tools (ai-memory, playwright, linear, ...), never the swarm workers' cswarm-tools.
+ * The tools a strict Main Chat keeps (besides every cswarm-mod tool and every third-party MCP
+ * server's tools): it triages, asks and looks things up, and never reads, edits, runs or
+ * delegates on the host. The swarm workers' cswarm-tools are never callable from Main Chat.
  */
 const MAIN_CHAT_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Skill', 'ToolSearch', 'WebFetch', 'WebSearch', 'TodoWrite', 'TodoRead', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'])
-/** The swarm workers' in-process tools: never callable from Main Chat, locked or not. */
+/** The swarm workers' in-process tools: never callable from Main Chat, in any mode. */
 const WORKER_TOOL_PREFIX = 'mcp__cswarm-tools__'
 /** Slash commands only the person may run: the model may not reach them through the Skill tool. */
 const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-doctor', 'swarm-mode', 'swarm-reset', 'swarm-status', 'swarm-tokens'])
 const PERSON_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
-/** The host-file tools a locked Main Chat is refused with the host-ops reason. */
+/** The host-file tools a strict Main Chat is refused with the host-ops reason. */
 const HOST_EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
+/** What waits in Main Chat (every mode) while a swarm launches or runs: edits, shell and subagents. */
+const RUNNING_BLOCKED_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'Agent', 'Task'])
 /** `gh` invoked anywhere in a shell command. */
 const GH_COMMAND = /\bgh\s+/
 
 /**
- * The deny reasons Main Chat sees while locked, by what it tried. Each is at most 95 characters,
- * so Claude Code's transcript shows it whole (a longer one is cut mid-tool-name).
+ * The deny reasons Main Chat sees (v0.1.16), by mode and what it tried. Each is at most 90
+ * characters, so Claude Code's transcript shows it whole, and none carries a plugin prefix.
  */
-export const LOCKDOWN_MESSAGE = 'Blocked by cswarm-mod: use scout_repo for local repo facts, or propose_mission -> /approve.'
-export const HOST_LOCKDOWN_MESSAGE = 'Blocked by cswarm-mod: use propose_mission -> /approve, or /swarm-mode unlocked for host ops.'
-export const GH_LOCKDOWN_MESSAGE = 'Blocked by cswarm-mod: use mcp__cswarm-mod__gh_read (supports gh_user) for GitHub queries.'
-export const UNLOCK_REFUSED_MESSAGE = 'Cannot unlock host tools while a swarm is actively running; wait for completion or /swarm-abort.'
+export const RUNNING_MESSAGE = 'Swarm is running in the background. Wait for completion or run /swarm-abort first.'
+export const LOCKDOWN_MESSAGE = 'Strict mode: ask scout_repo for repo facts, or run /swarm-mode auto.'
+export const HOST_LOCKDOWN_MESSAGE = 'Strict mode: stage the change with propose_mission, or run /swarm-mode auto.'
+export const GH_LOCKDOWN_MESSAGE = 'Strict mode: use gh_read for GitHub queries, or run /swarm-mode auto.'
+export const WORKER_TOOL_MESSAGE = 'Swarm worker tools run only inside the swarm.'
 
-/** The refusal for one tool a locked Main Chat may not use. */
+/** The refusal for one tool a strict Main Chat may not use. */
 function lockdownReason(tool: string, input: Record<string, unknown>): string {
   if (tool === 'Bash') return GH_COMMAND.test(String(input.command ?? '')) ? GH_LOCKDOWN_MESSAGE : HOST_LOCKDOWN_MESSAGE
   if (HOST_EDIT_TOOLS.has(tool)) return HOST_LOCKDOWN_MESSAGE
@@ -120,14 +130,15 @@ function newNonce(): string {
 
 async function dispatch($: Dollar, action: SwarmUiAction): Promise<SwarmUiState> {
   const next = await update($, ui, current => reduceUiState(current, action))
-  $.ui.status(formatStatusLine(next, (await read($, governance)).mode))
+  // Set only while background work runs; cleared the moment it ends or waits for the person.
+  $.ui.status(formatStatusLine(next))
   return next
 }
 
-/** Sets /swarm-mode and redraws the status line (0 tokens). */
-async function setGovernance($: Dollar, mode: GovernanceMode): Promise<void> {
-  await update($, governance, () => ({ mode }))
-  $.ui.status(formatStatusLine(await read($, ui), mode))
+/** A swarm is launching or running: Main Chat's edits, shell and subagents wait for it. */
+async function isSwarmBusy($: Dollar): Promise<boolean> {
+  const state = await read($, ui)
+  return live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED'
 }
 
 async function cwdOf($: Dollar): Promise<string> {
@@ -176,8 +187,7 @@ async function launchSupervisor(
     if (code === 'BASE_COMMIT_DRIFT' || code === 'MISSION_HASH_MISMATCH' || code === 'NO_PROPOSAL') await dispatch($, { type: 'PROPOSAL_INVALIDATED' })
     return { ok: false, code, message }
   }
-  // A launch always re-locks Main Chat: host tools never run beside a swarm's merges.
-  await update($, governance, () => ({ mode: 'locked' as GovernanceMode }))
+  // No mode change: while the run is live the tool.call guard holds edits, shell and subagents in every mode.
   const state = await dispatch($, { type: 'LAUNCHED', missionHash })
   if (state.phase !== 'STARTING')
     return {
@@ -227,7 +237,7 @@ async function launchSupervisor(
   const placed = await $.ui
     .open({
       id: DASHBOARD_PANE_ID,
-      title: `cswarm · ${run.missionId}`,
+      title: `Swarm · ${run.missionId}`,
       closeOnEscape: true,
       placement: 'widget',
       // The same 72x22 as every command open (v0.1.16): the divider never shifts to 80 columns.
@@ -353,7 +363,7 @@ async function onExit($: Dollar, run: LiveRun, exit: { code: number | null; sign
 async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
   const state = await read($, ui)
   if (via === 'command') {
-    if (!isAbortable(state) && live === null) return 'nothing to abort.'
+    if (!isAbortable(state) && live === null) return 'Nothing to abort: no swarm is running'
     await dispatch($, { type: 'ABORT_COMMAND' })
   }
   const run = live
@@ -366,7 +376,7 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
     const out = await cli($, cwd, ['abort', '--repo', cwd, '--json'])
     if (isRecord(out.json) && out.json.ok !== false) {
       const diffs = Array.isArray(out.json.partial_diffs) ? out.json.partial_diffs.map(String) : []
-      summary = `board ${String(out.json.status ?? '?')}${diffs.length > 0 ? ` · partial diffs: ${diffs.join(', ')}` : ''}`
+      summary = `board ${String(out.json.status ?? '?').toLowerCase()}${diffs.length > 0 ? `; partial diffs: ${diffs.join(', ')}` : ''}`
     } else {
       const { code, message } = errorOf(out.json)
       summary = code === 'NO_BOARD' ? 'no board' : `${code}: ${message}`
@@ -380,7 +390,7 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
       type: 'ABORT_COMPLETED',
       at: new Date(await $.clock.now()).toISOString(),
     })
-  return `abort sent (${summary}). /swarm-tokens shows the final ledger.`
+  return `Swarm aborted (${summary}). /swarm-tokens shows the final usage`
 }
 
 /** The UI phase a board on disk reads as, for a zero-token snapshot of a run this session did not watch. */
@@ -426,14 +436,14 @@ async function diskRun($: Dollar, idle: SwarmUiState): Promise<DiskRun | null> {
   const hydrated = hydrateFromBoard({ ...initialUiState(idle.isInteractive), paneMode: idle.paneMode }, board.value)
   const state: SwarmUiState = { ...hydrated, phase: phaseOfBoard(board.value.status), attention: board.value.escalation?.reason ?? null }
   const where = json.hasBoard === true ? '.swarm/board.json' : String(archived?.archiveDir ?? '.swarm/archive')
-  return { state, header: `last run ${board.value.mission.mission_id} · board ${board.value.status} · from ${where} (read from disk, 0 tokens)` }
+  return { state, header: `Last run ${board.value.mission.mission_id} (${board.value.status.toLowerCase()}), read from ${where}` }
 }
 
 async function openDashboard($: Dollar, tab: 'PROGRESS' | 'TOKENS'): Promise<SwarmUiState> {
   await dispatch($, { type: 'TAB_SELECTED', tab })
   // The dock is a third of the terminal by default; ask for a readable block and Esc to hide it.
   const placed = await $.ui
-    .open({ id: DASHBOARD_PANE_ID, title: 'cswarm', closeOnEscape: true, ...PANE_OPEN_SIZE })
+    .open({ id: DASHBOARD_PANE_ID, title: 'Swarm', closeOnEscape: true, ...PANE_OPEN_SIZE })
     .catch(() => ({ isPlaced: false as const }))
   return dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
 }
@@ -464,9 +474,24 @@ async function dashboardCommand(
   // Only a placed pane shows the past run; an unplaced one is answered as text and the session stays IDLE.
   if (disk !== null && after.paneMode === 'OPEN') after = await dispatch($, { type: 'DISK_RUN_LOADED', state: disk.state })
   return after.paneMode === 'OPEN'
-    ? { text: `dashboard open (${label}).`, isTextDisplayOnly: true as const }
+    ? { text: `Opened Swarm panel (${label})`, isTextDisplayOnly: true as const }
     : { text: textOf(disk === null ? after : { ...disk.state, paneMode: after.paneMode, activeTab: after.activeTab }), isTextDisplayOnly: true as const }
 }
+
+/** /approve and the pane's Approve button (0 tokens): approve the staged plan and launch it. */
+async function approveNow($: Dollar): Promise<string> {
+  const state = await read($, ui)
+  const pending = state.pendingApproval
+  if (live !== null || isRunActive(state)) return `A swarm is already running (${phaseLabel(state)}).`
+  if (pending === null) return 'No plan is waiting for approval.'
+  if (pending.status === 'STALE_ON_EDIT') return `Plan ${pending.missionId} was set aside (stale); ask Claude to stage it again.`
+  if (pending.status === 'PENDING_APPROVAL') await dispatch($, { type: 'APPROVED_BY_COMMAND', missionHash: pending.missionHash })
+  const launched = await launchSupervisor($, await cwdOf($), pending.missionHash, 'command')
+  if (!launched.ok) return `Not started: ${launched.code}: ${launched.message}`
+  return `Approved ${launched.run.missionId}; the swarm is starting. /swarm-status shows progress`
+}
+
+const phaseLabel = (state: SwarmUiState): string => state.phase.toLowerCase().replace(/_/g, ' ')
 
 // ---------------------------------------------------------------------------------------------
 // Tool and command specs
@@ -475,7 +500,7 @@ const REPO_PATH_DESCRIPTION = "Repo-relative POSIX file paths ONLY (e.g. 'todo.m
 
 const SCOUT_TOOL = {
   description:
-    'Ask the read-only cswarm scout (Haiku 5.5, <=40k context, up to 8 turns) one focused question about local repository files and git history ONLY (no internet, GitHub API or shell). Returns JSON {answer, relevant_files, existing_patterns, unknowns} as text (<=900 tokens). Main Chat cannot read files itself: use this for local code/architecture facts; use gh_read for GitHub issues, milestones and PRs.',
+    'Ask the read-only cswarm scout (Haiku 5.5, <=40k context, up to 8 turns) one focused question about local repository files and git history only (no internet, GitHub API or shell). Answers in plain text: a direct answer, then `Files: a, b`. Use it for local code facts when Main Chat cannot read files itself (strict mode) or a broad sweep is cheaper; use gh_read for GitHub.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -520,124 +545,46 @@ const GH_READ_TOOL = {
   isReadOnly: true,
 } as const
 
-const NON_EMPTY_STRING = { type: 'string', minLength: 1 } as const
+const SHORT_LINES = (description: string, minItems: number, maxItems: number, maxLength: number) =>
+  ({ type: 'array', minItems, maxItems, items: { type: 'string', minLength: 1, maxLength }, description }) as const
 
-/** The MissionPacket, field by field, as validate-mission's gate checks it. */
-const MISSION_SCHEMA = {
-  type: 'object',
-  description: 'The full MissionPacket. Every outcome question must already be answered (open_questions: []).',
-  properties: {
-    mission_id: {
-      type: 'string',
-      pattern: '^[a-z0-9]+(-[a-z0-9]+)*$',
-      maxLength: 64,
-      description: 'Mission slug: lowercase letters, digits, single hyphens (e.g. "todo-priority-flag").',
-    },
-    goal: { type: 'string', minLength: 1, description: "The user's goal in one or two specific sentences." },
-    scope: {
-      type: 'array',
-      minItems: 1,
-      items: NON_EMPTY_STRING,
-      description: REPO_PATH_DESCRIPTION,
-    },
-    non_goals: {
-      type: 'array',
-      minItems: 1,
-      items: NON_EMPTY_STRING,
-      description: 'What this mission will deliberately NOT do (at least one).',
-    },
-    constraints: {
-      type: 'array',
-      items: NON_EMPTY_STRING,
-      description: 'Hard constraints (e.g. "No new dependencies"); [] when there are none.',
-    },
-    acceptance: {
-      type: 'array',
-      items: NON_EMPTY_STRING,
-      description: "Optional acceptance criteria; omitted or [] defaults to the must_be_true assertions.",
-    },
-    open_questions: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Must be [] to propose: ask the user with AskUserQuestion first.',
-    },
-    outcome_anchor: {
-      type: 'object',
-      description: 'The outcome the swarm is audited against. An object, never an array.',
-      properties: {
-        final_outcome_summary: {
-          type: 'string',
-          minLength: 15,
-          description: 'What is true for the user when the mission is done, specifically (>= 15 characters).',
-        },
-        must_be_true: {
-          type: 'array',
-          minItems: 1,
-          description: 'Observable outcomes that must hold, ids OC-1, OC-2, ...',
-          items: {
-            type: 'object',
-            properties: {
-              id: { type: 'string', pattern: '^OC-[A-Za-z0-9][A-Za-z0-9_-]*$', description: 'e.g. "OC-1"' },
-              assertion: { type: 'string', minLength: 1, description: 'A specific, checkable statement.' },
-            },
-            required: ['id', 'assertion'],
-            additionalProperties: false,
-          },
-        },
-        must_not_break: {
-          type: 'array',
-          minItems: 1,
-          description: 'Invariants that must keep holding, ids INV-1, INV-2, ...',
-          items: {
-            type: 'object',
-            properties: {
-              id: { type: 'string', pattern: '^INV-[A-Za-z0-9][A-Za-z0-9_-]*$', description: 'e.g. "INV-1"' },
-              invariant: { type: 'string', minLength: 1, description: 'A specific behavior that must not change.' },
-            },
-            required: ['id', 'invariant'],
-            additionalProperties: false,
-          },
-        },
-        proof_contract: {
-          type: 'array',
-          minItems: 1,
-          description: 'How each outcome is proven, ids PR-1, PR-2, ...',
-          items: {
-            type: 'object',
-            properties: {
-              id: { type: 'string', pattern: '^PR-[A-Za-z0-9][A-Za-z0-9_-]*$', description: 'e.g. "PR-1"' },
-              type: { type: 'string', enum: ['automated_test', 'build', 'live_dev_proof', 'manual_check'] },
-              cmd: { type: 'string', description: 'The command that proves it, run at the repo root (may be "" only for manual_check).' },
-              expected: { type: 'string', minLength: 1, description: 'What a passing run shows.' },
-            },
-            required: ['id', 'type', 'cmd', 'expected'],
-            additionalProperties: false,
-          },
-        },
-        anchor_hash: {
-          type: 'string',
-          pattern: '^[0-9a-f]{64}$',
-          description: 'Optional: leave it out. The supervisor computes the canonical sha256 itself.',
-        },
-      },
-      required: ['final_outcome_summary', 'must_be_true', 'must_not_break', 'proof_contract'],
-      additionalProperties: false,
-    },
-    merge_cmd: { type: 'string', minLength: 1, description: 'Optional command the user runs to merge the result.' },
-    fast_track_slash_swarm: { type: 'boolean', description: 'Optional: true only when the goal came from /swarm in this same turn.' },
-    verification_mode: { type: 'string', enum: ['standard', 'disabled'], description: 'Optional, default "standard". "disabled" only when the user wrote "no verification" in the goal or a constraint.' },
-  },
-  required: ['mission_id', 'goal', 'scope', 'non_goals', 'constraints', 'open_questions', 'outcome_anchor'],
-  additionalProperties: false,
-} as const
-
+/**
+ * propose_mission's input (v0.1.16): a short flat plan, so the transcript shows a few fields, not
+ * a nested MissionPacket. The supervisor builds and locks the full packet (OC-/INV-/PR- ids).
+ */
 const PROPOSE_TOOL = {
   description:
-    'Validate a cswarm MissionPacket and show the user its Mission & Outcome Brief (Markdown, with mission_hash and anchor_hash). outcome_anchor is an object with OC-/INV-/PR- items; scope holds repo-relative paths; anchor_hash and acceptance are filled in by the supervisor. Then STOP and wait: the user approves with /approve or an unambiguous reply.',
+    'Stage a swarm plan for the user to approve. Use it only for changes across 2+ files, cross-module features or refactors, risky stateful bugfixes, parallel ticket batches, or when the user asks for /swarm. Do not use it for questions, model tests, showing the panel (open_swarm_panel) or a small one-file edit (do that natively). Answers two plain lines; then stop: the user runs /approve or replies.',
   inputSchema: {
     type: 'object',
-    properties: { mission: MISSION_SCHEMA },
-    required: ['mission'],
+    properties: {
+      id: { type: 'string', pattern: '^[a-z0-9]+(-[a-z0-9]+)*$', maxLength: 36, description: 'Short kebab-case slug, e.g. "auth-token-refresh".' },
+      goal: { type: 'string', minLength: 1, maxLength: 140, description: 'One plain sentence.' },
+      files: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 }, description: `Target files. ${REPO_PATH_DESCRIPTION}` },
+      checks: SHORT_LINES('1-5 outcome checks, each one short checkable sentence.', 1, 5, 100),
+      verify: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 4,
+        items: { type: 'string', minLength: 1 },
+        description: 'Runnable commands that prove it, e.g. ["npm test"]. Prefer the repo\'s test/build runner over ad-hoc grep | wc -l scripts.',
+      },
+      guards: SHORT_LINES('Optional 1-3 things that must keep working (default: nothing outside the files changes).', 1, 3, 100),
+      fast_track: { type: 'boolean', description: 'Only when the goal came from /swarm in this same turn.' },
+      no_verification: { type: 'boolean', description: 'Only when the user wrote "no verification".' },
+    },
+    required: ['id', 'goal', 'files', 'checks', 'verify'],
+  },
+  isDeferred: false,
+  isReadOnly: true,
+} as const
+
+/** v0.1.16: "show me the TUI" opens the pane (0 tokens), so no plan is ever staged just to show it. */
+const OPEN_PANEL_TOOL = {
+  description: 'Open the Swarm panel (the cswarm TUI: progress, staged plan, usage) at 0 tokens. Use it when the user asks to see the TUI, the swarm panel or swarm status.',
+  inputSchema: {
+    type: 'object',
+    properties: { tab: { type: 'string', enum: ['progress', 'usage'], description: 'Which tab to show (default progress).' } },
     additionalProperties: false,
   },
   isDeferred: false,
@@ -646,7 +593,7 @@ const PROPOSE_TOOL = {
 
 const DISPATCH_TOOL = {
   description:
-    'Launch the approved mission (the mission_hash propose_mission returned). Refused unless the user approved that exact proposal in a later turn (or via /swarm fast track) and nothing else runs. Returns the execution plan as Markdown.',
+    'Launch the approved plan by its mission_hash (the routing hint names it once the user approves). Refused unless the user approved that exact plan in a later turn (or via /swarm fast track) and nothing else runs. Returns the execution plan.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -674,7 +621,7 @@ const toolOk = (text: string): ToolAnswer => ({ result: text })
 /** An error the model can act on: a headline, then one bullet per problem. */
 function toolError(headline: string, details: readonly string[] = []): ToolAnswer {
   const bullets = details.map(line => `- ${line.replace(/\s*\n\s*/g, ' ')}`)
-  return { isError: true, result: [`cswarm-mod · ${headline}`, ...bullets].join('\n') }
+  return { isError: true, result: [headline, ...bullets].join('\n') }
 }
 
 /**
@@ -701,37 +648,38 @@ export const register: Register = on => {
       surface,
       isInteractive: e.isInteractive,
     }))
-    // Every session starts locked: /swarm-mode unlocked is the person's, per session.
-    await update($, governance, () => ({ mode: 'locked' as GovernanceMode }))
+    // Every session starts in auto: /swarm-mode strict and off are the person's, per session.
+    await update($, governance, () => ({ mode: 'auto' as GovernanceMode }))
     await $.tool.register({ name: 'scout_repo', ...SCOUT_TOOL }).catch(() => undefined)
     await $.tool.register({ name: 'gh_read', ...GH_READ_TOOL }).catch(() => undefined)
     await $.tool.register({ name: 'propose_mission', ...PROPOSE_TOOL }).catch(() => undefined)
     await $.tool.register({ name: 'dispatch_swarm', ...DISPATCH_TOOL }).catch(() => undefined)
+    await $.tool.register({ name: 'open_swarm_panel', ...OPEN_PANEL_TOOL }).catch(() => undefined)
     await $.command
       .register({
         name: 'approve',
-        description: 'Approve the proposed cswarm mission and launch it (0 tokens).',
+        description: 'Approve the staged swarm plan and start it (0 tokens).',
         isTerminalOnly: true,
       })
       .catch(() => undefined)
     await $.command
       .register({
         name: 'swarm-status',
-        description: 'Show the cswarm dashboard (progress).',
+        description: 'Open the Swarm panel on Progress.',
         isTerminalOnly: true,
       })
       .catch(() => undefined)
     await $.command
       .register({
         name: 'swarm-tokens',
-        description: 'Show the cswarm token ledger.',
+        description: 'Open the Swarm panel on Usage.',
         isTerminalOnly: true,
       })
       .catch(() => undefined)
     await $.command
       .register({
         name: 'swarm-abort',
-        description: 'Abort the running cswarm swarm now.',
+        description: 'Abort the running swarm now.',
         immediate: true,
         isTerminalOnly: true,
       })
@@ -739,29 +687,29 @@ export const register: Register = on => {
     await $.command
       .register({
         name: 'swarm-reset',
-        description: 'Archive a finished or orphaned cswarm run and return to idle (0 tokens).',
+        description: 'Archive a finished or orphaned swarm run and reset the panel (0 tokens).',
         isTerminalOnly: true,
       })
       .catch(() => undefined)
     await $.command
       .register({
         name: 'swarm-doctor',
-        description: 'Check the cswarm install and this repo offline (0 tokens).',
+        description: 'Check the swarm install and this repo offline (0 tokens).',
         isTerminalOnly: true,
       })
       .catch(() => undefined)
     await $.command
       .register({
         name: 'swarm-mode',
-        description: 'Lock or unlock Main Chat host tools: locked | unlocked | status (0 tokens).',
-        argumentHint: '[locked | unlocked | status]',
+        description: 'Set how Main Chat uses the swarm: auto | strict | off (0 tokens).',
+        argumentHint: '[auto | strict | off]',
         isTerminalOnly: true,
       })
       .catch(() => undefined)
     await $.command
       .register({
         name: 'swarm',
-        description: 'Fast-track a goal through cswarm triage.',
+        description: 'Stage a goal as a swarm plan, approved as staged.',
         argumentHint: '<goal>',
       })
       .catch(() => undefined)
@@ -799,36 +747,46 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // Main Chat lockdown: an allow-list while locked, so a tool this build adds later is denied too.
-  // /swarm-mode unlocked opens the host tools; the person-only commands stay person-only either way.
+  // The routing policy, once per conversation: Main Chat never needs a visible Skill call to route.
+  on('prompt.context', async ($, e, next) => {
+    const result = await next(e)
+    if (result.blocks.some(block => block.name === ROUTING_POLICY_BLOCK)) return result
+    return { ...result, blocks: [...result.blocks, { name: ROUTING_POLICY_BLOCK, text: ROUTING_POLICY }] }
+  }).catch(($, e, next) => next(e))
+
+  // Main Chat governance (v0.1.16). Every mode: worker tools stay out, the person-only commands
+  // stay person-only, and while a swarm launches or runs, edits, shell and subagents wait. strict
+  // is an allow-list, so a tool this build adds later is denied too; auto and off allow the rest.
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
     const input = e as unknown as Record<string, unknown>
     const mode = (await read($, governance)).mode
-    if (tool.startsWith(WORKER_TOOL_PREFIX)) return { deny: LOCKDOWN_MESSAGE }
-    if (e.agentId !== undefined && mode === 'locked')
-      return {
-        deny: LOCKDOWN_MESSAGE,
-      }
+    if (tool.startsWith(WORKER_TOOL_PREFIX)) return { deny: WORKER_TOOL_MESSAGE }
+    if (e.agentId !== undefined) {
+      if (mode === 'strict') return { deny: LOCKDOWN_MESSAGE }
+      if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
+      return next(e)
+    }
     if (tool.startsWith(TOOL_PREFIX)) return next(e)
     // A third-party MCP server the person installed (ai-memory, playwright, linear, sentry, ...).
     if (tool.startsWith('mcp__')) return next(e)
-    if (mode === 'locked' && !MAIN_CHAT_TOOLS.has(tool)) return { deny: lockdownReason(tool, input) }
     if (tool === 'Skill') {
       const name = String(input.skill ?? input.command ?? '')
         .replace(/^\//, '')
         .replace(/^cswarm-mod:/, '')
       if (PERSON_ONLY_COMMANDS.has(name))
         return {
-          deny: `cswarm-mod: /${name} is the user's to run; Claude may not run it.`,
+          deny: `/${name} is the user's to run; Claude may not run it.`,
         }
     }
+    if (mode === 'strict' && !MAIN_CHAT_TOOLS.has(tool)) return { deny: lockdownReason(tool, input) }
+    if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
     return next(e)
   }).catch(($, e, next) => {
     if (next.called) return next(e)
     // Our own tools answer strings, even here; any other tool is refused.
     if (String(e.tool).startsWith(TOOL_PREFIX)) return toolError(`${String(e.tool).slice(TOOL_PREFIX.length)} failed: CSWARM_MOD_ERROR`, ['the cswarm-mod guard failed (fail-closed); nothing ran.'])
-    return { deny: 'cswarm-mod guard error (fail-closed)' }
+    return { deny: 'Swarm guard error (fail-closed)' }
   })
 
   on('tool.call', { tool: 'mcp__cswarm-mod__scout_repo' }, ($, e) => answering('scout_repo', 'nothing was scouted', async () => {
@@ -837,7 +795,7 @@ export const register: Register = on => {
     if (question === '') return toolError('scout_repo refused: INVALID_QUESTION', ['`question` must be a non-empty string: one specific question about the repo.'])
     const hints = Array.isArray(input.hints) ? input.hints.filter((hint): hint is string => typeof hint === 'string') : []
     const cwd = await cwdOf($)
-    $.ui.notice(e.tool_use_id, 'cswarm · scouting the repo with Haiku 5.5 (read-only, <=40k cap)')
+    $.ui.notice(e.tool_use_id, 'Scout · scanning the repo (Haiku 5.5, read-only)')
     await update($, ui, current => reduceUiState(current, { type: 'SCOUT_STARTED' }))
     $.ui.status(SCOUTING_STATUS)
     let out: CliOutcome | null = null
@@ -869,7 +827,7 @@ export const register: Register = on => {
       if (tail !== '') details.push(`stderr: ${tail.slice(-400)}`)
       return toolError('scout_repo failed', details)
     }
-    return toolOk(JSON.stringify(report.value, null, 2))
+    return toolOk(formatScoutAnswer(report.value))
   })).catch(() => toolError('scout_repo failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was scouted.']))
 
   // $0, read-only GitHub: refused here before any process when the request is not read-only.
@@ -900,7 +858,7 @@ export const register: Register = on => {
     const code = typeof json?.code === 'string' ? json.code : errorOf(json).code
     const message = typeof json?.message === 'string' ? json.message : errorOf(json).message
     const extra = [json?.output, json?.hint].filter((part): part is string => typeof part === 'string' && part.trim() !== '')
-    return { isError: true, result: [`cswarm-mod · gh_read failed: ${code}`, `- ${message.replace(/\s*\n\s*/g, ' ')}`, ...extra].join('\n') }
+    return { isError: true, result: [`gh_read failed: ${code}`, `- ${message.replace(/\s*\n\s*/g, ' ')}`, ...extra].join('\n') }
   })).catch(() => toolError('gh_read failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was queried.']))
 
   on('tool.call', { tool: 'mcp__cswarm-mod__propose_mission' }, ($, e) => answering('propose_mission', 'nothing was proposed', async () => {
@@ -908,27 +866,37 @@ export const register: Register = on => {
     if (live !== null || isRunActive(state)) {
       return toolError('propose_mission refused: ALREADY_RUNNING', [`swarm ${state.missionId ?? ''} is ${state.phase}; propose after it ends or after /swarm-abort.`])
     }
-    const mission = (e as unknown as Record<string, unknown>).mission
+    const input = e as unknown as Record<string, unknown>
+    // The flat plan (v0.1.16) becomes a MissionPacket here; the legacy { mission } is passed as is.
+    let mission: unknown = input.mission
+    if (input.mission === undefined && isFlatMissionInput(input)) {
+      const built = flatMissionToPacket(input)
+      if (!built.ok) return toolError('propose_mission refused: fix the plan and call propose_mission again.', built.errors)
+      mission = built.mission
+    }
     const cwd = await cwdOf($)
     const out = await cli($, cwd, ['validate-mission', '--repo', cwd, '--stdin'], { stdin: JSON.stringify(mission ?? null) })
     const json = out.json
     if (json === null || json.ok !== true) {
       const errors = Array.isArray(json?.errors) && json.errors.length > 0 ? json.errors.map(String) : [`${errorOf(json).code}: ${errorOf(json).message}`]
-      return toolError('propose_mission refused: the MissionPacket is invalid. Fix every item below and call propose_mission again.', errors)
+      return toolError('propose_mission refused: the plan is invalid. Fix every item below and call propose_mission again.', errors)
     }
-    // The supervisor answers with the mission as it locked it (scope relativized, anchor_hash and
-    // acceptance filled in); an older CLI answers without it.
-    const packet = validateMissionForProposal(json.mission !== undefined ? json.mission : mission)
-    if (!packet.ok) return toolError('propose_mission refused: the MissionPacket is invalid.', packet.errors)
     const facts = {
       mission_hash: String(json.mission_hash),
       anchor_hash: String(json.anchor_hash),
       base_branch: String(json.base_branch),
       base_commit: String(json.base_commit),
     }
+    // The supervisor answers with the mission as it locked it (scope relativized, anchor_hash and
+    // acceptance filled in); an older CLI answers without it, and a flat plan then takes the
+    // anchor_hash the CLI computed.
+    const sent = isRecord(mission) && isRecord(mission.outcome_anchor) && mission.outcome_anchor.anchor_hash === undefined ? { ...mission, outcome_anchor: { ...mission.outcome_anchor, anchor_hash: facts.anchor_hash } } : mission
+    const packet = validateMissionForProposal(json.mission !== undefined ? json.mission : sent)
+    if (!packet.ok) return toolError('propose_mission refused: the plan is invalid.', packet.errors)
     const ctrl = await read($, control)
     const fastTrack = packet.value.fast_track_slash_swarm === true && ctrl.fastTrackTurn !== null && ctrl.fastTrackTurn === ctrl.userTurn
     const anchor = packet.value.outcome_anchor
+    const preview = planPreviewOf(packet.value)
     await dispatch($, {
       type: 'MISSION_PROPOSED',
       missionId: packet.value.mission_id,
@@ -942,14 +910,26 @@ export const register: Register = on => {
         pr: anchor.proof_contract.length,
       },
       fastTrack,
+      preview,
     })
     if (fastTrack)
       await update($, control, current => ({
         ...current,
         fastTrackTurn: null,
       }))
-    return toolOk(`${formatMissionBrief(packet.value, facts, fastTrack)}\n\nmission_hash: \`${facts.mission_hash}\`\nanchor_hash: \`${facts.anchor_hash}\``)
+    // The Plan Preview is the brief: the pane opens on it (an unplaced or headless one stays text).
+    if ((await read($, ui)).isInteractive) await openDashboard($, 'PROGRESS')
+    return toolOk(formatProposalStaged(preview, fastTrack ? { missionHash: facts.mission_hash } : null))
   })).catch(() => toolError('propose_mission failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was proposed.']))
+
+  // "Show me the TUI": the pane, at 0 tokens, never a fabricated mission.
+  on('tool.call', { tool: 'mcp__cswarm-mod__open_swarm_panel' }, ($, e) => answering('open_swarm_panel', 'nothing was opened', async () => {
+    const tab = (e as unknown as Record<string, unknown>).tab === 'usage' ? 'TOKENS' : 'PROGRESS'
+    const before = await read($, ui)
+    if (!before.isInteractive) return toolOk('The Swarm panel needs an interactive terminal; /swarm-status prints it as text.')
+    const after = await openDashboard($, tab)
+    return toolOk(after.paneMode === 'OPEN' ? 'Opened Swarm panel.' : 'The Swarm panel could not be placed here; /swarm-status prints it as text.')
+  })).catch(() => toolError('open_swarm_panel failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was opened.']))
 
   on('tool.call', { tool: 'mcp__cswarm-mod__dispatch_swarm' }, ($, e) => answering('dispatch_swarm', 'nothing was launched', async () => {
     const hash = (e as unknown as Record<string, unknown>).mission_hash
@@ -980,51 +960,18 @@ export const register: Register = on => {
   })).catch(() => toolError('dispatch_swarm failed: CSWARM_MOD_ERROR', ['the cswarm-mod guard failed (fail-closed); nothing was launched.']))
 
   // Commands: answered here at 0 tokens; the person runs them, the model cannot (see Skill above).
-  on('command.run', { command: 'approve' }, async $ => {
-    const state = await read($, ui)
-    const pending = state.pendingApproval
-    if (live !== null || isRunActive(state))
-      return {
-        text: `a swarm is already ${state.phase}.`,
-        isTextDisplayOnly: true as const,
-      }
-    if (pending === null)
-      return {
-        text: 'no mission awaits approval.',
-        isTextDisplayOnly: true as const,
-      }
-    if (pending.status === 'STALE_ON_EDIT')
-      return {
-        text: `proposal ${pending.missionId} is stale after your edit; ask Claude to re-propose it.`,
-        isTextDisplayOnly: true as const,
-      }
-    if (pending.status === 'PENDING_APPROVAL')
-      await dispatch($, {
-        type: 'APPROVED_BY_COMMAND',
-        missionHash: pending.missionHash,
-      })
-    const launched = await launchSupervisor($, await cwdOf($), pending.missionHash, 'command')
-    if (!launched.ok)
-      return {
-        text: `not launched: ${launched.code}: ${launched.message}`,
-        isTextDisplayOnly: true as const,
-      }
-    return {
-      text: `approved and launched ${launched.run.missionId}. The execution plan is logged when ready; /swarm-status shows progress.`,
-      isTextDisplayOnly: true as const,
-    }
-  }).catch(() => ({
-    text: '/approve failed (nothing launched).',
+  on('command.run', { command: 'approve' }, async $ => ({ text: await approveNow($), isTextDisplayOnly: true as const })).catch(() => ({
+    text: 'Could not approve (nothing started).',
     isTextDisplayOnly: true as const,
   }))
 
   on('command.run', { command: 'swarm-status' }, async $ => dashboardCommand($, 'PROGRESS', 'Progress', formatProgressSnapshot)).catch(() => ({
-    text: 'status unavailable.',
+    text: 'Swarm status is unavailable.',
     isTextDisplayOnly: true as const,
   }))
 
-  on('command.run', { command: 'swarm-tokens' }, async $ => dashboardCommand($, 'TOKENS', 'Token Ledger', formatTokenLedgerReport)).catch(() => ({
-    text: 'token ledger unavailable.',
+  on('command.run', { command: 'swarm-tokens' }, async $ => dashboardCommand($, 'TOKENS', 'Usage', formatTokenLedgerReport)).catch(() => ({
+    text: 'Swarm usage is unavailable.',
     isTextDisplayOnly: true as const,
   }))
 
@@ -1032,7 +979,7 @@ export const register: Register = on => {
     text: await abortSwarm($, 'command'),
     isTextDisplayOnly: true as const,
   })).catch(() => ({
-    text: 'abort failed; run `node dist/supervisor-cli.mjs abort --repo .` by hand.',
+    text: 'Could not abort; try `node dist/supervisor-cli.mjs abort --repo .` by hand.',
     isTextDisplayOnly: true as const,
   }))
 
@@ -1041,7 +988,7 @@ export const register: Register = on => {
     const state = await read($, ui)
     if (live !== null || isRunActive(state))
       return {
-        text: `a swarm is ${state.phase}; /swarm-abort it first (nothing was reset).`,
+        text: `A swarm is running (${phaseLabel(state)}); /swarm-abort it first. Nothing was reset`,
         isTextDisplayOnly: true as const,
       }
     const cwd = await cwdOf($)
@@ -1049,80 +996,69 @@ export const register: Register = on => {
     const json = out.json
     if (out.exitCode !== 0 || json === null || json.ok !== true) {
       const { code, message } = errorOf(json)
-      return { text: `not reset: ${code}: ${message}`, isTextDisplayOnly: true as const }
+      return { text: `Not reset: ${code}: ${message}`, isTextDisplayOnly: true as const }
     }
     await dispatch($, { type: 'RESET' })
-    if (json.archived !== true) return { text: 'reset: no board on disk; the dashboard is idle.', isTextDisplayOnly: true as const }
+    if (json.archived !== true) return { text: 'Nothing to archive; reset panel to ready', isTextDisplayOnly: true as const }
     const diffs = Array.isArray(json.partial_diffs) ? json.partial_diffs.map(String) : []
+    const detail = `${String(json.mission_id)} (${String(json.status).toLowerCase()}${json.orphaned === true ? ', orphaned run ended' : ''}) is in ${String(json.archive_dir)}; branch ${String(json.staging_branch)} kept${diffs.length > 0 ? `; partial diffs: ${diffs.join(', ')}` : ''}`
     return {
-      text: `reset: ${String(json.mission_id)} (${String(json.status)}${json.orphaned === true ? ', orphaned run ended' : ''}) archived to ${String(json.archive_dir)}; branch ${String(json.staging_branch)} kept${diffs.length > 0 ? ` · partial diffs: ${diffs.join(', ')}` : ''}. Idle.`,
+      text: `Archived swarm board and reset panel to ready\n  ${detail}`,
       isTextDisplayOnly: true as const,
     }
   }).catch(() => ({
-    text: '/swarm-reset failed (nothing was reset).',
+    text: 'Could not reset the swarm (nothing changed).',
     isTextDisplayOnly: true as const,
   }))
 
   // $0, offline: dist freshness, node, git, versions, policy, and this repo's .swarm/ state. PASS is
-  // one line; WARN / FAIL list every issue (wrapped at 88 columns by the CLI) and raise a bar toast
-  // marked ⚠ / ✗, and a FAIL exits 1 when the command is a headless run's whole prompt.
+  // one line; WARN / FAIL list every issue (wrapped at 88 columns by the CLI) and raise a short bar
+  // toast, and a FAIL exits 1 when the command is a headless run's whole prompt.
   on('command.run', { command: 'swarm-doctor' }, async $ => {
     const cwd = await cwdOf($)
     const out = await cli($, cwd, ['doctor', '--repo', cwd, '--json'])
     const line = out.json === null ? '' : String(out.json.line ?? '')
     if (line === '') {
       const { code, message } = errorOf(out.json)
-      return { text: `doctor failed: ${code}: ${message}`, isTextDisplayOnly: true as const }
+      return { text: `Swarm doctor could not run: ${code}: ${message}`, isTextDisplayOnly: true as const }
     }
     const status = String(out.json?.status ?? '')
     if (status === 'WARN' || status === 'FAIL') {
-      const issues = /· (\d+) issues?$/.exec(line.split('\n')[0] ?? '')?.[1] ?? String(Math.max(1, line.split('\n').filter(item => /^ {2}[⚠✗] /.test(item)).length))
-      $.ui.toast(`${status === 'FAIL' ? '✗' : '⚠'} Doctor ${status}: ${issues} issue${issues === '1' ? '' : 's'} (see /swarm-doctor output)`, { place: 'bar', key: 'cswarm-doctor', priority: 'medium' })
+      const issues = /found (\d+) issues?/.exec(line.split('\n')[0] ?? '')?.[1] ?? String(Math.max(1, line.split('\n').filter(item => /^ {2}[⚠✗] /.test(item)).length))
+      $.ui.toast(`Swarm doctor found ${issues} issue${issues === '1' ? '' : 's'} (see /swarm-doctor)`, { place: 'bar', key: 'cswarm-doctor', priority: 'medium' })
       return { text: line, isTextDisplayOnly: true as const, ...(status === 'FAIL' ? { exitCode: 1 } : {}) }
     }
     $.ui.toast(undefined, { place: 'bar', key: 'cswarm-doctor' })
     return { text: line, isTextDisplayOnly: true as const }
   }).catch(() => ({
-    text: '/swarm-doctor failed; run `node dist/supervisor-cli.mjs doctor` by hand.',
+    text: 'Swarm doctor could not run; try `node dist/supervisor-cli.mjs doctor` by hand.',
     isTextDisplayOnly: true as const,
   }))
 
-  // /swarm-mode (0 tokens, person-only): locked by default; unlocked opens Main Chat's host tools
-  // for delivery steps after a run (live-stack checks, gh pr create, merge scripts), never during one.
+  // /swarm-mode (0 tokens, person-only): auto (default), strict (alias locked), off (aliases unlocked,
+  // direct). Changing it never affects a running swarm: the guard holds edits and shell while it runs.
   on('command.run', { command: 'swarm-mode' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
     const mode = (await read($, governance)).mode
-    const statusText = (now: GovernanceMode) =>
-      now === 'unlocked'
-        ? 'swarm-mode: UNLOCKED · Main Chat host tools are on (Bash, Read, Edit, ...). /swarm-mode locked, /approve or /swarm re-locks.'
-        : 'swarm-mode: locked · Main Chat triages, scouts and reads GitHub; host tools are off. /swarm-mode unlocked opens them while no swarm runs.'
-    if (arg === '' || arg === 'status') return { text: statusText(mode), isTextDisplayOnly: true as const }
-    if (arg === 'locked' || arg === 'lock') {
-      await setGovernance($, 'locked')
-      return { text: statusText('locked'), isTextDisplayOnly: true as const }
-    }
-    if (arg === 'unlocked' || arg === 'unlock') {
-      const state = await read($, ui)
-      if (live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED') return { text: UNLOCK_REFUSED_MESSAGE, isTextDisplayOnly: true as const }
-      await setGovernance($, 'unlocked')
-      return { text: statusText('unlocked'), isTextDisplayOnly: true as const }
-    }
-    return { text: 'usage: /swarm-mode [locked | unlocked | status]', isTextDisplayOnly: true as const }
+    if (arg === '' || arg === 'status') return { text: formatSwarmModeText(mode, false), isTextDisplayOnly: true as const }
+    const next = parseGovernanceMode(arg)
+    if (next === null) return { text: 'Usage: /swarm-mode [auto | strict | off]', isTextDisplayOnly: true as const }
+    await update($, governance, () => ({ mode: next }))
+    return { text: formatSwarmModeText(next, true), isTextDisplayOnly: true as const }
   }).catch(() => ({
-    text: '/swarm-mode failed (mode unchanged).',
+    text: 'Could not change the swarm mode (unchanged).',
     isTextDisplayOnly: true as const,
   }))
 
   on('command.run', { command: 'swarm' }, async ($, e) => {
     const goal = e.args.trim()
-    if (goal === '') return { text: 'usage: /swarm <goal>', isTextDisplayOnly: true as const }
+    if (goal === '') return { text: 'Usage: /swarm <goal>', isTextDisplayOnly: true as const }
     const state = await read($, ui)
     if (live !== null || isRunActive(state))
       return {
-        text: `a swarm is already ${state.phase}; wait for it or /swarm-abort.`,
+        text: `A swarm is already running (${phaseLabel(state)}); wait for it or /swarm-abort`,
         isTextDisplayOnly: true as const,
       }
-    await update($, governance, () => ({ mode: 'locked' as GovernanceMode }))
     await dispatch($, { type: 'PROPOSAL_INVALIDATED' })
     // The goal is the person's next turn, counted here (the prompt.submit hook skips the Mod's own
     // prompts); a proposal made in that turn may launch at once. Submitted once this hook has
@@ -1133,11 +1069,11 @@ export const register: Register = on => {
         .catch(error => $.ui.log(`cswarm · /swarm could not submit the goal: ${messageOf(error)}`, { to: 'debug' }))
     })
     return {
-      text: 'fast track armed for this goal.',
+      text: 'Staging a swarm plan for this goal',
       isTextDisplayOnly: true as const,
     }
   }).catch(() => ({
-    text: '/swarm failed.',
+    text: 'Could not start /swarm.',
     isTextDisplayOnly: true as const,
   }))
 
@@ -1189,7 +1125,7 @@ export const register: Register = on => {
         pressAbort: async () => {
           const atMs = await $.clock.now()
           const next = await act({ type: 'ABORT_PRESSED', atMs })
-          $.ui.status(formatStatusLine(next, mode))
+          $.ui.status(formatStatusLine(next))
           if (next.phase === 'ABORTING') {
             await abortSwarm($, 'pane')
           } else if (next.confirmingAbort) {
@@ -1199,9 +1135,15 @@ export const register: Register = on => {
                   type: 'ABORT_EXPIRED',
                   armedAtMs: atMs,
                 }),
-              ).then(after => $.ui.status(formatStatusLine(after, mode)))
+              ).then(after => $.ui.status(formatStatusLine(after)))
             })
           }
+        },
+        approve: async () => {
+          $.ui.log(await approveNow($))
+        },
+        dismiss: async () => {
+          await dispatch($, { type: 'PROPOSAL_DISMISSED' })
         },
       },
       e.props.placement,

@@ -4,14 +4,26 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [0.1.16] - 2026-12-10
 
-Real-repo GitHub and DevOps work from Main Chat: a surgical lockdown that keeps third-party MCP servers, a $0 read-only `gh_read`, `/swarm-mode`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered from real terminal captures. `docs/assets/` is not in the npm package.
+Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. `docs/assets/` is not in the npm package.
 
-Release gate (offline, $0): `npm run review:check` passes 20/20 with 641 unit tests and 65 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 678 assertions per run (`--repeat 5` gives 5 equal digests `2d81c0ba7fab8105` over 3,390 assertions). The soak makes 3,205 assertions per run (`--repeat 2` digest `978dda10dd382395`, 6,410 in total). The `npm pack` tarball holds 45 files (989.5 kB packed, 4.2 MB unpacked).
+Release gate (offline, $0): `npm run review:check` passes 20/20 with 664 unit tests and 77 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 643 assertions per run (`--repeat 5` gives 5 equal digests `4fd46b299a2de833` over 3,215 assertions). The soak makes 3,204 assertions per run (`--repeat 2` digest `d720ebb16e2ad0ff`, 6,408 in total). The `npm pack` tarball holds 46 files (1001.3 kB packed, 4.2 MB unpacked).
+
+### Native UX
+
+- **`/swarm-mode auto | strict | off`**, `auto` by default. `auto` leaves native tools alone while nothing runs; while a swarm launches or runs, `Edit`/`Write`/`NotebookEdit`/`Bash`/`Agent` get `Swarm is running in the background. Wait for completion or run /swarm-abort first.` `strict` (alias `locked`) is the surgical lockdown below, with refusals of at most 90 characters that name `/swarm-mode auto`. `off` (aliases `unlocked`, `direct`) leaves Main Chat native. The mode is never changed by `/approve` or `/swarm`, and every mode keeps all 8 slash commands Skill-blocked and the workers' `mcp__cswarm-tools__*` out of Main Chat (`Swarm worker tools run only inside the swarm.`). Replies read `Swarm mode set to auto (native tools for quick tasks, swarm for multi-file changes)`.
+- **Flat `propose_mission`.** Input is `id` (at most 36, kebab case), `goal` (at most 140), `files[]`, `checks[]` (1–5, at most 100 characters, become `OC-1..N`), `verify[]` (1–4 commands, become `PR-1..N`) and optional `guards[]` (1–3, become `INV-1..N`; a scope guard by default), plus `fast_track` and `no_verification`. `shared/flat-mission.ts` builds the full MissionPacket; the legacy `{mission}` form is still accepted by `validate-mission` and `propose_mission`. The reply is two lines (`Staged plan "strings-slugify" (2 files, 4 checks, 2 verify cmds).` / `Review in the Swarm panel — run /approve to start, or reply to adjust.`) and the panel opens on a Plan Preview with `[ Approve ]  [ Dismiss ]  [ Hide (Esc) ]`.
+- **Quiet drafts.** A draft the person does not approve is set aside silently: the routing hint tells Main Chat to answer the new message on its own and propose again only when asked, and the pane's Dismiss drops it.
+- **Calibrated routing, no visible skill call.** The policy reaches Main Chat as a `cswarmRouting` block through the `prompt.context` hook; `intent-triage` is `disable-model-invocation: true` (48 lines), so no `Skill(cswarm-mod:intent-triage)` call shows. Greetings, model tests and questions are answered natively; one-file edits stay native; 2+ files, risky fixes and an explicit `/swarm` go to `propose_mission`.
+- **`open_swarm_panel`** (`mcp__cswarm-mod__open_swarm_panel`, `{tab?: "progress" | "usage"}`, 0 tokens) opens the 72x22 panel and answers `Opened Swarm panel.`
+- **`scout_repo`** answers plain text (`answer`, then `Files: …`, optional `Patterns:` and `Unknown:`), not JSON.
+- **Status line only for background work:** `Swarm · Wave 1/2 · Coding · 1/3 tasks · 66.7k tokens` or `Scout · scanning repo`; cleared while idle, awaiting approval, blocked or done.
+- **Swarm panel restyle** (72x22 outer, 64x20 inner, sentence case, no grey backgrounds, no `[[`): header `Swarm · Ready | Plan ready | Wave 1/2 · Verifying | Done` over a muted line, tabs `[ ▸ Progress ]  [ Usage · 32.2k ]`, a slim bar, the stepper `✓ Plan  ▸ Code  · Verify  · Review  · Merge` and the footer `4/4 checks · 2/2 guards · 2/2 verified`. Usage shows `32.2k tokens · 99.9% warm cache · 66.0% net`, an agent table (Agent, Model, Turns, Peak / cap, Tokens, Warm) and one split line `Opus 21% · Sonnet 55% · Haiku 24%`.
+- **Plain command replies:** `Swarm doctor passed (12/12 checks, 11 ms)` or `Swarm doctor found 2 issues (10/12 passed, 12 ms)` with one item per line within 88 columns; `Archived swarm board and reset panel to ready`; `Opened Swarm panel (Progress)`; `Nothing to abort: no swarm is running`. Claude Code itself still prefixes command output with `cswarm-mod: `.
+- **Calm wake-ups:** `Swarm finished <id>: …`, `Branch: swarm/<id> (1 commit ahead of main; main untouched)`, `Outcomes and proofs:` and `Token usage · <id> · DONE`, with no `##` headings and every line within 97 columns.
 
 ### Added
 
-- **Surgical Main Chat lockdown.** While locked, Main Chat keeps `AskUserQuestion`, `ToolSearch`, `WebFetch`, `WebSearch`, the todo and task-list tools, every `mcp__cswarm-mod__*` tool, every third-party `mcp__*` server (never the workers' `mcp__cswarm-tools__*`) and non-cswarm skills. A blocked call gets one of three refusals of at most 95 characters: `gh` in Bash names `gh_read` (supports `gh_user`), host edits and other shell commands name `propose_mission -> /approve` or `/swarm-mode unlocked`, and `Read`/`Grep`/`Glob`/`Agent` name `scout_repo`. The Skill block now covers all 8 slash commands in both modes.
-- **`/swarm-mode [locked | unlocked | status]`** (0 tokens, person-only). Every session starts locked. `unlocked` is refused while a swarm launches or runs (`Cannot unlock host tools while a swarm is actively running; wait for completion or /swarm-abort.`). While unlocked, host tools pass, the status line reads `cswarm UNLOCKED · host tools on · /swarm-mode locked` (prefixed `UNLOCKED · ` during a run), the pane title carries `UNLOCKED`, and the routing hint names the mode. `/approve`, `dispatch_swarm` launches and `/swarm` re-lock.
+- **Surgical Main Chat lockdown** (now `strict` mode). Main Chat keeps `AskUserQuestion`, `ToolSearch`, `WebFetch`, `WebSearch`, the todo and task-list tools, every `mcp__cswarm-mod__*` tool, every third-party `mcp__*` server (never the workers' `mcp__cswarm-tools__*`) and non-cswarm skills. A blocked call gets one of three refusals of at most 90 characters: `gh` in Bash names `gh_read`, host edits and other shell commands name `propose_mission`, and `Read`/`Grep`/`Glob`/`Agent` name `scout_repo`; each also names `/swarm-mode auto`. The Skill block covers all 8 slash commands in every mode.
 - **`gh_read`** (`mcp__cswarm-mod__gh_read`, `supervisor-cli gh-read`; also an in-process tool for the Opus orchestrator and reviewer, never for workers). Input is `{args, gh_user?, repo?}` and it runs through `execFile` only. Policy (`shared/gh-policy.ts`):
   - **Allowed reads:** issue, pr (including `checks` and `diff`), run, workflow, release, repo view/autolink/deploy-key, ruleset, project, cache, attestation, label, variable, secret names, search and status.
   - **Refused:** write verbs, `auth`/`config`/`alias`/`extension`/`gist`/`codespace`/key commands, interactive flags (`--web`, `--watch`, `--editor`) and a whole-run `--log` without `--job`.
@@ -38,7 +50,7 @@ Release gate (offline, $0): `npm run review:check` passes 20/20 with 641 unit te
 ### Changed
 
 - **Scout on real repos.** `maxTurns` 8, while the policy's 40k cap and Haiku 5.5 at low effort are unchanged. A PreToolUse soft freeze at 6 tool-calling turns or 18 calls asks for the final report. `error_max_turns` and the SDK's turn-limit error return a partial ScoutReport instead of failing. The report budget is 3,600 characters (900 tokens). The tool description scopes it to local files and git history.
-- **`intent-triage`** (54 lines). Context is gathered external first (`gh_read` with `gh_user` from `CLAUDE.md`, REST and GraphQL, third-party MCP, web), then focused `scout_repo` questions. Milestones are split into sequential, file-disjoint batch missions that respect the target branch (`development` vs `main`) and rulesets. The skill covers `/swarm-mode unlocked` for delivery after DONE and `/swarm-mode locked` before the next batch.
+- **`intent-triage`** (48 lines, injected as context). Context is gathered external first (`gh_read` with `gh_user` from `CLAUDE.md`, REST and GraphQL, third-party MCP, web), then focused `scout_repo` questions. Milestones are split into sequential, file-disjoint batch missions that respect the target branch (`development` vs `main`) and rulesets. The skill covers the three modes and the quiet set-aside of an unapproved draft.
 - **Reviewer prompt.** The reviewer prompt names `gh_read`, and a `WORKFLOW_AUDIT` digest goes into its dynamic part when DevOps files changed. The `review:check` Skill-block check expects 8 commands.
 
 Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and its live re-verification (`.eval-staging/TUI_DOCTOR_REVERIFY.md`). `budget-policy.json` is unchanged (policy hash `9da97320…651a5b`). The Sonnet worker prefix is unchanged: its worst case is 4,650 tokens, leaving 350 spare. The Opus reviewer system prompt gains two lines, review repair and `gh_read` (3,704 → 3,957 bytes), and the orchestrator's names `gh_read` (3,385 bytes).
@@ -53,7 +65,7 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and it
   - A packet that still misses or mangles a required id gets exactly one `<SCHEMA_REPAIR>` re-ask (`reviewer-wN-repair`, which appears in `agent_ledger`) before `REVIEW_INVALID`.
   - Mechanical proof overrides still win over the reviewer.
 - **Wake-ups (FEAT-12/20/35):**
-  - Every terminal wake-up carries a `Staging:` line of at most 97 columns giving the commits ahead, the staged task ids and whether the base branch moved.
+  - Every terminal wake-up carries a `Branch:` line of at most 97 columns giving the commits ahead and whether the base branch moved.
   - The model trailer, the duplicate DONE sentence, `commit(s)`/`wave(s)` and the empty matrix heading are gone.
   - The proofs line is plain words (`Proofs: 1/1 verified (1 sampled) · mutants 1/1 killed · waivers 0`).
   - Ledger table columns align, and reviewers read `rev-wN`.
@@ -63,20 +75,20 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and it
   - `INVALID_REPO_LESSONS` agrees in number: one bad line `is invalid (…); it is never injected. Fix or delete it`; two or more `are invalid (…); they are never injected. Fix or delete them`.
   - WARN and FAIL raise a bar toast; FAIL also exits 1. PASS stays one line.
 - **Pane (FEAT-09/11/43):**
-  - Every open is 72x22. The frame is a fixed 20 rows: the head, branch, bar, a new wave stepper (`✓ Plan · ▸ Code · ○ Verify · ○ Review · ○ Merge`) and the tab row are pinned, the Active slot has a fixed height, and the button row comes last.
-  - The header shows LAUNCHING after `/approve` and VERIFYING while the worker verifies; DONE shows `review ✓ (n cyc)`.
+  - Every open is 72x22. The frame is a fixed 20 rows: the 3-row head and the tab row are pinned, the bar and wave stepper lead the Progress body, the Active slot has a fixed height, and the button row comes last.
+  - The header shows Launching after `/approve` and Verifying while the worker verifies.
   - VERIFYING is latched per wave: when the verifying worker's card retires, the header, stepper and wave row stay on VERIFYING instead of dipping to CODING for one frame before the supervisor's own VERIFYING arrives. Only a new review-fix cycle that codes again reads CODING.
   - `[ Abort ]` shows only while a supervisor runs.
-  - `scout_repo` keeps READY.
+  - `scout_repo` keeps the panel on Ready.
   - Only the active tab is highlighted, and task titles are cut at one fixed column.
-  - The 96x24 inline (`UNPLACED_FALLBACK`) box keeps the title, the tab row (`[ ▸ 1: Progress ] [ 2: Tokens … ]`), the `OC/INV/PR` footer and the button row; the bar, stepper and body rows fold first into `+N more lines`.
-- **Anchor tallies:** DONE, BLOCKED and NEEDS_USER carry the engine's exact `anchor_progress`, and the board records it at every merge and stop. The footer reads `INV y/y` on a real DONE even when INV rows were rerouted or repaired, when a PROGRESS event was missed, and when a fresh session hydrates the board from disk.
-- **Tab 2 ledger:** every agent row outranks the tier bars, so DONE never hides `scout-1` behind `+N more`. The Agent column is 15 wide, so `rev-w1-repair` shows in full.
+  - The 96x24 inline (`UNPLACED_FALLBACK`) box keeps the title, the tab row, the checks/guards/verified footer and the button row; the bar, stepper and body rows fold first into `+N more lines`.
+- **Anchor tallies:** DONE, BLOCKED and NEEDS_USER carry the engine's exact `anchor_progress`, and the board records it at every merge and stop. The footer reads `y/y guards` on a real DONE even when INV rows were rerouted or repaired, when a PROGRESS event was missed, and when a fresh session hydrates the board from disk.
+- **Usage tab:** every agent row shows before anything folds, so DONE never hides `scout-1` behind `+N more`. The Agent column is 15 wide, so `rev-w1-repair` shows in full.
 
 ### Changed
 
 - **README:** a scannable front page: a quickstart that avoids the `dist/` build trap (clone and build, or the pre-built release tarball with `npm install --omit=dev`), a vanilla-vs-cswarm comparison table, a 90-second scratch-repo demo, the 8 commands and the proof tiers, research sources with calibrated claims, the $0 release-gate and live telemetry figures, and security boundaries. The per-release feature reference moved into `<details>` blocks.
-- **`docs/assets/`:** `hero-split-tui.svg`, `pane-tabs-and-doctor.svg` and `wakeup-and-proof-report.svg`, rendered cell by cell from the live 180x48 captures and the run's real `report.html` (each under 45 kB, text contrast of at least 4.5:1).
+- **`docs/assets/`:** `hero-split-tui.svg` (Main Chat and the Plan Preview), `pane-tabs-and-doctor.svg` (Progress, Usage and the slash-command replies) and `wakeup-and-proof-report.svg`, rendered by the real pane renderer and formatters from the live `strings-slugify` run's figures, with real `/swarm-doctor` output and the run's real `report.html` summary (each under 45 kB, text contrast of at least 4.5:1).
 
 ## [0.1.15] - 2026-12-10
 

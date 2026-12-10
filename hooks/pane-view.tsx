@@ -1,7 +1,7 @@
 import type { ElementTable, RenderElement } from 'claude-code'
 
 import type { SwarmTab, SwarmUiState } from '../types'
-import { PANE_INNER_ROWS, formatStatusLine, paneFrameLines, paneTabLabels, showsAbortButton } from '../shared/ui-state'
+import { PANE_INNER_ROWS, formatStatusLine, paneFrameLines, phaseBadge, paneTabLabels, showsAbortButton, showsPlanButtons } from '../shared/ui-state'
 import type { GovernanceMode, PaneLine } from '../shared/ui-state'
 
 export const DASHBOARD_PANE_ID = 'cswarm-dashboard'
@@ -12,6 +12,10 @@ export type DashboardActions = {
   toggleWave: (waveNumber: number) => Promise<unknown>
   hide: () => Promise<unknown>
   pressAbort: () => Promise<unknown>
+  /** v0.1.16 Plan Preview: the same 0-token launch as /approve. */
+  approve: () => Promise<unknown>
+  /** v0.1.16 Plan Preview: drop the unapproved plan; the pane returns to Ready. */
+  dismiss: () => Promise<unknown>
 }
 
 export type DashboardPlacement = 'dock' | 'inline' | 'widget' | 'full'
@@ -22,8 +26,9 @@ export type DashboardPlacement = 'dock' | 'inline' | 'widget' | 'full'
  * from the pure builders in shared/ui-state.ts, which keep each one within PANE_TEXT_WIDTH (64)
  * columns of the 72-column pane. Buttons carry bare labels: the terminal draws the `[ ]` itself.
  * Theme keys only (`claude`, `success`, `warning`, `error`), `dimColor` and Button `variant`, and
- * no background fills, so it follows the person's theme. An inline box (`bodyRows` < 20) keeps
- * its first rows and says how many lines it elided.
+ * no background fills, so it follows the person's theme: a bold title, muted metadata, and the
+ * accent only on the active tab and the primary button (Approve while a plan is staged). An
+ * inline box (`bodyRows` < 20) keeps its first rows and says how many lines it elided.
  */
 export function renderDashboard(
   elements: ElementTable,
@@ -32,12 +37,12 @@ export function renderDashboard(
   actions: DashboardActions,
   placement: DashboardPlacement = 'dock',
   bodyRows?: number,
-  governance: GovernanceMode = 'locked',
+  governance: GovernanceMode = 'auto',
 ): RenderElement {
   const { Box, Text, Button } = elements
 
   if (placement === 'widget') {
-    return <Text wrap="truncate">{formatStatusLine(state, governance) ?? 'cswarm · idle'}</Text>
+    return <Text wrap="truncate">{formatStatusLine(state) ?? `Swarm · ${phaseBadge(state)}`}</Text>
   }
 
   const labels = paneTabLabels(state)
@@ -51,15 +56,17 @@ export function renderDashboard(
   const row = (item: PaneLine) => {
     if (item.key === 'tabs')
       return (
-        <Box key="tabs" flexDirection="row" gap={1}>
+        <Box key="tabs" flexDirection="row" gap={2}>
           {tab('PROGRESS', labels.progress, '1')}
           {tab('TOKENS', labels.tokens, '2')}
         </Box>
       )
     if (item.key === 'buttons')
       return (
-        <Box key="buttons" flexDirection="row" gap={1}>
-          <Button key="hide" label="Hide (Esc)" onPress={() => actions.hide()} />
+        <Box key="buttons" flexDirection="row" gap={2}>
+          {showsPlanButtons(state) && <Button key="approve" label="Approve" variant="primary" onPress={() => actions.approve()} />}
+          {showsPlanButtons(state) && <Button key="dismiss" label="Dismiss" dimColor onPress={() => actions.dismiss()} />}
+          <Button key="hide" label="Hide (Esc)" dimColor={showsPlanButtons(state)} onPress={() => actions.hide()} />
           {showsAbortButton(state) && <Button key="abort" label={state.confirmingAbort ? 'Confirm abort?' : 'Abort'} onPress={() => actions.pressAbort()} />}
         </Box>
       )

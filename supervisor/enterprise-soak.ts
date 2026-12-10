@@ -445,7 +445,8 @@ async function milestoneStage(): Promise<void> {
               expect([...text].length <= PANE_TEXT_WIDTH, `wave ${wave} ${tab}: ${[...text].length} cols > ${PANE_TEXT_WIDTH}: ${text}`)
               expect(!text.includes('�') && !text.includes('[['), `wave ${wave} ${tab}: U+FFFD or [[ in ${text}`)
             }
-            expect((laid.rows[0] ?? '').startsWith('enterprise-billing-ledger-migration'), `wave ${wave} ${tab}: the title row is not first`)
+            // v0.1.16: the title is `Swarm · <phase>`; the mission id leads the muted sub line under it.
+            expect(/^Swarm · \S/.test(laid.rows[0] ?? '') && (laid.rows[1] ?? '').startsWith('enterprise-billing-ledger-migration'), `wave ${wave} ${tab}: the title row is not first`)
             const last = laid.rows[laid.rows.length - 1] ?? ''
             expect(last.includes('[ Hide (Esc) ]') && (last.includes('[ Abort ]') || last.includes('[ Confirm abort? ]')), `wave ${wave} ${tab}: the Abort control is not on the last row: ${last}`)
             if (laid.rows.some(row => /^\+\d+ more/.test(row))) folded++

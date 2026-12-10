@@ -408,6 +408,8 @@ export type SwarmUiState = {
   phaseBeforeScout: SwarmPhase | null
   /** v0.1.16: a Main Chat scout_repo is running; the phase never changes for it. */
   scouting: boolean
+  /** v0.1.16: the staged plan the pane previews while it awaits /approve (null otherwise). */
+  planPreview: SwarmPlanPreview | null
 }
 
 /** The session the Mod runs in, saved at `session.start`. */
@@ -435,8 +437,24 @@ export type SwarmControl = {
   runningMissionId: string | null
 }
 
-/** v0.1.16 `/swarm-mode`: whether the person opened Main Chat's host tools (locked at every session start). */
-export type SwarmGovernance = { mode: 'locked' | 'unlocked' }
+/**
+ * v0.1.16 `/swarm-mode` (`auto` at every session start): `auto` keeps Main Chat's native tools
+ * while no swarm runs and blocks mutating ones while one does; `strict` (alias `locked`) blocks
+ * host reads, edits, shell and subagents even while idle; `off` (aliases `unlocked`, `direct`)
+ * keeps native tools and never escalates to a swarm unless the person runs `/swarm <goal>`.
+ */
+export type SwarmGovernance = { mode: 'auto' | 'strict' | 'off' }
+
+/** v0.1.16: the plan propose_mission staged, as the pane's Plan Preview shows it (0 tokens). */
+export type SwarmPlanPreview = {
+  missionId: string
+  goal: string
+  files: string[]
+  checks: string[]
+  guards: string[]
+  verify: string[]
+  verificationDisabled: boolean
+}
 
 declare module 'claude-code' {
   interface PluginState {

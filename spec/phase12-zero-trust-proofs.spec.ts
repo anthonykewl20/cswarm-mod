@@ -820,7 +820,7 @@ describe('swarm-doctor', () => {
     // v0.1.16: WARN / FAIL lists every issue, one wrapped line block each, under a one-line head.
     const lines = formatDoctorLine(report).split('\n')
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(95)
-    expect(lines[0]).toMatch(/^Doctor (?:WARN|FAIL) · \d+\/\d+ pass · \d+ ms · \d+ issues?$/)
+    expect(lines[0]).toMatch(/^Swarm doctor found \d+ issues? \(\d+\/\d+ passed, \d+ ms\)$/)
     expect(lines.some(line => line.startsWith('  ⚠ board_lock: '))).toBe(true)
     expect(lines.some(line => line.startsWith('  ⚠ lessons: '))).toBe(true)
     expect(runDoctor({ repo: tempDir() }).checks.find(check => check.id === 'repo')?.status).toBe('FAIL')

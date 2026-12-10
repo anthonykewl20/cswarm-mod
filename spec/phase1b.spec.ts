@@ -1137,7 +1137,8 @@ describe('whole-run token ledger', () => {
     ])
     for (const entry of state.agentLedger) expect(errorsOf(validateAgentTokenLedgerEntry(entry))).toEqual([])
     expect(state.tasksByWave['1']?.map(item => item.status)).toEqual(['ABORTED', 'ABORTED'])
-    expect(formatStatusLine(state)).toBe('aborted · 0% (0/3 tasks) · 66.2k tok · /swarm-tokens')
+    // v0.1.16: ABORTED is the person's move: no status line (only the fixture's open scout would show).
+    expect(formatStatusLine({ ...state, scouting: false })).toBeUndefined()
   })
 
   it('sums 100% of a multi-model modelUsage (Sonnet worker + auxiliary Haiku call)', () => {
@@ -1257,7 +1258,7 @@ describe('whole-run token ledger', () => {
     expect(report).toContain('Cache: warm 0.0% · net 0.0% · cap breaches 0 · zero-token steps 0')
     expect(report).toContain('Tiers: Opus 0 (0.0%, 0) · Sonnet 0 (0.0%, 0) · Haiku 0 (0.0%, 0)')
     expect(report).not.toMatch(/NaN|Infinity/)
-    expect(formatStatusLine(approved())).toBe('starting · 0% (0/0 tasks) · 0 tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(approved())).toBe('Swarm · Planning')
   })
 
   it('formats a deterministic, aligned ledger report', () => {
@@ -1272,7 +1273,7 @@ describe('whole-run token ledger', () => {
     const report = formatTokenLedgerReport(state)
     expect(report).toBe(formatTokenLedgerReport(clone(state)))
     const lines = report.split('\n')
-    expect(lines[0]).toBe('## cswarm token ledger · csv-export · RUNNING')
+    expect(lines[0]).toBe('Token usage · csv-export · RUNNING')
     const table = lines.filter(line => line.startsWith('|'))
     expect(table).toHaveLength(4)
     expect(new Set(table.map(line => line.length)).size).toBe(1)
@@ -1317,7 +1318,7 @@ describe('ui-state', () => {
       approved(),
     )
     expect(state.overallProgress).toEqual({ completedTasks: 3, totalTasks: 5, percent: 60 })
-    expect(formatStatusLine(state)).toBe('60% (3/5 tasks) · W2/3 Coding · 314.2k tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(state)).toBe('Swarm · Wave 2/3 · Coding · 3/5 tasks · 314.2k tokens')
     expect(formatTokens(314_200)).toBe('314.2k')
     expect(formatTokens(1_250_000)).toBe('1.25M')
     expect(formatTokens(Number.NaN)).toBe('?')
@@ -1326,7 +1327,7 @@ describe('ui-state', () => {
   it('falls back to UNPLACED_FALLBACK when the pane cannot be placed, and Esc keeps the run going', () => {
     const unplaced = run([{ type: 'PANE_OPEN_RESULT', isPlaced: false }], running())
     expect(unplaced.paneMode).toBe('UNPLACED_FALLBACK')
-    expect(formatStatusLine(unplaced)).toBe('0% (0/3 tasks) · W1/2 Coding · 0 tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(unplaced)).toBe('Swarm · Wave 1/2 · Coding · 0/3 tasks · 0 tokens')
     const open = run([{ type: 'PANE_OPEN_RESULT', isPlaced: true }, { type: 'ABORT_PRESSED', atMs: 1_000 }], running())
     expect(open).toMatchObject({ paneMode: 'OPEN', confirmingAbort: true })
     const closed = reduceUiState(open, { type: 'PANE_CLOSED', origin: 'person' })
@@ -1390,13 +1391,13 @@ describe('ui-state', () => {
     expect(state.tasksByWave['1']?.[0]).toMatchObject({ status: 'VERIFYING', step_context_tokens: 0, peak_step_context_tokens: 40_000 })
     state = run([progress({ wave_number: 1, wave_phase: 'FIXING' }), progress({ wave_number: 1, wave_phase: 'MERGING' })], state)
     expect(state.phase).toBe('RUNNING')
-    expect(formatStatusLine(state)).toBe('0% (0/3 tasks) · W1/2 Merge & Proofs · 40.2k tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(state)).toBe('Swarm · Wave 1/2 · Merging · 0/3 tasks · 40.2k tokens')
   })
 
   it('needs two presses of the UI Abort, but /swarm-abort aborts at once', () => {
     const once = reduceUiState(running(), { type: 'ABORT_PRESSED', atMs: 1_000 })
     expect(once).toMatchObject({ phase: 'RUNNING', confirmingAbort: true })
-    expect(formatStatusLine(once)).toBe('press Abort again to stop the swarm · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine(once)).toBe('Swarm · press Abort again to stop')
     expect(reduceUiState(once, { type: 'ABORT_CANCELLED' })).toMatchObject({ phase: 'RUNNING', confirmingAbort: false })
     expect(reduceUiState(once, { type: 'USER_MESSAGE', verdict: 'INVALIDATE_ON_EDIT', turn: 2 }).confirmingAbort).toBe(false)
     expect(reduceUiState(once, { type: 'ABORT_PRESSED', atMs: 1_000 })).toMatchObject({ phase: 'ABORTING', confirmingAbort: false })
@@ -1414,7 +1415,8 @@ describe('ui-state', () => {
     const propose = (hash: string) => ({ type: 'MISSION_PROPOSED' as const, missionId: MISSION_ID, anchorHash: hash, missionHash: hash, baseCommit: 'c'.repeat(40), proposedTurn: 1, anchorTotals: { oc: 2, inv: 1, pr: 2 } })
     const proposed = run([{ type: 'SCOUT_STARTED' }, propose(HASH)])
     expect(canApprove(proposed, HASH)).toBe(true)
-    expect(formatStatusLine(proposed)).toBe('awaiting /approve [csv-export] · reply to modify')
+    // Awaiting /approve is the person's move: no status line once the scout is done.
+    expect(formatStatusLine({ ...proposed, scouting: false })).toBeUndefined()
     // A reply in the proposal's own turn answers nothing; a later unambiguous one approves.
     expect(reduceUiState(proposed, { type: 'USER_MESSAGE', verdict: 'APPROVE', turn: 1 })).toBe(proposed)
     expect(reduceUiState(proposed, { type: 'USER_MESSAGE', verdict: 'APPROVE', turn: 2 }).pendingApproval).toMatchObject({ status: 'APPROVED', approvedVia: 'reply' })
@@ -1426,7 +1428,7 @@ describe('ui-state', () => {
     expect(reduceUiState(proposed, { type: 'APPROVED_BY_COMMAND', missionHash: HASH2 })).toBe(proposed)
     // Not approved yet: nothing launches.
     expect(reduceUiState(proposed, { type: 'LAUNCHED', missionHash: HASH })).toBe(proposed)
-    expect(formatStatusLine(stale)).toBe('proposal csv-export is stale after your edit, re-propose before /approve')
+    expect(formatStatusLine({ ...stale, scouting: false })).toBeUndefined()
     // No events move an unapproved proposal.
     expect(reduceUiState(proposed, progress({ wave_number: 1, wave_phase: 'CODING' }))).toBe(proposed)
     const reproposed = reduceUiState(stale, propose(HASH2))
@@ -1454,11 +1456,12 @@ describe('ui-state', () => {
 
   it('moves through BLOCKED, NEEDS_USER and DONE, and ignores other missions', () => {
     const blocked = run([ev({ type: 'BLOCKED', at: AT, mission_id: MISSION_ID, reason: 'merge conflict' })], running())
-    expect(formatStatusLine(blocked)).toBe('BLOCKED: merge conflict · 0 tok · /swarm-status · /swarm-tokens')
+    expect(formatStatusLine({ ...blocked, scouting: false })).toBeUndefined()
+    expect(blocked.attention).toBe('merge conflict')
     const long = run([ev({ type: 'BLOCKED', at: AT, mission_id: MISSION_ID, reason: 'x'.repeat(300) })], running())
-    const line = formatStatusLine(long) ?? ''
-    expect(line.length).toBeLessThanOrEqual(120)
-    expect(line.endsWith('… · /swarm-status · /swarm-tokens')).toBe(true)
+    // A long reason never reaches the status line (cleared while BLOCKED); the pane wraps it.
+    expect(formatStatusLine({ ...long, scouting: false })).toBeUndefined()
+    expect(formatStatusLine({ ...running(), scouting: false, phase: 'RUNNING', attention: 'x'.repeat(300) })?.length ?? 0).toBeLessThanOrEqual(120)
     expect(run([progress({ wave_number: 1 })], blocked)).toMatchObject({ phase: 'RUNNING', attention: null })
     const needs = run([ev({ type: 'NEEDS_USER', at: AT, mission_id: MISSION_ID, question: 'Keep PDF?' })], running())
     expect(needs).toMatchObject({ phase: 'NEEDS_USER', attention: 'Keep PDF?' })
@@ -1466,7 +1469,8 @@ describe('ui-state', () => {
       [ev({ type: 'DONE', at: AT, mission_id: MISSION_ID, staging_branch: 'cswarm/csv-export', commits: [], summary: 'ok', outcomes_proven: 2, outcomes_total: 2 })],
       running(),
     )
-    expect(formatStatusLine(done)).toBe('done · 2/2 outcomes proven · 0 tok · /swarm-tokens')
+    expect(formatStatusLine({ ...done, scouting: false })).toBeUndefined()
+    expect(done.phase).toBe('DONE')
     const foreign = reduceUiState(running(), ev({ type: 'BLOCKED', at: AT, mission_id: 'other', reason: 'x' }))
     expect(foreign.phase).toBe('RUNNING')
   })

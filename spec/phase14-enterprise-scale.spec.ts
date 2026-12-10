@@ -266,7 +266,8 @@ describe('72x22 pane windowing for 20-task, 8-wave milestones', () => {
 
   it('small runs are untouched by windowing', () => {
     const state = { ...bigState('PROGRESS'), waves: [], tasksByWave: {}, agentLedger: [] }
-    expect(paneBodyLines(state)).toEqual(paneProgressLines(state))
+    // v0.1.16: the Progress body is the slim bar, the stepper and a breathing row, then the run.
+    expect(paneBodyLines(state).map(line => line.key)).toEqual(['bar', 'stepper', 'run-gap', ...paneProgressLines(state).map(line => line.key)])
   })
 })
 

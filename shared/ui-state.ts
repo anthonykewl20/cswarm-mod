@@ -12,6 +12,7 @@ import type {
   SwarmContextGauge,
   SwarmControl,
   SwarmPhase,
+  SwarmPlanPreview,
   SwarmTab,
   SwarmTier,
   SwarmUiState,
@@ -37,6 +38,7 @@ export type {
   SwarmPendingApproval,
   SwarmSessionInfo,
   SwarmPhase,
+  SwarmPlanPreview,
   SwarmTab,
   SwarmTier,
   SwarmUiState,
@@ -98,6 +100,7 @@ export function initialUiState(isInteractive = true): SwarmUiState {
     blocker: null,
     phaseBeforeScout: null,
     scouting: false,
+    planPreview: null,
   }
 }
 
@@ -122,7 +125,11 @@ export type SwarmUiAction =
       anchorTotals: { oc: number; inv: number; pr: number }
       /** A `/swarm` fast track with no open questions: approved as proposed. */
       fastTrack?: boolean
+      /** v0.1.16: what the pane's Plan Preview shows. */
+      preview?: SwarmPlanPreview
     }
+  /** v0.1.16: the pane's Dismiss: an unapproved plan is dropped and the pane returns to Ready. */
+  | { type: 'PROPOSAL_DISMISSED' }
   /** A prompt the person sent (turn `turn`), classified by classifyApprovalReply. */
   | { type: 'USER_MESSAGE'; verdict: ApprovalReplyVerdict; turn: number }
   /** `/approve` accepted the pending proposal. */
@@ -794,12 +801,21 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
         abortArmedAtMs: null,
         attention: null,
         blocker: null,
+        planPreview: action.preview ?? null,
       }
+    }
+    case 'PROPOSAL_DISMISSED': {
+      const pending = state.pendingApproval
+      if (pending === null || pending.status === 'APPROVED' || isRunActive(state)) return state
+      if (state.phase !== 'MISSION_PROPOSED') return { ...state, pendingApproval: null, planPreview: null }
+      return { ...state, phase: 'IDLE', missionId: null, pendingApproval: null, planPreview: null, anchorProgress: emptyAnchorProgress() }
     }
     case 'USER_MESSAGE': {
       const next = state.confirmingAbort ? { ...state, confirmingAbort: false, abortArmedAtMs: null } : state
       const pending = next.pendingApproval
-      // Only a message from a later turn than the proposal's can answer it.
+      // Only a message from a later turn than the proposal's can answer it. Any other reply sets
+      // the draft aside quietly (v0.1.16): it can no longer be approved or dispatched, and nothing
+      // asks Main Chat to propose it again (see formatRoutingHint).
       if (pending?.status !== 'PENDING_APPROVAL' || action.turn <= pending.proposedTurn) return next
       return action.verdict === 'APPROVE'
         ? { ...next, pendingApproval: { ...pending, status: 'APPROVED', approvedVia: 'reply' } }
@@ -816,7 +832,7 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
     case 'LAUNCHED':
       if (!canLaunch(state, action.missionHash)) return state
       // A new run always opens on Progress, never on a stale Token Ledger tab.
-      return { ...state, phase: 'STARTING', activeTab: 'PROGRESS', pendingApproval: null, attention: null, blocker: null, confirmingAbort: false, abortArmedAtMs: null }
+      return { ...state, phase: 'STARTING', activeTab: 'PROGRESS', pendingApproval: null, planPreview: null, attention: null, blocker: null, confirmingAbort: false, abortArmedAtMs: null }
     case 'SUPERVISOR_EXITED': {
       if (state.phase === 'ABORTING') return reduceUiState(state, { type: 'ABORT_COMPLETED', at: action.at })
       if (action.terminalSeen || isSettled(state.phase) || state.phase === 'BLOCKED' || state.phase === 'NEEDS_USER') return state
@@ -1034,103 +1050,90 @@ export function currentWaveView(state: SwarmUiState): SwarmWaveView | undefined 
 }
 
 const STATUS_LINE_MAX = 120
-const RUN_HINTS = ' · /swarm-status · /swarm-tokens'
-const RESULT_HINTS = ' · /swarm-tokens'
 
 function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`
 }
 
-function progressSegment(state: SwarmUiState): string {
-  const { completedTasks, totalTasks, percent } = state.overallProgress
-  return `${percent}% (${completedTasks}/${totalTasks} tasks)`
-}
-
-function waveSegment(state: SwarmUiState): string | undefined {
-  if (state.currentWave < 1) return undefined
-  const wave = currentWaveView(state)
-  const total = Math.max(state.totalWaves, state.currentWave)
-  return `W${state.currentWave}/${total}${wave !== undefined ? ` ${wavePhaseLabel(wave.phase)}` : ''}`
+/** `Wave 1/2` (the total never below the current wave). */
+function waveOf(state: SwarmUiState): string {
+  return `Wave ${state.currentWave}/${Math.max(state.totalWaves, state.currentWave)}`
 }
 
 /**
- * The plugin's one status-line text: `undefined` while IDLE (no noise in normal chat), otherwise
- * one line of at most 120 characters, e.g.
- * `60% (3/5 tasks) · W2/3 Coding · 314.2k tok · /swarm-status · /swarm-tokens`. No `cswarm · `
- * prefix: Claude Code already draws `cswarm-mod: ` before it.
+ * v0.1.16 `/swarm-mode`: `auto` (every session's default), `strict` (alias `locked`) or `off`
+ * (aliases `unlocked`, `direct`).
  */
-/** v0.1.16 /swarm-mode: Main Chat's host tools are locked (the default) or unlocked by the person. */
-export type GovernanceMode = 'locked' | 'unlocked'
-export const UNLOCKED_IDLE_STATUS = 'cswarm UNLOCKED · host tools on · /swarm-mode locked'
+export type GovernanceMode = 'auto' | 'strict' | 'off'
+export const GOVERNANCE_MODES: readonly GovernanceMode[] = ['auto', 'strict', 'off']
+const GOVERNANCE_ALIASES: Readonly<Record<string, GovernanceMode>> = {
+  auto: 'auto',
+  strict: 'strict',
+  locked: 'strict',
+  lock: 'strict',
+  off: 'off',
+  unlocked: 'off',
+  unlock: 'off',
+  direct: 'off',
+}
 
-export function formatStatusLine(state: SwarmUiState, governance: GovernanceMode = 'locked'): string | undefined {
-  if (governance === 'unlocked') {
-    if (state.phase === 'IDLE') return UNLOCKED_IDLE_STATUS
-    const line = formatStatusLine(state)
-    return line === undefined ? UNLOCKED_IDLE_STATUS : clip(`UNLOCKED · ${line}`, STATUS_LINE_MAX)
-  }
-  if (state.phase === 'IDLE') return undefined
+/** A `/swarm-mode` argument as a mode (aliases included), or null when it names none. */
+export function parseGovernanceMode(arg: string): GovernanceMode | null {
+  return GOVERNANCE_ALIASES[arg.trim().toLowerCase()] ?? null
+}
 
-  const tokens = `${formatTokens(computeRunTokenSummary(state.agentLedger, state.deterministicSteps).grandTotal)} tok`
-  const approval = state.pendingApproval
+/** What each mode means, in the words `/swarm-mode` answers with (the native `/model` tone). */
+export const GOVERNANCE_SUMMARIES: Readonly<Record<GovernanceMode, string>> = {
+  auto: 'native tools for quick tasks, swarm for multi-file changes',
+  strict: 'Main Chat plans and scouts only; code changes go through a swarm',
+  off: 'native tools only; a swarm runs only when you type /swarm',
+}
+
+/** `/swarm-mode` and `/swarm-mode <mode>`: one line, no plugin or command prefix. */
+export function formatSwarmModeText(mode: GovernanceMode, changed: boolean): string {
+  return `${changed ? 'Swarm mode set to' : 'Swarm mode is'} ${mode} (${GOVERNANCE_SUMMARIES[mode]})`
+}
+
+/**
+ * The status line (v0.1.16): only while background work runs, never while the person is the one
+ * to act. Claude Code draws every plugin status with a warning mark, so a status left set while
+ * IDLE, awaiting /approve, or after DONE / BLOCKED / NEEDS_USER / ABORTED reads as an alarm:
+ * those are `undefined`. Otherwise one line of at most 120 characters, e.g.
+ * `Swarm · Wave 1/2 · Coding · 3/5 tasks · 314.2k tokens` or `Scout · scanning repo`.
+ */
+export function formatStatusLine(state: SwarmUiState): string | undefined {
+  const tokens = `${formatTokens(computeRunTokenSummary(state.agentLedger, state.deterministicSteps).grandTotal)} tokens`
+  const tasks = `${state.overallProgress.completedTasks}/${state.overallProgress.totalTasks} tasks`
   let parts: string[]
-  let hints = RUN_HINTS
-
-  if (state.confirmingAbort) {
-    parts = ['press Abort again to stop the swarm']
-  } else if (approval?.status === 'STALE_ON_EDIT') {
-    parts = [`proposal ${approval.missionId} is stale after your edit, re-propose before /approve`]
-    hints = ''
-  } else if (approval?.status === 'PENDING_APPROVAL') {
-    parts = [`awaiting /approve [${approval.missionId}]`, 'reply to modify']
-    hints = ''
-  } else if (approval?.status === 'APPROVED') {
-    parts = [`mission ${approval.missionId} approved, launching`]
-    hints = ''
+  if (state.confirmingAbort && isRunActive(state)) {
+    parts = ['Swarm', 'press Abort again to stop']
+  } else if (state.pendingApproval?.status === 'APPROVED' && !isRunActive(state)) {
+    parts = ['Swarm', 'Launching']
   } else {
     switch (state.phase) {
-      case 'SCOUTING':
-        parts = ['scouting', tokens]
-        hints = ''
-        break
-      case 'MISSION_PROPOSED':
-        parts = ['mission proposed']
-        hints = ''
-        break
       case 'STARTING':
+        parts = ['Swarm', 'Planning']
+        break
+      case 'WAVE_ROLLOVER':
+        parts = ['Swarm', ...(state.currentWave > 0 ? [waveOf(state)] : []), 'Planning', tokens]
+        break
       case 'RUNNING':
-      case 'REVIEWING':
-      case 'WAVE_ROLLOVER': {
-        const wave = waveSegment(state)
-        parts = [progressSegment(state), ...(wave !== undefined ? [wave] : []), tokens]
-        if (state.phase === 'STARTING') parts.unshift('starting')
-        if (state.phase === 'WAVE_ROLLOVER') parts.unshift('rollover')
+      case 'REVIEWING': {
+        if (state.currentWave < 1) {
+          parts = ['Swarm', 'Planning', tokens]
+          break
+        }
+        parts = ['Swarm', waveOf(state), waveStepWord(state), tasks, tokens]
         break
       }
-      case 'BLOCKED':
-        parts = [`BLOCKED: ${state.attention ?? 'see /swarm-status'}`, tokens]
-        break
-      case 'NEEDS_USER':
-        parts = [`needs you: ${state.attention ?? 'see /swarm-status'}`, tokens]
-        break
       case 'ABORTING':
-        parts = ['aborting', tokens]
+        parts = ['Swarm', 'Aborting']
         break
-      case 'ABORTED':
-        parts = ['aborted', progressSegment(state), tokens]
-        hints = RESULT_HINTS
-        break
-      case 'DONE':
-        parts = ['done', `${state.anchorProgress.oc.done}/${state.anchorProgress.oc.total} outcomes proven`, tokens]
-        hints = RESULT_HINTS
-        break
-      case 'ORPHAN_RECOVERY':
-        parts = ['found an orphaned run']
-        hints = ' · /swarm-status'
-        break
+      default:
+        return state.scouting ? SCOUTING_STATUS : undefined
     }
   }
-  return clip(parts.join(' · '), STATUS_LINE_MAX - hints.length) + hints
+  return clip(parts.join(' · '), STATUS_LINE_MAX)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1264,7 +1267,7 @@ export function formatCacheLine(summary: RunTokenSummary): string {
  */
 export function formatTokenLedgerReport(state: SwarmUiState): string {
   const summary = computeRunTokenSummary(state.agentLedger, state.deterministicSteps)
-  const lines = [clip(`## cswarm token ledger · ${state.missionId ?? 'no mission'} · ${state.phase}`, LEDGER_REPORT_MAX_COLUMNS), '']
+  const lines = [clip(`Token usage · ${state.missionId ?? 'no mission'} · ${state.phase}`, LEDGER_REPORT_MAX_COLUMNS), '']
   if (state.agentLedger.length === 0) {
     lines.push('No agent has run yet.')
   } else {
@@ -1343,15 +1346,16 @@ export function unicodeBar(ratio: number, width: number): string {
   return '━'.repeat(filled) + '░'.repeat(cells - filled)
 }
 
-const WAVE_BADGES: Readonly<Record<WavePhase, string>> = {
-  QUEUED: 'STARTING',
-  CODING: 'CODING',
-  VERIFYING: 'VERIFYING',
-  REVIEWING: 'REVIEWING',
-  FIXING: 'FIXING',
-  MERGING: 'MERGING',
-  MERGED: 'MERGED',
-  BLOCKED: 'BLOCKED',
+/** The wave's step in the words the pane, the status line and the header share (sentence case). */
+const WAVE_WORDS: Readonly<Record<WavePhase, string>> = {
+  QUEUED: 'Planning',
+  CODING: 'Coding',
+  VERIFYING: 'Verifying',
+  REVIEWING: 'Reviewing',
+  FIXING: 'Fixing',
+  MERGING: 'Merging',
+  MERGED: 'Merged',
+  BLOCKED: 'Blocked',
 }
 
 /**
@@ -1371,38 +1375,54 @@ export function effectiveWavePhase(state: SwarmUiState, wave: SwarmWaveView): Wa
   return byTask || byAgent ? 'VERIFYING' : 'CODING'
 }
 
-/** The header's semantic badge: READY, LAUNCHING, PLANNING, `W1/2 · CODING`, REVIEWING, DONE, BLOCKED, ... */
+/** The current wave's step as a word: `Coding`, `Verifying`, `Reviewing`, `Fixing`, `Merging`, ... */
+export function waveStepWord(state: SwarmUiState): string {
+  const wave = currentWaveView(state)
+  if (state.phase === 'REVIEWING' && wave?.phase !== 'FIXING') return 'Reviewing'
+  return wave === undefined ? 'Coding' : (WAVE_WORDS[effectiveWavePhase(state, wave)] ?? 'Coding')
+}
+
+/** A stale (set-aside) or no proposal, and no run: the pane reads Ready. */
+function isReadyView(state: SwarmUiState): boolean {
+  if (state.phase === 'IDLE' || state.phase === 'SCOUTING') return true
+  return state.phase === 'MISSION_PROPOSED' && state.pendingApproval?.status !== 'PENDING_APPROVAL' && state.pendingApproval?.status !== 'APPROVED'
+}
+
+/** A staged plan awaiting /approve, or approved and launching: the Plan Preview. */
+function isPlanView(state: SwarmUiState): boolean {
+  return state.phase === 'MISSION_PROPOSED' && (state.pendingApproval?.status === 'PENDING_APPROVAL' || state.pendingApproval?.status === 'APPROVED')
+}
+
+/**
+ * The header's state words after `Swarm · ` (v0.1.16, sentence case): `Ready`, `Plan ready`,
+ * `Launching`, `Planning`, `Wave 1/2 · Verifying`, `Done`, `Blocked`, `Needs you`, ...
+ */
 export function phaseBadge(state: SwarmUiState): string {
+  if (isReadyView(state)) return 'Ready'
   switch (state.phase) {
-    case 'IDLE':
-      return 'READY'
-    case 'SCOUTING':
-      return 'READY'
     case 'MISSION_PROPOSED':
-      return state.pendingApproval?.status === 'STALE_ON_EDIT' ? 'STALE PROPOSAL' : state.pendingApproval?.status === 'APPROVED' ? 'LAUNCHING' : 'AWAITING /approve'
+      return state.pendingApproval?.status === 'APPROVED' ? 'Launching' : 'Plan ready'
     case 'STARTING':
-      return 'PLANNING'
+      return 'Planning'
     case 'WAVE_ROLLOVER':
-      return state.currentWave > 0 ? `W${state.currentWave}/${Math.max(state.totalWaves, state.currentWave)} · PLANNING` : 'PLANNING'
+      return state.currentWave > 0 ? `${waveOf(state)} · Planning` : 'Planning'
     case 'RUNNING':
-    case 'REVIEWING': {
-      if (state.currentWave < 1) return 'PLANNING'
-      const wave = currentWaveView(state)
-      const label = state.phase === 'REVIEWING' && wave?.phase !== 'FIXING' ? 'REVIEWING' : wave !== undefined ? WAVE_BADGES[effectiveWavePhase(state, wave)] : 'CODING'
-      return `W${state.currentWave}/${Math.max(state.totalWaves, state.currentWave)} · ${label}`
-    }
+    case 'REVIEWING':
+      return state.currentWave < 1 ? 'Planning' : `${waveOf(state)} · ${waveStepWord(state)}`
     case 'BLOCKED':
-      return 'BLOCKED'
+      return 'Blocked'
     case 'NEEDS_USER':
-      return 'NEEDS YOU'
+      return 'Needs you'
     case 'ABORTING':
-      return 'ABORTING'
+      return 'Aborting'
     case 'ABORTED':
-      return 'ABORTED'
+      return 'Aborted'
     case 'DONE':
-      return 'DONE'
+      return 'Done'
     case 'ORPHAN_RECOVERY':
-      return 'ORPHANED'
+      return 'Orphaned run'
+    default:
+      return 'Ready'
   }
 }
 
@@ -1416,7 +1436,6 @@ function badgeTone(state: SwarmUiState): PaneTone {
       return 'error'
     case 'NEEDS_USER':
     case 'ORPHAN_RECOVERY':
-    case 'MISSION_PROPOSED':
       return 'warning'
     default:
       return 'claude'
@@ -1431,37 +1450,39 @@ const TIER_NAMES: Readonly<Record<LedgerTier, string>> = {
   opus_reviewer: 'Opus',
 }
 
-/** The tab buttons' labels (the terminal draws the `[ ]` itself). */
+/** The tab buttons' labels (the terminal draws the `[ ]` itself): `▸ Progress`, `Usage · 32.2k`. */
 export function paneTabLabels(state: SwarmUiState): { progress: string; tokens: string } {
   const total = computeRunTokenSummary(state.agentLedger, state.deterministicSteps).grandTotal
   const mark = (tab: SwarmTab) => (state.activeTab === tab ? '▸ ' : '')
   return {
-    progress: `${mark('PROGRESS')}1: Progress`,
-    tokens: `${mark('TOKENS')}2: Tokens${state.phase === 'IDLE' || total <= 0 ? '' : ` · ${formatTokens(total)}`}`,
+    progress: `${mark('PROGRESS')}Progress`,
+    tokens: `${mark('TOKENS')}Usage${total > 0 ? ` · ${formatTokens(total)}` : ''}`,
   }
 }
 
 /** The subtle, non-mission line a Main Chat scout shows while it runs (no Abort: it is not a swarm). */
-export const SCOUT_PANE_LINE = 'Scout: scanning repo… (read-only, Haiku 5.5)'
+export const SCOUT_PANE_LINE = 'Scout · scanning repo (read-only, Haiku 5.5)'
 
-/** The idle screen's lines above and below the tab row (the frame's idle body comes from here). */
+/** The Ready screen's Progress body: what the swarm is for, and the caps, in plain words. */
 export function paneIdleLines(state: SwarmUiState): { head: PaneLine[]; body: PaneLine[] } {
   const head: PaneLine[] = [
-    { key: 'title', text: 'cswarm · READY', tone: 'claude', bold: true },
-    { key: 'sub', text: 'No swarm running. /swarm <goal> starts one.', dim: true },
+    { key: 'title', text: 'Swarm · Ready', tone: 'claude', bold: true },
+    { key: 'sub', text: 'Nothing running', dim: true },
   ]
   const body: PaneLine[] =
     state.activeTab === 'TOKENS'
       ? [
-          { key: 'what', text: 'Token ledger: empty until a swarm runs.', bold: true },
-          { key: 'warm', text: 'Warm Reuse % = hit / (hit + in)', dim: true },
-          { key: 'net', text: 'Net Cache % = hit / (in + hit + wr)', dim: true },
+          { key: 'what', text: 'No usage yet. Totals appear once a scout or swarm runs.' },
+          { key: 'gap', text: '' },
+          { key: 'warm', text: 'Warm cache  share of input read from the prompt cache', dim: true },
+          { key: 'net', text: 'Net         cache reads over all input, writes included', dim: true },
         ]
       : [
-          { key: 'what', text: 'Progress: waiting for a mission.', bold: true },
-          { key: 'caps', text: 'Context caps per agent (soft / hard):', dim: true },
-          { key: 'caps-1', text: '  Haiku 80k/95k · Sonnet 120k/150k · Opus 120k/150k' },
-          { key: 'caps-2', text: '  Scout 40k hard · at most 3 workers per wave' },
+          { key: 'what', text: 'Describe a change in chat. Quick fixes stay native;' },
+          { key: 'what-2', text: 'multi-file work is staged here as a plan you approve.' },
+          { key: 'gap', text: '' },
+          { key: 'caps', text: 'Caps     Haiku 80k · Sonnet 120k · Opus 120k per agent', dim: true },
+          { key: 'workers', text: 'Workers  up to 3 per wave · Scout 40k, read-only', dim: true },
         ]
   return { head, body: body.map(line => ({ ...line, text: fitLine(line.text) })) }
 }
@@ -1470,14 +1491,13 @@ export function paneIdleLines(state: SwarmUiState): { head: PaneLine[]; body: Pa
 export const STEPPER_STEPS = ['Plan', 'Code', 'Verify', 'Review', 'Merge'] as const
 
 /**
- * The compact one-line wave stepper under the progress bar (v0.1.16, FEAT-43):
- * `W1/2  ✓ Plan · ▸ Code · ○ Verify · ○ Review · ○ Merge`. A step is ✓ once the wave is past it,
- * so a sub-200 ms VERIFYING / MERGING / MERGED transition leaves a durable mark; a BLOCKED or
- * ABORTED run puts ✗ on the step it stopped in.
+ * The one-line wave stepper (v0.1.16): `✓ Plan  ▸ Code  · Verify  · Review  · Merge`. A step is
+ * ✓ once the wave is past it, so a sub-200 ms VERIFYING / MERGING / MERGED transition leaves a
+ * durable mark; a BLOCKED or ABORTED run puts ✗ on the step it stopped in. The wave itself is
+ * named in the header, so the stepper carries no `W1/1` prefix.
  */
 export function paneStepperLine(state: SwarmUiState): PaneLine {
   const wave = currentWaveView(state)
-  const prefix = state.currentWave > 0 ? `W${state.currentWave}/${Math.max(state.totalWaves, state.currentWave)}  ` : ''
   let at: number
   let mark = '▸'
   switch (state.phase) {
@@ -1503,35 +1523,45 @@ export function paneStepperLine(state: SwarmUiState): PaneLine {
     default:
       at = wave === undefined ? 0 : waveStepIndex(effectiveWavePhase(state, wave))
   }
-  const steps = STEPPER_STEPS.map((name, index) => `${index < at ? '✓' : index === at ? mark : '○'} ${name}`).join(' · ')
+  const steps = STEPPER_STEPS.map((name, index) => `${index < at ? '✓' : index === at ? mark : '·'} ${name}`).join('  ')
   const tone: PaneTone | undefined = mark === '✗' ? 'error' : at >= STEPPER_STEPS.length ? 'success' : at < 0 ? undefined : 'claude'
-  return { key: 'stepper', text: fitLine(`${prefix}${steps}`), ...(tone === undefined ? { dim: true } : { tone }) }
+  return { key: 'stepper', text: fitLine(steps), ...(tone === undefined ? { dim: true } : { tone }) }
+}
+
+/** `━━━━━━━━──────── 60%`: a slim bar the full text width. */
+export function paneProgressBarLine(state: SwarmUiState): PaneLine {
+  const { percent } = state.overallProgress
+  const cells = PANE_TEXT_WIDTH - 5
+  const filled = Math.round((Math.min(100, Math.max(0, percent)) / 100) * cells)
+  return { key: 'bar', text: `${'━'.repeat(filled)}${'─'.repeat(cells - filled)} ${String(percent).padStart(3)}%`, tone: state.phase === 'DONE' ? 'success' : state.phase === 'BLOCKED' || state.phase === 'ABORTED' ? 'error' : 'claude' }
 }
 
 /**
- * The pinned head (v0.1.16): always exactly 4 rows (mission · badge, branch + tasks, progress
- * bar, wave stepper) in every state, idle and approval included, so the tab row never moves.
+ * The pinned head (v0.1.16): always exactly PANE_HEAD_ROWS rows (title, one muted line, a
+ * breathing row) in every state, so the tab row never moves. Titles: `Swarm · Ready`,
+ * `Swarm · Plan ready`, `Swarm · Wave 1/2 · Verifying`, `Swarm · Done`, ...
  */
-export function paneHeaderLines(state: SwarmUiState, governance: GovernanceMode = 'locked'): PaneLine[] {
-  const { completedTasks, totalTasks, percent } = state.overallProgress
-  const idle = state.phase === 'IDLE' || state.phase === 'SCOUTING'
+export function paneHeaderLines(state: SwarmUiState, governance: GovernanceMode = 'auto'): PaneLine[] {
+  const { completedTasks, totalTasks } = state.overallProgress
   const branch = state.stagingBranch ?? (state.missionId !== null ? `swarm/${state.missionId}` : 'no branch yet')
-  // v0.1.16: /swarm-mode unlocked is always visible on the title row.
-  const unlocked = governance === 'unlocked' ? ' · UNLOCKED' : ''
+  const mission = state.missionId ?? 'mission'
+  let sub: string
+  if (isReadyView(state)) sub = `Nothing running · mode ${governance}`
+  else if (isPlanView(state)) sub = state.pendingApproval?.status === 'APPROVED' ? `${mission} · approved, starting` : `${mission} · staged, waiting for your approval`
+  else sub = `${mission} · ${branch} · ${completedTasks}/${totalTasks} tasks`
   return [
-    idle
-      ? { key: 'title', text: `cswarm · READY${unlocked}`, tone: unlocked === '' ? 'claude' : 'warning', bold: true }
-      : { key: 'title', text: fitLine(`${state.missionId ?? 'mission'} · ${phaseBadge(state)}${unlocked}`), tone: unlocked === '' ? badgeTone(state) : 'warning', bold: true },
-    idle ? { key: 'branch', text: 'No swarm running. /swarm <goal> starts one.', dim: true } : { key: 'branch', text: fitLine(`${branch} · ${completedTasks}/${totalTasks} tasks (${percent}%)`), dim: true },
-    { key: 'bar', text: `${unicodeBar(percent / 100, PANE_TEXT_WIDTH - 5)} ${String(percent).padStart(3)}%`, ...(idle ? { dim: true } : { tone: state.phase === 'DONE' ? ('success' as const) : ('claude' as const) }) },
-    paneStepperLine(state),
+    { key: 'title', text: fitLine(`Swarm · ${phaseBadge(state)}`), tone: isReadyView(state) || isPlanView(state) ? 'claude' : badgeTone(state), bold: true },
+    { key: 'sub', text: fitLine(sub), dim: true },
+    { key: 'head-gap', text: '' },
   ]
 }
 
-/** What the run needs the person to read before its waves: a blocker, a question, an approval, a scout. */
+/** What the person should read before the waves: a scout, a set-aside plan, a blocker or a question. */
 export function paneNoticeLines(state: SwarmUiState): PaneLine[] {
   const lines: PaneLine[] = []
   if (state.scouting && !isRunActive(state)) lines.push({ key: 'scout', text: fitLine(SCOUT_PANE_LINE), dim: true })
+  const pending = state.pendingApproval
+  if (pending?.status === 'STALE_ON_EDIT') lines.push({ key: 'set-aside', text: fitLine(`Plan ${pending.missionId} was set aside (not approved).`), dim: true })
   const blocked = state.phase === 'BLOCKED' || state.phase === 'ABORTED' || state.phase === 'NEEDS_USER' || state.phase === 'ORPHAN_RECOVERY'
   const why = state.attention ?? state.blocker?.reason ?? null
   if (why !== null && state.phase !== 'MISSION_PROPOSED') {
@@ -1540,20 +1570,61 @@ export function paneNoticeLines(state: SwarmUiState): PaneLine[] {
   }
   if (blocked && state.phase !== 'NEEDS_USER') {
     const where = state.blocker?.partialDiffPath ?? null
-    if (where !== null) lines.push({ key: 'diff', text: fitLine(`Partial diff: ${where}`), dim: true })
-    lines.push({ key: 'hint', text: fitLine('Next: /swarm-reset archives the run (branch + diffs kept).'), dim: true })
-  }
-  const pending = state.pendingApproval
-  if (pending !== null) {
-    const text =
-      pending.status === 'PENDING_APPROVAL'
-        ? `Awaiting /approve of ${pending.missionId} (or reply to modify)`
-        : pending.status === 'APPROVED'
-          ? `${pending.missionId} approved: launching`
-          : 'Proposal is stale after your edit: re-propose first'
-    lines.push({ key: 'approval', text: fitLine(text), tone: pending.status === 'STALE_ON_EDIT' ? 'error' : 'warning' })
+    if (where !== null) lines.push({ key: 'diff', text: fitLine(`Partial diff  ${where}`), dim: true })
+    lines.push({ key: 'hint', text: fitLine('Next: /swarm-reset archives the run (branch and diffs kept).'), dim: true })
   }
   return lines
+}
+
+/** Label column of the Plan Preview: `Files    `, `Checks   `, ... */
+const PLAN_LABEL = 9
+
+/**
+ * Tab 1 while a plan is staged (v0.1.16): the goal in 1-2 lines, then the target files, the
+ * checks, the verify commands and the guards, each a labelled group, folded to fit `budget` rows.
+ */
+export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFINITY): PaneLine[] {
+  const plan = state.planPreview
+  if (plan === null) {
+    const id = state.pendingApproval?.missionId ?? ''
+    return [{ key: 'plan-none', text: fitLine(state.pendingApproval?.status === 'APPROVED' ? `Plan ${id} is approved; the swarm is starting.` : `Plan ${id} is staged. Run /approve to start it.`) }]
+  }
+  // A group shows up to `max` rows; past that, its last row reads `+N more` (a 1-row group keeps
+  // its first item and appends the count), so every label stays on screen.
+  const group = (key: string, label: string, items: readonly string[], max: number, numbered: boolean): PaneLine[] => {
+    if (items.length === 0) return []
+    const over = items.length > max
+    const shown = over ? items.slice(0, Math.max(1, max - 1)) : items
+    const rest = items.length - shown.length
+    const rows = shown.map((item, index) => {
+      const head = `${(index === 0 ? label : '').padEnd(PLAN_LABEL)}${numbered ? `${index + 1}  ` : ''}`
+      const tail = over && max <= 1 ? ` +${rest} more` : ''
+      return { key: `${key}-${index}`, text: `${head}${fitLine(item, PANE_TEXT_WIDTH - head.length - tail.length)}${tail}` }
+    })
+    if (over && max > 1) rows.push({ key: `${key}-more`, text: `${''.padEnd(PLAN_LABEL)}+${rest} more` })
+    return rows
+  }
+  const goal = wrapLine(plan.goal, PANE_TEXT_WIDTH, 2).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true }))
+  const warning: PaneLine[] = plan.verificationDisabled ? [{ key: 'no-verify', text: fitLine('Verification is off for this plan: nothing will be verified.'), tone: 'warning' }] : []
+  // Everything shows when it fits; otherwise groups shrink in this order until the plan fits.
+  const max = { file: 3, check: 5, verify: 4, guard: 3 }
+  const build = (): PaneLine[] => [
+    ...goal,
+    { key: 'plan-gap', text: '' },
+    ...group('file', 'Files', plan.files, max.file, false),
+    ...group('check', 'Checks', plan.checks, max.check, true),
+    ...group('verify', 'Verify', plan.verify, max.verify, false),
+    ...group('guard', 'Guards', plan.guards, max.guard, false).map(line => ({ ...line, dim: true })),
+    ...warning,
+  ]
+  const shrink: Array<keyof typeof max> = ['guard', 'verify', 'guard', 'file', 'check', 'verify', 'check', 'file', 'guard', 'check']
+  let lines = build()
+  for (const key of shrink) {
+    if (lines.length <= budget) break
+    if (max[key] > 1) max[key] -= 1
+    lines = build()
+  }
+  return lines.slice(0, Math.max(1, budget))
 }
 
 const TASK_MARKS: Readonly<Record<TaskProgressRecord['status'], { mark: string; word: string; tone?: PaneTone; dim?: true }>> = {
@@ -1590,20 +1661,20 @@ export function paneAgentCardLines(state: SwarmUiState, agent: SwarmActiveAgent)
 
 /** What the Active slot says while no agent holds it (the supervisor's own 0-token steps). */
 function idleSlotText(state: SwarmUiState): string {
-  if (state.phase === 'STARTING' || state.phase === 'WAVE_ROLLOVER') return '● Opus orchestrator · planning waves & budgets…'
+  if (state.phase === 'STARTING' || state.phase === 'WAVE_ROLLOVER') return '● Opus orchestrator · planning waves and budgets…'
   const wave = currentWaveView(state)
   const phase = wave === undefined ? 'QUEUED' : effectiveWavePhase(state, wave)
-  if (phase === 'VERIFYING') return '○ supervisor · verify gates (0 tokens)'
-  if (phase === 'MERGING' || phase === 'MERGED') return '○ supervisor · merge & proofs (0 tokens)'
-  if (phase === 'REVIEWING' || phase === 'FIXING') return '○ supervisor · preparing the Opus review (0 tokens)'
-  return '○ supervisor · next step (0 tokens)'
+  if (phase === 'VERIFYING') return '○ Supervisor · running verify gates (0 tokens)'
+  if (phase === 'MERGING' || phase === 'MERGED') return '○ Supervisor · merging and proving (0 tokens)'
+  if (phase === 'REVIEWING' || phase === 'FIXING') return '○ Supervisor · preparing the Opus review (0 tokens)'
+  return '○ Supervisor · next step (0 tokens)'
 }
 
 /**
- * Tab 1: the Active slot (fixed height during a run: 2 rows per worker the wave may run, 1..3),
- * then the wave checklist with each wave's tasks. With `maxLines`, windowed to that many rows
- * (live agents, the current wave and live tasks first, then nearby waves and recent tasks) with
- * a `+N more lines` summary row.
+ * Tab 1 during and after a run: the Active slot (fixed height during a run: 2 rows per worker the
+ * wave may run, 1..3), then the Waves list with each open wave's tasks. With `maxLines`, windowed
+ * to that many rows (live agents, the current wave and live tasks first, then nearby waves and
+ * recent tasks) with a `+N more lines` summary row.
  */
 export function paneProgressLines(state: SwarmUiState, maxLines = Number.POSITIVE_INFINITY): PaneLine[] {
   const lines: PaneLine[] = []
@@ -1622,12 +1693,16 @@ export function paneProgressLines(state: SwarmUiState, maxLines = Number.POSITIV
       add(head as PaneLine, 1 + index / 1_000, 'agent')
       add(bar as PaneLine, 3 + index / 1_000, 'detail')
     })
+    // Empty slot rows keep the Active block one height during a run; they fold (silently, before
+    // any live line) only when a big milestone overflows the body.
     for (let slot = agents.length; slot < slots; slot++) {
-      add(slot === agents.length ? { key: `slot-${slot}`, text: fitLine(idleSlotText(state)), dim: true } : { key: `slot-${slot}`, text: '' }, 0, 'head')
-      add({ key: `slot-${slot}-bar`, text: '' }, 0, 'head')
+      if (slot === agents.length) add({ key: `slot-${slot}`, text: fitLine(idleSlotText(state)), dim: true }, 0, 'head')
+      else add({ key: `slot-${slot}`, text: '' }, 8, 'space')
+      add({ key: `slot-${slot}-bar`, text: '' }, 8, 'space')
     }
   }
   if (state.waves.length > 0) {
+    if (lines.length > 0) add({ key: 'waves-gap', text: '' }, 9, 'space')
     add({ key: 'waves', text: 'Waves', bold: true }, 0, 'head')
     for (const wave of state.waves) {
       const tasks = state.tasksByWave[String(wave.waveNumber)] ?? []
@@ -1638,10 +1713,11 @@ export function paneProgressLines(state: SwarmUiState, maxLines = Number.POSITIV
       const tone: PaneTone | undefined = wave.phase === 'MERGED' ? 'success' : wave.phase === 'BLOCKED' ? 'error' : isCurrent ? 'claude' : undefined
       const open = state.expandedWaves.includes(wave.waveNumber)
       const distance = Math.abs(wave.waveNumber - (state.currentWave ?? wave.waveNumber))
+      const word = shown === 'QUEUED' ? 'Queued' : WAVE_WORDS[shown]
       add(
         {
           key: `wave-toggle-${wave.waveNumber}`,
-          text: fitLine(`${mark} Wave ${wave.waveNumber} · ${wavePhaseLabel(shown)} · ${done}/${tasks.length}${open || tasks.length === 0 ? '' : ' ▸'}`),
+          text: fitLine(`${mark} Wave ${wave.waveNumber} · ${word} · ${done}/${tasks.length}${open || tasks.length === 0 ? '' : ' ▸'}`),
           ...(tone === undefined ? { dim: true } : { tone }),
           bold: isCurrent,
           waveToggle: wave.waveNumber,
@@ -1676,19 +1752,30 @@ export function paneProgressLines(state: SwarmUiState, maxLines = Number.POSITIV
 export const PANE_INNER_ROWS = 20
 /** The one geometry every `$.ui.open` of the dashboard asks for (v0.1.16): never 80 columns. */
 export const PANE_OPEN_SIZE = { rows: 22, columns: 72 } as const
-/** The pinned head's rows: the tab row is always row 4 (0-based) and the buttons the last row. */
-export const PANE_HEAD_ROWS = 4
+/** The pinned head's rows: the tab row is always row 3 (0-based) and the buttons the last row. */
+export const PANE_HEAD_ROWS = 3
 export const PANE_TAB_ROW = PANE_HEAD_ROWS
 
-type WindowKind = 'head' | 'agent' | 'wave' | 'task' | 'detail' | 'tier'
+type WindowKind = 'head' | 'agent' | 'wave' | 'task' | 'detail' | 'tier' | 'space'
 type RankedLine = { line: PaneLine; rank: number; kind: WindowKind }
 
 /**
- * Keeps the `maxLines - 1` lowest-rank lines in their original order and appends one `+N more
- * lines` row naming what was folded away. Lines already within `maxLines` come back unchanged.
+ * Keeps the lines that fit `maxLines`: blank breathing rows fold first and silently; past that,
+ * the `maxLines - 1` lowest-rank lines stay in their original order and one `+N more lines` row
+ * names what was folded away. Lines already within `maxLines` come back unchanged.
  */
 export function windowPaneLines(lines: readonly PaneLine[], ranked: readonly RankedLine[], maxLines: number): PaneLine[] {
   if (lines.length <= maxLines) return [...lines]
+  const spaces = ranked.filter(item => item.kind === 'space').map(item => item.line)
+  if (spaces.length > 0) {
+    const fold = new Set(spaces.slice(-Math.min(spaces.length, lines.length - Math.floor(maxLines))))
+    const rest = ranked.filter(item => !fold.has(item.line))
+    return windowPaneLines(
+      rest.map(item => item.line),
+      rest,
+      maxLines,
+    )
+  }
   const keepCount = Math.max(0, Math.floor(maxLines) - 1)
   const order = ranked.map((item, index) => ({ ...item, index })).sort((a, b) => a.rank - b.rank || a.index - b.index)
   const kept = new Set(order.slice(0, keepCount).map(item => item.index))
@@ -1711,8 +1798,13 @@ export function showsAbortButton(state: Pick<SwarmUiState, 'phase'>): boolean {
   return state.phase === 'STARTING' || state.phase === 'RUNNING' || state.phase === 'REVIEWING' || state.phase === 'WAVE_ROLLOVER'
 }
 
+/** A plan awaiting /approve: the only state with [ Approve ] and [ Dismiss ] buttons (v0.1.16). */
+export function showsPlanButtons(state: SwarmUiState): boolean {
+  return state.phase === 'MISSION_PROPOSED' && state.pendingApproval?.status === 'PENDING_APPROVAL'
+}
+
 /**
- * Rows the active tab's body may use so the 4 head rows + tabs + body + footer + buttons fill
+ * Rows the active tab's body may use so the head rows + tabs + body + footer + buttons fill
  * exactly PANE_INNER_ROWS: never fewer than 4.
  */
 export function paneBodyBudget(state: SwarmUiState, rows = PANE_INNER_ROWS): number {
@@ -1721,51 +1813,62 @@ export function paneBodyBudget(state: SwarmUiState, rows = PANE_INNER_ROWS): num
 
 /** The active tab's body, windowed to `budget` rows (not padded). */
 export function paneBodyLines(state: SwarmUiState, budget = paneBodyBudget(state)): PaneLine[] {
-  const idle = state.phase === 'IDLE' || state.phase === 'SCOUTING'
   if (state.activeTab === 'TOKENS') {
     if (state.agentLedger.length === 0) return windowPaneLines(paneIdleLines({ ...state, activeTab: 'TOKENS' }).body, [], budget)
     return paneTokenLines(state, budget)
   }
   const notices = paneNoticeLines(state)
-  if (idle) {
-    const body = [...notices, ...paneIdleLines(state).body]
-    return body.slice(0, budget)
-  }
-  const room = Math.max(1, budget - notices.length)
-  return [...notices.slice(0, Math.max(0, budget - 1)), ...paneProgressLines(state, room)].slice(0, budget)
+  if (isReadyView(state)) return [...notices, ...(notices.length > 0 ? [{ key: 'notice-gap', text: '' }] : []), ...paneIdleLines(state).body].slice(0, budget)
+  if (isPlanView(state)) return panePlanLines(state, budget)
+  // The breathing row under the stepper folds first when the run's lines overflow the body.
+  const roomy = paneProgressLines(state).length + notices.length + 4 <= budget
+  const head = [paneProgressBarLine(state), paneStepperLine(state), ...(roomy ? [{ key: 'run-gap', text: '' }] : [])]
+  // A blocker notice keeps one blank row before the run's own lines when there is room.
+  const tail = roomy && notices.length > 0 ? [{ key: 'notice-gap', text: '' }] : []
+  const top = [...head, ...notices, ...tail].slice(0, Math.max(0, budget - 1))
+  return [...top, ...paneProgressLines(state, Math.max(1, budget - top.length))].slice(0, budget)
 }
 
-/** The anchor tally above the buttons; `review ✓` once a run is DONE. Idle: the quick start. */
+/**
+ * The muted line above the buttons (v0.1.16, plain words): `4/4 checks · 2/2 guards · 2/2
+ * verified` during and after a run, the plan's size while one is staged, the mode while Ready.
+ */
 export function paneFooterLines(state: SwarmUiState): PaneLine[] {
-  if (state.phase === 'IDLE' || state.phase === 'SCOUTING') return [{ key: 'anchors', text: 'Quick start: /swarm <goal>, then /approve', dim: true }]
+  if (isReadyView(state)) return [{ key: 'anchors', text: 'Quick start: describe a change, or /swarm <goal>', dim: true }]
+  if (isPlanView(state)) {
+    const plan = state.planPreview
+    if (state.pendingApproval?.status === 'APPROVED') return [{ key: 'anchors', text: 'Approved · the supervisor is starting', dim: true }]
+    if (plan === null) return [{ key: 'anchors', text: 'Run /approve to start, or reply in chat to adjust', dim: true }]
+    const size = `${pluralize(plan.files.length, 'file')} · ${pluralize(plan.checks.length, 'check')} · ${pluralize(Math.max(1, plan.guards.length), 'guard')} · ${plan.verify.length} verify ${plan.verify.length === 1 ? 'cmd' : 'cmds'}`
+    return [{ key: 'anchors', text: fitLine(size), dim: true }]
+  }
   const { oc, inv, pr } = state.anchorProgress
-  const cycles = Math.max(state.reviewCycle.current, ...state.waves.map(wave => wave.reviewCycles))
-  const review = state.phase === 'DONE' ? `review ✓${cycles > 0 ? ` (${cycles} cyc)` : ''}` : `review ${state.reviewCycle.current}/${state.reviewCycle.max}`
-  const lines: PaneLine[] = [{ key: 'anchors', text: fitLine(`OC ${oc.done}/${oc.total} · INV ${inv.done}/${inv.total} · PR ${pr.done}/${pr.total} · ${review}`), dim: true }]
+  const lines: PaneLine[] = [{ key: 'anchors', text: fitLine(`${oc.done}/${oc.total} checks · ${inv.done}/${inv.total} guards · ${pr.done}/${pr.total} verified`), dim: true }]
   if (state.confirmingAbort) lines.push({ key: 'confirm', text: fitLine('Press Confirm abort within 4 s to stop every agent.'), tone: 'error' })
   return lines
 }
 
-/** The tab row's text as the terminal draws it: `[ ▸ 1: Progress ] [ 2: Tokens · 25.4k ]`. */
+/** The tab row's text as the terminal draws it: `[ ▸ Progress ]  [ Usage · 32.2k ]`. */
 export function paneTabsText(state: SwarmUiState): string {
   const labels = paneTabLabels(state)
-  return fitLine(`[ ${labels.progress} ] [ ${labels.tokens} ]`)
+  return fitLine(`[ ${labels.progress} ]  [ ${labels.tokens} ]`)
 }
 
-/** The button row's text: `[ Hide (Esc) ]`, plus `[ Abort ]` only while a supervisor runs. */
+/** The button row's text: `[ Approve ]  [ Dismiss ]` for a staged plan, `[ Hide (Esc) ]`, `[ Abort ]` while a run is live. */
 export function paneButtonsText(state: SwarmUiState): string {
-  return showsAbortButton(state) ? `[ Hide (Esc) ] [ ${state.confirmingAbort ? 'Confirm abort?' : 'Abort'} ]` : '[ Hide (Esc) ]'
+  const buttons = [...(showsPlanButtons(state) ? ['Approve', 'Dismiss'] : []), 'Hide (Esc)', ...(showsAbortButton(state) ? [state.confirmingAbort ? 'Confirm abort?' : 'Abort'] : [])]
+  return buttons.map(label => `[ ${label} ]`).join('  ')
 }
 
 /**
- * The whole pane, row by row (v0.1.16, FEAT-09/11): exactly `rows` lines (20 in the 72x22 pane).
- * Rows 0-3 are the pinned head, row 4 the tab row (`key: 'tabs'`), then the body padded to its
- * fixed height, the footer, and the button row last (`key: 'buttons'`), in every state. An inline
- * box with fewer rows (the 96x24 UNPLACED_FALLBACK box has 6) keeps, in this order of priority,
- * the buttons, the title, the tab row, the OC/INV/PR footer and a `+N more lines` note, then as
- * many of the other rows as fit, top first; the bar and stepper fold before the tab row does.
+ * The whole pane, row by row (v0.1.16): exactly `rows` lines (20 in the 72x22 pane). Rows 0-2
+ * are the pinned head, row 3 the tab row (`key: 'tabs'`), then the body padded to its fixed
+ * height, the footer, and the button row last (`key: 'buttons'`), in every state. An inline box
+ * with fewer rows (the 96x24 UNPLACED_FALLBACK box has 6) keeps, in this order of priority, the
+ * buttons, the title, the tab row, the footer and a `+N more lines` note, then as many of the
+ * other rows as fit, top first.
  */
-export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'locked'): PaneLine[] {
+export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'auto'): PaneLine[] {
   const head = paneHeaderLines(state, governance)
   const footer = paneFooterLines(state)
   const budget = paneBodyBudget(state)
@@ -1801,91 +1904,60 @@ export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, gove
 }
 
 /** The pane as plain text (specs, the soak and the audit): one string per row, each <= 64 columns. */
-export function paneAsciiFrame(state: SwarmUiState, rows = PANE_INNER_ROWS): string[] {
-  return paneFrameLines(state, rows).map(line => line.text)
+export function paneAsciiFrame(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'auto'): string[] {
+  return paneFrameLines(state, rows, governance).map(line => line.text)
 }
 
-/**
- * Tab 2: the run summary, two-line per-agent cards, and tier subtotals; every line <= 64 cols.
- * With `maxLines`, windowed: totals, live agents and the most recent rows first, detail lines last.
- */
 /** Tab 2's Agent column: wide enough for `rev-w1-repair` and `w1-fix-w1-c1-1` (row stays <= 59 cols). */
 export const AGENT_COLUMN = 15
 
+/**
+ * Tab 2, Usage (v0.1.16): one totals line (`32.2k tokens · 99.9% warm cache · 66.0% net`), its
+ * breakdown, an aligned per-agent table, and a one-line model split (`Opus 21% · Sonnet 55% ·
+ * Haiku 24%`); every line <= 64 cols. With `maxLines`, windowed: totals, live agents and the
+ * newest rows first.
+ */
 export function paneTokenLines(state: SwarmUiState, maxLines = Number.POSITIVE_INFINITY): PaneLine[] {
   const summary = computeRunTokenSummary(state.agentLedger, state.deterministicSteps)
   const pct = (ratio: number) => formatPercent(ratio * 100)
-  const ranks: [number, WindowKind][] = [
-    [0, 'head'],
-    [3, 'detail'],
-  ]
-  const lines: PaneLine[] = [
-    {
-      key: 'sum-1',
-      text: fitLine(`Total ${formatTokensK(summary.grandTotal)} · Warm ${pct(summary.warmReuseRatio)} · Net ${pct(summary.netCacheRatio)} · ${summary.capBreaches} cap hit${summary.capBreaches === 1 ? '' : 's'}`),
-      bold: true,
-      ...(summary.capBreaches > 0 ? { tone: 'warning' as const } : {}),
-    },
-    {
-      key: 'sum-2',
-      text: fitLine(`In ${formatTokensK(summary.freshInput)} · Hit ${formatTokensK(summary.cacheRead)} · Wr ${formatTokensK(summary.cacheWrite)} · Out ${formatTokensK(summary.output)} · 0-tok steps: ${summary.deterministicSteps}`),
-      dim: true,
-    },
-  ]
-  lines.push({ key: 'agents', text: 'Per agent', bold: true })
-  ranks.push([0, 'head'])
-  if (state.agentLedger.length === 0) {
-    lines.push({ key: 'agents-none', text: 'No agent has run yet.', dim: true })
-    ranks.push([0, 'head'])
-  } else {
-    const row = (agent: string, tier: string, turns: string, peak: string, total: string, warm: string) =>
-      `${clip(agent, AGENT_COLUMN).padEnd(AGENT_COLUMN)} ${clip(tier, 7).padEnd(7)} ${clip(turns, 5).padStart(5)} ${clip(peak, 13).padStart(13)} ${clip(total, 8).padStart(8)} ${clip(warm, 6).padStart(6)}`
-    lines.push({ key: 'agents-head', text: row('Agent', 'Tier', 'Trn', 'Peak/Cap', 'Total', 'Warm'), dim: true })
-    ranks.push([1, 'head'])
-    const count = state.agentLedger.length
-    state.agentLedger.forEach((entry, index) => {
-      // Live agents, then the newest rows; every detail line after every row.
-      const recency = (count - index) / 10_000
-      // v0.1.16: every agent row outranks the tier bars (the wake-up repeats the tiers), so Tab 2
-      // folds tier bars and detail lines first, and agents only when they alone overflow the body.
-      ranks.push([entry.lifecycle_status === 'ACTIVE' ? 1.05 + recency : 1.1 + recency, 'agent'], [6 + recency, 'detail'])
-      const warm = warmReuseRatioOf({ freshInput: entry.fresh_input_tokens, cacheRead: entry.cache_read_input_tokens })
-      const id = displayAgentId(entry.agent_run_id, state.agentLedger)
-      lines.push({
+  const ranked: RankedLine[] = []
+  const add = (line: PaneLine, rank: number, kind: WindowKind) => ranked.push({ line, rank, kind })
+  const caps = summary.capBreaches > 0 ? ` · ${summary.capBreaches} cap hit${summary.capBreaches === 1 ? '' : 's'}` : ''
+  add({ key: 'sum-1', text: fitLine(`${formatTokens(summary.grandTotal)} tokens · ${pct(summary.warmReuseRatio)} warm cache · ${pct(summary.netCacheRatio)} net${caps}`), bold: true, ...(summary.capBreaches > 0 ? { tone: 'warning' as const } : {}) }, 0, 'head')
+  add({ key: 'sum-2', text: fitLine(`In ${formatTokensK(summary.freshInput)} · Hit ${formatTokensK(summary.cacheRead)} · Wr ${formatTokensK(summary.cacheWrite)} · Out ${formatTokensK(summary.output)} · ${summary.deterministicSteps} free steps`), dim: true }, 3, 'detail')
+  add({ key: 'agents-gap', text: '' }, 9, 'space')
+  const row = (agent: string, tier: string, turns: string, peak: string, total: string, warm: string) =>
+    `${clip(agent, AGENT_COLUMN).padEnd(AGENT_COLUMN)} ${clip(tier, 7).padEnd(7)} ${clip(turns, 5).padStart(5)} ${clip(peak, 13).padStart(13)} ${clip(total, 8).padStart(8)} ${clip(warm, 6).padStart(6)}`
+  add({ key: 'agents-head', text: row('Agent', 'Model', 'Turns', 'Peak / cap', 'Tokens', 'Warm'), dim: true }, 1, 'head')
+  const count = state.agentLedger.length
+  state.agentLedger.forEach((entry, index) => {
+    // Live agents, then the newest rows.
+    const recency = (count - index) / 10_000
+    const warm = warmReuseRatioOf({ freshInput: entry.fresh_input_tokens, cacheRead: entry.cache_read_input_tokens })
+    add(
+      {
         key: `ledger-${entry.agent_run_id}`,
-        text: row(id, TIER_NAMES[entry.tier], turnsOfEntry(entry), peakOfEntry(entry), formatTokensK(entry.total_tokens), formatPercent(warm * 100)),
+        text: row(displayAgentId(entry.agent_run_id, state.agentLedger), entry.tier === 'scout' ? 'Haiku' : TIER_NAMES[entry.tier], turnsOfEntry(entry), peakOfEntry(entry), formatTokensK(entry.total_tokens), formatPercent(warm * 100)),
         ...(entry.cap_status === 'OK' ? {} : { tone: entry.cap_status === 'HARD_CAPPED' ? ('error' as const) : ('warning' as const) }),
-      })
-      const subject = entry.task_id !== undefined ? `${entry.task_id} ${cleanAgentTitle(entry.task_title)}` : cleanAgentTitle(entry.task_title)
-      lines.push({
-        key: `ledger-${entry.agent_run_id}-detail`,
-        text: fitLine(`  in ${formatTokensK(entry.fresh_input_tokens)} · hit ${formatTokensK(entry.cache_read_input_tokens)} · wr ${formatTokensK(entry.cache_creation_input_tokens)} · out ${formatTokensK(entry.output_tokens)} · ${subject}`),
-        dim: true,
-      })
-    })
-  }
-  lines.push({ key: 'tiers', text: 'Tiers', bold: true })
-  ranks.push([1.6, 'head'])
-  const tiers: [string, TierSubtotal][] = [
-    ['Opus', summary.byTier.opus],
-    ['Sonnet', summary.byTier.sonnet],
-    ['Haiku', summary.byTier.haiku],
-  ]
-  for (const [name, tier] of tiers) {
-    lines.push({
-      key: `tier-${name}`,
-      text: fitLine(`${name.padEnd(7)}${unicodeBar(tier.sharePercent / 100, 20)} ${formatPercent(tier.sharePercent).padStart(6)} · ${tier.agents} agent${tier.agents === 1 ? '' : 's'} · ${formatTokensK(tier.total)}`),
-      ...(tier.agents === 0 ? { dim: true } : { tone: 'claude' as const }),
-    })
-    ranks.push([tier.agents === 0 ? 5 : 1.6, 'tier'])
-  }
-  const sources = { RECONCILED_MODEL_USAGE: 0, LIVE_STREAM_ESTIMATE: 0, PARTIAL_ON_ABORT: 0 }
-  for (const entry of state.agentLedger) sources[entry.accounting_source] += 1
-  lines.push({ key: 'accounting', text: fitLine(`${sources.RECONCILED_MODEL_USAGE} reconciled · ${sources.LIVE_STREAM_ESTIMATE} live · ${sources.PARTIAL_ON_ABORT} partial on abort`), dim: true })
-  ranks.push([4, 'detail'])
+      },
+      entry.lifecycle_status === 'ACTIVE' ? 1.05 + recency : 1.1 + recency,
+      'agent',
+    )
+  })
+  add({ key: 'split-gap', text: '' }, 9, 'space')
+  const split = (
+    [
+      ['Opus', summary.byTier.opus],
+      ['Sonnet', summary.byTier.sonnet],
+      ['Haiku', summary.byTier.haiku],
+    ] as [string, TierSubtotal][]
+  )
+    .filter(([, tier]) => tier.agents > 0)
+    .map(([name, tier]) => `${name} ${Math.round(tier.sharePercent)}%`)
+  add({ key: 'split', text: fitLine(split.length > 0 ? split.join(' · ') : 'Scout only (no swarm models yet)'), tone: 'claude' }, 1.6, 'tier')
   return windowPaneLines(
-    lines,
-    lines.map((line, index) => ({ line, rank: (ranks[index] as [number, WindowKind])[0], kind: (ranks[index] as [number, WindowKind])[1] })),
+    ranked.map(item => item.line),
+    ranked,
     maxLines,
   )
 }
@@ -1901,7 +1973,7 @@ export function shouldWakeMainChat(event: Pick<SwarmEvent, 'type'>): boolean {
 // Texts the Mod shell shows or hands Main Chat (all deterministic, no model)
 
 /** The status line while the read-only scout runs. */
-export const SCOUTING_STATUS = 'scouting repo (Haiku 5.5 · <=40k cap)'
+export const SCOUTING_STATUS = 'Scout · scanning repo'
 
 export type ProposalFacts = {
   mission_hash: string
@@ -1954,15 +2026,62 @@ export function formatMissionBrief(mission: MissionPacket, facts: ProposalFacts,
   return lines.join('\n')
 }
 
+/**
+ * What propose_mission answers (v0.1.16): two plain lines, no Markdown, no hashes. The pane shows
+ * the full Plan Preview; the mission hash reaches Main Chat in the routing hint once approved.
+ *   Staged plan "csv-export" (2 files, 2 checks, 1 verify cmd).
+ *   Review in the Swarm panel — run /approve to start, or reply to adjust.
+ * A plan with verification off says so between the two; a `/swarm` fast track says what to call.
+ */
+export function formatProposalStaged(preview: Pick<SwarmPlanPreview, 'missionId' | 'files' | 'checks' | 'verify' | 'verificationDisabled'>, fastTrack: { missionHash: string } | null = null): string {
+  const n = preview.verify.length
+  const lines = [`Staged plan "${preview.missionId}" (${pluralize(preview.files.length, 'file')}, ${pluralize(preview.checks.length, 'check')}, ${n} verify ${n === 1 ? 'cmd' : 'cmds'}).`]
+  if (preview.verificationDisabled) lines.push(VERIFICATION_DISABLED_BRIEF_LINE)
+  lines.push(
+    fastTrack === null
+      ? 'Review in the Swarm panel — run /approve to start, or reply to adjust.'
+      : `Fast track (/swarm): approved as staged. Call mcp__cswarm-mod__dispatch_swarm with mission_hash ${fastTrack.missionHash} now.`,
+  )
+  return lines.join('\n')
+}
+
+/** The Plan Preview of a locked MissionPacket (checks, guards and verify commands in order). */
+export function planPreviewOf(mission: MissionPacket): SwarmPlanPreview {
+  const anchor = mission.outcome_anchor
+  return {
+    missionId: mission.mission_id,
+    goal: mission.goal,
+    files: [...mission.scope],
+    checks: anchor.must_be_true.map(item => item.assertion),
+    guards: anchor.must_not_break.map(item => item.invariant),
+    verify: anchor.proof_contract.map(item => (item.cmd.trim() === '' ? `(manual) ${item.expected}` : item.cmd)),
+    verificationDisabled: mission.verification_mode === 'disabled',
+  }
+}
+
+/**
+ * What scout_repo answers Main Chat (v0.1.16): plain text, no JSON braces. The direct answer in
+ * one paragraph, then `Files: a.ts, b.ts`, and the patterns and open points when the scout found any.
+ */
+export function formatScoutAnswer(report: { answer: string; relevant_files: readonly string[]; existing_patterns?: readonly string[]; unknowns?: readonly string[] }): string {
+  const flat = (text: string) => text.replace(/\s+/g, ' ').trim()
+  const lines = [flat(report.answer), `Files: ${report.relevant_files.length > 0 ? report.relevant_files.join(', ') : 'none found'}`]
+  const patterns = (report.existing_patterns ?? []).map(flat).filter(item => item !== '')
+  const unknowns = (report.unknowns ?? []).map(flat).filter(item => item !== '')
+  if (patterns.length > 0) lines.push(`Patterns: ${patterns.join('; ')}`)
+  if (unknowns.length > 0) lines.push(`Unknown: ${unknowns.join('; ')}`)
+  return lines.join('\n')
+}
+
 /** `/swarm-status` as text (headless, an unplaced pane, idle or an orphaned run): no model call. */
 export function formatProgressSnapshot(state: SwarmUiState): string {
-  if (state.phase === 'IDLE' && state.pendingApproval === null) return 'idle: no swarm is running. `/swarm <goal>` starts one.'
+  if (state.phase === 'IDLE' && state.pendingApproval === null) return 'Swarm is ready: nothing running. Describe a change, or /swarm <goal> to start one.'
   const { completedTasks, totalTasks, percent } = state.overallProgress
   const { oc, inv, pr } = state.anchorProgress
   const lines = [
-    `## cswarm · ${state.missionId ?? 'no mission'} · ${state.phase}`,
+    `Swarm · ${phaseBadge(state)} · ${state.missionId ?? 'no mission'}`,
     `Progress ${percent}% (${completedTasks}/${totalTasks} tasks)${state.currentWave > 0 ? ` · wave ${state.currentWave}/${Math.max(state.totalWaves, state.currentWave)}` : ''}${state.stagingBranch === null ? '' : ` · branch ${state.stagingBranch}`}`,
-    `Anchors: OC ${oc.done}/${oc.total} · INV ${inv.done}/${inv.total} · PR ${pr.done}/${pr.total} · review ${state.reviewCycle.current}/${state.reviewCycle.max}`,
+    `${oc.done}/${oc.total} checks · ${inv.done}/${inv.total} guards · ${pr.done}/${pr.total} verified · review ${state.reviewCycle.current}/${state.reviewCycle.max}`,
   ]
   if (state.pendingApproval !== null) lines.push(`Proposal ${state.pendingApproval.missionId}: ${state.pendingApproval.status}`)
   if (state.attention !== null) lines.push(`Attention: ${state.attention}`)
@@ -2071,34 +2190,24 @@ export function formatProofsLine(summary: ProofSummaryFacts): string {
 }
 
 /**
- * The staging branch's git state in one line of at most 97 columns (v0.1.16, FEAT-12), so Main
- * Chat never guesses whether work was merged: `Staging: swarm/x has 1 commit ahead of main (T-01
- * committed; base branch untouched).` A long branch name falls back to `main untouched`, then to
- * fewer task ids, then to a count. Undefined facts (a supervisor that died first) say so.
+ * The staging branch's git state in one line of at most 97 columns (v0.1.16), so Main Chat never
+ * guesses whether work was merged: `Branch: swarm/x (1 commit ahead of main; main untouched)`.
+ * Undefined facts (a supervisor that died first) say so.
  */
 export function formatStagingLine(staging: StagingFacts | undefined, branch?: string): string {
-  if (staging === undefined) return clip(`Staging: not reported (the supervisor stopped first); check git log ${branch ?? 'swarm/<mission>'}.`, WAKE_PROMPT_MAX_COLUMNS)
-  if (staging.head_commit === null) return clip(`Staging: ${staging.branch} does not exist (nothing merged).`, WAKE_PROMPT_MAX_COLUMNS)
-  const head = `Staging: ${staging.branch} has ${pluralize(staging.commits_ahead, 'commit')} ahead of ${staging.base_branch}`
-  const bases = staging.base_untouched ? ['base branch untouched', `${staging.base_branch} untouched`] : [`${staging.base_branch} moved since launch`, `${staging.base_branch} moved`]
-  if (staging.commits_ahead === 0) {
-    const tail = staging.base_untouched ? '' : `; ${bases[1]}`
-    return clip(`${head} (nothing merged${tail}).`, WAKE_PROMPT_MAX_COLUMNS)
-  }
-  const ids = staging.staged
-  const named: string[] = []
-  for (let n = ids.length; n >= 1; n--) named.push(`${ids.slice(0, n).join(', ')}${n < ids.length ? `, +${ids.length - n} more` : ''} committed`)
-  named.push(ids.length === 0 ? 'committed' : `${pluralize(ids.length, 'task')} committed`)
-  for (const what of [named[0] as string]) for (const base of bases) if (`${head} (${what}; ${base}).`.length <= WAKE_PROMPT_MAX_COLUMNS) return `${head} (${what}; ${base}).`
-  for (const what of named) if (`${head} (${what}; ${bases[1]}).`.length <= WAKE_PROMPT_MAX_COLUMNS) return `${head} (${what}; ${bases[1]}).`
-  return clip(`${head} (${bases[1]}).`, WAKE_PROMPT_MAX_COLUMNS)
+  if (staging === undefined) return clip(`Branch: ${branch ?? 'swarm/<mission>'} (not reported: the supervisor stopped first; check git log)`, WAKE_PROMPT_MAX_COLUMNS)
+  if (staging.head_commit === null) return clip(`Branch: ${staging.branch} does not exist (nothing merged)`, WAKE_PROMPT_MAX_COLUMNS)
+  const base = staging.base_untouched ? `${staging.base_branch} untouched` : `${staging.base_branch} moved since launch`
+  const ahead = staging.commits_ahead === 0 ? 'nothing merged' : `${pluralize(staging.commits_ahead, 'commit')} ahead of ${staging.base_branch}`
+  return clip(`Branch: ${staging.branch} (${ahead}; ${base})`, WAKE_PROMPT_MAX_COLUMNS)
 }
 
 /** The Outcome matrix rows of a DONE summary (`- OC-1: PASS - ...`), without its heading or the ledger after it. */
 function matrixRowsOf(summary: string): string[] {
   const at = summary.indexOf('## Outcome matrix')
   if (at === -1) return []
-  const body = summary.slice(at + '## Outcome matrix'.length).split('\n## cswarm token ledger')[0] ?? ''
+  // The run summary ends with the token ledger (`Token usage · ...`; `## cswarm token ledger` before v0.1.16).
+  const body = summary.slice(at + '## Outcome matrix'.length).split(/\n(?:## cswarm token ledger|Token usage · )/)[0] ?? ''
   return body.split('\n').filter(line => line.trim() !== '')
 }
 
@@ -2114,25 +2223,25 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
   const { oc, inv, pr } = state.anchorProgress
   const branch = state.stagingBranch ?? `swarm/${mission}`
   const staging = event.type === 'SUPERVISOR_UNEXPECTED_EXIT' ? undefined : event.staging
-  const anchors = `Anchors: OC ${oc.done}/${oc.total} · INV ${inv.done}/${inv.total} · PR ${pr.done}/${pr.total} proven`
+  const anchors = `${oc.done}/${oc.total} checks · ${inv.done}/${inv.total} guards · ${pr.done}/${pr.total} verified`
   const lines = [wakeMarker(nonce)]
   switch (event.type) {
     case 'DONE': {
       const waves = Math.max(state.totalWaves, state.waves.length)
       const facts = [`${event.outcomes_proven}/${event.outcomes_total} outcomes proven`, ...(waves > 0 ? [pluralize(waves, 'wave')] : []), pluralize(event.commits.length, 'commit')]
-      lines.push(`cswarm supervisor: mission ${mission} is DONE (${facts.join(', ')}).`, formatStagingLine(staging, event.staging_branch))
+      lines.push(`Swarm finished ${mission}: ${facts.join(', ')}.`, formatStagingLine(staging, event.staging_branch))
       const rows = matrixRowsOf(event.summary)
-      if (rows.length > 0) lines.push('', '## Outcome & Proof Audit Matrix', ...rows)
+      if (rows.length > 0) lines.push('', 'Outcomes and proofs:', ...rows)
       break
     }
     case 'NEEDS_USER':
-      lines.push(`cswarm supervisor: mission ${mission} NEEDS the user.`, formatStagingLine(staging, branch), '', `Question: ${event.question}`, '', anchors)
+      lines.push(`Swarm paused ${mission}: it needs your answer.`, formatStagingLine(staging, branch), '', `Question: ${event.question}`, '', anchors)
       break
     case 'BLOCKED':
     case 'SUPERVISOR_UNEXPECTED_EXIT': {
       const blocker = state.blocker
       const aborted = event.type === 'BLOCKED' && (event.board_status === 'ABORTED' || event.code === 'ABORTED')
-      lines.push(`cswarm supervisor: mission ${mission} is ${aborted ? 'ABORTED' : 'BLOCKED'}.`, formatStagingLine(staging, branch), '', `Reason: ${event.reason}`)
+      lines.push(`Swarm ${aborted ? 'aborted' : 'stopped'} ${mission}: ${aborted ? 'aborted' : 'blocked'}.`, formatStagingLine(staging, branch), '', `Reason: ${event.reason}`)
       if (blocker !== null) {
         lines.push(`Code: ${blocker.code}${blocker.boardStatus === null ? '' : ` · board ${blocker.boardStatus}`}`)
         if (blocker.taskId !== null) lines.push(`Task: ${blocker.taskId}`)
@@ -2152,24 +2261,51 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
 /** Well under 90 tokens: the turn's routing hint for Main Chat, by what the Mod knows now. */
 export const ROUTING_HINT_MAX_TOKENS = 90
 
-export function formatRoutingHint(state: SwarmUiState, governance: GovernanceMode = 'locked'): string {
+/**
+ * The per-turn hint (v0.1.16). It never names a skill (Main Chat would load it with a visible
+ * Skill call every turn), and a set-aside plan never asks for a re-proposal: a casual reply, a
+ * model switch or an unrelated question is answered on its own.
+ */
+export function formatRoutingHint(state: SwarmUiState, governance: GovernanceMode = 'auto'): string {
   const pending = state.pendingApproval
   let hint: string
-  if (governance === 'unlocked' && pending === null && !isRunActive(state)) {
-    hint = 'cswarm: the user ran /swarm-mode unlocked: host tools (Bash, Read, Edit) are open for delivery steps they ask for. /approve or /swarm re-locks.'
-  } else if (pending?.status === 'APPROVED') {
-    hint = `cswarm: the user approved mission ${pending.missionId}. Call mcp__cswarm-mod__dispatch_swarm with mission_hash "${pending.missionHash}" now.`
-  } else if (pending?.status === 'STALE_ON_EDIT') {
-    hint = `cswarm: proposal ${pending.missionId} is stale after the user's edit. Apply the edit, then call propose_mission again; never dispatch it.`
-  } else if (pending?.status === 'PENDING_APPROVAL') {
-    hint = `cswarm: proposal ${pending.missionId} awaits /approve. Answer questions; do not dispatch.`
+  if (pending?.status === 'APPROVED') {
+    hint = `cswarm: the user approved plan ${pending.missionId}. Call mcp__cswarm-mod__dispatch_swarm with mission_hash "${pending.missionHash}" now.`
   } else if (isRunActive(state)) {
-    hint = `cswarm: swarm ${state.missionId ?? ''} is running; do not propose or dispatch. /swarm-status shows progress.`
+    hint = `cswarm: swarm ${state.missionId ?? ''} runs in the background; Main Chat edits and shell wait for it. Answer questions; /swarm-status shows progress.`
+  } else if (pending?.status === 'PENDING_APPROVAL') {
+    hint = `cswarm: plan ${pending.missionId} is staged for /approve; do not dispatch it.`
+  } else if (pending?.status === 'STALE_ON_EDIT') {
+    hint = `cswarm: plan ${pending.missionId} was set aside (not approved). Answer this message on its own; propose again only if the user asks to change or run code.`
+  } else if (governance === 'strict') {
+    hint = 'cswarm (strict): no host reads or edits. Repo facts: scout_repo; GitHub: gh_read; code changes: propose_mission, then wait for /approve.'
+  } else if (governance === 'off') {
+    hint = 'cswarm (off): work natively; call propose_mission only after the user types /swarm.'
   } else {
-    hint = 'cswarm: triage with the intent-triage skill. Repo facts: scout_repo; GitHub: gh_read. Changes: propose_mission, wait for approval, then dispatch_swarm.'
+    hint = 'cswarm (auto): answer chat, questions and 1-file tweaks natively; propose_mission only for 2+ file changes or an explicit swarm request.'
   }
   return estimateTokens(hint) < ROUTING_HINT_MAX_TOKENS ? hint : hint.slice(0, ROUTING_HINT_MAX_TOKENS * 3)
 }
+
+/** The name of the context block the Mod adds once per conversation (prompt.context). */
+export const ROUTING_POLICY_BLOCK = 'cswarmRouting'
+
+/**
+ * How Main Chat routes in a cswarm session (v0.1.16), added once per conversation through the
+ * `prompt.context` hook, so no Skill call is needed (or shown) on any turn. intent-triage's
+ * SKILL.md documents the same rules for people.
+ */
+export const ROUTING_POLICY = [
+  'cswarm-mod routes this chat. /swarm-mode is auto unless the user changes it.',
+  '- Answer natively, with no swarm: greetings, model or meta tests ("testing sonnet"), concept and codebase questions, ticket or PR listings, reading code. Use Read/Grep, gh_read or scout_repo as needed.',
+  '- "Show the TUI", "open swarm status" or "show the panel": call mcp__cswarm-mod__open_swarm_panel. Do not stage a plan for it.',
+  '- Stay native for one-file lookups and small one-file edits (under ~30 changed lines: a typo, doc, config or small helper), unless the user asks for /swarm.',
+  '- Stage a plan with mcp__cswarm-mod__propose_mission only for changes across 2+ files, cross-module features or refactors, bugfixes with real regression risk, parallel ticket batches, or when the user says /swarm or "use swarm". Then stop: the user approves with /approve.',
+  '- A reply to a staged plan that is not an approval sets the plan aside. Answer the reply itself; call propose_mission again only if the user asks to change or run the code.',
+  '- While a swarm runs, Edit, Write, Bash and Agent wait in Main Chat: answer questions and point to /swarm-status.',
+  '- Strict mode: no host reads or edits; use scout_repo for local facts and gh_read for GitHub. Off mode: propose only after the user types /swarm.',
+  '- A [cswarm wake-up] report: summarize the outcomes, the branch and any blocker in plain words; dispatch again only after a new approval.',
+].join('\n')
 
 /**
  * The one line /approve logs when the plan is ready, with no newline in it:

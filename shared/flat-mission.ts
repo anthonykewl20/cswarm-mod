@@ -1,0 +1,109 @@
+// Pure TypeScript: no Node built-ins, no npm imports. Runs in the Mod engine and in Node.
+// v0.1.16 native UX: propose_mission takes a short flat plan ({ id, goal, files, checks, verify,
+// guards? }) instead of the nested MissionPacket, so Claude Code's transcript shows a few short
+// fields, not a 25-line JSON wall. The supervisor still validates and locks a full MissionPacket:
+// this module only builds one. The legacy `{ mission: MissionPacket }` input is passed through.
+
+import type { MissionPacket } from './schemas'
+
+export const FLAT_ID_MAX = 36
+export const FLAT_GOAL_MAX = 140
+export const FLAT_CHECK_MAX = 100
+export const FLAT_CHECKS = { min: 1, max: 5 } as const
+export const FLAT_VERIFY = { min: 1, max: 4 } as const
+export const FLAT_GUARDS = { min: 0, max: 3 } as const
+
+/** The guard every flat plan gets when it names none: the swarm stays in its files and breaks nothing. */
+export const DEFAULT_GUARD = 'Behavior outside the listed files is unchanged; existing tests keep passing'
+/** The one non-goal a flat plan carries: the scope is the file list. */
+export const DEFAULT_NON_GOAL = 'Changes outside the listed files'
+
+export type FlatMission = {
+  id: string
+  goal: string
+  files: string[]
+  checks: string[]
+  verify: string[]
+  guards?: string[]
+  /** Only when the goal came from `/swarm` in this same turn. */
+  fast_track?: boolean
+  /** Only when the user's own words say "no verification". */
+  no_verification?: boolean
+}
+
+const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim()
+
+/** True when a tool input is the flat plan (an `id`, no legacy `mission` / `mission_id`). */
+export function isFlatMissionInput(input: unknown): boolean {
+  return isRecord(input) && input.mission === undefined && input.mission_id === undefined && (input.id !== undefined || input.files !== undefined || input.checks !== undefined)
+}
+
+function stringList(input: Record<string, unknown>, field: string, bounds: { min: number; max: number }, maxChars: number | null, errors: string[]): string[] {
+  const value = input[field]
+  if (value === undefined && bounds.min === 0) return []
+  if (!Array.isArray(value)) {
+    errors.push(`${field}: give a list of ${bounds.min}-${bounds.max} strings`)
+    return []
+  }
+  const items = value.map(item => (typeof item === 'string' ? oneLine(item) : ''))
+  if (items.length < bounds.min || items.length > bounds.max) errors.push(`${field}: ${items.length} given, need ${bounds.min}-${bounds.max}`)
+  items.forEach((item, index) => {
+    if (item === '') errors.push(`${field}[${index}]: empty`)
+    else if (maxChars !== null && item.length > maxChars) errors.push(`${field}[${index}]: ${item.length} chars, keep it under ${maxChars + 1}`)
+  })
+  return items
+}
+
+/** Which proof type a verify command is: a build/typecheck, else an automated test. */
+function proofType(cmd: string): 'automated_test' | 'build' {
+  return /^(?:npm run (?:build|typecheck|lint)|tsc\b|cargo build|go build|make(?: build)?$)/.test(cmd) ? 'build' : 'automated_test'
+}
+
+/**
+ * The flat plan as a full MissionPacket (checks -> OC-1..N, guards -> INV-1..N or the default
+ * scope guard, verify -> PR-1..N), or the problems with it, one short line each.
+ */
+export function flatMissionToPacket(input: unknown): { ok: true; mission: MissionPacket } | { ok: false; errors: string[] } {
+  if (!isRecord(input)) return { ok: false, errors: ['give { id, goal, files, checks, verify, guards? }'] }
+  const errors: string[] = []
+  const id = typeof input.id === 'string' ? input.id.trim() : ''
+  if (!SLUG.test(id)) errors.push('id: a short kebab-case slug, e.g. "auth-token-refresh"')
+  else if (id.length > FLAT_ID_MAX) errors.push(`id: ${id.length} chars, keep it under ${FLAT_ID_MAX + 1}`)
+  const goal = typeof input.goal === 'string' ? oneLine(input.goal) : ''
+  if (goal === '') errors.push('goal: one plain sentence')
+  else if (goal.length > FLAT_GOAL_MAX) errors.push(`goal: ${goal.length} chars, keep it under ${FLAT_GOAL_MAX + 1}`)
+  const files = stringList(input, 'files', { min: 1, max: 200 }, null, errors)
+  const checks = stringList(input, 'checks', FLAT_CHECKS, FLAT_CHECK_MAX, errors)
+  const verify = stringList(input, 'verify', FLAT_VERIFY, null, errors)
+  const guards = stringList(input, 'guards', FLAT_GUARDS, FLAT_CHECK_MAX, errors)
+  if (errors.length > 0) return { ok: false, errors }
+  const summary = goal.length >= 15 ? goal : `${goal} (all checks pass)`
+  const mission: MissionPacket = {
+    mission_id: id,
+    goal,
+    scope: files,
+    non_goals: [DEFAULT_NON_GOAL],
+    // The supervisor accepts verification off only when the brief says "no verification".
+    constraints: input.no_verification === true ? ['no verification'] : [],
+    acceptance: checks,
+    open_questions: [],
+    outcome_anchor: {
+      final_outcome_summary: summary,
+      must_be_true: checks.map((assertion, index) => ({ id: `OC-${index + 1}`, assertion })),
+      must_not_break: (guards.length > 0 ? guards : [DEFAULT_GUARD]).map((invariant, index) => ({ id: `INV-${index + 1}`, invariant })),
+      proof_contract: verify.map((cmd, index) => ({ id: `PR-${index + 1}`, type: proofType(cmd), cmd, expected: `${cmd} exits 0` })),
+    } as MissionPacket['outcome_anchor'],
+    ...(input.fast_track === true ? { fast_track_slash_swarm: true } : {}),
+    ...(input.no_verification === true ? { verification_mode: 'disabled' as const } : {}),
+  }
+  return { ok: true, mission }
+}
+
+/** The legacy wrapper `{ mission: {...} }` unwrapped, and a flat plan built; anything else as given. */
+export function missionInputOf(input: unknown): { ok: true; mission: unknown } | { ok: false; errors: string[] } {
+  if (isRecord(input) && input.mission !== undefined) return { ok: true, mission: input.mission }
+  if (isFlatMissionInput(input)) return flatMissionToPacket(input)
+  return { ok: true, mission: input }
+}

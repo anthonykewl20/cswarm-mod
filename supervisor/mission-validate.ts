@@ -5,6 +5,7 @@ import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import { missionInputOf } from '../shared/flat-mission'
 import { anchorHashPreimage, briefSaysNoVerification, validateMissionForProposal, validateOutcomeAnchor } from '../shared/schemas'
 import type { MissionPacket } from '../shared/schemas'
 import { resolveBaseBranch } from './board-store'
@@ -97,7 +98,12 @@ const isPlainRecord = (value: unknown): value is Record<string, unknown> => type
  *
  * Returns a new object (the input is not mutated); a non-object is returned unchanged.
  */
-export function normalizeMissionInput(repo: string, raw: unknown): unknown {
+export function normalizeMissionInput(repo: string, given: unknown): unknown {
+  // v0.1.16: the Mod's flat plan ({ id, goal, files, checks, verify, guards? }) becomes a full
+  // MissionPacket, and a legacy `{ mission: {...} }` wrapper is unwrapped; a flat plan with problems
+  // is left as given, so the strict gate below reports them.
+  const input = missionInputOf(given)
+  const raw = input.ok ? input.mission : given
   if (!isPlainRecord(raw)) return raw
   const mission: Record<string, unknown> = { ...raw }
 

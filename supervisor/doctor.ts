@@ -283,19 +283,19 @@ function wrapAt(lead: string, text: string, width: number, indent: string): stri
 }
 
 /**
- * The Mod's reply (FEAT-38). PASS is one line: `Doctor PASS · 12/12 pass · 11 ms`. WARN and FAIL
- * add the issue count, then every problem of every non-passing check on its own line (FAILs first,
- * `✗`; then WARNs, `⚠`), wrapped so no line passes DOCTOR_LINE_MAX columns with the host prefix.
+ * The Mod's reply (FEAT-38; v0.1.16 native copy). PASS is one line: `Swarm doctor passed (12/12
+ * checks, 11 ms)`. WARN and FAIL: `Swarm doctor found 2 issues (10/12 passed, 12 ms)`, then every
+ * problem of every non-passing check on its own indented line (FAILs first, `✗`; then WARNs, `⚠`),
+ * wrapped so no line passes DOCTOR_LINE_MAX columns with the host prefix.
  */
 export function formatDoctorLine(report: DoctorReport): string {
   const bad = report.checks.filter(check => check.status !== 'PASS')
-  const counts = `${report.checks.length - bad.length}/${report.checks.length} pass`
-  const head = `Doctor ${report.status} · ${counts} · ${report.elapsed_ms} ms`
-  if (bad.length === 0) return head
+  const total = report.checks.length
+  if (bad.length === 0) return `Swarm doctor passed (${total}/${total} checks, ${report.elapsed_ms} ms)`
   const ordered = [...bad.filter(check => check.status === 'FAIL'), ...bad.filter(check => check.status !== 'FAIL')]
   const items = ordered.flatMap(check => [check.detail, ...(check.issues ?? [])].map(detail => ({ mark: check.status === 'FAIL' ? '✗' : '⚠', text: `${check.id}: ${detail}` })))
-  const first = `${head} · ${items.length} issue${items.length === 1 ? '' : 's'}`
-  const lines = [HOST_PREFIX.length + first.length <= DOCTOR_LINE_MAX ? first : head]
+  const first = `Swarm doctor found ${items.length} issue${items.length === 1 ? '' : 's'} (${total - bad.length}/${total} passed, ${report.elapsed_ms} ms)`
+  const lines = [HOST_PREFIX.length + first.length <= DOCTOR_LINE_MAX ? first : `Swarm doctor found ${items.length} issue${items.length === 1 ? '' : 's'}`]
   for (const item of items) lines.push(...wrapAt(`  ${item.mark} `, item.text, DOCTOR_LINE_MAX, '    '))
   return lines.join('\n')
 }

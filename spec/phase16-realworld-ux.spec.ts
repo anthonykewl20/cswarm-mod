@@ -188,17 +188,19 @@ describe('scout_repo: 8 turns, a soft tool freeze, a partial report, and git_inf
 // 4. /swarm-mode in the status line, pane and routing hint; 5. the skill and static gates
 
 describe('/swarm-mode indicator, skill text and static gates', () => {
-  it('UNLOCKED shows in the status line (idle too), the pane title and the routing hint; locked shows nothing new', () => {
+  it('no mode parks a status line; the pane names the mode on its sub line; the routing hint follows the mode', () => {
+    // v0.1.16 native UX: modes are auto (default), strict (alias locked) and off (aliases unlocked, direct).
     const idle = initialUiState(true)
     expect(formatStatusLine(idle)).toBeUndefined()
-    expect(formatStatusLine(idle, 'locked')).toBeUndefined()
-    expect(formatStatusLine(idle, 'unlocked')).toBe('cswarm UNLOCKED · host tools on · /swarm-mode locked')
     const done = { ...idle, phase: 'DONE' as const, missionId: 'm26' }
-    expect(formatStatusLine(done, 'unlocked')).toMatch(/^UNLOCKED · done · /)
-    expect(paneFrameLines(idle, 22, 'unlocked')[0]?.text).toBe('cswarm · READY · UNLOCKED')
-    expect(paneFrameLines(idle, 22)[0]?.text).toBe('cswarm · READY')
-    expect(formatRoutingHint(idle, 'unlocked')).toContain('/swarm-mode unlocked')
-    expect(formatRoutingHint(idle)).toContain('gh_read')
+    expect(formatStatusLine(done)).toBeUndefined()
+    expect(paneFrameLines(idle, 22)[0]?.text).toBe('Swarm · Ready')
+    expect(paneFrameLines(idle, 22)[1]?.text).toBe('Nothing running · mode auto')
+    expect(paneFrameLines(idle, 22, 'off')[1]?.text).toBe('Nothing running · mode off')
+    expect(paneFrameLines(idle, 22, 'strict')[1]?.text).toBe('Nothing running · mode strict')
+    expect(formatRoutingHint(idle, 'off')).toContain('/swarm')
+    expect(formatRoutingHint(idle, 'strict')).toContain('gh_read')
+    expect(formatRoutingHint(idle)).not.toMatch(/Skill\(|intent-triage/)
   })
 
   it('every slash command, /swarm-mode included, is Skill-blocked: 8 commands', () => {
@@ -208,7 +210,7 @@ describe('/swarm-mode indicator, skill text and static gates', () => {
     for (const name of ['GH_LOCKDOWN_MESSAGE', 'HOST_LOCKDOWN_MESSAGE', 'LOCKDOWN_MESSAGE']) {
       const text = new RegExp(`export const ${name} = '([^']*)'`).exec(register)?.[1] ?? ''
       expect(text.length, name).toBeGreaterThan(0)
-      expect(text.length, name).toBeLessThanOrEqual(95)
+      expect(text.length, name).toBeLessThanOrEqual(90)
     }
   })
 
@@ -216,6 +218,6 @@ describe('/swarm-mode indicator, skill text and static gates', () => {
     const skill = read('skills/intent-triage/SKILL.md')
     expect(skill.replace(/\n$/, '').split('\n').length).toBeLessThan(SKILL_MAX_LINES)
     expect(scanPromptAudit('skills/intent-triage/SKILL.md', skill)).toEqual([])
-    for (const needle of ['gh_read', 'gh_user', 'WebFetch', 'mcp__', 'scout_repo', '/swarm-mode unlocked', '/swarm-mode locked', 'one batch']) expect(skill, needle).toContain(needle)
+    for (const needle of ['gh_read', 'gh_user', 'WebFetch', 'mcp__', 'scout_repo', '/swarm-mode auto', 'strict', '`locked`', '`unlocked`', 'one batch']) expect(skill, needle).toContain(needle)
   })
 })
