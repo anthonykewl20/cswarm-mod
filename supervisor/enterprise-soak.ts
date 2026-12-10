@@ -2,21 +2,28 @@
 //   (a) an 8-wave, 20-task milestone with 26+ ledger rows rendered through hooks/pane-view.tsx on
 //       both tabs at every wave: <= 20 inner rows of the 72x22 pane, <= 64 text columns, the
 //       header first and the Abort button last; the ledger report and wake-up <= 97 columns;
-//   (b) a 3,500-line monolith sliced across 3 waves where wave 1 inserts +120 lines: ranged refs
-//       are re-anchored (never fed shifted lines), and the 120k Opus orchestrator cap rolls over
-//       across 6+ wave re-plans without breaching its 150k hard cap;
-//   (c) fault injection: concurrent stale-lock recovery, `_redcheck-*` crash sweep, the STALLED
-//       review breaker, red-on-base bugfix rejection, micro-mutator byte restoration, and the BFS
-//       property checker (exhaustive vs bounded liveness rejection);
+//   (b) a 3,500-line monolith sliced across waves: wave 1 inserts +120 lines and straddles a
+//       slice's end; ranged refs are re-anchored through real `git diff -U0` (never fed shifted
+//       lines) and a fully deleted slice is dropped. Then the real SwarmEngine, driven by a scripted
+//       $0 transport, rolls its orchestrator over at the 120k soft cap twice: orch-w1 -> orch-w1-cont
+//       in initial planning, and orch-w2 -> orch-w2-cont in a wave-boundary re-plan of a task that
+//       outgrew its budget (CHECKPOINT decisions on the board, RETIRED ledger rows). CircuitBreaker
+//       soft-cap/WRAP_UP transitions are also stepped for 6 waves x 3 orchestrator instances;
+//   (c) fault injection: stale-lock recovery from a lock held by a genuinely exited child pid,
+//       `_redcheck-*` crash sweep, both STALLED review breakers through real engine runs
+//       (REVIEW_STALLED_NO_DIFF, REVIEW_STALLED_IDENTICAL_PROOF_FAILURE), red-on-base bugfix
+//       rejection, micro-mutator byte restoration, and the BFS property checker;
 //   plus the S2 monorepo benchmark: 5,000 polyglot files, nested configs, noise skipped fast.
-// `--repeat N` reruns everything from scratch and requires equal scenario digests.
-import { execFileSync } from 'node:child_process'
+// `--repeat N` reruns everything from scratch and requires equal scenario digests (pids, commit ids
+// and timings never enter a note, so the digest is deterministic).
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import type { AgentTokenLedgerEntry, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
+import { anchorHashPreimage, validateSwarmEvent } from '../shared/schemas'
+import type { AgentTokenLedgerEntry, MissionPacket, OutcomeAnchor, ReviewPacket, SwarmEvent, TaskPacket, TaskProgressRecord } from '../shared/schemas'
 import type { SwarmUiState } from '../shared/ui-state'
 import {
   LEDGER_REPORT_MAX_COLUMNS,
@@ -38,10 +45,13 @@ import { checkPropertyModel } from './property-checker'
 import { WorkingTreeReader } from './repo-reader'
 import { partitionNoise } from './repo-noise'
 import { reanchorRefs } from './slice-drift'
-import { CswarmError, PLUGIN_ROOT, ensureSwarmDir, isEntryPoint, loadPolicy, messageOf } from './support'
-import { MAX_ORCHESTRATOR_ROLLOVERS, REVIEW_STALLED_CODES } from './swarm-engine'
+import { CswarmError, PLUGIN_ROOT, ensureSwarmDir, isEntryPoint, loadPolicy, messageOf, sha256Hex } from './support'
+import { MAX_ORCHESTRATOR_ROLLOVERS, REVIEW_STALLED_CODES, SwarmEngine } from './swarm-engine'
+import type { EngineResult } from './swarm-engine'
+import { buildLedgerEntry } from './transport'
+import type { AgentOutcome, AgentTransport, AgentTransportRequest, AgentTransportResult } from './transport'
 import { sweepRedCheckWorktrees, createRedCheckWorktree, redCheckWorktreePath } from './worktree-manager'
-import { CORRUPT_LOCK_STALE_MS, acquireBoardLock, boardLockPath } from './board-store'
+import { CORRUPT_LOCK_STALE_MS, acquireBoardLock, boardLockPath, isPidAlive, readBoard, readTaskPackets } from './board-store'
 
 export const SOAK_USAGE = 'usage: enterprise-soak [--repeat <1..5>] [--compact]'
 const AT = '2026-12-10T00:00:00.000Z'
@@ -103,6 +113,148 @@ function commit(root: string, message: string): string {
   git(root, 'add', '-A')
   git(root, 'commit', '-q', '--allow-empty', '-m', message)
   return git(root, 'rev-parse', 'HEAD')
+}
+
+// ---------------------------------------------------------------------------------------------
+// The real SwarmEngine at $0: a scripted transport whose agents write files and packets
+// deterministically and report real ledger rows. No model, no network.
+
+type SoakReply = { outcome?: AgentOutcome; packet?: unknown; peak?: number; planned?: boolean; admitted?: Record<string, unknown>[] }
+type SoakHandler = (request: AgentTransportRequest, nth: number) => Promise<SoakReply> | SoakReply
+type SoakCandidate = { task_id: string; title: string; tier: 'sonnet'; read_only_refs: string[]; edit_targets: string[]; contract: string; verify_cmd: string; depends_on: string[]; satisfies_outcomes: string[]; produces_proofs: string[] }
+
+class SoakTransport implements AgentTransport {
+  readonly calls: AgentTransportRequest[] = []
+  private readonly counts = new Map<string, number>()
+
+  constructor(private readonly handlers: { orchestrator: SoakHandler; worker?: SoakHandler; reviewer?: SoakHandler }) {}
+
+  async runAgent(request: AgentTransportRequest): Promise<AgentTransportResult> {
+    this.calls.push(request)
+    const kind = request.role === 'opus_orchestrator' ? 'orchestrator' : request.role === 'opus_reviewer' ? 'reviewer' : 'worker'
+    const nth = (this.counts.get(kind) ?? 0) + 1
+    this.counts.set(kind, nth)
+    const handler: SoakHandler = this.handlers[kind] ?? (kind === 'reviewer' ? (req: AgentTransportRequest) => ({ packet: soakReview(req, 'PASS') }) : soakDoneWorker)
+    const reply = await handler(request, nth)
+    const outcome = reply.outcome ?? 'COMPLETED'
+    const tier = policyOf()[request.prompt.tier as 'sonnet' | 'opus_orchestrator' | 'opus_reviewer']
+    const ledgerEntry = buildLedgerEntry({
+      request,
+      counts: { fresh_input_tokens: 1_000, cache_read_input_tokens: 4_000, cache_creation_input_tokens: 500, output_tokens: 300 },
+      source: 'RECONCILED_MODEL_USAGE',
+      lifecycle: outcome === 'COMPLETED' ? 'DONE' : outcome === 'SOFT_CAPPED' ? 'SOFT_CAPPED' : 'FAILED',
+      turns: 1,
+      peak: reply.peak ?? 5_500,
+      softCap: tier.softCap,
+      hardCap: tier.hardCap,
+      ...(request.maxTurns === undefined ? {} : { maxTurns: request.maxTurns }),
+      startedAt: new Date().toISOString(),
+    })
+    return {
+      outcome,
+      finalText: reply.packet === undefined ? '' : JSON.stringify(reply.packet),
+      ...(reply.packet === undefined ? {} : { packet: reply.packet }),
+      ledgerEntry,
+      ...(request.role === 'sonnet_coder' ? { verifyRuns: [] } : {}),
+      ...(request.role === 'opus_orchestrator' ? { admitted: reply.admitted ?? [], planned: reply.planned ?? false } : {}),
+    }
+  }
+
+  ids(): string[] {
+    return this.calls.map(call => call.agentRunId)
+  }
+}
+
+let cachedPolicy: ReturnType<typeof loadPolicy>['policy'] | undefined
+function policyOf(): ReturnType<typeof loadPolicy>['policy'] {
+  cachedPolicy ??= loadPolicy().policy
+  return cachedPolicy
+}
+
+function soakCandidate(id: string, extra: Partial<SoakCandidate> = {}): SoakCandidate {
+  const edits = extra.edit_targets ?? [`src/${id.toLowerCase()}.ts`]
+  return {
+    task_id: id,
+    title: `Migrate the ${id} ledger slice`,
+    tier: 'sonnet',
+    read_only_refs: [],
+    edit_targets: edits,
+    contract: `Migrate the ${id} slice to the ledger API`,
+    verify_cmd: edits.map(path => `test -s ${path}`).join(' && '),
+    depends_on: [],
+    satisfies_outcomes: ['OC-1'],
+    produces_proofs: [],
+    ...extra,
+  }
+}
+
+/** Measures every candidate through the engine's own measure_task, then calls plan_waves. */
+async function soakPlan(request: AgentTransportRequest, cands: readonly SoakCandidate[]): Promise<SoakReply> {
+  const tools = request.orchestrator
+  if (tools === undefined) throw new CswarmError('INTERNAL_ERROR', 'no orchestrator tools')
+  const tasks: Record<string, unknown>[] = []
+  for (const c of cands) {
+    const measured = (await tools.measureTask({ ...c })) as { verdict: string; receipt_hash?: string }
+    if (measured.verdict !== 'ADMIT') throw new CswarmError('INTERNAL_ERROR', `${c.task_id} must split`)
+    tasks.push({ ...c, receipt_hash: measured.receipt_hash })
+  }
+  await tools.planWaves(tasks)
+  return { packet: { status: 'PLANNED', total_waves: 1, task_ids: cands.map(c => c.task_id) }, planned: true }
+}
+
+function soakReview(request: AgentTransportRequest, verdict: 'PASS' | 'FAIL', fixes: ReviewPacket['fixes'] = []): ReviewPacket {
+  const match = /"required_ids":(\[[^\]]*\])/.exec(request.prompt.userMessage)
+  const ids = match === null ? [] : (JSON.parse(match[1] as string) as string[])
+  const status = verdict === 'PASS' ? ('PASS' as const) : ('FAIL' as const)
+  return {
+    verdict,
+    spec_verdict: verdict,
+    standards_verdict: 'PASS',
+    standards_findings: [],
+    outcome_matrix: ids.filter(id => id.startsWith('OC-')).map(id => ({ id, status, evidence: `${id} checked in the diff` })),
+    invariant_matrix: ids.filter(id => id.startsWith('INV-')).map(id => ({ id, status: 'PASS' as const, evidence: 'json export untouched' })),
+    proof_matrix: ids.filter(id => id.startsWith('PR-')).map(id => ({ id, status: 'PASS' as const, evidence: 'proof log exit 0' })),
+    fixes,
+    summary: verdict === 'PASS' ? 'The wave meets its contracts.' : 'The wave misses its header contract.',
+  }
+}
+
+function soakDoneWorker(request: AgentTransportRequest): SoakReply {
+  const task = request.task as TaskPacket
+  for (const path of task.edit_targets) {
+    const abs = join(request.cwd, ...path.split('/'))
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, `${existsSync(abs) ? readFileSync(abs, 'utf8') : ''}export const marker_${task.task_id.replace(/-/g, '_')} = 'done ${task.task_id}'\n`)
+  }
+  return { packet: { status: 'DONE', files_changed: task.edit_targets, verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+}
+
+function soakMission(proofs: { id: string; cmd: string }[]): MissionPacket {
+  const body = {
+    final_outcome_summary: 'Every billing slice reads and writes through the new ledger service',
+    must_be_true: [{ id: 'OC-1', assertion: 'Outcome OC-1 holds for every migrated billing slice' }],
+    must_not_break: [{ id: 'INV-1', invariant: 'Existing JSON export output is unchanged' }],
+    proof_contract: (proofs.length > 0 ? proofs : [{ id: 'PR-1', cmd: 'true' }]).map(proof => ({ id: proof.id, type: 'automated_test' as const, cmd: proof.cmd, expected: `${proof.id} passes` })),
+  }
+  const anchor: OutcomeAnchor = { anchor_hash: sha256Hex(anchorHashPreimage(body)), ...body }
+  return { mission_id: 'enterprise-soak', goal: 'Migrate billing slices to the ledger service', scope: ['src'], non_goals: ['PDF export'], constraints: ['No new dependencies'], acceptance: ['Every slice uses the ledger API'], open_questions: [], outcome_anchor: anchor }
+}
+
+/** A committed repo plus one real SwarmEngine mission over it. */
+async function soakEngineRun(root: string, mission: MissionPacket, transport: SoakTransport): Promise<{ result: EngineResult; events: SwarmEvent[] }> {
+  const events: SwarmEvent[] = []
+  const engine = new SwarmEngine({
+    repoRoot: root,
+    transport,
+    cacheWarmupTimeoutMs: 0,
+    measure: { offlineFallback: true },
+    onEvent: event => {
+      const check = validateSwarmEvent(event)
+      if (!check.ok) throw new Error(`invalid event: ${check.errors.join('; ')}`)
+      events.push(event)
+    },
+  })
+  return { result: await engine.runMission(mission), events }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -321,38 +473,52 @@ const MONOLITH_LINES = 3_500
 const monolithLine = (n: number): string => `export const legacy_${String(n).padStart(4, '0')} = (x: number): number => x + ${n} // line ${n}`
 
 async function monolithStage(): Promise<void> {
-  await stage('(b) 3,500-line monolith: +120 lines in wave 1 re-anchor wave 2/3 slices; 120k orchestrator rollover x6 waves', async note => {
+  await stage('(b) 3,500-line monolith: +120 lines and an end-straddling edit re-anchor wave 2/3 slices; engine 120k rollovers', async note => {
     const root = repo('monolith')
     const original = Array.from({ length: MONOLITH_LINES }, (_, i) => monolithLine(i + 1))
     write(root, 'src/Monolith.ts', `${original.join('\n')}\n`)
     const base = commit(root, 'monolith')
-    // Wave 1 rewrites 80-160 into 201 lines: +120.
-    const wave1 = [...original.slice(0, 79), ...Array.from({ length: 201 }, (_, i) => `export const modern_${i} = 0 // wave 1`), ...original.slice(160)]
+    // Wave 1 rewrites 80-160 into 201 lines (+120), and old 2015..2040 into 5 lines (-21): the
+    // second hunk straddles the end of the planned 2000-2020 slice.
+    const straddle = Array.from({ length: 5 }, (_, i) => `export const ledger_${i} = 0 // wave 1 straddle`)
+    const wave1 = [...original.slice(0, 79), ...Array.from({ length: 201 }, (_, i) => `export const modern_${i} = 0 // wave 1`), ...original.slice(160, 2014), ...straddle, ...original.slice(2040)]
     write(root, 'src/Monolith.ts', `${wave1.join('\n')}\n`)
     const head = commit(root, 'wave 1')
-    expect(wave1.length === MONOLITH_LINES + 120, `wave 1 has ${wave1.length} lines`)
-    const refs = ['src/Monolith.ts:500-720', 'src/Monolith.ts:150-170', 'src/Monolith.ts:3400-3500', 'src/Monolith.ts:1-60', 'src/Monolith.ts']
+    expect(wave1.length === MONOLITH_LINES + 120 - 21, `wave 1 has ${wave1.length} lines`)
+    const refs = ['src/Monolith.ts:500-720', 'src/Monolith.ts:150-170', 'src/Monolith.ts:3400-3500', 'src/Monolith.ts:1-60', 'src/Monolith.ts', 'src/Monolith.ts:2000-2020']
     const moved = reanchorRefs(root, base, head, refs)
     expect(moved.refs[0] === 'src/Monolith.ts:620-840', `wave 2 slice re-anchored to ${moved.refs[0]}`)
-    expect(moved.refs[2] === 'src/Monolith.ts:3520-3620', `wave 3 tail slice re-anchored to ${moved.refs[2]}`)
+    expect(moved.refs[2] === 'src/Monolith.ts:3499-3599', `wave 3 tail slice re-anchored to ${moved.refs[2]}`)
+    // End-straddling: start 2000 survives (+120 -> 2120); end 2020 sits in the rewritten 2015..2040,
+    // so it lands on the replacement's last line (2135 + 5 - 1 = 2139), never collapsing to 2120-2120.
+    expect(moved.refs[5] === 'src/Monolith.ts:2120-2139', `end-straddled slice re-anchored to ${moved.refs[5]}`)
+    expect(moved.drift.find(item => item.from === 'src/Monolith.ts:2000-2020')?.kind === 'overlap', 'the end-straddled slice is not flagged overlap')
     expect(moved.refs[3] === 'src/Monolith.ts:1-60' && moved.refs[4] === 'src/Monolith.ts', 'a slice above the edit or an unranged ref moved')
     const overlap = moved.drift.find(item => item.from === 'src/Monolith.ts:150-170')
     expect(overlap?.kind === 'overlap', `a slice inside the rewritten block is ${overlap?.kind ?? 'unflagged'}`)
     expect(moved.drift.filter(item => item.kind === 'shifted').length === 2, 'two shifted slices')
+    const at0 = (commitId: string, start: number, end: number) => git(root, 'show', `${commitId}:src/Monolith.ts`).split('\n').slice(start - 1, end).join('\n')
+    const survivors = at0(base, 2000, 2014)
+    expect(at0(head, 2120, 2139) === `${survivors}\n${straddle.join('\n')}`, 'the end-straddled slice lost its surviving lines or the replacement')
     // The re-anchored slice holds exactly the lines the planner chose at the base commit.
     const measured = await measureTask({ manifest: { tier: 'sonnet', read_only_refs: [moved.refs[0]], edit_targets: [], contract: 'Port the legacy block to the ledger API', verify_cmd: 'npm test' }, repo: root, commit: head, offlineFallback: true })
     expect(measured.verdict === 'ADMIT', `re-anchored slice measured ${measured.verdict}`)
     const at = (commitId: string, start: number, end: number) => git(root, 'show', `${commitId}:src/Monolith.ts`).split('\n').slice(start - 1, end).join('\n')
     expect(at(head, 620, 840) === at(base, 500, 720), 'the re-anchored slice does not hold the planned lines')
     expect(at(head, 500, 720) !== at(base, 500, 720), 'the stale bounds would have fed shifted lines')
-    // A third wave deletes the planned region outright: the ref collapses to its anchor, flagged.
+    // A third wave deletes the planned region outright: the ref is dropped and flagged, never
+    // collapsed to a one-line anchor that names unrelated code.
     write(root, 'src/Monolith.ts', `${[...wave1.slice(0, 619), ...wave1.slice(840)].join('\n')}\n`)
     const head2 = commit(root, 'wave 2 deletes')
-    const gone = reanchorRefs(root, head, head2, ['src/Monolith.ts:620-840'])
-    expect(gone.drift[0]?.kind === 'deleted', `a deleted slice is ${gone.drift[0]?.kind ?? 'unflagged'}`)
-    note(`wave 1 +120 lines: 500-720 -> ${moved.refs[0]?.split(':')[1]}, 3400-3500 -> ${moved.refs[2]?.split(':')[1]}, 150-170 overlap widened, deleted slice flagged`)
+    const gone = reanchorRefs(root, head, head2, ['src/Monolith.ts:620-840', 'src/Monolith.ts:1000-1010'])
+    expect(gone.drift[0]?.kind === 'deleted' && gone.drift[0].to === null, `a deleted slice is ${gone.drift[0]?.kind ?? 'unflagged'} -> ${String(gone.drift[0]?.to)}`)
+    expect(gone.refs.join(',') === 'src/Monolith.ts:779-789', `after the deletion the refs are ${gone.refs.join(',')}`)
+    note(`wave 1 +120/-21 lines: 500-720 -> ${moved.refs[0]?.split(':')[1]}, 3400-3500 -> ${moved.refs[2]?.split(':')[1]}, 2000-2020 end-straddled -> ${moved.refs[5]?.split(':')[1]}, 150-170 overlap widened; deleted slice dropped`)
 
-    // 120k rollover: six wave re-plans, each a fresh orchestrator that soft-caps and rolls over.
+    await engineRolloverScenario(note)
+
+    // CircuitBreaker transitions behind each rollover: six waves x three orchestrator instances, each
+    // stepped to its 120k soft cap (SOFT_CAP, then WRAP_UP) without reaching the 150k hard cap.
     ensureSwarmDir(root)
     const policy = loadPolicy().policy
     let rollovers = 0
@@ -375,8 +541,65 @@ async function monolithStage(): Promise<void> {
     }
     expect(rollovers === 6 * MAX_ORCHESTRATOR_ROLLOVERS, `${rollovers} rollovers`)
     expect(peak >= 120_000 && peak < 150_000, `peak ${peak} outside [120k, 150k)`)
-    note(`6 wave re-plans x ${MAX_ORCHESTRATOR_ROLLOVERS + 1} orchestrators: ${rollovers} rollovers at the 120k soft cap, peak ${peak} < 150k hard cap`)
+    note(`CircuitBreaker: 6 waves x ${MAX_ORCHESTRATOR_ROLLOVERS + 1} orchestrator instances stepped to SOFT_CAP + WRAP_UP (${rollovers} rollover transitions), peak ${peak} < 150k hard cap`)
   })
+}
+
+/**
+ * The engine's own rollover path at $0: orch-w1 soft-caps at 120,800 tokens in initial planning and
+ * orch-w1-cont plans from its checkpoint; wave 1 then grows src/big.ts past T2's 46,848-token
+ * budget, so the wave-2 boundary re-plans, orch-w2 soft-caps with the MUST_SPLIT breakdown, and
+ * orch-w2-cont splits T2 into ranged slices that run in wave 2.
+ */
+async function engineRolloverScenario(note: (line: string) => void): Promise<void> {
+  const root = repo('rollover')
+  write(root, 'src/index.ts', 'export {}\n')
+  write(root, 'src/big.ts', `${'export const seed = 0\n'.repeat(100)}`)
+  write(root, 'src/a.ts', 'export const a = 0\n')
+  commit(root, 'rollover fixture')
+  const t1 = soakCandidate('T1', { edit_targets: ['src/big.ts'], produces_proofs: ['PR-1'] })
+  const t2 = soakCandidate('T2', { edit_targets: ['src/a.ts'], read_only_refs: ['src/big.ts'], depends_on: ['T1'] })
+  const checkpoint = (next: string): SoakReply => ({ outcome: 'SOFT_CAPPED', peak: 120_800, packet: { status: 'CHECKPOINT', decisions: ['measured what fits'], next } })
+  const prompts: string[] = []
+  const transport = new SoakTransport({
+    orchestrator: async (request, nth) => {
+      prompts.push(request.prompt.userMessage)
+      if (nth === 1) return checkpoint('plan T1 and T2')
+      if (nth === 2) return soakPlan(request, [t1, t2])
+      if (nth === 3) return checkpoint('split T2 into ranged slices')
+      return soakPlan(request, [
+        soakCandidate('T2a', { edit_targets: ['src/a.ts'], read_only_refs: ['src/big.ts:1-400'] }),
+        soakCandidate('T2b', { edit_targets: ['src/c.ts'], read_only_refs: ['src/big.ts:401-800'] }),
+      ])
+    },
+    worker: request => {
+      const task = request.task as TaskPacket
+      if (task.task_id !== 'T1') return soakDoneWorker(request)
+      // Wave 1 grows the file T2 reads whole (~125 KB): past T2's 46,848-token budget, inside the reviewer's 160 KB diff limit.
+      writeFileSync(join(request.cwd, 'src', 'big.ts'), Array.from({ length: 1_700 }, (_, i) => `export const ledger_entry_${i} = { id: ${i}, amount: ${i * 7}, currency: 'EUR' }`).join('\n'))
+      return { packet: { status: 'DONE', files_changed: ['src/big.ts'], verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'grown' } }
+    },
+  })
+  const run = await soakEngineRun(root, soakMission([]), transport)
+  expect(run.result.status === 'DONE', `rollover mission ended ${run.result.status}${run.result.reason === undefined ? '' : `: ${run.result.reason}`}`)
+  const orchestrators = transport.ids().filter(id => id.startsWith('orch-'))
+  expect(orchestrators.join(',') === 'orch-w1,orch-w1-cont,orch-w2,orch-w2-cont', `orchestrator runs ${orchestrators.join(',')}`)
+  expect(prompts[1]?.includes('MODE: CONTINUATION of orch-w1') === true, 'orch-w1-cont did not start from the orch-w1 checkpoint')
+  expect(prompts[2]?.includes('MODE: WAVE_REPLAN from wave 2') === true, 'orch-w2 was not a wave-boundary re-plan')
+  expect(prompts[3]?.includes('MODE: CONTINUATION of orch-w2') === true, 'orch-w2-cont did not start from the orch-w2 checkpoint')
+  const board = readBoard(root)
+  for (const id of ['orch-w1', 'orch-w2']) {
+    const row = board.agent_ledger.find(entry => entry.agent_run_id === id)
+    expect(row?.lifecycle_status === 'RETIRED' && row.cap_status === 'SOFT_CAPPED' && row.peak_step_context_tokens === 120_800, `${id} ledger row is ${row?.lifecycle_status ?? 'missing'}/${row?.cap_status ?? '-'}`)
+    expect(row.peak_step_context_tokens < policyOf().opus_orchestrator.hardCap, `${id} breached the hard cap`)
+  }
+  for (const id of ['orch-w1-cont', 'orch-w2-cont']) expect(board.agent_ledger.find(entry => entry.agent_run_id === id)?.lifecycle_status === 'DONE', `${id} did not finish`)
+  const checkpoints = board.decisions.filter(item => item.decision.startsWith('CHECKPOINT ')).map(item => JSON.parse(item.decision.slice('CHECKPOINT '.length)) as { from: string; must_split?: { from_wave: number; oversized: { task_id: string }[] } })
+  expect(checkpoints.map(item => item.from).join(',') === 'orch-w1,orch-w2', `checkpoints from ${checkpoints.map(item => item.from).join(',')}`)
+  expect(checkpoints[1]?.must_split?.from_wave === 2 && checkpoints[1].must_split.oversized.map(item => item.task_id).join(',') === 'T2', 'the orch-w2 checkpoint lost its MUST_SPLIT breakdown')
+  expect(board.tasks.T2 === undefined && board.waves[1]?.task_ids.slice().sort().join(',') === 'T2a,T2b', `wave 2 holds ${board.waves[1]?.task_ids.join(',') ?? 'nothing'}`)
+  expect(readTaskPackets(root).packets.find(packet => packet.task_id === 'T2b')?.read_only_refs.join(',') === 'src/big.ts:401-800', 'T2b lost its ranged slice')
+  note(`engine: ${orchestrators.join(' -> ')}: 2 soft-cap rollovers at 120,800 (initial plan + wave-2 boundary re-plan), MUST_SPLIT T2 -> T2a,T2b, DONE`)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -395,8 +618,13 @@ async function faultStage(): Promise<void> {
     const base = commit(root, 'buggy bank')
     ensureSwarmDir(root)
 
-    // Stale lock left by a dead pid, then 6 concurrent acquirers: each gets it exactly once, in turn.
-    writeFileSync(boardLockPath(root), JSON.stringify({ pid: 4_194_000, token: 'd'.repeat(32), acquired_at_ms: 0 }))
+    // Stale lock left by a genuinely exited process, then 6 concurrent acquirers: each gets it
+    // exactly once, in turn. The pid differs per run; it never enters a note or the digest.
+    const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+    const deadPid = child.pid
+    expect(child.status === 0 && typeof deadPid === 'number' && deadPid > 0, 'the short-lived child did not run')
+    expect(!isPidAlive(deadPid), 'the exited child pid still looks alive')
+    writeFileSync(boardLockPath(root), JSON.stringify({ pid: deadPid, token: 'd'.repeat(32), acquired_at_ms: Date.now() }))
     let inside = 0
     let maxInside = 0
     const contend = () =>
@@ -427,8 +655,8 @@ async function faultStage(): Promise<void> {
     expect(swept.join(',') === 'w1-T01,w1-T02', `swept ${swept.join(',')}`)
     expect(!existsSync(redCheckWorktreePath(root, 'w1-T01')) && !git(root, 'worktree', 'list').includes('_redcheck-'), 'a _redcheck worktree survived the sweep')
 
-    // STALLED: the two $0 triage codes exist, so a no-diff or identical-failure fix cycle stops before a Cycle-2 Opus review.
-    expect(REVIEW_STALLED_CODES.join(',') === 'REVIEW_STALLED_NO_DIFF,REVIEW_STALLED_IDENTICAL_PROOF_FAILURE', 'STALLED codes changed')
+    // STALLED: two real engine runs, each stopped by $0 triage before a cycle-2 Opus review.
+    const stalled = await stalledScenarios()
 
     // Red-on-base: a bugfix test that already passes on the buggy base proves nothing.
     const worktree = tempDir('fix')
@@ -461,9 +689,50 @@ async function faultStage(): Promise<void> {
     expect(exhaustive.ok && exhaustive.assurance_level === 'exhaustive' && exhaustive.liveness_verdict === 'proved', `exhaustive run: ${exhaustive.code ?? 'ok'} ${exhaustive.assurance_level} ${exhaustive.liveness_verdict}`)
     const bounded = await checkPropertyModel({ modelPath: join(root, 'models', 'bank.model.mjs'), repo: root, maxStates: 2 })
     expect(!bounded.ok && bounded.code === 'BOUNDED_CANNOT_DECIDE_LIVENESS', `bounded run: ${bounded.code ?? 'ok'}`)
-    note(`stale lock broken, 6 concurrent holders serialized; 2 _redcheck swept; red-on-base rejects green-on-base; mutant restored after crash`)
+    note(`dead-child-pid lock broken, 6 concurrent holders serialized; 2 _redcheck swept; red-on-base rejects green-on-base; mutant restored after crash`)
+    note(`STALLED via the engine: ${stalled.join('; ')}`)
     note(`BFS: exhaustive ${exhaustive.states_visited} states liveness proved; bounded at 2 states rejected (BOUNDED_CANNOT_DECIDE_LIVENESS)`)
   })
+}
+
+/**
+ * Both STALLED breakers through the real engine: reviewer-w1 FAILs OC-1 with a fix, the fix worker
+ * then (1) changes nothing and cites nothing -> REVIEW_STALLED_NO_DIFF, or (2) edits without fixing,
+ * so PR-1 fails with the same digest -> REVIEW_STALLED_IDENTICAL_PROOF_FAILURE. Either way only one
+ * reviewer runs. Returns one line per scenario.
+ */
+async function stalledScenarios(): Promise<string[]> {
+  const lines: string[] = []
+  const scenarios: { code: (typeof REVIEW_STALLED_CODES)[number]; proofs: { id: string; cmd: string }[]; edit: boolean }[] = [
+    { code: 'REVIEW_STALLED_NO_DIFF', proofs: [], edit: false },
+    { code: 'REVIEW_STALLED_IDENTICAL_PROOF_FAILURE', proofs: [{ id: 'PR-1', cmd: 'grep -q header-row src/t1.ts' }], edit: true },
+  ]
+  for (const scenario of scenarios) {
+    const root = repo(`stalled-${scenario.edit ? 'proof' : 'nodiff'}`)
+    write(root, 'src/index.ts', 'export {}\n')
+    commit(root, 'stalled fixture')
+    const transport = new SoakTransport({
+      orchestrator: request => soakPlan(request, [soakCandidate('T1', { produces_proofs: ['PR-1'] })]),
+      reviewer: (request, nth) => ({ packet: nth === 1 ? soakReview(request, 'FAIL', [{ outcome_id: 'OC-1', file: 'src/t1.ts', issue: 'header row missing', required_fix: 'emit the header row' }]) : soakReview(request, 'PASS') }),
+      worker: request => {
+        const task = request.task as TaskPacket
+        if (!task.task_id.startsWith('fix-')) return soakDoneWorker(request)
+        if (scenario.edit) writeFileSync(join(request.cwd, 'src', 't1.ts'), `${readFileSync(join(request.cwd, 'src', 't1.ts'), 'utf8')}// still no header\n`)
+        const dispositions = scenario.edit ? [{ finding_id: 'OC-1', action: 'FIXED', ref: 'src/t1.ts:2', summary: 'tried' }] : undefined
+        return { packet: { status: 'DONE', files_changed: [], verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'n', ...(dispositions === undefined ? {} : { dispositions }) } }
+      },
+    })
+    const run = await soakEngineRun(root, soakMission(scenario.proofs), transport)
+    expect(run.result.status === 'BLOCKED' && run.result.reason?.startsWith(`${scenario.code}:`) === true, `${scenario.code} scenario ended ${run.result.status}: ${run.result.reason ?? ''}`)
+    const blocked = run.events.filter((event): event is Extract<SwarmEvent, { type: 'BLOCKED' }> => event.type === 'BLOCKED')
+    expect(blocked.length === 1 && blocked[0]?.code === scenario.code, `${scenario.code}: BLOCKED event code ${blocked[0]?.code ?? 'missing'}`)
+    const reviewers = transport.ids().filter(id => id.startsWith('reviewer-'))
+    expect(reviewers.join(',') === 'reviewer-w1', `${scenario.code}: reviewer runs ${reviewers.join(',')} (a cycle-2 Opus review ran)`)
+    expect(transport.ids().some(id => id.includes('fix-w1-c1')), `${scenario.code}: no fix worker ran`)
+    lines.push(`${scenario.code} after ${transport.ids().join(' -> ')}`)
+  }
+  expect(lines.length === REVIEW_STALLED_CODES.length, 'not every STALLED code was exercised')
+  return lines
 }
 
 // ---------------------------------------------------------------------------------------------

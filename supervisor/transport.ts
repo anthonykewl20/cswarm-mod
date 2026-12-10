@@ -653,6 +653,7 @@ function grep(session: Session, pattern: string, rawPrefix: unknown): string {
   const lines: string[] = []
   let unplannedBytes = 0
   let scanned = 0
+  const tooLarge: string[] = []
   for (const path of partitionNoise(repoFiles(root).filter(file => underPrefix(file, prefix)), prefix).kept) {
     if (lines.length >= GREP_MAX_MATCHES || scanned > GREP_MAX_SCANNED_BYTES) break
     let content: string
@@ -660,7 +661,12 @@ function grep(session: Session, pattern: string, rawPrefix: unknown): string {
       const abs = realpathSync(join(root, ...path.split('/')))
       if (!realInside(root, abs)) continue
       const bytes = readFileSync(abs)
-      if (bytes.length > GREP_MAX_FILE_BYTES) continue
+      // A file named exactly as path_prefix is searched up to the scan budget; others over the
+      // per-file cap are skipped and counted, so "(no matches)" never hides an unsearched file.
+      if (bytes.length > (path === prefix ? GREP_MAX_SCANNED_BYTES : GREP_MAX_FILE_BYTES)) {
+        tooLarge.push(path)
+        continue
+      }
       scanned += bytes.length
       content = decodeText(path, bytes)
     } catch {
@@ -678,7 +684,9 @@ function grep(session: Session, pattern: string, rawPrefix: unknown): string {
   const meter = session.breaker.meterUnplannedRead(prefix === '' ? `grep:${pattern}` : prefix, unplannedBytes)
   if (!meter.allow) throw new CswarmError(meter.code, meter.reason)
   progress(session, { current_action: `searching ${prefix === '' ? 'the repo' : prefix}`, ...(prefix === '' ? {} : { current_file: prefix }) })
-  return lines.length === 0 ? '(no matches)' : `${lines.join('\n')}${lines.length >= GREP_MAX_MATCHES ? `\n(first ${GREP_MAX_MATCHES} matches)` : ''}`
+  const skippedNote =
+    tooLarge.length === 0 ? '' : `\n(${tooLarge.length} file${tooLarge.length === 1 ? '' : 's'} over 1 MiB not searched (${tooLarge.slice(0, 3).join(', ')}${tooLarge.length > 3 ? ', ...' : ''}); name it as path_prefix to search it)`
+  return lines.length === 0 ? `(no matches)${skippedNote}` : `${lines.join('\n')}${lines.length >= GREP_MAX_MATCHES ? `\n(first ${GREP_MAX_MATCHES} matches)` : ''}${skippedNote}`
 }
 
 function listFiles(session: Session, rawPrefix: unknown): string {

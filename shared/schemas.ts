@@ -2752,6 +2752,93 @@ function checkEvalExpected(value: unknown, path: string, errors: Errors): void {
   })
 }
 
+/** The check types whose `target` the $0 grader resolves against an observed JSON value. */
+export const EVAL_FIELD_CHECK_TYPES: readonly EvalMachineCheckType[] = ['field_equals', 'field_at_most', 'field_at_least']
+
+/** One step of an eval target: a field (`.length` of an array or string included), an index (negative from the end), every element, or the elements whose `key` equals `value`. */
+export type EvalTargetStep = { field: string } | { index: number } | { each: true } | { where: [string, string] }
+
+const EVAL_TARGET_FIELD = /^[A-Za-z_][A-Za-z0-9_]*/
+const EVAL_TARGET_SELECTOR = /^\[(?:(-?\d+)|(\*)|([A-Za-z_][A-Za-z0-9_]*)=([A-Za-z0-9_.-]+))\]/
+
+/**
+ * Parses a machine-check target: `board.waves[*].task_ids.length`, `measurements[-1].verdict`,
+ * `receipts[tier=haiku].worst_case_tokens`. Anything else is refused, so no check silently relies
+ * on syntax the grader does not evaluate.
+ */
+export function parseEvalTarget(target: string): { ok: true; steps: EvalTargetStep[] } | { ok: false; error: string } {
+  const steps: EvalTargetStep[] = []
+  let rest = target
+  let expectField = true
+  while (rest !== '') {
+    if (expectField) {
+      const field = EVAL_TARGET_FIELD.exec(rest)
+      if (field === null) return { ok: false, error: `expected a field name at ${JSON.stringify(rest)}` }
+      steps.push({ field: field[0] })
+      rest = rest.slice(field[0].length)
+      expectField = false
+      continue
+    }
+    if (rest.startsWith('.')) {
+      rest = rest.slice(1)
+      expectField = true
+      if (rest === '') return { ok: false, error: 'target ends with "."' }
+      continue
+    }
+    const selector = EVAL_TARGET_SELECTOR.exec(rest)
+    if (selector === null) return { ok: false, error: `expected ".field" or a [N], [-N], [*] or [key=value] selector at ${JSON.stringify(rest)}` }
+    if (selector[1] !== undefined) steps.push({ index: Number(selector[1]) })
+    else if (selector[2] !== undefined) steps.push({ each: true })
+    else steps.push({ where: [selector[3] as string, selector[4] as string] })
+    rest = rest.slice(selector[0].length)
+  }
+  if (steps.length === 0) return { ok: false, error: 'target is empty' }
+  return { ok: true, steps }
+}
+
+/** Every value `target` names in `observed` (`[*]` and `[key=value]` fan out); [] when nothing matches. Throws on an unparsable target. */
+export function resolveEvalTarget(observed: unknown, target: string): unknown[] {
+  const parsed = parseEvalTarget(target)
+  if (!parsed.ok) throw new Error(`eval target ${JSON.stringify(target)}: ${parsed.error}`)
+  let values: unknown[] = [observed]
+  for (const step of parsed.steps) {
+    const next: unknown[] = []
+    for (const value of values) {
+      if ('field' in step) {
+        if (step.field === 'length' && (Array.isArray(value) || typeof value === 'string')) next.push(value.length)
+        else if (isRecord(value) && Object.hasOwn(value, step.field)) next.push(value[step.field])
+      } else if (!Array.isArray(value)) continue
+      else if ('index' in step) {
+        const at = step.index < 0 ? value.length + step.index : step.index
+        if (at >= 0 && at < value.length) next.push(value[at])
+      } else if ('each' in step) next.push(...value)
+      else next.push(...value.filter(item => isRecord(item) && Object.hasOwn(item, step.where[0]) && String(item[step.where[0]]) === step.where[1]))
+    }
+    values = next
+  }
+  return values
+}
+
+/**
+ * Grades one field_equals / field_at_most / field_at_least check: every value its target names
+ * must satisfy it, and a target that names nothing fails.
+ */
+export function gradeFieldCheck(check: EvalMachineCheck, observed: unknown): { pass: true } | { pass: false; reason: string } {
+  if (!EVAL_FIELD_CHECK_TYPES.includes(check.type)) return { pass: false, reason: `${check.type} is not a field check` }
+  const parsed = parseEvalTarget(check.target)
+  if (!parsed.ok) return { pass: false, reason: parsed.error }
+  const values = resolveEvalTarget(observed, check.target)
+  if (values.length === 0) return { pass: false, reason: `${check.target} resolves to nothing` }
+  for (const value of values) {
+    const ok =
+      check.type === 'field_equals'
+        ? value !== undefined && canonicalJson(value) === canonicalJson(check.expected)
+        : typeof value === 'number' && typeof check.expected === 'number' && (check.type === 'field_at_most' ? value <= check.expected : value >= check.expected)
+    if (!ok) return { pass: false, reason: `${check.target} = ${value === undefined ? 'undefined' : canonicalJson(value)} fails ${check.type} ${canonicalJson(check.expected)}` }
+  }
+  return { pass: true }
+}
+
 function checkEvalCase(value: unknown, path: string, index: number, errors: Errors): void {
   const entry = readObject(value, path, errors, ['id', 'name', 'prompt', 'expected_output', 'files', 'assertions', 'machine_checks'])
   if (entry === undefined) return
@@ -2774,9 +2861,15 @@ function checkEvalCase(value: unknown, path: string, index: number, errors: Erro
       if (seen.has(cid)) errors.push(`${where}.id: duplicate ${JSON.stringify(cid)}`)
       seen.add(cid)
     }
-    readEnum(check.type, `${where}.type`, errors, EVAL_MACHINE_CHECK_TYPES)
-    readString(check.target, `${where}.target`, errors, { nonEmpty: true })
+    const type = readEnum(check.type, `${where}.type`, errors, EVAL_MACHINE_CHECK_TYPES)
+    const target = readString(check.target, `${where}.target`, errors, { nonEmpty: true })
     if (check.expected !== undefined) checkEvalExpected(check.expected, `${where}.expected`, errors)
+    // A field check is graded by resolveEvalTarget: its target must be syntax the grader evaluates.
+    if (type !== undefined && target !== undefined && EVAL_FIELD_CHECK_TYPES.includes(type)) {
+      const parsed = parseEvalTarget(target)
+      if (!parsed.ok) errors.push(`${where}.target: ${parsed.error}`)
+      if (type !== 'field_equals' && typeof check.expected !== 'number') errors.push(`${where}.expected: ${type} needs a number`)
+    }
   })
 }
 

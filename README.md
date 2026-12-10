@@ -39,14 +39,15 @@ A run, end to end:
 ## Enterprise scale and the $0 soak (v0.1.15)
 
 - **Monorepo imports.** `measure-task` resolves each edit target's imports through its nearest-ancestor `tsconfig.json`/`jsconfig.json`, `go.mod` and `composer.json` inside the repo (for example `apps/web/tsconfig.json` or `services/billing-go/go.mod`), falling back to the root config. Nothing outside the repo is ever read.
-- **Repository noise.** `grep_repo`, `list_files` and the scout's root `Grep` skip lockfiles, minified bundles and source maps, `*.generated.*`/`*.pb.go` files and vendored trees (`node_modules/`, `vendor/`, …). The rules are deterministic, path-only checks. `list_files` says how many files it hid. Passing one of those directories as `path_prefix` lists it on purpose.
+- **Repository noise.** `grep_repo`, `list_files` and the scout's root `Grep` skip lockfiles, minified bundles and source maps, `*.generated.*`/`*.pb.go` files and vendored trees (`node_modules/`, `vendor/`, …). The rules are deterministic, path-only checks. `list_files` says how many files it hid. Passing one of those directories, or a noise file itself, as `path_prefix` lists and searches it on purpose. Only source maps (`*.js.map`, `*.css.map`, …) count as `.map` noise; a first-party `src/routes.map` is source.
 - **Proof ledger on large repos.** The covered-files digest asks git for blob OIDs of only the covered subtrees (`git ls-tree` with pathspecs). It falls back to one full-tree listing for a whole-repo scope. The digest is identical either way.
-- **Cross-wave slice drift.** At each wave boundary, every `path:start-end` ref is carried from its receipt's commit to the staging head through `git diff -U0` hunks before re-measuring. A ref below an edit is shifted; one an edit touches is widened over it; one whose lines were deleted collapses to its new anchor. Every move is reported in a progress line, so a worker never gets shifted lines.
+- **Cross-wave slice drift.** At each wave boundary, every `path:start-end` ref is carried from its receipt's commit to the staging head through `git diff -U0` hunks before re-measuring. Each endpoint is mapped on its own: a ref below an edit is shifted; an endpoint inside a rewritten hunk lands on the edge of its replacement; a ref whose lines were all deleted is dropped. Every move is reported in a progress line (`-> 620-840 (shifted)`, `-> dropped (deleted)`), so a worker never gets shifted lines.
 - **Pane height.** Both dashboard tabs are windowed to the 72x22 pane's 20 inner rows. Live agents, the current wave and live tasks come first on Tab 1, and live and newest ledger rows first on Tab 2. A `+N more (…)` row counts what was folded, so a 20-task, 8-wave milestone never pushes the header or the Abort button out of view.
 - **`npm run test:soak`** (`scripts/enterprise-soak.mjs`, $0, offline, fetch tripwire, `--repeat 2` digest equality):
   - an 8-wave, 20-task, 28-row milestone rendered through the real `hooks/pane-view.tsx`;
-  - a 3,500-line monolith with +120 lines of drift and a 120k orchestrator rollover across 6 waves;
-  - stale-lock, `_redcheck-*`, red-on-base, mutator and BFS-liveness fault injection;
+  - a 3,500-line monolith with +120 lines of drift, an end-straddling rewrite and a deleted slice;
+  - the real engine at $0 rolling its orchestrator over at the 120k soft cap twice (initial planning, then a wave-boundary re-plan);
+  - fault injection: a lock left by an exited process, `_redcheck-*`, both STALLED breakers through real engine runs, red-on-base, mutator and BFS liveness;
   - a 5,000-file polyglot monorepo benchmark.
 
 ## Epistemic verification and an unhobbled harness (v0.1.14)

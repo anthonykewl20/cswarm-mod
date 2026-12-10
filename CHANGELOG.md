@@ -11,17 +11,19 @@ Enterprise scale hardening and a $0 soak suite. `skill_version` stays `0.1.0` an
 - **`npm run test:soak`** (`supervisor/enterprise-soak.ts`, `dist/enterprise-soak.mjs`, `scripts/enterprise-soak.mjs`; contributor tooling, not packaged): an offline $0 soak with a fetch tripwire and `--repeat 2` digest equality. It covers:
   - an 8-wave, 20-task milestone with 28 ledger rows, rendered through `hooks/pane-view.tsx` at every wave on both tabs: at most 20 inner rows, 64 columns, the header first and Abort last;
   - ledger and wake-up lines of at most 97 columns;
-  - 3,500-line monolith slice drift and a 120k orchestrator rollover across 6 waves;
-  - fault injection: stale and torn locks with 6 concurrent holders, the `_redcheck-*` sweep, red-on-base rejection, mutant byte restoration after a crash, and BFS exhaustive vs. bounded liveness;
+  - 3,500-line monolith slice drift through real `git diff -U0` (a +120-line insert, an end-straddling rewrite and a fully deleted slice);
+  - the real `SwarmEngine` at $0, driven by a scripted transport: `orch-w1` soft-caps at 120,800 tokens and `orch-w1-cont` plans from its checkpoint, then a wave-boundary re-plan of a task that outgrew its budget soft-caps `orch-w2` and `orch-w2-cont` splits it. `CircuitBreaker` soft-cap and `WRAP_UP` transitions are also stepped for 6 waves x 3 orchestrator instances (breaker level, not engine runs);
+  - fault injection: a lock left by a genuinely exited child process and a torn lock, each with 6 concurrent holders, the `_redcheck-*` sweep, both STALLED breakers through real engine runs (`REVIEW_STALLED_NO_DIFF`, `REVIEW_STALLED_IDENTICAL_PROOF_FAILURE`, one reviewer run each), red-on-base rejection, mutant byte restoration after a crash, and BFS exhaustive vs. bounded liveness;
   - a 5,000-file polyglot monorepo benchmark.
-- **`supervisor/slice-drift.ts`:** `git diff -U0` hunk math that re-anchors `:start-end` refs (`shifted`, `overlap`, `deleted`).
-- **`supervisor/repo-noise.ts`:** a deterministic lockfile, minified, generated and vendor classifier, and the scout's single negated noise glob.
+- **`supervisor/slice-drift.ts`:** `git diff -U0` hunk math that re-anchors `:start-end` refs (`shifted`, `overlap`, `deleted`). Each endpoint is mapped through its own hunk; a slice whose lines were all deleted is dropped from the refs and reported as `-> dropped (deleted)`.
+- **`supervisor/repo-noise.ts`:** a deterministic lockfile, minified, generated and vendor classifier, and the scout's single negated noise glob, which gives the same verdict as the classifier for every path.
+- **Eval target grader (`shared/schemas.ts`):** `parseEvalTarget`, `resolveEvalTarget` and `gradeFieldCheck` evaluate `field_equals`/`field_at_most`/`field_at_least` targets (`.field`, `[N]`, `[-N]`, `[*]`, `[key=value]`, `.length`). `validateEvalSuite` refuses a field-check target outside that grammar, and the two board-orchestration plan cases, `wave-cap` included, are graded against `packWaves` in Vitest.
 - **Eval cases:** 6 new cases bring the suites to 26: an ambiguous P1 ticket, a multi-service monorepo mission, a 20-task chain packed into 8 waves, monorepo read-after-write separation, a nested tsconfig alias import, and a Go service bugfix with red-on-base. The board and budgeting expectations are re-derived from `packWaves` and `measureTask` in Vitest.
 
 ### Changed
 
 - **Nearest-ancestor import configs (`FEAT-33`):** imports resolve through the nearest `tsconfig.json`/`jsconfig.json`, `go.mod` and `composer.json` inside the repo. Root-only repos behave exactly as before.
-- **`grep_repo`, `list_files` and the scout's root `Grep`** skip repository noise. `list_files` reports how many files it hid, and naming a noise directory as `path_prefix` still lists it.
+- **`grep_repo`, `list_files` and the scout's root `Grep`** skip repository noise. `list_files` reports how many files it hid. Naming a noise directory, or a noise file itself (`composer.lock`, `schema.generated.ts`), as `path_prefix` still lists and searches it.
 - **`coveredFilesDigest`** lists only the covered subtrees' blob OIDs. The digest is unchanged.
 - **Wave-boundary receipt refresh (`FEAT-22`)** re-anchors ranged refs before re-measuring, and stores the moved refs with the new receipt.
 - **Dashboard:** `paneBodyLines` windows Tab 1 and Tab 2 to the 72x22 pane, with a `+N more` summary row.
@@ -32,6 +34,9 @@ Enterprise scale hardening and a $0 soak suite. `skill_version` stays `0.1.0` an
 - **Missing proofs line on manual-check stops:** a run that finished with manual checks due sent a `NEEDS_USER` event with no `proof_summary`, so the wake-up had no `Proofs:` line. A "no verification" run, which always lists a manual check, never said `NOTHING WAS VERIFIED` in its wake-up. `NEEDS_USER` now carries an optional `proof_summary`, validated like `DONE`'s (found in a live tmux run).
 - **Pane height:** a run with more than 20 body rows (for example 26 ledger rows, which take 52 lines on Tab 2) overflowed the 20-row pane, and the Abort controls could scroll out of view.
 - **Slice drift:** a later wave's line-ranged read-only refs were re-sliced by stale line numbers after an earlier wave inserted or removed lines above them, so the worker silently received shifted code.
+- **Slice drift endpoints (review):** a hunk straddling a slice's end applied its post-end delta to the end, so `Mono.ts:10-20` with old 18..30 rewritten to 3 lines became `10-10`, and a slice whose lines were all deleted collapsed to a one-line anchor. Both endpoints are now mapped independently, and a deleted slice is dropped.
+- **Slice drift paths (review):** `git diff` quoted non-ASCII names (`café.ts`), and the `diff --git` header regex could not split paths with spaces, so those refs were never re-anchored. The diff now runs with `core.quotePath=false` and explicit `a/`/`b/` prefixes (so `diff.noprefix` in user config cannot change the keys), and paths come from `+++ b/<path>` (`--- a/<path>` for a deleted file).
+- **Noise prefixes and `.map` (review):** a `path_prefix` naming a lockfile or generated file returned `(no matches)`, and the scout glob hid every `*.map` while `list_files` showed first-party ones such as `src/routes.map`. Only source maps (`*.{js,mjs,cjs,css}.map`) are noise now, everywhere. `grep_repo` searches a file named exactly as `path_prefix` past the 1 MiB per-file cap and names any other file it skipped for size.
 
 ## [0.1.14] - 2026-12-10
 

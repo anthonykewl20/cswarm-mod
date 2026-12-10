@@ -954,12 +954,13 @@ export class SwarmEngine {
       const packet = packets.find(item => item.task_id === id)
       if (packet === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${id} has no packet`)
       // Earlier waves may have moved the lines a `:start-end` ref names: carry each range from the
-      // receipt's commit to this head before measuring, so the worker never gets shifted lines.
+      // receipt's commit to this head before measuring, so the worker never gets shifted lines. A
+      // slice whose lines were all deleted is dropped (reported `-> dropped (deleted)`).
       const measuredAt = receiptHeadOf(this.repoRoot, packet.receipt_hash)
       const anchored = measuredAt === undefined ? { refs: packet.read_only_refs, drift: [] } : reanchorRefs(this.repoRoot, measuredAt, head, packet.read_only_refs)
       if (anchored.drift.length > 0) {
         packet.read_only_refs = anchored.refs
-        drifted.push(...anchored.drift.map(item => `${id} ${item.from} -> ${item.to.slice(item.to.lastIndexOf(':') + 1)} (${item.kind})`))
+        drifted.push(...anchored.drift.map(item => `${id} ${item.from} -> ${item.to === null ? 'dropped' : item.to.slice(item.to.lastIndexOf(':') + 1)} (${item.kind})`))
       }
       const result = await this.measure(manifestOf(packet), head)
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })

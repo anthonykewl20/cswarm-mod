@@ -139,7 +139,7 @@ describe('repository noise filter', () => {
   it('the scout root Grep glob excludes .swarm/, .git/ and every noise rule in one negated alternation', () => {
     expect(ROOT_GREP_EXCLUDE_GLOB).toBe(NOISE_EXCLUDE_GLOB)
     expect(NOISE_EXCLUDE_GLOB.startsWith('!{.swarm/**,.git/**,')).toBe(true)
-    for (const part of ['**/node_modules/**', '**/vendor/**', '**/package-lock.json', '**/*.lock', '**/*.min.*', '**/*.generated.*']) expect(NOISE_EXCLUDE_GLOB).toContain(part)
+    for (const part of ['**/node_modules/**', '**/vendor/**', '**/package-lock.json', '**/*.lock', '**/*.min.js', '**/*.js.map', '**/*.generated.*']) expect(NOISE_EXCLUDE_GLOB).toContain(part)
     expect((NOISE_EXCLUDE_GLOB.match(/\{/g) ?? []).length).toBe(1)
   })
 })
