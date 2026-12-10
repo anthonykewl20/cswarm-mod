@@ -232,7 +232,7 @@ describe('disk rules', () => {
     expect(preflightMission(repo.root, ready()).summary.notes).toEqual([])
     repo.write('.env', 'DB_HOST=127.0.0.1\n')
     expect(preflightMission(repo.root, ready()).summary.notes).toEqual([UNTRACKED_ENV_NOTE])
-    expect(UNTRACKED_ENV_NOTE).toBe('Note: root .env is untracked; worktrees only contain tracked files + symlinked deps')
+    expect(UNTRACKED_ENV_NOTE).toBe('Note: root .env untracked; worktrees get tracked files + deps.')
   })
 
   it('runs in well under 100 ms with no shell', () => {
@@ -371,9 +371,9 @@ describe('pane copy', () => {
     const preview = planPreviewOf(built.mission)
     expect(formatProposalStaged(preview).split('\n')).toHaveLength(2)
     expect(formatProposalStaged({ ...preview, notes: [UNTRACKED_ENV_NOTE] }).split('\n')).toEqual([
-      'Staged plan "health-checks-batch-1" (3 files, 2 checks, 1 verify cmd).',
+      'Staged plan "health-checks-batch-1".',
       UNTRACKED_ENV_NOTE,
-      'Review in the Swarm panel — run /approve to start, or reply to adjust.',
+      'Review in the Swarm panel, then /approve or reply to adjust.',
     ])
   })
 })

@@ -210,4 +210,4 @@ export function formatPreflightRefusal(failures: readonly PreflightFailure[]): {
 }
 
 /** The one note a staged plan carries when the root .env will not exist in the worktrees. */
-export const UNTRACKED_ENV_NOTE = 'Note: root .env is untracked; worktrees only contain tracked files + symlinked deps'
+export const UNTRACKED_ENV_NOTE = 'Note: root .env untracked; worktrees get tracked files + deps.'

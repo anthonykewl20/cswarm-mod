@@ -2086,23 +2086,30 @@ export function formatMissionBrief(mission: MissionPacket, facts: ProposalFacts,
 /**
  * What propose_mission answers (v0.1.16): two plain lines, no Markdown, no hashes. The pane shows
  * the full Plan Preview; the mission hash reaches Main Chat in the routing hint once approved.
- *   Staged plan "csv-export" (2 files, 2 checks, 1 verify cmd).
- *   Review in the Swarm panel — run /approve to start, or reply to adjust.
+ *   Staged plan "csv-export".
+ *   Review in the Swarm panel, then /approve or reply to adjust.
  * A plan with verification off, or a preflight note (an untracked root .env), says so between the
  * two; a `/swarm` fast track says what to call.
  */
+/**
+ * The widest line of propose_mission's reply (bar a fast track's model-facing hash line): with a
+ * 36-character id it still fits an 80-column terminal's result preview (5 columns of `  ⎿  `).
+ */
+export const PROPOSAL_REPLY_MAX_COLUMNS = 64
+
 export function formatProposalStaged(
   preview: Pick<SwarmPlanPreview, 'missionId' | 'files' | 'checks' | 'verify' | 'verificationDisabled'> & { notes?: readonly string[] },
   fastTrack: { missionHash: string } | null = null,
 ): string {
-  const n = preview.verify.length
-  const lines = [`Staged plan "${preview.missionId}" (${pluralize(preview.files.length, 'file')}, ${pluralize(preview.checks.length, 'check')}, ${n} verify ${n === 1 ? 'cmd' : 'cmds'}).`]
+  // Each line fits PROPOSAL_REPLY_MAX_COLUMNS (v0.1.17): the host previews a result cut at the
+  // terminal width, mid-word (`… 1 verify cmd` / `).`), and the call's row already shows the counts.
+  const lines = [`Staged plan "${preview.missionId}".`]
   if (preview.verificationDisabled) lines.push(VERIFICATION_DISABLED_BRIEF_LINE)
   // The preflight's one-line notes (an untracked root .env), so Main Chat checks worktree test isolation.
   for (const note of preview.notes ?? []) lines.push(note.replace(/\s+/g, ' ').trim())
   lines.push(
     fastTrack === null
-      ? 'Review in the Swarm panel — run /approve to start, or reply to adjust.'
+      ? 'Review in the Swarm panel, then /approve or reply to adjust.'
       : `Fast track (/swarm): approved as staged. Call mcp__cswarm-mod__dispatch_swarm with mission_hash ${fastTrack.missionHash} now.`,
   )
   return lines.join('\n')
@@ -2250,7 +2257,7 @@ export function wakeMarker(nonce: string): string {
 }
 
 /** The Brief's warning line before /approve when the user turned verification off (v0.1.14). */
-export const VERIFICATION_DISABLED_BRIEF_LINE = 'Verification: DISABLED ("no verification" — report will state nothing was verified)'
+export const VERIFICATION_DISABLED_BRIEF_LINE = 'Verification: DISABLED ("no verification"); nothing is verified.'
 /** The wake-up proof line of a run whose verification was turned off in the brief (v0.1.14), verbatim. */
 export const NOTHING_VERIFIED_PROOFS_LINE = 'Proofs: NOTHING WAS VERIFIED (disabled via "no verification" in brief)'
 

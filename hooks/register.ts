@@ -7,6 +7,7 @@ import { ENV_VERIFIED_MAX, PREFLIGHT_MAX_FILES, formatPreflightRefusal, prefligh
 import type { PreflightCode, PreflightFailure } from '../shared/preflight'
 import { checkGhReadRequest } from '../shared/gh-policy'
 import { WORKER_CAPABILITIES } from '../shared/task-audit'
+import { TOOL_TITLES, cswarmToolOf, toolRowSummary } from '../shared/tool-row'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
@@ -39,6 +40,7 @@ import {
 import type { GovernanceMode, SwarmUiAction, SwarmUiState } from '../shared/ui-state'
 import type { SwarmControl, SwarmGovernance, SwarmPhase, SwarmSessionInfo } from '../types'
 import { DASHBOARD_PANE_ID, renderDashboard } from './pane-view'
+import { renderToolRow } from './tool-row-view'
 
 // Bump a shape when its value's type changes: a value an older version stored reads as initial.
 const ui = atom({ plugin: 'cswarm-mod', key: 'ui' } as const, initialUiState(), { shape: 'ui-5' })
@@ -675,11 +677,11 @@ export const register: Register = on => {
     // Every session starts in auto: /swarm-mode strict and off are the person's, per session.
     await update($, governance, () => ({ mode: 'auto' as GovernanceMode }))
     stickyGhUser = undefined
-    await $.tool.register({ name: 'scout_repo', ...SCOUT_TOOL }).catch(() => undefined)
-    await $.tool.register({ name: 'gh_read', ...GH_READ_TOOL }).catch(() => undefined)
-    await $.tool.register({ name: 'propose_mission', ...PROPOSE_TOOL }).catch(() => undefined)
-    await $.tool.register({ name: 'dispatch_swarm', ...DISPATCH_TOOL }).catch(() => undefined)
-    await $.tool.register({ name: 'open_swarm_panel', ...OPEN_PANEL_TOOL }).catch(() => undefined)
+    await $.tool.register({ name: 'scout_repo', title: TOOL_TITLES.scout_repo, ...SCOUT_TOOL }).catch(() => undefined)
+    await $.tool.register({ name: 'gh_read', title: TOOL_TITLES.gh_read, ...GH_READ_TOOL }).catch(() => undefined)
+    await $.tool.register({ name: 'propose_mission', title: TOOL_TITLES.propose_mission, ...PROPOSE_TOOL }).catch(() => undefined)
+    await $.tool.register({ name: 'dispatch_swarm', title: TOOL_TITLES.dispatch_swarm, ...DISPATCH_TOOL }).catch(() => undefined)
+    await $.tool.register({ name: 'open_swarm_panel', title: TOOL_TITLES.open_swarm_panel, ...OPEN_PANEL_TOOL }).catch(() => undefined)
     await $.command
       .register({
         name: 'approve',
@@ -1163,6 +1165,20 @@ export const register: Register = on => {
       context: [...(e.context ?? []), formatRoutingHint(state, (await read($, governance)).mode)],
     })
   }).catch(($, e, next) => next(e))
+
+  // A collapsed cswarm row reads like a native one (v0.1.17): `● Propose mission(id · 4 files ·
+  // 5 checks)` on the terminal once the call ends; the host's own row, with that one-line input,
+  // while it runs, after an interrupt and on other surfaces. ctrl+o shows the full input.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const tool = cswarmToolOf(e.props.tool)
+    if (tool === null || e.props.isExpanded === true) return next(e)
+    const summary = toolRowSummary(tool, e.props.input)
+    if (summary === null) return next(e)
+    if (e.surface !== 'terminal' || e.props.isRunning || e.props.isInterrupted) {
+      return next({ ...e, props: { ...e.props, input: { [summary.key]: summary.text } } })
+    }
+    return renderToolRow($.ui.resolve(e), TOOL_TITLES[tool], summary.text, e.props.isErrored)
+  })
 
   on('ui.render', { component: 'Pane', requestId: 'cswarm-dashboard' }, async ($, e) => {
     const state = await read($, ui)

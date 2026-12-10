@@ -2,6 +2,14 @@
 
 All notable changes to cswarm-mod are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Native tool rows
+
+- cswarm tools register a transcript `title` (`Scout`, `GitHub`, `Propose mission`, `Dispatch swarm`, `Swarm panel`). The host had drawn a `propose_mission` call as `cswarm-mod - propose_mission (MCP)(id: ..., goal: ..., files: [...], checks: [...], ...)`, wrapping every argument under the long name with a wide blank column on the left.
+- A `ToolUse` render hook (`shared/tool-row.ts`, `hooks/tool-row-view.tsx`) draws a finished, collapsed terminal row as a native one: `● Propose mission(rate-limiter-headers-ci · 4 files · 5 checks)`, with a green dot, or a red dot on an error. `dispatch_swarm` shows the first 12 characters of the hash, and `scout_repo` shows the question on one line. While a call runs, after an interrupt and on other surfaces, the host still draws the row, with the one-line input. ctrl+o shows the full input.
+- The `propose_mission` reply fits an 80-column result preview, which the host cuts at the terminal width mid-word (`… 1 verify cmd` / `).`). Every line is at most `PROPOSAL_REPLY_MAX_COLUMNS` (64) characters, even for a 36-character id: `Staged plan "<id>".` (the counts are on the row above it), `Note: root .env untracked; worktrees get tracked files + deps.`, `Verification: DISABLED ("no verification"); nothing is verified.` and `Review in the Swarm panel, then /approve or reply to adjust.` The fast-track line still carries the 64-hex mission_hash for the model, so it can still wrap.
+
 ## [0.1.16] - 2026-12-11
 
 Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. `docs/assets/` is not in the npm package.

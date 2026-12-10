@@ -348,7 +348,7 @@ describe('FEAT-40 coverage gate and waivers', () => {
     const facts = { mission_hash: 'b'.repeat(64), anchor_hash: 'a'.repeat(64), base_branch: 'main', base_commit: 'c'.repeat(40) }
     const mission = missionOf(anchorOf(['OC-1'], []), { goal: 'Spike it, no verification', verification_mode: 'disabled' })
     const brief = formatMissionBrief(mission, facts)
-    expect(VERIFICATION_DISABLED_BRIEF_LINE).toBe('Verification: DISABLED ("no verification" — report will state nothing was verified)')
+    expect(VERIFICATION_DISABLED_BRIEF_LINE).toBe('Verification: DISABLED ("no verification"); nothing is verified.')
     expect(brief.indexOf(VERIFICATION_DISABLED_BRIEF_LINE)).toBeGreaterThan(0)
     expect(brief.indexOf(VERIFICATION_DISABLED_BRIEF_LINE)).toBeLessThan(brief.indexOf('/approve'))
     expect(formatMissionBrief(missionOf(anchorOf(['OC-1'], [])), facts)).not.toContain('Verification: DISABLED')

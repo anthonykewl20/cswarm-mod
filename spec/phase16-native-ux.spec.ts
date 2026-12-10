@@ -19,6 +19,7 @@ import {
   panePlanLines,
   PANE_INNER_ROWS,
   PANE_TEXT_WIDTH,
+  PROPOSAL_REPLY_MAX_COLUMNS,
   ROUTING_POLICY,
   SCOUTING_STATUS,
   formatProposalStaged,
@@ -37,6 +38,7 @@ import {
   reduceUiState,
 } from '../shared/ui-state'
 import type { SwarmUiState } from '../shared/ui-state'
+import { UNTRACKED_ENV_NOTE } from '../shared/preflight'
 import { SKILL_MAX_LINES, scanPromptAudit, scanSkillMd } from '../supervisor/code-review-check'
 import { formatDoctorLine } from '../supervisor/doctor'
 import type { DoctorReport } from '../supervisor/doctor'
@@ -277,9 +279,20 @@ describe('propose_mission: a short flat plan normalized to OC-/INV-/PR- ids', ()
     const plan = staged().planPreview
     expect(plan).not.toBeNull()
     if (plan === null) return
-    expect(formatProposalStaged(plan)).toBe('Staged plan "csv-export" (2 files, 2 checks, 1 verify cmd).\nReview in the Swarm panel — run /approve to start, or reply to adjust.')
-    expect(formatProposalStaged({ ...plan, verify: ['npm test', 'npm run build'] }).split('\n')[0]).toBe('Staged plan "csv-export" (2 files, 2 checks, 2 verify cmds).')
+    expect(formatProposalStaged(plan)).toBe('Staged plan "csv-export".\nReview in the Swarm panel, then /approve or reply to adjust.')
     expect(formatProposalStaged(plan)).not.toMatch(/[#*{}`]|[0-9a-f]{64}/)
+  })
+
+  it('v0.1.17: every reply line fits PROPOSAL_REPLY_MAX_COLUMNS, so an 80-column result preview never cuts a word', () => {
+    const plan = staged().planPreview
+    expect(plan).not.toBeNull()
+    if (plan === null) return
+    const many = Array.from({ length: 12 }, (_, i) => `src/file-${i}.ts`)
+    const widest = formatProposalStaged({ ...plan, missionId: 'a'.repeat(36), files: many, verify: ['a', 'b', 'c', 'd'], verificationDisabled: true, notes: [UNTRACKED_ENV_NOTE] })
+    const lines = widest.split('\n')
+    expect(lines).toHaveLength(4)
+    for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(PROPOSAL_REPLY_MAX_COLUMNS)
+    expect(PROPOSAL_REPLY_MAX_COLUMNS + '  ⎿  '.length).toBeLessThan(80)
   })
 
   it('scout_repo answers plain text: the answer, then Files', () => {

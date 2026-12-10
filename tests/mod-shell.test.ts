@@ -136,13 +136,14 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   const signals: string[] = []
   const tools: string[] = []
   const schemas: Record<string, Record<string, unknown>> = {}
+  const titles: Record<string, string | undefined> = {}
   const commands: string[] = []
   const opened: string[][] = []
   const pieces: Piece[] = []
   let wake: (() => void) | null = null
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.register', (_, e) => (tools.push(e.name), (schemas[e.name] = e.inputSchema ?? {}), { value: { tool: TOOL(e.name) } }))
+  on('tool.register', (_, e) => (tools.push(e.name), (schemas[e.name] = e.inputSchema ?? {}), (titles[e.name] = e.title), { value: { tool: TOOL(e.name) } }))
   on('command.register', (_, e) => (commands.push(e.name), { value: { command: e.name } }))
   on('process.run', (_, e) => {
     runs.push([...e.argv])
@@ -174,7 +175,7 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
     await clock.settle()
     await clock.settle()
   }
-  return { schemas, origins, clock, runs, stdins, prompts, statuses, toasts, logs, opens, openArgs, signals, tools, commands, opened, feed }
+  return { schemas, titles, origins, clock, runs, stdins, prompts, statuses, toasts, logs, opens, openArgs, signals, tools, commands, opened, feed }
 }
 
 const cliOf = (runs: string[][]) => runs.map(argv => argv[2])
@@ -279,7 +280,7 @@ describe('approval state machine', () => {
     await start($)
     await say($, 'add csv export to reports, no verification')
     const disabled = okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission({ goal: 'Add CSV export to every report, no verification', verification_mode: 'disabled' }) } as never))
-    const warning = 'Verification: DISABLED ("no verification" — report will state nothing was verified)'
+    const warning = 'Verification: DISABLED ("no verification"); nothing is verified.'
     expect(disabled).toContain(warning)
     expect(disabled.indexOf(warning)).toBeLessThan(disabled.indexOf('/approve'))
     await say($, 'actually keep verification on')
@@ -292,7 +293,7 @@ describe('approval state machine', () => {
     await start($)
     await say($, 'add csv export to reports')
     const brief = await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never)
-    expect(okText(brief)).toBe('Staged plan "csv-export" (1 file, 1 check, 1 verify cmd).\nReview in the Swarm panel — run /approve to start, or reply to adjust.')
+    expect(okText(brief)).toBe('Staged plan "csv-export".\nReview in the Swarm panel, then /approve or reply to adjust.')
     expect(h.stdins.some(stdin => stdin?.includes(MISSION_ID) === true)).toBe(true)
     // Awaiting /approve is the person's move: no status line (Claude Code would draw it with ⚠).
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
@@ -456,7 +457,7 @@ describe('custom tool output shape (string results only)', () => {
     const { anchor_hash: _hash, ...anchor } = mission().outcome_anchor
     const { acceptance: _acceptance, ...given } = mission({ scope: ['/repo/todo.mjs'], outcome_anchor: anchor as MissionPacket['outcome_anchor'] })
     const brief = okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: given } as never))
-    expect(brief.split('\n')[0]).toBe('Staged plan "csv-export" (1 file, 1 check, 1 verify cmd).')
+    expect(brief.split('\n')[0]).toBe('Staged plan "csv-export".')
     expect(h.stdins.some(stdin => stdin?.includes('/repo/todo.mjs') === true)).toBe(true)
     // The pane previews the locked scope; the hash reaches Main Chat only once approved.
     const ui = await $.ui.mount(PANE)
@@ -1063,7 +1064,7 @@ describe('v0.1.16 native UX: auto governance, quiet drafts, flat plans, plain to
   const reached = (on: On) => on('tool.call', () => ({ result: 'reached the engine' }))
   const RUNNING = 'Swarm is running in the background. Wait for completion or run /swarm-abort first.'
   const flatPlan = { id: MISSION_ID, goal: 'Add CSV export to every report', files: ['src/report.ts', 'src/csv.ts'], checks: ['Every report exports as CSV', 'The header row names every column'], verify: ['npm test'] }
-  const STAGED = 'Staged plan "csv-export" (2 files, 2 checks, 1 verify cmd).\nReview in the Swarm panel — run /approve to start, or reply to adjust.'
+  const STAGED = 'Staged plan "csv-export".\nReview in the Swarm panel, then /approve or reply to adjust.'
   const MUTATING = ['Edit', 'Write', 'NotebookEdit', 'Bash', 'Agent'] as const
 
   test('a session starts in auto: native tools run while idle; five tools include open_swarm_panel', async ($, on) => {
@@ -1260,7 +1261,7 @@ describe('v0.1.16 native UX: auto governance, quiet drafts, flat plans, plain to
 
 describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /approve', () => {
   const flatPlan = { id: MISSION_ID, goal: 'Add CSV export to every report', files: ['src/report.ts', 'src/csv.ts'], checks: ['Every report exports as CSV', 'The header row names every column'], verify: ['npm test'] }
-  const ENV_NOTE = 'Note: root .env is untracked; worktrees only contain tracked files + symlinked deps'
+  const ENV_NOTE = 'Note: root .env untracked; worktrees get tracked files + deps.'
 
   test('a hedged plan ("starting point", "if unavailable ... unvalidated") is refused at $0: no CLI run, no pane, nothing to approve', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk })
@@ -1324,7 +1325,7 @@ describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /appr
     await start($)
     await say($, 'add csv export, e2e on local docker is up')
     const text = okText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, verify: ['npm test', 'bash scripts/run-e2e.sh'], env_verified: 'Probed: Docker up on :3000; e2e exited 0', allow_large_scope: true } as never))
-    expect(text.split('\n')).toEqual(['Staged plan "csv-export" (2 files, 2 checks, 2 verify cmds).', ENV_NOTE, 'Review in the Swarm panel — run /approve to start, or reply to adjust.'])
+    expect(text.split('\n')).toEqual(['Staged plan "csv-export".', ENV_NOTE, 'Review in the Swarm panel, then /approve or reply to adjust.'])
     const argv = h.runs[h.runs.length - 1] ?? []
     expect(argv.slice(2)).toEqual(['validate-mission', '--repo', CWD, '--stdin', '--preflight-json', '{"env_verified":"Probed: Docker up on :3000; e2e exited 0","allow_large_scope":true}'])
     const ui = await $.ui.mount(PANE)
@@ -1417,5 +1418,59 @@ describe('v0.1.16 hermetic bridge: readiness gate, worker capabilities, split-sc
     expect(table[0]).toMatch(/^\| Agent +\| Model +\| Trn \| +Peak \| Tokens \|$/)
     for (const line of table) expect(line.length, line).toBeLessThanOrEqual(58)
     for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(74)
+  })
+})
+
+describe('v0.1.17 native tool rows: `● Propose mission(id · N files · N checks)`', () => {
+  const FULL_PLAN = {
+    id: 'rate-limiter-headers-ci',
+    goal: 'Fix rate-limiter bugs, add HTTP rate-limit headers with tests, and harden the CI workflow.',
+    files: ['src/rate-limiter.js', 'src/http-guard.js', 'test/rate-limiter.test.js', '.github/workflows/ci.yml'],
+    checks: ['a', 'b', 'c', 'd', 'e'],
+    verify: ['npm test'],
+    guards: ['Exports keep existing fields and signatures'],
+  }
+  let mounts = 0
+  const row = (props: { input?: unknown; isExpanded?: boolean; isErrored?: boolean; tool?: string } = {}) => ({
+    plugin: 'cswarm-mod',
+    surface: 'terminal' as const,
+    component: 'ToolUse' as const,
+    requestId: `toolu_${++mounts}`,
+    props: {
+      tool_use_id: `toolu_${mounts}`,
+      tool: props.tool ?? TOOL('propose_mission'),
+      input: props.input ?? FULL_PLAN,
+      isRunning: false,
+      isErrored: props.isErrored ?? false,
+      isInterrupted: false,
+      ...(props.isExpanded !== undefined ? { isExpanded: props.isExpanded } : {}),
+    },
+  })
+
+  test('a finished collapsed row is one native line: bold title, then the plan in parentheses', async ($, on) => {
+    const h = harness(on)
+    await start($)
+    expect(h.titles).toEqual({ scout_repo: 'Scout', gh_read: 'GitHub', propose_mission: 'Propose mission', dispatch_swarm: 'Dispatch swarm', open_swarm_panel: 'Swarm panel' })
+    const ui = await $.ui.mount(row())
+    const title = await ui.find({ text: /^Propose mission$/ })
+    expect(title?.props.bold).toBe(true)
+    expect(await ui.find({ text: /\(rate-limiter-headers-ci · 4 files · 5 checks · 1 verify cmd\)$/ })).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /^●$/ }))?.props.color).toBe('success')
+    expect(await ui.find({ text: /Fix rate-limiter bugs/ })).toBeUndefined()
+  })
+
+  test('an errored row keeps the native red dot', async ($, on) => {
+    harness(on)
+    await start($)
+    const ui = await $.ui.mount(row({ isErrored: true }))
+    expect((await ui.find({ type: 'Text', text: /^●$/ }))?.props.color).toBe('error')
+  })
+
+  test('ctrl+o (expanded) and other tools keep the host row', async ($, on) => {
+    harness(on)
+    await start($)
+    expect(await (await $.ui.mount(row({ isExpanded: false }))).find({ text: /^Propose mission$/ })).toBeDefined()
+    expect(await (await $.ui.mount(row({ isExpanded: true }))).find({ text: /^Propose mission$/ })).toBeUndefined()
+    expect(await (await $.ui.mount(row({ tool: 'mcp__other__propose_mission' }))).find({ text: /^Propose mission$/ })).toBeUndefined()
   })
 })
