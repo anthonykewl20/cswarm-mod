@@ -5,8 +5,8 @@
 // unavailable, workers should report the ticket as unvalidated"). The gate refuses each of those
 // mechanically ($0, no model call) before PENDING_APPROVAL is written:
 //   PREFLIGHT_UNRESOLVED_REQUIREMENTS, PREFLIGHT_HEDGED_PLAN, PREFLIGHT_SCOPE_INVALID,
-//   PREFLIGHT_BATCH_TOO_LARGE, PREFLIGHT_HOST_DELIVERY_IN_WORKER, PREFLIGHT_VERIFY_INVALID,
-//   PREFLIGHT_ENV_UNPROBED;
+//   PREFLIGHT_BATCH_TOO_LARGE, PREFLIGHT_OUT_OF_SANDBOX (was HOST_DELIVERY_IN_WORKER),
+//   PREFLIGHT_VERIFY_INVALID (absorbed ENV_UNPROBED); the hermetic bridge adds UNRESOLVED_TICKETS;
 // Main Chat's routing context carries the pre-plan /approve checklist; the pane says
 // `Draft set aside · <id>` (fits 64 cols) and the Plan Preview shows an `Env` line.
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
@@ -15,7 +15,8 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { flatMissionToPacket } from '../shared/flat-mission'
-import { ENV_VERIFIED_MAX, HOST_DELIVERY, PREFLIGHT_MAX_FILES, UNTRACKED_ENV_NOTE, formatPreflightRefusal, preflightPlanOf, preflightText } from '../shared/preflight'
+import { ENV_VERIFIED_MAX, PREFLIGHT_MAX_FILES, UNTRACKED_ENV_NOTE, formatPreflightRefusal, preflightPlanOf, preflightText } from '../shared/preflight'
+import { outOfSandbox } from '../shared/task-audit'
 import { PANE_TEXT_WIDTH, ROUTING_POLICY, formatProposalStaged, initialUiState, paneFrameLines, planPreviewOf, reduceUiState } from '../shared/ui-state'
 import type { SwarmUiState } from '../shared/ui-state'
 import { SKILL_MAX_LINES } from '../supervisor/code-review-check'
@@ -89,39 +90,41 @@ describe('the four dry-run failure modes are refused before anything is staged',
     expect(preflightMission(repo.root, ready({ files: files.slice(0, 12) })).ok).toBe(true)
   })
 
-  it('scripts/safe-merge (and gh pr create / git push) in worker verify or checks is host delivery', () => {
+  it('scripts/safe-merge (and gh / git push) in worker verify or checks is out of the worker sandbox', () => {
     const repo = appRepo()
     const result = preflightMission(repo.root, ready({ verify: ['npm test', 'scripts/safe-merge'], checks: ['A PR is opened with gh pr create'] }))
-    expect(codesOf(result)).toEqual(['PREFLIGHT_HOST_DELIVERY_IN_WORKER'])
+    expect(codesOf(result)).toEqual(['PREFLIGHT_OUT_OF_SANDBOX'])
     expect(result.failures.map(failure => failure.detail)).toEqual([
-      'verify[1] runs "safe-merge": "scripts/safe-merge"',
-      'checks[0] needs a worker to run "gh pr create": "A PR is opened with gh pr create"',
+      'verify[1] needs safe-merge, which a worker\'s isolated worktree does not have: "scripts/safe-merge"',
+      'checks[0] needs gh, which a worker\'s isolated worktree does not have: "A PR is opened with gh pr create"',
     ])
-    for (const cmd of ['git push origin HEAD', 'gh pr merge 12 --squash', 'gh issue close 4', 'GH PR CREATE --fill']) expect(HOST_DELIVERY.test(cmd), cmd).toBe(true)
-    for (const cmd of ['npm test', 'git status', 'gh pr view 3']) expect(HOST_DELIVERY.test(cmd), cmd).toBe(false)
+    // Workers have no gh at all (hermetic bridge): reads like `gh pr view` are out of sandbox too.
+    for (const cmd of ['git push origin HEAD', 'gh pr merge 12 --squash', 'gh issue close 4', 'GH PR CREATE --fill', 'gh pr view 3']) expect(outOfSandbox(cmd), cmd).toBeDefined()
+    for (const cmd of ['npm test', 'git status', 'git diff HEAD~1']) expect(outOfSandbox(cmd), cmd).toBeUndefined()
   })
 
   it('an unprobed scripts/run-e2e.sh needs env_verified; a 1-line probe summary lets it through', () => {
     const repo = appRepo()
     const unprobed = preflightMission(repo.root, ready({ verify: ['npm test', 'bash scripts/run-e2e.sh'] }))
-    expect(codesOf(unprobed)).toEqual(['PREFLIGHT_ENV_UNPROBED'])
-    expect(unprobed.failures[0]?.detail).toBe('verify "bash scripts/run-e2e.sh" needs an external stack/network/E2E target, and env_verified is missing')
+    expect(codesOf(unprobed)).toEqual(['PREFLIGHT_VERIFY_INVALID'])
+    expect(unprobed.failures[0]?.detail).toBe('verify "bash scripts/run-e2e.sh" needs a local Docker/E2E/network target, and env_verified is missing')
     const probed = preflightMission(repo.root, ready({ verify: ['npm test', 'bash scripts/run-e2e.sh'], env_verified: 'Probed: Docker up on :3000; Playwright local target exited 0' }))
     expect(probed.ok).toBe(true)
     expect(probed.summary.env_verified).toBe('Probed: Docker up on :3000; Playwright local target exited 0')
     const long = preflightMission(repo.root, ready({ verify: ['bash scripts/run-e2e.sh'], env_verified: 'x'.repeat(ENV_VERIFIED_MAX + 1) }))
-    expect(codesOf(long)).toEqual(['PREFLIGHT_ENV_UNPROBED'])
+    expect(codesOf(long)).toEqual(['PREFLIGHT_VERIFY_INVALID'])
   })
 
   it('the refusal names the codes, one bullet per problem, and what to do next', () => {
     const refusal = formatPreflightRefusal([
       { code: 'PREFLIGHT_HEDGED_PLAN', detail: 'goal says "starting point": "x"' },
-      { code: 'PREFLIGHT_ENV_UNPROBED', detail: 'verify "playwright test" needs an external stack/network/E2E target, and env_verified is missing' },
+      { code: 'PREFLIGHT_VERIFY_INVALID', detail: 'verify "playwright test" needs a local Docker/E2E/network target, and env_verified is missing' },
     ])
-    expect(refusal.headline).toBe('propose_mission refused: PREFLIGHT_HEDGED_PLAN, PREFLIGHT_ENV_UNPROBED (nothing was staged).')
+    // Pre-wrapped at word boundaries within 88 columns (hermetic bridge); unwrap to compare the text.
+    expect(refusal.headline.replace(/\n {2}/g, ' ')).toBe('propose_mission refused: PREFLIGHT_HEDGED_PLAN, PREFLIGHT_VERIFY_INVALID (nothing was staged).')
     expect(refusal.details[0]).toBe('PREFLIGHT_HEDGED_PLAN: goal says "starting point": "x"')
     expect(refusal.details.join('\n')).toContain('AskUserQuestion')
-    expect(refusal.details.join('\n')).toContain('Verify command depends on external stack/network/E2E. Probe the actual script, stack, and target reachability in Main Chat first')
+    expect(refusal.details.join('\n').replace(/\n {2}/g, ' ')).toContain('A Docker/Playwright/E2E/network verify also needs env_verified (one line on what you probed)')
   })
 })
 
@@ -270,7 +273,7 @@ describe('supervisor-cli propose / validate-mission --stdin run the gate first',
     const built = flatMissionToPacket(ready({ verify: ['bash scripts/run-e2e.sh'] }))
     if (!built.ok) throw new Error(built.errors.join('; '))
     const refused = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify(built.mission)], repo.root)
-    expect(refused.json.code).toBe('PREFLIGHT_ENV_UNPROBED')
+    expect(refused.json.code).toBe('PREFLIGHT_VERIFY_INVALID')
     const probed = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify(built.mission), '--preflight-json', JSON.stringify({ env_verified: 'Probed: stack up' })], repo.root)
     expect(probed.code, probed.stdout).toBe(0)
   })

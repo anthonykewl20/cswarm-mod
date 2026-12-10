@@ -172,12 +172,12 @@ describe('2. the health-m26-grouped plan is refused at $0, before /approve', () 
     expect(codes({ tickets: [1, 2, 3, 4, 5, 6] })).toEqual(['PREFLIGHT_BATCH_TOO_LARGE'])
   })
 
-  it('supervisor-cli validate-mission --preflight-json refuses the m26 plan with codes and stages nothing; without the flag the legacy path is unchanged', () => {
+  it('supervisor-cli validate-mission refuses the m26 plan on every staging form (--stdin, with or without --preflight-json) and stages nothing; a person\'s --mission file skips the gate', () => {
     const repo = repoWith({ 'scripts/safe-merge': '#!/bin/sh\n' })
     const packet = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'scripts/safe-merge --dry-run' }]), { mission_id: 'health-m26-grouped', goal: 'G2-verdicts: fix #3923, #3924, #3927, #3928, #3937, #3938, #3939', scope: ['src/index.ts'] })
-    const run = (extra: string[]) => {
+    const run = (extra: string[], form: string[] = ['--stdin']) => {
       try {
-        return { code: 0, json: JSON.parse(execFileSync('node', [CLI, 'validate-mission', '--repo', repo.root, '--stdin', ...extra], { input: JSON.stringify(packet), encoding: 'utf8' }).trim().split('\n').pop() as string) }
+        return { code: 0, json: JSON.parse(execFileSync('node', [CLI, 'validate-mission', '--repo', repo.root, ...form, ...extra], { input: JSON.stringify(packet), encoding: 'utf8' }).trim().split('\n').pop() as string) }
       } catch (error) {
         const e = error as { status: number; stdout: string }
         return { code: e.status, json: JSON.parse(e.stdout.trim().split('\n').pop() as string) }
@@ -186,8 +186,32 @@ describe('2. the health-m26-grouped plan is refused at $0, before /approve', () 
     const gated = run(['--preflight-json', '{}'])
     expect(gated.code).toBe(1)
     expect(gated.json.codes).toEqual(expect.arrayContaining(['PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX']))
+    const bare = run([])
+    expect(bare.code).toBe(1)
+    expect(bare.json.codes).toEqual(gated.json.codes)
     expect(existsSync(join(repo.root, '.swarm', 'proposed-mission.json'))).toBe(false)
-    expect(run([]).json.ok).toBe(true)
+    // Mode A: a person's own mission file is validated structurally only, and nothing is staged.
+    const file = join(repo.root, '..', `m26-${Date.now()}.json`)
+    writeFileSync(file, JSON.stringify(packet))
+    const modeA = run([], ['--mission', file])
+    expect(modeA.json.ok).toBe(true)
+    expect(modeA.json.codes).toBeUndefined()
+    expect(existsSync(join(repo.root, '.swarm', 'proposed-mission.json'))).toBe(false)
+  })
+})
+
+describe('2b. the CLI hydrates tickets when it stages', () => {
+  it('validate-mission --stdin with tickets + spec_file stages the plan and writes .swarm/context/<id>-context.md (0 gh calls: the spec documents the ticket)', () => {
+    const repo = repoWith({ '.swarm-specs/g2.md': '# G2\n\n## #12 Verdict badge\n\nsrc/index.ts: badgeOf(verdict) returns "warn" for degraded probes.\n' })
+    const packet = missionOf(anchorOf(['OC-1'], []), { mission_id: 'g2-badge', goal: 'Fix the verdict badge for #12', scope: ['src/index.ts'] })
+    const out = JSON.parse(
+      execFileSync('node', [CLI, 'validate-mission', '--repo', repo.root, '--stdin', '--preflight-json', JSON.stringify({ tickets: [12], spec_file: '.swarm-specs/g2.md' })], { input: JSON.stringify(packet), encoding: 'utf8' }).trim().split('\n').pop() as string,
+    )
+    expect(out.ok, JSON.stringify(out)).toBe(true)
+    expect(out.preflight.context).toEqual({ path: '.swarm/context/g2-badge-context.md', tickets: [12], bytes: expect.any(Number) })
+    const context = readFileSync(join(repo.root, '.swarm', 'context', 'g2-badge-context.md'), 'utf8')
+    expect(context).toContain('badgeOf(verdict) returns "warn"')
+    expect(existsSync(join(repo.root, '.swarm', 'proposed-mission.json'))).toBe(true)
   })
 })
 

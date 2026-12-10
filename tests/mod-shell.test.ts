@@ -1284,7 +1284,7 @@ describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /appr
     expect((await slash($, 'approve')).text).toBe('No plan is waiting for approval.')
   })
 
-  test('oversized, host-delivery and unprobed-E2E plans are refused with their codes before any CLI run', async ($, on) => {
+  test('oversized, out-of-sandbox and unprobed-E2E plans are refused with their codes before any CLI run', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk })
     await start($)
     const before = h.runs.length
@@ -1292,11 +1292,13 @@ describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /appr
     const big = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, files } as never))
     expect(big.split('\n')[0]).toBe('propose_mission refused: PREFLIGHT_BATCH_TOO_LARGE (nothing was staged).')
     const merge = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, verify: ['npm test', 'scripts/safe-merge'] } as never))
-    expect(merge).toContain('- PREFLIGHT_HOST_DELIVERY_IN_WORKER: verify[1] runs "safe-merge": "scripts/safe-merge"')
-    expect(merge).toContain('after the swarm reaches DONE')
+    const flat = (text: string) => text.replace(/\n {2}/g, ' ')
+    expect(flat(merge)).toContain('- PREFLIGHT_OUT_OF_SANDBOX: verify[1] needs safe-merge, which a worker\'s isolated worktree does not have: "scripts/safe-merge"')
+    expect(flat(merge)).toContain('or after DONE (gh pr create, scripts/safe-merge, live-DEV checks)')
+    for (const line of merge.split('\n')) expect(line.length, line).toBeLessThanOrEqual(88)
     const e2e = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, verify: ['bash scripts/run-e2e.sh'] } as never))
-    expect(e2e.split('\n')[0]).toBe('propose_mission refused: PREFLIGHT_ENV_UNPROBED (nothing was staged).')
-    expect(e2e).toContain('Verify command depends on external stack/network/E2E.')
+    expect(e2e.split('\n')[0]).toBe('propose_mission refused: PREFLIGHT_VERIFY_INVALID (nothing was staged).')
+    expect(flat(e2e)).toContain('A Docker/Playwright/E2E/network verify also needs env_verified')
     const glob = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, files: ['src/**/*.ts'] } as never))
     expect(glob.split('\n')[0]).toBe('propose_mission refused: PREFLIGHT_SCOPE_INVALID (nothing was staged).')
     expect(h.runs.length).toBe(before)
@@ -1307,7 +1309,8 @@ describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /appr
     const h = harness(on, { 'validate-mission': refused })
     await start($)
     const text = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, verify: ['npm run test:unit'] } as never))
-    expect(text.split('\n')).toEqual([
+    for (const line of text.split('\n')) expect(line.length, line).toBeLessThanOrEqual(88)
+    expect(text.replace(/\n {2}/g, ' ').split('\n')).toEqual([
       'propose_mission refused: PREFLIGHT_VERIFY_INVALID (nothing was staged).',
       '- PREFLIGHT_VERIFY_INVALID: verify[0] "npm run test:unit": package.json has no "test:unit" script (scripts: test)',
       expect.stringMatching(/^- Next \(PREFLIGHT_VERIFY_INVALID\): /),

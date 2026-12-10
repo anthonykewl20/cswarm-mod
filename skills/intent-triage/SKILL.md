@@ -26,17 +26,16 @@ The Mod adds these rules once per conversation (`prompt.context`), and a short p
 Context order: GitHub through `gh_read` (`gh_user` defaults to the account `CLAUDE.md` names; never
 shell `$()`), third-party `mcp__*` servers and `WebFetch`/`WebSearch`, then local code.
 
-**Workers have** an isolated git worktree, scoped read/edit/search/diff and the verify gate (they
-run your tests, build and typecheck). **They lack** gh and ticket bodies, SSH, VPN, live DEV and
-host scripts (`scripts/safe-merge`, `dev-session`): Main Chat does those before or after a swarm.
+**Workers have** an isolated worktree, scoped read/edit and the verify gate (tests, build, typecheck);
+**they lack** gh, ticket bodies, SSH, VPN, live DEV and host scripts: Main Chat does those.
 
 ## 2. Pre-plan checklist (`/approve` runs unattended; a missing prerequisite halts it)
 1. **Gather & probe first**: Read/Grep/Glob (or `scout_repo`) every target file; read the scripts
    verify will run; probe any stack or env with read-only Bash; read cited tickets via `gh_read`.
 2. **Stop & ask on any gap**: an uncertain requirement, credential, stack or target environment
    goes to `AskUserQuestion` first (1-4 questions; 5 as a numbered list). No plan with caveats.
-3. **Batch**: milestones split into self-contained 1-5 ticket batches (<= 12 files), staged one at
-   a time (file-disjoint); `gh pr create`, safe-merge and live-DEV checks run here after DONE.
+3. **Batch & separate concerns**: 1-5 self-contained tickets, <= 12 files (else `allow_large_scope`
+   if asked), staged as one batch at a time; PRs, safe-merge and live-DEV checks: here after DONE.
 The gate refuses anything else mechanically (`PREFLIGHT_*`): fix the cause, do not reword it.
 
 ## 3. Stage, then stop
