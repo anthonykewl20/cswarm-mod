@@ -41,4 +41,5 @@ user-invocable: false
 
 ## 5. Proof for DevOps tasks
 - The $0 workflow audit (DEVOPS-01..08) runs on every touched workflow, action, `dependabot.yml` and `CODEOWNERS`; fix blocking findings, or waive one with `# cswarm-waive: DEVOPS-0N <reason>`.
+- Editing an existing workflow: fix blocking DEVOPS-01..06 and the requested items with minimal surgical diffs; add no unrequested `concurrency` block, trigger or unrelated step rewrite.
 - Prefer a verify_cmd that parses what you changed (`actionlint` when present, `docker build --check`, `make -n`), not a live deploy.

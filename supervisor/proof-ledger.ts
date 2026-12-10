@@ -66,6 +66,15 @@ export type TaskCheck = { task_id: string; assurance_level: 'exhaustive' | 'boun
 export const TASK_CHECKS_MAX = 200
 export const EXCUSED_FILES_MAX = 50
 
+/**
+ * v0.1.16 post-merge combined wave gate rows: what ran on the merged `_staging` tree before the
+ * wave's review. `DEVOPS_AUDIT` is the $0 workflow audit of the wave's .github/ and CODEOWNERS files.
+ */
+export type IntegrationGate = 'PR_COMMANDS' | 'TEST_TAMPER_FOCUS_OR_SKIP' | 'BASE_REGRESSION_BROKEN' | 'DEVOPS_AUDIT'
+export const INTEGRATION_GATES: readonly IntegrationGate[] = ['PR_COMMANDS', 'TEST_TAMPER_FOCUS_OR_SKIP', 'BASE_REGRESSION_BROKEN', 'DEVOPS_AUDIT']
+export type IntegrationCheck = { wave: number; cycle: number; gate: IntegrationGate; status: 'PASS' | 'FAIL' | 'SKIPPED'; detail: string }
+export const INTEGRATION_CHECKS_MAX = 200
+
 export type MutationSummary = { tasks_checked: number; mutants_tested: number; mutants_killed: number; red_on_base_verified: number }
 
 export type FixDispositionRecord = { wave: number; cycle: number; finding_id: string; action: 'FIXED' | 'DISPUTED'; ref: string; summary: string; verified: boolean }
@@ -89,6 +98,8 @@ export type ProofLedger = {
   task_checks?: TaskCheck[]
   /** v0.1.14: the last coverage gate: changed non-test files checked, and any left uncovered. */
   coverage?: { checked_files: number; uncovered: string[] }
+  /** v0.1.16: the post-merge combined wave gate, one row per gate per wave cycle. */
+  integration_checks?: IntegrationCheck[]
 }
 
 export const WAIVERS_MAX = 200
@@ -185,6 +196,22 @@ export function proofLedgerErrors(value: unknown): string[] {
     const coverage = value.coverage
     if (!isObject(coverage) || !isInt(coverage.checked_files) || !fileList(coverage.uncovered, EXCUSED_FILES_MAX)) errors.push('coverage: { checked_files, uncovered }')
   }
+  if (value.integration_checks !== undefined) {
+    if (!Array.isArray(value.integration_checks) || value.integration_checks.length > INTEGRATION_CHECKS_MAX) errors.push(`integration_checks: an array of at most ${INTEGRATION_CHECKS_MAX}`)
+    else
+      value.integration_checks.forEach((item, index) => {
+        if (
+          !isObject(item) ||
+          !isInt(item.wave, 1) ||
+          !isInt(item.cycle, 1) ||
+          !INTEGRATION_GATES.includes(item.gate as IntegrationGate) ||
+          !['PASS', 'FAIL', 'SKIPPED'].includes(item.status as string) ||
+          !oneLine(item.detail, 300)
+        ) {
+          errors.push(`integration_checks[${index}]: { wave, cycle, gate, status, detail }`)
+        }
+      })
+  }
   if (!isInt(value.cached_reuse_count)) errors.push('cached_reuse_count: an integer >= 0')
   if (!Array.isArray(value.dispositions) || value.dispositions.length > DISPOSITIONS_MAX) errors.push(`dispositions: an array of at most ${DISPOSITIONS_MAX}`)
   else
@@ -250,6 +277,7 @@ export function readProofLedgerFile(repoRoot: string, missionId: string, anchorH
     ledger.mutation_summary.tasks_checked === 0 &&
     ledger.mutation_summary.red_on_base_verified === 0 &&
     (ledger.task_checks ?? []).length === 0 &&
+    (ledger.integration_checks ?? []).length === 0 &&
     ledger.verification_mode === undefined
   return empty ? null : ledger
 }
@@ -468,6 +496,15 @@ export function uncoveredFiles(changed: readonly string[], ledger: ProofLedger):
     ...ledger.waivers.flatMap(waiver => waiver.excused_files ?? []),
   ])
   return changed.filter(path => !covered.has(path))
+}
+
+/** Records one combined-gate row (a row for the same wave, cycle and gate is replaced). */
+export function recordIntegrationCheck(ledger: ProofLedger, check: IntegrationCheck): void {
+  const list = ledger.integration_checks ?? (ledger.integration_checks = [])
+  const row: IntegrationCheck = { ...check, detail: check.detail.replace(/[\x00-\x1f\x7f<>]/g, ' ').slice(0, 300) }
+  const index = list.findIndex(item => item.wave === check.wave && item.cycle === check.cycle && item.gate === check.gate)
+  if (index >= 0) list[index] = row
+  else if (list.length < INTEGRATION_CHECKS_MAX) list.push(row)
 }
 
 /** Waiver reasons as short tags for the one-line wake-up summary. */

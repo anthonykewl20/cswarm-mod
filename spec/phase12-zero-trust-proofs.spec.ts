@@ -90,6 +90,12 @@ const STRONG_TEST = [
   "eq(canVote(30, false), false, 'non-citizen')",
   '',
 ].join('\n')
+const AGE_TEST = [
+  "import { canVote } from '../src/vote.mjs'",
+  "if (canVote(18, true) !== true) throw new Error('adult at 18')",
+  "if (canVote(17, true) !== false) throw new Error('minor')",
+  '',
+].join('\n')
 const BASE_PASSING_TEST = "import { canVote } from '../src/vote.mjs'\nif (canVote(40, true) !== true) throw new Error('adult')\n"
 const VERIFY = 'sh bin/vitest run'
 
@@ -342,15 +348,15 @@ describe('red-on-base bugfix gate', () => {
     // The killed mutant was restored before the commit: the staging branch holds the worker's exact bytes.
     expect(repo.git('show', `${run.board.staging_branch}:src/vote.mjs`)).toBe(FIXED.trimEnd())
     expect(run.board.decisions.some(item => /^RED_ON_BASE w1-T1: test\/vote\.test\.mjs exited 1 on the staging base/.test(item.decision))).toBe(true)
-    expect(run.board.decisions.some(item => /^MICRO_MUTATION w1-T1: 1 killed of 1 tested \(3 site\(s\), stopped at the first kill\)/.test(item.decision))).toBe(true)
+    expect(run.board.decisions.some(item => /^MICRO_MUTATION w1-T1: 3 killed of 3 tested \(3 of 3 site\(s\), stratified\)/.test(item.decision))).toBe(true)
     const ledger = ledgerOf(repo.root)
     expect(statSync(proofLedgerPath(repo.root)).mode & 0o777).toBe(0o600)
-    expect(ledger.mutation_summary).toEqual({ tasks_checked: 1, mutants_tested: 1, mutants_killed: 1, red_on_base_verified: 1 })
+    expect(ledger.mutation_summary).toEqual({ tasks_checked: 1, mutants_tested: 3, mutants_killed: 3, red_on_base_verified: 1 })
     expect(ledger.entries).toEqual([expect.objectContaining({ proof_id: 'PR-1', status: 'VERIFIED', command_sha256: commandSha256('true'), exit_code: 0 })])
     expect(ledger.entries[0]?.covered_tree_or_files_hash).toMatch(/^files:[0-9a-f]{64}$/)
     const done = ofType(run.events, 'DONE')[0]
-    expect(done?.proof_summary).toEqual({ verified: 1, total: 1, red: 1, killed: 1, mutants_tested: 1, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 } })
-    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 verified (1 sampled) · red-on-base 1 · mutants 1/1 killed · waivers 0')
+    expect(done?.proof_summary).toEqual({ verified: 1, total: 1, red: 1, killed: 3, mutants_tested: 3, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 } })
+    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 verified (1 sampled) · red-on-base 1 · mutants 3/3 killed · waivers 0')
     const html = readFileSync(reportPath(repo.root), 'utf8')
     expect(statSync(reportPath(repo.root)).mode & 0o777).toBe(0o600)
     expect(bytes(html)).toBeLessThan(REPORT_MAX_BYTES)
@@ -400,27 +406,33 @@ describe('micro-mutator', () => {
   it('WEAK_TESTS_SURVIVED_ALL_MUTANTS: every mutant survived, listing relPath:line flips; the worktree file is restored', { timeout: SLOW }, async () => {
     const repo = voteRepo()
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('feature'), worker: writes({ 'src/vote.mjs': FIXED }) }))
-    expect(run.result.reason).toMatch(/^WEAK_TESTS_SURVIVED_ALL_MUTANTS: T1: `sh bin\/vitest run` still passed with each of 3 single-token mutants: src\/vote\.mjs:2 ===->!==, src\/vote\.mjs:2 >=->>, src\/vote\.mjs:2 &&->\|\|/)
+    expect(run.result.reason).toMatch(/^WEAK_TESTS_SURVIVED_ALL_MUTANTS: T1: `sh bin\/vitest run` still passed with each of 3 single-token mutants: src\/vote\.mjs:2 >=->>, src\/vote\.mjs:2 ===->!==, src\/vote\.mjs:2 &&->\|\|/)
     expect(ledgerOf(repo.root).mutation_summary).toMatchObject({ tasks_checked: 1, mutants_tested: 3, mutants_killed: 0 })
     expect(readLessons(repo.root).lessons.find(item => item.trigger_code === 'WEAK_TESTS_SURVIVED_ALL_MUTANTS')?.rule).toBe(
-      'Tests on .mjs code survived equality mutants: assert exact results and boundaries, not only that code runs.',
+      'Tests on .mjs code survived boundary mutants: assert exact results and boundaries, not only that code runs.',
     )
   })
 
-  it('fewer than 2 sites: informational only, waived insufficient_mutable_operators, merges', { timeout: SLOW }, async () => {
+  it('fewer than 2 sites: waived insufficient_mutable_operators, merges once its one mutant is killed', { timeout: SLOW }, async () => {
     const repo = voteRepo()
-    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('feature'), worker: writes({ 'src/vote.mjs': ONE_SITE }) }))
-    expect(run.result.status).toBe('DONE')
+    const run = await runMission(
+      repo,
+      missionOf(anchorOf(['OC-1'], [])),
+      new ScriptedTransport({ orchestrator: votePlan('feature', ['src/vote.mjs', 'test/vote.test.mjs']), worker: writes({ 'src/vote.mjs': ONE_SITE, 'test/vote.test.mjs': AGE_TEST }) }),
+    )
+    expect(run.result.status, run.result.reason).toBe('DONE')
     const ledger = ledgerOf(repo.root)
-    expect(ledger.mutation_summary.mutants_tested).toBeLessThanOrEqual(1)
+    expect(ledger.mutation_summary).toMatchObject({ mutants_tested: 1, mutants_killed: 1 })
     expect(ledger.waivers).toEqual([{ scope_id: 'T1', gate: 'micro_mutation', reason: 'insufficient_mutable_operators' }])
     expect(ofType(run.events, 'DONE')[0]?.proof_summary?.tags).toEqual(['few-ops'])
   })
 
   it('wiring tasks waive the vacuous and mutation gates explicitly', { timeout: SLOW }, async () => {
     const repo = voteRepo()
-    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('wiring'), worker: writes({ 'src/vote.mjs': FIXED }) }))
-    expect(run.result.status).toBe('DONE')
+    // v0.1.16: only a logic-free wiring change keeps the label's waivers (a re-export, a constant).
+    const WIRED = `${BUGGY}export { canVote as isEligible }\nexport const VOTE_MODULE = 'vote'\n`
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('wiring'), worker: writes({ 'src/vote.mjs': WIRED }) }))
+    expect(run.result.status, run.result.reason).toBe('DONE')
     expect(ledgerOf(repo.root).waivers).toEqual([
       { scope_id: 'T1', gate: 'vacuous_test', reason: 'wiring_task' },
       { scope_id: 'T1', gate: 'micro_mutation', reason: 'wiring_task' },

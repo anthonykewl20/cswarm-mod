@@ -93,9 +93,10 @@ describe('terminal board auto-archival between consecutive missions', () => {
     expect(mode(archived)).toBe(0o700)
     expect(JSON.parse(readFileSync(join(archived, 'board.json'), 'utf8'))).toMatchObject({ status: 'DONE', mission: { mission_id: MISSION_ID } })
     for (const file of ['task-packets.json', 'execution-plan.md']) expect(existsSync(join(archived, file))).toBe(true)
-    // Mission 1's branch stays in git; the staging worktree now belongs to mission 2.
+    // Both missions' branches stay in git; v0.1.16: mission 2's DONE released the _staging worktree.
     expect(repo.git('rev-parse', '--verify', `refs/heads/swarm/${MISSION_ID}`)).toMatch(/^[0-9a-f]{40}$/)
-    expect(repo.git('-C', stagingWorktreePath(repo.root), 'symbolic-ref', '--short', 'HEAD')).toBe('swarm/csv-export-two')
+    expect(repo.git('rev-parse', '--verify', 'refs/heads/swarm/csv-export-two')).toMatch(/^[0-9a-f]{40}$/)
+    expect(existsSync(stagingWorktreePath(repo.root))).toBe(false)
     // Untouched: the receipt key and the telemetry of both missions.
     expect(readFileSync(join(repo.root, '.swarm', 'receipt.key'), 'utf8')).toBe(key)
     const missions = new Set(outcomes(repo).map(row => row.mission_id))
@@ -132,6 +133,8 @@ describe('reset: refuses a live run, ends an orphaned one, archives a finished o
     const { board } = await runMission(repo, mission(), new ScriptedTransport({ orchestrator: oneTask() }))
     const ghost = { ...(board.agent_ledger.find(entry => entry.role === 'worker') as AgentTokenLedgerEntry), agent_run_id: 'w1-ghost', lifecycle_status: 'ACTIVE' as const, accounting_source: 'LIVE_STREAM_ESTIMATE' as const }
     delete (ghost as Partial<AgentTokenLedgerEntry>).finished_at
+    // A supervisor killed mid-run never reached its terminal release: _staging is still checked out.
+    repo.git('worktree', 'add', '--quiet', stagingWorktreePath(repo.root), `swarm/${MISSION_ID}`)
     await updateBoard(repo.root, draft => {
       draft.status = 'RUNNING'
       draft.supervisor_pid = process.pid

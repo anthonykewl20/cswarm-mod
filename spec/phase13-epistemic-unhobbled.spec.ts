@@ -214,7 +214,9 @@ describe('FEAT-39 assurance tiers', () => {
     const t1 = { ...cand('T1', { edit_targets: ['src/bank.mjs'], verify_cmd: `echo '${forged}'`, produces_proofs: ['PR-1'] }), task_mode: 'wiring' }
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: plan([t1]), worker: writes({ 'src/bank.mjs': BANK }) }))
     expect(run.result.status, run.result.reason).toBe('DONE')
-    expect(ledgerOf(repo.root).task_checks ?? []).toEqual([])
+    // v0.1.16: BANK holds logic, so the wiring label is denied its waiver and the task is checked as
+    // sampled: the forged exhaustive receipt still counts for nothing.
+    expect(ledgerOf(repo.root).task_checks ?? []).toEqual([{ task_id: 'T1', assurance_level: 'sampled', files: ['src/bank.mjs'], red_on_base: false, mutants_killed: 0 }])
     expect(ofType(run.events, 'DONE')[0]?.proof_summary?.tiers?.exhaustive).toBe(0)
   })
 

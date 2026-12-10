@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, Register } from 'claude-code'
 
-import { flatMissionToPacket, isFlatMissionInput } from '../shared/flat-mission'
+import { FLAT_CHECK_MAX, FLAT_GOAL_MAX, flatMissionToPacket, isFlatMissionInput } from '../shared/flat-mission'
 import { formatGhReadAnswer, ghArgsOf } from '../shared/gh-format'
 import { ENV_VERIFIED_MAX, PREFLIGHT_MAX_FILES, formatPreflightRefusal, preflightPlanOf, preflightText } from '../shared/preflight'
 import type { PreflightCode, PreflightFailure } from '../shared/preflight'
@@ -580,9 +580,9 @@ const PROPOSE_TOOL = {
     type: 'object',
     properties: {
       id: { type: 'string', pattern: '^[a-z0-9]+(-[a-z0-9]+)*$', maxLength: 36, description: 'Short kebab-case slug, e.g. "auth-token-refresh".' },
-      goal: { type: 'string', minLength: 1, maxLength: 140, description: 'One plain sentence.' },
+      goal: { type: 'string', minLength: 1, maxLength: FLAT_GOAL_MAX, description: 'One plain sentence.' },
       files: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 }, description: `Target files. ${REPO_PATH_DESCRIPTION}` },
-      checks: SHORT_LINES('1-5 outcome checks, each one short checkable sentence.', 1, 5, 100),
+      checks: SHORT_LINES('1-5 outcome checks, each one short checkable sentence.', 1, 5, FLAT_CHECK_MAX),
       verify: {
         type: 'array',
         minItems: 1,
@@ -590,7 +590,7 @@ const PROPOSE_TOOL = {
         items: { type: 'string', minLength: 1 },
         description: 'Runnable commands that prove it, e.g. ["npm test"]. Prefer the repo\'s test/build runner over ad-hoc grep | wc -l scripts.',
       },
-      guards: SHORT_LINES('Optional 1-3 things that must keep working (default: nothing outside the files changes).', 1, 3, 100),
+      guards: SHORT_LINES('Optional 1-3 things that must keep working (default: nothing outside the files changes).', 1, 3, FLAT_CHECK_MAX),
       tickets: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'integer', minimum: 1 }, description: 'GitHub issues in this batch (1-5); bodies are fetched for workers.' },
       spec_file: { type: 'string', minLength: 1, maxLength: 200, description: 'Optional repo Markdown spec you wrote; a "## #1234" heading documents that ticket.' },
       env_verified: { type: 'string', minLength: 1, maxLength: ENV_VERIFIED_MAX, description: 'What you probed when verify needs Docker, Playwright or E2E.' },

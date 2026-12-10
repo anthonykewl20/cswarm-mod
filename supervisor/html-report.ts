@@ -104,6 +104,7 @@ export function renderRunReport(board: BoardState, packets: readonly TaskPacket[
     ]
   })
   const ms = ledger?.mutation_summary
+  const integrationRows = (ledger?.integration_checks ?? []).slice(-limits.tasks).map(item => [esc(`w${item.wave} c${item.cycle}`), esc(item.gate), esc(item.status), esc(item.detail, 300)])
   const waiverRows = (ledger?.waivers ?? []).slice(0, limits.tasks).map(item => [esc(item.scope_id, 64), esc(item.gate), esc(item.reason), (item.excused_files ?? []).length === 0 ? '<span class="muted">-</span>' : (item.excused_files ?? []).map(file => `<code>${esc(file, 160)}</code>`).join('<br>')])
   const disabled = ledger?.verification_mode === 'disabled' || m.verification_mode === 'disabled'
   const tiers = assuranceTiers(ledger)
@@ -170,6 +171,8 @@ export function renderRunReport(board: BoardState, packets: readonly TaskPacket[
           table(['Uncovered file (UNCOVERED_CODE_NO_RULE)'], coverage.uncovered.map(file => [`<code>${esc(file, 160)}</code>`]), 'Every changed non-test file is covered by a check or excused by a waiver.'),
         ]),
     `<p>Red-on-base verified: <b>${esc(ms?.red_on_base_verified ?? 0)}</b> · micro-mutation: <b>${esc(ms?.mutants_killed ?? 0)}</b> killed of <b>${esc(ms?.mutants_tested ?? 0)}</b> tested over <b>${esc(ms?.tasks_checked ?? 0)}</b> task(s) · cached proof reuse: <b>${esc(ledger?.cached_reuse_count ?? 0)}</b></p>`,
+    '<h2>Post-Merge Integration Gate</h2>',
+    table(['Wave', 'Gate', 'Status', 'Detail'], integrationRows, 'No post-merge integration gate ran.'),
     '<h2>Waivers &amp; Excused Code</h2>',
     table(['Scope', 'Gate', 'Waiver reason', 'Excused files'], waiverRows, 'No waiver: every gate ran.'),
     '<h2>Whole-Run Token &amp; Cache Ledger</h2>',

@@ -35,8 +35,14 @@ export const MUTATION_MAX_MUTANTS = 4
 export const MUTANT_TIMEOUT_MIN_MS = 1_500
 export const MUTANT_TIMEOUT_MAX_MS = 8_000
 
-export type MutationOperator = 'equality' | 'boundary' | 'boolean' | 'logical'
+export type MutationOperator = 'equality' | 'boundary' | 'boolean' | 'logical' | 'math' | 'arithmetic' | 'negation'
 export const MUTATION_OPERATOR_ORDER: readonly MutationOperator[] = ['equality', 'boundary', 'boolean', 'logical']
+/** v0.1.16 stratified sampling: at most this many mutants per task, one per changed logic file and hunk first. */
+export const STRATIFIED_MAX_MUTANTS = 6
+/** v0.1.16: the wall budget of a task's stratified mutants together. */
+export const STRATIFIED_BUDGET_MS = 20_000
+/** Boundary flips first, then equality, Math rounding, connectives, guard negation, arithmetic, boolean returns. */
+export const STRATIFIED_OPERATOR_PRIORITY: readonly MutationOperator[] = ['boundary', 'equality', 'math', 'logical', 'negation', 'arithmetic', 'boolean']
 
 // ---------------------------------------------------------------------------------------------
 // Changed files
@@ -245,6 +251,20 @@ const PATTERNS: readonly Pattern[] = [
   { operator: 'logical', re: /&&|\|\|/g, flip: from => (from === '&&' ? '||' : '&&') },
 ]
 
+const MATH_FLIP: Readonly<Record<string, string>> = { floor: 'ceil', ceil: 'floor', min: 'max', max: 'min', round: 'floor', trunc: 'ceil' }
+const ARITH_FLIP: Readonly<Record<string, string>> = { '+': '-', '-': '+', '*': '/', '/': '*', '%': '*' }
+
+/**
+ * v0.1.16 extra families (stratified mode only): `Math.floor` <-> `Math.ceil` (and min/max), spaced
+ * arithmetic (` + ` <-> ` - `, ` * ` <-> ` / `), and negation of a ternary's plain condition
+ * (`res.allowed ? 200 : 429` -> `!res.allowed ? 200 : 429`). TypeScript's `a?: T` and `a?.b` are left alone.
+ */
+const EXTENDED_PATTERNS: readonly Pattern[] = [
+  { operator: 'math', re: /\bMath\.(?:floor|ceil|min|max|round|trunc)\b/g, flip: from => `Math.${MATH_FLIP[from.slice(5)] as string}` },
+  { operator: 'arithmetic', re: /(?<=\s)[+\-*/%](?=\s)/g, flip: from => ARITH_FLIP[from] as string },
+  { operator: 'negation', re: /(?<=(?:[:=(,]|\breturn)\s*)!?[A-Za-z_$][\w$.]*(?=\s*\?(?![.?:]))/g, flip: from => (from.startsWith('!') ? from.slice(1) : `!${from}`) },
+]
+
 /** Source languages the mutator touches. Markdown, YAML, CSS, HTML, JSON and the like never get a mutant. */
 export const MUTABLE_CODE_EXTS: ReadonlySet<string> = new Set(['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'py', 'go', 'php', 'rb', 'java', 'kt', 'kts', 'cs', 'rs', 'swift', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'scala', 'dart'])
 const C_COMMENT_LANGS = new Set(['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'go', 'php', 'java', 'kt', 'kts', 'cs', 'rs', 'swift', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'scala', 'dart'])
@@ -322,7 +342,8 @@ export function opaqueLinesOf(worktree: string, files: readonly string[]): Map<s
  * Every single-token mutation site in the added lines: code files only (MUTABLE_CODE_EXTS), never a
  * line `opaque` marks (inside a multi-line string or comment), and only the code part of each line.
  */
-export function findMutationSites(lines: readonly AddedLine[], opaque: ReadonlyMap<string, ReadonlySet<number> | 'all'> = new Map()): MutationSite[] {
+export function findMutationSites(lines: readonly AddedLine[], opaque: ReadonlyMap<string, ReadonlySet<number> | 'all'> = new Map(), options: { extended?: boolean } = {}): MutationSite[] {
+  const patterns = options.extended === true ? [...PATTERNS, ...EXTENDED_PATTERNS] : PATTERNS
   const sites: MutationSite[] = []
   for (const line of lines) {
     if (SKIP_LINE.some(pattern => pattern.test(line.text))) continue
@@ -333,7 +354,7 @@ export function findMutationSites(lines: readonly AddedLine[], opaque: ReadonlyM
     const masked = maskCode(line.text, lang)
     if (masked === undefined) continue
     const taken = new Set<number>()
-    for (const pattern of PATTERNS) {
+    for (const pattern of patterns) {
       if (pattern.langs !== undefined && !pattern.langs.has(lang)) continue
       for (const hit of masked.matchAll(pattern.re)) {
         const col = hit.index ?? 0
@@ -357,6 +378,63 @@ export function selectMutants(sites: readonly MutationSite[], max = MUTATION_MAX
     }
   }
   return out
+}
+
+/**
+ * v0.1.16 stratified selection, at most `max` sites: first one site per changed file, then one per
+ * distinct changed hunk (a run of consecutive added lines), then one per distinct changed line, then
+ * the rest, each round in STRATIFIED_OPERATOR_PRIORITY order (boundary flips first) and round-robin
+ * over files. `hunkStarts` maps a file to the first line of each of its hunks (from the added lines).
+ */
+export function selectStratifiedMutants(sites: readonly MutationSite[], lines: readonly AddedLine[] = [], max = STRATIFIED_MAX_MUTANTS): MutationSite[] {
+  const rank = (site: MutationSite): number => STRATIFIED_OPERATOR_PRIORITY.indexOf(site.operator)
+  const hunkOf = hunkIndexer(lines)
+  const ordered = [...sites].sort((a, b) => rank(a) - rank(b) || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.col - b.col))
+  const out: MutationSite[] = []
+  const taken = new Set<MutationSite>()
+  const round = (keyOf: (site: MutationSite) => string): void => {
+    const seen = new Set(out.map(keyOf))
+    const byFile = new Map<string, MutationSite[]>()
+    for (const site of ordered) {
+      if (taken.has(site) || seen.has(keyOf(site))) continue
+      seen.add(keyOf(site))
+      byFile.set(site.file, [...(byFile.get(site.file) ?? []), site])
+    }
+    const queues = [...byFile.values()]
+    for (let i = 0; out.length < max && queues.some(queue => queue.length > i); i++) {
+      for (const queue of queues) {
+        const site = queue[i]
+        if (site === undefined || out.length >= max) continue
+        out.push(site)
+        taken.add(site)
+      }
+    }
+  }
+  round(site => site.file)
+  round(site => `${site.file}#${hunkOf(site)}`)
+  round(site => `${site.file}:${site.line}`)
+  round(site => `${site.file}:${site.line}:${site.col}`)
+  return out
+}
+
+/** A site's hunk: the index of the run of consecutive added lines of its file that holds its line. */
+function hunkIndexer(lines: readonly AddedLine[]): (site: MutationSite) => number {
+  const starts = new Map<string, number[]>()
+  const byFile = new Map<string, number[]>()
+  for (const line of lines) byFile.set(line.file, [...(byFile.get(line.file) ?? []), line.line])
+  for (const [file, numbers] of byFile) {
+    const sorted = [...new Set(numbers)].sort((a, b) => a - b)
+    starts.set(file, sorted.filter((n, i) => i === 0 || sorted[i - 1] !== n - 1))
+  }
+  return site => {
+    const list = starts.get(site.file)
+    if (list === undefined) return site.line
+    let index = 0
+    list.forEach((start, i) => {
+      if (start <= site.line) index = i
+    })
+    return index
+  }
 }
 
 export function mutantTimeoutMs(verifyDurationMs: number): number {
@@ -435,6 +513,8 @@ export async function runMicroMutation(input: {
   budgetMs?: number
   /** A completed non-zero run counts as a kill only if this accepts its log (default: any). */
   isKill?: (logPath: string) => boolean
+  /** v0.1.16: run exactly these sites (already selected) and never stop at the first kill. */
+  stratified?: boolean
 }): Promise<MutationReport> {
   const snapshot = snapshotFiles(input.worktree, input.restoreTargets ?? [])
   const report: MutationReport = { candidates: input.sites.length, tested: 0, killed: 0, timedOut: 0, survivors: [], mutants: [], earlyExit: false, budgetExhausted: false, weak: false, restored: [] }
@@ -451,7 +531,7 @@ type MutateInput = Parameters<typeof runMicroMutation>[0]
 
 async function mutate(input: MutateInput, report: MutationReport): Promise<void> {
   const now = input.now ?? (() => Date.now())
-  const chosen = selectMutants(input.sites, input.maxMutants ?? MUTATION_MAX_MUTANTS)
+  const chosen = input.stratified === true ? input.sites.slice(0, input.maxMutants ?? STRATIFIED_MAX_MUTANTS) : selectMutants(input.sites, input.maxMutants ?? MUTATION_MAX_MUTANTS)
   const budget = input.budgetMs ?? MUTATION_TOTAL_BUDGET_MS
   const started = now()
   const perMutant = mutantTimeoutMs(input.baselineMs)
@@ -485,6 +565,7 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
     }
     if (killed) {
       report.killed += 1
+      if (input.stratified === true) continue
       report.earlyExit = n + 1 < chosen.length
       break
     }

@@ -512,6 +512,7 @@ export function clampPercent(value: number): number {
 /** [input, expected] pairs that test/math-core.test.ts runs against clampPercent. */
 export const clampCases: ReadonlyArray<readonly [number, number]> = [
   [42.4, 42],
+  [42.6, 43],
   [150, 100],
 ]
 `

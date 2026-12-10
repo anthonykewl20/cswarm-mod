@@ -4,7 +4,7 @@ import type { Engine, MockClock } from 'claude-code/testing'
 
 import { canonicalJson } from '../shared/canonical'
 import type { MissionPacket, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
-import { SCOUTING_STATUS, classifyApprovalReply, formatStatusLine, initialUiState } from '../shared/ui-state'
+import { PANE_TEXT_WIDTH, SCOUTING_STATUS, classifyApprovalReply, formatStatusLine, initialUiState, panePlanLines } from '../shared/ui-state'
 import { ORPHAN_BOARD } from './fixtures/orphan-board'
 
 const CWD = '/repo'
@@ -482,10 +482,11 @@ describe('custom tool output shape (string results only)', () => {
     const propose = specs.propose_mission as { required: string[]; properties: Record<string, { maxLength?: number; maxItems?: number; items?: { maxLength?: number }; description?: string }> }
     expect(propose.required).toEqual(['id', 'goal', 'files', 'checks', 'verify'])
     expect(propose.properties.id?.maxLength).toBe(36)
-    expect(propose.properties.goal?.maxLength).toBe(140)
-    expect([propose.properties.checks?.maxItems, propose.properties.checks?.items?.maxLength]).toEqual([5, 100])
+    // v0.1.16 verification hardening: goal, checks and guards take up to 180 characters each.
+    expect(propose.properties.goal?.maxLength).toBe(180)
+    expect([propose.properties.checks?.maxItems, propose.properties.checks?.items?.maxLength]).toEqual([5, 180])
     expect(propose.properties.verify?.maxItems).toBe(4)
-    expect(propose.properties.guards?.maxItems).toBe(3)
+    expect([propose.properties.guards?.maxItems, propose.properties.guards?.items?.maxLength]).toEqual([3, 180])
     expect(String(propose.properties.files?.description)).toContain('Repo-relative POSIX file paths ONLY')
     expect(propose.properties).not.toHaveProperty('mission')
     expect(specs.open_swarm_panel?.properties).toEqual({ tab: { type: 'string', enum: ['progress', 'usage'], description: 'Which tab to show (default progress).' } })
@@ -659,6 +660,24 @@ describe('zero-token commands and pane controls', () => {
 
   test('the idle status line is clear', () => {
     expect(formatStatusLine(initialUiState())).toBeUndefined()
+  })
+
+  test('the Plan Preview word-wraps a 180-char goal over 3 rows and keeps 5 checks and 3 guards of 180 chars inside 64 x 20', () => {
+    // Whole words, exactly 180 characters: `w000 w001 ...` (36 words of 4 chars and 35 spaces = 179) plus one char.
+    const long = (tag: string): string => `${Array.from({ length: 36 }, (_, i) => `${tag}${String(i).padStart(3, '0')}`).join(' ')}x`
+    const goal = long('g')
+    expect(goal).toHaveLength(180)
+    const state = { ...initialUiState(), planPreview: { missionId: 'rate-limit', goal, files: ['src/a.js', 'src/b.js'], checks: [1, 2, 3, 4, 5].map(n => long(`c${n}`).slice(0, 180)), guards: [1, 2, 3].map(n => long(`k${n}`).slice(0, 180)), verify: ['node --test'], verificationDisabled: false } }
+    const lines = panePlanLines(state, 20)
+    expect(lines.length).toBeLessThanOrEqual(20)
+    for (const line of lines) expect(line.text.length, line.text).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
+    const goalRows = lines.filter(line => line.key.startsWith('goal-')).map(line => line.text)
+    expect(goalRows).toHaveLength(3)
+    // Never cut mid-word: every goal word shown is a whole word of the goal, in order.
+    const shown = goalRows.join(' ').replace(/…$/, '').split(' ').filter(word => word !== '')
+    expect(goal.split(' ').slice(0, shown.length)).toEqual(shown)
+    expect(lines.filter(line => line.key.startsWith('check-')).map(line => line.text.slice(9, 10))).toEqual(['1', '2', '3', '4', '5'])
+    expect(lines.some(line => line.key === 'guard-0')).toBe(true)
   })
 })
 

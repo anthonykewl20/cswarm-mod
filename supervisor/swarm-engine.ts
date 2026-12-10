@@ -50,6 +50,7 @@ import type {
   ReviewFix,
   ReviewPacket,
   SwarmEvent,
+  TaskMode,
   TaskPacket,
   TaskProgressRecord,
   TelemetryOutcome,
@@ -97,7 +98,8 @@ import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask } from './measure-task'
 import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
-import { MUTATION_SLOW_VERIFY_MS, changedEditTargets, findMutationSites, opaqueLinesOf, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, testFilesOf } from './mutation-gate'
+import { MUTATION_SLOW_VERIFY_MS, STRATIFIED_BUDGET_MS, STRATIFIED_MAX_MUTANTS, changedEditTargets, findMutationSites, opaqueLinesOf, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, testFilesOf } from './mutation-gate'
+import { breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
 import { DIRECT_PLANNER_DECISION, directPlanTask } from './direct-planner'
 import {
   addWaiver,
@@ -109,6 +111,7 @@ import {
   coveredHashOf,
   loadProofLedger,
   markStale,
+  recordIntegrationCheck,
   recordProofRun,
   reusableEntry,
   isLayoutOrCopyFile,
@@ -119,7 +122,7 @@ import {
   taskAssurance,
   uncoveredFiles,
 } from './proof-ledger'
-import type { ProofGate, ProofLedger, RunAssurance } from './proof-ledger'
+import type { IntegrationCheck, ProofGate, ProofLedger, RunAssurance } from './proof-ledger'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
 import { reanchorRefs } from './slice-drift'
 import {
@@ -155,6 +158,7 @@ import {
   partialDiffPath,
   stagingWorktreePath,
   sweepRedCheckWorktrees,
+  teardownStagingWorktree,
   workerForkPoint,
 } from './worktree-manager'
 
@@ -300,6 +304,9 @@ function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
   return truncateDeterministic(flat === '' ? '-' : flat, max)
 }
 
+/** Board statuses that end a run and release `_staging` (v0.1.16). */
+const TERMINAL_RELEASE: ReadonlySet<BoardStatus> = new Set<BoardStatus>(['DONE', 'BLOCKED', 'NEEDS_USER', 'ABORTED', 'FAILED'])
+
 export class SwarmEngine {
   readonly repoRoot: string
   private readonly transport: AgentTransport
@@ -431,6 +438,22 @@ export class SwarmEngine {
     } finally {
       for (const dispose of this.disposers) dispose()
       this.disposers = []
+      this.releaseStagingOnTerminal()
+    }
+  }
+
+  /**
+   * v0.1.16: a run that ended (DONE, BLOCKED, NEEDS_USER, ABORTED, FAILED) releases
+   * `.swarm/wt/_staging` (`git worktree remove --force` + `prune`) so `git checkout swarm/<id>`
+   * works in the repo at once. The branch stays; a resume re-adds the worktree from it.
+   */
+  private releaseStagingOnTerminal(): void {
+    if (this.missionId === '') return
+    try {
+      if (!TERMINAL_RELEASE.has(readBoard(this.repoRoot).status)) return
+      teardownStagingWorktree(this.repoRoot, this.missionId)
+    } catch {
+      // Best effort: /swarm-reset still removes it.
     }
   }
 
@@ -1114,6 +1137,18 @@ export class SwarmEngine {
       const dispositions = triage === undefined ? undefined : await this.triageNoDiff(triage, cycle)
       const proofs = await this.runProofs(wave)
       if (triage !== undefined) this.triageIdenticalProofs(triage, cycle)
+      // v0.1.16: the $0 post-merge combined gate on _staging. A failure goes straight to a wave
+      // fixer with its compacted digest; no reviewer token is spent on a tree that does not hold.
+      const gate = await this.integrationGate(wave, cycle, waveBase, proofs)
+      if (gate !== undefined) {
+        if (cycle >= reviewPolicy.maxReviewCycles) {
+          throw new Stop('BLOCKED', `INTEGRATION_MERGE_VERIFY_FAILED: wave ${wave}: ${oneLine(gate.summary, 300)}; the cycle limit is ${reviewPolicy.maxReviewCycles}`)
+        }
+        this.triage = undefined
+        this.fixDispositions.clear()
+        await this.runFixCycle(wave, cycle, gate.fixes, { joint: true })
+        continue
+      }
       const passed = await this.review(wave, cycle, waveBase, proofs, dispositions)
       if (passed) break
       if (cycle >= reviewPolicy.maxReviewCycles) {
@@ -1569,7 +1604,9 @@ export class SwarmEngine {
       return { kind: 'STOP', stop: new Stop('FAILED', reason, taskId, logRel) }
     }
     const disabled = this.verificationDisabled()
-    const vacuous = !disabled && reused === undefined && logPath !== undefined ? detectVacuousVerify({ cmd: packet.verify_cmd, output: readLogForScan(logPath), taskMode: taskModeOf(packet) }) : { vacuous: false as const }
+    // v0.1.16: a `wiring` label keeps its waivers only when the added lines hold no logic.
+    const mode = await this.effectiveTaskMode(taskId, packet, worktree, lease.stagingHead)
+    const vacuous = !disabled && reused === undefined && logPath !== undefined ? detectVacuousVerify({ cmd: packet.verify_cmd, output: readLogForScan(logPath), taskMode: mode }) : { vacuous: false as const }
     if (vacuous.vacuous) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify ran no test`)
       await this.learn(gateStopLesson('VACUOUS_VERIFY_NO_TESTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }))
@@ -1600,12 +1637,16 @@ export class SwarmEngine {
     }
     // "no verification" in the brief skips every proof gate (red-on-base, the micro-mutator, coverage).
     if (!disabled) {
+      const tamper = await this.testTamperGate(taskId, packet, worktree, lease.stagingHead, logRel)
+      if (tamper !== undefined) return tamper
+      const replay = await this.baseReplayGate({ lease, runId, worktree, board, logRel })
+      if (replay !== undefined) return replay
       const facts = { red: false, killed: 0 }
       if (role !== 'fix_worker') {
-        const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs, logRel, facts })
+        const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs, logRel, facts, mode })
         if (stopped !== undefined) return stopped
       }
-      const stopped = await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel })
+      const stopped = await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel, mode })
       if (stopped !== undefined) return stopped
     }
     if (unverified) {
@@ -1616,6 +1657,86 @@ export class SwarmEngine {
     const commit = commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`)
     await this.setTask(taskId, { status: 'VERIFYING', current_action: commit.committed ? 'verified; awaiting merge' : 'verified; no changes' }, `${taskId}: verified`)
     return { kind: 'READY', taskId, lease }
+  }
+
+  /**
+   * v0.1.16: the task's mode for the proof gates. A `wiring` label keeps its three waivers
+   * (vacuous_test, micro_mutation, coverage) only when the added non-test lines hold no branch,
+   * comparison, arithmetic, Math call, throw or catch; otherwise it runs as a feature task.
+   */
+  private async effectiveTaskMode(taskId: string, packet: TaskPacket, worktree: string, base: string): Promise<TaskMode> {
+    const mode = taskModeOf(packet)
+    if (mode !== 'wiring') return mode
+    const sources = packet.edit_targets.filter(target => !isTestFilePath(target))
+    const hits = wiringLogicMarkers(addedLinesOfTargets(worktree, base, sources), readUnder(worktree))
+    if (hits.length === 0) return mode
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`WIRING_WAIVER_DENIED ${taskId}: the wiring label holds logic (${formatHits(hits)}); every proof gate runs as for a feature task`, 600) })
+    })
+    return 'feature'
+  }
+
+  /** v0.1.16: an added focus or skip marker in a test file (`.only(`, `.skip(`, `xit(`, …) fails the task. */
+  private async testTamperGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
+    const tests = packet.edit_targets.filter(target => isTestFilePath(target))
+    if (tests.length === 0) return undefined
+    const hits = scanTestTamper(addedLinesOfTargets(worktree, base, tests), readUnder(worktree))
+    if (hits.length === 0) return undefined
+    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: TEST_TAMPER_FOCUS_OR_SKIP`)
+    return { kind: 'STOP', stop: new Stop('FAILED', `TEST_TAMPER_FOCUS_OR_SKIP: ${taskId}: added ${hits.length} focus/skip marker(s) that hide tests: ${oneLine(formatHits(hits), 300)}; nothing was merged`, taskId, logRel) }
+  }
+
+  /**
+   * v0.1.16: production code and pre-existing tests changed together. The base versions of those
+   * tests must still pass against the new code (a disposable `_redcheck-<id>-br` checkout), unless
+   * the mission allows breaking test edits or names an explicit deprecation.
+   */
+  private async baseReplayGate(input: { lease: SpawnLease; runId: string; worktree: string; board: BoardState; logRel: string | undefined }): Promise<WorkerOutcome | undefined> {
+    const { lease, worktree } = input
+    const taskId = lease.taskId
+    const packet = lease.packet
+    const changed = changedEditTargets(worktree, lease.stagingHead, packet.edit_targets)
+    const { sources, legacyTests } = replaySplit(changed)
+    if (sources.length === 0 || legacyTests.length === 0) return undefined
+    if (breakingTestEditsAllowed(anchorTexts(input.board))) {
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`BASE_REGRESSION_REPLAY ${taskId}: skipped, the mission allows breaking test edits (${legacyTests.join(', ')})`, 600) })
+      })
+      return undefined
+    }
+    await this.setTask(taskId, { status: 'VERIFYING', current_action: `base replay: ${legacyTests.length} pre-existing test file(s)` }, `${taskId}: base regression replay`)
+    const logPath = join(this.repoRoot, '.swarm', 'logs', `${input.runId}-base-replay.log`)
+    const replay = await runBaseRegressionReplay({
+      repoRoot: this.repoRoot,
+      id: `${lease.workerId.slice(0, 60)}-br`,
+      commit: lease.stagingHead,
+      testBase: lease.stagingHead,
+      worktree,
+      overlay: changed.map(item => item.path),
+      legacyTests,
+      verifyCmd: packet.verify_cmd,
+      logPath,
+      timeoutMs: DEFAULT_TIMEOUT_MS,
+      signal: this.controller.signal,
+      onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+    })
+    if (replay.aborted || this.controller.signal.aborted) {
+      await this.setTask(taskId, { status: 'ABORTED', current_action: '' }, `${taskId}: aborted during base replay`)
+      return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+    }
+    const logRel = relative(this.repoRoot, logPath)
+    if (replay.verdict === 'PASS') {
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`BASE_REGRESSION_REPLAY ${taskId}: the base versions of ${legacyTests.join(', ')} still pass on the new code (log ${logRel})`, 600) })
+      })
+      return undefined
+    }
+    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: BASE_REGRESSION_BROKEN`)
+    const broken = replay.failing.length > 0 ? `failing: ${replay.failing.join('; ')}` : replay.verdict === 'INCONCLUSIVE' ? 'the replay could not complete' : `exit ${replay.exitCode}`
+    return {
+      kind: 'STOP',
+      stop: new Stop('FAILED', `BASE_REGRESSION_BROKEN: ${taskId}: the base version of ${legacyTests.join(', ')} fails against the new ${sources.join(', ')} (${oneLine(broken, 240)}, log ${logRel}); keep the old assertions or state the breaking change in the mission (allow_breaking_test_edits); nothing was merged`, taskId, logRel),
+    }
   }
 
   /**
@@ -1633,11 +1754,13 @@ export class SwarmEngine {
     logRel: string | undefined
     /** Filled in for the task's coverage row: red-on-base went RED, mutants killed. */
     facts: { red: boolean; killed: number }
+    /** The effective task mode (a logic-bearing `wiring` label is already downgraded to feature). */
+    mode: TaskMode
   }): Promise<WorkerOutcome | undefined> {
     const { lease, runId, worktree, board } = input
     const taskId = lease.taskId
     const packet = lease.packet
-    const mode = taskModeOf(packet)
+    const mode = input.mode
     const constraints = board.mission.constraints
     const ledger = this.ledger()
     const fail = async (code: string, detail: string, logRel: string | undefined, lesson: { operator?: string } = {}): Promise<WorkerOutcome> => {
@@ -1710,10 +1833,13 @@ export class SwarmEngine {
         this.waive(taskId, 'micro_mutation', waiver)
       } else {
         const sources = packet.edit_targets.filter(target => !isTestFilePath(target))
-        const sites = findMutationSites(addedLinesOfTargets(worktree, lease.stagingHead, sources), opaqueLinesOf(worktree, sources))
+        const added = addedLinesOfTargets(worktree, lease.stagingHead, sources)
+        // v0.1.16: stratified over files, hunks and lines (boundary flips first), every mutant run.
+        const candidates = findMutationSites(added, opaqueLinesOf(worktree, sources), { extended: true })
+        const sites = selectStratifiedMutants(candidates, added, STRATIFIED_MAX_MUTANTS)
         if (sites.length < 2) this.waive(taskId, 'micro_mutation', 'insufficient_mutable_operators')
         if (sites.length > 0) {
-          await this.setTask(taskId, { status: 'VERIFYING', current_action: `micro-mutation: ${Math.min(4, sites.length)} of ${sites.length} site(s)` }, `${taskId}: micro-mutation`)
+          await this.setTask(taskId, { status: 'VERIFYING', current_action: `micro-mutation: ${sites.length} of ${candidates.length} site(s)` }, `${taskId}: micro-mutation`)
           const report = await runMicroMutation({
             repoRoot: this.repoRoot,
             worktree,
@@ -1725,6 +1851,9 @@ export class SwarmEngine {
             restoreTargets: packet.edit_targets,
             signal: this.controller.signal,
             onZeroTokenStep: zeroTokenStep,
+            stratified: true,
+            maxMutants: STRATIFIED_MAX_MUTANTS,
+            budgetMs: STRATIFIED_BUDGET_MS,
           })
           if (this.controller.signal.aborted) return aborted()
           ledger.mutation_summary.tasks_checked += 1
@@ -1735,12 +1864,16 @@ export class SwarmEngine {
             draft.decisions.push({
               at: this.now().toISOString(),
               by: 'supervisor',
-              decision: oneLine(`MICRO_MUTATION ${runId}: ${report.killed} killed of ${report.tested} tested (${report.candidates} site(s)${report.timedOut > 0 ? `, ${report.timedOut} timed out` : ''}${report.earlyExit ? ', stopped at the first kill' : ''})${report.restored.length > 0 ? `; restored ${report.restored.join(', ')} to the verified bytes` : ''}`, 600),
+              decision: oneLine(`MICRO_MUTATION ${runId}: ${report.killed} killed of ${report.tested} tested (${sites.length} of ${report.candidates === sites.length ? candidates.length : report.candidates} site(s), stratified${report.timedOut > 0 ? `, ${report.timedOut} timed out` : ''}${report.budgetExhausted ? ', budget exhausted' : ''})${report.restored.length > 0 ? `; restored ${report.restored.join(', ')} to the verified bytes` : ''}`, 600),
             })
           })
           if (report.weak) {
             const operator = report.mutants[0]?.operator
             return fail('WEAK_TESTS_SURVIVED_ALL_MUTANTS', `\`${packet.verify_cmd}\` still passed with each of ${report.tested} single-token mutants: ${report.survivors.join(', ')}`, input.logRel, operator === undefined ? {} : { operator })
+          }
+          const survivor = report.mutants.find(item => !item.killed && !item.timedOut)
+          if (survivor !== undefined) {
+            return fail('SURVIVING_MUTANT', `\`${packet.verify_cmd}\` still passed with ${report.survivors.length} of ${report.tested} mutant(s) applied: ${report.survivors.slice(0, 3).map(label => `${label}`).join(', ')} (operator ${survivor.operator}); add a test that fails on ${survivor.site}`, input.logRel, { operator: survivor.operator })
           }
         }
       }
@@ -1764,6 +1897,7 @@ export class SwarmEngine {
     baselineMs: number | undefined
     facts: { red: boolean; killed: number }
     logRel: string | undefined
+    mode: TaskMode
   }): Promise<WorkerOutcome | undefined> {
     const { lease, worktree } = input
     const taskId = lease.taskId
@@ -1771,7 +1905,7 @@ export class SwarmEngine {
     const changed = changedEditTargets(worktree, lease.stagingHead, packet.edit_targets)
       .map(item => item.path)
       .filter(path => !isTestFilePath(path))
-    if (taskModeOf(packet) === 'wiring') {
+    if (input.mode === 'wiring') {
       this.waive(taskId, 'wiring', 'wiring_task', changed)
       this.saveLedger()
       return undefined
@@ -2232,6 +2366,126 @@ export class SwarmEngine {
   }
 
   /** Returns true when the wave passed; false when a fix cycle ran and the wave needs another review. */
+  /**
+   * v0.1.16 post-merge combined wave gate, on `_staging` after every worker branch of the wave
+   * merged, before any reviewer token: the runnable PR-* commands (already run by runProofs),
+   * added focus/skip markers in test files, the base-regression replay of the mission's
+   * pre-existing tests, and the workflow audit when .github/ files changed. Every gate is recorded
+   * in the proof ledger (integration_checks). Undefined: the merged tree holds; otherwise the
+   * fixes a wave fixer gets (INTEGRATION_MERGE_VERIFY_FAILED).
+   */
+  private async integrationGate(wave: number, cycle: number, waveBase: string, proofs: readonly ProofLogExcerpt[]): Promise<{ summary: string; fixes: ReviewFix[] } | undefined> {
+    if (this.verificationDisabled()) return undefined
+    const board = readBoard(this.repoRoot)
+    const staging = stagingWorktreePath(this.repoRoot)
+    const ledger = this.ledger()
+    const packets = readTaskPackets(this.repoRoot).packets
+    const owned = new Set<string>()
+    for (const item of board.waves.slice(0, wave)) {
+      for (const id of item.task_ids) {
+        const packet = packets.find(entry => entry.task_id === id)
+        if (packet?.tier === 'sonnet') for (const target of packet.edit_targets) owned.add(target)
+      }
+    }
+    const waveChanged = changedBetween(staging, waveBase).map(item => item.path)
+    const waveSources = waveChanged.filter(path => owned.has(path) && !isTestFilePath(path) && devopsAuditKind(path) === undefined)
+    const record = (gate: IntegrationCheck['gate'], status: IntegrationCheck['status'], detail: string): void => recordIntegrationCheck(ledger, { wave, cycle, gate, status, detail })
+    const failures: { gate: string; summary: string; fixes: ReviewFix[] }[] = []
+    const fixesFor = (outcome: string, files: readonly string[], issue: string, required: string): ReviewFix[] =>
+      [...new Set(files.filter(file => owned.has(file)))].slice(0, 3).map(file => ({ outcome_id: outcome, file, issue: oneLine(issue, 400), required_fix: oneLine(required, 300) }))
+    const mentioned = (text: string): string[] => [...owned].filter(file => text.includes(file)).sort()
+
+    // 1. PR-* commands on the merged tree. A failure is a merge collision (each worker passed its own
+    // verify) when 2+ worker branches of the wave merged: that goes to the fixer. A single worker's
+    // failing proof keeps the reviewer path (and its $0 STALLED triage).
+    const failed = proofs.filter(proof => proof.type !== 'manual_check' && proof.exit_code !== null && proof.exit_code !== 0)
+    const runnable = proofs.filter(proof => proof.type !== 'manual_check')
+    const mergedWorkers = (board.waves[wave - 1]?.task_ids ?? []).filter(id => !id.startsWith('fix-') && board.tasks[id]?.tier === 'sonnet' && board.tasks[id]?.status === 'DONE').length
+    const collision = failed.length > 0 && mergedWorkers >= 2
+    if (runnable.length > 0) record('PR_COMMANDS', failed.length === 0 ? 'PASS' : 'FAIL', failed.length === 0 ? `${runnable.length} PR-* command(s) exit 0` : `${failed.map(proof => `${proof.id} exited ${proof.exit_code}`).join(', ')}${collision ? ` after merging ${mergedWorkers} worker branches` : ''}`)
+    for (const proof of collision ? failed : []) {
+      const digest = stripVerifyNoise(readLogForScan(join(this.repoRoot, ...proof.log.split('/')), 64 * 1024))
+      const tail = oneLine(digest.split('\n').filter(line => line.trim() !== '').slice(-12).join(' | '), 360)
+      const files = mentioned(digest).filter(file => !isTestFilePath(file))
+      failures.push({
+        gate: proof.id,
+        summary: `${proof.id} \`${oneLine(proof.cmd, 80)}\` exited ${proof.exit_code} after the merge`,
+        fixes: fixesFor(proof.id, files.length > 0 ? files : waveSources, `${proof.id} \`${proof.cmd}\` exits ${proof.exit_code} on the merged wave (each worker passed alone): ${tail}`, `make ${proof.id} pass on the merged tree; reconcile the merged workers' changes, keep every existing assertion`),
+      })
+    }
+
+    // 2. Focus / skip markers the wave added to test files.
+    const waveTests = waveChanged.filter(path => isTestFilePath(path))
+    const tamper = waveTests.length === 0 ? [] : scanTestTamper(addedLinesOfTargets(staging, waveBase, waveTests), readUnder(staging))
+    if (waveTests.length > 0) record('TEST_TAMPER_FOCUS_OR_SKIP', tamper.length === 0 ? 'PASS' : 'FAIL', tamper.length === 0 ? `${waveTests.length} test file(s) clean` : formatHits(tamper))
+    if (tamper.length > 0) {
+      failures.push({ gate: 'TEST_TAMPER_FOCUS_OR_SKIP', summary: `focus/skip marker(s) ${formatHits(tamper, 2)}`, fixes: fixesFor('TEST_TAMPER_FOCUS_OR_SKIP', tamper.map(hit => hit.file), `added focus/skip marker(s) hide tests: ${formatHits(tamper)}`, 'remove every .only/.skip/.todo/xit/fdescribe marker; run the whole suite') })
+    }
+
+    // 3. The mission's pre-existing tests (base_commit versions) against the merged code.
+    const cumulative = changedBetween(staging, board.base_commit)
+    const { sources, legacyTests } = replaySplit(cumulative)
+    const testCmd = board.outcome_anchor.proof_contract.find(proof => proof.type === 'automated_test')?.cmd
+    if (sources.length > 0 && legacyTests.length > 0) {
+      if (breakingTestEditsAllowed(anchorTexts(board))) {
+        record('BASE_REGRESSION_BROKEN', 'SKIPPED', 'the mission allows breaking test edits')
+      } else if (testCmd === undefined) {
+        record('BASE_REGRESSION_BROKEN', 'SKIPPED', 'no automated_test PR-* command to replay with')
+      } else {
+        const logPath = join(this.repoRoot, '.swarm', 'logs', `${this.missionId.slice(0, 40)}-w${wave}-c${cycle}-base-replay.log`)
+        const replay = await runBaseRegressionReplay({
+          repoRoot: this.repoRoot,
+          id: `w${wave}-c${cycle}-gate`,
+          commit: this.stagingHead(),
+          testBase: board.base_commit,
+          legacyTests,
+          verifyCmd: testCmd,
+          logPath,
+          timeoutMs: DEFAULT_TIMEOUT_MS,
+          signal: this.controller.signal,
+          onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+        })
+        this.throwIfAborted()
+        const logRel = relative(this.repoRoot, logPath)
+        if (replay.verdict === 'PASS') {
+          record('BASE_REGRESSION_BROKEN', 'PASS', `base versions of ${legacyTests.join(', ')} pass`)
+        } else {
+          const names = replay.failing.length > 0 ? replay.failing.join('; ') : replay.verdict === 'INCONCLUSIVE' ? 'the replay could not complete' : `exit ${replay.exitCode}`
+          record('BASE_REGRESSION_BROKEN', 'FAIL', `${legacyTests.join(', ')}: ${names} (log ${logRel})`)
+          const files = sources.filter(file => owned.has(file))
+          failures.push({
+            gate: 'BASE_REGRESSION_BROKEN',
+            summary: `the base version of ${legacyTests.join(', ')} fails on the merged code (${names})`,
+            fixes: fixesFor('BASE_REGRESSION_BROKEN', files, `the pre-existing test(s) ${legacyTests.join(', ')} at the mission base fail against the merged code: ${names}`, 'restore the behaviour the old tests pin; never weaken an existing assertion'),
+          })
+        }
+      }
+    }
+
+    // 4. The workflow audit of the .github/ and CODEOWNERS files the wave changed.
+    const audit = this.auditWaveDevops(waveBase, board.staging_branch)
+    if (audit !== undefined) {
+      const blocking = audit.findings.filter(item => item.severity === 'blocking')
+      record('DEVOPS_AUDIT', blocking.length === 0 ? 'PASS' : 'FAIL', blocking.length === 0 ? `${audit.files.length} file(s): 0 blocking, ${audit.warnings} warning(s)` : blocking.slice(0, 4).map(item => `${item.rule} ${item.file}:${item.line}`).join(', '))
+      if (blocking.length > 0) {
+        failures.push({
+          gate: 'DEVOPS_AUDIT',
+          summary: `${blocking.length} blocking workflow-audit finding(s)`,
+          fixes: fixesFor('DEVOPS_AUDIT', blocking.map(item => item.file), `workflow audit: ${blocking.slice(0, 4).map(item => `${item.rule} ${item.file}:${item.line} ${item.message}`).join('; ')}`, 'fix each blocking DEVOPS finding with a minimal surgical diff'),
+        })
+      }
+    }
+    this.saveLedger()
+    if (failures.length === 0) return undefined
+    const fixes = failures.flatMap(item => item.fixes)
+    const summary = failures.map(item => item.summary).join('; ')
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`INTEGRATION_MERGE_VERIFY_FAILED wave ${wave} cycle ${cycle}: ${summary}${fixes.length > 0 ? `; routed to a wave fixer (${[...new Set(fixes.map(fix => fix.file))].join(', ')}) before any review` : ''}`, 600) })
+    })
+    if (fixes.length === 0) throw new Stop('BLOCKED', `INTEGRATION_MERGE_VERIFY_FAILED: wave ${wave}: ${oneLine(summary, 300)}; no task of waves 1..${wave} owns a file to fix`)
+    return { summary, fixes }
+  }
+
   private async review(wave: number, cycle: number, waveBase: string, proofs: ProofLogExcerpt[], fixDispositions?: string): Promise<boolean> {
     await this.setWavePhase(wave, 'REVIEWING', 'REVIEWING')
     this.emitWave(wave, 'REVIEWING', `wave ${wave}: Opus review, cycle ${cycle}`, { review_cycle: cycle })
@@ -2411,8 +2665,12 @@ export class SwarmEngine {
     })
   }
 
-  /** One silent fix cycle: the reviewer's fixes grouped by file, one Sonnet fix task per file, ≤3 at a time. */
-  private async runFixCycle(wave: number, cycle: number, fixes: readonly ReviewFix[]): Promise<void> {
+  /**
+   * One silent fix cycle: the reviewer's fixes grouped by file, one Sonnet fix task per file, ≤3 at a
+   * time. `joint` (v0.1.16, a post-merge integration failure): one wave fixer owns every routed file,
+   * so a cross-file collision is healed in one change that the whole suite can verify.
+   */
+  private async runFixCycle(wave: number, cycle: number, fixes: readonly ReviewFix[], options: { joint?: boolean } = {}): Promise<void> {
     await this.telemetrySafe(recorder => recorder.noteFixCycle(wave))
     await this.setWavePhase(wave, 'FIXING', 'RUNNING')
     this.emitWave(wave, 'FIXING', `wave ${wave}: fix cycle ${cycle} (${fixes.length} fix(es))`, { review_cycle: cycle })
@@ -2435,28 +2693,34 @@ export class SwarmEngine {
       byFile.set(parsed.filePath, [...(byFile.get(parsed.filePath) ?? []), fix])
     }
     const files = [...byFile.keys()].sort()
-    for (let start = 0; start < files.length; start += FIX_BATCH_SIZE) {
+    const groups: string[][] = options.joint === true ? [files] : files.map(file => [file])
+    for (let start = 0; start < groups.length; start += FIX_BATCH_SIZE) {
       this.throwIfAborted()
-      const batch = files.slice(start, start + FIX_BATCH_SIZE)
+      const batch = groups.slice(start, start + FIX_BATCH_SIZE)
       const ids: string[] = []
       const head = this.stagingHead()
       const created: { packet: TaskPacket; record: TaskProgressRecord }[] = []
       const policy = loadPolicy(this.policyPath).policy
-      for (const [offset, file] of batch.entries()) {
-        const owner = owners.get(file) as TaskPacket
-        const items = byFile.get(file) ?? []
+      for (const [offset, group] of batch.entries()) {
+        const groupOwners = group.map(item => owners.get(item) as TaskPacket)
+        const owner = groupOwners[0] as TaskPacket
+        const file = group.join(', ')
+        const items = group.flatMap(item => byFile.get(item) ?? [])
+        const verifyCmd = [...new Set(groupOwners.map(item => item.verify_cmd).filter(cmd => cmd !== ''))].join(' && ')
         const taskId = `fix-w${wave}-c${cycle}-${start + offset + 1}`
         const findingIds = [...new Set(items.map(fix => fix.outcome_id))].sort(compareIds)
         if (this.triage?.wave === wave) this.triage.handed.set(taskId, new Set(findingIds))
         const contract = truncateDeterministic(
           [
-            `Apply the reviewer's required fixes to ${file} (wave ${wave}, review cycle ${cycle}). Change nothing else.`,
+            options.joint === true
+              ? `Make the merged wave ${wave} hold again: apply the post-merge gate's required fixes across ${file} (cycle ${cycle}) in one coherent change. Change nothing else.`
+              : `Apply the reviewer's required fixes to ${file} (wave ${wave}, review cycle ${cycle}). Change nothing else.`,
             `FINDINGS: ${findingIds.join(', ')}. Your final JSON must add "dispositions":[{"finding_id":"<id>","action":"FIXED|DISPUTED","ref":"<path>:<line> or <PR-id>","summary":"<=100 chars, one line"}], one per finding. DISPUTED only with a ref that shows the finding is wrong; the supervisor checks every ref.`,
-            ...items.map(fix => `- [${fix.outcome_id}]${fix.line === undefined ? '' : ` line ${fix.line}`}: ${fix.issue} -> ${fix.required_fix}`),
+            ...items.map(fix => `- [${fix.outcome_id}]${group.length > 1 ? ` ${fix.file}` : ''}${fix.line === undefined ? '' : ` line ${fix.line}`}: ${fix.issue} -> ${fix.required_fix}`),
           ].join('\n'),
           CONTRACT_MAX_CHARS,
         )
-        const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: [file], contract, verify_cmd: owner.verify_cmd }
+        const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: group, contract, verify_cmd: verifyCmd }
         const measured = await this.measure(manifest, head)
         await recordZeroTokenStep(this.repoRoot, { now: this.now() })
         if (measured.verdict !== 'ADMIT' || !('receipt_hash' in measured)) {
@@ -2464,7 +2728,7 @@ export class SwarmEngine {
         }
         const workerId = workerIdOf(wave, taskId)
         const ocs = [...new Set(items.map(fix => fix.outcome_id).filter(id => /^OC-/.test(id)))].sort()
-        const title = cleanTitle(`Fix ${file} after wave ${wave} review`)
+        const title = cleanTitle(`Fix ${file} after wave ${wave} ${options.joint === true ? 'merge' : 'review'}`)
         const packet: TaskPacket = {
           task_id: taskId,
           title,
@@ -2472,7 +2736,7 @@ export class SwarmEngine {
           tier: 'sonnet',
           worktree: `.swarm/wt/${workerId}`,
           read_only_refs: [],
-          edit_targets: [file],
+          edit_targets: [...group],
           depends_on: [],
           satisfies_outcomes: ocs,
           produces_proofs: [],
@@ -2743,6 +3007,17 @@ export function reviewLessons(packet: ReviewPacket, requiredIds: readonly string
 function anchorTexts(board: BoardState): string[] {
   const anchor = board.outcome_anchor
   return [anchor.final_outcome_summary, ...anchor.must_be_true.map(item => item.assertion), ...anchor.must_not_break.map(item => item.invariant), ...board.mission.constraints]
+}
+
+/** A reader of repo paths under `root` (undefined: unreadable). */
+function readUnder(root: string): (path: string) => string | undefined {
+  return path => {
+    try {
+      return readFileSync(join(root, ...path.split('/')), 'utf8')
+    } catch {
+      return undefined
+    }
+  }
 }
 
 /** The lines a worker added to its edit targets, against the staging commit it forked from (a new file: every line). */

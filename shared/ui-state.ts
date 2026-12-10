@@ -1627,7 +1627,7 @@ const PLAN_LABEL = 9
 export const UNTRACKED_ENV_PANE = 'root .env untracked · not in worktrees'
 
 /**
- * Tab 1 while a plan is staged (v0.1.16): the goal in 1-2 lines, then the target files, the
+ * Tab 1 while a plan is staged (v0.1.16): the goal in 1-3 lines (up to 180 chars), then the target files, the
  * checks, the verify commands and the guards, each a labelled group, folded to fit `budget` rows.
  */
 export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFINITY): PaneLine[] {
@@ -1651,7 +1651,7 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     if (over && max > 1) rows.push({ key: `${key}-more`, text: `${''.padEnd(PLAN_LABEL)}+${rest} more` })
     return rows
   }
-  const goal = wrapLine(plan.goal, PANE_TEXT_WIDTH, 2, true).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true }))
+  const goal = wrapLine(plan.goal, PANE_TEXT_WIDTH, 3, true).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true }))
   const warning: PaneLine[] = plan.verificationDisabled ? [{ key: 'no-verify', text: fitLine('Verification is off for this plan: nothing will be verified.'), tone: 'warning' }] : []
   // Everything shows when it fits; otherwise groups shrink in this order until the plan fits.
   const max = { file: 3, check: 5, verify: 4, guard: 3, env: 3 }
