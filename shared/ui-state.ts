@@ -1059,7 +1059,16 @@ function waveSegment(state: SwarmUiState): string | undefined {
  * `60% (3/5 tasks) · W2/3 Coding · 314.2k tok · /swarm-status · /swarm-tokens`. No `cswarm · `
  * prefix: Claude Code already draws `cswarm-mod: ` before it.
  */
-export function formatStatusLine(state: SwarmUiState): string | undefined {
+/** v0.1.16 /swarm-mode: Main Chat's host tools are locked (the default) or unlocked by the person. */
+export type GovernanceMode = 'locked' | 'unlocked'
+export const UNLOCKED_IDLE_STATUS = 'cswarm UNLOCKED · host tools on · /swarm-mode locked'
+
+export function formatStatusLine(state: SwarmUiState, governance: GovernanceMode = 'locked'): string | undefined {
+  if (governance === 'unlocked') {
+    if (state.phase === 'IDLE') return UNLOCKED_IDLE_STATUS
+    const line = formatStatusLine(state)
+    return line === undefined ? UNLOCKED_IDLE_STATUS : clip(`UNLOCKED · ${line}`, STATUS_LINE_MAX)
+  }
   if (state.phase === 'IDLE') return undefined
 
   const tokens = `${formatTokens(computeRunTokenSummary(state.agentLedger, state.deterministicSteps).grandTotal)} tok`
@@ -1503,12 +1512,16 @@ export function paneStepperLine(state: SwarmUiState): PaneLine {
  * The pinned head (v0.1.16): always exactly 4 rows (mission · badge, branch + tasks, progress
  * bar, wave stepper) in every state, idle and approval included, so the tab row never moves.
  */
-export function paneHeaderLines(state: SwarmUiState): PaneLine[] {
+export function paneHeaderLines(state: SwarmUiState, governance: GovernanceMode = 'locked'): PaneLine[] {
   const { completedTasks, totalTasks, percent } = state.overallProgress
   const idle = state.phase === 'IDLE' || state.phase === 'SCOUTING'
   const branch = state.stagingBranch ?? (state.missionId !== null ? `swarm/${state.missionId}` : 'no branch yet')
+  // v0.1.16: /swarm-mode unlocked is always visible on the title row.
+  const unlocked = governance === 'unlocked' ? ' · UNLOCKED' : ''
   return [
-    idle ? { key: 'title', text: 'cswarm · READY', tone: 'claude', bold: true } : { key: 'title', text: fitLine(`${state.missionId ?? 'mission'} · ${phaseBadge(state)}`), tone: badgeTone(state), bold: true },
+    idle
+      ? { key: 'title', text: `cswarm · READY${unlocked}`, tone: unlocked === '' ? 'claude' : 'warning', bold: true }
+      : { key: 'title', text: fitLine(`${state.missionId ?? 'mission'} · ${phaseBadge(state)}${unlocked}`), tone: unlocked === '' ? badgeTone(state) : 'warning', bold: true },
     idle ? { key: 'branch', text: 'No swarm running. /swarm <goal> starts one.', dim: true } : { key: 'branch', text: fitLine(`${branch} · ${completedTasks}/${totalTasks} tasks (${percent}%)`), dim: true },
     { key: 'bar', text: `${unicodeBar(percent / 100, PANE_TEXT_WIDTH - 5)} ${String(percent).padStart(3)}%`, ...(idle ? { dim: true } : { tone: state.phase === 'DONE' ? ('success' as const) : ('claude' as const) }) },
     paneStepperLine(state),
@@ -1752,8 +1765,8 @@ export function paneButtonsText(state: SwarmUiState): string {
  * the buttons, the title, the tab row, the OC/INV/PR footer and a `+N more lines` note, then as
  * many of the other rows as fit, top first; the bar and stepper fold before the tab row does.
  */
-export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS): PaneLine[] {
-  const head = paneHeaderLines(state)
+export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'locked'): PaneLine[] {
+  const head = paneHeaderLines(state, governance)
   const footer = paneFooterLines(state)
   const budget = paneBodyBudget(state)
   const body = paneBodyLines(state, budget)
@@ -2139,10 +2152,12 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
 /** Well under 90 tokens: the turn's routing hint for Main Chat, by what the Mod knows now. */
 export const ROUTING_HINT_MAX_TOKENS = 90
 
-export function formatRoutingHint(state: SwarmUiState): string {
+export function formatRoutingHint(state: SwarmUiState, governance: GovernanceMode = 'locked'): string {
   const pending = state.pendingApproval
   let hint: string
-  if (pending?.status === 'APPROVED') {
+  if (governance === 'unlocked' && pending === null && !isRunActive(state)) {
+    hint = 'cswarm: the user ran /swarm-mode unlocked: host tools (Bash, Read, Edit) are open for delivery steps they ask for. /approve or /swarm re-locks.'
+  } else if (pending?.status === 'APPROVED') {
     hint = `cswarm: the user approved mission ${pending.missionId}. Call mcp__cswarm-mod__dispatch_swarm with mission_hash "${pending.missionHash}" now.`
   } else if (pending?.status === 'STALE_ON_EDIT') {
     hint = `cswarm: proposal ${pending.missionId} is stale after the user's edit. Apply the edit, then call propose_mission again; never dispatch it.`
@@ -2151,7 +2166,7 @@ export function formatRoutingHint(state: SwarmUiState): string {
   } else if (isRunActive(state)) {
     hint = `cswarm: swarm ${state.missionId ?? ''} is running; do not propose or dispatch. /swarm-status shows progress.`
   } else {
-    hint = 'cswarm: triage with the intent-triage skill. Repo facts: mcp__cswarm-mod__scout_repo. Changes: propose_mission, wait for approval, then dispatch_swarm.'
+    hint = 'cswarm: triage with the intent-triage skill. Repo facts: scout_repo; GitHub: gh_read. Changes: propose_mission, wait for approval, then dispatch_swarm.'
   }
   return estimateTokens(hint) < ROUTING_HINT_MAX_TOKENS ? hint : hint.slice(0, ROUTING_HINT_MAX_TOKENS * 3)
 }

@@ -196,11 +196,11 @@ const say = ($: Engine, text: string) => $.prompt.submit({ text, wait: true, ori
 const slash = ($: Engine, command: string, args = '') => $.command.run({ command, args, origin: { kind: 'composer' }, presentation: PRESENTATION })
 
 describe('session start', () => {
-  test('registers the three always-loaded tools and six commands, and stays idle with no board', async ($, on) => {
+  test('registers the four always-loaded tools and eight commands, and stays idle with no board', async ($, on) => {
     const h = harness(on)
     await start($)
-    expect(h.tools).toEqual(['scout_repo', 'propose_mission', 'dispatch_swarm'])
-    expect(h.commands).toEqual(['approve', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm'])
+    expect(h.tools).toEqual(['scout_repo', 'gh_read', 'propose_mission', 'dispatch_swarm'])
+    expect(h.commands).toEqual(['approve', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm-mode', 'swarm'])
     expect(cliOf(h.runs)).toEqual(['status'])
     expect(h.runs[0]?.slice(3)).toEqual(['--repo', CWD, '--json'])
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
@@ -229,30 +229,29 @@ describe('session start', () => {
   })
 })
 
+const READ_REFUSAL = 'Blocked by cswarm-mod: use scout_repo for local repo facts, or propose_mission -> /approve.'
+const HOST_REFUSAL = 'Blocked by cswarm-mod: use propose_mission -> /approve, or /swarm-mode unlocked for host ops.'
+const GH_REFUSAL = 'Blocked by cswarm-mod: use mcp__cswarm-mod__gh_read (supports gh_user) for GitHub queries.'
+
 describe('Main Chat lockdown', () => {
-  test('denies every read, edit, shell and subagent tool with the flow in the reason', async ($, on) => {
+  test('denies every read, edit, shell and subagent tool with a refusal that names the way out', async ($, on) => {
     harness(on)
     on('tool.call', () => ({ result: 'reached the engine' }))
     await start($)
-    for (const tool of ['Read', 'Edit', 'Write', 'Bash', 'Agent', 'NotebookEdit', 'WebFetch']) {
-      const result = await $.tool.call({ tool, command: 'ls', file_path: '/repo/a.ts' } as never)
-      expect(result.deny ?? '').toContain('scout_repo')
-      expect(result.deny ?? '').toContain('propose_mission')
-    }
-    for (const tool of ['Glob', 'Grep', 'MultiEdit', 'Task']) {
-      expect((await $.tool.call({ tool, pattern: '*' } as never)).deny ?? '').toContain('cswarm-mod')
-    }
+    for (const tool of ['Read', 'Grep', 'Glob', 'Agent', 'Task']) expect((await $.tool.call({ tool, pattern: '*', file_path: '/repo/a.ts' } as never)).deny, tool).toBe(READ_REFUSAL)
+    for (const tool of ['Edit', 'Write', 'NotebookEdit', 'MultiEdit']) expect((await $.tool.call({ tool, file_path: '/repo/a.ts' } as never)).deny, tool).toBe(HOST_REFUSAL)
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls -la' } as never)).deny).toBe(HOST_REFUSAL)
     expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)).result).toBe('reached the engine')
     expect((await $.tool.call({ tool: 'ToolSearch', query: 'x' } as never)).result).toBe('reached the engine')
     expect((await $.tool.call({ tool: 'Skill', skill: 'cswarm-mod:intent-triage' } as never)).result).toBe('reached the engine')
   })
 
-  test('the model cannot run /approve or /swarm through Skill, and subagents are denied outright', async ($, on) => {
+  test('the model cannot run /approve, /swarm or /swarm-mode through Skill, and subagents are denied outright', async ($, on) => {
     harness(on)
     on('tool.call', () => ({ result: 'reached the engine' }))
     await start($)
-    for (const skill of ['approve', '/approve', 'cswarm-mod:approve', 'swarm', 'swarm-abort', 'swarm-reset', 'cswarm-mod:swarm-reset', 'swarm-status', 'swarm-tokens', 'swarm-doctor', '/swarm-doctor', 'cswarm-mod:swarm-doctor']) {
-      expect((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').toContain("user's to run")
+    for (const skill of ['approve', '/approve', 'cswarm-mod:approve', 'swarm', 'swarm-abort', 'swarm-reset', 'cswarm-mod:swarm-reset', 'swarm-status', 'swarm-tokens', 'swarm-doctor', '/swarm-doctor', 'cswarm-mod:swarm-doctor', 'swarm-mode', '/swarm-mode', 'cswarm-mod:swarm-mode']) {
+      expect((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '', skill).toContain("user's to run")
     }
     expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'a1' } as never)).deny ?? '').toContain('Blocked by cswarm-mod')
   })
@@ -260,12 +259,13 @@ describe('Main Chat lockdown', () => {
   test('every lockdown deny reason fits 95 columns, so the transcript never cuts it mid-tool-name', async ($, on) => {
     harness(on)
     await start($)
-    for (const tool of ['Read', 'Edit', 'Bash', 'Agent', 'mcp__other__thing_with_a_very_long_name_indeed']) {
-      const deny = (await $.tool.call({ tool, file_path: '/repo/a.ts' } as never)).deny ?? ''
-      expect(deny).toBe('Blocked by cswarm-mod: use scout_repo for repo facts, or propose_mission -> /approve.')
+    for (const [tool, input] of [['Read', {}], ['Edit', {}], ['Bash', { command: 'npm test' }], ['Bash', { command: 'gh issue list' }], ['Agent', {}], ['mcp__cswarm-tools__surgical_edit', {}]] as const) {
+      const deny = (await $.tool.call({ tool, file_path: '/repo/a.ts', ...input } as never)).deny ?? ''
+      expect(deny).toMatch(/^Blocked by cswarm-mod: /)
       expect(deny.length).toBeLessThanOrEqual(95)
     }
-    for (const skill of ['approve', 'cswarm-mod:swarm-reset']) expect(((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').length).toBeLessThanOrEqual(95)
+    expect([READ_REFUSAL.length, HOST_REFUSAL.length, GH_REFUSAL.length]).toEqual([91, 93, 90])
+    for (const skill of ['approve', 'cswarm-mod:swarm-reset', 'swarm-mode']) expect(((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '').length).toBeLessThanOrEqual(95)
   })
 })
 
@@ -921,5 +921,113 @@ describe('v0.1.16 micro-polish: the 96x24 inline fallback box', () => {
     await ui.press({ key: 'tab-TOKENS' })
     expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.props.variant).toBe('primary')
     await h.feed(doneEvent, { exit: { code: 0, signal: null } })
+  })
+})
+
+describe('v0.1.16 real-world UX: third-party MCP, gh_read and /swarm-mode', () => {
+  const reached = (on: On) => on('tool.call', () => ({ result: 'reached the engine' }))
+  const UNLOCK_REFUSAL = 'Cannot unlock host tools while a swarm is actively running; wait for completion or /swarm-abort.'
+
+  test('locked Main Chat keeps third-party MCP servers, web reads and session checklists; worker tools stay out', async ($, on) => {
+    harness(on)
+    reached(on)
+    await start($)
+    for (const tool of [
+      'mcp__ai-memory__memory_query',
+      'mcp__playwright__browser_navigate',
+      'mcp__linear__list_issues',
+      'mcp__github__list_issues',
+      'mcp__sentry__get_issue',
+      'mcp__context7__resolve-library-id',
+      'WebFetch',
+      'WebSearch',
+      'TodoWrite',
+      'TodoRead',
+      'TaskCreate',
+      'TaskUpdate',
+      'TaskList',
+      'TaskGet',
+    ]) {
+      expect((await $.tool.call({ tool, query: 'x' } as never)).result, tool).toBe('reached the engine')
+    }
+    expect((await $.tool.call({ tool: 'mcp__cswarm-tools__read_slice', path: 'a.ts' } as never)).deny).toBe(READ_REFUSAL)
+    for (const command of ['gh issue list --milestone 26', 'GH_TOKEN=$(gh auth token --user mightybox-bot) gh pr list', 'cd web && gh pr view 7']) {
+      expect((await $.tool.call({ tool: 'Bash', command } as never)).deny, command).toBe(GH_REFUSAL)
+    }
+  })
+
+  test('gh_read refuses a write before any process runs; a good query runs the CLI once and answers a string', async ($, on) => {
+    const h = harness(on, { 'gh-read': { json: { ok: true, output: '#412 Fix checkout\n', truncated: false } } })
+    await start($)
+    expect(h.tools).toContain('gh_read')
+    const schema = h.schemas.gh_read as { properties: Record<string, unknown>; required: string[] }
+    expect(Object.keys(schema.properties)).toEqual(['args', 'gh_user', 'repo'])
+    expect(schema.required).toEqual(['args'])
+    const before = h.runs.length
+    for (const args of [['pr', 'merge', '7'], ['api', '-X', 'POST', 'repos/o/r/issues'], ['auth', 'token'], []]) {
+      expect(errText(await $.tool.call({ tool: TOOL('gh_read'), args } as never)), args.join(' ')).toMatch(/gh_read refused: GH_/)
+    }
+    expect(errText(await $.tool.call({ tool: TOOL('gh_read'), args: ['issue', 'list'], gh_user: '$(whoami)' } as never))).toContain('GH_INVALID_USER')
+    expect(h.runs.length).toBe(before)
+    expect(okText(await $.tool.call({ tool: TOOL('gh_read'), args: ['issue', 'list', '--milestone', '26'], gh_user: 'mightybox-bot' } as never))).toBe('#412 Fix checkout\n')
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['gh-read', '--repo', CWD, '--args-json', '["issue","list","--milestone","26"]', '--gh-user', 'mightybox-bot'])
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('a gh failure is an error string carrying gh output and the multi-account hint', async ($, on) => {
+    const hint = 'Hint: multiple gh accounts detected (anthonykewl20, mightybox-bot); retry gh_read with gh_user if needed.'
+    harness(on, { 'gh-read': { exitCode: 1, json: { ok: false, code: 'GH_EXIT_1', message: 'gh exited 1', output: 'HTTP 404: Not Found', hint } } })
+    await start($)
+    const text = errText(await $.tool.call({ tool: TOOL('gh_read'), args: ['issue', 'list'] } as never))
+    expect(text).toContain('gh_read failed: GH_EXIT_1')
+    expect(text).toContain('HTTP 404: Not Found')
+    expect(text).toContain(hint)
+  })
+
+  test('/swarm-mode shows status by default; unlocked lets host tools through; locked restores the lockdown; 0 tokens', async ($, on) => {
+    const h = harness(on)
+    reached(on)
+    await start($)
+    expect((await slash($, 'swarm-mode')).text).toContain('locked')
+    expect((await slash($, 'swarm-mode', 'status')).text).toContain('locked')
+    const unlocked = await slash($, 'swarm-mode', 'unlocked')
+    expect(unlocked.isTextDisplayOnly).toBe(true)
+    expect(unlocked.text).toContain('UNLOCKED')
+    expect(h.statuses[h.statuses.length - 1]).toBe('cswarm UNLOCKED · host tools on · /swarm-mode locked')
+    for (const [tool, input] of [['Bash', { command: 'npx playwright test' }], ['Bash', { command: 'gh pr create --fill' }], ['Read', { file_path: '/repo/a.ts' }], ['Edit', { file_path: '/repo/a.ts' }], ['Agent', { prompt: 'x' }]] as const) {
+      expect((await $.tool.call({ tool, ...input } as never)).result, tool).toBe('reached the engine')
+    }
+    expect((await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts', agentId: 'a1' } as never)).result).toBe('reached the engine')
+    // Still person-only, and the swarm's worker tools still never run in Main Chat.
+    for (const skill of ['swarm-mode', 'approve', 'swarm']) expect((await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? '', skill).toContain("user's to run")
+    expect((await $.tool.call({ tool: 'mcp__cswarm-tools__surgical_edit' } as never)).deny).toBe(READ_REFUSAL)
+    expect((await slash($, 'swarm-mode', 'status')).text).toContain('UNLOCKED')
+    expect((await slash($, 'swarm-mode', 'sideways')).text).toContain('usage: /swarm-mode [locked | unlocked | status]')
+    expect((await slash($, 'swarm-mode', 'locked')).text).toContain('locked')
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+    expect((await $.tool.call({ tool: 'Bash', command: 'npx playwright test' } as never)).deny).toBe(HOST_REFUSAL)
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('/swarm-mode unlocked is refused while a swarm runs; /approve and /swarm re-lock', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    reached(on)
+    await start($)
+    await slash($, 'swarm-mode', 'unlocked')
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(HOST_REFUSAL)
+    await h.feed(planEvent, progressEvent)
+    expect((await slash($, 'swarm-mode', 'unlocked')).text).toBe(UNLOCK_REFUSAL)
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(HOST_REFUSAL)
+    await h.feed(doneEvent, { exit: { code: 0, signal: null } })
+    expect((await slash($, 'swarm-mode', 'unlocked')).text).toContain('UNLOCKED')
+    expect((await $.tool.call({ tool: 'Bash', command: 'scripts/safe-merge' } as never)).result).toBe('reached the engine')
+    const ui = await $.ui.mount(PANE)
+    expect(await ui.find({ text: /UNLOCKED/ })).toBeDefined()
+    await slash($, 'swarm', 'next batch: tickets 3 and 4')
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(HOST_REFUSAL)
+    expect((await slash($, 'swarm-mode')).text).toContain('locked')
   })
 })

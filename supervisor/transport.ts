@@ -18,6 +18,8 @@ import { deriveCapStatus } from '../shared/context-zone'
 import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket, WorkerBlockerKind } from '../shared/schemas'
 import { EditVerifyTracker, detectVacuousVerify, readLogForScan } from './anti-slack'
+import { runGhRead } from './gh-read'
+import { auditDevopsFiles, devopsAuditKind, formatAuditDigest } from './workflow-audit'
 import type { EditVerifyLedger } from './anti-slack'
 import {
   CircuitBreaker,
@@ -80,15 +82,20 @@ export function buildAgentChildEnv(repoRoot: string, baseEnv: NodeJS.ProcessEnv 
   return { ...buildSanitizedWorkerEnv(baseEnv), GIT_CEILING_DIRECTORIES: join(repoRoot, '.swarm', 'cache') }
 }
 
-export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'plan_waves' | 'read_staging_slice'
+export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'plan_waves' | 'read_staging_slice' | 'gh_read'
 
 /** The tools each role is given (read_staging_slice only when the reviewer's diff was truncated). */
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
   haiku_grunt: ['read_slice', 'grep_repo', 'list_files'],
   sonnet_coder: ['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify', 'diff_worktree', 'report_blocker'],
-  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves'],
-  opus_reviewer: ['read_staging_slice'],
+  // gh_read (v0.1.16) is Opus-only: the Haiku/Sonnet worker tool schemas, and so their measured
+  // turn-1 prefix, stay exactly as they were.
+  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves', 'gh_read'],
+  opus_reviewer: ['read_staging_slice', 'gh_read'],
 }
+
+/** The Opus roles' gh_read: one read-only GitHub CLI query (shared/gh-policy.ts), $0 model tokens. */
+export const GH_READ_DESCRIPTION = 'Read-only GitHub CLI query (issue/pr/run/workflow/release/ruleset/project/search list|view, REST GET api, GraphQL query documents). Pass gh_user for another gh account, repo as owner/name.'
 
 const TOOL_KIND: Readonly<Record<ToolName, ToolKind>> = {
   read_slice: 'read',
@@ -102,6 +109,7 @@ const TOOL_KIND: Readonly<Record<ToolName, ToolKind>> = {
   report_blocker: 'verify',
   measure_task: 'plan',
   plan_waves: 'plan',
+  gh_read: 'read',
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -750,14 +758,18 @@ async function runVerify(session: Session): Promise<string> {
   // The raw log holds every byte (0600). The anti-slack check reads it, never the compacted answer.
   const raw = readLogForScan(logPath)
   const vacuous = run.exitCode === 0 ? detectVacuousVerify({ cmd: task.verify_cmd, output: raw, taskMode: taskModeOf(task) }) : { vacuous: false as const }
-  const passed = run.exitCode === 0 && !vacuous.vacuous
+  // v0.1.16: touched workflows, actions, dependabot.yml and CODEOWNERS pass the $0 workflow audit too.
+  const audited = task.edit_targets.filter(path => devopsAuditKind(path) !== undefined)
+  const audit = audited.length === 0 ? undefined : auditDevopsFiles(session.request.cwd, audited, { touched: true })
+  const passed = run.exitCode === 0 && !vacuous.vacuous && (audit === undefined || audit.blocking === 0)
   session.verifyRuns.push({ cmd: task.verify_cmd, exitCode: run.exitCode, passed, excerpt: run.excerpt, logPath, fingerprint, durationMs: run.durationMs, ...(vacuous.vacuous ? { vacuous: true } : {}) })
   session.editVerify.noteVerify(passed)
   const answer = compactVerifyOutput({ exitCode: run.exitCode, durationMs: run.durationMs, timedOut: run.timedOut, raw, logPath: swarmRelativeLogPath(logPath) })
   const note = vacuous.vacuous
     ? `\nVACUOUS_VERIFY_NO_TESTS: the command exited 0 but ran no test ("${vacuous.marker}"); this run does not count as passing. Add the test at the task's test_seam so verify_cmd runs it.`
     : ''
-  return `${answer}${note}`
+  const auditNote = audit === undefined || audit.findings.length === 0 ? '' : `\n${formatAuditDigest(audit, 12)}${audit.blocking > 0 ? '\nFix every BLOCK line (or waive it in the file with # cswarm-waive: DEVOPS-0N <reason>), then run_verify again.' : ''}`
+  return `${answer}${note}${auditNote}`
 }
 
 /**
@@ -916,6 +928,19 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
     diff_worktree: () =>
       defineTool('diff_worktree', TOOL_DESCRIPTIONS.diff_worktree, { path: pathArg.optional(), stat_only: z.boolean().optional() }, async (args: { path?: string; stat_only?: boolean }) =>
         guarded(session, 'diff_worktree', () => diffWorktree(session, args.path, args.stat_only === true))),
+    gh_read: () =>
+      defineTool(
+        'gh_read',
+        GH_READ_DESCRIPTION,
+        { args: z.array(z.string()).min(1).max(64).describe('gh arguments, e.g. ["run","view","123","--log-failed"].'), gh_user: z.string().optional(), repo: z.string().optional() },
+        async (args: { args: string[]; gh_user?: string; repo?: string }) =>
+          guarded(session, 'gh_read', async () => {
+            progress(session, { current_action: `gh ${args.args.slice(0, 3).join(' ')}` })
+            const out = await runGhRead({ repoRoot: session.request.repoRoot, args: args.args, ghUser: args.gh_user, repo: args.repo })
+            if (!out.ok) throw new CswarmError(out.code, [out.message, out.output, out.hint].filter(part => part !== undefined && part !== '').join('\n'))
+            return out.output === '' ? '(gh printed nothing)' : out.output
+          }),
+      ),
     report_blocker: () =>
       defineTool(
         'report_blocker',

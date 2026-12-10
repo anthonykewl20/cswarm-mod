@@ -9,6 +9,7 @@ import { CSWARM_MOD_VERSION } from '../shared/version'
 import { boardLockPath, boardPath, isPidAlive } from './board-store'
 import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
 import { PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
+import { auditDevopsFiles, optionalLinters } from './workflow-audit'
 
 export type DoctorStatus = 'PASS' | 'WARN' | 'FAIL'
 /** `issues`: further problems of the same check, each reported on its own line (v0.1.16). */
@@ -162,6 +163,23 @@ export function checkLessons(root: string): DoctorCheck {
   return { id: 'lessons', status: 'WARN', detail, ...(issues.length > 0 ? { issues } : {}) }
 }
 
+/**
+ * v0.1.16, informational and always PASS: the gh CLI (gh_read) and the optional actionlint / zizmor
+ * linters on PATH, and the $0 workflow audit of the repo's .github/ (`audit-workflows` for detail).
+ */
+export function checkDevopsTools(root: string, pathEnv = process.env.PATH ?? ''): DoctorCheck {
+  const tools = optionalLinters(pathEnv)
+  const mark = (on: boolean) => (on ? 'yes' : 'no')
+  let audit = ''
+  try {
+    const report = auditDevopsFiles(root, undefined, { touched: false, linters: false })
+    if (report.files.length > 0) audit = ` · audit: ${report.files.length} file(s), ${report.blocking} blocking`
+  } catch (error) {
+    audit = ` · audit unreadable: ${messageOf(error).slice(0, 40)}`
+  }
+  return pass('devops_tools', `gh ${mark(tools.gh)} · actionlint ${mark(tools.actionlint)} · zizmor ${mark(tools.zizmor)} (optional)${audit}`)
+}
+
 function repoChecks(repo: string): DoctorCheck[] {
   let root: string
   try {
@@ -200,6 +218,7 @@ function repoChecks(repo: string): DoctorCheck[] {
   checks.push(checkLessons(root))
   const toolchains = detectToolchains(root)
   checks.push(toolchains.length > 0 ? pass('toolchains', toolchains.join(', ')) : warn('toolchains', 'no package.json, composer.json, go.mod, pyproject.toml or Cargo.toml at the root'))
+  checks.push(checkDevopsTools(root))
   return checks
 }
 
@@ -264,7 +283,7 @@ function wrapAt(lead: string, text: string, width: number, indent: string): stri
 }
 
 /**
- * The Mod's reply (FEAT-38). PASS is one line: `Doctor PASS · 11/11 pass · 11 ms`. WARN and FAIL
+ * The Mod's reply (FEAT-38). PASS is one line: `Doctor PASS · 12/12 pass · 11 ms`. WARN and FAIL
  * add the issue count, then every problem of every non-passing check on its own line (FAILs first,
  * `✗`; then WARNs, `⚠`), wrapped so no line passes DOCTOR_LINE_MAX columns with the host prefix.
  */

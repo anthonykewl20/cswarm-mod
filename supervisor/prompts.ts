@@ -15,6 +15,7 @@ import { GitObjectReader } from './repo-reader'
 import { PINNED_TIERS } from './spawn-gate'
 import type { Effort } from './spawn-gate'
 import { CswarmError } from './support'
+import { GITHUB_DEVOPS, devopsBlockForTask, isDevOpsOrGitHubScope } from './devops-skill'
 import { CSWARM_TOOL_PREFIX, ENGINEERING_CRAFT, MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS, REPO_LESSONS_MAX_BYTES, TIER_SYSTEM_PROMPTS, fileFooter, fileHeader, taskFraming, taskModeLine } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 
@@ -73,6 +74,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   'You never edit repository files. Your tools:',
   `- ${CSWARM_TOOL_PREFIX}read_slice, ${CSWARM_TOOL_PREFIX}grep_repo, ${CSWARM_TOOL_PREFIX}list_files: read the repository at the staging commit.`,
   `- ${CSWARM_TOOL_PREFIX}measure_task(candidate): measures a candidate's exact turn-1 context and answers ADMIT with a receipt_hash, or MUST_SPLIT with over_by and a largest-first breakdown.`,
+  `- ${CSWARM_TOOL_PREFIX}gh_read(args, gh_user?, repo?): read-only GitHub queries (issues, PRs, CI runs, rulesets, GraphQL reads) at no model cost.`,
   `- ${CSWARM_TOOL_PREFIX}plan_waves(tasks): checks receipts, 100% OC-*/PR-* coverage and the dependency graph, packs the waves and writes the board. Answers ok or the issues to fix.`,
   'Task budgeting rules:',
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
@@ -104,7 +106,7 @@ export const REVIEWER_SYSTEM_PROMPT = [
   '4. Changed behavior is covered by tests that cross only the agreed test_seam (wiring: build or typecheck proves it); no mock of the repo\'s own modules; no tautological test (expected value computed by the code under test); no shallow pass-through wrapper or speculative extra; any <REPO_LESSONS> you are given are respected.',
   'standards_verdict is PASS only when standards_findings is []; otherwise FAIL with one short finding per violation.',
   'The supervisor re-checks you mechanically: a proof whose command exited non-zero is FAIL whatever you write, a manual check is UNPROVEN, a missing required id fails the wave, and the wave passes only when verdict, spec_verdict and standards_verdict are all PASS.',
-  `When the diff is marked truncated you may read the staging tree with ${CSWARM_TOOL_PREFIX}read_staging_slice; you have no other tool.`,
+  `When the diff is marked truncated you may read the staging tree with ${CSWARM_TOOL_PREFIX}read_staging_slice; ${CSWARM_TOOL_PREFIX}gh_read runs read-only GitHub queries (CI runs, checks, rulesets). You have no other tool.`,
   'For each FAIL add one fix naming the file to change and the exact change required; fixes run as new worker tasks, one per file. A standards fix uses outcome_id "STD-<n>" for standards_findings[n-1].',
   'Output: exactly one JSON object, no prose, no Markdown, no code fence:',
   'Every OC-* row goes in outcome_matrix, every INV-* row in invariant_matrix and every PR-* row in proof_matrix, one row per required id, each with status and evidence.',
@@ -277,6 +279,8 @@ function workerMessage(tier: WorkerTier, input: WorkerPromptInput): string {
     `${truncateDeterministic(`OUTCOMES: ${ids.length === 0 ? 'none' : ids.join(', ')}`, OUTCOMES_LINE_MAX_CHARS)}\n`,
     tier === 'sonnet' ? taskModeLine(taskModeOf(input.task), input.task.test_seam) : '',
     framing.open,
+    // v0.1.16: the github-devops skill for a DevOps/GitHub task, measured by measure-task.
+    devopsBlockForTask(manifest.value),
     renderFiles(input.files),
     framing.close,
   ].join('')
@@ -334,10 +338,12 @@ export type OrchestratorPromptInput = {
 
 export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPrompt {
   const lessons = lessonsBlock(input.lessons)
+  const devops = isDevOpsOrGitHubScope(input.mission.scope, input.mission.goal) ? GITHUB_DEVOPS : ''
   const staticPart = [
     `MISSION: ${missionJson(input.mission)}`,
     `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`,
     ...(lessons === '' ? [] : [lessons.trimEnd()]),
+    ...(devops === '' ? [] : [devops.trimEnd()]),
     `BASE_COMMIT: ${input.base_commit}`,
   ].join('\n')
   const dynamic: string[] = [`STAGING_HEAD: ${input.staging_head} (measure_task measures here)`]
@@ -415,6 +421,8 @@ export type ReviewerPromptInput = {
   /** `git diff <base_commit>...swarm/<mission_id>` */
   cumulative_diff: string
   max_inline_bytes?: number
+  /** v0.1.16: the $0 workflow audit digest of the wave's .github/ and CODEOWNERS changes ('' or absent for none). */
+  workflow_audit?: string
   /** The wave's `<REPO_LESSONS>` block, checked on the standards axis ('' or absent for none). */
   lessons?: string
   /** Review cycle 2+: the previous fix cycle's `<FIX_DISPOSITIONS>` block ('' or absent for none). */
@@ -506,10 +514,12 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
   const bounded = boundReviewDiff(input.current_wave_diff, input.cumulative_diff, input.max_inline_bytes ?? REVIEW_INLINE_DIFF_MAX_BYTES)
   const lessons = lessonsBlock(input.lessons)
   const dispositions = fixDispositionsBlock(input.fix_dispositions)
+  const devopsScope = isDevOpsOrGitHubScope([...input.mission.scope, ...input.wave.tasks.flatMap(task => task.edit_targets)], input.mission.goal)
   const staticPart = [
     `MISSION: ${missionJson(input.mission)}`,
     `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`,
     ...(lessons === '' ? [] : [lessons.trimEnd()]),
+    ...(devopsScope ? [GITHUB_DEVOPS.trimEnd()] : []),
     ...(dispositions === '' ? [] : [dispositions.trimEnd()]),
   ].join('\n')
   const scope = canonicalJson({
@@ -536,6 +546,7 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
   const dynamic = [
     `WAVE_SCOPE: ${scope}`,
     `PROOF_LOGS:\n${proofs === '' ? '(no automated proof is due in this wave)' : proofs}`,
+    ...(input.workflow_audit === undefined || input.workflow_audit === '' ? [] : [`${input.workflow_audit}\n(the supervisor fails the wave on BLOCK lines itself; weigh warn lines on the standards axis)`]),
     `CURRENT_WAVE_DIFF (git diff ${input.wave_base_head}...${input.staging_branch}):\n${bounded.current === '' ? '(empty)\n' : bounded.current}`,
     `CUMULATIVE_DIFF (git diff ${input.base_commit}...${input.staging_branch}):${truncatedNote}\n${bounded.prior === '' ? '(empty)\n' : bounded.prior}`,
   ].join('\n')

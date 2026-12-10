@@ -870,10 +870,10 @@ describe('report.html', () => {
     ])
     expect(scanHtmlReport('r.ts', "'&': '&amp;'\nconst u = 'https://cdn.example/x.css'")).not.toEqual([])
     const register = "const PERSON_ONLY_COMMANDS = new Set(['a'])\n$.command.register({ name: 'a' })\n$.command.register({ name: 'b' })\n"
-    expect(scanSkillBlock('r.ts', register).map(item => item.message)).toEqual(['/b is registered but the model may run it through Skill', 'expected 7 slash commands, found 2'])
+    expect(scanSkillBlock('r.ts', register).map(item => item.message)).toEqual(['/b is registered but the model may run it through Skill', 'expected 8 slash commands, found 2'])
     expect(scanLessonsStore('l.ts', 'const rule = `Standards: ${finding}`').length).toBeGreaterThan(0)
     const audit = staticAudit(PLUGIN_ROOT)
-    for (const label of ['report.html escaped, no http(s)/assets', 'All 7 slash commands Skill-blocked', 'Lessons from closed templates only']) {
+    for (const label of ['report.html escaped, no http(s)/assets', 'All 8 slash commands Skill-blocked', 'Lessons from closed templates only']) {
       expect(audit.rows.find(row => row.label === label)?.findings).toEqual([])
     }
   })

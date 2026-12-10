@@ -68,8 +68,8 @@ export type ValidationResult<T> = { ok: true; value: T } | { ok: false; errors: 
 // ---------------------------------------------------------------------------------------------
 // Shared limits and patterns
 
-export const SCOUT_REPORT_MAX_CHARS = 1_200
-export const SCOUT_REPORT_MAX_TOKENS = 300
+export const SCOUT_REPORT_MAX_CHARS = 3_600
+export const SCOUT_REPORT_MAX_TOKENS = 900
 export const RESULT_NOTES_MAX_CHARS = 600
 export const RESULT_NOTES_MAX_TOKENS = 150
 export const MIN_OUTCOME_SUMMARY_CHARS = 15
@@ -2174,6 +2174,8 @@ export type MeasuredPieceKind =
   | 'upstream_reserve'
   | 'overlap_skipped'
   | 'framing'
+  /** v0.1.16: the github-devops skill block in a DevOps/GitHub task's turn-1 context. */
+  | 'devops_skill'
 
 /** One injected piece of the worker's turn-1 payload. */
 export type MeasuredPiece = {
@@ -2260,6 +2262,7 @@ const PIECE_KINDS: readonly MeasuredPieceKind[] = [
   'upstream_reserve',
   'overlap_skipped',
   'framing',
+  'devops_skill',
 ]
 const MEASUREMENT_FIELDS = [
   'receipt_version',

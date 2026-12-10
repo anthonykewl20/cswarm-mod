@@ -435,12 +435,16 @@ export type SwarmControl = {
   runningMissionId: string | null
 }
 
+/** v0.1.16 `/swarm-mode`: whether the person opened Main Chat's host tools (locked at every session start). */
+export type SwarmGovernance = { mode: 'locked' | 'unlocked' }
+
 declare module 'claude-code' {
   interface PluginState {
     'cswarm-mod': {
       ui: Shaped<SwarmUiState>
       session: Shaped<SwarmSessionInfo>
       control: Shaped<SwarmControl>
+      governance: Shaped<SwarmGovernance>
     }
   }
 }

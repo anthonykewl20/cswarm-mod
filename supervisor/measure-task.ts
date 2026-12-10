@@ -44,6 +44,7 @@ import {
   isEntryPoint,
   writeFileAtomic,
 } from './support'
+import { GITHUB_DEVOPS_SPEC, devopsBlockForTask } from './devops-skill'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, fileFooter, fileHeader, reservePlaceholder, taskFraming, workerHeaderMaxTokens } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 
@@ -367,6 +368,10 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const framing = taskFraming(manifest)
   const framingText = framing.open + framing.close
   pieces.push({ kind: 'framing', spec: '(framing)', bytes: Buffer.byteLength(framingText, 'utf8'), tokens: 0, content: '', frame: '' })
+  // v0.1.16: a DevOps/GitHub task carries the github-devops skill in its turn-1 context, counted
+  // here byte for byte (and token for token in exact mode) so the receipt stays exact.
+  const devops = devopsBlockForTask(manifest)
+  if (devops !== '') pieces.push({ kind: 'devops_skill', spec: GITHUB_DEVOPS_SPEC, bytes: Buffer.byteLength(devops, 'utf8'), tokens: 0, content: devops, frame: '', cacheKey: sha256Hex(devops) })
   const injectedBytes = pieces.reduce((sum, piece) => sum + piece.bytes, 0)
 
   // Static 1-hop imports of existing edit targets that the manifest does not cover.

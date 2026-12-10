@@ -1,6 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, Register } from 'claude-code'
 
+import { checkGhReadRequest } from '../shared/gh-policy'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
@@ -24,34 +25,57 @@ import {
   isRunActive,
   reduceUiState,
 } from '../shared/ui-state'
-import type { SwarmUiAction, SwarmUiState } from '../shared/ui-state'
-import type { SwarmControl, SwarmPhase, SwarmSessionInfo } from '../types'
+import type { GovernanceMode, SwarmUiAction, SwarmUiState } from '../shared/ui-state'
+import type { SwarmControl, SwarmGovernance, SwarmPhase, SwarmSessionInfo } from '../types'
 import { DASHBOARD_PANE_ID, renderDashboard } from './pane-view'
 
 // Bump a shape when its value's type changes: a value an older version stored reads as initial.
 const ui = atom({ plugin: 'cswarm-mod', key: 'ui' } as const, initialUiState(), { shape: 'ui-4' })
 const sessionInfo = atom({ plugin: 'cswarm-mod', key: 'session' } as const, { cwd: '', surface: null, isInteractive: false } as SwarmSessionInfo, { shape: 'session-1' })
 const control = atom({ plugin: 'cswarm-mod', key: 'control' } as const, initialControl(), { shape: 'control-1' })
+/** v0.1.16 /swarm-mode: whether the person opened Main Chat's host tools. Locked at every session start. */
+const governance = atom({ plugin: 'cswarm-mod', key: 'governance' } as const, { mode: 'locked' } as SwarmGovernance, { shape: 'governance-1' })
 
 const TOOL_PREFIX = 'mcp__cswarm-mod__'
 const CLI_PATH = 'dist/supervisor-cli.mjs'
 const CLI_TIMEOUT_MS = 60_000
 const SCOUT_TIMEOUT_MS = 600_000
+const GH_READ_TIMEOUT_MS = 90_000
 /** How long dispatch_swarm waits for the plan before answering without it. */
 const PLAN_WAIT_MS = 15 * 60_000
 const STDERR_TAIL_CHARS = 2_000
 
-/** Main Chat triages and asks; it never reads, edits, runs or delegates. Everything else is denied. */
-const MAIN_CHAT_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Skill', 'ToolSearch'])
+/**
+ * Main Chat triages, asks and looks things up; while locked it never reads, edits, runs or
+ * delegates on the host. Allowed besides these: every cswarm-mod tool and every third-party MCP
+ * server's tools (ai-memory, playwright, linear, ...), never the swarm workers' cswarm-tools.
+ */
+const MAIN_CHAT_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Skill', 'ToolSearch', 'WebFetch', 'WebSearch', 'TodoWrite', 'TodoRead', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'])
+/** The swarm workers' in-process tools: never callable from Main Chat, locked or not. */
+const WORKER_TOOL_PREFIX = 'mcp__cswarm-tools__'
 /** Slash commands only the person may run: the model may not reach them through the Skill tool. */
-const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-doctor', 'swarm-reset', 'swarm-status', 'swarm-tokens'])
+const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-doctor', 'swarm-mode', 'swarm-reset', 'swarm-status', 'swarm-tokens'])
 const PERSON_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
+/** The host-file tools a locked Main Chat is refused with the host-ops reason. */
+const HOST_EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
+/** `gh` invoked anywhere in a shell command. */
+const GH_COMMAND = /\bgh\s+/
 
 /**
- * The deny reason Main Chat sees for any tool outside the allow-list. At most 95 characters, so
- * Claude Code's transcript shows it whole (a longer one is cut mid-tool-name).
+ * The deny reasons Main Chat sees while locked, by what it tried. Each is at most 95 characters,
+ * so Claude Code's transcript shows it whole (a longer one is cut mid-tool-name).
  */
-export const LOCKDOWN_MESSAGE = 'Blocked by cswarm-mod: use scout_repo for repo facts, or propose_mission -> /approve.'
+export const LOCKDOWN_MESSAGE = 'Blocked by cswarm-mod: use scout_repo for local repo facts, or propose_mission -> /approve.'
+export const HOST_LOCKDOWN_MESSAGE = 'Blocked by cswarm-mod: use propose_mission -> /approve, or /swarm-mode unlocked for host ops.'
+export const GH_LOCKDOWN_MESSAGE = 'Blocked by cswarm-mod: use mcp__cswarm-mod__gh_read (supports gh_user) for GitHub queries.'
+export const UNLOCK_REFUSED_MESSAGE = 'Cannot unlock host tools while a swarm is actively running; wait for completion or /swarm-abort.'
+
+/** The refusal for one tool a locked Main Chat may not use. */
+function lockdownReason(tool: string, input: Record<string, unknown>): string {
+  if (tool === 'Bash') return GH_COMMAND.test(String(input.command ?? '')) ? GH_LOCKDOWN_MESSAGE : HOST_LOCKDOWN_MESSAGE
+  if (HOST_EDIT_TOOLS.has(tool)) return HOST_LOCKDOWN_MESSAGE
+  return LOCKDOWN_MESSAGE
+}
 
 type Dollar = EngineInterface
 
@@ -96,8 +120,14 @@ function newNonce(): string {
 
 async function dispatch($: Dollar, action: SwarmUiAction): Promise<SwarmUiState> {
   const next = await update($, ui, current => reduceUiState(current, action))
-  $.ui.status(formatStatusLine(next))
+  $.ui.status(formatStatusLine(next, (await read($, governance)).mode))
   return next
+}
+
+/** Sets /swarm-mode and redraws the status line (0 tokens). */
+async function setGovernance($: Dollar, mode: GovernanceMode): Promise<void> {
+  await update($, governance, () => ({ mode }))
+  $.ui.status(formatStatusLine(await read($, ui), mode))
 }
 
 async function cwdOf($: Dollar): Promise<string> {
@@ -146,6 +176,8 @@ async function launchSupervisor(
     if (code === 'BASE_COMMIT_DRIFT' || code === 'MISSION_HASH_MISMATCH' || code === 'NO_PROPOSAL') await dispatch($, { type: 'PROPOSAL_INVALIDATED' })
     return { ok: false, code, message }
   }
+  // A launch always re-locks Main Chat: host tools never run beside a swarm's merges.
+  await update($, governance, () => ({ mode: 'locked' as GovernanceMode }))
   const state = await dispatch($, { type: 'LAUNCHED', missionHash })
   if (state.phase !== 'STARTING')
     return {
@@ -443,7 +475,7 @@ const REPO_PATH_DESCRIPTION = "Repo-relative POSIX file paths ONLY (e.g. 'todo.m
 
 const SCOUT_TOOL = {
   description:
-    'Ask the read-only cswarm scout (Haiku 5.5, <=40k context) one question about this repository. Returns a JSON report {answer, relevant_files, existing_patterns, unknowns} as text. Main Chat cannot read files itself: use this for every repo fact.',
+    'Ask the read-only cswarm scout (Haiku 5.5, <=40k context, up to 8 turns) one focused question about local repository files and git history ONLY (no internet, GitHub API or shell). Returns JSON {answer, relevant_files, existing_patterns, unknowns} as text (<=900 tokens). Main Chat cannot read files itself: use this for local code/architecture facts; use gh_read for GitHub issues, milestones and PRs.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -459,6 +491,29 @@ const SCOUT_TOOL = {
       },
     },
     required: ['question'],
+    additionalProperties: false,
+  },
+  isDeferred: false,
+  isReadOnly: true,
+} as const
+
+const GH_READ_TOOL = {
+  description:
+    'Run a strictly read-only GitHub CLI (`gh`) query at $0 token cost: issue list/view/status, pr list/view/status/checks/diff, run list/view (--log-failed, --job), workflow list/view, release list/view, repo view, ruleset list/view/check, project list/view/field-list/item-list, label list, cache list, variable list/get, secret list, search issues/prs/commits/code/repos, status, `api` REST GET endpoints (with --jq), or `api graphql -f query=...` read-only queries (Projects v2, sub-issues, review threads). If CLAUDE.md specifies a GitHub account (e.g. `gh auth token --user <name>`), pass gh_user: "<name>" instead of shell $(). Pass repo "owner/name" for another repository.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      args: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 64,
+        items: { type: 'string' },
+        description: 'gh arguments without "gh", e.g. ["issue", "list", "--milestone", "Milestone 26", "--json", "number,title,labels"].',
+      },
+      gh_user: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9-]{0,38}$', description: 'Optional GitHub login whose gh token to use (multi-account setups).' },
+      repo: { type: 'string', description: 'Optional "owner/name"; default: the repo of the upstream/origin git remote (SSH host aliases understood).' },
+    },
+    required: ['args'],
     additionalProperties: false,
   },
   isDeferred: false,
@@ -646,7 +701,10 @@ export const register: Register = on => {
       surface,
       isInteractive: e.isInteractive,
     }))
+    // Every session starts locked: /swarm-mode unlocked is the person's, per session.
+    await update($, governance, () => ({ mode: 'locked' as GovernanceMode }))
     await $.tool.register({ name: 'scout_repo', ...SCOUT_TOOL }).catch(() => undefined)
+    await $.tool.register({ name: 'gh_read', ...GH_READ_TOOL }).catch(() => undefined)
     await $.tool.register({ name: 'propose_mission', ...PROPOSE_TOOL }).catch(() => undefined)
     await $.tool.register({ name: 'dispatch_swarm', ...DISPATCH_TOOL }).catch(() => undefined)
     await $.command
@@ -694,6 +752,14 @@ export const register: Register = on => {
       .catch(() => undefined)
     await $.command
       .register({
+        name: 'swarm-mode',
+        description: 'Lock or unlock Main Chat host tools: locked | unlocked | status (0 tokens).',
+        argumentHint: '[locked | unlocked | status]',
+        isTerminalOnly: true,
+      })
+      .catch(() => undefined)
+    await $.command
+      .register({
         name: 'swarm',
         description: 'Fast-track a goal through cswarm triage.',
         argumentHint: '<goal>',
@@ -733,17 +799,22 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // Main Chat lockdown: an allow-list, so a tool this build adds later is denied too.
+  // Main Chat lockdown: an allow-list while locked, so a tool this build adds later is denied too.
+  // /swarm-mode unlocked opens the host tools; the person-only commands stay person-only either way.
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
-    if (e.agentId !== undefined)
+    const input = e as unknown as Record<string, unknown>
+    const mode = (await read($, governance)).mode
+    if (tool.startsWith(WORKER_TOOL_PREFIX)) return { deny: LOCKDOWN_MESSAGE }
+    if (e.agentId !== undefined && mode === 'locked')
       return {
         deny: LOCKDOWN_MESSAGE,
       }
     if (tool.startsWith(TOOL_PREFIX)) return next(e)
-    if (!MAIN_CHAT_TOOLS.has(tool)) return { deny: LOCKDOWN_MESSAGE }
+    // A third-party MCP server the person installed (ai-memory, playwright, linear, sentry, ...).
+    if (tool.startsWith('mcp__')) return next(e)
+    if (mode === 'locked' && !MAIN_CHAT_TOOLS.has(tool)) return { deny: lockdownReason(tool, input) }
     if (tool === 'Skill') {
-      const input = e as unknown as Record<string, unknown>
       const name = String(input.skill ?? input.command ?? '')
         .replace(/^\//, '')
         .replace(/^cswarm-mod:/, '')
@@ -800,6 +871,37 @@ export const register: Register = on => {
     }
     return toolOk(JSON.stringify(report.value, null, 2))
   })).catch(() => toolError('scout_repo failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was scouted.']))
+
+  // $0, read-only GitHub: refused here before any process when the request is not read-only.
+  on('tool.call', { tool: 'mcp__cswarm-mod__gh_read' }, ($, e) => answering('gh_read', 'nothing was queried', async () => {
+    const input = e as unknown as Record<string, unknown>
+    const check = checkGhReadRequest(input.args, input.gh_user, input.repo)
+    if (!check.ok) return toolError(`gh_read refused: ${check.code}`, [check.message])
+    const cwd = await cwdOf($)
+    const out = await cli(
+      $,
+      cwd,
+      [
+        'gh-read',
+        '--repo',
+        cwd,
+        '--args-json',
+        JSON.stringify(input.args),
+        ...(check.ghUser === undefined ? [] : ['--gh-user', check.ghUser]),
+        ...(check.repo === undefined ? [] : ['--gh-repo', check.repo]),
+      ],
+      { timeoutMs: GH_READ_TIMEOUT_MS },
+    )
+    const json = out.json
+    if (json?.ok === true) {
+      const output = typeof json.output === 'string' ? json.output : ''
+      return toolOk(output === '' ? '(gh printed nothing)' : output)
+    }
+    const code = typeof json?.code === 'string' ? json.code : errorOf(json).code
+    const message = typeof json?.message === 'string' ? json.message : errorOf(json).message
+    const extra = [json?.output, json?.hint].filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+    return { isError: true, result: [`cswarm-mod · gh_read failed: ${code}`, `- ${message.replace(/\s*\n\s*/g, ' ')}`, ...extra].join('\n') }
+  })).catch(() => toolError('gh_read failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was queried.']))
 
   on('tool.call', { tool: 'mcp__cswarm-mod__propose_mission' }, ($, e) => answering('propose_mission', 'nothing was proposed', async () => {
     const state = await read($, ui)
@@ -985,6 +1087,32 @@ export const register: Register = on => {
     isTextDisplayOnly: true as const,
   }))
 
+  // /swarm-mode (0 tokens, person-only): locked by default; unlocked opens Main Chat's host tools
+  // for delivery steps after a run (live-stack checks, gh pr create, merge scripts), never during one.
+  on('command.run', { command: 'swarm-mode' }, async ($, e) => {
+    const arg = e.args.trim().toLowerCase()
+    const mode = (await read($, governance)).mode
+    const statusText = (now: GovernanceMode) =>
+      now === 'unlocked'
+        ? 'swarm-mode: UNLOCKED · Main Chat host tools are on (Bash, Read, Edit, ...). /swarm-mode locked, /approve or /swarm re-locks.'
+        : 'swarm-mode: locked · Main Chat triages, scouts and reads GitHub; host tools are off. /swarm-mode unlocked opens them while no swarm runs.'
+    if (arg === '' || arg === 'status') return { text: statusText(mode), isTextDisplayOnly: true as const }
+    if (arg === 'locked' || arg === 'lock') {
+      await setGovernance($, 'locked')
+      return { text: statusText('locked'), isTextDisplayOnly: true as const }
+    }
+    if (arg === 'unlocked' || arg === 'unlock') {
+      const state = await read($, ui)
+      if (live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED') return { text: UNLOCK_REFUSED_MESSAGE, isTextDisplayOnly: true as const }
+      await setGovernance($, 'unlocked')
+      return { text: statusText('unlocked'), isTextDisplayOnly: true as const }
+    }
+    return { text: 'usage: /swarm-mode [locked | unlocked | status]', isTextDisplayOnly: true as const }
+  }).catch(() => ({
+    text: '/swarm-mode failed (mode unchanged).',
+    isTextDisplayOnly: true as const,
+  }))
+
   on('command.run', { command: 'swarm' }, async ($, e) => {
     const goal = e.args.trim()
     if (goal === '') return { text: 'usage: /swarm <goal>', isTextDisplayOnly: true as const }
@@ -994,6 +1122,7 @@ export const register: Register = on => {
         text: `a swarm is already ${state.phase}; wait for it or /swarm-abort.`,
         isTextDisplayOnly: true as const,
       }
+    await update($, governance, () => ({ mode: 'locked' as GovernanceMode }))
     await dispatch($, { type: 'PROPOSAL_INVALIDATED' })
     // The goal is the person's next turn, counted here (the prompt.submit hook skips the Mod's own
     // prompts); a proposal made in that turn may launch at once. Submitted once this hook has
@@ -1036,12 +1165,13 @@ export const register: Register = on => {
     const state = await dispatch($, { type: 'USER_MESSAGE', verdict, turn })
     return next({
       ...e,
-      context: [...(e.context ?? []), formatRoutingHint(state)],
+      context: [...(e.context ?? []), formatRoutingHint(state, (await read($, governance)).mode)],
     })
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: 'cswarm-dashboard' }, async ($, e) => {
     const state = await read($, ui)
+    const mode = (await read($, governance)).mode
     const act = (action: SwarmUiAction) => update($, ui, current => reduceUiState(current, action))
 
     return renderDashboard(
@@ -1059,7 +1189,7 @@ export const register: Register = on => {
         pressAbort: async () => {
           const atMs = await $.clock.now()
           const next = await act({ type: 'ABORT_PRESSED', atMs })
-          $.ui.status(formatStatusLine(next))
+          $.ui.status(formatStatusLine(next, mode))
           if (next.phase === 'ABORTING') {
             await abortSwarm($, 'pane')
           } else if (next.confirmingAbort) {
@@ -1069,13 +1199,14 @@ export const register: Register = on => {
                   type: 'ABORT_EXPIRED',
                   armedAtMs: atMs,
                 }),
-              ).then(after => $.ui.status(formatStatusLine(after)))
+              ).then(after => $.ui.status(formatStatusLine(after, mode)))
             })
           }
         },
       },
       e.props.placement,
       e.props.scroll?.bodyRows,
+      mode,
     )
   })
 

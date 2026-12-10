@@ -1228,7 +1228,7 @@ export async function dryRun(root: string): Promise<void> {
     const doctorChecks = (doctor.json.checks ?? []) as { id: string; status: string }[]
     expect(doctor.code === 0 && doctor.json.ok === true, `doctor exited ${doctor.code}: ${doctor.stdout.slice(0, 400)}`)
     expect(Number(doctor.json.elapsed_ms) < 500, `doctor ran its checks in ${String(doctor.json.elapsed_ms)} < 500 ms`)
-    expectEqual(doctorChecks.map(check => check.id), ['dist', 'node', 'git', 'version', 'measurement', 'policy', 'repo', 'board_lock', 'board', 'lessons', 'toolchains'], 'doctor check ids')
+    expectEqual(doctorChecks.map(check => check.id), ['dist', 'node', 'git', 'version', 'measurement', 'policy', 'repo', 'board_lock', 'board', 'lessons', 'toolchains', 'devops_tools'], 'doctor check ids')
     expectEqual(doctorChecks.filter(check => ['dist', 'node', 'version', 'policy', 'repo', 'board_lock', 'lessons'].includes(check.id)).map(check => check.status), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS'], 'doctor install and repo checks')
     expect(typeof doctor.json.line === 'string' && !String(doctor.json.line).includes('\n'), 'doctor --json carries the Mod one-liner')
     note(`doctor --repo: ${doctorChecks.length} checks, ${doctorChecks.filter(check => check.status === 'PASS').length} PASS (dist, node, version, policy, repo, lock, lessons PASS), < 500 ms, 0 network`)

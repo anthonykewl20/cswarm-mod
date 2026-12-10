@@ -4,11 +4,44 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [0.1.16] - 2026-12-10
 
-TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered from real terminal captures. `docs/assets/` is not in the npm package.
+Real-repo GitHub and DevOps work from Main Chat: a surgical lockdown that keeps third-party MCP servers, a $0 read-only `gh_read`, `/swarm-mode`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered from real terminal captures. `docs/assets/` is not in the npm package.
 
-Release gate (offline, $0): `npm run review:check` passes 20/20 with 609 unit tests and 60 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 678 assertions per run (`--repeat 2` digest `ddf7bdfb3b224005`; `--repeat 20` gives 20 equal digests over 13,560 assertions). The soak makes 3,205 assertions per run (`--repeat 2` digest `978dda10dd382395`, 6,410 in total). The `npm pack` tarball holds 43 files (934.1 kB packed, 4.0 MB unpacked).
+Release gate (offline, $0): `npm run review:check` passes 20/20 with 641 unit tests and 65 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 678 assertions per run (`--repeat 5` gives 5 equal digests `2d81c0ba7fab8105` over 3,390 assertions). The soak makes 3,205 assertions per run (`--repeat 2` digest `978dda10dd382395`, 6,410 in total). The `npm pack` tarball holds 45 files (989.5 kB packed, 4.2 MB unpacked).
 
-Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and its live re-verification (`.eval-staging/TUI_DOCTOR_REVERIFY.md`). `budget-policy.json` is unchanged (policy hash `9da97320…651a5b`). The Sonnet worker prefix is unchanged: its worst case is 4,650 tokens, leaving 350 spare. The Opus reviewer system prompt gains one line (3,704 → 3,871 bytes).
+### Added
+
+- **Surgical Main Chat lockdown.** While locked, Main Chat keeps `AskUserQuestion`, `ToolSearch`, `WebFetch`, `WebSearch`, the todo and task-list tools, every `mcp__cswarm-mod__*` tool, every third-party `mcp__*` server (never the workers' `mcp__cswarm-tools__*`) and non-cswarm skills. A blocked call gets one of three refusals of at most 95 characters: `gh` in Bash names `gh_read` (supports `gh_user`), host edits and other shell commands name `propose_mission -> /approve` or `/swarm-mode unlocked`, and `Read`/`Grep`/`Glob`/`Agent` name `scout_repo`. The Skill block now covers all 8 slash commands in both modes.
+- **`/swarm-mode [locked | unlocked | status]`** (0 tokens, person-only). Every session starts locked. `unlocked` is refused while a swarm launches or runs (`Cannot unlock host tools while a swarm is actively running; wait for completion or /swarm-abort.`). While unlocked, host tools pass, the status line reads `cswarm UNLOCKED · host tools on · /swarm-mode locked` (prefixed `UNLOCKED · ` during a run), the pane title carries `UNLOCKED`, and the routing hint names the mode. `/approve`, `dispatch_swarm` launches and `/swarm` re-lock.
+- **`gh_read`** (`mcp__cswarm-mod__gh_read`, `supervisor-cli gh-read`; also an in-process tool for the Opus orchestrator and reviewer, never for workers). Input is `{args, gh_user?, repo?}` and it runs through `execFile` only. Policy (`shared/gh-policy.ts`):
+  - **Allowed reads:** issue, pr (including `checks` and `diff`), run, workflow, release, repo view/autolink/deploy-key, ruleset, project, cache, attestation, label, variable, secret names, search and status.
+  - **Refused:** write verbs, `auth`/`config`/`alias`/`extension`/`gist`/`codespace`/key commands, interactive flags (`--web`, `--watch`, `--editor`) and a whole-run `--log` without `--job`.
+  - **REST:** `api` is forced to `--method GET`. Other methods, `-f`/`-F`/`--field`/`--raw-field`/`--input` and method-override headers are refused.
+  - **GraphQL:** `api graphql` documents are lexed with strings, block strings and comments stripped, and must hold at least one query and no mutation or subscription. `-F query=@file` and `--input` are refused.
+  - **Repo:** defaults to the `upstream` or `origin` remote, SSH host aliases included, with `-R` added and `{owner}/{repo}` filled.
+  - **Accounts:** `gh_user` (validated login) fetches its token with `gh auth token --user`. The token is used only in the child environment and scrubbed from all output.
+  - **Hints:** on 401/403/404, missing-scope hints (`read:project`, `security_events`) and, with several logged-in accounts and no `gh_user`, a multi-account hint.
+  - **Output:** scrubbed by the secret scrubber and capped at 24 KB with a narrowing hint. Run logs are compacted around error blocks.
+- **`github-devops` skill** (`skills/github-devops/SKILL.md`, 43 lines, hidden: `disable-model-invocation: true`, `user-invocable: false`). It covers CI/CD workflows, supply chain and secrets, the GitHub platform (rulesets, merge queue, Projects v2 pagination, CI logs) and DevOps craft. `isDevOpsOrGitHubScope(paths, goal)` preloads it into the Opus orchestrator and reviewer prompts and injects it into a matching worker's turn-1 task context. `measure-task` accounts for it as its own `devops_skill` piece (exact `count_tokens` or bytes/2), so receipts stay exact. `tier-prompts.ts` adds 0 static tokens.
+- **Workflow audit** (`supervisor/workflow-audit.ts`, `supervisor-cli audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters]`, $0). It applies DEVOPS-01..08 to `.github/workflows/*.y*ml`, `.github/actions/**/action.y*ml`, `.github/dependabot.yml` and CODEOWNERS:
+  - DEVOPS-01: `${{ }}` injection of untrusted context into `run:`/`script:`.
+  - DEVOPS-02: untrusted PR-head checkout under `pull_request_target`/`workflow_run`.
+  - DEVOPS-03: missing `permissions:`.
+  - DEVOPS-04: mutable action refs (SHA pins required once the repo uses them).
+  - DEVOPS-05: missing `timeout-minutes`.
+  - DEVOPS-06: `cancel-in-progress` on deploys.
+  - DEVOPS-07: cache poisoning and credential persistence.
+  - DEVOPS-08: malformed YAML, Dependabot or CODEOWNERS.
+
+  It runs in worker verification and before review for touched files. Blocking findings fail the worker gate (`WORKFLOW_AUDIT_FAILED`) or the review on the standards axis. `# cswarm-waive: DEVOPS-0N` downgrades a rule to a warning. `actionlint` and `zizmor` are chained when on `PATH`, and `/swarm-doctor` adds an informational `devops_tools` line (always PASS).
+- **Scout `git_info`** (`mcp__cswarm-scout__git_info`). Actions: remotes with owner/repo, branches with `development`/`staging`/`main` highlighted, status, a recent log (at most 40, with grep), diff stat and DevOps surface.
+
+### Changed
+
+- **Scout on real repos.** `maxTurns` 8, while the policy's 40k cap and Haiku 5.5 at low effort are unchanged. A PreToolUse soft freeze at 6 tool-calling turns or 18 calls asks for the final report. `error_max_turns` and the SDK's turn-limit error return a partial ScoutReport instead of failing. The report budget is 3,600 characters (900 tokens). The tool description scopes it to local files and git history.
+- **`intent-triage`** (54 lines). Context is gathered external first (`gh_read` with `gh_user` from `CLAUDE.md`, REST and GraphQL, third-party MCP, web), then focused `scout_repo` questions. Milestones are split into sequential, file-disjoint batch missions that respect the target branch (`development` vs `main`) and rulesets. The skill covers `/swarm-mode unlocked` for delivery after DONE and `/swarm-mode locked` before the next batch.
+- **Reviewer prompt.** The reviewer prompt names `gh_read`, and a `WORKFLOW_AUDIT` digest goes into its dynamic part when DevOps files changed. The `review:check` Skill-block check expects 8 commands.
+
+Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and its live re-verification (`.eval-staging/TUI_DOCTOR_REVERIFY.md`). `budget-policy.json` is unchanged (policy hash `9da97320…651a5b`). The Sonnet worker prefix is unchanged: its worst case is 4,650 tokens, leaving 350 spare. The Opus reviewer system prompt gains two lines, review repair and `gh_read` (3,704 → 3,957 bytes), and the orchestrator's names `gh_read` (3,385 bytes).
 
 ### Fixed
 
@@ -42,7 +75,7 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and it
 
 ### Changed
 
-- **README:** a scannable front page: a quickstart that avoids the `dist/` build trap (clone and build, or the pre-built release tarball with `npm install --omit=dev`), a vanilla-vs-cswarm comparison table, a 90-second scratch-repo demo, the 7 commands and the proof tiers, research sources with calibrated claims, the $0 release-gate and live telemetry figures, and security boundaries. The per-release feature reference moved into `<details>` blocks.
+- **README:** a scannable front page: a quickstart that avoids the `dist/` build trap (clone and build, or the pre-built release tarball with `npm install --omit=dev`), a vanilla-vs-cswarm comparison table, a 90-second scratch-repo demo, the 8 commands and the proof tiers, research sources with calibrated claims, the $0 release-gate and live telemetry figures, and security boundaries. The per-release feature reference moved into `<details>` blocks.
 - **`docs/assets/`:** `hero-split-tui.svg`, `pane-tabs-and-doctor.svg` and `wakeup-and-proof-report.svg`, rendered cell by cell from the live 180x48 captures and the run's real `report.html` (each under 45 kB, text contrast of at least 4.5:1).
 
 ## [0.1.15] - 2026-12-10

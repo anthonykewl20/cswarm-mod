@@ -1,12 +1,17 @@
-// Bounded Haiku repo scout: one read-only Agent SDK query (Read/Grep/Glob inside the repo only),
-// at most 2 turns, watched message by message: a request whose context passes the scout's hard
-// cap, or a third turn, aborts it on the spot. The answer is cut down to a <= 300-token
-// ScoutReport and its tokens land in the board's append-only ledger.
+// Bounded Haiku repo scout: one read-only Agent SDK query (Read/Grep/Glob inside the repo, plus a
+// read-only git_info tool), at most 8 turns, watched message by message: a request whose context
+// passes the scout's 40k hard cap aborts it on the spot. After 6 tool-calling turns or 18 tool
+// calls every further tool call is denied with one instruction to answer now, and a run that still
+// ends at its turn limit (or with no answer) comes back as a partial ScoutReport built from what it
+// inspected, never SCOUT_FAILED. The answer is cut down to a <= 900-token ScoutReport and its
+// tokens land in the board's append-only ledger.
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-import type { HookCallback, Options, query as sdkQuery } from '@anthropic-ai/claude-agent-sdk'
+import type { HookCallback, McpServerConfig, Options, SdkMcpToolDefinition, query as sdkQuery } from '@anthropic-ai/claude-agent-sdk'
+import { z } from 'zod'
 
 import { normalizeRepoPath } from '../shared/canonical'
 import { deriveCapStatus } from '../shared/context-zone'
@@ -23,6 +28,8 @@ import type { AgentTokenLedgerEntry, LedgerTokenCounts, ScoutReport, SdkModelUsa
 import { boardExists, upsertLedgerEntry } from './board-store'
 import { CswarmError, loadPolicy, messageOf, resolveRepoRoot } from './support'
 import { NOISE_EXCLUDE_GLOB } from './repo-noise'
+import { scrubSecrets } from './scrub'
+import { remoteSlug } from '../shared/gh-policy'
 
 
 export type SdkQueryFn = typeof sdkQuery
@@ -32,6 +39,22 @@ export const SCOUT_EFFORT = 'low'
 export const SCOUT_ALLOWED_TOOLS = ['Read', 'Grep', 'Glob'] as const
 export const SCOUT_DISALLOWED_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'Agent', 'Task', 'WebFetch', 'WebSearch'] as const
 export const SCOUT_QUESTION_MAX_CHARS = 2_000
+/**
+ * v0.1.16: the scout's turn limit. budget-policy.json (hashed, unchanged) still says 2; that value
+ * is a floor here, so a real multi-directory repo gets room to look before it must answer.
+ */
+export const SCOUT_MAX_TURNS = 8
+/** Tool-calling turns, then total tool calls, after which every tool call is denied (2 turns of headroom). */
+export const SCOUT_FREEZE_TOOL_TURNS = 6
+export const SCOUT_FREEZE_TOOL_CALLS = 18
+export const SCOUT_FREEZE_MESSAGE =
+  'Scout tool budget reached: do not call more tools. Immediately return your final ScoutReport JSON summarizing everything discovered so far and note any uninspected areas.'
+export const SCOUT_MCP_SERVER = 'cswarm-scout'
+export const SCOUT_GIT_INFO_TOOL = `mcp__${SCOUT_MCP_SERVER}__git_info`
+export const GIT_INFO_ACTIONS = ['status', 'branches', 'branch', 'remotes', 'recent_log', 'diff_stat', 'devops_surface'] as const
+export type GitInfoAction = (typeof GIT_INFO_ACTIONS)[number]
+const GIT_INFO_MAX_BYTES = 6_000
+const GIT_LOG_MAX = 40
 const MAX_HINTS = 10
 const HINT_MAX_CHARS = 200
 
@@ -194,8 +217,10 @@ export function checkScoutToolUse(repoRoot: string, toolName: string, input: Rec
       const path = input.path === undefined ? { allow: true as const } : checkPath(repoRoot, input.path, 'Glob path')
       return path.allow ? checkGlob(input.pattern, 'Glob pattern') : path
     }
+    case SCOUT_GIT_INFO_TOOL:
+      return { allow: true }
     default:
-      return deny(`the scout may use only ${SCOUT_ALLOWED_TOOLS.join(', ')}; ${JSON.stringify(toolName)} is refused`)
+      return deny(`the scout may use only ${SCOUT_ALLOWED_TOOLS.join(', ')} and git_info; ${JSON.stringify(toolName)} is refused`)
   }
 }
 
@@ -206,11 +231,15 @@ export function checkScoutToolUse(repoRoot: string, toolName: string, input: Rec
  * fail-closed. `tools` holds only the three, and anything else falls to a headless permission
  * check with no one to answer it, so it is refused twice over.
  */
-export function makeScoutPreToolUse(repoRoot: string): HookCallback {
+export function makeScoutPreToolUse(repoRoot: string, budget?: ScoutToolBudget): HookCallback {
   return async input => {
     if (input.hook_event_name !== 'PreToolUse') return {}
     const toolInput = typeof input.tool_input === 'object' && input.tool_input !== null ? (input.tool_input as Record<string, unknown>) : {}
+    if (budget !== undefined && !budget.admit()) {
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: SCOUT_FREEZE_MESSAGE } }
+    }
     const decision = checkScoutToolUse(repoRoot, input.tool_name, toolInput)
+    if (decision.allow) budget?.observe(repoRoot, input.tool_name, toolInput)
     if (decision.allow) {
       return decision.updatedInput === undefined
         ? {}
@@ -218,6 +247,163 @@ export function makeScoutPreToolUse(repoRoot: string): HookCallback {
     }
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: decision.reason } }
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool budget (the soft freeze) and what the scout looked at
+
+/**
+ * Counts tool calls by the turn that made them (`currentTurn`: the API request id the call came
+ * from) and freezes all tools after SCOUT_FREEZE_TOOL_TURNS tool-calling turns or
+ * SCOUT_FREEZE_TOOL_CALLS calls. It also keeps what the scout inspected, for a partial report.
+ */
+export class ScoutToolBudget {
+  private readonly turns = new Set<string>()
+  calls = 0
+  frozen = false
+  readonly inspected: string[] = []
+  readonly observations: string[] = []
+
+  constructor(private readonly currentTurn: () => string) {}
+
+  get toolTurns(): number {
+    return this.turns.size
+  }
+
+  /** One tool call: true to let it run, false once the budget is spent (it stays spent). */
+  admit(): boolean {
+    const turn = this.currentTurn()
+    const fresh = !this.turns.has(turn)
+    if (this.frozen || this.calls >= SCOUT_FREEZE_TOOL_CALLS || (fresh && this.turns.size >= SCOUT_FREEZE_TOOL_TURNS)) {
+      this.frozen = true
+      return false
+    }
+    this.turns.add(turn)
+    this.calls++
+    return true
+  }
+
+  /** Records an allowed call: the file read, or the search / git question asked. */
+  observe(repoRoot: string, toolName: string, input: Record<string, unknown>): void {
+    const rel = (raw: unknown): string | undefined => {
+      if (typeof raw !== 'string' || raw.trim() === '') return undefined
+      const abs = isAbsolute(raw) ? resolve(raw) : resolve(repoRoot, raw)
+      const path = relative(repoRoot, abs).split(sep).join('/')
+      return path === '' || path.startsWith('..') ? undefined : path
+    }
+    const note = (text: string) => {
+      if (!this.observations.includes(text)) this.observations.push(text)
+    }
+    if (toolName === 'Read') {
+      const path = rel(input.file_path)
+      if (path !== undefined && !this.inspected.includes(path)) this.inspected.push(path)
+    } else if (toolName === 'Grep') {
+      note(`searched: grep ${JSON.stringify(String(input.pattern ?? ''))}${typeof input.path === 'string' ? ` in ${rel(input.path) ?? input.path}` : ''}`)
+    } else if (toolName === 'Glob') {
+      note(`listed: glob ${JSON.stringify(String(input.pattern ?? ''))}${typeof input.path === 'string' ? ` in ${rel(input.path) ?? input.path}` : ''}`)
+    } else if (toolName === SCOUT_GIT_INFO_TOOL) {
+      note(`checked: git_info ${String(input.action ?? '')}${typeof input.grep === 'string' ? ` grep ${JSON.stringify(input.grep)}` : ''}`)
+    }
+  }
+}
+
+/** The partial report a scout that hit its turn limit (or answered nothing) still hands back. */
+export function partialScoutReport(budget: ScoutToolBudget, why: string): ScoutReport | undefined {
+  const files = budget.inspected.length
+  return normalizeScoutReport({
+    answer: `Partial scout report (${why}): the scout inspected ${files} file${files === 1 ? '' : 's'} in ${budget.calls} tool call${budget.calls === 1 ? '' : 's'} before it could write its answer. Treat relevant_files as starting points, not conclusions.`,
+    relevant_files: budget.inspected,
+    existing_patterns: budget.observations,
+    unknowns: [
+      'The scout stopped before answering: areas outside relevant_files were not inspected.',
+      'Ask scout_repo a narrower question (one module, directory or symbol) to finish.',
+    ],
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// git_info: bounded, read-only git facts (execFile, never a shell)
+
+function runGit(repoRoot: string, args: readonly string[]): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    execFile(
+      'git',
+      ['--no-pager', '-C', repoRoot, ...args],
+      { shell: false, timeout: 10_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', env: { ...buildSanitizedWorkerEnv(), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', LC_ALL: 'C' } },
+      (error, stdout, stderr) => (error === null ? resolvePromise(String(stdout)) : reject(new CswarmError('GIT_FAILED', `git ${args[0] ?? ''} failed: ${String(stderr).trim().slice(0, 200) || messageOf(error)}`))),
+    )
+  })
+}
+
+const capText = (text: string): string => {
+  const clean = scrubSecrets(text).replace(/\n{3,}/g, '\n\n').trimEnd()
+  return clean.length <= GIT_INFO_MAX_BYTES ? clean : `${clean.slice(0, GIT_INFO_MAX_BYTES)}\n… cut at ${GIT_INFO_MAX_BYTES} chars`
+}
+const hidesReserved = (line: string) => !/(^|\s|\/)\.swarm(\/|$)/.test(line)
+
+const DEVOPS_SURFACE = /^(?:\.github\/(?:workflows\/[^/]+\.ya?ml|actions\/.+\/action\.ya?ml|dependabot\.ya?ml|CODEOWNERS|(?:PULL_REQUEST_TEMPLATE|pull_request_template)(?:\.md|\/.+)|ISSUE_TEMPLATE\/.+|actionlint\.ya?ml|zizmor\.ya?ml)|CODEOWNERS|docs\/CODEOWNERS|\.?zizmor\.ya?ml|(?:.+\/)?(?:Dockerfile[^/]*|Containerfile[^/]*|[^/]*compose[^/]*\.ya?ml)|Makefile|\.goreleaser[^/]*|scripts\/(?:.+\/)?[^/]*(?:merge|deploy|release)[^/]*)$/
+
+/**
+ * One bounded git question: status, branches (development/staging/main flagged), remotes (with
+ * their GitHub owner/repo), recent_log (<= 40 commits, optional fixed-string grep), diff_stat, or
+ * devops_surface (workflows, actions, CODEOWNERS, dependabot, PR templates, linter configs,
+ * container files and merge/deploy/release scripts git tracks). Scrubbed of secrets; <= 6,000 chars.
+ */
+export async function gitInfo(repoRoot: string, input: { action: GitInfoAction; limit?: number; grep?: string }): Promise<string> {
+  const action = input.action
+  if (!(GIT_INFO_ACTIONS as readonly string[]).includes(action)) throw new CswarmError('INVALID_ACTION', `git_info action must be status, branches, remotes, recent_log, diff_stat or devops_surface (got ${JSON.stringify(action)})`)
+  switch (action) {
+    case 'status':
+      return capText((await runGit(repoRoot, ['status', '--short', '--branch', '--untracked-files=normal'])).split('\n').filter(hidesReserved).join('\n'))
+    case 'branch':
+    case 'branches': {
+      const current = (await runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => 'HEAD')).trim()
+      const lines = (await runGit(repoRoot, ['for-each-ref', '--sort=-committerdate', '--count=60', '--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short)\t%(contents:subject)', 'refs/heads', 'refs/remotes']))
+        .split('\n')
+        .filter(Boolean)
+        .map(line => {
+          const name = line.split('\t')[0] ?? ''
+          const flag = name === current ? '* ' : /(?:^|\/)(?:development|develop|staging|main|master|production|release)$/.test(name) ? '! ' : '  '
+          return `${flag}${line}`
+        })
+      return capText([`current: ${current}  (! marks integration branches: development/staging/main)`, ...lines].join('\n'))
+    }
+    case 'remotes': {
+      const lines = (await runGit(repoRoot, ['remote', '-v'])).split('\n').filter(line => line.endsWith('(fetch)'))
+      return capText(lines.map(line => {
+        const [name, url] = line.split(/\s+/)
+        const slug = url === undefined ? undefined : remoteSlug(url)
+        return `${name ?? '?'}\t${url ?? '?'}${slug === undefined ? '' : `\tgithub: ${slug}`}`
+      }).join('\n') || '(no remotes)')
+    }
+    case 'recent_log': {
+      const limit = Math.max(1, Math.min(GIT_LOG_MAX, Math.floor(Number(input.limit ?? 20)) || 20))
+      const grep = typeof input.grep === 'string' && input.grep.trim() !== '' ? input.grep.trim().slice(0, 200) : undefined
+      return capText(await runGit(repoRoot, ['log', `--max-count=${limit}`, '--no-color', '--date=short', '--pretty=format:%h %ad %an %s', ...(grep === undefined ? [] : ['--regexp-ignore-case', '--fixed-strings', `--grep=${grep}`])]))
+    }
+    case 'diff_stat':
+      return capText((await runGit(repoRoot, ['diff', '--stat', '--no-color', 'HEAD'])).split('\n').filter(hidesReserved).join('\n') || '(no changes against HEAD)')
+    case 'devops_surface': {
+      const files = (await runGit(repoRoot, ['ls-files'])).split('\n').filter(path => DEVOPS_SURFACE.test(path))
+      return capText(files.length === 0 ? '(no workflows, actions, CODEOWNERS, container files or release scripts tracked)' : files.slice(0, 200).join('\n'))
+    }
+  }
+}
+
+/** The scout's git_info tool for the in-process MCP server. */
+export function scoutGitInfoTool(repoRoot: string): SdkMcpToolDefinition {
+  return {
+    name: 'git_info',
+    description: 'Read-only git facts for this repository: status, branches, remotes (with owner/repo), recent_log (<= 40 commits, optional grep), diff_stat, or devops_surface (workflows, CODEOWNERS, container and release files).',
+    inputSchema: { action: z.enum(GIT_INFO_ACTIONS), limit: z.number().int().min(1).max(GIT_LOG_MAX).optional(), grep: z.string().max(200).optional() },
+    handler: (async (args: { action: GitInfoAction; limit?: number; grep?: string }) => {
+      try {
+        return { content: [{ type: 'text', text: await gitInfo(repoRoot, args) }] }
+      } catch (error) {
+        return { content: [{ type: 'text', text: messageOf(error) }], isError: true }
+      }
+    }) as unknown as SdkMcpToolDefinition['handler'],
+  } as SdkMcpToolDefinition
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -268,12 +454,12 @@ function reportChars(report: ScoutReport): number {
 /**
  * Normalizes a raw report: canonical in-repo paths only (invalid ones, and .swarm/, dropped),
  * unknown fields dropped, then trimmed (unknowns, patterns, files, then the answer) until it
- * fits 1,200 chars / 300 tokens. Undefined when no usable answer remains.
+ * fits 3,600 chars / 900 tokens. Undefined when no usable answer remains.
  */
 export function normalizeScoutReport(raw: unknown): ScoutReport | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   const record = raw as Record<string, unknown>
-  const answer = cleanString(record.answer, 600)
+  const answer = cleanString(record.answer, 1_800)
   if (answer === undefined) return undefined
   const files: string[] = []
   if (Array.isArray(record.relevant_files)) {
@@ -282,14 +468,14 @@ export function normalizeScoutReport(raw: unknown): ScoutReport | undefined {
       if (!parsed.ok) continue
       if (parsed.filePath === '.swarm' || parsed.filePath.startsWith('.swarm/')) continue
       if (!files.includes(parsed.canonicalSpec)) files.push(parsed.canonicalSpec)
-      if (files.length >= 12) break
+      if (files.length >= 20) break
     }
   }
   const report: ScoutReport = {
     answer,
     relevant_files: files,
-    existing_patterns: cleanList(record.existing_patterns, 6, 160),
-    unknowns: cleanList(record.unknowns, 6, 160),
+    existing_patterns: cleanList(record.existing_patterns, 10, 200),
+    unknowns: cleanList(record.unknowns, 8, 200),
   }
   while (reportChars(report) > SCOUT_REPORT_MAX_CHARS) {
     if (report.unknowns.length > 0) report.unknowns.pop()
@@ -314,6 +500,8 @@ export type ScoutOptions = {
   wave?: number
   signal?: AbortSignal
   sdkQueryFn?: SdkQueryFn
+  /** For offline tests: how git_info becomes an MCP server. Defaults to the SDK's createSdkMcpServer. */
+  mcpServerFactory?: (name: string, tools: SdkMcpToolDefinition[]) => McpServerConfig | Promise<McpServerConfig>
   policyPath?: string
   now?: () => Date
 }
@@ -321,7 +509,7 @@ export type ScoutOptions = {
 export type ScoutFailureCode = 'SCOUT_HARD_CAPPED' | 'SCOUT_ABORTED' | 'SCOUT_FAILED' | 'SCOUT_INVALID_REPORT'
 
 export type ScoutResult =
-  | { ok: true; report: ScoutReport; ledgerEntry: AgentTokenLedgerEntry; ledgerRecorded: boolean; ledgerError?: string }
+  | { ok: true; report: ScoutReport; partial?: true; ledgerEntry: AgentTokenLedgerEntry; ledgerRecorded: boolean; ledgerError?: string }
   | { ok: false; code: ScoutFailureCode; message: string; ledgerEntry: AgentTokenLedgerEntry; ledgerRecorded: boolean; ledgerError?: string }
 
 type Usage = { input_tokens?: unknown; cache_read_input_tokens?: unknown; cache_creation_input_tokens?: unknown; output_tokens?: unknown }
@@ -371,13 +559,15 @@ class LiveUsage {
   }
 }
 
-function buildPrompt(question: string, hints: readonly string[]): string {
+function buildPrompt(question: string, hints: readonly string[], maxTurns: number): string {
   return [
-    'You are a read-only repository scout. Answer the question below using only the Read, Grep and Glob tools,',
-    'inside this repository, in at most 2 turns. Never open .swarm/ or .git/.',
-    'Reply with ONLY one JSON object (no prose, no code fence) of this shape:',
-    '{"answer": "<short answer>", "relevant_files": ["<repo-relative path or path:start-end>"], "existing_patterns": ["<pattern>"], "unknowns": ["<open point>"]}',
-    'Keep the whole object under 1,200 characters (about 300 tokens).',
+    'You are a read-only repository scout: local repository files and git history only (no internet, no GitHub API, no shell).',
+    `Answer the question below with Read, Grep, Glob and git_info (status, branches, remotes, recent_log, diff_stat, devops_surface), in at most ${maxTurns} turns.`,
+    'Start broad (Glob the top-level layout, git_info devops_surface for CI/CD), then read only the files that answer the question; batch independent calls in one turn.',
+    'Leave .swarm/ and .git/ alone. If a tool answers that the tool budget is reached, answer at once from what you have.',
+    'Reply with only one JSON object (no prose, no code fence) of this shape:',
+    '{"answer": "<answer>", "relevant_files": ["<repo-relative path or path:start-end>"], "existing_patterns": ["<pattern>"], "unknowns": ["<open point or area you did not inspect>"]}',
+    'Keep the whole object under 3,600 characters (about 900 tokens); multi-module repos may use all of it.',
     '',
     `Question: ${question}`,
     ...(hints.length === 0 ? [] : ['Hints:', ...hints.map(hint => `- ${hint}`)]),
@@ -409,12 +599,22 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
   const now = options.now ?? (() => new Date())
   const startedAt = now().toISOString()
   const hardCap = scout.hardCap
-  const maxTurns = scout.maxTurns
+  const maxTurns = Math.max(scout.maxTurns, SCOUT_MAX_TURNS)
   const abortController = new AbortController()
   const onOuterAbort = (): void => abortController.abort()
   if (options.signal?.aborted === true) abortController.abort()
   else options.signal?.addEventListener('abort', onOuterAbort, { once: true })
 
+  const live = new LiveUsage()
+  const budget = new ScoutToolBudget(() => live.lastId ?? 'turn-0')
+  let gitServer: McpServerConfig | undefined
+  try {
+    const factory = options.mcpServerFactory ?? (async (name: string, list: SdkMcpToolDefinition[]) => (await import('@anthropic-ai/claude-agent-sdk')).createSdkMcpServer({ name, version: '1.0.0', tools: list }))
+    gitServer = await factory(SCOUT_MCP_SERVER, [scoutGitInfoTool(repoRoot)])
+  } catch {
+    // Without the in-process server the scout still has Read, Grep and Glob.
+    gitServer = undefined
+  }
   const sdkOptions: Options = {
     model: SCOUT_MODEL,
     effort: SCOUT_EFFORT,
@@ -427,14 +627,15 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
     env: buildSanitizedWorkerEnv(),
     abortController,
     tools: [...SCOUT_ALLOWED_TOOLS],
-    allowedTools: [...SCOUT_ALLOWED_TOOLS],
+    allowedTools: [...SCOUT_ALLOWED_TOOLS, ...(gitServer === undefined ? [] : [SCOUT_GIT_INFO_TOOL])],
     disallowedTools: [...SCOUT_DISALLOWED_TOOLS],
-    hooks: { PreToolUse: [{ hooks: [makeScoutPreToolUse(repoRoot)] }] },
+    ...(gitServer === undefined ? {} : { mcpServers: { [SCOUT_MCP_SERVER]: gitServer } }),
+    hooks: { PreToolUse: [{ hooks: [makeScoutPreToolUse(repoRoot, budget)] }] },
   }
 
-  const live = new LiveUsage()
   let capReason: string | undefined
   let failure: string | undefined
+  let turnLimited = false
   let resultMessage: Record<string, unknown> | undefined
 
   // Pre-spawn: with a board on disk, the scout's ACTIVE row (0 tokens) lands before the SDK starts,
@@ -469,7 +670,7 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
 
   const queryFn: SdkQueryFn = options.sdkQueryFn ?? (await import('@anthropic-ai/claude-agent-sdk')).query
   try {
-    const stream = queryFn({ prompt: buildPrompt(question, hints), options: sdkOptions })
+    const stream = queryFn({ prompt: buildPrompt(question, hints, maxTurns), options: sdkOptions })
     for await (const raw of stream as AsyncIterable<unknown>) {
       if (abortController.signal.aborted) break
       const message = raw as Record<string, unknown>
@@ -501,7 +702,11 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
       }
     }
   } catch (error) {
-    if (!abortController.signal.aborted) failure = messageOf(error)
+    if (!abortController.signal.aborted) {
+      // The SDK throws "Reached maximum number of turns (N)" at its turn limit: not a failure of the scout's work.
+      if (/maximum number of turns|max(?:imum)?[_ ]turns/i.test(messageOf(error))) turnLimited = true
+      else failure = messageOf(error)
+    }
   } finally {
     options.signal?.removeEventListener('abort', onOuterAbort)
   }
@@ -552,6 +757,19 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
     }
   }
 
+  // v0.1.16: a run that hit its turn limit hands back what it inspected, never SCOUT_FAILED.
+  if (turnLimited && capReason === undefined && failure === undefined && (resultMessage === undefined || resultMessage.subtype !== 'success')) {
+    const partial = partialScoutReport(budget, `turn limit of ${maxTurns} reached`)
+    if (partial !== undefined) {
+      const modelUsage = (resultMessage?.modelUsage ?? {}) as Record<string, SdkModelUsage>
+      const reconciled = resultMessage !== undefined && Object.keys(modelUsage).length > 0 ? ledgerCountsFromModelUsage(modelUsage, SCOUT_MODEL) : undefined
+      const ledgerEntry = reconciled === undefined
+        ? entryOf(live.totals(), {}, 'PARTIAL_ON_ABORT', 'HARD_CAPPED', live.turns)
+        : entryOf(reconciled.totals, reconciled.auxiliaryByModel, 'RECONCILED_MODEL_USAGE', 'HARD_CAPPED', num(resultMessage?.num_turns) || live.turns)
+      return { ok: true, report: partial, partial: true, ledgerEntry, ...(await record(ledgerEntry)) }
+    }
+  }
+
   // A cap breach or an abort keeps the last streamed totals.
   if (capReason !== undefined || failure !== undefined || resultMessage === undefined) {
     const lifecycle = capReason !== undefined ? 'HARD_CAPPED' : failure !== undefined || !abortController.signal.aborted ? 'FAILED' : 'ABORTED'
@@ -568,6 +786,15 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
   const resultOk = resultMessage.subtype === 'success' && resultMessage.is_error !== true
   const text = typeof resultMessage.result === 'string' ? resultMessage.result : ''
   const report = resultOk ? normalizeScoutReport(resultMessage.structured_output ?? extractJsonObject(text)) : undefined
+  // v0.1.16: the turn limit (error_max_turns) or an empty answer: a partial report from what was inspected.
+  const maxTurnsHit = resultMessage.subtype === 'error_max_turns'
+  if (report === undefined && (maxTurnsHit || (resultOk && text.trim() === '' && resultMessage.structured_output === undefined))) {
+    const partial = partialScoutReport(budget, maxTurnsHit ? `turn limit of ${maxTurns} reached` : 'no final answer')
+    if (partial !== undefined) {
+      const ledgerEntry = entryOf(reconciled.totals, reconciled.auxiliaryByModel, 'RECONCILED_MODEL_USAGE', maxTurnsHit ? 'HARD_CAPPED' : 'RETIRED', turns)
+      return { ok: true, report: partial, partial: true, ledgerEntry, ...(await record(ledgerEntry)) }
+    }
+  }
   if (report === undefined) {
     const ledgerEntry = entryOf(reconciled.totals, reconciled.auxiliaryByModel, 'RECONCILED_MODEL_USAGE', 'FAILED', turns)
     const message = resultOk ? 'the scout answered without a usable ScoutReport JSON object' : `the scout run ended with ${String(resultMessage.subtype)}`

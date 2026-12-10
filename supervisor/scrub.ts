@@ -38,6 +38,17 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/**
+ * Redacts secrets only (the literal `secrets` first, then SECRET_RULES), leaving paths, emails
+ * and names as they are: for text handed back to the person, such as gh_read output.
+ */
+export function scrubSecrets(text: string, secrets: readonly string[] = []): string {
+  let out = text
+  for (const secret of secrets) if (secret.length >= 8) out = out.split(secret).join(REDACTED)
+  for (const [pattern, replacement] of SECRET_RULES) out = out.replace(pattern, replacement)
+  return out
+}
+
 /** Redacts secrets, then normalizes paths and emails, in one string. */
 export function scrubText(text: string, context: ScrubContext): string {
   let out = text

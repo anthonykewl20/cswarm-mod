@@ -177,7 +177,7 @@ export function scanHtmlReport(file: string, text: string): Finding[] {
   return findings
 }
 
-/** Every slash command the Mod registers is in PERSON_ONLY_COMMANDS (the Skill block), and there are 7. */
+/** Every slash command the Mod registers is in PERSON_ONLY_COMMANDS (the Skill block), and there are 8 (v0.1.16: /swarm-mode). */
 export function scanSkillBlock(file: string, text: string): Finding[] {
   const registered = [...text.matchAll(/\.register\(\{\s*name:\s*'([a-z-]+)'/g)].map(match => match[1] as string)
   const set = /PERSON_ONLY_COMMANDS[^=]*=\s*new Set\(\[([^\]]*)\]\)/.exec(text)
@@ -185,7 +185,7 @@ export function scanSkillBlock(file: string, text: string): Finding[] {
   const findings: Finding[] = []
   if (set === null) findings.push({ check: 'skill-block', file, line: 1, message: 'PERSON_ONLY_COMMANDS not found' })
   for (const name of registered) if (!blocked.includes(name)) findings.push({ check: 'skill-block', file, line: lineOf(text, text.indexOf(`name: '${name}'`)), message: `/${name} is registered but the model may run it through Skill` })
-  if (registered.length !== 7) findings.push({ check: 'skill-block', file, line: 1, message: `expected 7 slash commands, found ${registered.length}` })
+  if (registered.length !== 8) findings.push({ check: 'skill-block', file, line: 1, message: `expected 8 slash commands, found ${registered.length}` })
   return findings
 }
 
@@ -313,7 +313,7 @@ export function staticAudit(root: string): StaticAudit {
       { label: 'current_action via clampCurrentAction', findings: actionFindings, detail: `${sites} sites, 3 sinks` },
       { label: '.eval-staging gitignored + unpacked', findings: packaging, detail: '.gitignore + files' },
       { label: 'report.html escaped, no http(s)/assets', findings: htmlReport, detail: 'escapeHtml & < > " \'' },
-      { label: 'All 7 slash commands Skill-blocked', findings: skillBlock, detail: 'PERSON_ONLY_COMMANDS' },
+      { label: 'All 8 slash commands Skill-blocked', findings: skillBlock, detail: 'PERSON_ONLY_COMMANDS' },
       { label: 'Lessons from closed templates only', findings: lessonTemplates, detail: 'no raw prose' },
       { label: '#20 prompt-audit (caps/thinking/countdown)', findings: promptAudit, detail: `${skills.length + PROMPT_AUDIT_SOURCES.length} prompt files` },
     ],

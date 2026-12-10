@@ -570,9 +570,9 @@ describe('ScoutReport', () => {
     expect(errors).toContain('$.relevant_files[3]: duplicate "src/a.ts" (also at $.relevant_files[2])')
   })
 
-  it('enforces the 1,200-char / 300-token budget', () => {
-    const errors = errorsOf(validateScoutReport({ ...report, answer: 'x'.repeat(1_200) }))
-    expect(errors[0]).toMatch(/^\$: scout report is \d+ chars \(~\d+ tokens\), over the 1200-char \/ 300-token budget$/)
+  it('enforces the 3,600-char / 900-token budget (v0.1.16)', () => {
+    const errors = errorsOf(validateScoutReport({ ...report, answer: 'x'.repeat(3_600) }))
+    expect(errors[0]).toMatch(/^\$: scout report is \d+ chars \(~\d+ tokens\), over the 3600-char \/ 900-token budget$/)
   })
 })
 

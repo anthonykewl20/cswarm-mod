@@ -135,6 +135,8 @@ import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorM
 import { SpawnGate } from './spawn-gate'
 import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, resolveRepoRoot, sha256Hex } from './support'
+import { auditDevopsFiles, devopsAuditKind, formatAuditDigest } from './workflow-audit'
+import type { AuditReport } from './workflow-audit'
 import { TelemetryRecorder, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
 import { buildLedgerEntry, cleanTitle } from './transport'
@@ -672,6 +674,14 @@ export class SwarmEngine {
 
   // -------------------------------------------------------------------------------------------
   // Mission context and helpers
+
+  /** The $0 workflow audit of the .github/ and CODEOWNERS files a wave changed, in the staging tree (undefined: none). */
+  private auditWaveDevops(waveBase: string, stagingBranch: string): AuditReport | undefined {
+    const out = git(this.repoRoot, ['diff', '--name-only', '--no-renames', '--diff-filter=AMR', `${waveBase}...${stagingBranch}`])
+    if (out.status !== 0) return undefined
+    const files = out.stdout.toString('utf8').split('\n').filter(path => path !== '' && devopsAuditKind(path) !== undefined)
+    return files.length === 0 ? undefined : auditDevopsFiles(stagingWorktreePath(this.repoRoot), files, { touched: true })
+  }
 
   private missionContext(board: BoardState): MissionContext {
     const m = board.mission
@@ -1441,6 +1451,16 @@ export class SwarmEngine {
         stop: new Stop('FAILED', `VACUOUS_VERIFY_NO_TESTS: ${taskId}: \`${packet.verify_cmd}\` exited 0 but ran no test ("${oneLine(vacuous.marker, 80)}", log ${logRel ?? ''}); nothing was merged`, taskId, logRel),
       }
     }
+    // v0.1.16: the $0 workflow audit on the task's touched .github/ files and CODEOWNERS.
+    const audited = packet.edit_targets.filter(path => devopsAuditKind(path) !== undefined)
+    if (audited.length > 0) {
+      const audit = auditDevopsFiles(worktree, audited, { touched: true })
+      if (audit.blocking > 0) {
+        const first = audit.findings.filter(item => item.severity === 'blocking').slice(0, 3).map(item => `${item.rule} ${item.file}:${item.line}`).join(', ')
+        await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: workflow audit`)
+        return { kind: 'STOP', stop: new Stop('FAILED', `WORKFLOW_AUDIT_FAILED: ${taskId}: ${audit.blocking} blocking finding(s): ${oneLine(first, 300)}; nothing was merged`, taskId, logRel) }
+      }
+    }
     const board = readBoard(this.repoRoot)
     if (!anchorPermitsPlaceholders(anchorTexts(board))) {
       const stubs = scanStubMarkers(addedLinesOfTargets(worktree, lease.stagingHead, packet.edit_targets))
@@ -2098,7 +2118,10 @@ export class SwarmEngine {
       if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git diff ${range} failed: ${out.stderr}`)
       return out.stdout.toString('utf8')
     }
+    // v0.1.16: the pre-review $0 workflow audit of every .github/ or CODEOWNERS file the wave changed.
+    const waveAudit = this.auditWaveDevops(waveBase, board.staging_branch)
     const prompt = buildOpusReviewerPrompt({
+      ...(waveAudit === undefined || waveAudit.findings.length === 0 ? {} : { workflow_audit: formatAuditDigest(waveAudit) }),
       mission: this.missionContext(board),
       anchor: board.outcome_anchor,
       wave: {
@@ -2140,7 +2163,7 @@ export class SwarmEngine {
     if (result.outcome === 'FAILED' && isRateLimitText(result.error)) throw new Stop('BLOCKED', rateLimitReason(runId, result.error))
     const parsed = await this.readReviewPacket(result.packet, { runId, wave, cycle, prompt, required, board })
 
-    const effective = applyMechanicalOverrides(parsed, proofs)
+    const effective = applyWorkflowAuditOverrides(applyMechanicalOverrides(parsed, proofs), waveAudit)
     const verdict = computeEffectiveReviewVerdict(effective, required)
     const reasons = reviewFailureReasons(effective, required)
     await this.transact(draft => {
@@ -2695,6 +2718,20 @@ export function applyMechanicalOverrides(packet: ReviewPacket, proofs: readonly 
   }
   const failed = proofs.some(proof => proof.type !== 'manual_check' && proof.exit_code !== 0)
   return { ...packet, proof_matrix: proofMatrix, verdict: failed ? 'FAIL' : packet.verdict, ...(failed ? { spec_verdict: 'FAIL' as const } : {}) }
+}
+
+/**
+ * v0.1.16: blocking workflow-audit findings are standards failures whatever the reviewer wrote:
+ * each becomes a standards finding and a fix naming its file, and the wave fails.
+ */
+export function applyWorkflowAuditOverrides(packet: ReviewPacket, audit: AuditReport | undefined): ReviewPacket {
+  const blocking = audit?.findings.filter(item => item.severity === 'blocking') ?? []
+  if (blocking.length === 0) return packet
+  const prior = packet.standards_findings ?? []
+  const start = prior.length
+  const findings = blocking.map(item => `${item.rule} ${item.file}:${item.line} ${item.message}`.slice(0, 300))
+  const fixes = blocking.map((item, index) => ({ outcome_id: `STD-${start + index + 1}`, file: item.file, line: item.line, issue: `${item.rule}: ${item.message}`.slice(0, 300), required_fix: `resolve ${item.rule} at ${item.file}:${item.line} (see the github-devops rules), or waive it in the file with # cswarm-waive: ${item.rule} <reason>` }))
+  return { ...packet, verdict: 'FAIL', standards_verdict: 'FAIL', standards_findings: [...prior, ...findings], fixes: [...packet.fixes, ...fixes] }
 }
 
 export type { MissionPacket }

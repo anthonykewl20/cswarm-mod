@@ -933,7 +933,7 @@ describe('scout-runner and supervisor-cli', () => {
     expect(runner).toEqual({ PATH: '/bin', CI: '1', NO_COLOR: '1', FORCE_COLOR: '0', GIT_TERMINAL_PROMPT: '0' })
   })
 
-  it('returns a validated <=300-token report, reconciles every model in modelUsage, and blocks writes and .swarm/ reads', async () => {
+  it('returns a validated <=900-token report, reconciles every model in modelUsage, and blocks writes and .swarm/ reads', async () => {
     const repo = srcRepo()
     await initBoard({ repoRoot: repo.root, mission: mission() })
     const saved = { effort: process.env.CLAUDE_EFFORT, cc: process.env.CLAUDECODE }
@@ -992,13 +992,13 @@ describe('scout-runner and supervisor-cli', () => {
     expect(captured.options).toMatchObject({
       model: 'claude-haiku-5-5',
       effort: 'low',
-      maxTurns: 2,
+      maxTurns: 8,
       settingSources: [],
       strictMcpConfig: true,
       persistSession: false,
       includePartialMessages: true,
       cwd: repo.root,
-      allowedTools: ['Read', 'Grep', 'Glob'],
+      allowedTools: ['Read', 'Grep', 'Glob', 'mcp__cswarm-scout__git_info'],
       disallowedTools: ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'Agent', 'Task', 'WebFetch', 'WebSearch'],
     })
     expect(captured.options?.abortController).toBeInstanceOf(AbortController)
@@ -1015,7 +1015,7 @@ describe('scout-runner and supervisor-cli', () => {
     expect(validateScoutReport(result.report).ok).toBe(true)
     const r = result.report
     expect(r.relevant_files).toEqual(['src/a.ts', 'src/b.ts:1-1'])
-    expect([r.answer, ...r.relevant_files, ...r.existing_patterns, ...r.unknowns].join('').length).toBeLessThanOrEqual(1_200)
+    expect([r.answer, ...r.relevant_files, ...r.existing_patterns, ...r.unknowns].join('').length).toBeLessThanOrEqual(3_600)
     expect(r.unknowns[0]).toBe('delimiter for EU locales')
     expect(result.ledgerEntry).toMatchObject({
       agent_run_id: 'scout-1',
@@ -1073,15 +1073,13 @@ describe('scout-runner and supervisor-cli', () => {
     expect(readBoard(repo.root).agent_ledger.map(entry => entry.agent_run_id)).toEqual(['scout-capped'])
   })
 
-  it('caps a third turn as well', async () => {
+  it('caps a ninth turn as well (v0.1.16: 8 scout turns)', async () => {
     const repo = srcRepo()
     const sdkQueryFn = mockQuery(async function* () {
-      yield messageStart('m1', 100, 1_000, 0)
-      yield messageStart('m2', 100, 1_000, 0)
-      yield messageStart('m3', 100, 1_000, 0)
+      for (let turn = 1; turn <= 9; turn++) yield messageStart(`m${turn}`, 100, 1_000, 0)
     }, {})
     const result = await runScout({ repoRoot: repo.root, question: 'List exporters', sdkQueryFn })
-    expect(result).toMatchObject({ ok: false, code: 'SCOUT_HARD_CAPPED', ledgerRecorded: false, ledgerEntry: { turns_completed: 2, lifecycle_status: 'HARD_CAPPED', cap_status: 'OK' } })
+    expect(result).toMatchObject({ ok: false, code: 'SCOUT_HARD_CAPPED', ledgerRecorded: false, ledgerEntry: { turns_completed: 8, lifecycle_status: 'HARD_CAPPED', cap_status: 'OK' } })
   })
 
   it('checkScoutToolUse refuses symlinks that lead out of the repository', () => {

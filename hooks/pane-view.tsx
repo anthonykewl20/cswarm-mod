@@ -2,7 +2,7 @@ import type { ElementTable, RenderElement } from 'claude-code'
 
 import type { SwarmTab, SwarmUiState } from '../types'
 import { PANE_INNER_ROWS, formatStatusLine, paneFrameLines, paneTabLabels, showsAbortButton } from '../shared/ui-state'
-import type { PaneLine } from '../shared/ui-state'
+import type { GovernanceMode, PaneLine } from '../shared/ui-state'
 
 export const DASHBOARD_PANE_ID = 'cswarm-dashboard'
 
@@ -32,11 +32,12 @@ export function renderDashboard(
   actions: DashboardActions,
   placement: DashboardPlacement = 'dock',
   bodyRows?: number,
+  governance: GovernanceMode = 'locked',
 ): RenderElement {
   const { Box, Text, Button } = elements
 
   if (placement === 'widget') {
-    return <Text wrap="truncate">{formatStatusLine(state) ?? 'cswarm · idle'}</Text>
+    return <Text wrap="truncate">{formatStatusLine(state, governance) ?? 'cswarm · idle'}</Text>
   }
 
   const labels = paneTabLabels(state)
@@ -74,7 +75,7 @@ export function renderDashboard(
   const rows = placement === 'inline' && bodyRows !== undefined && Number.isFinite(bodyRows) ? Math.max(3, Math.min(PANE_INNER_ROWS, Math.floor(bodyRows))) : PANE_INNER_ROWS
   return (
     <Box flexDirection="column" paddingLeft={1} paddingRight={1}>
-      {paneFrameLines(state, rows).map(row)}
+      {paneFrameLines(state, rows, governance).map(row)}
     </Box>
   )
 }
