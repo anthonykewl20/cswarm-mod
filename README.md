@@ -1,8 +1,187 @@
-# cswarm-mod
+<p align="center">
+  <img src=".claude-plugin/icon.png" width="64" height="64" alt="cswarm-mod icon">
+</p>
 
-A mission-anchored agent swarm for Claude Code. Main Chat triages your request, scouts the repo, and proposes a mission with an explicit outcome anchor (`OC-*` outcomes, `INV-*` invariants, `PR-*` proofs). Once you approve it, an external supervisor runs budgeted Haiku and Sonnet workers in conflict-free waves on a staging branch. Fresh Opus reviewers gate each wave, and progress and a whole-run token ledger appear in a pane and the status line.
+<h1 align="center">cswarm-mod</h1>
 
-## Architecture
+<p align="center"><b>Antigravity-style multi-wave Swarm Mod &amp; zero-trust supervisor for Claude Code.</b></p>
+
+<p align="center">
+  <a href="#60-second-quickstart">Quickstart</a> ·
+  <a href="#what-changes-when-you-enable-cswarm-mod">What changes</a> ·
+  <a href="#try-it-locally-in-90-seconds">Try it</a> ·
+  <a href="#dashboard-commands-and-the-proof-pipeline">Dashboard &amp; proofs</a> ·
+  <a href="#research-foundation-and-reproducible-telemetry">Research &amp; telemetry</a> ·
+  <a href="#security-boundaries-permissions-and-limitations">Security &amp; limits</a> ·
+  <a href="#reference">Reference</a>
+</p>
+
+<p align="center">
+  <img alt="version 0.1.16" src="https://img.shields.io/badge/version-0.1.16-d97757">
+  <img alt="Claude Code >= 2.1.340" src="https://img.shields.io/badge/Claude%20Code-%E2%89%A52.1.340-d97757">
+  <img alt="Node >= 24" src="https://img.shields.io/badge/node-%E2%89%A524-3c873a">
+  <img alt="strict validate 0/0/0" src="https://img.shields.io/badge/strict%20validate-0%2F0%2F0-2ea043">
+  <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue">
+</p>
+
+Main Chat triages your request and proposes a mission with an explicit outcome anchor (`OC-*` outcomes, `INV-*` invariants, `PR-*` proofs). Nothing runs until you `/approve`. A local supervisor then runs budgeted Haiku and Sonnet workers in isolated git worktrees, wave by wave, on a staging branch; $0 mechanical gates and a fresh Opus reviewer decide what merges. Main Chat stays quiet until one wake-up says what was proven, what was not, and where the commits are.
+
+![A 180x48 Claude Code terminal: Main Chat is quiet after /approve while the docked 72x22 cswarm pane shows Tab 1 Live Progress for wave 1 of 1, coding, with the Plan/Code/Verify/Review/Merge stepper, the active Sonnet worker's context gauge and the OC/INV/PR footer.](./docs/assets/hero-split-tui.svg)
+
+<sub>A real capture (Claude Code 2.1.341, 180x48), rendered to SVG from the terminal's own cells.</sub>
+
+## 60-second quickstart
+
+| Requirement | Version |
+|---|---|
+| Claude Code | 2.1.340 or later |
+| Node.js | 24 or later |
+| Git | 2.38 or later (the supervisor uses `git worktree`) |
+
+**Option A: git clone (build once).** `dist/` is gitignored, so a fresh clone has no bundles until you build them; until then the scripts answer `BUILD_MISSING`.
+
+```bash
+git clone https://github.com/anthonykewl20/cswarm-mod.git
+cd cswarm-mod && npm ci && npm run build
+cd /your/repo && claude --plugin-dir /path/to/cswarm-mod
+```
+
+Then type `/swarm-doctor` in Claude Code. It checks the install and the repo offline and costs 0 tokens.
+
+**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.16.tgz` from the `v0.1.16` GitHub Release; it already contains `dist/`.
+
+```bash
+mkdir cswarm-mod && tar -xzf cswarm-mod-0.1.16.tgz -C cswarm-mod --strip-components=1
+cd cswarm-mod && npm install --omit=dev
+cd /your/repo && claude --plugin-dir /path/to/cswarm-mod
+```
+
+**Option C: the marketplace in this repository.** Run `/plugin install cswarm-mod --marketplace anthonykewl20/cswarm-mod`, then `npm ci && npm run build` in the directory Claude Code installed it into (under `~/.claude/plugins/`), and restart Claude Code.
+
+## What changes when you enable cswarm-mod
+
+| Area | Vanilla Claude Code | With cswarm-mod | Tradeoff / when it differs |
+|---|---|---|---|
+| Main Chat tools | Main Chat reads, edits, runs and delegates directly | `Read`/`Edit`/`Write`/`Bash`/`Agent` are blocked in Main Chat. It triages each turn into one of 5 modes (discussion, codebase Q&A, underspecified change, clear execution, hybrid) and learns repo facts from `scout_repo`, a read-only Haiku scout capped at 2 turns and 40k tokens | Quick one-line edits take a mission instead of a direct edit. Disable the plugin for ad-hoc hacking |
+| Starting work | The model starts editing when it decides to | A proposal shows the outcome anchor first; only your `/approve` (or an unambiguous reply in a later turn) launches it. Any change request marks it `STALE_ON_EDIT`, and it is re-proposed. A 1–2-file mission with an automated test proof is planned by the $0 direct planner with 0 Opus orchestrator calls | One extra turn before code changes. `/swarm <goal>` fast-tracks a proposal that has no open questions |
+| What you see while it runs | Tool calls stream into the chat | 0 mid-run chatter in Main Chat. A docked 72x22 two-tab dashboard (Progress, Tokens) and the status line show progress. On a narrow terminal (96x24) the pane falls back to an inline box (`UNPLACED_FALLBACK`) that keeps the title, tab row, `OC/INV/PR` footer and buttons | Detail lives in the pane and in `/swarm-status`, not in the chat scrollback |
+| Context per agent | One growing conversation | Each task's turn-1 context is measured and admitted by an HMAC-SHA256-signed receipt (at most 46,848 tokens for Sonnet, 59,808 for Haiku), with `path:start-end` line slices. Slices are re-anchored endpoint by endpoint across waves through `git diff -U0`. Up to 3 workers per wave, each in its own git worktree with `node_modules`/`vendor` symlinked and nearest-ancestor `tsconfig`/`jsconfig`/`go.mod`/`composer.json` import resolution; lockfiles, minified and generated files are filtered out of search | A task too big for its tier comes back `MUST_SPLIT` and is split, which can add a wave |
+| Where commits land | Your working branch | Merged wave commits go to a staging branch, `swarm/<mission_id>`. Your base branch is untouched until you inspect and merge it yourself, and the wake-up states exactly how far ahead the staging branch is | One `git merge --ff-only swarm/<mission_id>` at the end |
+| Verification | Whatever the model chose to run | Zero-trust: every `PR-*` proof is re-run by the supervisor against the final staging tree, bugfix tests must fail on the base, and mutants must be killed. A run whose brief says "no verification" skips the gates and every report says `NOTHING WAS VERIFIED` | The gates cost wall-clock time (bounded per gate), not model tokens |
+
+## Try it locally in 90 seconds
+
+A scratch repo with one planted boundary bug: `inRange(1, 1, 10)` should be `true` but returns `false`, and the existing test does not notice.
+
+```bash
+rm -rf /tmp/cswarm-try && mkdir -p /tmp/cswarm-try/src /tmp/cswarm-try/test && cd /tmp/cswarm-try && git init -q -b main
+echo '{ "name": "cswarm-try", "private": true, "type": "module", "scripts": { "test": "node --test" } }' > package.json
+printf 'export function inRange(n, lo, hi) {\n  return n > lo && n <= hi\n}\n' > src/range.js
+cat > test/range.test.js <<'EOF'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { inRange } from '../src/range.js'
+test('a value inside the range', () => assert.equal(inRange(5, 1, 10), true))
+EOF
+git add -A && git commit -qm "scratch repo with a boundary bug" && npm test
+claude --plugin-dir /path/to/cswarm-mod
+```
+
+In Claude Code:
+
+```text
+/swarm-doctor
+/swarm inRange(n, lo, hi) in src/range.js must include its lower bound, so inRange(1, 1, 10) is true. Add a regression test to test/range.test.js; npm test proves it.
+```
+
+`/swarm` submits the goal as your next turn. If Main Chat asks a question or shows a proposal, answer it or run `/approve`. What to look for:
+
+- **$0 direct planner:** two explicit files and an `automated_test` proof, so the plan is one wave with no `orch-w1` row in Tab 2.
+- **Red-on-base:** the supervisor copies only the new test into `.swarm/wt/_redcheck-*` at the base and requires it to fail there; a test that passes without the fix is rejected (`BUGFIX_TEST_PASSED_ON_BASE`).
+- **Mutant kill:** one token on the changed line is flipped (for example `>` to `>=`) and the tests must catch it.
+- **Report:** `.swarm/report.html` lists the proof ledger, assurance tiers, mutants and waivers. `git log --oneline main..swarm/<mission_id>` shows the staged commit; `main` has not moved.
+
+This spends real model tokens (a Haiku scout, one Sonnet worker and one Opus review; the 2-file slugify mission in the captures used 32.2k tokens in about 18.5 s).
+
+## Dashboard, commands and the proof pipeline
+
+![Two cards. Left: Tab 2 Tokens for the finished strings-slugify mission, 32.2k tokens, Warm 99.9%, Net 66.0%, per-agent rows for scout-1, w1-T-01 and rev-w1, tier bars, and the footer OC 4/4, INV 2/2, PR 2/2, review passed in 1 cycle. Right: /swarm-doctor, first PASS with 11 of 11 checks in 12 ms, then WARN with 9 of 11 and 3 issues: a stale board lock, a git-tracked lessons file, and an invalid lessons line.](./docs/assets/pane-tabs-and-doctor.svg)
+
+![Two cards. Left: the verbatim DONE wake-up in Main Chat: 4 of 4 outcomes proven, a Staging line saying swarm/strings-slugify is 1 commit ahead of main and main is untouched, the outcome and proof audit matrix, the proofs line and the token ledger. Right: the same run's .swarm/report.html: both proofs VERIFIED and sampled, assurance tiers, 1 of 1 mutants killed; below it, an exhaustive 7-state BFS receipt from a separate live run.](./docs/assets/wakeup-and-proof-report.svg)
+
+All 7 commands are handled by the Mod itself: **0 model tokens**, and the model cannot run them through the Skill tool.
+
+| Command | Effect |
+|---|---|
+| `/approve` | approve the pending proposal and launch the supervisor; refuses a proposal marked `STALE_ON_EDIT` |
+| `/swarm <goal>` | fast-track a goal: it is submitted as your next turn, and a proposal with no open questions launches as approved |
+| `/swarm-status` | open the dashboard on Tab 1 (Progress) |
+| `/swarm-tokens` | open the dashboard on Tab 2 (Tokens): the whole-run ledger with Warm and Net cache rates |
+| `/swarm-abort` | abort now; uncommitted worker edits are saved to `.swarm/logs/<task_id>.partial.diff` |
+| `/swarm-reset` | archive a finished or orphaned run into `.swarm/archive/` and return to idle; refuses while a run is live |
+| `/swarm-doctor` | offline install and repo check (dist freshness, Node, git, versions, measurement mode, policy hash, board lock, lessons store, toolchains) |
+
+**How a claim becomes "proven".**
+
+- **Assurance tiers.** Every proof and task check carries a tier:
+  - `exhaustive`: a property model's whole reachable state space was explored by the BFS `property-check`, and the model bound real exports of the changed code;
+  - `bounded`: the search was cut short, or a sampled test also went red on the base or killed a mutant. **Bounded is not a proof**, and liveness on a truncated search is reported as undecided (`BOUNDED_CANNOT_DECIDE_LIVENESS`);
+  - `sampled`: example tests passed on the cases they ran;
+  - `waived`: a named waiver excused it, and `report.html` lists the excused files;
+  - `unverified`: nothing ran.
+- **Red-on-base.** A bugfix's new test must fail on the base in an isolated `_redcheck-*` worktree. A timeout or a command that could not run counts as inconclusive, not as red.
+- **Micro-mutation.** Single-token flips on changed lines (`===`/`!==`, `>=`/`>`, `&&`/`||`, `return true`/`false`). If every completed mutant survives, the task stops with `WEAK_TESTS_SURVIVED_ALL_MUTANTS`.
+- **Real-export BFS `property-check`.** A property receipt counts only if the model calls real exports of changed files, refused preconditions leave state untouched, and its own mutants are killed.
+- **Anti-slack gates.** `VACUOUS_VERIFY_NO_TESTS` (a test runner that ran nothing), `UNVERIFIED_FINAL_EDIT` (an edit after the last passing verify) and `UNFINISHED_STUB_MARKER` (`TODO:`/`FIXME:`/stubs in added lines).
+- **`STALLED` breaker.** A fix cycle that changes nothing, or reproduces the identical proof failure, stops (`REVIEW_STALLED_NO_DIFF`, `REVIEW_STALLED_IDENTICAL_PROOF_FAILURE`) before another Opus review is paid for.
+- **Review.** A tolerant two-axis Opus review (`spec_verdict` and `standards_verdict`) routes rows by id prefix and gets at most one `SCHEMA_REPAIR` re-ask for a missing or mangled required id. Mechanical proof results always override the reviewer.
+
+## Research foundation and reproducible telemetry
+
+The design choices map to published findings. Each study's figures come from its own experimental setup and do not transfer one-to-one to this tool.
+
+| Finding | Source | What cswarm-mod does about it |
+|---|---|---|
+| **Context rot:** accuracy drops when relevant facts sit in the middle of a long context, and becomes less reliable as input grows, even on simple tasks | Liu et al., [*Lost in the Middle*](https://arxiv.org/abs/2307.03172), TACL 2024; Chroma Research, [*Context Rot*](https://research.trychroma.com/context-rot), 2025 (18 LLMs, inputs up to about 113k tokens) | A fresh agent per task, a measured turn-1 budget per tier, and line slices instead of whole files |
+| **Harness tax:** scaffolding written for weaker models (per-step LLM judges, forced sub-agent hand-offs, ritual prose, hidden clocks) can cost more than it returns | Anthropic, Lance Martin, *Unhobbling agent harnesses*, Dec 8, 2026 | $0 mechanical gates instead of per-step judges; the direct planner skips the orchestrator for small missions; a visible `[clock: …]` footer on every tool result; review check #20 keeps ALL-CAPS boosters and countdowns out of the prompts |
+| **Prompt caching economics:** a 5-minute cache write costs 1.25x the input price; a cache read costs 0.05x on Sonnet 5.5 and Opus 5.5 (95% lower) and 0.10x on Haiku 5.5 (90% lower) | Claude Platform docs, [*Prompt caching*](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) | One static system prompt per tier, one shared agent working directory, and same-tier siblings started after the first one's prefix is cached |
+| **Mutant–fault coupling:** detecting mutants correlates with detecting real faults (a coupling effect for 73% of 357 real faults), but some real faults are not coupled to any mutant | Just et al., [*Are Mutants a Valid Substitute for Real Faults in Software Testing?*](https://homes.cs.washington.edu/~mernst/pubs/mutation-effectiveness-fse2014-abstract.html), ACM SIGSOFT FSE 2014 (357 real faults, 230,000 mutants) | Micro-mutation is one gate among several, never the only evidence |
+| **Reward hacking and test tampering:** agents may edit tests or scoring code, or recover answers from repository history, instead of solving the task | METR, [*Recent Frontier Models Are Reward Hacking*](https://metr.org/blog/2025-06-05-recent-reward-hacking), 2025; Anthropic model system cards; [*Coding or Cheating?*](https://arxiv.org/abs/2611.10404), arXiv:2611.10404, Nov 2026 | Proof commands come from the anchor-hash-checked board, are re-run by the supervisor, and override the reviewer; red-on-base and mutants check that tests can fail |
+
+**Verification you can rerun locally at $0** (0 model tokens, no network):
+
+| Command | Latest result (v0.1.16 release gate) |
+|---|---|
+| `npm run review:check` | 20/20 checks · 609 unit tests · 60 Mod tests · strict plugin and marketplace validation 0 errors / 0 warnings / 0 advice · E2E 1,356 assertions, digest `ddf7bdfb3b224005` x2 · `npm pack` 43 files |
+| `node scripts/e2e-smoke.mjs --dry-run --repeat 20 --compact` | 20/20 equal digests `ddf7bdfb3b224005` · 13,560 assertions |
+| `npm run test:soak` | 6,410 assertions over 2 runs · digest `978dda10dd382395` x2 |
+
+**Measured in live sessions** (Claude Code 2.1.341, Opus 5.5 Main Chat, Claude Max, so `pessimistic_fallback` measurement):
+
+| Metric | Result |
+|---|---|
+| TUI stability, 50 ms sampler (v0.1.16 re-verification) | 5,751 samples over 288 s · 0 A-B-A flicker (frame, pane, status line) · pane divider locked at column 107 in all 312 open frames · 0 tab-row or button-row moves. The one 50 ms VERIFYING → CODING header flip it found is fixed in this release |
+| Cache, 3 live missions (board ledgers) | Warm reuse 99.9%–100.0% · Net cache 50.6%–83.8% |
+| Cache, cross-repo Sonnet workers (harvest, 10 attempts) | Net 72.9% |
+| `todo-cli` mission (2 waves, 4 Sonnet tasks) | 121.2k tokens in total, of which 36 were fresh (uncached) input tokens |
+| `strings-slugify` mission (1 wave) | 32.2k tokens · about 18.5 s from `/approve` to DONE · OC 4/4, INV 2/2, PR 2/2 |
+| Turn-1 admission vs actual (`pessimistic_fallback`) | `.go` 1.1688 · `.mjs` p50 1.1812, p95 1.2563 (n=4, too few samples to change the policy). It over-admits by 17–26%, with 0 cap breaches |
+| Verified live (unmocked 180x48 `tmux` sessions: 3 missions in the v0.1.15 audit, plus the v0.1.16 TUI re-verification) | Happy path and diagnostics: `CLEAR_EXECUTION` triage, scout, `propose_mission` and the `/approve` gate, signed spawn receipts, the $0 direct planner, 1- and 2-wave missions with worktrees and merges, a wave-boundary receipt refresh, nearest-ancestor import resolution in a monorepo, `run_verify` log spills, red-on-base and the micro-mutator, an `exhaustive` property receipt, Cycle-1 Opus review passes, the proof ledger and `report.html`, `verification_mode: disabled`, the pane, status line and wake-ups, and `/swarm-doctor` |
+| Verified only by the $0 automated suites (unit, E2E and enterprise soak) | Sad-path and scale breakers that live runs did not reach: the 120k/150k context circuit-breaker rollovers (live runs stayed well under the caps, with 0 cap hits), the Cycle-2 silent review-fix loop (every live review passed in Cycle 1), the `STALLED` review breaker, and `.swarm/lessons.jsonl` emission (no live review failed). Also: the worker `[clock]` footer and the `diff_worktree` and `report_blocker` tools (worker sessions keep no transcript), the `UNDERSPECIFIED_CHANGE`, `DISCUSSION` and `HYBRID` triage paths, and 1-hop `unlisted_imports` warnings |
+
+## Security boundaries, permissions and limitations
+
+- **Mod sandbox.** `hooks/`, `shared/`, `types/` and `tests/` import no Node built-ins and no npm packages (checked by `npm run review:check`). Everything that touches the filesystem, git or the Agent SDK runs in `supervisor/` as a local child process that streams NDJSON back to the Mod.
+- **Capability footprint.** A UI pane and status line, one local supervisor subprocess, and local git worktrees under `.swarm/`. Run data (board, ledgers, logs, `report.html`, telemetry) stays in the repo's `.swarm/` directory, and no telemetry is sent anywhere. The only network calls are the model calls the Agent SDK makes and, with an API key, the `count_tokens` endpoint.
+- **What workers can touch.** Each worker runs in its own worktree; the mechanical gate commits only its task's edit targets, and workers cannot edit inside a dependency tree (`node_modules/`, `vendor/`). Nothing is merged into your base branch.
+- **Token measurement.** On a Claude subscription login (for example Claude Max) there is no API key, so admission uses `pessimistic_fallback`: a deliberate overestimate, so more tasks come back `MUST_SPLIT` than with exact counting. With `ANTHROPIC_API_KEY` set in the supervisor's environment, slices are counted with the `count_tokens` endpoint (`exact_count_tokens`).
+- **Terminal geometry.** 180x48 or larger shows the docked 72x22 pane beside Main Chat. At 96x24 the pane falls back to the inline box. In `-p` (print) mode there is no pane, and a `/swarm-doctor` FAIL exits 1 when it is the whole prompt.
+- **Limits.** The proofs are only as strong as their commands: a `sampled` tier means the tests passed on the cases they ran, nothing more. Missions cost real model tokens. The Agent SDK version is pinned (`@anthropic-ai/claude-agent-sdk@0.3.339`).
+
+## Reference
+
+<details>
+<summary><b>Architecture and a run, end to end</b></summary>
 
 ```
 hooks/register.ts      Mod shell (Claude Code engine): tools, slash commands, pane, status line,
@@ -36,7 +215,10 @@ A run, end to end:
 4. **Waves:** each wave refreshes its receipts at the staging head. Every worker spawns through the `SpawnGate` (HMAC receipt, policy hash, staging commit, manifest, pinned model and tools) into its own `.swarm/wt/<worker_id>`. A mechanical gate runs `verify_cmd` and commits only the edit targets, then proofs run in `.swarm/wt/_staging`. A fresh Opus reviewer checks the outcome matrix, and if it fails, silent fix cycles run (no Main Chat wake-up) before the wave merges into `swarm/<mission_id>`.
 5. **Finish:** an optional `merge_cmd` runs on your branch. Exactly one `DONE`, `BLOCKED` or `NEEDS_USER` event wakes Main Chat.
 
-## Enterprise scale and the $0 soak (v0.1.15)
+</details>
+
+<details>
+<summary><b>Feature reference: enterprise scale and the $0 soak (v0.1.15)</b></summary>
 
 - **Monorepo imports.** `measure-task` resolves each edit target's imports through its nearest-ancestor `tsconfig.json`/`jsconfig.json`, `go.mod` and `composer.json` inside the repo (for example `apps/web/tsconfig.json` or `services/billing-go/go.mod`), falling back to the root config. Nothing outside the repo is ever read.
 - **Repository noise.** `grep_repo`, `list_files` and the scout's root `Grep` skip lockfiles, minified bundles and source maps, `*.generated.*`/`*.pb.go` files and vendored trees (`node_modules/`, `vendor/`, …). The rules are deterministic, path-only checks. `list_files` says how many files it hid. Passing one of those directories, or a noise file itself, as `path_prefix` lists and searches it on purpose. Only source maps (`*.js.map`, `*.css.map`, …) count as `.map` noise; a first-party `src/routes.map` is source.
@@ -50,7 +232,10 @@ A run, end to end:
   - fault injection: a lock left by an exited process, `_redcheck-*`, both STALLED breakers through real engine runs, red-on-base, mutator and BFS liveness;
   - a 5,000-file polyglot monorepo benchmark.
 
-## Epistemic verification and an unhobbled harness (v0.1.14)
+</details>
+
+<details>
+<summary><b>Feature reference: epistemic verification and an unhobbled harness (v0.1.14)</b></summary>
 
 - **Assurance tiers.** Every proof-ledger row and every task check carries an `assurance_level`: `exhaustive` (a property model's state space was fully explored), `bounded` (explored up to a state or depth limit; not a proof), `sampled` (ordinary example tests), `waived` or `unverified`. Red-on-base or a killed mutant upgrades a sampled task to `bounded`. Liveness on a truncated search is reported as `undecided_on_bounded` (`BOUNDED_CANNOT_DECIDE_LIVENESS`), never as proved. `report.html` has an **Assurance Tiers** table.
 - **Zero-trust BFS property checker ($0).** `node scripts/property-check.mjs --model <model.mjs> [--repo <dir>] [--max-states 5000] [--max-depth 30] [--require-liveness] [--json]` explores a model's states breadth-first and prints one canonical `[CSWARM_PROPERTY_RECEIPT] {...}` line (exit 0 ok, 1 failed, 2 usage). It is hardened six ways:
@@ -66,7 +251,10 @@ A run, end to end:
 - **$0 direct planner.** A mission whose scope is 1–2 explicit files (no directories or globs, no open questions) with an `automated_test` proof is planned as one `ADMIT` wave by `measure_task` and `plan_waves` alone, without an Opus orchestrator. Local 1-hop imports become read-only refs. Anything else falls back to the orchestrator.
 - **Unhobbled worker harness.** Every executed tool result ends with `[clock: <elapsed>s/<budget>s | turn <n>/<max>]`. Sonnet workers gain `diff_worktree` (status and diff, at most 2,400 bytes) and `report_blocker` (`missing_slice` takes the bounded NEED_CONTEXT retry; `broken_toolchain`, `missing_env_or_cred` and `contradictory_spec` halt the wave with `WORKER_BLOCKER_<KIND>`, telemetry `blocker_kind` and a closed-template lesson). The prompts lost their ALL-CAPS boosters, and review check #20 `prompt-audit` keeps them out (no booster words, `<thinking>` tags or token countdowns; skills under 60 lines). The Sonnet base prompt now has 350 tokens of headroom under 5,000.
 
-## Zero-trust proofs (v0.1.13)
+</details>
+
+<details>
+<summary><b>Feature reference: zero-trust proofs (v0.1.13)</b></summary>
 
 - **Red-on-base bugfix gate ($0).** A `bugfix` task must change or add a test file among its edit targets (`BUGFIX_MISSING_REGRESSION_TEST`), unless a mission constraint you approved waives regression tests (anchor assertions never waive a gate, and a negated or questioned phrase does not count). The supervisor then checks out `.swarm/wt/_redcheck-<worker_id>` at the staging head, copies in only the worker's test files, and runs `verify_cmd` with a timeout of at most 15 s. If it exits 0 without the fix, the test does not catch the bug (`BUGFIX_TEST_PASSED_ON_BASE`). Only a run that completes with a non-zero exit counts as red. A timeout, a signal, or a command that could not run (exit 126/127) proves nothing and blocks the task (`BUGFIX_RED_CHECK_INCONCLUSIVE`). The checkout is always removed, dependency symlinks first.
 - **Bounded micro-mutator ($0).** For `feature` and `bugfix` tasks whose `verify_cmd` is a test runner, the supervisor flips one token at a time on up to 4 added code lines of the non-test edit targets: equality (`===`/`!==`, plus `==`/`!=` in Go, PHP and Python), boundary (`>=`/`>`, `<=`/`<`), boolean (`return true`/`false`) and logical (`&&`/`||`). Only source files are mutated. Comments, strings (multi-line ones included), logging, imports and type lines are skipped. It stops at the first killed mutant. If at least 2 mutants complete and none is killed, the task stops with `WEAK_TESTS_SURVIVED_ALL_MUTANTS`, listing each surviving `path:line` flip. The run is capped at 10 s, each mutant gets `clamp(3 × baseline + 1 s, 1.5 s, 8 s)`, every mutated file is restored and checked by SHA-256 (`MUTATION_RESTORE_FAILED` otherwise), and any edit target a run regenerated is put back to its verified bytes. Wiring tasks, verifies slower than 5 s, non-test verify commands, constraint waivers ("mutation testing is waived") and edits with fewer than 2 sites are skipped, and each skip is recorded as a waiver.
@@ -77,7 +265,10 @@ A run, end to end:
 - **`/swarm-doctor`.** An offline check that takes under 500 ms and costs 0 tokens. It reports: whether `dist/` is missing or older than the sources ("Run npm run build in <pluginRoot>"), Node >= 24, git >= 2.38, matching versions, `count_tokens` vs `pessimistic_fallback`, the policy hash, and, for the repo, a stale `board.json.lock`, the board state, a git-tracked `lessons.jsonl` and the detected toolchains. The Mod replies in one line.
 - **`report.html`.** On `DONE`, `BLOCKED`, `ABORTED` or `NEEDS_USER`, the supervisor writes `.swarm/report.html` (`0600`, under 45 KB, no scripts or external assets, `default-src 'none'`). It holds the mission and anchor, waves and tasks (`task_mode`, `test_seam`, `unlocks`, status), review decisions and fixer dispositions, the proof ledger with red-on-base, mutation and waivers, and the token ledger with Warm % and Net %. `/swarm-reset` archives it with the ledger.
 
-## Production craft (v0.1.12)
+</details>
+
+<details>
+<summary><b>Feature reference: production craft (v0.1.12)</b></summary>
 
 - **Engineering craft.** The hidden `engineering-craft` skill (never visible to Main Chat) is appended to the cached system prompt of Sonnet coders, fixers and the Opus reviewer: deep modules, tests only at the task's `test_seam`, red-green slices, no filler. Task packets may carry `task_mode` (`feature`, `bugfix`, `refactor`, `wiring`) and a one-line `test_seam`.
 - **Dual-axis review.** The reviewer returns `spec_verdict` and `standards_verdict`; a wave passes only when both, and every mechanical `OC-*`/`INV-*`/`PR-*` check, pass. Standards fixes cite `STD-<n>`.
@@ -89,16 +280,10 @@ A run, end to end:
 - **Polyglot import calibration.** `measure-task` flags unlisted imports through `tsconfig.json` / `jsconfig.json` aliases (JSONC, one local `extends`, `baseUrl`, `paths`), `composer.json` PSR-4 (`use`, grouped `use`) and `go.mod` packages, plus relative TS/JS/Python imports. Repos without these configs are left alone.
 - **Worktree toolchain.** Worktrees symlink an untracked `node_modules` / `vendor` from the repo root (excluded as `/node_modules`, `/vendor` in `info/exclude`; unlinked before teardown), and verify commands find `node_modules/.bin` and `vendor/bin` first on `PATH`. Workers can never edit inside a dependency tree.
 
-## Requirements
+</details>
 
-| Requirement | Version |
-|---|---|
-| Claude Code | 2.1.340 or later (tested on 2.1.340) |
-| Node.js | 24 or later (`engines.node` is `>=24`; the bundles target `node24`; tested on v24.18.0) |
-| Git | 2.38 or later (tested on 2.43.0); the supervisor uses `git worktree` |
-| Agent SDK | `@anthropic-ai/claude-agent-sdk@0.3.339`, pinned exactly and kept external to the bundles, so it must be present in `node_modules/` |
-
-## Build and test
+<details>
+<summary><b>Build, test and the E2E smoke</b></summary>
 
 ```bash
 npm ci
@@ -118,7 +303,7 @@ npm run review:check   # the $0 mechanical review gate (below)
 | `npm run telemetry:harvest` | the multi-repo $0 telemetry and eval harvester (below) |
 | `npm run review:check` | the $0 mechanical review gate (below) |
 
-### The E2E smoke (`scripts/e2e-smoke.mjs`)
+#### The E2E smoke (`scripts/e2e-smoke.mjs`)
 
 `--dry-run` is the default, also when no flag is given. It makes zero model calls and zero network calls: model credentials and `CLAUDECODE` / `CLAUDE_CODE_*` are removed from the environment, `TZ` is pinned to UTC, and any `fetch` throws `UNEXPECTED_NETWORK_IN_DRY_RUN`. It rebuilds a real git repository at `<realpath /tmp>/swarm-sandbox` on branch `trunk`, then:
 
@@ -141,35 +326,19 @@ node scripts/e2e-smoke.mjs --live-smoke               # MANUAL, billed: 1 real H
 
 `--live-smoke` is never run by `npm run check`.
 
-## Install
+</details>
 
-`dist/` and `node_modules/` are not committed. Wherever the plugin's files end up, run `npm ci && npm run build` in that directory once (and again after each update) before the first run. Until you do, the skill scripts reply `BUILD_MISSING` and the supervisor cannot start.
+<details>
+<summary><b>Token measurement, prompt caching and context caps per tier</b></summary>
 
-**Local checkout (development):**
-
-```bash
-git clone https://github.com/anthonykewl20/cswarm-mod.git
-cd cswarm-mod
-npm ci && npm run build
-claude --plugin-dir /path/to/cswarm-mod
-```
-
-**From the marketplace in this repository** (`.claude-plugin/marketplace.json`):
-
-```
-/plugin install cswarm-mod --marketplace anthonykewl20/cswarm-mod
-```
-
-Then run `npm ci && npm run build` in the directory Claude Code installed the plugin into (under `~/.claude/plugins/`), and restart Claude Code.
-
-## Token measurement modes
+#### Token measurement modes
 
 `measure-task` measures every task's turn-1 context before admitting it. It has two modes and records which one it used in the receipt's `measurement_mode`:
 
 - **`exact_count_tokens`:** when `ANTHROPIC_API_KEY` is set in the supervisor's environment, the slices are counted with the Messages `count_tokens` endpoint. Counting costs no model tokens.
 - **`pessimistic_fallback` (deterministic):** without an API key, for example under a Claude subscription login, each piece is estimated as `ceil(bytes / 2.0)` tokens and the tier's `basePromptFallbackTokens` (3,000 to 6,000, from `budget-policy.json`) is added. This overestimates on purpose, so more tasks come back `MUST_SPLIT` than under exact counting.
 
-## Prompt caching
+#### Prompt caching
 
 Every orchestrator, worker and reviewer CLI child runs in one shared, git-free directory
 (`.swarm/cache/agent-cwd`, mode 0700) with a static per-tier system prompt, so the CLI's
@@ -179,21 +348,7 @@ of each tier starts at once and its same-tier siblings start as soon as its turn
 (its prompt prefix is cached by then), when it ends, or after 12 s. The token ledger shows two
 cache figures: **Warm Reuse** (`hit / (hit + in)`) and **Net Cache** (`hit / (in + hit + wr)`).
 
-## Slash commands
-
-The Mod handles each of these itself, without a model call. The person must run them: the model cannot reach them through the Skill tool.
-
-| Command | Effect |
-|---|---|
-| `/swarm <goal>` | fast-track a goal: it is submitted as your next turn for triage, and a proposal with no open questions launches as approved |
-| `/approve` | approve the pending proposal and launch the supervisor; refuses a proposal marked `STALE_ON_EDIT` (you asked for a change after it was proposed) |
-| `/swarm-status` | show the progress dashboard |
-| `/swarm-tokens` | show the whole-run token ledger |
-| `/swarm-abort` | abort the running swarm now (uncommitted worker edits are saved to `.swarm/logs/<task_id>.partial.diff`; streamed token rows close as `PARTIAL_ON_ABORT`) |
-| `/swarm-reset` | archive a finished or orphaned run (board, plan, proof ledger, `report.html`) into `.swarm/archive/` and return to idle; refuses while a run is live ("a swarm is RUNNING; /swarm-abort it first"), and the supervisor's own `reset` refuses a live supervisor PID with `SWARM_ALREADY_RUNNING` |
-| `/swarm-doctor` | check the install and this repo offline in one line: dist freshness, Node, git, versions, measurement mode, policy hash, board lock and state, tracked lessons, toolchains (`node dist/supervisor-cli.mjs doctor --repo . [--json]` from a shell) |
-
-## Context caps per tier
+#### Context caps per tier
 
 From `skills/task-budgeting/config/budget-policy.json`. `maxInitial` is the most a task's measured turn-1 context may be: `softCap - dynamicReserve`.
 
@@ -207,7 +362,10 @@ From `skills/task-budgeting/config/budget-policy.json`. `maxInitial` is the most
 
 A Haiku task is admitted only if its worst case (`measured_initial + dynamicReserve`) is 80,000 tokens or less. The effort column is the SDK `effort` each role runs at; the policy's `thinking` field for Sonnet stays `medium` (the spawn gate checks it separately), so the policy hash is unchanged.
 
-## $0 telemetry calibration
+</details>
+
+<details>
+<summary><b>$0 telemetry calibration and the multi-repo harvest</b></summary>
 
 Every worker attempt appends one row to `<repo>/.swarm/telemetry/outcomes.jsonl`, outside `skills/`. Two scripts read it and never call a model:
 
@@ -221,7 +379,7 @@ node skills/task-budgeting/scripts/promote-failure-to-eval.mjs --repo <repo> [--
 
 Since v0.1.11 each attempt also records production-calibration fields (all optional, so v0.1.10 rows still read): `estimate_mode` (`count_tokens` or `pessimistic_fallback`), `admitted_initial_tokens`, `admitted_slice_bytes`, `turn1_actual_tokens` (fresh input + cache read + cache write on turn 1), `verify_duration_ms`, `need_context_category` (from the shape of what a `NEED_CONTEXT` asked for, never the path) and `file_extensions` (of the edit targets, no file names). `analyze-telemetry` turns them into **turn-1 estimator accuracy**: `inflation_ratio = admitted_initial_tokens / turn1_actual_tokens` by mode and primary extension (p50, p95, min, max). It flags `FALLBACK_OVERCONSERVATIVE` (at least `--min-samples` rows, p50 above 1.45, no cap breach; it names a safe bytes-per-token divisor) and `FALLBACK_UNDERESTIMATING` (any ratio under 0.90). Rows without the fields count as legacy rows (`ratio_samples: 0`).
 
-### Multi-repo harvest (`npm run telemetry:harvest`)
+#### Multi-repo harvest (`npm run telemetry:harvest`)
 
 ```bash
 npm run telemetry:harvest -- --repo <repo-or-.swarm-backup> --scan-root <dir> [--max-depth 3] \
@@ -238,7 +396,12 @@ The harvester finds `.swarm/telemetry/outcomes.jsonl` and `.swarm/lessons.jsonl`
 
 A second harvest of the same sources adds nothing. `.eval-staging/` is gitignored and never in the npm package.
 
-## Contributor review (`npm run review:check`, `/code-review`)
+</details>
+
+<details>
+<summary><b>Contributor review and skill evals</b></summary>
+
+#### Contributor review (`npm run review:check`, `/code-review`)
 
 `npm run review:check` is the $0 mechanical review gate. It makes no model calls, and its children run with network opt-outs. It prints a scorecard of at most 35 lines, and shows a check's full output only if that check fails:
 
@@ -247,12 +410,16 @@ A second harvest of the same sources adds nothing. `.eval-staging/` is gitignore
 
 `.claude/commands/code-review.md` is the contributor protocol for `/code-review`. Step 1 runs `npm run review:check` and stops on any failure. Step 2 is a fresh, read-only Opus review of the diff. The file is repo-local: `claude plugin validate --strict .` reports nothing for it (0 errors, 0 warnings, 0 advice), and it is not in the package. In this repo it takes the place of Claude Code's built-in `/code-review`. `dist/code-review-check.mjs` and `scripts/code-review-check.mjs` are contributor tooling and are not shipped either.
 
-## Skill evals
+#### Skill evals
 
 `skills/*/evals/evals.json` follows the format Claude Code's local `skill-creator` reads. Each case has `id`, `name`, `prompt`, `expected_output` and `files`. `assertions` is a list of concrete, objective text statements, and each one becomes a grader. Structured deterministic checks live in `machine_checks: { id, type, target, expected }[]`. `validateEvalSuite` in `shared/schemas.ts` enforces this shape.
 
+</details>
+
 ## License and attribution
+
+MIT. See [LICENSE](./LICENSE).
 
 The deep-module, test-seam, red-green and dual-axis review ideas in `skills/engineering-craft/` draw on [`mattpocock/skills`](https://github.com/mattpocock/skills) by Matt Pocock, used under the MIT License.
 
-The zero-trust proof gates of v0.1.13 (red-on-base regression checks, mutation-based test-strength checks and the proof ledger) draw on [`DeadInternetStudios/100x-engineer-skill`](https://github.com/DeadInternetStudios/100x-engineer-skill), used under the MIT License.
+The zero-trust proof gates (red-on-base regression checks, mutation-based test-strength checks and the proof ledger) draw on [`DeadInternetStudios/100x-engineer-skill`](https://github.com/DeadInternetStudios/100x-engineer-skill), used under the MIT License.

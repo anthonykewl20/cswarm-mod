@@ -2,7 +2,11 @@
 
 All notable changes to cswarm-mod are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.16] - 2026-12-10
+
+TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered from real terminal captures. `docs/assets/` is not in the npm package.
+
+Release gate (offline, $0): `npm run review:check` passes 20/20 with 609 unit tests and 60 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 678 assertions per run (`--repeat 2` digest `ddf7bdfb3b224005`; `--repeat 20` gives 20 equal digests over 13,560 assertions). The soak makes 3,205 assertions per run (`--repeat 2` digest `978dda10dd382395`, 6,410 in total). The `npm pack` tarball holds 43 files (934.1 kB packed, 4.0 MB unpacked).
 
 Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and its live re-verification (`.eval-staging/TUI_DOCTOR_REVERIFY.md`). `budget-policy.json` is unchanged (policy hash `9da97320…651a5b`). The Sonnet worker prefix is unchanged: its worst case is 4,650 tokens, leaving 350 spare. The Opus reviewer system prompt gains one line (3,704 → 3,871 bytes).
 
@@ -35,6 +39,11 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and it
   - The 96x24 inline (`UNPLACED_FALLBACK`) box keeps the title, the tab row (`[ ▸ 1: Progress ] [ 2: Tokens … ]`), the `OC/INV/PR` footer and the button row; the bar, stepper and body rows fold first into `+N more lines`.
 - **Anchor tallies:** DONE, BLOCKED and NEEDS_USER carry the engine's exact `anchor_progress`, and the board records it at every merge and stop. The footer reads `INV y/y` on a real DONE even when INV rows were rerouted or repaired, when a PROGRESS event was missed, and when a fresh session hydrates the board from disk.
 - **Tab 2 ledger:** every agent row outranks the tier bars, so DONE never hides `scout-1` behind `+N more`. The Agent column is 15 wide, so `rev-w1-repair` shows in full.
+
+### Changed
+
+- **README:** a scannable front page: a quickstart that avoids the `dist/` build trap (clone and build, or the pre-built release tarball with `npm install --omit=dev`), a vanilla-vs-cswarm comparison table, a 90-second scratch-repo demo, the 7 commands and the proof tiers, research sources with calibrated claims, the $0 release-gate and live telemetry figures, and security boundaries. The per-release feature reference moved into `<details>` blocks.
+- **`docs/assets/`:** `hero-split-tui.svg`, `pane-tabs-and-doctor.svg` and `wakeup-and-proof-report.svg`, rendered cell by cell from the live 180x48 captures and the run's real `report.html` (each under 45 kB, text contrast of at least 4.5:1).
 
 ## [0.1.15] - 2026-12-10
 
@@ -230,6 +239,7 @@ First public release. The version is below 1.0.0, so under Semantic Versioning t
 - **$0 telemetry and evals:** `analyze-telemetry` proposes budget-policy diffs from `.swarm/telemetry/outcomes.jsonl`, and `promote-failure-to-eval` turns failed attempts into secret-scrubbed eval candidates. Neither calls a model.
 - An offline end-to-end smoke test (`npm run test:e2e`) that makes zero model calls.
 
+[0.1.16]: https://github.com/anthonykewl20/cswarm-mod/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.15
 [0.1.14]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.14
 [0.1.13]: https://github.com/anthonykewl20/cswarm-mod/releases/tag/v0.1.13
