@@ -105,7 +105,7 @@ function runningState(): SwarmUiState {
  * Seeds the plugin's stored UI state from beneath: a read of a key never written answers the
  * seed; once the plugin writes (a button press), the kit's stored value is read instead.
  */
-function seed(on: On, state: SwarmUiState, shape = 'ui-3'): void {
+function seed(on: On, state: SwarmUiState, shape = 'ui-4'): void {
   on('state.get', async ($, e, next) => {
     const answer = await next(e)
     if (answer.deny !== undefined || answer.value.value !== undefined) return answer
@@ -224,7 +224,7 @@ describe('cswarm-mod scaffold', () => {
   })
 
   test('a value stored under an older shape reads as idle', async ($, on) => {
-    seed(on, runningState(), 'ui-2')
+    seed(on, runningState(), 'ui-3')
     const ui = await $.ui.mount(pane('terminal'))
     expect(await ui.find({ text: /No swarm running/ })).toBeDefined()
   })

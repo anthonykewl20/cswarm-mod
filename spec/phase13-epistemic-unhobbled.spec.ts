@@ -246,7 +246,7 @@ describe('FEAT-39 assurance tiers', () => {
     expect(ledger.coverage).toEqual({ checked_files: 1, uncovered: [] })
     const done = ofType(run.events, 'DONE')[0]
     expect(done?.proof_summary?.tiers).toEqual({ exhaustive: 1, bounded: 0, sampled: 0 })
-    expect(formatProofsLine(done!.proof_summary!)).toMatch(/^Proofs: 1\/1 PRs \(1E\/0B\/0S\) · Red\/Mut: 0R\/[1-9]\d*K · Waived: /)
+    expect(formatProofsLine(done!.proof_summary!)).toMatch(/^Proofs: 1\/1 verified \(1 exhaustive\) · mutants [1-9]\d*\/[1-9]\d* killed · waivers /)
     expect(run.board.decisions.some(item => item.decision.startsWith('PROPERTY_MUTANTS PR-1: 1 killed'))).toBe(true)
   })
 
@@ -395,9 +395,10 @@ describe('FEAT-40 coverage gate and waivers', () => {
   })
 
   it('the standard wake-up line carries the tiers and stays within 97 columns', () => {
-    const line = formatProofsLine({ verified: 120, total: 120, red: 999, killed: 9999, waivers: 200, tags: ['constraint', 'few-ops', 'layout', 'no-runner', 'slow', 'wiring'], tiers: { exhaustive: 40, bounded: 40, sampled: 40 } })
-    expect(line.startsWith('Proofs: 120/120 PRs (40E/40B/40S) · Red/Mut: 999R/9999K · Waived: 200')).toBe(true)
-    expect(line.length).toBeLessThanOrEqual(WAKE_PROMPT_MAX_COLUMNS)
+    const lines = formatProofsLine({ verified: 120, total: 120, red: 999, killed: 9999, waivers: 200, tags: ['constraint', 'few-ops', 'layout', 'no-runner', 'slow', 'wiring'], tiers: { exhaustive: 40, bounded: 40, sampled: 40 } }).split('\n')
+    expect(lines[0]).toBe('Proofs: 120/120 verified (40 exhaustive, 40 bounded, 40 sampled) · red-on-base 999')
+    expect(lines[1]?.startsWith('Proof gates: mutants 9999 killed · waivers 200 (')).toBe(true)
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(WAKE_PROMPT_MAX_COLUMNS)
   })
 })
 

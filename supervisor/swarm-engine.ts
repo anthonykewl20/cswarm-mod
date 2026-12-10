@@ -17,6 +17,9 @@ import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import {
   clampCurrentAction,
   computeEffectiveReviewVerdict,
+  mergeReviewRepair,
+  normalizeReviewPacket,
+  STAGING_STAGED_MAX,
   requiredAnchorIds,
   reviewFailureReasons,
   stripLineRange,
@@ -24,7 +27,6 @@ import {
   telemetryArtifactDir,
   telemetryRecordId,
   validateMissionPacket,
-  validateReviewPacket,
   validateSwarmEvent,
   verificationModeOf,
 } from '../shared/schemas'
@@ -41,6 +43,7 @@ import type {
   MissionPacket,
   ProofContract,
   ProofSummaryFacts,
+  StagingFacts,
   ReviewFix,
   ReviewPacket,
   SwarmEvent,
@@ -118,14 +121,17 @@ import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan
 import { reanchorRefs } from './slice-drift'
 import {
   FIX_DISPOSITIONS_MAX_BYTES,
+  REVIEW_REPAIR_MAX_ASKS,
   buildHaikuGruntPrompt,
   buildOpusReviewerPrompt,
   buildOrchestratorPrompt,
+  buildReviewRepairPrompt,
   buildSonnetCoderPrompt,
   loadInjectedFiles,
   preInjectedSpecs,
+  reviewRepairCause,
 } from './prompts'
-import type { MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt } from './prompts'
+import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt } from './prompts'
 import { SpawnGate } from './spawn-gate'
 import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, resolveRepoRoot, sha256Hex } from './support'
@@ -501,11 +507,13 @@ export class SwarmEngine {
     this.saveLedger()
     if (board !== undefined) this.writeReport()
     const proofSummary = board === undefined ? undefined : this.proofSummary()
+    const staging = board === undefined ? undefined : this.stagingFacts(board)
     this.emitTerminalBlocked({
       reason: stop.reason,
       code: failureCodeOf(stop.reason),
       board_status: board?.status ?? status,
       ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }),
+      ...(staging === undefined ? {} : { staging }),
       ...(stop.taskId === undefined ? {} : { task_id: stop.taskId }),
       ...(stop.logPath === undefined ? {} : { log_path: stop.logPath }),
       ...(diffPath === undefined ? {} : { partial_diff_path: diffPath }),
@@ -757,6 +765,15 @@ export class SwarmEngine {
   private proofSummary(): ProofSummaryFacts | undefined {
     try {
       return summarizeProofLedger(this.ledger(), readBoard(this.repoRoot).outcome_anchor.proof_contract.filter(proof => proof.type !== 'manual_check'))
+    } catch {
+      return undefined
+    }
+  }
+
+  /** The staging branch's git state for a terminal event (FEAT-12); undefined if git cannot tell. */
+  private stagingFacts(board: Pick<BoardState, 'staging_branch' | 'base_branch' | 'base_commit'>): StagingFacts | undefined {
+    try {
+      return stagingFactsOf(this.repoRoot, board)
     } catch {
       return undefined
     }
@@ -2118,10 +2135,9 @@ export class SwarmEngine {
     this.throwIfAborted()
     if (result.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
     if (result.outcome === 'FAILED' && isRateLimitText(result.error)) throw new Stop('BLOCKED', rateLimitReason(runId, result.error))
-    const parsed = validateReviewPacket(result.packet)
-    if (!parsed.ok) throw new Stop('BLOCKED', `REVIEW_INVALID: ${runId} returned no valid review packet (${oneLine(parsed.errors.slice(0, 3).join('; '), 300)})`)
+    const parsed = await this.readReviewPacket(result.packet, { runId, wave, cycle, prompt, required, board })
 
-    const effective = applyMechanicalOverrides(parsed.value, proofs)
+    const effective = applyMechanicalOverrides(parsed, proofs)
     const verdict = computeEffectiveReviewVerdict(effective, required)
     const reasons = reviewFailureReasons(effective, required)
     await this.transact(draft => {
@@ -2175,6 +2191,71 @@ export class SwarmEngine {
     }
     await this.runFixCycle(wave, cycle, effective.fixes)
     return false
+  }
+
+  /**
+   * FEAT-24: the reviewer's packet read tolerantly (rows routed by id prefix, duplicates fail
+   * closed, unknown ids dropped). Missing pinned ids or malformed rows get at most
+   * REVIEW_REPAIR_MAX_ASKS schema-repair turns (`<runId>-repair`, a ledger row of its own); only a
+   * repair that still fails validation blocks the run as REVIEW_INVALID.
+   */
+  private async readReviewPacket(
+    raw: unknown,
+    context: { runId: string; wave: number; cycle: number; prompt: BuiltPrompt; required: readonly string[]; board: BoardState },
+  ): Promise<ReviewPacket> {
+    const { runId, wave, cycle, prompt, required, board } = context
+    const anchor = board.outcome_anchor
+    const options = { requiredIds: required, knownIds: [...anchor.must_be_true, ...anchor.must_not_break, ...anchor.proof_contract].map(item => item.id) }
+    const first = normalizeReviewPacket(raw, options)
+    const note = (norm: typeof first): string[] => [
+      ...(norm.rerouted.length > 0 ? [`rerouted ${norm.rerouted.join(', ')}`] : []),
+      ...(norm.unknown.length > 0 ? [`ignored unknown ${norm.unknown.join(', ')}`] : []),
+      ...(norm.conflicts.length > 0 ? [`conflicting duplicates forced FAIL: ${norm.conflicts.join(', ')}`] : []),
+    ]
+    if (first.ok && first.packet !== undefined) {
+      const notes = note(first)
+      if (notes.length > 0) await this.decide(`REVIEW_ROUTED ${runId}: ${notes.join('; ')}`)
+      return first.packet
+    }
+    let current = first
+    let packet: unknown = raw
+    for (let ask = 1; ask <= REVIEW_REPAIR_MAX_ASKS; ask++) {
+      const cause = reviewRepairCause(current)
+      await this.decide(`REVIEW_SCHEMA_REPAIR ${runId}: ${ask} ask (${cause})`)
+      const repairId = `${runId}-repair`
+      const repair = await this.runAgent({
+        role: 'opus_reviewer',
+        agentRunId: repairId,
+        ledgerRole: 'reviewer',
+        missionId: this.missionId,
+        wave,
+        taskTitle: `Repair review packet, wave ${wave} (cycle ${cycle})`,
+        prompt: buildReviewRepairPrompt(prompt, current),
+        repoRoot: this.repoRoot,
+        cwd: stagingWorktreePath(this.repoRoot),
+        signal: this.controller.signal,
+        onUsage: event => this.emit(event),
+      })
+      await this.recordLedger(repair.ledgerEntry)
+      this.throwIfAborted()
+      if (repair.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${repairId} reached its hard cap; resume is blocked`)
+      if (repair.outcome === 'FAILED' && isRateLimitText(repair.error)) throw new Stop('BLOCKED', rateLimitReason(repairId, repair.error))
+      packet = mergeReviewRepair(packet, current, repair.packet)
+      current = normalizeReviewPacket(packet, options)
+      if (current.ok && current.packet !== undefined) {
+        const notes = note(current)
+        await this.decide(`REVIEW_SCHEMA_REPAIR ${runId}: repaired by ${repairId}${notes.length > 0 ? ` (${notes.join('; ')})` : ''}`)
+        return current.packet
+      }
+    }
+    throw new Stop('BLOCKED', `REVIEW_INVALID: ${runId} returned no valid review packet after ${REVIEW_REPAIR_MAX_ASKS} schema repair (${reviewRepairCause(current)})`)
+  }
+
+  /** One board decision by the supervisor (bounded, one line). */
+  private async decide(text: string): Promise<void> {
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(text, 600) })
+    })
   }
 
   /** One silent fix cycle: the reviewer's fixes grouped by file, one Sonnet fix task per file, ≤3 at a time. */
@@ -2309,7 +2390,7 @@ export class SwarmEngine {
     const manual = board.outcome_anchor.proof_contract.filter(proof => proof.type === 'manual_check')
     if (manual.length > 0) {
       const question = oneLine(
-        `All ${board.total_waves} wave(s) merged into ${board.staging_branch}. Manual checks are due before it merges: ${manual.map(proof => `${proof.id} (${proof.cmd}): expect ${proof.expected}`).join('; ')}. Confirm each passes, then merge the staging branch.`,
+        `All ${plural(board.total_waves, 'wave')} merged into ${board.staging_branch}. Manual checks are due before it merges: ${manual.map(proof => `${proof.id} (${proof.cmd}): expect ${proof.expected}`).join('; ')}. Confirm each passes, then merge the staging branch.`,
         2_000,
       )
       await this.transact(draft => {
@@ -2320,7 +2401,8 @@ export class SwarmEngine {
       // The wake-up's Proofs line (and NOTHING WAS VERIFIED for a "no verification" brief) rides
       // on this NEEDS_USER exactly as on DONE: manual checks are the usual end of an opted-out run.
       const proofSummary = this.proofSummary()
-      this.emit({ type: 'NEEDS_USER', question, ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }) })
+      const staging = this.stagingFacts(board)
+      this.emit({ type: 'NEEDS_USER', question, ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }), ...(staging === undefined ? {} : { staging }) })
       return
     }
     const mergeCmd = board.mission.merge_cmd
@@ -2341,6 +2423,7 @@ export class SwarmEngine {
     this.saveLedger()
     this.writeReport()
     const proofSummary = this.proofSummary()
+    const staging = this.stagingFacts(done)
     const anchor = done.outcome_anchor
     const ids = requiredAnchorIds(anchor)
     const matrixLines = ids.map(id => {
@@ -2350,7 +2433,7 @@ export class SwarmEngine {
     })
     const ui = { ...initialUiState(false), missionId: this.missionId, phase: 'DONE' as const, agentLedger: done.agent_ledger, deterministicSteps: done.deterministic_zero_token_steps }
     const summary = [
-      `Mission ${this.missionId} is done: ${done.total_waves} wave(s) merged into ${done.staging_branch}${mergeCmd === undefined ? '' : ' and merge_cmd passed'}.`,
+      `Mission ${this.missionId} is done: ${plural(done.total_waves, 'wave')} merged into ${done.staging_branch}${mergeCmd === undefined ? '' : ' and merge_cmd passed'}.`,
       '',
       '## Outcome matrix',
       ...matrixLines,
@@ -2365,12 +2448,45 @@ export class SwarmEngine {
       outcomes_proven: anchor.must_be_true.filter(item => this.matrix.get(item.id)?.status === 'PASS').length,
       outcomes_total: Math.max(1, anchor.must_be_true.length),
       ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }),
+      ...(staging === undefined ? {} : { staging }),
     })
   }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
+
+/** `1 wave`, `2 waves`: never `wave(s)`. */
+export function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`
+}
+
+const STAGED_SUBJECT = /^cswarm\([^)]*\): (?:merge )?([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s|$)/
+
+/**
+ * What `swarm/<mission_id>` holds against the run's base (FEAT-12): its head, the first-parent
+ * commits past base_commit (one merge per task), the task ids those merges name, and whether the
+ * base branch still points at base_commit. Read-only `git`; nothing is fetched or written.
+ */
+export function stagingFactsOf(repoRoot: string, board: Pick<BoardState, 'staging_branch' | 'base_branch' | 'base_commit'>): StagingFacts {
+  const resolve = (ref: string): string => {
+    const out = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+    return out.status === 0 ? out.stdout.toString('utf8').trim() : ''
+  }
+  const base = resolve(board.base_commit) || board.base_commit
+  const head = resolve(`refs/heads/${board.staging_branch}`)
+  const facts: StagingFacts = { branch: board.staging_branch, base_branch: board.base_branch, base_commit: base, head_commit: head === '' ? null : head, commits_ahead: 0, staged: [], base_untouched: resolve(`refs/heads/${board.base_branch}`) === base }
+  if (head === '') return facts
+  const log = git(repoRoot, ['log', '--first-parent', '--format=%s', `${base}..${head}`])
+  if (log.status !== 0) throw new CswarmError('GIT_FAILED', `git log ${base}..${board.staging_branch} failed: ${log.stderr}`)
+  const subjects = log.stdout.toString('utf8').split('\n').filter(line => line.trim() !== '').reverse()
+  const staged: string[] = []
+  for (const subject of subjects) {
+    const id = STAGED_SUBJECT.exec(subject)?.[1]
+    if (id !== undefined && !staged.includes(id) && staged.length < STAGING_STAGED_MAX) staged.push(id)
+  }
+  return { ...facts, commits_ahead: subjects.length, staged }
+}
 
 type GateProbe = { verifyExit: number | null; verifyLog?: string; /** Wall-clock ms of the gate's own verify run (null: none ran). */ verifyDurationMs?: number | null }
 

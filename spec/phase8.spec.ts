@@ -297,7 +297,9 @@ import {
   formatTokenLedgerReport,
   initialUiState,
   paneFooterLines,
+  paneFrameLines,
   paneHeaderLines,
+  paneNoticeLines,
   paneIdleLines,
   paneProgressLines,
   paneTabLabels,
@@ -433,7 +435,7 @@ describe('pane lines stay inside the 64-column budget', () => {
     const confirming = { ...busy, confirmingAbort: true }
     const states = [initialUiState(true), { ...initialUiState(true), activeTab: 'TOKENS' as const }, busy, { ...busy, activeTab: 'PROGRESS' as const }, blocked, confirming]
     for (const state of states) {
-      const all = state.phase === 'IDLE' ? [...paneIdleLines(state).head, ...paneIdleLines(state).body] : [...paneHeaderLines(state), ...paneProgressLines(state), ...paneTokenLines(state), ...paneFooterLines(state)]
+      const all = state.phase === 'IDLE' ? [...paneIdleLines(state).head, ...paneIdleLines(state).body, ...paneFrameLines(state)] : [...paneHeaderLines(state), ...paneNoticeLines(state), ...paneProgressLines(state), ...paneTokenLines(state), ...paneFooterLines(state), ...paneFrameLines(state)]
       for (const line of all) {
         expect(line.text.length, line.text).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
         expect(line.text).not.toMatch(/[\n\r�#]/)
@@ -441,8 +443,8 @@ describe('pane lines stay inside the 64-column budget', () => {
       const tabs = paneTabLabels(state)
       expect(`[ ${tabs.progress} ] [ ${tabs.tokens} ]`.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
     }
-    // The blocker is shown whole (wrapped), with the reset hint.
-    const banner = paneHeaderLines(blocked).map(line => line.text).join(' ')
+    // The blocker is shown whole (wrapped), with the reset hint, at the top of the body (v0.1.16: the head is pinned).
+    const banner = paneNoticeLines(blocked).map(line => line.text).join(' ')
     expect(banner).toContain('refusing to write an invalid board')
     expect(banner).toContain('/swarm-reset')
     expect(banner).toContain('.swarm/logs/T1-store-with-a-long-id.partial.diff')
@@ -475,7 +477,7 @@ describe('Main Chat ledger report', () => {
     const report = formatTokenLedgerReport(busy)
     for (const line of report.split('\n')) expect(line.length, line).toBeLessThanOrEqual(97)
     expect(report).toMatch(/^\| Agent +\| Tier +\| Trn \| +Peak\/Cap \| +In \| +Hit \| +Wr \| +Out \| +Total \|$/m)
-    for (const id of ['scout-1', 'orch-w1', 'reviewer-w12-…', 'w12-fix-w12-c…', 'w1-T1-store-w…']) expect(report).toContain(id)
+    for (const id of ['scout-1', 'orch-w1', 'rev-w12-c2', 'w12-fix-w12-c…', 'w1-T1-store-w…']) expect(report).toContain(id)
     expect(report).toContain('999.0k')
   })
 })

@@ -1005,6 +1005,110 @@ export function validateReviewPacket(value: unknown): ValidationResult<ReviewPac
   return result(value, errors)
 }
 
+/** How the tolerant reader saw a reviewer's packet (FEAT-24, v0.1.16). */
+export type ReviewNormalization = {
+  /** A packet `validateReviewPacket` accepts with every required id present and no malformed row. */
+  ok: boolean
+  /** The routed packet, when its non-matrix fields validate (even if ids are missing). */
+  packet?: ReviewPacket
+  /** Required ids with no valid row anywhere. */
+  missing: string[]
+  /** Ids (or `$.<matrix>[n]` for a row with no id) whose row lacks an explicit verdict or evidence. */
+  malformed: string[]
+  /** Canonical-looking ids the anchor does not pin: flagged and dropped, never counted. */
+  unknown: string[]
+  /** Ids given conflicting verdicts by duplicate rows: forced FAIL (fail-closed). */
+  conflicts: string[]
+  /** Ids found in another id family's table and moved to their own. */
+  rerouted: string[]
+  /** Field errors outside the three matrices (verdict, fixes, summary, ...). */
+  errors: string[]
+  /** Every valid row, routed and de-duplicated, in table order (a repair keeps these). */
+  rows: MatrixEntry[]
+}
+
+const MATRIX_FAMILIES: readonly (readonly ['outcome_matrix' | 'invariant_matrix' | 'proof_matrix', RegExp])[] = [
+  ['outcome_matrix', OC_ID],
+  ['invariant_matrix', INV_ID],
+  ['proof_matrix', PR_ID],
+]
+
+/**
+ * The tolerant, zero-trust reader of a reviewer's packet (FEAT-24): every OC-*, INV-* and PR-*
+ * row is routed to its own table by its id prefix, whichever table the reviewer put it in. A row
+ * counts only with an explicit PASS / FAIL / UNPROVEN status (case-insensitive) and non-empty
+ * evidence. Duplicate rows for one id collapse when they agree and fail closed (FAIL) when they
+ * do not; an id the anchor does not pin (`knownIds`) is flagged and dropped, so it can never
+ * stand in for a missing one. The non-matrix fields still pass `validateReviewPacket` as is.
+ */
+export function normalizeReviewPacket(value: unknown, options: { requiredIds: readonly string[]; knownIds: readonly string[] }): ReviewNormalization {
+  const out: ReviewNormalization = { ok: false, missing: [], malformed: [], unknown: [], conflicts: [], rerouted: [], errors: [], rows: [] }
+  if (!isRecord(value)) {
+    out.errors.push(`$: expected a JSON object, got ${describe(value)}`)
+    out.missing = [...options.requiredIds]
+    return out
+  }
+  const known = new Set(options.knownIds)
+  const byId = new Map<string, MatrixEntry>()
+  const order: string[] = []
+  const flag = (list: string[], item: string) => (list.includes(item) ? undefined : list.push(item))
+  for (const [table] of MATRIX_FAMILIES) {
+    const list = value[table]
+    if (list === undefined) continue
+    if (!Array.isArray(list)) {
+      out.errors.push(`$.${table}: expected array, got ${describe(list)}`)
+      continue
+    }
+    list.forEach((item, index) => {
+      const at = `$.${table}[${index}]`
+      const id = isRecord(item) && typeof item.id === 'string' ? item.id.trim() : ''
+      const family = MATRIX_FAMILIES.find(([, pattern]) => pattern.test(id))
+      if (id === '' || !isRecord(item)) return void flag(out.malformed, at)
+      if (family === undefined) return void flag(out.unknown, id)
+      const status = typeof item.status === 'string' ? item.status.trim().toUpperCase() : ''
+      const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : ''
+      if (!(MATRIX_STATUSES as readonly string[]).includes(status) || evidence === '') return void flag(out.malformed, id)
+      if (!known.has(id)) return void flag(out.unknown, id)
+      if (family[0] !== table) flag(out.rerouted, id)
+      const entry: MatrixEntry = { id, status: status as MatrixStatus, evidence }
+      const prior = byId.get(id)
+      if (prior === undefined) {
+        byId.set(id, entry)
+        order.push(id)
+      } else if (prior.status !== entry.status) {
+        flag(out.conflicts, id)
+        byId.set(id, { id, status: 'FAIL', evidence: `conflicting verdicts for ${id}: ${prior.status} and ${entry.status}` })
+      }
+    })
+  }
+  out.rows = order.map(id => byId.get(id) as MatrixEntry)
+  out.missing = options.requiredIds.filter(id => !byId.has(id))
+  const tableOf = (table: string) => out.rows.filter(entry => MATRIX_FAMILIES.find(([name]) => name === table)?.[1].test(entry.id) === true)
+  const routed = { ...value, outcome_matrix: tableOf('outcome_matrix'), invariant_matrix: tableOf('invariant_matrix'), proof_matrix: tableOf('proof_matrix') }
+  const checked = validateReviewPacket(routed)
+  if (checked.ok) out.packet = checked.value
+  else out.errors.push(...checked.errors)
+  out.ok = out.packet !== undefined && out.missing.length === 0 && out.malformed.length === 0 && out.errors.length === 0
+  return out
+}
+
+/**
+ * The packet a one-turn schema repair leaves: the first packet's fields with the repair's laid
+ * over them, and as rows the first packet's valid rows followed by every row of the repair (a
+ * repair row that contradicts a kept one fails closed in `normalizeReviewPacket`). Malformed rows
+ * of the first packet are dropped: the repair replaces them.
+ */
+export function mergeReviewRepair(first: unknown, firstNorm: Pick<ReviewNormalization, 'rows'>, repair: unknown): Record<string, unknown> {
+  const base = isRecord(first) ? first : {}
+  const patch = isRecord(repair) ? repair : {}
+  const rowsOf = (packet: Record<string, unknown>) => MATRIX_FAMILIES.flatMap(([table]) => (Array.isArray(packet[table]) ? (packet[table] as unknown[]) : []))
+  const rows = [...firstNorm.rows, ...rowsOf(patch)]
+  const idOf = (row: unknown): string => (isRecord(row) && typeof row.id === 'string' ? row.id.trim() : '')
+  const pick = (pattern: RegExp) => rows.filter(row => pattern.test(idOf(row)))
+  const other = rows.filter(row => !MATRIX_FAMILIES.some(([, pattern]) => pattern.test(idOf(row))))
+  return { ...base, ...patch, outcome_matrix: [...pick(OC_ID), ...other], invariant_matrix: pick(INV_ID), proof_matrix: pick(PR_ID) }
+}
+
 /**
  * Why a review cannot pass, mechanically: the reviewer's own FAIL, a spec or standards axis that
  * is not PASS (missing counts as not PASS), any required id missing from its matrix or not PASS
@@ -2470,8 +2574,10 @@ export type SwarmEvent =
       /** Repo-relative `.swarm/logs/<task>.partial.diff` saved for the failing task, when one exists. */
       partial_diff_path?: string
       proof_summary?: ProofSummaryFacts
+      /** v0.1.16: the staging branch's git state when the run stopped. */
+      staging?: StagingFacts
     })
-  | (EventBase & { type: 'NEEDS_USER'; question: string; proof_summary?: ProofSummaryFacts })
+  | (EventBase & { type: 'NEEDS_USER'; question: string; proof_summary?: ProofSummaryFacts; staging?: StagingFacts })
   | (EventBase & {
       type: 'DONE'
       staging_branch: string
@@ -2480,7 +2586,27 @@ export type SwarmEvent =
       outcomes_proven: number
       outcomes_total: number
       proof_summary?: ProofSummaryFacts
+      staging?: StagingFacts
     })
+
+/**
+ * What `swarm/<mission_id>` holds against the run's base when a run stops (v0.1.16, FEAT-12), so
+ * every terminal wake-up can say whether work is already committed while the base stays untouched.
+ */
+export type StagingFacts = {
+  branch: string
+  base_branch: string
+  /** The commit the run started from. */
+  base_commit: string
+  /** The staging branch's head, or null when the branch does not exist. */
+  head_commit: string | null
+  /** First-parent commits on the staging branch past base_commit (one per merged task). */
+  commits_ahead: number
+  /** Task ids whose merge commits are on the staging branch, oldest first (at most 50). */
+  staged: string[]
+  /** The base branch still points at base_commit. */
+  base_untouched: boolean
+}
 
 /**
  * The proof ledger's headline (v0.1.13), carried by DONE and BLOCKED for the one-line wake-up
@@ -2497,6 +2623,8 @@ export type ProofSummaryFacts = {
   tiers?: { exhaustive: number; bounded: number; sampled: number }
   /** v0.1.14: the mission ran with verification_mode 'disabled' ("no verification"). */
   verification_disabled?: boolean
+  /** v0.1.16: micro-mutants tested (killed counts those that failed a test). */
+  mutants_tested?: number
 }
 
 /** How much a passing check actually proves (v0.1.14), strongest first. */
@@ -2504,7 +2632,7 @@ export type AssuranceLevel = 'exhaustive' | 'bounded' | 'sampled' | 'waived' | '
 export const ASSURANCE_LEVELS: readonly AssuranceLevel[] = ['exhaustive', 'bounded', 'sampled', 'waived', 'unverified']
 
 function checkProofSummary(value: unknown, path: string, errors: Errors): void {
-  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'], ['tiers', 'verification_disabled'])
+  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'], ['tiers', 'verification_disabled', 'mutants_tested'])
   if (summary === undefined) return
   if (summary.tiers !== undefined) {
     const tiers = readObject(summary.tiers, `${path}.tiers`, errors, ['exhaustive', 'bounded', 'sampled'])
@@ -2517,6 +2645,25 @@ function checkProofSummary(value: unknown, path: string, errors: Errors): void {
   const tags = readStringArray(summary.tags, `${path}.tags`, errors, { unique: true, item: { pattern: /^[a-z0-9_-]{1,12}$/, patternName: 'short waiver tag' } })
   if (tags !== undefined && tags.length > 6) errors.push(`${path}.tags: at most 6 tags`)
   if (verified !== undefined && total !== undefined && verified > total) errors.push(`${path}.verified: ${verified} exceeds total ${total}`)
+  if (summary.mutants_tested !== undefined) {
+    const tested = readInt(summary.mutants_tested, `${path}.mutants_tested`, errors, { min: 0 })
+    if (tested !== undefined && typeof summary.killed === 'number' && summary.killed > tested) errors.push(`${path}.killed: ${summary.killed} exceeds mutants_tested ${tested}`)
+  }
+}
+
+export const STAGING_STAGED_MAX = 50
+
+function checkStagingFacts(value: unknown, path: string, errors: Errors): void {
+  const facts = readObject(value, path, errors, ['branch', 'base_branch', 'base_commit', 'head_commit', 'commits_ahead', 'staged', 'base_untouched'])
+  if (facts === undefined) return
+  readString(facts.branch, `${path}.branch`, errors, { pattern: GIT_REF, patternName: 'git branch name' })
+  readString(facts.base_branch, `${path}.base_branch`, errors, { pattern: GIT_REF, patternName: 'git branch name' })
+  readString(facts.base_commit, `${path}.base_commit`, errors, { pattern: COMMIT_SHA, patternName: 'git commit sha' })
+  if (facts.head_commit !== null) readString(facts.head_commit, `${path}.head_commit`, errors, { pattern: COMMIT_SHA, patternName: 'git commit sha or null' })
+  readInt(facts.commits_ahead, `${path}.commits_ahead`, errors, { min: 0 })
+  const staged = readStringArray(facts.staged, `${path}.staged`, errors, { unique: true, item: { pattern: TOKEN_ID, patternName: 'task id' } })
+  if (staged !== undefined && staged.length > STAGING_STAGED_MAX) errors.push(`${path}.staged: at most ${STAGING_STAGED_MAX} ids`)
+  readBoolean(facts.base_untouched, `${path}.base_untouched`, errors)
 }
 
 export const SWARM_EVENT_TYPES: readonly SwarmEventType[] = [
@@ -3069,9 +3216,9 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
       ],
       ['task_id', 'max_turns', 'delta', 'model_usage', 'current_action', 'current_file'],
     ],
-    BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path', 'proof_summary']],
-    NEEDS_USER: [['question'], ['proof_summary']],
-    DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], ['proof_summary']],
+    BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path', 'proof_summary', 'staging']],
+    NEEDS_USER: [['question'], ['proof_summary', 'staging']],
+    DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], ['proof_summary', 'staging']],
   }
   const [required, optional] = shapes[type]
   const event = readObject(value, '$', errors, [...base, ...required], optional)
@@ -3079,6 +3226,7 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
   readIsoTime(event.at, '$.at', errors)
   readString(event.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug', maxLength: 64 })
   readString(event.task_id, '$.task_id', errors, { pattern: TOKEN_ID, patternName: 'task id' })
+  if (event.staging !== undefined) checkStagingFacts(event.staging, '$.staging', errors)
 
   switch (type) {
     case 'PROGRESS':

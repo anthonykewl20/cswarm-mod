@@ -2,6 +2,36 @@
 
 All notable changes to cswarm-mod are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`). `budget-policy.json` is unchanged (policy hash `9da97320…651a5b`). The Sonnet worker prefix is unchanged: its worst case is 4,650 tokens, leaving 350 spare. The Opus reviewer system prompt gains one line (3,704 → 3,871 bytes).
+
+### Fixed
+
+- **Tolerant review parsing (FEAT-24):**
+  - Review rows are routed by id prefix (`OC-`/`INV-`/`PR-`) whichever table they sit in.
+  - Unknown ids are dropped and can never fill a missing one.
+  - Conflicting duplicate rows fail closed.
+  - Status case is ignored.
+  - A packet that still misses or mangles a required id gets exactly one `<SCHEMA_REPAIR>` re-ask (`reviewer-wN-repair`, which appears in `agent_ledger`) before `REVIEW_INVALID`.
+  - Mechanical proof overrides still win over the reviewer.
+- **Wake-ups (FEAT-12/20/35):**
+  - Every terminal wake-up carries a `Staging:` line of at most 97 columns giving the commits ahead, the staged task ids and whether the base branch moved.
+  - The model trailer, the duplicate DONE sentence, `commit(s)`/`wave(s)` and the empty matrix heading are gone.
+  - The proofs line is plain words (`Proofs: 1/1 verified (1 sampled) · mutants 1/1 killed · waivers 0`).
+  - Ledger table columns align, and reviewers read `rev-wN`.
+- **Doctor (FEAT-38):**
+  - The `lessons` check also validates every `.swarm/lessons.jsonl` line (`INVALID_REPO_LESSONS`).
+  - WARN and FAIL list every issue: FAIL items (`✗`) come first, then WARN items (`⚠`), wrapped at 95 columns.
+  - WARN and FAIL raise a bar toast; FAIL also exits 1. PASS stays one line.
+- **Pane (FEAT-09/11/43):**
+  - Every open is 72x22. The frame is a fixed 20 rows: the head, branch, bar, a new wave stepper (`✓ Plan · ▸ Code · ○ Verify · ○ Review · ○ Merge`) and the tab row are pinned, the Active slot has a fixed height, and the button row comes last.
+  - The header shows LAUNCHING after `/approve` and VERIFYING while the worker verifies; DONE shows `review ✓ (n cyc)`.
+  - `[ Abort ]` shows only while a supervisor runs.
+  - `scout_repo` keeps READY.
+  - Only the active tab is highlighted, and task titles are cut at one fixed column.
+  - An inline box says `+N more lines`.
+
 ## [0.1.15] - 2026-12-10
 
 Enterprise scale hardening and a $0 soak suite. `skill_version` stays `0.1.0` and `budget-policy.json` is unchanged, so the policy hash (`9da97320…651a5b`) and existing `ADMIT` receipts stay valid; the Sonnet base prompt keeps its 350 spare tokens.

@@ -326,6 +326,33 @@ export function parseLessons(text: string): { lessons: LessonRecord[]; malformed
   return { lessons: [...bySignature.values()].sort((a, b) => compareText(a.lesson_id, b.lesson_id)), malformed }
 }
 
+/**
+ * Every invalid content line of a lessons.jsonl text, 1-based (blank lines skipped): not JSON, or
+ * not a LessonRecord (unknown fields, a rule outside the closed templates, tag characters, ...).
+ * `/swarm-doctor` reports these as INVALID_REPO_LESSONS; the injector already skips them.
+ */
+export function lessonsLineErrors(text: string): { line: number; errors: string[] }[] {
+  const out: { line: number; errors: string[] }[] = []
+  text.split('\n').forEach((raw, index) => {
+    if (raw.trim() === '') return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      out.push({ line: index + 1, errors: ['not valid JSON'] })
+      return
+    }
+    const errors = lessonRecordErrors(parsed)
+    if (errors.length > 0) out.push({ line: index + 1, errors })
+  })
+  return out
+}
+
+/** lessonsLineErrors of the repo's `.swarm/lessons.jsonl` ([] when there is none). */
+export function lessonsFileLineErrors(repoRoot: string): { line: number; errors: string[] }[] {
+  return lessonsLineErrors(readText(lessonsPath(repoRoot)))
+}
+
 function readText(path: string): string {
   try {
     return readFileSync(path, 'utf8')

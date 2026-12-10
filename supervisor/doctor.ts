@@ -7,11 +7,12 @@ import { join } from 'node:path'
 
 import { CSWARM_MOD_VERSION } from '../shared/version'
 import { boardLockPath, boardPath, isPidAlive } from './board-store'
-import { lessonsFileTracked } from './lessons-store'
+import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
 import { PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
 
 export type DoctorStatus = 'PASS' | 'WARN' | 'FAIL'
-export type DoctorCheck = { id: string; status: DoctorStatus; detail: string }
+/** `issues`: further problems of the same check, each reported on its own line (v0.1.16). */
+export type DoctorCheck = { id: string; status: DoctorStatus; detail: string; issues?: string[] }
 export type DoctorReport = { ok: boolean; status: DoctorStatus; version: string; plugin_root: string; repo?: string; checks: DoctorCheck[]; elapsed_ms: number }
 
 /** The bundles `npm run build` writes (scripts/build.mjs). */
@@ -137,6 +138,30 @@ export function detectToolchains(repoRoot: string): string[] {
   return out
 }
 
+/**
+ * `.swarm/lessons.jsonl`: untracked by git (a committed store is never injected), and every content
+ * line a valid closed-template lesson (INVALID_REPO_LESSONS). Both problems are reported when both hold.
+ */
+export function checkLessons(root: string): DoctorCheck {
+  const problems: string[] = []
+  if (lessonsFileTracked(root)) problems.push('.swarm/lessons.jsonl is tracked by git: it is never injected; untrack it')
+  let bad: { line: number; errors: string[] }[] = []
+  try {
+    bad = lessonsFileLineErrors(root)
+  } catch (error) {
+    problems.push(`INVALID_REPO_LESSONS: .swarm/lessons.jsonl is unreadable: ${messageOf(error)}`)
+  }
+  if (bad.length > 0) {
+    const first = bad[0] as { line: number; errors: string[] }
+    const lines = bad.length === 1 ? `line ${first.line}` : `lines ${bad.slice(0, 6).map(item => item.line).join(', ')}${bad.length > 6 ? ', …' : ''}`
+    const why = bad.length === 1 ? `is invalid (${first.errors[0] ?? 'invalid'})` : `are invalid (line ${first.line}: ${first.errors[0] ?? 'invalid'})`
+    problems.push(`INVALID_REPO_LESSONS: ${lines} of .swarm/lessons.jsonl ${why}; they are never injected. Fix or delete ${bad.length === 1 ? 'it' : 'them'}`)
+  }
+  if (problems.length === 0) return pass('lessons', 'lessons store untracked, every line valid')
+  const [detail, ...issues] = problems as [string, ...string[]]
+  return { id: 'lessons', status: 'WARN', detail, ...(issues.length > 0 ? { issues } : {}) }
+}
+
 function repoChecks(repo: string): DoctorCheck[] {
   let root: string
   try {
@@ -172,7 +197,7 @@ function repoChecks(repo: string): DoctorCheck[] {
   } else {
     checks.push(pass('board', 'no board (idle)'))
   }
-  checks.push(lessonsFileTracked(root) ? warn('lessons', '.swarm/lessons.jsonl is tracked by git: it is never injected; untrack it') : pass('lessons', 'lessons store untracked'))
+  checks.push(checkLessons(root))
   const toolchains = detectToolchains(root)
   checks.push(toolchains.length > 0 ? pass('toolchains', toolchains.join(', ')) : warn('toolchains', 'no package.json, composer.json, go.mod, pyproject.toml or Cargo.toml at the root'))
   return checks
@@ -196,14 +221,59 @@ export function runDoctor(options: { repo?: string; now?: () => number } = {}): 
 
 /** Human text: one line per check. */
 export function formatDoctorText(report: DoctorReport): string {
-  return [`cswarm doctor ${report.version}: ${report.status} (${report.elapsed_ms} ms)`, ...report.checks.map(check => `  ${check.status.padEnd(4)} ${check.id}: ${check.detail}`)].join('\n')
+  return [
+    `cswarm doctor ${report.version}: ${report.status} (${report.elapsed_ms} ms)`,
+    ...report.checks.flatMap(check => [`  ${check.status.padEnd(4)} ${check.id}: ${check.detail}`, ...(check.issues ?? []).map(issue => `  ${check.status.padEnd(4)} ${check.id}: ${issue}`)]),
+  ].join('\n')
 }
 
-/** The Mod's single-line reply: verdict, counts, then the first non-PASS check (if any). */
-export function formatDoctorLine(report: DoctorReport, max = 160): string {
+/** No /swarm-doctor reply line is wider than this, the host's `cswarm-mod: ` prefix included (97 hard). */
+export const DOCTOR_LINE_MAX = 95
+/** What Claude Code draws before a command's first line. */
+const HOST_PREFIX = 'cswarm-mod: '
+
+/** `lead` + `text` word-wrapped at `width`; continuation lines start with `indent`. A too-long word is split. */
+function wrapAt(lead: string, text: string, width: number, indent: string): string[] {
+  const out: string[] = []
+  let line = lead
+  let fresh = true
+  for (let word of text.replace(/\s+/g, ' ').trim().split(' ')) {
+    while (word !== '') {
+      const join = fresh ? line : `${line} `
+      if (join.length + word.length <= width) {
+        line = join + word
+        fresh = false
+        word = ''
+      } else if (!fresh) {
+        out.push(line)
+        line = indent
+        fresh = true
+      } else {
+        const room = Math.max(1, width - line.length)
+        out.push(line + word.slice(0, room))
+        word = word.slice(room)
+        line = indent
+      }
+    }
+  }
+  if (!fresh) out.push(line)
+  return out
+}
+
+/**
+ * The Mod's reply (FEAT-38). PASS is one line: `Doctor PASS · 11/11 pass · 11 ms`. WARN and FAIL
+ * add the issue count, then every problem of every non-passing check on its own line (FAILs first,
+ * `✗`; then WARNs, `⚠`), wrapped so no line passes DOCTOR_LINE_MAX columns with the host prefix.
+ */
+export function formatDoctorLine(report: DoctorReport): string {
   const bad = report.checks.filter(check => check.status !== 'PASS')
   const counts = `${report.checks.length - bad.length}/${report.checks.length} pass`
-  const first = bad.find(check => check.status === 'FAIL') ?? bad[0]
-  const line = `Doctor ${report.status} · ${counts} · ${report.elapsed_ms} ms${first === undefined ? '' : ` · ${first.status} ${first.id}: ${first.detail}`}`
-  return line.length <= max ? line : `${line.slice(0, max - 1)}…`
+  const head = `Doctor ${report.status} · ${counts} · ${report.elapsed_ms} ms`
+  if (bad.length === 0) return head
+  const ordered = [...bad.filter(check => check.status === 'FAIL'), ...bad.filter(check => check.status !== 'FAIL')]
+  const items = ordered.flatMap(check => [check.detail, ...(check.issues ?? [])].map(detail => ({ mark: check.status === 'FAIL' ? '✗' : '⚠', text: `${check.id}: ${detail}` })))
+  const first = `${head} · ${items.length} issue${items.length === 1 ? '' : 's'}`
+  const lines = [HOST_PREFIX.length + first.length <= DOCTOR_LINE_MAX ? first : head]
+  for (const item of items) lines.push(...wrapAt(`  ${item.mark} `, item.text, DOCTOR_LINE_MAX, '    '))
+  return lines.join('\n')
 }

@@ -4,7 +4,7 @@ import type { Engine, MockClock } from 'claude-code/testing'
 
 import { canonicalJson } from '../shared/canonical'
 import type { MissionPacket, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
-import { classifyApprovalReply, formatStatusLine, initialUiState } from '../shared/ui-state'
+import { SCOUTING_STATUS, classifyApprovalReply, formatStatusLine, initialUiState } from '../shared/ui-state'
 import { ORPHAN_BOARD } from './fixtures/orphan-board'
 
 const CWD = '/repo'
@@ -131,6 +131,8 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   const toasts: { text: string | undefined; key?: string }[] = []
   const logs: string[] = []
   const opens: string[] = []
+  /** Every ui.open's arguments: the geometry each dashboard open asks for. */
+  const openArgs: { id: string; rows?: number; columns?: number }[] = []
   const signals: string[] = []
   const tools: string[] = []
   const schemas: Record<string, Record<string, unknown>> = {}
@@ -160,7 +162,7 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   on('ui.toast', (_, e) => (toasts.push({ text: e.text, ...(e.key === undefined ? {} : { key: e.key }) }), { value: undefined }))
   on('ui.log', (_, e) => (logs.push(e.text), { value: undefined }))
   on('ui.notice', () => ({ value: undefined }))
-  on('ui.open', (_, e) => (opens.push(e.id), { value: options.isPlaced === false ? { isPlaced: false, reason: 'no surface' } : { isPlaced: true } }))
+  on('ui.open', (_, e) => (opens.push(e.id), openArgs.push({ id: e.id, ...(e.rows === undefined ? {} : { rows: e.rows }), ...(e.columns === undefined ? {} : { columns: e.columns }) }), { value: options.isPlaced === false ? { isPlaced: false, reason: 'no surface' } : { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => (origins.push(e.origin), prompts.push({ text: e.text, context: e.context ?? [] }), { text: e.text }))
 
@@ -172,7 +174,7 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
     await clock.settle()
     await clock.settle()
   }
-  return { schemas, origins, clock, runs, stdins, prompts, statuses, toasts, logs, opens, signals, tools, commands, opened, feed }
+  return { schemas, origins, clock, runs, stdins, prompts, statuses, toasts, logs, opens, openArgs, signals, tools, commands, opened, feed }
 }
 
 const cliOf = (runs: string[][]) => runs.map(argv => argv[2])
@@ -509,13 +511,15 @@ describe('event pump and wake-ups', () => {
     expect(wake).toContain('cswarm token ledger')
   })
 
-  test('DONE and BLOCKED wake-ups carry the one-line proof ledger summary (at most 97 columns)', async ($, on) => {
+  test('DONE and BLOCKED wake-ups carry the proof ledger summary in plain words (lines at most 97 columns)', async ($, on) => {
     const h = await launched($, on)
     const proof_summary = { verified: 2, total: 3, red: 1, killed: 2, waivers: 2, tags: ['few-ops', 'wiring'], tiers: { exhaustive: 1, bounded: 0, sampled: 1 } }
     await h.feed({ ...doneEvent, proof_summary } as SwarmEvent, { exit: { code: 0, signal: null } })
     const wake = h.prompts[1]?.text ?? ''
     const line = wake.split('\n').find(item => item.startsWith('Proofs: ')) ?? ''
-    expect(line).toBe('Proofs: 2/3 PRs (1E/0B/1S) · Red/Mut: 1R/2K · Waived: 2 (few-ops,wiring)')
+    // One line would be 111 columns: the gates move to a second line, waiver tags intact.
+    expect(line).toBe('Proofs: 2/3 verified (1 exhaustive, 1 sampled) · red-on-base 1')
+    expect(wake).toContain(`${line}\nProof gates: mutants 2 killed · waivers 2 (few-ops, wiring)`)
     expect(line.length).toBeLessThanOrEqual(97)
   })
 
@@ -532,7 +536,7 @@ describe('event pump and wake-ups', () => {
   test('a BLOCKED wake-up with no waivers says none', async ($, on) => {
     const h = await launched($, on)
     await h.feed({ ...blockedEvent, proof_summary: { verified: 0, total: 1, red: 0, killed: 0, waivers: 0, tags: [] } } as SwarmEvent, { exit: { code: 1, signal: null } })
-    expect(h.prompts[1]?.text ?? '').toContain('Proofs: 0/1 PRs (0E/0B/0S) · Red/Mut: 0R/0K · Waived: 0 (none)')
+    expect(h.prompts[1]?.text ?? '').toContain('Proofs: 0/1 verified · mutants none tested · waivers 0')
   })
 
   test('the DONE wake-up ledger fits a split Main Chat: no line over 98 columns', async ($, on) => {
@@ -795,5 +799,104 @@ describe('/swarm-doctor', () => {
     await h.feed(planEvent, progressEvent)
     expect((await slash($, 'swarm-doctor')).text).toBe('Doctor PASS · 11/11 pass · 30 ms')
     expect(h.prompts).toHaveLength(1)
+  })
+})
+
+describe('v0.1.16 TUI and doctor fixes', () => {
+  const STAGING = { branch: 'swarm/csv-export', base_branch: 'main', base_commit: BASE_COMMIT, head_commit: 'e'.repeat(40), commits_ahead: 1, staged: ['T1'], base_untouched: true }
+  const doctorWarn = [
+    'Doctor WARN · 9/11 pass · 12 ms · 2 issues',
+    '  ⚠ board_lock: stale board.json.lock: pid 999999 is dead; the next writer breaks it',
+    '  ⚠ lessons: .swarm/lessons.jsonl is tracked by git: it is never injected; untrack it',
+  ].join('\n')
+
+  test('every cswarm-dashboard open asks for one 72x22 geometry: commands, /approve and dispatch_swarm', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await slash($, 'swarm-status')
+    await slash($, 'swarm-tokens')
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, doneEvent, { exit: { code: 0, signal: null } })
+    await say($, 'add csv export again')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await say($, 'approve')
+    const dispatched = $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never)
+    await h.clock.settle()
+    await h.feed(planEvent)
+    await dispatched
+    const dashboard = h.openArgs.filter(open => open.id === 'cswarm-dashboard')
+    expect(dashboard.length).toBeGreaterThanOrEqual(4)
+    for (const open of dashboard) expect(open).toEqual({ id: 'cswarm-dashboard', rows: 22, columns: 72 })
+    await h.feed(doneEvent, { exit: { code: 0, signal: null } })
+  })
+
+  test('scout_repo never turns the pane into a mission: READY, no Abort, scout-1 in Tab 2', async ($, on) => {
+    const entry = { ...ORPHAN_BOARD.agent_ledger[0], agent_run_id: 'scout-mxg5ottc-14eb43', role: 'scout', tier: 'scout', soft_cap: 40_000, hard_cap: 40_000, task_title: 'Scout: package name', wave: 0 }
+    const report = { answer: 'The package name is tui-doctor-live.', relevant_files: ['package.json'], existing_patterns: [], unknowns: [] }
+    const h = harness(on, { scout: { json: { ok: true, report, ledgerEntry: entry } } })
+    await start($)
+    await slash($, 'swarm-status')
+    const ui = await $.ui.mount(PANE)
+    okText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What is the package name?' } as never))
+    expect(await ui.find({ text: /^cswarm · READY$/ })).toBeDefined()
+    expect(await ui.find({ text: /SCOUTING|mission · / })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: 'abort' })).toBeUndefined()
+    await ui.press({ key: 'tab-TOKENS' })
+    expect(await ui.find({ text: /^scout-1 / })).toBeDefined()
+    expect(h.statuses).toContain(SCOUTING_STATUS)
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('BLOCKED hides [ Abort ]; the wake-up states the staging branch and carries no model trailer', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    const ui = await $.ui.mount(PANE)
+    expect(await ui.find({ type: 'Button', key: 'abort' })).toBeDefined()
+    await h.feed({ ...blockedEvent, staging: STAGING } as SwarmEvent, { exit: { code: 1, signal: null } })
+    expect(await ui.find({ type: 'Button', key: 'abort' })).toBeUndefined()
+    const wake = h.prompts[1]?.text ?? ''
+    expect(wake).toContain('Staging: swarm/csv-export has 1 commit ahead of main (T1 committed; base branch untouched).')
+    expect(wake).not.toContain('Report this to the user')
+    expect(wake).not.toMatch(/commit\(s\)|wave\(s\)/)
+    for (const line of wake.split('\n')) expect(line.length).toBeLessThanOrEqual(97)
+  })
+
+  test('only the active tab is drawn as primary; the other is dim', async ($, on) => {
+    harness(on)
+    await start($)
+    await slash($, 'swarm-status')
+    const ui = await $.ui.mount(PANE)
+    expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.props.variant).toBe('primary')
+    expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.props.dimColor).toBe(true)
+    await ui.press({ key: 'tab-TOKENS' })
+    expect((await ui.find({ type: 'Button', key: 'tab-TOKENS' }))?.props.variant).toBe('primary')
+    expect((await ui.find({ type: 'Button', key: 'tab-PROGRESS' }))?.props.dimColor).toBe(true)
+  })
+
+  test('/swarm-doctor WARN shows every issue and raises a warning toast; FAIL also sets exit 1; PASS stays one quiet line', async ($, on) => {
+    const answers = { doctor: { json: { ok: true, status: 'WARN', checks: [], line: doctorWarn } } }
+    const h = harness(on, answers)
+    await start($)
+    const warn = await slash($, 'swarm-doctor')
+    expect(warn.text).toBe(doctorWarn)
+    expect(warn.text).toContain('board_lock')
+    expect(warn.text).toContain('lessons')
+    expect(warn.exitCode).toBeUndefined()
+    expect(h.toasts).toContainEqual({ text: '⚠ Doctor WARN: 2 issues (see /swarm-doctor output)', key: 'cswarm-doctor' })
+    answers.doctor = { json: { ok: false, status: 'FAIL', checks: [], line: 'Doctor FAIL · 10/11 pass · 9 ms · 1 issue\n  ✗ node: node 20.1.0; cswarm needs >= 24' } }
+    const failed = await slash($, 'swarm-doctor')
+    expect(failed.exitCode).toBe(1)
+    expect(h.toasts).toContainEqual({ text: '✗ Doctor FAIL: 1 issue (see /swarm-doctor output)', key: 'cswarm-doctor' })
+    const toasts = h.toasts.length
+    answers.doctor = { json: { ok: true, status: 'PASS', checks: [], line: 'Doctor PASS · 11/11 pass · 11 ms' } }
+    expect(await slash($, 'swarm-doctor')).toEqual({ text: 'Doctor PASS · 11/11 pass · 11 ms', isTextDisplayOnly: true })
+    // PASS raises no toast of its own; it only takes the stale WARN / FAIL one off the bar ('' is a removal).
+    expect(h.toasts.slice(toasts)).toEqual([{ text: '', key: 'cswarm-doctor' }])
   })
 })

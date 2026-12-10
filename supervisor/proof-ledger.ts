@@ -488,7 +488,7 @@ export function waiverTag(reason: string): string {
 /** The compact proof facts the DONE / BLOCKED event carries to the Mod's wake-up line. */
 
 export type ProofSummary = ProofSummaryBase & { tiers: { exhaustive: number; bounded: number; sampled: number }; verification_disabled?: true }
-type ProofSummaryBase = { verified: number; total: number; red: number; killed: number; waivers: number; tags: string[] }
+type ProofSummaryBase = { verified: number; total: number; red: number; killed: number; mutants_tested: number; waivers: number; tags: string[] }
 
 export function summarizeProofLedger(ledger: ProofLedger, proofs: readonly Pick<ProofContract, 'id'>[]): ProofSummary {
   const rows = proofs.map(proof => ledger.entries.find(entry => entry.proof_id === proof.id && entry.status === 'VERIFIED')).filter(entry => entry !== undefined)
@@ -499,6 +499,7 @@ export function summarizeProofLedger(ledger: ProofLedger, proofs: readonly Pick<
     total: proofs.length,
     red: ledger.mutation_summary.red_on_base_verified,
     killed: ledger.mutation_summary.mutants_killed,
+    mutants_tested: ledger.mutation_summary.mutants_tested,
     waivers: ledger.waivers.length,
     tags,
     tiers: { exhaustive: rows.filter(row => level(row) === 'exhaustive').length, bounded: rows.filter(row => level(row) === 'bounded').length, sampled: rows.filter(row => level(row) === 'sampled').length },

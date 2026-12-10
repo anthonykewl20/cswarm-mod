@@ -107,6 +107,7 @@ export const REVIEWER_SYSTEM_PROMPT = [
   `When the diff is marked truncated you may read the staging tree with ${CSWARM_TOOL_PREFIX}read_staging_slice; you have no other tool.`,
   'For each FAIL add one fix naming the file to change and the exact change required; fixes run as new worker tasks, one per file. A standards fix uses outcome_id "STD-<n>" for standards_findings[n-1].',
   'Output: exactly one JSON object, no prose, no Markdown, no code fence:',
+  'Every OC-* row goes in outcome_matrix, every INV-* row in invariant_matrix and every PR-* row in proof_matrix, one row per required id, each with status and evidence.',
   '{"verdict":"PASS|FAIL","spec_verdict":"PASS|FAIL","standards_verdict":"PASS|FAIL","standards_findings":["<short finding>"],"outcome_matrix":[{"id":"OC-..","status":"PASS|FAIL|UNPROVEN","evidence":"<short>"}],"invariant_matrix":[{"id":"INV-..","status":"...","evidence":"..."}],"proof_matrix":[{"id":"PR-..","status":"...","evidence":"..."}],"fixes":[{"outcome_id":"<OC/INV/PR id or STD-n>","file":"<repo path>","line":<int, optional>,"issue":"<what is wrong>","required_fix":"<exact change>"}],"summary":"<one or two sentences>"}',
   'verdict is FAIL when either axis is FAIL, and any FAIL requires at least one fix. No narration and no prose outside the JSON.',
   ENGINEERING_CRAFT,
@@ -550,4 +551,49 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
 /** Repo paths (no ranges) of a task's pre-injected content, for the free-read check. */
 export function preInjectedSpecs(task: Pick<TaskPacket, 'edit_targets' | 'read_only_refs'>): string[] {
   return [...task.edit_targets, ...task.read_only_refs.filter(spec => !task.edit_targets.includes(stripLineRange(spec)))]
+}
+
+// ---------------------------------------------------------------------------------------------
+// FEAT-24: the one bounded schema-repair re-ask
+
+/** A reviewer whose packet misses required ids or has malformed rows is asked again at most this often. */
+export const REVIEW_REPAIR_MAX_ASKS = 1
+/** The `<SCHEMA_REPAIR>` block's byte cap: ids and field errors are cut to fit, never the instruction. */
+export const REVIEW_REPAIR_MAX_BYTES = 1_200
+
+/** What the repair names: the ids with no valid row, the malformed rows, and other field errors. */
+export type ReviewRepairFacts = { missing: readonly string[]; malformed: readonly string[]; errors: readonly string[] }
+
+/** `missing: INV-1 · malformed: OC-2 · fields: $.summary ...`: the repair's one-line cause, for logs and reasons. */
+export function reviewRepairCause(facts: ReviewRepairFacts, max = 300): string {
+  const parts = [
+    facts.missing.length > 0 ? `missing: ${facts.missing.join(', ')}` : '',
+    facts.malformed.length > 0 ? `malformed: ${facts.malformed.join(', ')}` : '',
+    facts.errors.length > 0 ? `fields: ${facts.errors.slice(0, 3).join('; ')}` : '',
+  ].filter(part => part !== '')
+  const text = (parts.length === 0 ? 'no JSON packet' : parts.join(' · ')).replace(/[\x00-\x1f\x7f]/g, ' ')
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`
+}
+
+/**
+ * The reviewer's prompt for its one schema-repair turn (FEAT-24): the same system prompt and
+ * user message (so the cached prefix is reused), then a `<SCHEMA_REPAIR>` block naming the exact
+ * missing and malformed anchor ids. It asks only for the complete audit tables (plus any field
+ * named as broken); verdicts it repeats must match, since a contradiction fails closed.
+ */
+export function buildReviewRepairPrompt(prompt: BuiltPrompt, facts: ReviewRepairFacts): BuiltPrompt {
+  const clean = (text: string) => text.replace(/[<>\x00-\x1f\x7f]/g, ' ')
+  const head = [
+    '<SCHEMA_REPAIR>',
+    'Your review packet could not be validated. Reply with exactly one JSON object holding only the complete outcome_matrix, invariant_matrix and proof_matrix: one row per required id, in the table of its id prefix, each {"id","status":"PASS|FAIL|UNPROVEN","evidence"}.',
+    'Keep the verdicts you already gave; a row that contradicts one fails the wave. Add any other field below only if it is listed as broken.',
+  ]
+  const lines = [`missing: ${facts.missing.join(', ') || 'none'}`, `malformed: ${facts.malformed.join(', ') || 'none'}`, ...facts.errors.slice(0, 6).map(error => `field: ${error}`)].map(clean)
+  let body = ''
+  for (const line of lines) {
+    const next = `${body}${line.length > 240 ? `${line.slice(0, 239)}…` : line}\n`
+    if (Buffer.byteLength(`${head.join('\n')}\n${next}</SCHEMA_REPAIR>\n`, 'utf8') > REVIEW_REPAIR_MAX_BYTES) break
+    body = next
+  }
+  return { ...prompt, userMessage: `${prompt.userMessage}\n${head.join('\n')}\n${body}</SCHEMA_REPAIR>\n` }
 }

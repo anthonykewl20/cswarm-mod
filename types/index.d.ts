@@ -349,6 +349,8 @@ export type SwarmWaveView = {
   reviewCycles: number
   reviewVerdict: 'PASS' | 'FAIL' | null
   verifyPassed: boolean | null
+  /** v0.1.16: the furthest stepper step the wave reached (0 Plan .. 4 Merge, 5 merged), for BLOCKED's ✗. */
+  reachedStep?: number
 }
 
 /** A card in the pane: the orchestrator, the reviewer, or a worker with its task. */
@@ -399,6 +401,8 @@ export type SwarmUiState = {
   blocker: SwarmBlocker | null
   /** The phase a scout interrupted (scouting during a run never moves the run's phase). */
   phaseBeforeScout: SwarmPhase | null
+  /** v0.1.16: a Main Chat scout_repo is running; the phase never changes for it. */
+  scouting: boolean
 }
 
 /** The session the Mod runs in, saved at `session.start`. */

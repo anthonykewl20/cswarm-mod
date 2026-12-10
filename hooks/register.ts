@@ -6,6 +6,7 @@ import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForPr
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
 import {
   ABORT_LATCH_MS,
+  PANE_OPEN_SIZE,
   SCOUTING_STATUS,
   classifyApprovalReply,
   formatMissionBrief,
@@ -28,7 +29,7 @@ import type { SwarmControl, SwarmPhase, SwarmSessionInfo } from '../types'
 import { DASHBOARD_PANE_ID, renderDashboard } from './pane-view'
 
 // Bump a shape when its value's type changes: a value an older version stored reads as initial.
-const ui = atom({ plugin: 'cswarm-mod', key: 'ui' } as const, initialUiState(), { shape: 'ui-3' })
+const ui = atom({ plugin: 'cswarm-mod', key: 'ui' } as const, initialUiState(), { shape: 'ui-4' })
 const sessionInfo = atom({ plugin: 'cswarm-mod', key: 'session' } as const, { cwd: '', surface: null, isInteractive: false } as SwarmSessionInfo, { shape: 'session-1' })
 const control = atom({ plugin: 'cswarm-mod', key: 'control' } as const, initialControl(), { shape: 'control-1' })
 
@@ -197,6 +198,8 @@ async function launchSupervisor(
       title: `cswarm · ${run.missionId}`,
       closeOnEscape: true,
       placement: 'widget',
+      // The same 72x22 as every command open (v0.1.16): the divider never shifts to 80 columns.
+      ...PANE_OPEN_SIZE,
     })
     .catch(() => ({ isPlaced: false as const }))
   await dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
@@ -398,7 +401,7 @@ async function openDashboard($: Dollar, tab: 'PROGRESS' | 'TOKENS'): Promise<Swa
   await dispatch($, { type: 'TAB_SELECTED', tab })
   // The dock is a third of the terminal by default; ask for a readable block and Esc to hide it.
   const placed = await $.ui
-    .open({ id: DASHBOARD_PANE_ID, title: 'cswarm', closeOnEscape: true, rows: 22, columns: 72 })
+    .open({ id: DASHBOARD_PANE_ID, title: 'cswarm', closeOnEscape: true, ...PANE_OPEN_SIZE })
     .catch(() => ({ isPlaced: false as const }))
   return dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
 }
@@ -958,7 +961,9 @@ export const register: Register = on => {
     isTextDisplayOnly: true as const,
   }))
 
-  // $0, offline: dist freshness, node, git, versions, policy, and this repo's .swarm/ state, in one line.
+  // $0, offline: dist freshness, node, git, versions, policy, and this repo's .swarm/ state. PASS is
+  // one line; WARN / FAIL list every issue (wrapped at 95 columns by the CLI) and raise a bar toast
+  // marked ⚠ / ✗, and a FAIL exits 1 when the command is a headless run's whole prompt.
   on('command.run', { command: 'swarm-doctor' }, async $ => {
     const cwd = await cwdOf($)
     const out = await cli($, cwd, ['doctor', '--repo', cwd, '--json'])
@@ -967,6 +972,13 @@ export const register: Register = on => {
       const { code, message } = errorOf(out.json)
       return { text: `doctor failed: ${code}: ${message}`, isTextDisplayOnly: true as const }
     }
+    const status = String(out.json?.status ?? '')
+    if (status === 'WARN' || status === 'FAIL') {
+      const issues = /· (\d+) issues?$/.exec(line.split('\n')[0] ?? '')?.[1] ?? String(Math.max(1, line.split('\n').filter(item => /^ {2}[⚠✗] /.test(item)).length))
+      $.ui.toast(`${status === 'FAIL' ? '✗' : '⚠'} Doctor ${status}: ${issues} issue${issues === '1' ? '' : 's'} (see /swarm-doctor output)`, { place: 'bar', key: 'cswarm-doctor', priority: 'medium' })
+      return { text: line, isTextDisplayOnly: true as const, ...(status === 'FAIL' ? { exitCode: 1 } : {}) }
+    }
+    $.ui.toast(undefined, { place: 'bar', key: 'cswarm-doctor' })
     return { text: line, isTextDisplayOnly: true as const }
   }).catch(() => ({
     text: '/swarm-doctor failed; run `node dist/supervisor-cli.mjs doctor` by hand.',
@@ -1063,6 +1075,7 @@ export const register: Register = on => {
         },
       },
       e.props.placement,
+      e.props.scroll?.bodyRows,
     )
   })
 

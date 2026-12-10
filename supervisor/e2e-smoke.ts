@@ -46,6 +46,7 @@ import {
   PANE_TEXT_WIDTH,
   computeRunTokenSummary,
   formatProofsLine,
+  displayAgentId,
   formatTokenLedgerReport,
   formatWakePrompt,
   initialUiState,
@@ -1146,7 +1147,8 @@ export async function dryRun(root: string): Promise<void> {
     expectEqual(ui.agentLedger.filter(entry => entry.role === 'fix_worker').length, 1, 'fix_worker rows')
     const summary = computeRunTokenSummary(ui.agentLedger, ui.deterministicSteps)
     const report = formatTokenLedgerReport(ui)
-    expect(report.trim() !== '' && ids.every(id => report.includes(id)), 'formatTokenLedgerReport lists every agent run')
+    // v0.1.16: the report names reviewers `rev-wN` (displayAgentId), as the pane does.
+    expect(report.trim() !== '' && ids.every(id => report.includes(displayAgentId(id, ui.agentLedger))) && report.includes('| rev-w1 '), 'formatTokenLedgerReport lists every agent run (reviewers as rev-wN)')
     note(`${events.length} events (${counts('PROGRESS')} PROGRESS, ${counts('AGENT_USAGE')} AGENT_USAGE, ${counts('WAVE_ROLLOVER')} WAVE_ROLLOVER, ${counts('DONE')} DONE) streamed in uneven chunks; wake-ups: 1 (DONE)`)
     expectEqual([summary.agents, summary.capBreaches], [8, 0], 'run summary agents and cap breaches')
     note(`UI: ${ui.overallProgress.completedTasks}/${ui.overallProgress.totalTasks} tasks (100%), 8 ledger rows, ${summary.grandTotal} tokens (cache hit ${(summary.cacheHitRatio * 100).toFixed(1)}%), 0 cap breaches; Haiku peak ${haiku[0]?.peak_step_context_tokens ?? 0} < 80,000`)
