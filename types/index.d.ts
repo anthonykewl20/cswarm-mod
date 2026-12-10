@@ -454,6 +454,8 @@ export type SwarmPlanPreview = {
   guards: string[]
   verify: string[]
   verificationDisabled: boolean
+  /** v0.1.16 preflight: what Main Chat probed (env_verified) and the worktree .env note, if any. */
+  env?: string[]
 }
 
 declare module 'claude-code' {

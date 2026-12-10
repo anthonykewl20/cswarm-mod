@@ -264,6 +264,8 @@ describe('propose_mission: a short flat plan normalized to OC-/INV-/PR- ids', ()
   it('validate-mission accepts the flat plan from the Mod and locks a MissionPacket', async () => {
     const repo = tempRepo()
     repo.write('src/report.ts', 'export {}\n')
+    // v0.1.16 preflight: `npm test` needs a test script in the repo's package.json.
+    repo.write('package.json', JSON.stringify({ scripts: { test: 'node --test' } }))
     repo.commit('src')
     const out = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify(flat())], repo.root)
     expect(out.code, JSON.stringify(out.json)).toBe(0)

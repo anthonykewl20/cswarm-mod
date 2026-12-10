@@ -169,8 +169,9 @@ describe('0.3 a wave re-plan that rolls over keeps its MUST_SPLIT breakdown', ()
 
 describe('0.4 proposal, approval gate and CLI JSON modes', () => {
   async function proposed(repo: TempRepo) {
-    const ran = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify(mission())], repo.root)
-    expect(ran.code).toBe(0)
+    // v0.1.16 preflight: a staged plan lists files, not a directory.
+    const ran = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify({ ...mission(), scope: ['src/report.ts', 'src/csv.ts'] })], repo.root)
+    expect(ran.code, ran.stdout).toBe(0)
     expect(ran.json).toMatchObject({ ok: true, mission_id: MISSION_ID, base_branch: expect.any(String), proposal_path: '.swarm/proposed-mission.json' })
     return ran.json as { mission_hash: string; anchor_hash: string; base_commit: string }
   }

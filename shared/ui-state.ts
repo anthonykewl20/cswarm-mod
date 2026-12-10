@@ -20,6 +20,7 @@ import type {
   TaskProgressRecord,
   WavePhase,
 } from '../types'
+import { UNTRACKED_ENV_NOTE } from './preflight'
 import { computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
 import { addTokenCounts, estimateTokens, ledgerCountsFromModelUsage, sumTokenCounts, zeroTokenCounts } from './schemas'
 import type { AgentUsageEvent, BoardState, MissionPacket, ProgressEvent, ProofSummaryFacts, StagingFacts, SwarmEvent, SwarmEventType } from './schemas'
@@ -1311,8 +1312,21 @@ export function fitLine(text: string, width = PANE_TEXT_WIDTH): string {
   return clip(text.replace(/[\u0000-\u001f\u007f]/g, ' '), width)
 }
 
-/** Word-wrapped to `width`, at most `maxLines` lines (the last cut with `…`). */
-export function wrapLine(text: string, width = PANE_TEXT_WIDTH, maxLines = 6): string[] {
+/**
+ * Cut to `width` columns at a word boundary with `…`, so no word is clipped mid-way (v0.1.16 Plan
+ * Preview); a single word longer than the room (a long path) is still cut with `…`.
+ */
+export function fitWords(text: string, width = PANE_TEXT_WIDTH): string {
+  const flat = text.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim()
+  if (flat.length <= width) return flat
+  const room = flat.slice(0, Math.max(0, width - 1))
+  const space = room.lastIndexOf(' ')
+  if (space <= 0) return clip(flat, width)
+  return `${room.slice(0, space).replace(/[\s,;:·-]+$/, '')}…`
+}
+
+/** Word-wrapped to `width`, at most `maxLines` lines (the last cut with `…`; at a word boundary with `wholeWords`). */
+export function wrapLine(text: string, width = PANE_TEXT_WIDTH, maxLines = 6, wholeWords = false): string[] {
   const words = text.replace(/\s+/g, ' ').trim().split(' ').filter(word => word !== '')
   const lines: string[] = []
   let line = ''
@@ -1335,7 +1349,8 @@ export function wrapLine(text: string, width = PANE_TEXT_WIDTH, maxLines = 6): s
   if (line !== '') lines.push(line)
   if (lines.length <= maxLines) return lines
   const kept = lines.slice(0, maxLines)
-  kept[maxLines - 1] = clip(`${kept[maxLines - 1] ?? ''} ${lines.slice(maxLines).join(' ')}`, width)
+  const rest = `${kept[maxLines - 1] ?? ''} ${lines.slice(maxLines).join(' ')}`
+  kept[maxLines - 1] = wholeWords ? fitWords(rest, width) : clip(rest, width)
   return kept
 }
 
@@ -1561,7 +1576,7 @@ export function paneNoticeLines(state: SwarmUiState): PaneLine[] {
   const lines: PaneLine[] = []
   if (state.scouting && !isRunActive(state)) lines.push({ key: 'scout', text: fitLine(SCOUT_PANE_LINE), dim: true })
   const pending = state.pendingApproval
-  if (pending?.status === 'STALE_ON_EDIT') lines.push({ key: 'set-aside', text: fitLine(`Plan ${pending.missionId} was set aside (not approved).`), dim: true })
+  if (pending?.status === 'STALE_ON_EDIT') lines.push({ key: 'set-aside', text: fitLine(`Draft set aside · ${pending.missionId}`), dim: true })
   const blocked = state.phase === 'BLOCKED' || state.phase === 'ABORTED' || state.phase === 'NEEDS_USER' || state.phase === 'ORPHAN_RECOVERY'
   const why = state.attention ?? state.blocker?.reason ?? null
   if (why !== null && state.phase !== 'MISSION_PROPOSED') {
@@ -1578,6 +1593,9 @@ export function paneNoticeLines(state: SwarmUiState): PaneLine[] {
 
 /** Label column of the Plan Preview: `Files    `, `Checks   `, ... */
 const PLAN_LABEL = 9
+
+/** The untracked-.env note as one short Plan Preview row (the receipt keeps the full sentence). */
+export const UNTRACKED_ENV_PANE = 'root .env untracked · not in worktrees'
 
 /**
  * Tab 1 while a plan is staged (v0.1.16): the goal in 1-2 lines, then the target files, the
@@ -1599,25 +1617,29 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     const rows = shown.map((item, index) => {
       const head = `${(index === 0 ? label : '').padEnd(PLAN_LABEL)}${numbered ? `${index + 1}  ` : ''}`
       const tail = over && max <= 1 ? ` +${rest} more` : ''
-      return { key: `${key}-${index}`, text: `${head}${fitLine(item, PANE_TEXT_WIDTH - head.length - tail.length)}${tail}` }
+      return { key: `${key}-${index}`, text: `${head}${fitWords(item, PANE_TEXT_WIDTH - head.length - tail.length)}${tail}` }
     })
     if (over && max > 1) rows.push({ key: `${key}-more`, text: `${''.padEnd(PLAN_LABEL)}+${rest} more` })
     return rows
   }
-  const goal = wrapLine(plan.goal, PANE_TEXT_WIDTH, 2).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true }))
+  const goal = wrapLine(plan.goal, PANE_TEXT_WIDTH, 2, true).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true }))
   const warning: PaneLine[] = plan.verificationDisabled ? [{ key: 'no-verify', text: fitLine('Verification is off for this plan: nothing will be verified.'), tone: 'warning' }] : []
   // Everything shows when it fits; otherwise groups shrink in this order until the plan fits.
-  const max = { file: 3, check: 5, verify: 4, guard: 3 }
+  const max = { file: 3, check: 5, verify: 4, guard: 3, env: 3 }
+  // What Main Chat probed (env_verified, word-wrapped to 2 rows, never cut mid-word) and the
+  // worktree .env note, as muted rows.
+  const env = (plan.env ?? []).flatMap(item => (item === UNTRACKED_ENV_NOTE ? [UNTRACKED_ENV_PANE] : wrapLine(item, PANE_TEXT_WIDTH - PLAN_LABEL, 2, true)))
   const build = (): PaneLine[] => [
     ...goal,
     { key: 'plan-gap', text: '' },
     ...group('file', 'Files', plan.files, max.file, false),
     ...group('check', 'Checks', plan.checks, max.check, true),
     ...group('verify', 'Verify', plan.verify, max.verify, false),
+    ...group('env', 'Env', env, max.env, false).map(line => ({ ...line, dim: true })),
     ...group('guard', 'Guards', plan.guards, max.guard, false).map(line => ({ ...line, dim: true })),
     ...warning,
   ]
-  const shrink: Array<keyof typeof max> = ['guard', 'verify', 'guard', 'file', 'check', 'verify', 'check', 'file', 'guard', 'check']
+  const shrink: Array<keyof typeof max> = ['guard', 'verify', 'guard', 'env', 'file', 'check', 'verify', 'check', 'file', 'guard', 'check']
   let lines = build()
   for (const key of shrink) {
     if (lines.length <= budget) break
@@ -2031,12 +2053,18 @@ export function formatMissionBrief(mission: MissionPacket, facts: ProposalFacts,
  * the full Plan Preview; the mission hash reaches Main Chat in the routing hint once approved.
  *   Staged plan "csv-export" (2 files, 2 checks, 1 verify cmd).
  *   Review in the Swarm panel — run /approve to start, or reply to adjust.
- * A plan with verification off says so between the two; a `/swarm` fast track says what to call.
+ * A plan with verification off, or a preflight note (an untracked root .env), says so between the
+ * two; a `/swarm` fast track says what to call.
  */
-export function formatProposalStaged(preview: Pick<SwarmPlanPreview, 'missionId' | 'files' | 'checks' | 'verify' | 'verificationDisabled'>, fastTrack: { missionHash: string } | null = null): string {
+export function formatProposalStaged(
+  preview: Pick<SwarmPlanPreview, 'missionId' | 'files' | 'checks' | 'verify' | 'verificationDisabled'> & { notes?: readonly string[] },
+  fastTrack: { missionHash: string } | null = null,
+): string {
   const n = preview.verify.length
   const lines = [`Staged plan "${preview.missionId}" (${pluralize(preview.files.length, 'file')}, ${pluralize(preview.checks.length, 'check')}, ${n} verify ${n === 1 ? 'cmd' : 'cmds'}).`]
   if (preview.verificationDisabled) lines.push(VERIFICATION_DISABLED_BRIEF_LINE)
+  // The preflight's one-line notes (an untracked root .env), so Main Chat checks worktree test isolation.
+  for (const note of preview.notes ?? []) lines.push(note.replace(/\s+/g, ' ').trim())
   lines.push(
     fastTrack === null
       ? 'Review in the Swarm panel — run /approve to start, or reply to adjust.'
@@ -2301,6 +2329,10 @@ export const ROUTING_POLICY = [
   '- "Show the TUI", "open swarm status" or "show the panel": call mcp__cswarm-mod__open_swarm_panel. Do not stage a plan for it.',
   '- Stay native for one-file lookups and small one-file edits (under ~30 changed lines: a typo, doc, config or small helper), unless the user asks for /swarm.',
   '- Stage a plan with mcp__cswarm-mod__propose_mission only for changes across 2+ files, cross-module features or refactors, bugfixes with real regression risk, parallel ticket batches, or when the user says /swarm or "use swarm". Then stop: the user approves with /approve.',
+  '- Before propose_mission, treat /approve as immediate, unattended worktree execution: a missing prerequisite halts it, and the gate refuses hedged or guessed plans (PREFLIGHT_*).',
+  '  1. Gather and probe first: Read/Grep/Glob (or scout_repo) every target file; read the scripts verify will run (scripts/run-e2e.sh, package.json, composer.json); probe any stack, service, VPN or env with read-only Bash.',
+  '  2. Stop and ask on any gap: if a requirement, credential, stack health, target environment (local Docker vs live DEV) or product rule is missing or uncertain, ask with AskUserQuestion first. Do not stage a plan with caveats ("if unavailable", "starting point").',
+  '  3. Batch and separate concerns: investigate log-only tickets here first; split milestones into 1-5 tickets (12 files at most) per plan; gh pr create, scripts/safe-merge and live-DEV checks are Main Chat steps after DONE, never worker verify. A verify that needs Docker, E2E or the network takes env_verified: one line on what you probed.',
   '- A reply to a staged plan that is not an approval sets the plan aside. Answer the reply itself; call propose_mission again only if the user asks to change or run the code.',
   '- While a swarm runs, Edit, Write, Bash and Agent wait in Main Chat: answer questions and point to /swarm-status.',
   '- Strict mode: no host reads or edits; use scout_repo for local facts and gh_read for GitHub. Off mode: propose only after the user types /swarm.',

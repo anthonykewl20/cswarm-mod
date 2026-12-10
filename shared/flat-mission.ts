@@ -29,6 +29,10 @@ export type FlatMission = {
   fast_track?: boolean
   /** Only when the user's own words say "no verification". */
   no_verification?: boolean
+  /** v0.1.16 preflight: one line on what Main Chat probed (required when verify needs a stack). */
+  env_verified?: string
+  /** v0.1.16 preflight: lift the 12-file cap, only when the user asked for one large batch. */
+  allow_large_scope?: boolean
 }
 
 const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/

@@ -1185,7 +1185,7 @@ describe('v0.1.16 native UX: auto governance, quiet drafts, flat plans, plain to
     expect((await ui.find({ type: 'Button', key: 'dismiss' }))?.text).toBe('Dismiss')
     const schema = h.schemas.propose_mission as { required: string[]; properties: Record<string, unknown> }
     expect(schema.required).toEqual(['id', 'goal', 'files', 'checks', 'verify'])
-    expect(Object.keys(schema.properties)).toEqual(['id', 'goal', 'files', 'checks', 'verify', 'guards', 'fast_track', 'no_verification'])
+    expect(Object.keys(schema.properties)).toEqual(['id', 'goal', 'files', 'checks', 'verify', 'guards', 'env_verified', 'allow_large_scope', 'fast_track', 'no_verification'])
     expect(JSON.stringify(schema).length).toBeLessThan(2_000)
   })
 
@@ -1255,5 +1255,92 @@ describe('v0.1.16 native UX: auto governance, quiet drafts, flat plans, plain to
     expect(((await slash($, 'swarm-reset')).text ?? '').split('\n')[0]).toBe('Archived swarm board and reset panel to ready')
     expect((await slash($, 'swarm-status')).text).toBe('Opened Swarm panel (Progress)')
     for (const text of h.logs) expect(text).not.toMatch(/^cswarm-mod: /)
+  })
+})
+
+describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /approve', () => {
+  const flatPlan = { id: MISSION_ID, goal: 'Add CSV export to every report', files: ['src/report.ts', 'src/csv.ts'], checks: ['Every report exports as CSV', 'The header row names every column'], verify: ['npm test'] }
+  const ENV_NOTE = 'Note: root .env is untracked; worktrees only contain tracked files + symlinked deps'
+
+  test('a hedged plan ("starting point", "if unavailable ... unvalidated") is refused at $0: no CLI run, no pane, nothing to approve', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk })
+    await start($)
+    await say($, 'make the health checks prod ready')
+    const before = h.runs.length
+    const text = errText(
+      await $.tool.call({
+        tool: TOOL('propose_mission'),
+        ...flatPlan,
+        goal: 'Health checks prod-ready; files are only a starting point, workers will touch more files',
+        checks: ['E2E passes on the local target; if unavailable, report the ticket as unvalidated'],
+      } as never),
+    )
+    expect(text.split('\n')[0]).toBe('propose_mission refused: PREFLIGHT_HEDGED_PLAN (nothing was staged).')
+    expect(text).toContain('- PREFLIGHT_HEDGED_PLAN: goal says "starting point"')
+    expect(text).toContain('- PREFLIGHT_HEDGED_PLAN: checks[0] says "if unavailable"')
+    expect(text).toContain('AskUserQuestion')
+    expect(h.runs.length).toBe(before)
+    expect(h.opens).not.toContain('cswarm-dashboard')
+    expect((await slash($, 'approve')).text).toBe('No plan is waiting for approval.')
+  })
+
+  test('oversized, host-delivery and unprobed-E2E plans are refused with their codes before any CLI run', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk })
+    await start($)
+    const before = h.runs.length
+    const files = Array.from({ length: 17 }, (_, index) => `src/health/check-${index}.ts`)
+    const big = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, files } as never))
+    expect(big.split('\n')[0]).toBe('propose_mission refused: PREFLIGHT_BATCH_TOO_LARGE (nothing was staged).')
+    const merge = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, verify: ['npm test', 'scripts/safe-merge'] } as never))
+    expect(merge).toContain('- PREFLIGHT_HOST_DELIVERY_IN_WORKER: verify[1] runs "safe-merge": "scripts/safe-merge"')
+    expect(merge).toContain('after the swarm reaches DONE')
+    const e2e = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, verify: ['bash scripts/run-e2e.sh'] } as never))
+    expect(e2e.split('\n')[0]).toBe('propose_mission refused: PREFLIGHT_ENV_UNPROBED (nothing was staged).')
+    expect(e2e).toContain('Verify command depends on external stack/network/E2E.')
+    const glob = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, files: ['src/**/*.ts'] } as never))
+    expect(glob.split('\n')[0]).toBe('propose_mission refused: PREFLIGHT_SCOPE_INVALID (nothing was staged).')
+    expect(h.runs.length).toBe(before)
+  })
+
+  test('the supervisor\'s disk refusals come back as the same PREFLIGHT_* format', async ($, on) => {
+    const refused = { exitCode: 1, json: { ok: false, code: 'PREFLIGHT_VERIFY_INVALID', codes: ['PREFLIGHT_VERIFY_INVALID'], errors: ['PREFLIGHT_VERIFY_INVALID: verify[0] "npm run test:unit": package.json has no "test:unit" script (scripts: test)'] } }
+    const h = harness(on, { 'validate-mission': refused })
+    await start($)
+    const text = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, verify: ['npm run test:unit'] } as never))
+    expect(text.split('\n')).toEqual([
+      'propose_mission refused: PREFLIGHT_VERIFY_INVALID (nothing was staged).',
+      '- PREFLIGHT_VERIFY_INVALID: verify[0] "npm run test:unit": package.json has no "test:unit" script (scripts: test)',
+      expect.stringMatching(/^- Next \(PREFLIGHT_VERIFY_INVALID\): /),
+    ])
+    expect(h.opens).not.toContain('cswarm-dashboard')
+  })
+
+  test('env_verified and allow_large_scope reach the supervisor; the .env note and the probe show in the receipt and an Env row', async ($, on) => {
+    const staged = { json: { ...proposeOk.json, preflight: { existing: ['src/report.ts'], greenfield: ['src/csv.ts'], missing: [], notes: [ENV_NOTE], env_verified: 'Probed: Docker up on :3000; e2e exited 0' } } }
+    const h = harness(on, { 'validate-mission': staged })
+    await start($)
+    await say($, 'add csv export, e2e on local docker is up')
+    const text = okText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan, verify: ['npm test', 'bash scripts/run-e2e.sh'], env_verified: 'Probed: Docker up on :3000; e2e exited 0', allow_large_scope: true } as never))
+    expect(text.split('\n')).toEqual(['Staged plan "csv-export" (2 files, 2 checks, 2 verify cmds).', ENV_NOTE, 'Review in the Swarm panel — run /approve to start, or reply to adjust.'])
+    const argv = h.runs[h.runs.length - 1] ?? []
+    expect(argv.slice(2)).toEqual(['validate-mission', '--repo', CWD, '--stdin', '--preflight-json', '{"env_verified":"Probed: Docker up on :3000; e2e exited 0","allow_large_scope":true}'])
+    const ui = await $.ui.mount(PANE)
+    expect(await ui.find({ text: /^Env {6}Probed: Docker up on :3000; e2e exited 0$/ })).toBeDefined()
+    expect(await ui.find({ text: /^ {9}root \.env untracked · not in worktrees$/ })).toBeDefined()
+    const schema = h.schemas.propose_mission as { properties: Record<string, { type?: string; maxLength?: number }> }
+    expect(schema.properties.env_verified).toMatchObject({ type: 'string', maxLength: 120 })
+    expect(schema.properties.allow_large_scope).toMatchObject({ type: 'boolean' })
+    expect(JSON.stringify(schema).length).toBeLessThan(2_600)
+  })
+
+  test('a set-aside draft reads `Draft set aside · <id>` in the pane, never clipped mid-word', async ($, on) => {
+    harness(on, { 'validate-mission': proposeOk })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan } as never))
+    await say($, 'I am testing sonnet now')
+    const ui = await $.ui.mount(PANE)
+    expect((await ui.find({ text: /^Draft set aside/ }))?.text).toBe(`Draft set aside · ${MISSION_ID}`)
+    expect(await ui.find({ text: /not appr|was set aside/ })).toBeUndefined()
   })
 })

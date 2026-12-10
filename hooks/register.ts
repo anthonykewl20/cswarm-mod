@@ -3,6 +3,8 @@ import type { Child, EngineInterface, Register } from 'claude-code'
 
 import { flatMissionToPacket, isFlatMissionInput } from '../shared/flat-mission'
 import { formatGhReadAnswer, ghArgsOf } from '../shared/gh-format'
+import { ENV_VERIFIED_MAX, PREFLIGHT_MAX_FILES, formatPreflightRefusal, preflightPlanOf, preflightText } from '../shared/preflight'
+import type { PreflightCode, PreflightFailure } from '../shared/preflight'
 import { checkGhReadRequest } from '../shared/gh-policy'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
@@ -248,7 +250,7 @@ async function launchSupervisor(
     })
     .catch(() => ({ isPlaced: false as const }))
   await dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
-  $.clock.after(0, () => void pump($, run))
+  $.clock.after(0, () => void pump($, run).catch(() => undefined))
   return { ok: true, run }
 }
 
@@ -280,7 +282,7 @@ async function pump($: Dollar, run: LiveRun): Promise<void> {
       run.stderrTail = `${run.stderrTail}${piece.text}`.slice(-STDERR_TAIL_CHARS)
     }
   }
-  $.clock.after(0, () => void pump($, run))
+  $.clock.after(0, () => void pump($, run).catch(() => undefined))
 }
 
 async function onLine($: Dollar, run: LiveRun, line: string): Promise<void> {
@@ -562,7 +564,7 @@ const SHORT_LINES = (description: string, minItems: number, maxItems: number, ma
  */
 const PROPOSE_TOOL = {
   description:
-    'Stage a swarm plan for the user to approve. Use it only for changes across 2+ files, cross-module features or refactors, risky stateful bugfixes, parallel ticket batches, or when the user asks for /swarm. Do not use it for questions, model tests, showing the panel (open_swarm_panel) or a small one-file edit (do that natively). Answers two plain lines; then stop: the user runs /approve or replies.',
+    'Stage a swarm plan for the user to approve. Use it only for changes across 2+ files, cross-module features or refactors, risky stateful bugfixes, parallel ticket batches, or when the user asks for /swarm. Do not use it for questions, model tests, showing the panel (open_swarm_panel) or a small one-file edit (do that natively). /approve runs it unattended, so first inspect every file, read the scripts verify runs, probe any stack it needs, and ask the user about any gap; a hedged, guessed or oversized plan is refused (PREFLIGHT_*). Answers two plain lines; then stop: the user runs /approve or replies.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -578,6 +580,8 @@ const PROPOSE_TOOL = {
         description: 'Runnable commands that prove it, e.g. ["npm test"]. Prefer the repo\'s test/build runner over ad-hoc grep | wc -l scripts.',
       },
       guards: SHORT_LINES('Optional 1-3 things that must keep working (default: nothing outside the files changes).', 1, 3, 100),
+      env_verified: { type: 'string', minLength: 1, maxLength: ENV_VERIFIED_MAX, description: 'Required when verify needs Docker, E2E, a URL or a VPN: one line on what you probed this session, e.g. "Probed: Docker up on :3000; e2e exited 0".' },
+      allow_large_scope: { type: 'boolean', description: `Only when the user asked for one batch of more than ${PREFLIGHT_MAX_FILES} files.` },
       fast_track: { type: 'boolean', description: 'Only when the goal came from /swarm in this same turn.' },
       no_verification: { type: 'boolean', description: 'Only when the user wrote "no verification".' },
     },
@@ -890,13 +894,33 @@ export const register: Register = on => {
       if (!built.ok) return toolError('propose_mission refused: fix the plan and call propose_mission again.', built.errors)
       mission = built.mission
     }
+    // The Pre-Proposal Readiness Gate's text rules, at $0 before anything spawns; the supervisor
+    // runs them again with the disk rules (files, executables, package scripts, the .env note).
+    const gate = preflightPlanOf(input)
+    const hedged = preflightText(gate)
+    if (hedged.length > 0) {
+      const refusal = formatPreflightRefusal(hedged)
+      return toolError(refusal.headline, refusal.details)
+    }
+    const extras = { ...(gate.envVerified === undefined ? {} : { env_verified: gate.envVerified }), ...(gate.allowLargeScope === true ? { allow_large_scope: true } : {}) }
     const cwd = await cwdOf($)
-    const out = await cli($, cwd, ['validate-mission', '--repo', cwd, '--stdin'], { stdin: JSON.stringify(mission ?? null) })
+    const out = await cli($, cwd, ['validate-mission', '--repo', cwd, '--stdin', ...(Object.keys(extras).length > 0 ? ['--preflight-json', JSON.stringify(extras)] : [])], { stdin: JSON.stringify(mission ?? null) })
     const json = out.json
     if (json === null || json.ok !== true) {
       const errors = Array.isArray(json?.errors) && json.errors.length > 0 ? json.errors.map(String) : [`${errorOf(json).code}: ${errorOf(json).message}`]
+      const failures = errors.flatMap((line): PreflightFailure[] => {
+        const hit = /^(PREFLIGHT_[A-Z_]+): (.*)$/.exec(line)
+        return hit === null ? [] : [{ code: hit[1] as PreflightCode, detail: hit[2] as string }]
+      })
+      if (failures.length > 0 && failures.length === errors.length) {
+        const refusal = formatPreflightRefusal(failures)
+        return toolError(refusal.headline, refusal.details)
+      }
       return toolError('propose_mission refused: the plan is invalid. Fix every item below and call propose_mission again.', errors)
     }
+    const summary = isRecord(json.preflight) ? json.preflight : {}
+    const notes = Array.isArray(summary.notes) ? summary.notes.filter((note): note is string => typeof note === 'string' && note.trim() !== '') : []
+    const probed = typeof summary.env_verified === 'string' && summary.env_verified.trim() !== '' ? summary.env_verified : gate.envVerified
     const facts = {
       mission_hash: String(json.mission_hash),
       anchor_hash: String(json.anchor_hash),
@@ -912,7 +936,8 @@ export const register: Register = on => {
     const ctrl = await read($, control)
     const fastTrack = packet.value.fast_track_slash_swarm === true && ctrl.fastTrackTurn !== null && ctrl.fastTrackTurn === ctrl.userTurn
     const anchor = packet.value.outcome_anchor
-    const preview = planPreviewOf(packet.value)
+    const env = [...(probed === undefined || probed.trim() === '' ? [] : [probed.replace(/\s+/g, ' ').trim()]), ...notes]
+    const preview = { ...planPreviewOf(packet.value), ...(env.length > 0 ? { env } : {}) }
     await dispatch($, {
       type: 'MISSION_PROPOSED',
       missionId: packet.value.mission_id,
@@ -935,7 +960,7 @@ export const register: Register = on => {
       }))
     // The Plan Preview is the brief: the pane opens on it (an unplaced or headless one stays text).
     if ((await read($, ui)).isInteractive) await openDashboard($, 'PROGRESS')
-    return toolOk(formatProposalStaged(preview, fastTrack ? { missionHash: facts.mission_hash } : null))
+    return toolOk(formatProposalStaged({ ...preview, notes }, fastTrack ? { missionHash: facts.mission_hash } : null))
   })).catch(() => toolError('propose_mission failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was proposed.']))
 
   // "Show me the TUI": the pane, at 0 tokens, never a fabricated mission.

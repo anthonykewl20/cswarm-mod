@@ -1,6 +1,7 @@
 // Supervisor CLI, JSON on stdout. Node only.
 //   --version | --health
-//   validate-mission --repo <path> (--mission <json-path | -> | --stdin | --mission-json <json>)
+//   validate-mission --repo <path> (--mission <json-path | -> | --stdin | --mission-json <json>) [--preflight-json <json>]
+//   propose --repo <path> (--stdin | --plan-json <json>)
 //   check-approval --repo <path> --mission-hash <sha256>
 //   scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]
 //   run --repo <path> (--mission <json-path | -> | --from-board) [--offline-fallback]
@@ -22,6 +23,8 @@ import { archiveIfTerminal, archiveTerminalBoard } from './board-store'
 import { formatDoctorLine, formatDoctorText, runDoctor } from './doctor'
 import { writeRunReport } from './html-report'
 import { normalizeMissionInput, validateMission } from './mission-validate'
+import { preflightMission } from './preflight'
+import { preflightCodes } from '../shared/preflight'
 import { runScout } from './scout-runner'
 import { runGhRead } from './gh-read'
 import { auditDevopsFiles, formatAuditDigest } from './workflow-audit'
@@ -39,7 +42,8 @@ const POLICY_PATH = join(ROOT, 'skills', 'task-budgeting', 'config', 'budget-pol
 
 export const USAGE = [
   'usage: supervisor-cli --version | --health',
-  '       supervisor-cli validate-mission --repo <path> (--mission <json-path | -> | --stdin | --mission-json <json>)',
+  '       supervisor-cli validate-mission --repo <path> (--mission <json-path | -> | --stdin | --mission-json <json>) [--preflight-json <json>]',
+  '       supervisor-cli propose --repo <path> (--stdin | --plan-json <json>)',
   '       supervisor-cli check-approval --repo <path> --mission-hash <sha256>',
   '       supervisor-cli scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]',
   '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board) [--offline-fallback]',
@@ -176,25 +180,42 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       write({ name: CSWARM_MOD_NAME, version: CSWARM_MOD_VERSION, ok, checks })
       return ok ? 0 : 1
     }
-    if (command === 'validate-mission') {
+    if (command === 'validate-mission' || command === 'propose') {
       const { rest: valued, on } = takeSwitches(rest, ['--stdin'])
-      const flags = parseFlags(valued, ['--repo', '--mission', '--mission-json'], ['--repo'])
-      const sources = [on.has('--stdin'), flags['--mission'] !== undefined, flags['--mission-json'] !== undefined].filter(Boolean).length
-      if (sources !== 1) throw new CswarmError('USAGE', 'validate-mission needs exactly one of --mission, --stdin or --mission-json')
-      // The Mod's forms (--stdin, --mission-json) also write .swarm/proposed-mission.json when valid.
+      const proposing = command === 'propose'
+      const flags = proposing ? parseFlags(valued, ['--repo', '--plan-json'], ['--repo']) : parseFlags(valued, ['--repo', '--mission', '--mission-json', '--preflight-json'], ['--repo'])
+      const inline = proposing ? flags['--plan-json'] : flags['--mission-json']
+      const sources = [on.has('--stdin'), flags['--mission'] !== undefined, inline !== undefined].filter(Boolean).length
+      if (sources !== 1) throw new CswarmError('USAGE', proposing ? 'propose needs exactly one of --stdin or --plan-json' : 'validate-mission needs exactly one of --mission, --stdin or --mission-json')
       const repo = flags['--repo'] as string
-      const given = flags['--mission'] !== undefined ? readMissionInput(flags['--mission']) : flags['--mission-json'] !== undefined ? parseJsonFlag(flags['--mission-json'], '--mission-json', 'INVALID_MISSION') : readMissionInput('-')
+      const given = flags['--mission'] !== undefined ? readMissionInput(flags['--mission']) : inline !== undefined ? parseJsonFlag(inline, proposing ? '--plan-json' : '--mission-json', 'INVALID_MISSION') : readMissionInput('-')
       // In-repo absolute scope paths made relative, omitted acceptance and anchor_hash filled in;
       // everything else is left for the strict gate below.
       const raw = normalizeMissionInput(repo, given)
+      // The Mod's forms (--stdin, --mission-json, propose) stage a plan for /approve, so they pass the
+      // Pre-Proposal Readiness Gate first; --mission (a person's file, the engine's Mode A) does not.
+      const staging = flags['--mission'] === undefined
+      const top = typeof given === 'object' && given !== null && !Array.isArray(given) ? (given as Record<string, unknown>) : {}
+      const extra = flags['--preflight-json'] === undefined ? {} : (parseJsonFlag(flags['--preflight-json'], '--preflight-json', 'USAGE') as Record<string, unknown> | null) ?? {}
+      const envVerified = typeof extra.env_verified === 'string' ? extra.env_verified : typeof top.env_verified === 'string' ? top.env_verified : undefined
+      const preflight = staging
+        ? preflightMission(repo, raw, { ...(envVerified === undefined ? {} : { env_verified: envVerified }), allow_large_scope: extra.allow_large_scope === true || top.allow_large_scope === true })
+        : undefined
       const checked = validateMission(repo, raw)
+      if (preflight !== undefined && !preflight.ok) {
+        // The structural gate's errors first (as before), then every readiness problem.
+        const codes = preflightCodes(preflight.failures)
+        const errors = [...(checked.errors ?? []), ...preflight.failures.map(failure => `${failure.code}: ${failure.detail}`)]
+        write({ ok: false, code: codes[0], codes, errors, preflight: preflight.summary })
+        return 1
+      }
       // A valid new mission archives a finished run's board first (never an active or orphaned one).
       const archived = checked.ok ? await archiveIfTerminal(resolveRepoRoot(repo)) : undefined
       const archivedFrom = archived?.archived === true ? { archived_board: archived.archive_dir } : {}
-      // The Mod's forms (--stdin, --mission-json) also write .swarm/proposed-mission.json when valid.
-      const result = flags['--mission'] === undefined ? proposeMission(repo, raw) : checked
+      // The Mod's forms also write .swarm/proposed-mission.json when valid.
+      const result = staging ? proposeMission(repo, raw) : checked
       // The mission as validated (and, for the Mod's forms, as stored), so the brief shows what was locked.
-      write({ ...result, ...archivedFrom, ...(result.ok ? { mission: raw } : {}) })
+      write({ ...result, ...archivedFrom, ...(result.ok ? { mission: raw } : {}), ...(preflight === undefined ? {} : { preflight: preflight.summary }) })
       return result.ok ? 0 : 1
     }
     if (command === 'check-approval') {

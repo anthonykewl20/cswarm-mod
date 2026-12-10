@@ -105,7 +105,7 @@ describe('terminal board auto-archival between consecutive missions', () => {
   it('validate-mission archives a finished board, and check-approval no longer says BOARD_EXISTS', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
     await runMission(repo, mission(), new ScriptedTransport({ orchestrator: oneTask() }))
-    const ran = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify(mission('csv-export-two'))], repo.root)
+    const ran = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify({ ...mission('csv-export-two'), scope: ['src/a.ts'] })], repo.root)
     expect(ran.code).toBe(0)
     expect(ran.json).toMatchObject({ ok: true, mission_id: 'csv-export-two', archived_board: expect.stringMatching(/^\.swarm\/archive\/csv-export-\d{8}T\d{6}Z$/) })
     expect(boardExists(repo.root)).toBe(false)
@@ -121,7 +121,7 @@ describe('terminal board auto-archival between consecutive missions', () => {
     await updateBoard(repo.root, draft => {
       draft.status = 'BLOCKED'
     })
-    const proposed = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify(mission('next-one'))], repo.root)
+    const proposed = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify({ ...mission('next-one'), scope: ['src/a.ts'] })], repo.root)
     expect(proposed.json).toMatchObject({ ok: true, archived_board: expect.stringContaining('.swarm/archive/') })
   })
 })

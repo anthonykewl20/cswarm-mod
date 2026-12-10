@@ -26,15 +26,25 @@ The Mod adds these rules once per conversation (`prompt.context`), and a short p
 Context order: GitHub through `gh_read` (pass `gh_user` when `CLAUDE.md` names an account; never
 shell `$()`), third-party `mcp__*` servers and `WebFetch`/`WebSearch`, then local code.
 
-## 2. Ask 0-5 questions when the outcome is unclear
-Axes: outcome (checks), invariants (guards), proof (verify commands), scope (files), constraints.
-Ask only about unsettled axes: 1-4 in one `AskUserQuestion` call; 5 as a numbered list, then wait.
+## 2. Pre-plan `/approve` checklist (before any `propose_mission`)
+`/approve` starts unattended worktree execution at once; a missing prerequisite halts it.
+1. **Gather & probe first**: Read/Grep/Glob (or `scout_repo`) every target file; read the scripts
+   verify will run (`scripts/run-e2e.sh`, `package.json`, `composer.json`); probe any stack,
+   service, VPN or env with read-only Bash.
+2. **Stop & ask on any gap**: a missing or uncertain requirement, credential, stack health, target
+   environment (local Docker vs live DEV) or product rule goes to `AskUserQuestion` first (1-4
+   questions; 5 as a numbered list). No speculative plan with caveats ("if unavailable").
+3. **Batch & separate concerns**: log-only tickets are investigated here; milestones split into
+   1-5 tickets (<= 12 files, else `allow_large_scope: true` when the user asked) per plan, staged
+   one batch at a time (file-disjoint); `gh pr create`, `scripts/safe-merge` and live-DEV checks run
+   here after DONE, never in worker `verify`.
+The gate refuses anything else mechanically (`PREFLIGHT_*`): fix the cause, do not reword it.
 
 ## 3. Stage, then stop
 `propose_mission` takes a flat plan: `id` (kebab slug, <= 36 chars), `goal` (one sentence),
-`files`, `checks` (1-5), `verify` (1-4 runnable commands such as `npm test`), optional `guards`.
-It answers two plain lines and opens the Plan Preview in the Swarm panel. Then stop.
-- Milestones with many tickets: group by file overlap and stage one batch at a time (file-disjoint).
+`files` (each one inspected), `checks` (1-5), `verify` (1-4 commands runnable in a fresh worktree),
+optional `guards`, and `env_verified` (one line on what you probed) when verify needs Docker, E2E
+or the network. It answers two plain lines and opens the Plan Preview. Then stop.
 - Respect the repo's target branch and merge rules (from `gh_read` rulesets).
 - `no_verification: true` only when the user's own words say "no verification".
 - `/approve` (or the panel's Approve, or "approve" / "lgtm" / "ship it" in a later turn) starts
