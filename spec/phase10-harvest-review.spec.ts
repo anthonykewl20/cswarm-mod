@@ -463,7 +463,7 @@ describe('wake-up Markdown and E2E plumbing', () => {
   it('parses --repeat / --compact, sanitizes the env, trips on fetch, and digests deterministically', () => {
     expect(parseE2eArgs([])).toEqual({ mode: 'dry-run', keepSandbox: false, repeat: 1, compact: false })
     expect(parseE2eArgs(['--repeat', '2', '--compact'])).toEqual({ mode: 'dry-run', keepSandbox: false, repeat: 2, compact: true })
-    for (const bad of [['--repeat'], ['--repeat', '0'], ['--repeat', '11'], ['--live-smoke', '--repeat', '2'], ['--compact', '--compact']]) expect(() => parseE2eArgs(bad), bad.join(' ')).toThrow(CswarmError)
+    for (const bad of [['--repeat'], ['--repeat', '0'], ['--repeat', '21'], ['--live-smoke', '--repeat', '2'], ['--compact', '--compact']]) expect(() => parseE2eArgs(bad), bad.join(' ')).toThrow(CswarmError)
     const env: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: 'k', CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_CODE_OAUTH_TOKEN: 't', PATH: '/bin', TZ: 'Europe/Paris' }
     sanitizeDryRunEnv(env)
     expect(env).toEqual({ PATH: '/bin', TZ: 'UTC' })

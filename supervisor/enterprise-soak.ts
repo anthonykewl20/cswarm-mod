@@ -17,7 +17,7 @@
 // `--repeat N` reruns everything from scratch and requires equal scenario digests (pids, commit ids
 // and timings never enter a note, so the digest is deterministic).
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -35,7 +35,7 @@ import {
   reduceUiState,
 } from '../shared/ui-state'
 import { CircuitBreaker } from './circuit-breaker'
-import { BANK_MODEL as E2E_BANK_MODEL, installFetchTripwire, sanitizeDryRunEnv, scenarioDigest } from './e2e-smoke'
+import { BANK_MODEL as E2E_BANK_MODEL, digestMismatch, installFetchTripwire, sanitizeDryRunEnv, scenarioDigest, scenarioDigestInput } from './e2e-smoke'
 import { loadImportConfig, scanLocalImports } from './import-scan'
 import { measureTask } from './measure-task'
 import { runRedOnBaseCheck, withMutant } from './mutation-gate'
@@ -45,7 +45,7 @@ import { checkPropertyModel } from './property-checker'
 import { WorkingTreeReader } from './repo-reader'
 import { partitionNoise } from './repo-noise'
 import { reanchorRefs } from './slice-drift'
-import { CswarmError, PLUGIN_ROOT, ensureSwarmDir, isEntryPoint, loadPolicy, messageOf, sha256Hex } from './support'
+import { CswarmError, PLUGIN_ROOT, ensureSwarmDir, isEntryPoint, loadPolicy, messageOf, removeTree, sha256Hex } from './support'
 import { MAX_ORCHESTRATOR_ROLLOVERS, REVIEW_STALLED_CODES, SwarmEngine } from './swarm-engine'
 import type { EngineResult } from './swarm-engine'
 import { buildLedgerEntry } from './transport'
@@ -822,8 +822,9 @@ export function parseSoakArgs(argv: readonly string[]): SoakOptions {
   return { repeat: repeat ?? 1, compact }
 }
 
-function cleanupTemps(): void {
-  for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true })
+/** Removes every temp repo, retrying; returns what could not be removed (never throws, so a teardown cannot mask the run's verdict). */
+function cleanupTemps(): string[] {
+  return temps.splice(0).map(removeTree).filter((problem): problem is string => problem !== undefined)
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
@@ -839,6 +840,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   verbose = options.compact ? [] : undefined
   const started = Date.now()
   const digests: string[] = []
+  const digestInputs: string[] = []
   const totals: number[] = []
   let failure: string | undefined
   const header = `cswarm-mod enterprise soak ($0: 0 model tokens, no network)${options.repeat > 1 ? ` x${options.repeat}` : ''}`
@@ -858,15 +860,20 @@ export async function main(argv: readonly string[]): Promise<number> {
         out(`\n${failure}\n`)
         if (!(error instanceof SoakAssertionError) && error instanceof Error && error.stack !== undefined) out(`${error.stack}\n`)
       } finally {
-        cleanupTemps()
+        const problems = cleanupTemps()
+        if (problems.length > 0 && failure === undefined) failure = `ERROR: ${problems.join('; ')}`
       }
       totals.push(checks)
-      if (failure === undefined) digests.push(scenarioDigest(stages))
+      if (failure === undefined) {
+        digestInputs.push(scenarioDigestInput(stages))
+        digests.push(scenarioDigest(stages))
+      }
     }
-    if (failure === undefined && new Set(digests).size > 1) failure = `ASSERTION FAILED: soak digests differ across repeats (${digests.join(' != ')})`
+    if (failure === undefined) failure = digestMismatch('soak', digests, digestInputs)
   } finally {
     restore()
-    cleanupTemps()
+    const problems = cleanupTemps()
+    if (problems.length > 0 && failure === undefined) failure = `ERROR: ${problems.join('; ')}`
   }
   const seconds = ((Date.now() - started) / 1000).toFixed(1)
   const total = totals.reduce((sum, n) => sum + n, 0)

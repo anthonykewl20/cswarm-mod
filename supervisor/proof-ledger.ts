@@ -344,7 +344,12 @@ export function recordProofRun(ledger: ProofLedger, entry: ProofLedgerEntry): vo
   ledger.entries.sort((a, b) => (a.proof_id < b.proof_id ? -1 : a.proof_id > b.proof_id ? 1 : 0))
 }
 
-/** Adds a waiver once per (scope, gate, reason); a repeat only merges its excused_files. */
+/**
+ * Adds a waiver once per (scope, gate, reason); a repeat only merges its excused_files. The list
+ * is kept stably sorted by scope_id: concurrent workers of one wave finish in any order, and the
+ * ledger (and every line rendered from it) must not depend on that. Within one scope the order
+ * stays the order its gates ran in, which is sequential and so already deterministic.
+ */
 export function addWaiver(ledger: ProofLedger, waiver: ProofWaiver): void {
   const same = ledger.waivers.find(item => item.scope_id === waiver.scope_id && item.gate === waiver.gate && item.reason === waiver.reason)
   if (same !== undefined) {
@@ -354,6 +359,7 @@ export function addWaiver(ledger: ProofLedger, waiver: ProofWaiver): void {
   if (ledger.waivers.length >= WAIVERS_MAX) return
   const files = waiver.excused_files === undefined ? undefined : [...new Set(waiver.excused_files)].sort().slice(0, EXCUSED_FILES_MAX)
   ledger.waivers.push({ scope_id: waiver.scope_id, gate: waiver.gate, reason: waiver.reason, ...(files === undefined || files.length === 0 ? {} : { excused_files: files }) })
+  ledger.waivers.sort((a, b) => (a.scope_id < b.scope_id ? -1 : a.scope_id > b.scope_id ? 1 : 0))
 }
 
 /** Records (or replaces) a task's passing verify and the files it covered. */

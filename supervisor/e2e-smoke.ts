@@ -65,7 +65,7 @@ import { buildHaikuGruntPrompt, loadInjectedFiles, preInjectedSpecs } from './pr
 import type { MissionContext } from './prompts'
 import { runScout } from './scout-runner'
 import { SpawnGate } from './spawn-gate'
-import { CswarmError, PLUGIN_ROOT, isEntryPoint, loadPolicy, messageOf, sha256Hex } from './support'
+import { CswarmError, PLUGIN_ROOT, RM_TREE_OPTIONS, isEntryPoint, loadPolicy, messageOf, removeTree, sha256Hex } from './support'
 import { SwarmEngine } from './swarm-engine'
 import { SdkAgentTransport, buildLedgerEntry } from './transport'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult } from './transport'
@@ -82,7 +82,7 @@ export const SANDBOX_NAME = 'swarm-sandbox'
 export const MISSION_ID = 'clamp-percent'
 export const SECOND_MISSION_ID = 'service-labels'
 export const THIRD_MISSION_ID = 'bank-withdraw'
-export const E2E_USAGE = 'usage: e2e-smoke [--dry-run | --live-smoke] [--keep-sandbox] [--repeat <1..10>] [--compact]'
+export const E2E_USAGE = 'usage: e2e-smoke [--dry-run | --live-smoke] [--keep-sandbox] [--repeat <1..20>] [--compact]'
 
 const MEASURE_CLI = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'scripts', 'measure-task.mjs')
 const PLAN_CLI = join(PLUGIN_ROOT, 'skills', 'board-orchestration', 'scripts', 'plan-waves.mjs')
@@ -149,11 +149,11 @@ async function stage(title: string, body: (note: (line: string) => void) => Prom
 }
 
 /**
- * The run's scenario digest: stage titles, notes and assertion counts with the parts that may
- * differ between equal runs (hashes, timestamps, temp names, the timing-dependent grand token
- * total) normalized. Equal runs, equal digest, in one process or across processes.
+ * The run's scenario digest input: stage titles, notes and assertion counts with the parts that
+ * may differ between equal runs (hashes, timestamps, temp names, the timing-dependent grand token
+ * total) normalized. Wall-clock values (elapsed seconds, durations, pids) never enter a note.
  */
-export function scenarioDigest(logs: readonly Pick<StageLog, 'title' | 'lines' | 'checks'>[]): string {
+export function scenarioDigestInput(logs: readonly Pick<StageLog, 'title' | 'lines' | 'checks'>[]): string {
   const normalize = (text: string): string =>
     text
       .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<TS>')
@@ -163,7 +163,32 @@ export function scenarioDigest(logs: readonly Pick<StageLog, 'title' | 'lines' |
       // Reviewer prompts embed npm test proof logs whose node:test `duration_ms` lines vary in
       // length, so the run's grand total moves by a few tokens: timing, not ordering.
       .replace(/\b\d+ tokens \(cache hit [\d.]+%\)/g, '<N> tokens (cache hit <P>%)')
-  return sha256Hex(logs.map(log => [normalize(log.title), String(log.checks), ...log.lines.map(normalize)].join('\n')).join('\n--\n')).slice(0, 16)
+  return logs.map(log => [normalize(log.title), String(log.checks), ...log.lines.map(normalize)].join('\n')).join('\n--\n')
+}
+
+/** The run's scenario digest: the first 16 hex of sha256(scenarioDigestInput). Equal runs, equal digest. */
+export function scenarioDigest(logs: readonly Pick<StageLog, 'title' | 'lines' | 'checks'>[]): string {
+  return sha256Hex(scenarioDigestInput(logs)).slice(0, 16)
+}
+
+/**
+ * Where two digest inputs first differ, as one line: `line N col C: <a> != <b>`, each side a
+ * window of at most `width` chars around the first differing column. Undefined when equal.
+ * A digest mismatch prints this, so it is never an opaque exit 1 under a truncated log.
+ */
+export function firstDivergence(a: string, b: string, width = 72): string | undefined {
+  if (a === b) return undefined
+  const left = a.split('\n')
+  const right = b.split('\n')
+  let line = 0
+  while (line < left.length && line < right.length && left[line] === right[line]) line++
+  const x = left[line] ?? '<end of input>'
+  const y = right[line] ?? '<end of input>'
+  let col = 0
+  while (col < x.length && col < y.length && x[col] === y[col]) col++
+  const from = Math.max(0, col - Math.floor(width / 3))
+  const window = (text: string): string => JSON.stringify(`${from > 0 ? '…' : ''}${text.slice(from, from + width)}${text.length > from + width ? '…' : ''}`)
+  return `line ${line + 1} col ${col + 1}: ${window(x)} != ${window(y)}`
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -310,7 +335,7 @@ export function monolithSource(): string {
 }
 
 export function createSandbox(root: string): { baseCommit: string; monolithBytes: number; monolithLines: number } {
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, RM_TREE_OPTIONS)
   mkdirSync(root, { recursive: true })
   git(root, 'init', '-q', '-b', 'trunk')
   git(root, 'config', 'user.name', 'Sandbox Dev')
@@ -1656,7 +1681,7 @@ export function parseE2eArgs(argv: readonly string[]): E2eOptions {
     } else if (arg === '--repeat') {
       if (repeat !== undefined) throw new CswarmError('USAGE', '--repeat given twice')
       const value = Number(argv[i + 1])
-      if (!Number.isSafeInteger(value) || value < 1 || value > 10) throw new CswarmError('USAGE', '--repeat needs an integer 1..10')
+      if (!Number.isSafeInteger(value) || value < 1 || value > 20) throw new CswarmError('USAGE', '--repeat needs an integer 1..20')
       repeat = value
       i++
     } else {
@@ -1667,16 +1692,31 @@ export function parseE2eArgs(argv: readonly string[]): E2eOptions {
   return { mode: mode ?? 'dry-run', keepSandbox, repeat: repeat ?? 1, compact }
 }
 
+/** Removes the sandbox (unless kept) and every temp dir, retrying; returns what could not be removed. */
 function cleanup(root: string, keepSandbox: boolean): string[] {
-  const problems: string[] = []
-  for (const dir of [...(keepSandbox ? [] : [root]), ...tempDirs.splice(0)]) {
-    try {
-      rmSync(dir, { recursive: true, force: true })
-    } catch (error) {
-      problems.push(`could not remove ${dir}: ${messageOf(error)}`)
-    }
-  }
-  return problems
+  return [...(keepSandbox ? [] : [root]), ...tempDirs.splice(0)].map(removeTree).filter((problem): problem is string => problem !== undefined)
+}
+
+/** The failure when repeat digests differ: every digest, plus where the first differing run's input leaves run 1's. */
+export function digestMismatch(label: string, digests: readonly string[], inputs: readonly string[]): string | undefined {
+  if (new Set(digests).size <= 1) return undefined
+  const other = digests.findIndex(digest => digest !== digests[0])
+  const where = firstDivergence(inputs[0] ?? '', inputs[other] ?? '')
+  return `ASSERTION FAILED: ${label} digests differ across repeats (${digests.join(' != ')}); run 1 vs run ${other + 1} first differ at ${where ?? 'an unrecorded input'}`
+}
+
+export const COMPACT_MAX_LINES = 25
+
+/**
+ * Per-run lines for --compact within `room` lines: all of them when they fit, else the first ones,
+ * one `… N more run(s)` line and the last run. The digest-equality and PASSED verdict lines are
+ * placed after these by the caller and never cut (a --repeat 20 run once lost both to a slice(0, 25)).
+ */
+export function compactRunLines(runLines: readonly string[], room: number): string[] {
+  if (runLines.length <= room) return [...runLines]
+  if (room < 3) return [`… ${runLines.length} run(s)`]
+  const head = runLines.slice(0, room - 2)
+  return [...head, `… ${runLines.length - head.length - 1} more run(s)`, runLines[runLines.length - 1] as string]
 }
 
 const fit = (text: string, width = 96): string => (text.length <= width ? text : `${text.slice(0, width - 1)}…`)
@@ -1692,6 +1732,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   const root = sandboxRoot()
   const started = Date.now()
   const digests: string[] = []
+  const digestInputs: string[] = []
   const runs: { checks: number; ms: number; stages: StageLog[] }[] = []
   let failure: string | undefined
   verbose = options.compact ? [] : undefined
@@ -1720,6 +1761,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       }
       runs.push({ checks, ms: Date.now() - runStarted, stages: [...stages] })
       if (failure !== undefined) break
+      digestInputs.push(scenarioDigestInput(stages))
       digests.push(scenarioDigest(stages))
       out(`run ${run}: digest ${digests[digests.length - 1] as string}\n`)
       // Each repeat starts from nothing: a fresh sandbox, no leftover temp dirs.
@@ -1728,7 +1770,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         if (problems.length > 0) failure = problems.join('; ')
       }
     }
-    if (failure === undefined && new Set(digests).size > 1) failure = `ASSERTION FAILED: scenario digests differ across repeats (${digests.join(' != ')}): an ordering or race regression`
+    if (failure === undefined) failure = digestMismatch('scenario', digests, digestInputs)
   } finally {
     restoreFetch()
     const problems = cleanup(root, options.keepSandbox)
@@ -1746,15 +1788,18 @@ export async function main(argv: readonly string[]): Promise<number> {
     const first = runs[0]
     const lines = [header]
     for (const [i, item] of (first?.stages ?? []).entries()) lines.push(fit(`[${i + 1}] ok ${String(item.checks).padStart(3)} checks ${(item.ms / 1000).toFixed(1).padStart(5)}s  ${item.title}`))
-    for (const [i, run] of runs.entries()) lines.push(`run ${i + 1}/${options.repeat}: ${run.stages.length} stages, ${run.checks} assertions, ${(run.ms / 1000).toFixed(1)}s, digest ${digests[i] ?? '-'}`)
-    if (options.repeat > 1) lines.push(`digest equality: ${digests.length} runs, ${new Set(digests).size === 1 ? 'all equal' : 'DIFFER'} (${digests[0] ?? '-'})`)
-    lines.push(`E2E ${options.mode} PASSED: ${options.repeat} run(s), ${total} assertions, ${seconds}s; sandbox and temp dirs ${options.keepSandbox ? 'kept (sandbox) / removed (temp)' : 'removed'}`)
-    process.stdout.write(`${lines.slice(0, 25).join('\n')}\n`)
+    const runLines = runs.map((run, i) => `run ${i + 1}/${options.repeat}: ${run.stages.length} stages, ${run.checks} assertions, ${(run.ms / 1000).toFixed(1)}s, digest ${digests[i] ?? '-'}`)
+    const verdict = [
+      ...(options.repeat > 1 ? [`digest equality: ${digests.length} runs, ${new Set(digests).size === 1 ? 'all equal' : 'DIFFER'} (${digests[0] ?? '-'})`] : []),
+      `E2E ${options.mode} PASSED: ${options.repeat} run(s), ${total} assertions, ${seconds}s; sandbox and temp dirs ${options.keepSandbox ? 'kept (sandbox) / removed (temp)' : 'removed'}`,
+    ]
+    lines.push(...compactRunLines(runLines, COMPACT_MAX_LINES - lines.length - verdict.length), ...verdict)
+    process.stdout.write(`${lines.join('\n')}\n`)
     return 0
   }
   process.stdout.write(
     failure !== undefined
-      ? `\nE2E ${options.mode} FAILED after ${total} assertions (${seconds}s); sandbox ${options.keepSandbox ? `kept at ${root}` : 'removed (rerun with --keep-sandbox to inspect)'}\n`
+      ? `\nE2E ${options.mode} FAILED after ${total} assertions (${seconds}s); sandbox ${options.keepSandbox ? `kept at ${root}` : 'removed (rerun with --keep-sandbox to inspect)'}\nE2E FAILURE: ${failure}\n`
       : `\nE2E ${options.mode} PASSED: ${options.repeat > 1 ? `${options.repeat} runs (digests ${new Set(digests).size === 1 ? 'equal' : 'DIFFER'}: ${digests[0] ?? '-'}), ` : ''}${stages.length} stages, ${total} assertions, ${seconds}s${options.keepSandbox ? '' : `; ${root} removed`}\n`,
   )
   return failure !== undefined ? 1 : 0

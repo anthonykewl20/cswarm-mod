@@ -2,7 +2,7 @@
 // `.swarm/` hygiene, the budget policy and git.
 import { spawnSync } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -279,6 +279,23 @@ export function currentBranch(repoRoot: string): string | undefined {
   const out = git(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
   const name = out.stdout.toString('utf8').trim()
   return out.status === 0 && name !== '' ? name : undefined
+}
+
+/**
+ * How the $0 runners (e2e smoke, enterprise soak) remove their sandboxes and temp trees: forced,
+ * recursive, and retried on EBUSY/ENOTEMPTY/EPERM (a git worktree or a just-exited child can still
+ * hold a handle for a few ms), so a teardown after the last assertion cannot fail a passing run.
+ */
+export const RM_TREE_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as const
+
+/** Removes `path` with RM_TREE_OPTIONS; returns the error message instead of throwing. */
+export function removeTree(path: string): string | undefined {
+  try {
+    rmSync(path, RM_TREE_OPTIONS)
+    return undefined
+  } catch (error) {
+    return `could not remove ${path}: ${messageOf(error)}`
+  }
 }
 
 /**
