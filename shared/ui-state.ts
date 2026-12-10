@@ -1382,6 +1382,37 @@ export function wrapLine(text: string, width = PANE_TEXT_WIDTH, maxLines = 6, wh
   return kept
 }
 
+/**
+ * v0.1.16: word-wraps an error or blocker for the pane. A line breaks at a space, or right after
+ * a colon, comma or slash, so a long path or `file:line` list wraps instead of being chopped; a
+ * piece with no break point is split at the width. Past `maxLines` the last line ends at its last
+ * break point that fits: never an ellipsis or a cut word.
+ */
+export function wrapAtBreaks(text: string, width = PANE_TEXT_WIDTH, maxLines = 5): string[] {
+  const pieces = text.replace(/\s+/g, ' ').trim().match(/[^ :,/]*[:,/]+|[^ :,/]+| /g) ?? []
+  const lines: string[] = []
+  let line = ''
+  const flush = () => {
+    if (line.trim() !== '') lines.push(line.trim())
+    line = ''
+  }
+  for (let piece of pieces) {
+    if (piece === ' ') {
+      if (line !== '') line += ' '
+      continue
+    }
+    while (piece.length > width) {
+      flush()
+      lines.push(piece.slice(0, width))
+      piece = piece.slice(width)
+    }
+    if (line.trimEnd().length + (line.endsWith(' ') ? 1 : 0) + piece.length > width) flush()
+    line += piece
+  }
+  flush()
+  return lines.slice(0, maxLines)
+}
+
 /** `━━━━━━━━░░░░`: `width` cells, filled up to `ratio` (0..1). */
 export function unicodeBar(ratio: number, width: number): string {
   const cells = Math.max(1, Math.floor(width))
@@ -1453,7 +1484,7 @@ export function phaseBadge(state: SwarmUiState): string {
     case 'REVIEWING':
       return state.currentWave < 1 ? 'Planning' : `${waveOf(state)} · ${waveStepWord(state)}`
     case 'BLOCKED':
-      return 'Blocked'
+      return state.blocker !== null && (state.blocker.boardStatus === 'FAILED' || isCodeGateFailure(state.blocker.code)) ? 'Failed' : 'Blocked'
     case 'NEEDS_USER':
       return 'Needs you'
     case 'ABORTING':
@@ -1610,7 +1641,7 @@ export function paneNoticeLines(state: SwarmUiState): PaneLine[] {
   const why = state.attention ?? state.blocker?.reason ?? null
   if (why !== null && state.phase !== 'MISSION_PROPOSED') {
     const tone: PaneTone = state.phase === 'BLOCKED' || state.phase === 'ABORTED' ? 'error' : 'warning'
-    wrapLine(why, PANE_TEXT_WIDTH, 4).forEach((text, index) => lines.push({ key: `why-${index}`, text, tone }))
+    wrapAtBreaks(why, PANE_TEXT_WIDTH, 5).forEach((text, index) => lines.push({ key: `why-${index}`, text, tone }))
   }
   if (blocked && state.phase !== 'NEEDS_USER') {
     const where = state.blocker?.partialDiffPath ?? null
@@ -1627,7 +1658,7 @@ const PLAN_LABEL = 9
 export const UNTRACKED_ENV_PANE = 'root .env untracked · not in worktrees'
 
 /**
- * Tab 1 while a plan is staged (v0.1.16): the goal in 1-3 lines (up to 180 chars), then the target files, the
+ * Tab 1 while a plan is staged (v0.1.16): the goal in 1-5 lines (up to 280 chars), then the target files, the
  * checks, the verify commands and the guards, each a labelled group, folded to fit `budget` rows.
  */
 export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFINITY): PaneLine[] {
@@ -1651,7 +1682,7 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     if (over && max > 1) rows.push({ key: `${key}-more`, text: `${''.padEnd(PLAN_LABEL)}+${rest} more` })
     return rows
   }
-  const goal = wrapLine(plan.goal, PANE_TEXT_WIDTH, 3, true).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true }))
+  const goal = wrapLine(plan.goal, PANE_TEXT_WIDTH, 5, true).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true }))
   const warning: PaneLine[] = plan.verificationDisabled ? [{ key: 'no-verify', text: fitLine('Verification is off for this plan: nothing will be verified.'), tone: 'warning' }] : []
   // Everything shows when it fits; otherwise groups shrink in this order until the plan fits.
   const max = { file: 3, check: 5, verify: 4, guard: 3, env: 3 }
@@ -1760,11 +1791,13 @@ export function paneProgressLines(state: SwarmUiState, maxLines = Number.POSITIV
       const done = tasks.filter(task => task.status === 'DONE').length
       const isCurrent = wave.waveNumber === state.currentWave
       const shown = effectiveWavePhase(state, wave)
-      const mark = wave.phase === 'MERGED' ? '✓' : wave.phase === 'BLOCKED' ? '✗' : isCurrent && state.phase !== 'DONE' ? '●' : '○'
-      const tone: PaneTone | undefined = wave.phase === 'MERGED' ? 'success' : wave.phase === 'BLOCKED' ? 'error' : isCurrent ? 'claude' : undefined
+      // v0.1.16: the wave a stopped run died in reads `Failed` / `Blocked`, never its last live step.
+      const stopped = state.phase === 'BLOCKED' && wave.phase !== 'MERGED' && (wave.phase === 'BLOCKED' || isCurrent)
+      const mark = wave.phase === 'MERGED' ? '✓' : stopped || wave.phase === 'BLOCKED' ? '✗' : isCurrent && state.phase !== 'DONE' ? '●' : '○'
+      const tone: PaneTone | undefined = wave.phase === 'MERGED' ? 'success' : stopped || wave.phase === 'BLOCKED' ? 'error' : isCurrent ? 'claude' : undefined
       const open = state.expandedWaves.includes(wave.waveNumber)
       const distance = Math.abs(wave.waveNumber - (state.currentWave ?? wave.waveNumber))
-      const word = shown === 'QUEUED' ? 'Queued' : WAVE_WORDS[shown]
+      const word = stopped ? phaseBadge(state) : shown === 'QUEUED' ? 'Queued' : WAVE_WORDS[shown]
       add(
         {
           key: `wave-toggle-${wave.waveNumber}`,
@@ -2204,6 +2237,40 @@ export function formatWakeLedger(state: SwarmUiState): string {
   return lines.join('\n')
 }
 
+/**
+ * v0.1.16: the stop codes that mean the swarm's own code or proof gates rejected the work (title
+ * `Swarm · Failed`), as opposed to an external, env, credential or review blocker (`Blocked`).
+ */
+const CODE_GATE_FAILURE = /^(?:SURVIVING_MUTANT|WEAK_TESTS_[A-Z_]+|BASE_REGRESSION_BROKEN|TEST_TAMPER_[A-Z_]+|DEVOPS-\d+|WORKFLOW_AUDIT_FAILED|VERIFY_FAILED|UNVERIFIED_FINAL_EDIT|UNFINISHED_STUB_MARKER|VACUOUS_VERIFY_NO_TESTS|PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|BUGFIX_[A-Z_]+|UNCOVERED_CODE_NO_RULE|INTEGRATION_MERGE_VERIFY_FAILED|PROOF_LEDGER_UNVERIFIED)$/
+
+/** True when `code` is a verification / code-gate failure (the work was rejected, not blocked). */
+export function isCodeGateFailure(code: string | null | undefined): boolean {
+  return code !== null && code !== undefined && CODE_GATE_FAILURE.test(code)
+}
+
+/** True when the follow-up is a focused re-mission on the preserved commits (code gates and review rejections). */
+export function needsFollowUpMission(code: string | null | undefined): boolean {
+  return isCodeGateFailure(code) || (code !== null && code !== undefined && /^REVIEW_(?:REJECTED|FAILED)$/.test(code))
+}
+
+/** v0.1.16: the Next step after a code/proof gate or review rejection: the commits stay; nothing is resolved by hand. */
+export const WAKE_NEXT_STEP_FOLLOW_UP =
+  'Next: Inspect the partial diff and log from repo root, run /swarm-reset, and stage a focused follow-up mission for the remaining task(s) on top of the preserved commits (do not cd into .swarm/ or bypass verification).'
+
+/**
+ * v0.1.16: what a stopped run left on its staging branch, without contradiction: earlier merged
+ * commits stay (`Wave 3 (T3) did not merge; 2 earlier commits remain on swarm/x (main untouched).`),
+ * or none (`No commits merged onto swarm/x (main untouched).`).
+ */
+export function formatStoppedStagingLine(staging: StagingFacts | undefined, branch: string, wave: number, taskId: string | null): string {
+  if (staging === undefined || staging.head_commit === null) return formatStagingLine(staging, branch)
+  const base = staging.base_untouched ? `${staging.base_branch} untouched` : `${staging.base_branch} moved since launch`
+  if (staging.commits_ahead === 0) return `No commits merged onto ${staging.branch} (${base}).`
+  const which = wave > 0 ? `Wave ${wave}${taskId === null ? '' : ` (${taskId})`}` : taskId === null ? 'The failed wave' : `Task ${taskId}`
+  const remain = staging.commits_ahead === 1 ? '1 earlier commit remains' : `${staging.commits_ahead} earlier commits remain`
+  return `${which} did not merge; ${remain} on ${staging.branch} (${base}).`
+}
+
 /** What Main Chat does after a BLOCKED or NEEDS_USER wake-up (never "workers cannot run tests"). */
 export const WAKE_NEXT_STEP = 'Next: resolve the named prerequisite in Main Chat (gh_read the ticket, probe the env, or ask the user), run /swarm-reset, then stage a clean, self-contained batch. Workers do run tests in their worktrees.'
 
@@ -2347,14 +2414,17 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
     case 'SUPERVISOR_UNEXPECTED_EXIT': {
       const blocker = state.blocker
       const aborted = event.type === 'BLOCKED' && (event.board_status === 'ABORTED' || event.code === 'ABORTED')
-      lines.push(`Swarm ${aborted ? 'aborted' : 'stopped'} ${mission}: ${aborted ? 'aborted' : 'blocked'}.`, formatStagingLine(staging, branch), '', `Reason: ${event.reason}`)
+      const code = blocker?.code ?? (event.type === 'BLOCKED' ? (event.code ?? null) : null)
+      const failed = !aborted && isCodeGateFailure(code)
+      const where = event.type === 'BLOCKED' && !aborted ? formatStoppedStagingLine(staging, branch, state.currentWave, blocker?.taskId ?? null) : formatStagingLine(staging, branch)
+      lines.push(`Swarm ${aborted ? 'aborted' : 'stopped'} ${mission}: ${aborted ? 'aborted' : failed ? 'failed' : 'blocked'}.`, where, '', `Reason: ${event.reason}`)
       if (blocker !== null) {
         lines.push(`Code: ${blocker.code}${blocker.boardStatus === null ? '' : ` · board ${blocker.boardStatus}`}`)
         if (blocker.taskId !== null) lines.push(`Task: ${blocker.taskId}`)
         if (blocker.logPath !== null) lines.push(`Log: ${blocker.logPath}`)
         if (blocker.partialDiffPath !== null) lines.push(`Partial diff: ${blocker.partialDiffPath}`)
       }
-      if (!aborted) lines.push('', WAKE_NEXT_STEP)
+      if (!aborted) lines.push('', needsFollowUpMission(code) ? WAKE_NEXT_STEP_FOLLOW_UP : WAKE_NEXT_STEP)
       lines.push('', anchors)
       break
     }
@@ -2416,6 +2486,7 @@ export const ROUTING_POLICY = [
   '- While a swarm runs, Edit, Write, Bash and Agent wait in Main Chat: answer questions and point to /swarm-status.',
   '- Strict mode: no host reads or edits; use scout_repo for local facts and gh_read for GitHub. Off mode: propose only after the user types /swarm.',
   '- A [cswarm wake-up] report: summarize the outcomes, the branch and any blocker in plain words; dispatch again only after a new approval.',
+  '- After a failed or blocked swarm, never cd into .swarm/ or git commit onto swarm/<id>: inspect from the repo root (git log / git diff swarm/<id>), run /swarm-reset, then stage a verified follow-up batch.',
 ].join('\n')
 
 /**

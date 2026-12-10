@@ -213,7 +213,9 @@ describe('FEAT-24 engine: routing, one bounded schema repair, then REVIEW_INVALI
     // The wake-up now tells Main Chat the work is on the staging branch.
     const state = stateAfter(run.events)
     const wake = formatWakePrompt(blocked as Extract<SwarmEvent, { type: 'BLOCKED' }>, state, 'n0nce')
-    expect(wake).toContain('Branch: swarm/csv-export (1 commit ahead of main; main untouched)')
+    // v0.1.16: the wave did not merge, and the commit already staged stays (never "nothing was merged").
+    expect(wake.replace(/\s+/g, ' ')).toContain('Wave 1 did not merge; 1 earlier commit remains on swarm/csv-export (main untouched).')
+    expect(wake).not.toContain('nothing was merged')
   })
 })
 
@@ -285,7 +287,8 @@ describe('FEAT-12/20/35 wake-up text', () => {
     expect(validateSwarmEvent(event).ok).toBe(true)
     const state = reduceUiState(blockedState(), { type: 'SWARM_EVENT', event })
     const wake = formatWakePrompt(event, state, 'n0nce')
-    expect(wake.split('\n').slice(1, 3)).toEqual(['Swarm stopped strings-slugify: blocked.', 'Branch: swarm/strings-slugify (1 commit ahead of main; main untouched)'])
+    expect(wake.split('\n')[1]).toBe('Swarm stopped strings-slugify: blocked.')
+    expect(wake.replace(/\s+/g, ' ')).toContain('Swarm stopped strings-slugify: blocked. Wave 1 did not merge; 1 earlier commit remains on swarm/strings-slugify (main untouched).')
     expect(wake).not.toContain('Report this to the user')
     expect(wake).not.toContain('dispatch_swarm')
     expect(wake).not.toContain('Outcomes and proofs:')

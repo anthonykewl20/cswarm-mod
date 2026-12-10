@@ -113,6 +113,7 @@ import {
   markStale,
   recordIntegrationCheck,
   recordProofRun,
+  stampVerifiedCommit,
   reusableEntry,
   isLayoutOrCopyFile,
   recordTaskCheck,
@@ -127,7 +128,9 @@ import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan
 import { reanchorRefs } from './slice-drift'
 import {
   FIX_DISPOSITIONS_MAX_BYTES,
+  GATE_REPAIR_MAX_TURNS,
   REVIEW_REPAIR_MAX_ASKS,
+  buildGateRepairPrompt,
   buildHaikuGruntPrompt,
   buildOpusReviewerPrompt,
   buildOrchestratorPrompt,
@@ -141,7 +144,7 @@ import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorM
 import { SpawnGate } from './spawn-gate'
 import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, resolveRepoRoot, sha256Hex } from './support'
-import { auditDevopsFiles, devopsAuditKind, formatAuditDigest } from './workflow-audit'
+import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
 import type { AuditReport } from './workflow-audit'
 import { TelemetryRecorder, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
@@ -181,6 +184,21 @@ const CONTRACT_MAX_CHARS = 4_000
 const REVIEW_LESSONS_MAX = 6
 /** v0.1.13 zero-trust proof-gate stops (red-on-base and the micro-mutator). */
 export const PROOF_GATE_CODES = ['BUGFIX_MISSING_REGRESSION_TEST', 'BUGFIX_TEST_PASSED_ON_BASE', 'BUGFIX_RED_CHECK_INCONCLUSIVE', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS'] as const
+/**
+ * v0.1.16: post-turn gate stops that earn one bounded in-worktree repair pass (`<workerId>-gatefix`)
+ * when verify passed and the worker ended under its soft cap. UNCOVERED_CODE_NO_RULE is a run-level
+ * gate (coverageGate) and is listed for the failure-category maps only.
+ */
+export const GATE_REPAIR_CODES: ReadonlySet<string> = new Set([
+  'SURVIVING_MUTANT',
+  'WEAK_TESTS_SURVIVED_ALL_MUTANTS',
+  'TEST_TAMPER_FOCUS_OR_SKIP',
+  'BASE_REGRESSION_BROKEN',
+  'UNCOVERED_CODE_NO_RULE',
+  'UNVERIFIED_FINAL_EDIT',
+  'UNFINISHED_STUB_MARKER',
+  'WORKFLOW_AUDIT_FAILED',
+])
 /** Gate stops charged to the verify step in telemetry: a failing verify, the anti-slacking checks and the proof gates. */
 const VERIFY_GATE_CODES: ReadonlySet<string> = new Set(['VERIFY_FAILED', ...ANTI_SLACK_CODES, ...PROOF_GATE_CODES])
 /** A cycle-2 review is skipped when the fix cycle left `_staging` unchanged without verified disputes, or a proof failed identically. */
@@ -247,6 +265,25 @@ class Stop extends Error {
   }
 }
 
+/** v0.1.16 wave-scoped review: what a wave's Opus review must PASS and what it defers. */
+export type ReviewScope = { required: string[]; active: string[]; deferred: string[]; final: boolean }
+
+/**
+ * v0.1.16: an intermediate wave N < W is judged on the OC-* ids its waves 1..N deliver
+ * (`active`), every INV-* and its runnable PR-* proofs; OC-* ids of later waves are `deferred`
+ * (never judged, whether omitted or labelled DEFERRED / PENDING). The final wave W must PASS every
+ * OC-*, INV-* and runnable PR-* explicitly.
+ */
+export function reviewScopeOf(board: Pick<BoardState, 'waves' | 'tasks' | 'outcome_anchor'>, wave: number, prs: readonly string[]): ReviewScope {
+  const final = wave >= board.waves.length
+  const all = board.outcome_anchor.must_be_true.map(item => item.id)
+  const covered = new Set(board.waves.slice(0, wave).flatMap(entry => entry.task_ids.flatMap(id => board.tasks[id]?.satisfies_outcomes ?? [])))
+  const active = final ? [...new Set(all)].sort(compareIds) : all.filter(id => covered.has(id)).sort(compareIds)
+  const deferred = final ? [] : all.filter(id => !covered.has(id)).sort(compareIds)
+  const invs = board.outcome_anchor.must_not_break.map(item => item.id)
+  return { required: [...active, ...invs, ...prs], active, deferred, final }
+}
+
 /** The failure code a stop reason leads with (`VERIFY_FAILED: ...` -> `VERIFY_FAILED`). */
 export function failureCodeOf(reason: string): string {
   const match = /^([A-Z][A-Z0-9_]{1,63}):/.exec(reason)
@@ -304,9 +341,6 @@ function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
   return truncateDeterministic(flat === '' ? '-' : flat, max)
 }
 
-/** Board statuses that end a run and release `_staging` (v0.1.16). */
-const TERMINAL_RELEASE: ReadonlySet<BoardStatus> = new Set<BoardStatus>(['DONE', 'BLOCKED', 'NEEDS_USER', 'ABORTED', 'FAILED'])
-
 export class SwarmEngine {
   readonly repoRoot: string
   private readonly transport: AgentTransport
@@ -340,6 +374,8 @@ export class SwarmEngine {
   private triage: ReviewTriage | undefined
   /** Failed PR-* proofs of the latest runProofs: exit code and failure digest. */
   private lastProofFailures = new Map<string, ProofFailure>()
+  /** Set once this supervisor added (or re-attached) `.swarm/wt/_staging`: it releases it on every exit path. */
+  private stagingOwned = false
 
   constructor(options: SwarmEngineOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
@@ -384,6 +420,7 @@ export class SwarmEngine {
       rmSync(abortSignalPath(this.repoRoot), { force: true })
       const board = await initBoard({ repoRoot: this.repoRoot, mission, supervisor_pid: process.pid, now: this.now() })
       initStagingWorktree(this.repoRoot, mission.mission_id, board.base_commit)
+      this.stagingOwned = true
     })
     return this.supervise(async () => {
       const planned = (await this.directPlan(mission)) ? 'PLANNED' : await this.runOrchestrator(1, { kind: 'INITIAL' })
@@ -412,6 +449,7 @@ export class SwarmEngine {
       ensureSwarmDir(this.repoRoot)
       rmSync(abortSignalPath(this.repoRoot), { force: true })
       initStagingWorktree(this.repoRoot, this.missionId, board.base_commit, { reuseExisting: true })
+      this.stagingOwned = true
       await this.transact(draft => {
         draft.supervisor_pid = process.pid
       })
@@ -438,19 +476,21 @@ export class SwarmEngine {
     } finally {
       for (const dispose of this.disposers) dispose()
       this.disposers = []
-      this.releaseStagingOnTerminal()
+      this.releaseStaging()
     }
   }
 
   /**
-   * v0.1.16: a run that ended (DONE, BLOCKED, NEEDS_USER, ABORTED, FAILED) releases
-   * `.swarm/wt/_staging` (`git worktree remove --force` + `prune`) so `git checkout swarm/<id>`
-   * works in the repo at once. The branch stays; a resume re-adds the worktree from it.
+   * v0.1.16: whatever way the run ends (DONE, FAILED, BLOCKED, NEEDS_USER, ABORTED, an uncaught
+   * error, SIGINT / SIGTERM, a setup failure after the worktree was added), the supervisor that
+   * added `.swarm/wt/_staging` releases it (`git worktree remove --force` + `prune`), so
+   * `git checkout swarm/<id>` works in the repo at once. The `swarm/<id>` branch, the partial
+   * diffs, board.json and proof-ledger.json stay; a resume re-adds the worktree from the branch.
    */
-  private releaseStagingOnTerminal(): void {
-    if (this.missionId === '') return
+  private releaseStaging(): void {
+    if (this.missionId === '' || !this.stagingOwned) return
+    this.stagingOwned = false
     try {
-      if (!TERMINAL_RELEASE.has(readBoard(this.repoRoot).status)) return
       teardownStagingWorktree(this.repoRoot, this.missionId)
     } catch {
       // Best effort: /swarm-reset still removes it.
@@ -492,6 +532,7 @@ export class SwarmEngine {
       } catch {
         boardStatus = undefined
       }
+      this.releaseStaging()
       this.emitTerminalBlocked({ reason, code: failureCodeOf(reason), ...(boardStatus === undefined ? {} : { board_status: boardStatus }) })
       throw error
     }
@@ -1160,6 +1201,9 @@ export class SwarmEngine {
     await this.setWavePhase(wave, 'MERGING')
     this.emitWave(wave, 'MERGING', `wave ${wave}: merging`)
     const merged = finalizeWaveStagingHead(this.repoRoot, this.missionId)
+    // v0.1.16: the wave's VERIFIED PR-* rows are checkpointed at its swarm/<id> commit on disk now.
+    stampVerifiedCommit(this.ledger(), merged)
+    this.saveLedger()
     const board = await this.transact(draft => {
       const item = draft.waves[wave - 1]
       if (item === undefined) return
@@ -1445,6 +1489,11 @@ export class SwarmEngine {
         return verdict
       }
       verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe, role)
+      // The soft-cap check takes the larger of the live breaker peak and the reconciled ledger peak.
+      const spent = Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0)
+      if (this.gateRepairEligible(verdict, lease, role, probe, { peak_step_context_tokens: spent })) {
+        verdict = await this.runGateRepair({ wave, lease, role, first: verdict.stop, input, signal, live })
+      }
       keepWorktree = verdict.kind === 'READY'
       return verdict
     } catch (error) {
@@ -1476,6 +1525,94 @@ export class SwarmEngine {
       }
       lease.release()
     }
+  }
+
+  /**
+   * v0.1.16: a FAILED post-turn gate stop is repairable once, in the same worktree, when verify
+   * passed (UNVERIFIED_FINAL_EDIT excepted: its verify failure is the gate) and the worker ended
+   * under its soft cap. Fixers, Haiku answers and an aborted run never get a repair pass.
+   */
+  private gateRepairEligible(
+    verdict: WorkerOutcome,
+    lease: SpawnLease,
+    role: LedgerRole,
+    probe: GateProbe,
+    peak: { peak_step_context_tokens: number },
+  ): verdict is { kind: 'STOP'; stop: Stop } {
+    if (verdict.kind !== 'STOP' || verdict.stop.kind !== 'FAILED' || role !== 'worker' || lease.packet.tier !== 'sonnet') return false
+    if (this.controller.signal.aborted) return false
+    const code = failureCodeOf(verdict.stop.reason)
+    if (!GATE_REPAIR_CODES.has(code)) return false
+    if (code !== 'UNVERIFIED_FINAL_EDIT' && probe.verifyExit !== 0) return false
+    return peak.peak_step_context_tokens < lease.softCap
+  }
+
+  /**
+   * v0.1.16 bounded gate repair: one pass of at most GATE_REPAIR_MAX_TURNS turns in the worker's
+   * own worktree (ledger `<workerId>-gatefix`), handed the exact gate failure and the task's
+   * OC-* / acceptance checks, then the full post-turn gate pipeline again. A pass that changes no
+   * byte of the edit targets keeps the first failure; a second failure fails the task.
+   */
+  private async runGateRepair(input: {
+    wave: number
+    lease: SpawnLease
+    role: LedgerRole
+    first: Stop
+    input: Parameters<typeof buildSonnetCoderPrompt>[0]
+    signal: AbortSignal
+    live: TaskProgressRecord
+  }): Promise<WorkerOutcome> {
+    const { wave, lease, role, first } = input
+    const taskId = lease.taskId
+    const packet = lease.packet
+    const runId = `${lease.workerId}-gatefix`
+    const code = failureCodeOf(first.reason)
+    const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
+    const before = editTargetsFingerprint(worktree, packet.edit_targets)
+    const board = readBoard(this.repoRoot)
+    const outcomes = new Set(packet.satisfies_outcomes)
+    const checks = [
+      ...board.outcome_anchor.must_be_true.filter(item => outcomes.has(item.id)).map(item => `${item.id}: ${item.assertion}`),
+      ...board.mission.acceptance.map(item => `acceptance: ${item}`),
+    ]
+    await this.setTask(taskId, { status: 'FIXING', current_action: `gate repair: ${code}` }, `${taskId}: gate repair (${runId})`)
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId}: one ${GATE_REPAIR_MAX_TURNS}-turn pass in the same worktree after ${code}`, 600) })
+    })
+    const prompt = buildGateRepairPrompt(buildSonnetCoderPrompt(input.input), { task_id: taskId, code, failure: first.reason, verify_cmd: packet.verify_cmd, checks })
+    const live = { ...input.live, status: 'FIXING' as const }
+    let result: AgentTransportResult
+    try {
+      result = await this.runAgent({
+        role: 'sonnet_coder',
+        agentRunId: runId,
+        ledgerRole: role,
+        missionId: this.missionId,
+        wave,
+        taskId,
+        taskTitle: packet.title,
+        prompt,
+        repoRoot: this.repoRoot,
+        cwd: worktree,
+        task: packet,
+        preInjected: preInjectedSpecs(packet),
+        maxTurns: Math.min(GATE_REPAIR_MAX_TURNS, lease.maxTurns),
+        signal: input.signal,
+        onUsage: event => this.emit(event),
+        onProgress: patch => this.liveProgress(live, patch),
+      })
+    } catch (error) {
+      if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: gate repair errored`)
+      return { kind: 'STOP', stop: new Stop('FAILED', `${first.reason} (gate repair ${runId} errored: ${oneLine(messageOf(error), 200)})`, taskId, first.logPath) }
+    }
+    await this.recordLedger(result.ledgerEntry)
+    const peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
+    if (!this.controller.signal.aborted && editTargetsFingerprint(worktree, packet.edit_targets) === before) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${code} (gate repair changed nothing)`)
+      return { kind: 'STOP', stop: new Stop('FAILED', `${first.reason} (gate repair ${runId} changed no edit target)`, taskId, first.logPath) }
+    }
+    return this.postWorkerGate(wave, lease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role)
   }
 
   private liveProgress(live: TaskProgressRecord, patch: ProgressPatch): void {
@@ -1597,8 +1734,8 @@ export class SwarmEngine {
     if (exitCode !== 0) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify exited ${exitCode}`)
       const reason = unverified
-        ? `UNVERIFIED_FINAL_EDIT: ${taskId}: the worker edited after its last passing run_verify and \`${packet.verify_cmd}\` now exits ${exitCode} (log ${logRel ?? ''}); nothing was merged`
-        : `VERIFY_FAILED: ${taskId}: \`${packet.verify_cmd}\` exited ${exitCode} (log ${logRel ?? ''}); nothing was merged`
+        ? `UNVERIFIED_FINAL_EDIT: ${taskId}: the worker edited after its last passing run_verify and \`${packet.verify_cmd}\` now exits ${exitCode} (log ${logRel ?? ''})`
+        : `VERIFY_FAILED: ${taskId}: \`${packet.verify_cmd}\` exited ${exitCode} (log ${logRel ?? ''})`
       const logText = logPath === undefined ? '' : stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
       await this.learn(gateStopLesson(unverified ? 'UNVERIFIED_FINAL_EDIT' : 'VERIFY_FAILED', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, log_text: logText, exit_code: exitCode }))
       return { kind: 'STOP', stop: new Stop('FAILED', reason, taskId, logRel) }
@@ -1612,17 +1749,19 @@ export class SwarmEngine {
       await this.learn(gateStopLesson('VACUOUS_VERIFY_NO_TESTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }))
       return {
         kind: 'STOP',
-        stop: new Stop('FAILED', `VACUOUS_VERIFY_NO_TESTS: ${taskId}: \`${packet.verify_cmd}\` exited 0 but ran no test ("${oneLine(vacuous.marker, 80)}", log ${logRel ?? ''}); nothing was merged`, taskId, logRel),
+        stop: new Stop('FAILED', `VACUOUS_VERIFY_NO_TESTS: ${taskId}: \`${packet.verify_cmd}\` exited 0 but ran no test ("${oneLine(vacuous.marker, 80)}", log ${logRel ?? ''})`, taskId, logRel),
       }
     }
     // v0.1.16: the $0 workflow audit on the task's touched .github/ files and CODEOWNERS.
     const audited = packet.edit_targets.filter(path => devopsAuditKind(path) !== undefined)
+    let auditFindings = 0
     if (audited.length > 0) {
       const audit = auditDevopsFiles(worktree, audited, { touched: true })
+      auditFindings = audit.findings.length
       if (audit.blocking > 0) {
         const first = audit.findings.filter(item => item.severity === 'blocking').slice(0, 3).map(item => `${item.rule} ${item.file}:${item.line}`).join(', ')
         await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: workflow audit`)
-        return { kind: 'STOP', stop: new Stop('FAILED', `WORKFLOW_AUDIT_FAILED: ${taskId}: ${audit.blocking} blocking finding(s): ${oneLine(first, 300)}; nothing was merged`, taskId, logRel) }
+        return { kind: 'STOP', stop: new Stop('FAILED', `WORKFLOW_AUDIT_FAILED: ${taskId}: ${audit.blocking} blocking finding(s): ${oneLine(first, 300)}`, taskId, logRel) }
       }
     }
     const board = readBoard(this.repoRoot)
@@ -1632,7 +1771,7 @@ export class SwarmEngine {
         await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: unfinished stub marker`)
         const where = stubs.slice(0, 3).map(hit => `${hit.file}:${hit.line} ${hit.marker}`).join(', ')
         await this.learn(gateStopLesson('UNFINISHED_STUB_MARKER', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...(stubs[0] === undefined ? {} : { marker: stubs[0].marker }) }))
-        return { kind: 'STOP', stop: new Stop('FAILED', `UNFINISHED_STUB_MARKER: ${taskId}: added lines still hold ${stubs.length} unfinished marker(s): ${oneLine(where, 300)}; nothing was merged`, taskId, logRef) }
+        return { kind: 'STOP', stop: new Stop('FAILED', `UNFINISHED_STUB_MARKER: ${taskId}: added lines still hold ${stubs.length} unfinished marker(s): ${oneLine(where, 300)}`, taskId, logRef) }
       }
     }
     // "no verification" in the brief skips every proof gate (red-on-base, the micro-mutator, coverage).
@@ -1641,12 +1780,18 @@ export class SwarmEngine {
       if (tamper !== undefined) return tamper
       const replay = await this.baseReplayGate({ lease, runId, worktree, board, logRel })
       if (replay !== undefined) return replay
+      // v0.1.16: a devops/config-only task is proven by the static audit above, not by waivers.
+      const devopsOnly = this.devopsOnlyFiles(worktree, lease.stagingHead, packet)
+      if (devopsOnly !== undefined) {
+        recordTaskCheck(this.ledger(), { task_id: taskId, assurance_level: 'static_audit', files: devopsOnly, red_on_base: false, mutants_killed: 0, workflow_audit: 'pass', findings: auditFindings })
+        this.saveLedger()
+      }
       const facts = { red: false, killed: 0 }
-      if (role !== 'fix_worker') {
+      if (devopsOnly === undefined && role !== 'fix_worker') {
         const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs, logRel, facts, mode })
         if (stopped !== undefined) return stopped
       }
-      const stopped = await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel, mode })
+      const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel, mode }) : undefined
       if (stopped !== undefined) return stopped
     }
     if (unverified) {
@@ -1657,6 +1802,14 @@ export class SwarmEngine {
     const commit = commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`)
     await this.setTask(taskId, { status: 'VERIFYING', current_action: commit.committed ? 'verified; awaiting merge' : 'verified; no changes' }, `${taskId}: verified`)
     return { kind: 'READY', taskId, lease }
+  }
+
+  /** v0.1.16: the changed non-test files of a task whose edit targets are all devops/config paths (else undefined). */
+  private devopsOnlyFiles(worktree: string, base: string, packet: TaskPacket): string[] | undefined {
+    const targets = packet.edit_targets.filter(path => !isTestFilePath(path))
+    if (targets.length === 0 || !targets.every(isDevopsConfigPath)) return undefined
+    const changed = changedEditTargets(worktree, base, packet.edit_targets).map(item => item.path).filter(path => !isTestFilePath(path))
+    return changed.length === 0 ? undefined : changed
   }
 
   /**
@@ -1683,7 +1836,7 @@ export class SwarmEngine {
     const hits = scanTestTamper(addedLinesOfTargets(worktree, base, tests), readUnder(worktree))
     if (hits.length === 0) return undefined
     await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: TEST_TAMPER_FOCUS_OR_SKIP`)
-    return { kind: 'STOP', stop: new Stop('FAILED', `TEST_TAMPER_FOCUS_OR_SKIP: ${taskId}: added ${hits.length} focus/skip marker(s) that hide tests: ${oneLine(formatHits(hits), 300)}; nothing was merged`, taskId, logRel) }
+    return { kind: 'STOP', stop: new Stop('FAILED', `TEST_TAMPER_FOCUS_OR_SKIP: ${taskId}: added ${hits.length} focus/skip marker(s) that hide tests: ${oneLine(formatHits(hits), 300)}`, taskId, logRel) }
   }
 
   /**
@@ -1735,7 +1888,7 @@ export class SwarmEngine {
     const broken = replay.failing.length > 0 ? `failing: ${replay.failing.join('; ')}` : replay.verdict === 'INCONCLUSIVE' ? 'the replay could not complete' : `exit ${replay.exitCode}`
     return {
       kind: 'STOP',
-      stop: new Stop('FAILED', `BASE_REGRESSION_BROKEN: ${taskId}: the base version of ${legacyTests.join(', ')} fails against the new ${sources.join(', ')} (${oneLine(broken, 240)}, log ${logRel}); keep the old assertions or state the breaking change in the mission (allow_breaking_test_edits); nothing was merged`, taskId, logRel),
+      stop: new Stop('FAILED', `BASE_REGRESSION_BROKEN: ${taskId}: the base version of ${legacyTests.join(', ')} fails against the new ${sources.join(', ')} (${oneLine(broken, 240)}, log ${logRel}); keep the old assertions or state the breaking change in the mission (allow_breaking_test_edits)`, taskId, logRel),
     }
   }
 
@@ -1767,7 +1920,7 @@ export class SwarmEngine {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${code}`)
       await this.learn(gateStopLesson(code, { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...lesson }))
       this.saveLedger()
-      return { kind: 'STOP', stop: new Stop('FAILED', `${code}: ${taskId}: ${oneLine(detail, 400)}; nothing was merged`, taskId, logRel) }
+      return { kind: 'STOP', stop: new Stop('FAILED', `${code}: ${taskId}: ${oneLine(detail, 400)}`, taskId, logRel) }
     }
     const aborted = async (): Promise<WorkerOutcome> => {
       await this.setTask(taskId, { status: 'ABORTED', current_action: '' }, `${taskId}: aborted during a proof gate`)
@@ -1926,7 +2079,7 @@ export class SwarmEngine {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS`)
       await this.learn(gateStopLesson('PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }))
       this.saveLedger()
-      return { kind: 'STOP', stop: new Stop('FAILED', `PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: ${taskId}: ${stopped}; nothing was merged`, taskId, input.logRel) }
+      return { kind: 'STOP', stop: new Stop('FAILED', `PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: ${taskId}: ${stopped}`, taskId, input.logRel) }
     }
     // run.target_files is a subset of logic (propertyTargets), so logic is the covered set.
     if (logic.length > 0) {
@@ -2299,13 +2452,14 @@ export class SwarmEngine {
     git(staging, ['clean', '-fdq'])
   }
 
-  /** Ids the wave's review must PASS: its tasks' outcomes, every invariant, its automated proofs. */
+  /** Ids the wave's review must PASS (see `reviewScopeOf`). */
   private requiredIds(board: BoardState, wave: number): string[] {
-    const entry = board.waves[wave - 1]
-    const ocs = new Set(entry?.task_ids.flatMap(id => board.tasks[id]?.satisfies_outcomes ?? []) ?? [])
-    const invs = board.outcome_anchor.must_not_break.map(item => item.id)
+    return this.reviewScope(board, wave).required
+  }
+
+  private reviewScope(board: BoardState, wave: number): ReviewScope {
     const prs = this.proofsDue(board, wave).filter(proof => proof.type !== 'manual_check').map(proof => proof.id)
-    return [...[...ocs].sort(), ...invs, ...prs]
+    return reviewScopeOf(board, wave, prs)
   }
 
   /** The pending triage of this wave's last fix cycle, consumed (undefined when no fix cycle ran). */
@@ -2492,7 +2646,8 @@ export class SwarmEngine {
     const board = readBoard(this.repoRoot)
     const entry = board.waves[wave - 1]
     if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
-    const required = this.requiredIds(board, wave)
+    const scope = this.reviewScope(board, wave)
+    const required = scope.required
     const packets = readTaskPackets(this.repoRoot).packets
     const diff = (range: string): string => {
       const out = git(this.repoRoot, ['diff', '--no-color', '--no-ext-diff', range, '--', '.', ':(exclude).swarm'])
@@ -2510,6 +2665,7 @@ export class SwarmEngine {
         review_cycle: cycle,
         tasks: entry.task_ids.map(id => packets.find(packet => packet.task_id === id) as TaskPacket),
         required_ids: required,
+        ...(scope.final ? {} : { active_wave_outcomes: scope.active, deferred_future_outcomes: scope.deferred }),
       },
       proofs,
       staging_branch: board.staging_branch,
@@ -2542,7 +2698,7 @@ export class SwarmEngine {
     this.throwIfAborted()
     if (result.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
     if (result.outcome === 'FAILED' && isRateLimitText(result.error)) throw new Stop('BLOCKED', rateLimitReason(runId, result.error))
-    const parsed = await this.readReviewPacket(result.packet, { runId, wave, cycle, prompt, required, board })
+    const parsed = await this.readReviewPacket(result.packet, { runId, wave, cycle, prompt, required, deferred: scope.deferred, board })
 
     const effective = applyWorkflowAuditOverrides(applyMechanicalOverrides(parsed, proofs), waveAudit)
     const verdict = computeEffectiveReviewVerdict(effective, required)
@@ -2608,16 +2764,17 @@ export class SwarmEngine {
    */
   private async readReviewPacket(
     raw: unknown,
-    context: { runId: string; wave: number; cycle: number; prompt: BuiltPrompt; required: readonly string[]; board: BoardState },
+    context: { runId: string; wave: number; cycle: number; prompt: BuiltPrompt; required: readonly string[]; deferred?: readonly string[]; board: BoardState },
   ): Promise<ReviewPacket> {
     const { runId, wave, cycle, prompt, required, board } = context
     const anchor = board.outcome_anchor
-    const options = { requiredIds: required, knownIds: [...anchor.must_be_true, ...anchor.must_not_break, ...anchor.proof_contract].map(item => item.id) }
+    const options = { requiredIds: required, knownIds: [...anchor.must_be_true, ...anchor.must_not_break, ...anchor.proof_contract].map(item => item.id), deferredIds: context.deferred ?? [] }
     const first = normalizeReviewPacket(raw, options)
     const note = (norm: typeof first): string[] => [
       ...(norm.rerouted.length > 0 ? [`rerouted ${norm.rerouted.join(', ')}`] : []),
       ...(norm.unknown.length > 0 ? [`ignored unknown ${norm.unknown.join(', ')}`] : []),
       ...(norm.conflicts.length > 0 ? [`conflicting duplicates forced FAIL: ${norm.conflicts.join(', ')}`] : []),
+      ...(norm.deferred.length > 0 ? [`deferred to later waves ${norm.deferred.join(', ')}`] : []),
     ]
     if (first.ok && first.packet !== undefined) {
       const notes = note(first)

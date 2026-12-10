@@ -482,7 +482,7 @@ describe('5-6. a wave where one worker is blocked: unedited siblings cancel, ver
     for (const item of run.events) state = reduceUiState(state, { type: 'SWARM_EVENT', event: item })
     const wake = formatWakePrompt(event, state, 'n1')
     const lines = wake.split('\n')
-    expect(wake).toContain('Branch: swarm/csv-export (1 commit ahead of main; main untouched)')
+    expect(wake.replace(/\s+/g, ' ')).toContain('Wave 1 (W2) did not merge; 1 earlier commit remains on swarm/csv-export (main untouched).')
     expect(wake).toContain('Next: resolve the named prerequisite in Main Chat')
     const table = lines.filter(line => line.startsWith('|'))
     expect(table[0]).toMatch(/^\| Agent +\| Model +\| Trn \| +Peak \| Tokens \|$/)

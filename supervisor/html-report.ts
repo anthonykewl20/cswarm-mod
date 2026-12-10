@@ -51,11 +51,11 @@ export const NOTHING_VERIFIED_BANNER = 'Nothing was verified — verification wa
 type TierCount = { proofs: number; tasks: number }
 
 /** VERIFIED PR-* rows and task checks per assurance tier, and the waiver count. */
-export function assuranceTiers(ledger: ProofLedger | null): { exhaustive: TierCount; bounded: TierCount; sampled: TierCount; waived: number } {
+export function assuranceTiers(ledger: ProofLedger | null): { exhaustive: TierCount; bounded: TierCount; sampled: TierCount; static_audit: number; waived: number } {
   const rows = (ledger?.entries ?? []).filter(entry => entry.status === 'VERIFIED')
   const checks = ledger?.task_checks ?? []
   const count = (level: 'exhaustive' | 'bounded' | 'sampled'): TierCount => ({ proofs: rows.filter(row => (row.assurance_level ?? 'sampled') === level).length, tasks: checks.filter(check => check.assurance_level === level).length })
-  return { exhaustive: count('exhaustive'), bounded: count('bounded'), sampled: count('sampled'), waived: ledger?.waivers.length ?? 0 }
+  return { exhaustive: count('exhaustive'), bounded: count('bounded'), sampled: count('sampled'), static_audit: checks.filter(check => check.assurance_level === 'static_audit').length, waived: ledger?.waivers.length ?? 0 }
 }
 
 /** The report's HTML for a board (and, when given, its task packets and proof ledger). Pure. */
@@ -112,6 +112,7 @@ export function renderRunReport(board: BoardState, packets: readonly TaskPacket[
     [esc('Exhaustive'), esc(tiers.exhaustive.proofs), esc(tiers.exhaustive.tasks), esc('every reachable state of a finite model visited')],
     [esc('Bounded (not a proof)'), esc(tiers.bounded.proofs), esc(tiers.bounded.tasks), esc('state search cut short, or a sampled test that went red on base / killed a mutant')],
     [esc('Sampled'), esc(tiers.sampled.proofs), esc(tiers.sampled.tasks), esc('tests or checks passed on the cases they ran; silent outside them')],
+    [esc('Static audit'), esc('-'), esc(tiers.static_audit), esc('devops/config-only tasks: the $0 workflow audit passed with 0 blocking findings')],
     [esc('Waived'), esc('-'), esc(tiers.waived), esc('waivers below; their excused_files are named exactly')],
   ]
   const coverage = ledger?.coverage

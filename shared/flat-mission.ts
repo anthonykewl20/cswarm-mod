@@ -7,8 +7,8 @@
 import type { MissionPacket } from './schemas'
 
 export const FLAT_ID_MAX = 36
-export const FLAT_GOAL_MAX = 180
-export const FLAT_CHECK_MAX = 180
+export const FLAT_GOAL_MAX = 280
+export const FLAT_CHECK_MAX = 280
 export const FLAT_CHECKS = { min: 1, max: 5 } as const
 export const FLAT_VERIFY = { min: 1, max: 4 } as const
 export const FLAT_GUARDS = { min: 0, max: 3 } as const

@@ -482,11 +482,11 @@ describe('custom tool output shape (string results only)', () => {
     const propose = specs.propose_mission as { required: string[]; properties: Record<string, { maxLength?: number; maxItems?: number; items?: { maxLength?: number }; description?: string }> }
     expect(propose.required).toEqual(['id', 'goal', 'files', 'checks', 'verify'])
     expect(propose.properties.id?.maxLength).toBe(36)
-    // v0.1.16 verification hardening: goal, checks and guards take up to 180 characters each.
-    expect(propose.properties.goal?.maxLength).toBe(180)
-    expect([propose.properties.checks?.maxItems, propose.properties.checks?.items?.maxLength]).toEqual([5, 180])
+    // v0.1.16 torture fixes: goal, checks and guards take up to 280 characters each.
+    expect(propose.properties.goal?.maxLength).toBe(280)
+    expect([propose.properties.checks?.maxItems, propose.properties.checks?.items?.maxLength]).toEqual([5, 280])
     expect(propose.properties.verify?.maxItems).toBe(4)
-    expect([propose.properties.guards?.maxItems, propose.properties.guards?.items?.maxLength]).toEqual([3, 180])
+    expect([propose.properties.guards?.maxItems, propose.properties.guards?.items?.maxLength]).toEqual([3, 280])
     expect(String(propose.properties.files?.description)).toContain('Repo-relative POSIX file paths ONLY')
     expect(propose.properties).not.toHaveProperty('mission')
     expect(specs.open_swarm_panel?.properties).toEqual({ tab: { type: 'string', enum: ['progress', 'usage'], description: 'Which tab to show (default progress).' } })
@@ -662,20 +662,19 @@ describe('zero-token commands and pane controls', () => {
     expect(formatStatusLine(initialUiState())).toBeUndefined()
   })
 
-  test('the Plan Preview word-wraps a 180-char goal over 3 rows and keeps 5 checks and 3 guards of 180 chars inside 64 x 20', () => {
-    // Whole words, exactly 180 characters: `w000 w001 ...` (36 words of 4 chars and 35 spaces = 179) plus one char.
-    const long = (tag: string): string => `${Array.from({ length: 36 }, (_, i) => `${tag}${String(i).padStart(3, '0')}`).join(' ')}x`
+  test('the Plan Preview word-wraps a 280-char goal over 5 rows and keeps 5 checks and 3 guards of 280 chars inside 64 x 20', () => {
+    // Whole words, exactly 280 characters: `w000 w001 ...` (56 words of 4 chars and 55 spaces = 279) plus one char.
+    const long = (tag: string): string => `${Array.from({ length: 56 }, (_, i) => `${tag}${String(i).padStart(3, '0')}`).join(' ')}x`
     const goal = long('g')
-    expect(goal).toHaveLength(180)
-    const state = { ...initialUiState(), planPreview: { missionId: 'rate-limit', goal, files: ['src/a.js', 'src/b.js'], checks: [1, 2, 3, 4, 5].map(n => long(`c${n}`).slice(0, 180)), guards: [1, 2, 3].map(n => long(`k${n}`).slice(0, 180)), verify: ['node --test'], verificationDisabled: false } }
+    expect(goal).toHaveLength(280)
+    const state = { ...initialUiState(), planPreview: { missionId: 'rate-limit', goal, files: ['src/a.js', 'src/b.js'], checks: [1, 2, 3, 4, 5].map(n => long(`c${n}`).slice(0, 280)), guards: [1, 2, 3].map(n => long(`k${n}`).slice(0, 280)), verify: ['node --test'], verificationDisabled: false } }
     const lines = panePlanLines(state, 20)
     expect(lines.length).toBeLessThanOrEqual(20)
     for (const line of lines) expect(line.text.length, line.text).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
     const goalRows = lines.filter(line => line.key.startsWith('goal-')).map(line => line.text)
-    expect(goalRows).toHaveLength(3)
-    // Never cut mid-word: every goal word shown is a whole word of the goal, in order.
-    const shown = goalRows.join(' ').replace(/…$/, '').split(' ').filter(word => word !== '')
-    expect(goal.split(' ').slice(0, shown.length)).toEqual(shown)
+    expect(goalRows).toHaveLength(5)
+    // Never cut mid-word, and the whole 280-char goal is shown: 5 rows of 64 hold it.
+    expect(goalRows.join(' ')).toBe(goal)
     expect(lines.filter(line => line.key.startsWith('check-')).map(line => line.text.slice(9, 10))).toEqual(['1', '2', '3', '4', '5'])
     expect(lines.some(line => line.key === 'guard-0')).toBe(true)
   })
@@ -890,7 +889,9 @@ describe('v0.1.16 TUI and doctor fixes', () => {
     await h.feed({ ...blockedEvent, staging: STAGING } as SwarmEvent, { exit: { code: 1, signal: null } })
     expect(await ui.find({ type: 'Button', key: 'abort' })).toBeUndefined()
     const wake = h.prompts[1]?.text ?? ''
-    expect(wake).toContain('Branch: swarm/csv-export (1 commit ahead of main; main untouched)')
+    expect(wake.replace(/\s+/g, ' ')).toContain('Wave 1 (T1) did not merge; 1 earlier commit remains on swarm/csv-export (main untouched).')
+    expect(wake).not.toContain('nothing was merged')
+    expect(wake).toContain('Swarm stopped csv-export: failed.')
     expect(wake).not.toContain('Report this to the user')
     expect(wake).not.toMatch(/commit\(s\)|wave\(s\)/)
     for (const line of wake.split('\n')) expect(line.length).toBeLessThanOrEqual(74)
@@ -1076,6 +1077,35 @@ describe('v0.1.16 real-world UX: third-party MCP, gh_read and /swarm-mode', () =
     expect((await slash($, 'swarm-mode')).text).toContain('off')
     await slash($, 'swarm-mode', 'strict')
     expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(HOST_REFUSAL)
+  })
+
+  const SWARM_DIR = 'Failed swarm: inspect from repo root (git diff swarm/<id>) or run /swarm-reset.'
+  const BYPASSES = ['cd .swarm/wt/_staging && git commit -am "fix W3"', 'cd ./.swarm/wt/w3-T3', 'git -C .swarm/wt/_staging commit -m x', 'git commit -m fix && git push origin swarm/csv-export']
+
+  test('after a FAILED wave Main Chat may not cd into .swarm/ or commit onto swarm/; repo-root inspection still runs', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    reached(on)
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent)
+    await h.feed({ ...blockedEvent, code: 'SURVIVING_MUTANT', reason: 'SURVIVING_MUTANT: T1: src/a.js:6 <-><=' }, { exit: { code: 1, signal: null } })
+    for (const command of BYPASSES) expect((await $.tool.call({ tool: 'Bash', command } as never)).deny, command).toBe(SWARM_DIR)
+    for (const command of ['git diff main...swarm/csv-export', 'git log --oneline swarm/csv-export', 'cat .swarm/logs/T1.verify.log', 'git commit -m "unrelated"']) {
+      expect((await $.tool.call({ tool: 'Bash', command } as never)).result, command).toBe('reached the engine')
+    }
+  })
+
+  test('a fresh session reads an unarchived FAILED board from disk and still refuses the bypass; a DONE board does not', async ($, on) => {
+    let status = 'FAILED'
+    on('fs.read', (_, e) => (e.path === `${CWD}/.swarm/board.json` ? { value: JSON.stringify({ status }) } : { error: new Error('ENOENT') }) as never)
+    harness(on)
+    reached(on)
+    await start($)
+    for (const command of BYPASSES) expect((await $.tool.call({ tool: 'Bash', command } as never)).deny, command).toBe(SWARM_DIR)
+    status = 'DONE'
+    for (const command of BYPASSES) expect((await $.tool.call({ tool: 'Bash', command } as never)).result, command).toBe('reached the engine')
   })
 })
 

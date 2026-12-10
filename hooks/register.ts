@@ -75,6 +75,11 @@ const HOST_EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'Notebook
 const RUNNING_BLOCKED_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'Agent', 'Task'])
 /** `gh` invoked anywhere in a shell command. */
 const GH_COMMAND = /\bgh\s+/
+/** v0.1.16: a shell command that enters a swarm worktree (`cd .swarm/wt/_staging`, `cd ./.swarm`). */
+export const SWARM_CD = /\bcd\s+[^\n;|&]*\.swarm(\/|\b)/
+/** v0.1.16: a `git commit` aimed at a swarm branch or worktree (`git -C .swarm/...`, `swarm/<id>`). */
+export const SWARM_GIT_COMMIT = /\bgit\b[^\n;|&]*\bcommit\b/
+const SWARM_REF = /(?:^|[\s'"=:./])(?:\.swarm\/|swarm\/[a-z0-9])/
 
 /**
  * The deny reasons Main Chat sees (v0.1.16), by mode and what it tried. Each is at most 90
@@ -85,6 +90,17 @@ export const LOCKDOWN_MESSAGE = 'Strict mode: ask scout_repo for repo facts, or 
 export const HOST_LOCKDOWN_MESSAGE = 'Strict mode: stage the change with propose_mission, or run /swarm-mode auto.'
 export const GH_LOCKDOWN_MESSAGE = 'Strict mode: use gh_read for GitHub queries, or run /swarm-mode auto.'
 export const WORKER_TOOL_MESSAGE = 'Swarm worker tools run only inside the swarm.'
+/** v0.1.16: Main Chat may not work inside `.swarm/` or commit onto `swarm/` after a failed run. */
+export const SWARM_DIR_MESSAGE = 'Failed swarm: inspect from repo root (git diff swarm/<id>) or run /swarm-reset.'
+
+/**
+ * True for a Main Chat shell command that enters `.swarm/` or commits onto a swarm branch or
+ * worktree: after a FAILED / BLOCKED run that would bypass verification on the preserved commits.
+ */
+export function isSwarmBypassCommand(command: string): boolean {
+  if (SWARM_CD.test(command)) return true
+  return SWARM_GIT_COMMIT.test(command) && (SWARM_REF.test(command) || /\bgit\s+-C\s+\S*\.swarm/.test(command))
+}
 
 /** The refusal for one tool a strict Main Chat may not use. */
 function lockdownReason(tool: string, input: Record<string, unknown>): string {
@@ -147,6 +163,22 @@ async function dispatch($: Dollar, action: SwarmUiAction): Promise<SwarmUiState>
 async function isSwarmBusy($: Dollar): Promise<boolean> {
   const state = await read($, ui)
   return live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED'
+}
+
+/** Board statuses of a stopped run that /swarm-reset has not archived yet. */
+const STOPPED_BOARD: ReadonlySet<string> = new Set(['FAILED', 'BLOCKED', 'ABORTED', 'NEEDS_USER'])
+
+/** v0.1.16: a FAILED / BLOCKED / ABORTED / NEEDS_USER run is on screen or its board is still unarchived. */
+async function hasStoppedBoard($: Dollar): Promise<boolean> {
+  const state = await read($, ui)
+  if (state.phase === 'BLOCKED' || state.phase === 'ABORTED' || state.phase === 'NEEDS_USER' || state.phase === 'ORPHAN_RECOVERY') return true
+  try {
+    const text = await $.fs.read(`${await cwdOf($)}/.swarm/board.json`)
+    const board = JSON.parse(text) as { status?: unknown }
+    return STOPPED_BOARD.has(String(board.status))
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -808,6 +840,7 @@ export const register: Register = on => {
     }
     if (mode === 'strict' && !MAIN_CHAT_TOOLS.has(tool)) return { deny: lockdownReason(tool, input) }
     if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
+    if (tool === 'Bash' && isSwarmBypassCommand(String(input.command ?? '')) && (await hasStoppedBoard($))) return { deny: SWARM_DIR_MESSAGE }
     return next(e)
   }).catch(($, e, next) => {
     if (next.called) return next(e)

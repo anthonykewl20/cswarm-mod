@@ -1019,6 +1019,8 @@ export type ReviewNormalization = {
   unknown: string[]
   /** Ids given conflicting verdicts by duplicate rows: forced FAIL (fail-closed). */
   conflicts: string[]
+  /** v0.1.16: rows for outcomes a later wave delivers (any status, DEFERRED / PENDING included): dropped, never judged. */
+  deferred: string[]
   /** Ids found in another id family's table and moved to their own. */
   rerouted: string[]
   /** Field errors outside the three matrices (verdict, fixes, summary, ...). */
@@ -1041,8 +1043,9 @@ const MATRIX_FAMILIES: readonly (readonly ['outcome_matrix' | 'invariant_matrix'
  * do not; an id the anchor does not pin (`knownIds`) is flagged and dropped, so it can never
  * stand in for a missing one. The non-matrix fields still pass `validateReviewPacket` as is.
  */
-export function normalizeReviewPacket(value: unknown, options: { requiredIds: readonly string[]; knownIds: readonly string[] }): ReviewNormalization {
-  const out: ReviewNormalization = { ok: false, missing: [], malformed: [], unknown: [], conflicts: [], rerouted: [], errors: [], rows: [] }
+export function normalizeReviewPacket(value: unknown, options: { requiredIds: readonly string[]; knownIds: readonly string[]; deferredIds?: readonly string[] }): ReviewNormalization {
+  const out: ReviewNormalization = { ok: false, missing: [], malformed: [], unknown: [], conflicts: [], deferred: [], rerouted: [], errors: [], rows: [] }
+  const deferredIds = new Set((options.deferredIds ?? []).filter(id => !options.requiredIds.includes(id)))
   if (!isRecord(value)) {
     out.errors.push(`$: expected a JSON object, got ${describe(value)}`)
     out.missing = [...options.requiredIds]
@@ -1065,6 +1068,7 @@ export function normalizeReviewPacket(value: unknown, options: { requiredIds: re
       const family = MATRIX_FAMILIES.find(([, pattern]) => pattern.test(id))
       if (id === '' || !isRecord(item)) return void flag(out.malformed, at)
       if (family === undefined) return void flag(out.unknown, id)
+      if (deferredIds.has(id)) return void flag(out.deferred, id)
       const status = typeof item.status === 'string' ? item.status.trim().toUpperCase() : ''
       const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : ''
       if (!(MATRIX_STATUSES as readonly string[]).includes(status) || evidence === '') return void flag(out.malformed, id)

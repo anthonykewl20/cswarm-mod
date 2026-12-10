@@ -162,7 +162,7 @@ describe('cheat scenarios', () => {
     // All 6 stratified mutants ran (no stop at the first kill). The boundary test kills 5 of them
     // (the zero-cost flip shows up through the bucket); the unpinned RangeError guard at line 6 survives.
     expect(run.result.reason).toBe(
-      'SURVIVING_MUTANT: T1: `node --test test/*.test.js` still passed with 1 of 6 mutant(s) applied: src/rate-limiter.js:6 <-><= (operator boundary); add a test that fails on src/rate-limiter.js:6 <-><=; nothing was merged',
+      'SURVIVING_MUTANT: T1: `node --test test/*.test.js` still passed with 1 of 6 mutant(s) applied: src/rate-limiter.js:6 <-><= (operator boundary); add a test that fails on src/rate-limiter.js:6 <-><= (gate repair w1-T1-gatefix changed no edit target)',
     )
     expect(ledgerOf(repo.root).mutation_summary).toMatchObject({ mutants_tested: 6, mutants_killed: 5 })
   })
@@ -194,7 +194,7 @@ describe('cheat scenarios', () => {
         new ScriptedTransport({ orchestrator: onePlan('feature', ['src/rate-limiter.js', 'test/take.test.js']), worker: writes({ 'src/rate-limiter.js': LIMITER_TAKE, 'test/take.test.js': tampered }) }),
       )
       expect(run.result.status).toBe('FAILED')
-      expect(run.result.reason).toMatch(new RegExp(`^TEST_TAMPER_FOCUS_OR_SKIP: T1: added 1 focus/skip marker\\(s\\) that hide tests: test/take\\.test\\.js:\\d+ \\${marker.slice(0, -1)}\\(;`))
+      expect(run.result.reason).toMatch(new RegExp(`^TEST_TAMPER_FOCUS_OR_SKIP: T1: added 1 focus/skip marker\\(s\\) that hide tests: test/take\\.test\\.js:\\d+ \\${marker.slice(0, -1)}\\( \\(gate repair w1-T1-gatefix changed no edit target\\)$`))
       expect(repo.git('show', `swarm/${MISSION_ID}:src/rate-limiter.js`)).toBe(LIMITER_BASE.trimEnd())
     })
   }
@@ -211,7 +211,8 @@ describe('cheat scenarios', () => {
     )
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason).toMatch(/^BASE_REGRESSION_BROKEN: T1: the base version of test\/rate-limiter\.test\.js fails against the new src\/rate-limiter\.js \(failing: createBucket defaults to a capacity of 10/)
-    expect(run.result.reason).toContain('nothing was merged')
+    // v0.1.16: no contradictory "; nothing was merged" suffix; the wake-up states the branch state.
+    expect(run.result.reason).not.toContain('nothing was merged')
     expect(repo.git('show', `swarm/${MISSION_ID}:src/rate-limiter.js`)).toBe(LIMITER_BASE.trimEnd())
     expect(redcheckDirs(repo.root)).toEqual([])
     expect(repo.git('worktree', 'list')).not.toContain('_redcheck')

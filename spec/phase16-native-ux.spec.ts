@@ -249,13 +249,13 @@ describe('propose_mission: a short flat plan normalized to OC-/INV-/PR- ids', ()
   })
 
   it('refuses a plan out of bounds with one short line per problem', () => {
-    const bad = flatMissionToPacket({ id: 'Not A Slug', goal: 'x'.repeat(181), files: [], checks: [], verify: ['a', 'b', 'c', 'd', 'e'], guards: ['g', 'g', 'g', 'g'] })
+    const bad = flatMissionToPacket({ id: 'Not A Slug', goal: 'x'.repeat(281), files: [], checks: [], verify: ['a', 'b', 'c', 'd', 'e'], guards: ['g', 'g', 'g', 'g'] })
     expect(bad.ok).toBe(false)
     if (bad.ok) return
     for (const field of ['id', 'goal', 'files', 'checks', 'verify', 'guards']) expect(bad.errors.some(line => line.startsWith(field)), field).toBe(true)
     expect(flatMissionToPacket(flat({ id: 'a'.repeat(37) })).ok).toBe(false)
-    expect(flatMissionToPacket(flat({ checks: ['x'.repeat(181)] })).ok).toBe(false)
-    expect(flatMissionToPacket(flat({ guards: ['x'.repeat(181)] })).ok).toBe(false)
+    expect(flatMissionToPacket(flat({ checks: ['x'.repeat(281)] })).ok).toBe(false)
+    expect(flatMissionToPacket(flat({ guards: ['x'.repeat(281)] })).ok).toBe(false)
   })
 
   it('tells flat input from the legacy { mission } wrapper, which still passes through unchanged', () => {

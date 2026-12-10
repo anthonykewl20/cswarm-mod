@@ -10,7 +10,7 @@
 //   reset --repo <path> [--json]
 //   doctor [--repo <path>] [--json]
 //   gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]
-//   audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters]
+//   audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -52,7 +52,7 @@ export const USAGE = [
   '       supervisor-cli reset --repo <path> [--json]',
   '       supervisor-cli doctor [--repo <path>] [--json]',
   '       supervisor-cli gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]',
-  '       supervisor-cli audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters]',
+  '       supervisor-cli audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]',
 ].join('\n')
 
 function checkNode(): Check {
@@ -309,13 +309,14 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
     }
     if (command === 'audit-workflows') {
       // $0, offline: DEVOPS-01..08 over .github/ and CODEOWNERS (plus actionlint / zizmor when installed).
-      const { rest: valued, on } = takeSwitches(rest, ['--json', '--no-linters'])
+      const { rest: valued, on } = takeSwitches(rest, ['--json', '--no-linters', '--strict'])
       const flags = parseFlags(valued, ['--repo', '--files-json'], ['--repo'])
       const files = flags['--files-json'] === undefined ? undefined : parseJsonFlag(flags['--files-json'], '--files-json', 'USAGE')
       if (files !== undefined && (!Array.isArray(files) || !files.every(item => typeof item === 'string'))) throw new CswarmError('USAGE', '--files-json must be a JSON array of repo paths')
       const root = resolveRepoRoot(flags['--repo'] as string)
-      // A whole-repo audit reports DEVOPS-03/05 on untouched files as warnings; named files count as touched.
-      const report = auditDevopsFiles(root, files as string[] | undefined, { touched: files !== undefined, linters: !on.has('--no-linters') })
+      // A whole-repo audit reports DEVOPS-03/05 on untouched files as warnings; named files count as
+      // touched, and --strict (v0.1.16) makes them blocking for the whole repo too.
+      const report = auditDevopsFiles(root, files as string[] | undefined, { touched: files !== undefined || on.has('--strict'), linters: !on.has('--no-linters') })
       if (on.has('--json')) write({ ok: report.blocking === 0, ...report })
       else process.stdout.write(`${formatAuditDigest(report, 60)}\n`)
       return report.blocking === 0 ? 0 : 1

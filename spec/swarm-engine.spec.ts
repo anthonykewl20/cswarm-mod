@@ -1,6 +1,6 @@
 // Phase 4: circuit breaker, prompts, agent transport and the swarm engine. Every agent here is a
 // scripted fake or a fake Agent SDK `query`; no model and no network is ever reached.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -914,7 +914,9 @@ describe('swarm engine', () => {
     expect(readFileSync(join(repo.root, '.swarm/logs/T1.partial.diff'), 'utf8')).toContain('half done')
     expect(existsSync(join(repo.root, '.swarm/wt/w1-T1'))).toBe(false)
     expect(ofType(events, 'BLOCKED')[0]?.reason).toMatch(/^ABORTED/)
-    expect(existsSync(stagingWorktreePath(repo.root))).toBe(true)
+    // v0.1.16: every exit path releases the staging worktree; the swarm/<id> branch stays.
+    expect(existsSync(stagingWorktreePath(repo.root))).toBe(false)
+    expect(spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/swarm/${MISSION_ID}`], { cwd: repo.root }).status).toBe(0)
   })
 
   it('CLI abort: SIGTERMs the recorded supervisor, writes abort.signal, and the engine winds down to ABORTED', { timeout: SLOW }, async () => {

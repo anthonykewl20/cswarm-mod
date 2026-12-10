@@ -367,7 +367,7 @@ describe('post-worker gate', () => {
     }
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: plan(), worker: stubWorker }))
-    expect(run.result.reason).toBe('UNFINISHED_STUB_MARKER: T1: added lines still hold 1 unfinished marker(s): src/a.ts:2 TODO:; nothing was merged')
+    expect(run.result.reason).toBe('UNFINISHED_STUB_MARKER: T1: added lines still hold 1 unfinished marker(s): src/a.ts:2 TODO: (gate repair w1-T1-gatefix changed no edit target)')
 
     const repo2 = repoWith({ 'src/a.ts': 'export const a = 0\n' })
     const allowed = missionOf(anchorOf(['OC-1'], []), { constraints: ['Placeholders are allowed while the quoting rules are undecided'] })

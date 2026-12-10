@@ -50,6 +50,8 @@ export type ProofLedgerEntry = {
   liveness_verdict?: LivenessVerdict
   /** v0.1.14: repo files a property receipt bound to (its real target exports). */
   target_files?: string[]
+  /** v0.1.16: the `swarm/<id>` commit OID the row was verified at (a merged wave's checkpoint). */
+  commit?: string
 }
 
 export type LivenessVerdict = 'proved' | 'violated' | 'undecided_on_bounded' | 'none'
@@ -61,8 +63,21 @@ export const PROOF_GATES: readonly ProofGate[] = ['vacuous_test', 'red_on_base',
 /** `excused_files` (v0.1.14): the exact repo paths a waiver excuses from the coverage gate. */
 export type ProofWaiver = { scope_id: string; gate: ProofGate; reason: string; excused_files?: string[] }
 
-/** A passing worker verify (v0.1.14): the changed non-test files it covered, at what tier. */
-export type TaskCheck = { task_id: string; assurance_level: 'exhaustive' | 'bounded' | 'sampled'; files: string[]; red_on_base: boolean; mutants_killed: number }
+/**
+ * A passing worker verify (v0.1.14): the changed non-test files it covered, at what tier.
+ * v0.1.16: a devops/config-only task (.github/**, Dockerfile*, dependabot.yml, CODEOWNERS) is
+ * `static_audit`: its proof is the $0 workflow audit (`workflow_audit: 'pass'`, `findings`), not a waiver.
+ */
+export type TaskCheck = {
+  task_id: string
+  assurance_level: 'exhaustive' | 'bounded' | 'sampled' | 'static_audit'
+  files: string[]
+  red_on_base: boolean
+  mutants_killed: number
+  workflow_audit?: 'pass'
+  findings?: number
+}
+export const TASK_CHECK_LEVELS: readonly TaskCheck['assurance_level'][] = ['exhaustive', 'bounded', 'sampled', 'static_audit']
 export const TASK_CHECKS_MAX = 200
 export const EXCUSED_FILES_MAX = 50
 
@@ -161,6 +176,7 @@ export function proofLedgerErrors(value: unknown): string[] {
       if (entry.assurance_level !== undefined && !ASSURANCE_LEVELS.includes(entry.assurance_level as AssuranceLevel)) errors.push(`${at}.assurance_level: one of ${ASSURANCE_LEVELS.join(', ')}`)
       if (entry.liveness_verdict !== undefined && !LIVENESS_VERDICTS.includes(entry.liveness_verdict as LivenessVerdict)) errors.push(`${at}.liveness_verdict: one of ${LIVENESS_VERDICTS.join(', ')}`)
       if (entry.target_files !== undefined && !fileList(entry.target_files, EXCUSED_FILES_MAX)) errors.push(`${at}.target_files: at most ${EXCUSED_FILES_MAX} repo paths`)
+      if (entry.commit !== undefined && (typeof entry.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(entry.commit))) errors.push(`${at}.commit: a commit OID`)
     })
   const summary = value.mutation_summary
   if (!isObject(summary) || !['tasks_checked', 'mutants_tested', 'mutants_killed', 'red_on_base_verified'].every(key => isInt(summary[key]))) errors.push('mutation_summary: four integers >= 0')
@@ -183,10 +199,13 @@ export function proofLedgerErrors(value: unknown): string[] {
           !isObject(item) ||
           typeof item.task_id !== 'string' ||
           !SCOPE_ID.test(item.task_id) ||
-          !['exhaustive', 'bounded', 'sampled'].includes(item.assurance_level as string) ||
+          !(TASK_CHECK_LEVELS as readonly string[]).includes(item.assurance_level as string) ||
           !fileList(item.files, EXCUSED_FILES_MAX) ||
           typeof item.red_on_base !== 'boolean' ||
-          !isInt(item.mutants_killed)
+          !isInt(item.mutants_killed) ||
+          (item.workflow_audit !== undefined && item.workflow_audit !== 'pass') ||
+          (item.findings !== undefined && !isInt(item.findings)) ||
+          ((item.assurance_level === 'static_audit') !== (item.workflow_audit === 'pass'))
         ) {
           errors.push(`task_checks[${index}]: { task_id, assurance_level, files, red_on_base, mutants_killed }`)
         }
@@ -388,6 +407,22 @@ export function addWaiver(ledger: ProofLedger, waiver: ProofWaiver): void {
   const files = waiver.excused_files === undefined ? undefined : [...new Set(waiver.excused_files)].sort().slice(0, EXCUSED_FILES_MAX)
   ledger.waivers.push({ scope_id: waiver.scope_id, gate: waiver.gate, reason: waiver.reason, ...(files === undefined || files.length === 0 ? {} : { excused_files: files }) })
   ledger.waivers.sort((a, b) => (a.scope_id < b.scope_id ? -1 : a.scope_id > b.scope_id ? 1 : 0))
+}
+
+/**
+ * v0.1.16: a merged wave's checkpoint. Every VERIFIED PR-* row is stamped with the wave's
+ * `swarm/<id>` commit OID (a later wave refreshes it), so the ledger on disk says which commit each
+ * proof held at even when a later wave fails. Returns how many rows were stamped.
+ */
+export function stampVerifiedCommit(ledger: ProofLedger, commit: string): number {
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) return 0
+  let stamped = 0
+  for (const entry of ledger.entries) {
+    if (entry.status !== 'VERIFIED') continue
+    entry.commit = commit
+    stamped += 1
+  }
+  return stamped
 }
 
 /** Records (or replaces) a task's passing verify and the files it covered. */

@@ -421,6 +421,12 @@ export type ReviewWaveScope = {
   review_cycle: number
   tasks: readonly Pick<TaskPacket, 'task_id' | 'title' | 'edit_targets' | 'satisfies_outcomes' | 'produces_proofs' | 'task_mode' | 'test_seam'>[]
   required_ids: readonly string[]
+  /**
+   * v0.1.16 wave-scoped review: the OC-* ids delivered through this wave (waves 1..N) and the
+   * OC-* ids later waves deliver. Deferred ids are not judged until their wave; absent: none.
+   */
+  active_wave_outcomes?: readonly string[]
+  deferred_future_outcomes?: readonly string[]
 }
 
 export type ReviewerPromptInput = {
@@ -541,6 +547,8 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
     wave: input.wave.wave_number,
     review_cycle: input.wave.review_cycle,
     required_ids: input.wave.required_ids,
+    ...(input.wave.active_wave_outcomes === undefined ? {} : { active_wave_outcomes: input.wave.active_wave_outcomes }),
+    ...(input.wave.deferred_future_outcomes === undefined ? {} : { deferred_future_outcomes: input.wave.deferred_future_outcomes }),
     tasks: input.wave.tasks.map(task => ({
       task_id: task.task_id,
       title: task.title,
@@ -558,8 +566,10 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
     bounded.truncatedFiles.length === 0
       ? ''
       : `\nDIFF_TRUNCATED: prior-wave changes to these files did not fit inline; read them with read_staging_slice: ${bounded.truncatedFiles.join(', ')}`
+  const deferred = input.wave.deferred_future_outcomes ?? []
   const dynamic = [
     `WAVE_SCOPE: ${scope}`,
+    ...(deferred.length === 0 ? [] : [`DEFERRED_OUTCOMES: ${deferred.join(', ')} are delivered by later waves and are not judged in this wave; give them no row (a DEFERRED or PENDING row is ignored). Judge every required id.`]),
     `PROOF_LOGS:\n${proofs === '' ? '(no automated proof is due in this wave)' : proofs}`,
     ...(input.workflow_audit === undefined || input.workflow_audit === '' ? [] : [`${input.workflow_audit}\n(the supervisor fails the wave on BLOCK lines itself; weigh warn lines on the standards axis)`]),
     `CURRENT_WAVE_DIFF (git diff ${input.wave_base_head}...${input.staging_branch}):\n${bounded.current === '' ? '(empty)\n' : bounded.current}`,
@@ -622,4 +632,50 @@ export function buildReviewRepairPrompt(prompt: BuiltPrompt, facts: ReviewRepair
     body = next
   }
   return { ...prompt, userMessage: `${prompt.userMessage}\n${head.join('\n')}\n${body}</SCHEMA_REPAIR>\n` }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.1.16 bounded in-worktree gate repair (`<workerId>-gatefix`)
+
+/** At most one gate-repair pass per task, of at most this many turns. */
+export const GATE_REPAIR_MAX_PASSES = 1
+export const GATE_REPAIR_MAX_TURNS = 4
+/** The `<GATE_REPAIR>` block's byte cap: the failure and the checks are cut to fit, never the instruction. */
+export const GATE_REPAIR_MAX_BYTES = 2_400
+
+/** What a gate-repair pass is handed: the exact structured gate failure and the task's checks. */
+export type GateRepairFacts = {
+  task_id: string
+  /** `SURVIVING_MUTANT`, `BASE_REGRESSION_BROKEN`, `WORKFLOW_AUDIT_FAILED`, ... */
+  code: string
+  /** The gate's full one-line reason (mutant `file:line operator` pairs, broken base tests, DEVOPS lines). */
+  failure: string
+  verify_cmd: string
+  /** The task's OC-* assertions and the mission's acceptance checks. */
+  checks: readonly string[]
+}
+
+/**
+ * The worker's one gate-repair turn (v0.1.16): the same system prompt and user message (so the
+ * cached prefix is reused), then a `<GATE_REPAIR>` block with the exact gate failure and the
+ * task's checks. The worktree already holds the worker's edits; it fixes code and tests in place
+ * and re-runs run_verify, and the full post-turn gate pipeline runs again.
+ */
+export function buildGateRepairPrompt(prompt: BuiltPrompt, facts: GateRepairFacts): BuiltPrompt {
+  // The failure is quoted exactly (a mutant label like `<-><=` keeps its operators); only a forged
+  // GATE_REPAIR tag and control characters are neutralized.
+  const clean = (text: string) => text.replace(/<\/?\s*GATE_REPAIR/gi, '[gate-repair').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim()
+  const head = [
+    '<GATE_REPAIR>',
+    `Your edits for ${clean(facts.task_id)} passed \`${clean(facts.verify_cmd)}\` but a mechanical gate rejected them (${clean(facts.code)}). Your edits are still in this worktree: read them, fix the code and tests so the gate passes, keep every check below true, then call run_verify on the final bytes and report DONE.`,
+    'Do not weaken, skip or focus tests, and do not edit outside your edit targets. The full gate pipeline runs again; a second failure fails the task.',
+  ]
+  const lines = [`failure: ${clean(facts.failure)}`, ...facts.checks.map(check => `check: ${clean(check)}`)]
+  let body = ''
+  for (const line of lines) {
+    const next = `${body}${line.length > 700 ? `${line.slice(0, 699)}…` : line}\n`
+    if (Buffer.byteLength(`${head.join('\n')}\n${next}</GATE_REPAIR>\n`, 'utf8') > GATE_REPAIR_MAX_BYTES) break
+    body = next
+  }
+  return { ...prompt, userMessage: `${prompt.userMessage}\n${head.join('\n')}\n${body}</GATE_REPAIR>\n` }
 }

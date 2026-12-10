@@ -215,6 +215,17 @@ export function devopsAuditKind(path: string): 'workflow' | 'action' | 'dependab
   return undefined
 }
 
+/**
+ * v0.1.16: a devops/config path (anything under `.github/`, a `Dockerfile*`, `dependabot.yml`,
+ * `CODEOWNERS`). A task whose edit targets are all such paths is proven by the $0 static audit,
+ * not by a test runner, so it records `static_audit` instead of wiring waivers.
+ */
+export function isDevopsConfigPath(path: string): boolean {
+  const p = path.replace(/\\/g, '/').replace(/^\.\//, '')
+  const base = p.split('/').pop() ?? ''
+  return p.startsWith('.github/') || /^Dockerfile(?:[.-][\w.-]+)?$/.test(base) || /^dependabot\.ya?ml$/.test(base) || base === 'CODEOWNERS'
+}
+
 /** Every auditable file under .github/ (and CODEOWNERS), repo-relative, sorted. */
 export function listDevopsFiles(repoRoot: string): string[] {
   const out: string[] = []
