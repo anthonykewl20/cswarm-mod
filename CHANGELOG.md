@@ -31,6 +31,8 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`). `budg
   - `scout_repo` keeps READY.
   - Only the active tab is highlighted, and task titles are cut at one fixed column.
   - An inline box says `+N more lines`.
+- **Anchor tallies:** DONE, BLOCKED and NEEDS_USER carry the engine's exact `anchor_progress`, and the board records it at every merge and stop. The footer reads `INV y/y` on a real DONE even when INV rows were rerouted or repaired, when a PROGRESS event was missed, and when a fresh session hydrates the board from disk.
+- **Tab 2 ledger:** every agent row outranks the tier bars, so DONE never hides `scout-1` behind `+N more`. The Agent column is 15 wide, so `rev-w1-repair` shows in full.
 
 ## [0.1.15] - 2026-12-10
 

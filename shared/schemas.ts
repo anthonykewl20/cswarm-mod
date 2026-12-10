@@ -1585,6 +1585,11 @@ export type BoardState = {
   review_cycles: number
   escalation?: BoardEscalation
   wave_proof_gates?: WaveProofGate[]
+  /**
+   * v0.1.16: the engine's OC / INV / PR tallies, written at every wave merge and when the run
+   * stops, so a fresh session hydrating a finished board shows `INV 2/2`, not `INV 0/2`.
+   */
+  anchor_progress?: AnchorProgress
 }
 
 export const BOARD_STATUSES: readonly BoardStatus[] = [
@@ -1664,7 +1669,7 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
       'decisions',
       'review_cycles',
     ],
-    ['supervisor_pid', 'escalation', 'wave_proof_gates'],
+    ['supervisor_pid', 'escalation', 'wave_proof_gates', 'anchor_progress'],
   )
   if (board === undefined) return result(value, errors)
 
@@ -1783,6 +1788,7 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
     readString(decision.decision, `${decisionPath}.decision`, errors, { nonEmpty: true })
   })
   checkWaveProofGates(board.wave_proof_gates, '$.wave_proof_gates', errors, board.outcome_anchor, totalWaves)
+  if (board.anchor_progress !== undefined) checkAnchorProgress(board.anchor_progress, '$.anchor_progress', errors)
   if (board.escalation !== undefined) {
     const escalation = readObject(board.escalation, '$.escalation', errors, ['at', 'reason'], ['question'])
     if (escalation !== undefined) {
@@ -2576,8 +2582,10 @@ export type SwarmEvent =
       proof_summary?: ProofSummaryFacts
       /** v0.1.16: the staging branch's git state when the run stopped. */
       staging?: StagingFacts
+      /** v0.1.16: the engine's OC / INV / PR tallies when the run stopped (exact, not inferred). */
+      anchor_progress?: AnchorProgress
     })
-  | (EventBase & { type: 'NEEDS_USER'; question: string; proof_summary?: ProofSummaryFacts; staging?: StagingFacts })
+  | (EventBase & { type: 'NEEDS_USER'; question: string; proof_summary?: ProofSummaryFacts; staging?: StagingFacts; anchor_progress?: AnchorProgress })
   | (EventBase & {
       type: 'DONE'
       staging_branch: string
@@ -2587,6 +2595,7 @@ export type SwarmEvent =
       outcomes_total: number
       proof_summary?: ProofSummaryFacts
       staging?: StagingFacts
+      anchor_progress?: AnchorProgress
     })
 
 /**
@@ -3216,9 +3225,9 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
       ],
       ['task_id', 'max_turns', 'delta', 'model_usage', 'current_action', 'current_file'],
     ],
-    BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path', 'proof_summary', 'staging']],
-    NEEDS_USER: [['question'], ['proof_summary', 'staging']],
-    DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], ['proof_summary', 'staging']],
+    BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path', 'proof_summary', 'staging', 'anchor_progress']],
+    NEEDS_USER: [['question'], ['proof_summary', 'staging', 'anchor_progress']],
+    DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], ['proof_summary', 'staging', 'anchor_progress']],
   }
   const [required, optional] = shapes[type]
   const event = readObject(value, '$', errors, [...base, ...required], optional)
@@ -3227,6 +3236,7 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
   readString(event.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug', maxLength: 64 })
   readString(event.task_id, '$.task_id', errors, { pattern: TOKEN_ID, patternName: 'task id' })
   if (event.staging !== undefined) checkStagingFacts(event.staging, '$.staging', errors)
+  if (type !== 'PROGRESS' && event.anchor_progress !== undefined) checkAnchorProgress(event.anchor_progress, '$.anchor_progress', errors)
 
   switch (type) {
     case 'PROGRESS':

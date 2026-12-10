@@ -480,6 +480,7 @@ export class SwarmEngine {
           }
           draft.agent_ledger = finalizeActiveLedger(draft.agent_ledger, stop.kind === 'ABORTED' ? 'ABORTED' : 'FAILED', at)
           draft.escalation = { at, reason: stop.reason }
+          draft.anchor_progress = this.anchorProgress(draft)
         },
         { allowFromAborting: true },
       )
@@ -514,6 +515,7 @@ export class SwarmEngine {
       board_status: board?.status ?? status,
       ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }),
       ...(staging === undefined ? {} : { staging }),
+      ...(board === undefined ? {} : { anchor_progress: board.anchor_progress ?? this.anchorProgress(board) }),
       ...(stop.taskId === undefined ? {} : { task_id: stop.taskId }),
       ...(stop.logPath === undefined ? {} : { log_path: stop.logPath }),
       ...(diffPath === undefined ? {} : { partial_diff_path: diffPath }),
@@ -1075,10 +1077,11 @@ export class SwarmEngine {
       item.phase = 'MERGED'
       item.merged_commit = merged
       draft.status = wave < draft.total_waves ? 'WAVE_ROLLOVER' : draft.status
+      draft.anchor_progress = this.anchorProgress(draft)
     })
     await this.telemetrySafe(recorder => recorder.flushWave(wave))
     this.emitWave(wave, 'MERGED', `wave ${wave} merged at ${merged.slice(0, 12)}`, {
-      anchor_progress: this.anchorProgress(board),
+      anchor_progress: board.anchor_progress ?? this.anchorProgress(board),
       deterministic_steps: board.deterministic_zero_token_steps,
     })
   }
@@ -2396,13 +2399,14 @@ export class SwarmEngine {
       await this.transact(draft => {
         draft.status = 'NEEDS_USER'
         draft.escalation = { at: this.now().toISOString(), reason: 'MANUAL_CHECKS', question }
+        draft.anchor_progress = this.anchorProgress(draft)
       })
       this.writeReport()
       // The wake-up's Proofs line (and NOTHING WAS VERIFIED for a "no verification" brief) rides
       // on this NEEDS_USER exactly as on DONE: manual checks are the usual end of an opted-out run.
       const proofSummary = this.proofSummary()
       const staging = this.stagingFacts(board)
-      this.emit({ type: 'NEEDS_USER', question, ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }), ...(staging === undefined ? {} : { staging }) })
+      this.emit({ type: 'NEEDS_USER', question, ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }), ...(staging === undefined ? {} : { staging }), anchor_progress: this.anchorProgress(board) })
       return
     }
     const mergeCmd = board.mission.merge_cmd
@@ -2419,6 +2423,7 @@ export class SwarmEngine {
     }
     const done = await this.transact(draft => {
       draft.status = 'DONE'
+      draft.anchor_progress = this.anchorProgress(draft)
     })
     this.saveLedger()
     this.writeReport()
@@ -2449,6 +2454,7 @@ export class SwarmEngine {
       outcomes_total: Math.max(1, anchor.must_be_true.length),
       ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }),
       ...(staging === undefined ? {} : { staging }),
+      ...(done.anchor_progress === undefined ? {} : { anchor_progress: done.anchor_progress }),
     })
   }
 }

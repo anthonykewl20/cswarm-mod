@@ -662,6 +662,12 @@ function withProofLedger(state: SwarmUiState, summary: ProofSummaryFacts | undef
   return done === pr.done && total === pr.total ? state : { ...state, anchorProgress: { ...state.anchorProgress, pr: { done, total } } }
 }
 
+/** A terminal event's exact OC / INV / PR tallies (v0.1.16), then the proof ledger's PR floor. */
+function withTerminalTallies(state: SwarmUiState, event: { anchor_progress?: AnchorProgress; proof_summary?: ProofSummaryFacts }): SwarmUiState {
+  const tallied = event.anchor_progress === undefined ? state : { ...state, anchorProgress: event.anchor_progress }
+  return withProofLedger(tallied, event.proof_summary)
+}
+
 function applyEvent(state: SwarmUiState, event: SwarmEvent): SwarmUiState {
   // No run produces events before its mission is approved, and another mission's are not ours.
   if (state.phase === 'MISSION_PROPOSED') return state
@@ -695,16 +701,16 @@ function applyEvent(state: SwarmUiState, event: SwarmEvent): SwarmUiState {
         partialDiffPath: event.partial_diff_path ?? null,
         boardStatus: event.board_status ?? null,
       }
-      const synced = withProofLedger(base, event.proof_summary)
+      const synced = withTerminalTallies(base, event)
       return settled ? { ...synced, blocker } : { ...synced, phase: 'BLOCKED', attention: event.reason, blocker, confirmingAbort: false, abortArmedAtMs: null, activeAgents: [] }
     }
     case 'NEEDS_USER': {
-      const synced = withProofLedger(base, event.proof_summary)
+      const synced = withTerminalTallies(base, event)
       return settled ? synced : { ...synced, phase: 'NEEDS_USER', attention: event.question }
     }
     case 'DONE': {
       if (state.phase === 'ABORTING' || state.phase === 'ABORTED') return base
-      const synced = withProofLedger(base, event.proof_summary)
+      const synced = withTerminalTallies(base, event)
       return {
         ...synced,
         phase: 'DONE',
@@ -915,7 +921,8 @@ export function hydrateFromBoard(state: SwarmUiState, board: BoardState): SwarmU
     overallProgress: computeOverall(tasksByWave),
     agentLedger,
     deterministicSteps: Math.max(state.deterministicSteps, board.deterministic_zero_token_steps),
-    anchorProgress: {
+    // The board's own tallies (v0.1.16) when it has them: a fresh session reads `INV 2/2`, not 0/2.
+    anchorProgress: board.anchor_progress ?? {
       oc: { done: state.anchorProgress.oc.done, total: anchor.must_be_true.length },
       inv: { done: state.anchorProgress.inv.done, total: anchor.must_not_break.length },
       pr: { done: state.anchorProgress.pr.done, total: anchor.proof_contract.length },
@@ -1741,6 +1748,9 @@ export function paneAsciiFrame(state: SwarmUiState, rows = PANE_INNER_ROWS): str
  * Tab 2: the run summary, two-line per-agent cards, and tier subtotals; every line <= 64 cols.
  * With `maxLines`, windowed: totals, live agents and the most recent rows first, detail lines last.
  */
+/** Tab 2's Agent column: wide enough for `rev-w1-repair` and `w1-fix-w1-c1-1` (row stays <= 59 cols). */
+export const AGENT_COLUMN = 15
+
 export function paneTokenLines(state: SwarmUiState, maxLines = Number.POSITIVE_INFINITY): PaneLine[] {
   const summary = computeRunTokenSummary(state.agentLedger, state.deterministicSteps)
   const pct = (ratio: number) => formatPercent(ratio * 100)
@@ -1768,14 +1778,16 @@ export function paneTokenLines(state: SwarmUiState, maxLines = Number.POSITIVE_I
     ranks.push([0, 'head'])
   } else {
     const row = (agent: string, tier: string, turns: string, peak: string, total: string, warm: string) =>
-      `${clip(agent, 12).padEnd(12)} ${clip(tier, 7).padEnd(7)} ${clip(turns, 5).padStart(5)} ${clip(peak, 13).padStart(13)} ${clip(total, 8).padStart(8)} ${clip(warm, 6).padStart(6)}`
+      `${clip(agent, AGENT_COLUMN).padEnd(AGENT_COLUMN)} ${clip(tier, 7).padEnd(7)} ${clip(turns, 5).padStart(5)} ${clip(peak, 13).padStart(13)} ${clip(total, 8).padStart(8)} ${clip(warm, 6).padStart(6)}`
     lines.push({ key: 'agents-head', text: row('Agent', 'Tier', 'Trn', 'Peak/Cap', 'Total', 'Warm'), dim: true })
     ranks.push([1, 'head'])
     const count = state.agentLedger.length
     state.agentLedger.forEach((entry, index) => {
       // Live agents, then the newest rows; every detail line after every row.
       const recency = (count - index) / 10_000
-      ranks.push([entry.lifecycle_status === 'ACTIVE' ? 1.5 + recency : 2 + recency, 'agent'], [6 + recency, 'detail'])
+      // v0.1.16: every agent row outranks the tier bars (the wake-up repeats the tiers), so Tab 2
+      // folds tier bars and detail lines first, and agents only when they alone overflow the body.
+      ranks.push([entry.lifecycle_status === 'ACTIVE' ? 1.05 + recency : 1.1 + recency, 'agent'], [6 + recency, 'detail'])
       const warm = warmReuseRatioOf({ freshInput: entry.fresh_input_tokens, cacheRead: entry.cache_read_input_tokens })
       const id = displayAgentId(entry.agent_run_id, state.agentLedger)
       lines.push({
@@ -1792,7 +1804,7 @@ export function paneTokenLines(state: SwarmUiState, maxLines = Number.POSITIVE_I
     })
   }
   lines.push({ key: 'tiers', text: 'Tiers', bold: true })
-  ranks.push([1.2, 'head'])
+  ranks.push([1.6, 'head'])
   const tiers: [string, TierSubtotal][] = [
     ['Opus', summary.byTier.opus],
     ['Sonnet', summary.byTier.sonnet],
@@ -1804,7 +1816,7 @@ export function paneTokenLines(state: SwarmUiState, maxLines = Number.POSITIVE_I
       text: fitLine(`${name.padEnd(7)}${unicodeBar(tier.sharePercent / 100, 20)} ${formatPercent(tier.sharePercent).padStart(6)} · ${tier.agents} agent${tier.agents === 1 ? '' : 's'} · ${formatTokensK(tier.total)}`),
       ...(tier.agents === 0 ? { dim: true } : { tone: 'claude' as const }),
     })
-    ranks.push([tier.agents === 0 ? 5 : 1.3, 'tier'])
+    ranks.push([tier.agents === 0 ? 5 : 1.6, 'tier'])
   }
   const sources = { RECONCILED_MODEL_USAGE: 0, LIVE_STREAM_ESTIMATE: 0, PARTIAL_ON_ABORT: 0 }
   for (const entry of state.agentLedger) sources[entry.accounting_source] += 1

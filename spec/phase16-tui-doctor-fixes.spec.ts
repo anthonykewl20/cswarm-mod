@@ -22,6 +22,7 @@ import {
   formatStagingLine,
   formatTokenLedgerReport,
   formatWakePrompt,
+  hydrateFromBoard,
   initialUiState,
   paneAsciiFrame,
   paneFrameLines,
@@ -581,5 +582,67 @@ describe('FEAT-09/11/43 fixed 72x22 pane', () => {
     expect(ascii).toHaveLength(6)
     expect(ascii[4]).toMatch(/^\+\d+ more lines/)
     expect(ascii[5]).toBe('[ Hide (Esc) ]')
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// 5. Pre-flight (v0.1.16): the INV counter on DONE and on disk, and every agent in Tab 2
+
+describe('pre-flight: INV y/y on DONE (rerouted, repaired, hydrated) and an unhidden Tab 2', () => {
+  const anchor = anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q done src/t1.ts' }])
+  const cands = [cand('T1', { produces_proofs: ['PR-1'] })]
+  const misrouted = (req: Parameters<typeof reviewPacket>[0], drop: string[] = []): Record<string, unknown> => {
+    const ids = requiredIdsOf(req).filter(id => !drop.includes(id))
+    const entry = (id: string) => ({ id, status: 'PASS', evidence: `${id} checked in the diff` })
+    return { ...reviewPacket(req, 'PASS'), outcome_matrix: ids.filter(id => !id.startsWith('PR-')).map(entry), invariant_matrix: [], proof_matrix: ids.filter(id => id.startsWith('PR-')).map(entry) }
+  }
+  /** The Mod's state after /approve: totals from the proposal, then every supervisor event. */
+  const proposed = () => ({ ...reduceUiState(initialUiState(true), { type: 'MISSION_PROPOSED', missionId: 'csv-export', anchorHash: anchor.anchor_hash, missionHash: 'b'.repeat(64), baseCommit: 'c'.repeat(40), proposedTurn: 1, anchorTotals: { oc: 1, inv: 1, pr: 1 } }), phase: 'STARTING' as const, pendingApproval: null })
+  const footer = (state: SwarmUiState) => paneAsciiFrame(state)[18]
+
+  for (const [name, reviewer] of [
+    ['rerouted INV-1 (no repair)', (req: Parameters<typeof reviewPacket>[0]) => ({ packet: misrouted(req) })],
+    ['INV-1 supplied by the schema repair', (req: Parameters<typeof reviewPacket>[0], nth: number) => (nth === 1 ? { packet: misrouted(req, ['INV-1']) } : { packet: { invariant_matrix: [{ id: 'INV-1', status: 'PASS', evidence: 'json export untouched' }] } })],
+  ] as const) {
+    it(`DONE carries the exact anchor progress and the board keeps it: ${name}`, { timeout: SLOW }, async () => {
+      const repo = repoWith()
+      const run = await runMission(repo, missionOf(anchor), new ScriptedTransport({ orchestrator: req => planVia(req, cands), reviewer }))
+      expect(run.result.status, run.result.reason).toBe('DONE')
+      const done = ofType(run.events, 'DONE')[0]
+      expect(done?.anchor_progress).toEqual({ oc: { done: 1, total: 1 }, inv: { done: 1, total: 1 }, pr: { done: 1, total: 1 } })
+      expect(validateSwarmEvent({ ...done }).ok).toBe(true)
+      expect(run.board.anchor_progress).toEqual(done?.anchor_progress)
+      // Every event, in order: the footer reads INV 1/1.
+      let live: SwarmUiState = proposed()
+      for (const event of run.events) live = reduceUiState(live, { type: 'SWARM_EVENT', event })
+      expect(footer(live)).toBe('OC 1/1 · INV 1/1 · PR 1/1 · review ✓ (1 cyc)')
+      // A pump that coalesced away every PROGRESS event still lands on INV 1/1 from DONE alone.
+      const onlyDone = reduceUiState({ ...proposed(), phase: 'RUNNING' }, { type: 'SWARM_EVENT', event: done as SwarmEvent })
+      expect(onlyDone.anchorProgress.inv).toEqual({ done: 1, total: 1 })
+      // A fresh session (/swarm-status while IDLE) hydrates the finished board from disk.
+      const hydrated = hydrateFromBoard(initialUiState(true), run.board)
+      expect(hydrated.anchorProgress).toEqual({ oc: { done: 1, total: 1 }, inv: { done: 1, total: 1 }, pr: { done: 1, total: 1 } })
+    })
+  }
+
+  it('Tab 2 on DONE keeps every agent row, the full rev-w1-repair id, and folds tier bars before agents', () => {
+    const ledger = [
+      ledgerRow('scout-1', 'scout', 'scout', 9_000),
+      ledgerRow('orch-w1', 'orchestrator', 'opus_orchestrator', 12_000),
+      ledgerRow('w1-T-01', 'worker', 'sonnet', 30_000),
+      ledgerRow('reviewer-w1', 'reviewer', 'opus_reviewer', 40_000),
+      ledgerRow('reviewer-w1-repair', 'reviewer', 'opus_reviewer', 8_000),
+      ledgerRow('w1-fix-w1-c1-1', 'fix_worker', 'sonnet', 9_000),
+      ledgerRow('reviewer-w1-c2', 'reviewer', 'opus_reviewer', 30_000),
+    ]
+    const ascii = paneAsciiFrame({ ...frames().done, agentLedger: ledger, activeTab: 'TOKENS' })
+    expect(ascii).toHaveLength(20)
+    for (const id of ['scout-1', 'orch-w1', 'w1-T-01', 'rev-w1', 'rev-w1-repair', 'w1-fix-w1-c1-1', 'rev-w1-c2']) expect(ascii.some(line => line.startsWith(`${id} `)), id).toBe(true)
+    expect(ascii.join('\n')).not.toMatch(/…/)
+    expect(ascii.find(line => line.startsWith('+'))).not.toMatch(/agent/)
+    // The Agent column is one width: Tier starts at the same column on every row.
+    const tierCols = new Set(ascii.filter(line => /^(?:Agent|scout-|orch-|w1-|rev-)/.test(line)).map(line => line.search(/ (?:Tier|Haiku|Opus|Sonnet|Scout) /)))
+    expect(tierCols.size).toBe(1)
+    for (const line of ascii) expect(line.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
   })
 })
