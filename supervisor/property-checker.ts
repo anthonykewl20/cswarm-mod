@@ -19,7 +19,10 @@
 //    counts as false. The first safety failure stops BFS: its trace is a shortest one.
 // 4. Non-vacuity: < 2 states (VACUOUS_STATE_SPACE), an action with 0 valid transitions
 //    (VACUOUS_DEAD_TRANSITION), or one with 0 refused calls unless `allowTotalPrecondition`
-//    (VACUOUS_UNEXERCISED_GUARD) fails the run.
+//    (VACUOUS_UNEXERCISED_GUARD) fails the run. v0.1.16: an invariant, postcondition or seam
+//    handoff that returns true without reading its arguments, or a model with no real check at all,
+//    is VACUOUS_CONSTANT_CHECK; with `coveredFiles` (the verify ledger), zero real calls into a
+//    covered file is SHADOW_MODEL_NO_TARGET_CALL.
 // 5. Liveness (`liveness: { name: { isGoal, fairness?, required? } }`): on a complete graph, every
 //    reachable state must be able to reach a goal (weak, default); 'strict' also rejects any
 //    reachable cycle of non-goal states. Violations are LIVENESS_DEAD_END_OR_TRAP_SCC with a shortest
@@ -67,6 +70,7 @@ export const PROPERTY_FAILURE_CODES = [
   'VACUOUS_STATE_SPACE',
   'VACUOUS_DEAD_TRANSITION',
   'VACUOUS_UNEXERCISED_GUARD',
+  'VACUOUS_CONSTANT_CHECK',
   'LIVENESS_DEAD_END_OR_TRAP_SCC',
   'BOUNDED_CANNOT_DECIDE_LIVENESS',
   'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS',
@@ -152,10 +156,10 @@ export type PropertyCheckOptions = {
   requireLiveness?: boolean
   /** v0.1.16 verify ledger: the model's named export (`verify/models/<block>.model.mjs#<export>`); default: `default`, then `model`. */
   exportName?: string
-  /** v0.1.16 verify ledger: a fresh module instance of the model and its targets (a planted mutant is re-read, never cached). */
-  importNonce?: string
   /** v0.1.16 block models: refuse a model that leaves one of the six questions unanswered (sixQuestionGaps). */
   requireSixQuestions?: boolean
+  /** v0.1.16 verify ledger: the row's covered files; a model that never calls an export of one is SHADOW_MODEL_NO_TARGET_CALL. */
+  coveredFiles?: readonly string[]
 }
 
 export type PropertyReceipt = {
@@ -462,6 +466,47 @@ function validateShape(m: PropertyModel): void {
   if (m.isRefusal !== undefined && !isFn(m.isRefusal)) throw new CheckFailure('MODEL_INVALID', 'isRefusal must be a function')
 }
 
+/**
+ * v0.1.16 anti-tautology: true when `fn` returns true without reading any of its `arity`
+ * arguments. Each argument is a tripwire Proxy whose every trap records the touch and throws, so a
+ * real check (`s => s.used <= s.limit`) touches one, and `() => true` or `(s) => 1 === 1` does not.
+ */
+export function isConstantTrueCheck(fn: unknown, arity: number): boolean {
+  if (!isFn(fn)) return false
+  let touched = false
+  const trip = (): never => {
+    touched = true
+    throw new Error('cswarm tripwire')
+  }
+  const traps = ['get', 'has', 'ownKeys', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'setPrototypeOf', 'set', 'defineProperty', 'deleteProperty', 'isExtensible', 'preventExtensions'] as const
+  const handler = Object.fromEntries(traps.map(trap => [trap, trip])) as ProxyHandler<object>
+  let value: unknown
+  try {
+    value = fn(...Array.from({ length: arity }, () => new Proxy({}, handler)))
+  } catch {
+    return false
+  }
+  return !touched && value === true
+}
+
+/** The model's constant checks by name (`invariant x`, `postcondition of y`, `seam handoffInvariant`), and whether any real check is left. */
+function constantChecks(m: PropertyModel): { constant: string[]; real: number } {
+  const constant: string[] = []
+  let real = 0
+  const judge = (name: string, fn: unknown, arity: number): void => {
+    if (isConstantTrueCheck(fn, arity)) constant.push(name)
+    else real += 1
+  }
+  for (const name of Object.keys(m.invariants).sort()) judge(`invariant ${name}`, m.invariants[name], 1)
+  for (const name of Object.keys(m.actions).sort()) {
+    const post = (m.actions[name] as ModelAction).postcondition
+    if (post !== undefined) judge(`postcondition of ${name}`, post, 4)
+  }
+  if (m.seam !== undefined) judge('seam handoffInvariant', m.seam.handoffInvariant, 5)
+  for (const spec of Object.values(m.liveness ?? {})) if (!isConstantTrueCheck(spec.isGoal, 1)) real += 1
+  return { constant, real }
+}
+
 function positiveInt(value: number | undefined, fallback: number, name: string, min: number): number {
   if (value === undefined) return fallback
   if (!Number.isInteger(value) || value < min) throw new CswarmError('USAGE', `${name} must be an integer >= ${min}`)
@@ -518,10 +563,9 @@ async function explore(
   requireLiveness: boolean,
   result: PropertyCheckResult,
   fail: (code: PropertyFailureCode, message: string, counterexample?: Counterexample) => void,
-  options: Pick<PropertyCheckOptions, 'exportName' | 'importNonce' | 'requireSixQuestions'> = {},
+  options: Pick<PropertyCheckOptions, 'exportName' | 'requireSixQuestions' | 'coveredFiles'> = {},
 ): Promise<boolean> {
-  const fresh = (href: string): string => (options.importNonce === undefined ? href : `${href}?cswarm-mutant=${encodeURIComponent(options.importNonce)}`)
-  const mod = (await import(fresh(pathToFileURL(modelAbs).href))) as Record<string, unknown>
+  const mod = (await import(pathToFileURL(modelAbs).href)) as Record<string, unknown>
   if (options.exportName !== undefined && !Object.hasOwn(mod, options.exportName)) throw new CheckFailure('MODEL_INVALID', `the model file has no export named ${clip(options.exportName, 80)}`)
   const raw = options.exportName === undefined ? (mod.default ?? mod.model) : mod[options.exportName]
   let model = validateModel(raw)
@@ -535,7 +579,7 @@ async function explore(
   for (const target of model.targetExports) {
     const { abs, rel } = resolveTarget(repoReal, target.modulePath)
     files.add(rel)
-    const real = (await import(fresh(pathToFileURL(abs).href))) as Record<string, unknown>
+    const real = (await import(pathToFileURL(abs).href)) as Record<string, unknown>
     const bucket = (wrapped[target.modulePath] ??= {})
     for (const symbol of target.symbols) {
       const fn = real[symbol]
@@ -559,6 +603,9 @@ async function explore(
   const gaps = options.requireSixQuestions === true ? sixQuestionGaps(model) : []
   if (gaps.length > 0) throw new CheckFailure('MODEL_SIX_QUESTIONS_INCOMPLETE', `the block model leaves ${gaps.join(', ')} unanswered (state, transitions, preconditions, postconditions, invariants, liveness)`)
   validateShape(model)
+  const checks = constantChecks(model)
+  if (checks.constant.length > 0) throw new CheckFailure('VACUOUS_CONSTANT_CHECK', `${checks.constant.join(', ')} return${checks.constant.length === 1 ? 's' : ''} true without reading the state: a constant check verifies nothing`)
+  if (checks.real === 0) throw new CheckFailure('VACUOUS_CONSTANT_CHECK', 'the model checks nothing: no invariant, postcondition, seam handoff or liveness goal')
 
   const actionNames = Object.keys(model.actions).sort()
   const inputs = new Map<string, unknown[]>()
@@ -714,6 +761,11 @@ async function explore(
   // 1 (cont). Real calls actually made.
   const totalCalls = Object.values(counts).reduce((a, b) => a + b, 0)
   if (totalCalls === 0) fail('SHADOW_MODEL_NO_TARGET_CALL', `no step ever called a real target export (${Object.keys(counts).join(', ')})`)
+  else if (options.coveredFiles !== undefined) {
+    const covered = new Set(options.coveredFiles)
+    const called = Object.entries(counts).some(([key, n]) => n > 0 && covered.has(key.slice(0, key.lastIndexOf('#'))))
+    if (!called) fail('SHADOW_MODEL_NO_TARGET_CALL', `no step ever called an export of a covered file (${[...covered].slice(0, 3).join(', ')}); the model only calls ${Object.keys(counts).filter(key => (counts[key] ?? 0) > 0).slice(0, 3).join(', ')}`)
+  }
 
   // 4. Non-vacuity.
   if (nodes.length < 2) fail('VACUOUS_STATE_SPACE', `only ${nodes.length} state(s) reachable: the model explores nothing`)

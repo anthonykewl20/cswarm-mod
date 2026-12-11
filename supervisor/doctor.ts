@@ -17,9 +17,9 @@ export type DoctorCheck = { id: string; status: DoctorStatus; detail: string; is
 export type DoctorReport = { ok: boolean; status: DoctorStatus; version: string; plugin_root: string; repo?: string; checks: DoctorCheck[]; elapsed_ms: number }
 
 /** The bundles `npm run build` writes (scripts/build.mjs). */
-export const DIST_BUNDLES = ['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'code-review-check', 'property-check'] as const
+export const DIST_BUNDLES = ['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'code-review-check', 'property-check', 'verify-row-runner'] as const
 /** Shipped in the npm package; the rest are contributor-only and only checked when present. */
-const SHIPPED_BUNDLES: ReadonlySet<string> = new Set(['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'property-check'])
+const SHIPPED_BUNDLES: ReadonlySet<string> = new Set(['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'property-check', 'verify-row-runner'])
 export const MIN_NODE_MAJOR = 24
 export const MIN_GIT: readonly [number, number] = [2, 38]
 

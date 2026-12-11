@@ -234,14 +234,16 @@ describe('verify ledger: zero-RCE model_export and strict parsing', () => {
 })
 
 describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample line', () => {
-  it('a real escrow block and its six-question model pass exhaustive once a planted mutant fails the model', async () => {
+  // v0.1.16 P1-4: was 'exhaustive' after 1 kill; feeCents / isRefundable mutants survive, so a partial kill is bounded.
+  it('a real escrow block and its six-question model pass bounded: its unbound exports leave surviving mutants (P1-4)', async () => {
     const repo = escrowRepo()
     const run = await verifyRun(repo.root)
     expect(run.errors).toEqual([])
-    expect(run.lines.map(l => l.line)).toEqual(['pass escrow-conserves. block, exhaustive (5 states)'])
+    expect(run.lines.map(l => l.line)).toEqual(['pass escrow-conserves. block, bounded (not a proof) (5 states, 3/12 mutants killed; survived: src/escrow.mjs:6 <=-><, src/escrow.mjs:11 <-><=, src/escrow.mjs:16 >->>=)'])
     expect(run.ok).toBe(true)
     const synced = ledgerRow(repo, 'escrow-conserves')
-    expect(synced?.tier).toBe('exhaustive')
+    expect(synced?.tier).toBe('bounded')
+    expect(synced?.mutants).toBe('3/12/15')
     expect(synced?.status).toBe('pass')
     expect(synced?.red_proven).toBe(true)
     expect(synced?.updated_commit).toBe(repo.git('rev-parse', 'HEAD'))
@@ -250,7 +252,7 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
     expect(readFileSync(join(repo.root, 'src/escrow.mjs'), 'utf8')).toBe(ESCROW)
 
     const status = verifyStatus(repo.root)
-    expect(status.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, exhaustive' }])
+    expect(status.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, bounded (not a proof)' }])
     expect(status.ok).toBe(true)
     expect(status.elapsed_ms).toBeLessThan(30)
 
@@ -367,6 +369,7 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
 })
 
 describe('verify cover', () => {
+  // v0.1.16 P1-8: was COVERED for never-run rows; only a row that passes now covers a file.
   it('names the covering rows, the waiver reason, or NO RULE for each explicit file', () => {
     const repo = escrowRepo({ 'src/legacy.mjs': 'export const x = 1\n', 'src/other.mjs': 'export const y = 2\n', 'web/site.css': 'a{}\n' }, [
       row({ property_id: 'escrow-conserves' }),
@@ -375,13 +378,14 @@ describe('verify cover', () => {
     ])
     const cover = verifyCover(repo.root, ['src/escrow.mjs', './src/legacy.mjs', 'src/other.mjs', 'web/site.css'])
     expect(cover.lines).toEqual([
-      'COVERED (escrow-conserves, escrow-refund) src/escrow.mjs',
+      'BROKEN (escrow-conserves, escrow-refund) src/escrow.mjs',
       'WAIVED (legacy_code) src/legacy.mjs',
       'NO RULE (src/other.mjs)',
       'WAIVED (layout_or_copy) web/site.css',
     ])
     expect(cover.ok).toBe(false)
-    expect(verifyCover(repo.root, ['src/escrow.mjs', 'src/legacy.mjs']).ok).toBe(true)
+    expect(verifyCover(repo.root, ['src/escrow.mjs', 'src/legacy.mjs']).ok).toBe(false)
+    expect(verifyCover(repo.root, ['src/legacy.mjs', 'web/site.css']).ok).toBe(true)
   })
 })
 
@@ -426,15 +430,16 @@ describe('property checker v0.1.16 options', () => {
     expect(missing.message).toBe('the model file has no export named nope')
   })
 
-  it('importNonce loads a fresh module instance, so a file mutated on disk is seen', async () => {
+  it('each model run is its own process (W1-B r3), so a file mutated on disk is seen, and so is its restore', async () => {
     const repo = escrowRepo()
-    const opts = { modelPath: join(repo.root, MODEL_PATH), repo: repo.root, exportName: 'escrowModel' }
-    expect((await checkPropertyModel({ ...opts, importNonce: 'n1' })).ok).toBe(true)
+    const r = row({ property_id: 'escrow-conserves' })
+    expect((await runRowModel(repo.root, r)).ok).toBe(true)
     writeFileSync(join(repo.root, 'src/escrow.mjs'), BUGGY_ESCROW)
-    const fresh = await checkPropertyModel({ ...opts, importNonce: 'n2' })
+    const fresh = await runRowModel(repo.root, r)
     expect(fresh.code).toBe('INVARIANT_VIOLATED')
-    // The same nonce reuses the cached (correct) instance: the nonce is what makes it fresh.
-    expect((await checkPropertyModel({ ...opts, importNonce: 'n1' })).ok).toBe(true)
+    // No module cache survives between runs: the restored bytes pass again.
+    writeFileSync(join(repo.root, 'src/escrow.mjs'), ESCROW)
+    expect((await runRowModel(repo.root, r)).ok).toBe(true)
   })
 
   it('a shadow model that never calls the target is SHADOW_MODEL_NO_TARGET_CALL', async () => {
@@ -462,21 +467,29 @@ describe('verify mutate and the adaptive cap', () => {
     const repo = escrowRepo()
     const sites = wholeFileSites(repo.root, ['src/escrow.mjs']).length
     expect(sites).toBe(15)
+    // W1-B r3 F5: mutate never upgrades, so the row is synced (pass, red proven) by `verify run` first.
+    await verifyRun(repo.root)
     const mutate = await verifyMutate(repo.root)
     expect(mutate.errors).toEqual([])
     const r = ledgerRow(repo, 'escrow-conserves')
     expect(r?.mutants).toBe('3/12/15')
     expect(r?.red_proven).toBe(true)
-    expect(mutate.lines[0]).toBe('FAIL escrow-conserves. mutants 3/12 killed (12/15 sites, cap 12); survived: src/escrow.mjs:6 <=-><, src/escrow.mjs:11 <-><=, src/escrow.mjs:16 >->>=')
-    expect(mutate.ok).toBe(false)
+    // W1-B r2 F3: was FAIL + ok false while the row stayed pass; a bounded partial kill with a kill in every covered file is a pass now, as in `verify run`.
+    expect(mutate.lines[0]).toBe('pass escrow-conserves. mutants 3/12 killed (12/15 sites, cap 12); survived: src/escrow.mjs:6 <=-><, src/escrow.mjs:11 <-><=, src/escrow.mjs:16 >->>=')
+    expect(mutate.ok).toBe(true)
+    expect(r?.tier).not.toBe('exhaustive')
     expect(readFileSync(join(repo.root, 'src/escrow.mjs'), 'utf8')).toBe(ESCROW)
   })
 
   it('zero planted mutants is never a pass', async () => {
-    const repo = escrowRepo({ 'src/plain.mjs': 'export const plain = 1\n' }, [row({ property_id: 'escrow-conserves', covered_files: ['src/plain.mjs'] })])
+    const plain = row({ property_id: 'escrow-conserves', covered_files: ['src/plain.mjs'], status: 'pass', tier: 'bounded', red_proven: true })
+    const repo = escrowRepo({ 'src/plain.mjs': 'export const plain = 1\n' }, [plain])
+    // W1-B r3 F5 / r4 F4: mutate judges only a row that passes now (NEVER_FAILED included out), so the row is hand-pinned pass with a red.
+    writeFileSync(join(repo.root, 'verify/ledger.tsv'), serializeVerifyLedger([{ ...plain, files_sha256: filesSha256(repo.root, pinnedFiles(plain)) }]))
     const mutate = await verifyMutate(repo.root)
     expect(mutate.ok).toBe(false)
-    expect(mutate.lines).toEqual(['FAIL escrow-conserves. no mutant could be planted (0 site(s) in the covered files the model binds)'])
+    expect(mutate.lines).toEqual(['FAIL escrow-conserves. no mutant could be planted (0 site(s) in the covered files)'])
+    expect(ledgerRow(repo, 'escrow-conserves')?.status).toBe('fail')
     expect(ledgerRow(repo, 'escrow-conserves')?.mutants).toBe('0/0/0')
   })
 
@@ -547,7 +560,7 @@ describe('verify CLI', () => {
     expect(await verifyMain(['status', '--json'], text => out.push(text), good.root)).toBe(0)
     const status = JSON.parse(out[1] as string) as { ok: boolean; rows: unknown[]; elapsed_ms: number }
     expect(status.ok).toBe(true)
-    expect(status.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, exhaustive' }])
+    expect(status.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, bounded (not a proof)' }])
     expect(status.elapsed_ms).toBeLessThan(30)
 
     const bad = escrowRepo({ 'src/escrow.mjs': BUGGY_ESCROW })
@@ -566,7 +579,7 @@ describe('verify CLI', () => {
     const status = await runCli(cli, ['verify', 'status', '--json'], good.root)
     expect(status.code).toBe(0)
     expect(status.json.ok).toBe(true)
-    expect(status.json.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, exhaustive' }])
+    expect(status.json.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, bounded (not a proof)' }])
     const bad = escrowRepo({ 'src/escrow.mjs': BUGGY_ESCROW })
     const run = await runCli(cli, ['verify', 'run', '--repo', bad.root], bad.root)
     expect(run.code).toBe(1)
