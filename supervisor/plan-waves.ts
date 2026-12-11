@@ -38,6 +38,7 @@ import type {
 } from '../shared/schemas'
 import { isTestFilePath } from './anti-slack'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
+import { bindPlannedPackets } from './plan-binding'
 import { planCheck } from './plan-check'
 import type { PlanCheckTask } from './plan-check'
 import { READ_MAX_BYTES, missionLiteralsOf, oneWaySignalsOf } from './plan-prep'
@@ -914,6 +915,8 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   writeFileAtomic(planPath, plan.endsWith('\n') ? plan : `${plan}\n`, 0o644)
   const orderedPackets = waveIds.flat().map(id => packets.get(id) as TaskPacket)
   writeTaskPackets(root, { base_commit: baseCommit, packets: orderedPackets })
+  // v0.1.16 audit P0-2: the accepted packets and receipts are bound (HMAC) before the board commits.
+  bindPlannedPackets(root, orderedPackets, { reset: true })
   writeBoardAtomic(root, board)
 
   return {
@@ -1091,6 +1094,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     if (!check.ok) fail([{ code: 'INVALID_BOARD_STATE', message: `the re-planned board is invalid: ${check.errors.join('; ')}` }])
     assertBoardTransition(previous, next)
     writeTaskPackets(root, { base_commit: previous.base_commit, packets: [...keptPackets, ...packets] })
+    bindPlannedPackets(root, packets)
     writeBoardAtomic(root, next)
     return {
       total_waves: totalWaves,

@@ -567,7 +567,7 @@ export function finalizeActiveLedger(ledger: readonly AgentTokenLedgerEntry[], l
 /** Board statuses no supervisor resumes: such a board is archived before the next mission starts. */
 export const ARCHIVABLE_BOARD_STATUSES: readonly BoardStatus[] = ['DONE', 'BLOCKED', 'FAILED', 'ABORTED']
 /** The run files that move into `.swarm/archive/<mission_id>-<ts>/` (telemetry, cache, lessons.jsonl and the key stay). */
-export const ARCHIVED_RUN_FILES = ['board.json', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html'] as const
+export const ARCHIVED_RUN_FILES = ['board.json', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html', 'plan-binding.json'] as const
 
 export function archiveRoot(repoRoot: string): string {
   return join(repoRoot, '.swarm', 'archive')

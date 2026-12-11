@@ -21,6 +21,7 @@ import {
 } from '../supervisor/board-store'
 import { buildRunnerEnv, runDeterministicCommand } from '../supervisor/deterministic-runner'
 import { measureTask } from '../supervisor/measure-task'
+import { bindPlannedPackets } from '../supervisor/plan-binding'
 import { ROOT_GREP_EXCLUDE_GLOB, buildSanitizedWorkerEnv, checkScoutToolUse, runScout } from '../supervisor/scout-runner'
 import type { SdkQueryFn } from '../supervisor/scout-runner'
 import { SpawnGate } from '../supervisor/spawn-gate'
@@ -755,6 +756,8 @@ async function gateFixture(): Promise<GateFixture> {
     packets.set(spec.id, packet)
   }
   writeFileSync(join(root, '.swarm', 'task-packets.json'), JSON.stringify({ schema_version: 1, base_commit: stagingHead, packets: [...packets.values()] }, null, 2))
+  // v0.1.16 audit P0-2: planWaves signs a plan binding with the packets; a hand-written plan binds them the same way.
+  bindPlannedPackets(root, [...packets.values()], { reset: true })
   const waveOf = (id: string) => GATE_TASKS.find(spec => spec.id === id)?.wave ?? 1
   await initBoard({
     repoRoot: root,
