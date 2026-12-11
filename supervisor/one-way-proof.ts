@@ -86,7 +86,14 @@ export function jsCodeOf(text: string): string {
 export function classifyOneWayFile(file: { path: string; deleted: boolean; before: string; after: string; sites: number }): OneWayClass {
   if (file.deleted) return 'neutral'
   const cls = classifyOneWayPath(file.path)
-  return cls === 'js' && file.sites === 0 && jsCodeOf(file.before) === jsCodeOf(file.after) ? 'neutral' : cls
+  return cls === 'js' && file.sites === 0 && jsCodeOf(file.before) === jsCodeOf(file.after) && jsxLinesHold(file) ? 'neutral' : cls
+}
+
+/** F33: JSX text may hold an apostrophe that flips `jsCodeOf`'s string state: for `.jsx` / `.tsx` the raw lines that are not whole-line comments must also be equal. */
+function jsxLinesHold(file: { path: string; before: string; after: string }): boolean {
+  if (!/\.[jt]sx$/.test(file.path)) return true
+  const raw = (text: string): string => text.split('\n').map(line => line.trim()).filter(line => line !== '' && !/^(\/\/|\/\*|\*)/.test(line)).join('\n')
+  return raw(file.before) === raw(file.after)
 }
 
 /** The waivers a one-way door may not pass on: all but those of the gates the per-file proof replaces. */
@@ -148,7 +155,7 @@ function jsRevertSurvived(file: OneWayFile, testRunner: boolean): string {
   const passing = "to base leaves verify_cmd and the task's PR-* passing"
   if (file.sites === 0) return `one-way door: ${restored}, no mutable changed line) ${passing}; add a test that fails on its old bytes`
   if (testRunner) return `one-way door: ${restored}, ${file.sites} mutable changed-line site(s) not sampled by the mutation gate) ${passing}; add a test that fails on its old bytes, or a passing block/seam verify model row pinning it`
-  return `one-way door: ${file.path} (${kindOf(file.path)}, ${file.sites} mutable changed-line site(s), 0 own mutants tested): make verify_cmd a test runner that kills its changed-line mutants, or add a passing block/seam verify model row pinning it; restoring it ${passing}`
+  return `one-way door: ${file.path} (${kindOf(file.path)}, ${file.sites} mutable changed-line site(s), 0 own mutants tested): make verify_cmd a test runner that kills its changed-line mutants, or add a passing block/seam verify model row pinning it`
 }
 
 /** P0-3 r3 (J8): a revert mutant is detected only by a check that failed; a timed-out run proves nothing. */
@@ -168,7 +175,7 @@ export async function judgeOneWayDoor(input: {
   verifyCmd: string
   /** The task mode: only `refactor` accepts a no-site JS file whose revert mutant survives. */
   mode: string
-  /** verify_cmd is a test runner: a JS file with 0 tested mutants was not sampled (cap or budget). */
+  /** verify_cmd is a test runner (the mutation gate can run). With >= 1 real kill task-wide, a JS file with sites and 0 tested mutants was not sampled (cap or budget). */
   testRunner?: boolean
   audit: OneWayAudit
   lint: () => readonly OneWayLint[]
@@ -225,8 +232,14 @@ export async function judgeOneWayDoor(input: {
     return unproven(`${label}: ${what}; make every task-owned runnable PR-* command exit 0 on the task's bytes${shared}`)
   }
   const notes = proofs.runs.filter(run => run.removed.length > 0).map(run => `${run.id} output removed: ${listOf(run.removed)}`)
+  // F30: a file with mutable sites and 0 tested mutants may rest on its revert mutant only when the
+  // mutation gate ran and stopped on the cap or the time budget (>= 1 real kill task-wide).
+  const gateRan = input.testRunner === true && js.reduce((sum, file) => sum + file.mutants.killed, 0) >= 1
   for (const file of revertJs) {
-    if ((await input.revert([file.path])).detected) continue
+    if (file.sites > 0 && !gateRan) return unproven(jsRevertSurvived(file, false))
+    const revert = await input.revert([file.path])
+    // F31: the detecting check must be the test-runner verify_cmd that made the real kill, not a PR-* alone.
+    if (revert.detected && (file.sites === 0 || revert.by === 'verify_cmd')) continue
     if (input.mode === 'refactor' && file.sites === 0) notes.push(`behaviour-preserving refactor (unproven): ${file.path}`)
     else return unproven(jsRevertSurvived(file, input.testRunner === true))
   }
