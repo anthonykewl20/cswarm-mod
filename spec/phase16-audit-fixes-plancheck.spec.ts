@@ -15,7 +15,7 @@ import { measureTask } from '../supervisor/measure-task'
 import { planCheck, planCheckTask } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { oneWaySignalsOf, preparePlanScaffold, repoImportsOf } from '../supervisor/plan-prep'
-import { planWaves, repoOneWaySignals } from '../supervisor/plan-waves'
+import { planWaves, replanRemainingWaves, repoOneWaySignals } from '../supervisor/plan-waves'
 import type { PlanIssue } from '../supervisor/plan-waves'
 import { ORCHESTRATOR_SYSTEM_PROMPT } from '../supervisor/prompts'
 import { SpawnGate } from '../supervisor/spawn-gate'
@@ -450,5 +450,305 @@ describe('P0-1d · error details never print [object Object]', () => {
     expect(message).not.toContain('[object Object]')
     for (const issue of issues) expect(message).toContain(`${issue.code}: ${issue.message.replace(/^T\d+: /, '')}`)
     expect(messageOf(refused)).toBe(message)
+  })
+})
+
+// =============================================================================================
+// W1-A judge findings (round 1): F1..F8, F11, F12. Each table row of the judge is one assertion.
+
+const THRESHOLD_TASK = (rows: SpecCard['boundary_matrix']) => planCheckTask(checkTask('T1', { contract: THRESHOLD, spec_card: cardOf({ boundary_matrix: rows }) }))
+const row = (input: string, expected: string, extra: Partial<SpecCard['boundary_matrix'][number]> = {}) => ({ case: `input ${input}`, input, expected, ...extra })
+
+/** The harness repo plus a changelog and an independent status file (F1 repro). */
+function changelogRepo(): TempRepo {
+  const repo = harnessRepo()
+  repo.write('CHANGELOG.md', '# Changelog\n')
+  repo.write('README.md', '# pc\n')
+  repo.write('apps/api/other.js', 'export const other = 2\n')
+  repo.write('docs/settlement.txt', 'Settlement rules: refunds never exceed the escrowed amount.\n'.repeat(200))
+  repo.commit('changelog')
+  return repo
+}
+
+describe('F1 · seams only for source code: a shared doc or manifest never needs a seam_contract', () => {
+  it('F1: the judge repro (T1 status.js + CHANGELOG.md, T2 other.js + CHANGELOG.md, no depends_on) plans', { timeout: 60_000 }, async () => {
+    const twoWay = { ...HARNESS_CARD, door_type: 'two_way' }
+    const t1 = harnessTask('T1', ['apps/api/status.js', 'CHANGELOG.md'], { spec_card: twoWay })
+    const t2 = harnessTask('T2', ['apps/api/other.js', 'CHANGELOG.md'], { spec_card: twoWay })
+    expect(await planReplay(changelogRepo(), [t1, t2], harnessBoard())).toBe('PLANNED')
+  })
+
+  it('F1: README.md, CHANGELOG.md, package.json, lockfiles, json and yml are never a seam, by wave or by depends_on', () => {
+    const waves = new Map([['T1', 1], ['T2', 2]])
+    for (const shared of ['CHANGELOG.md', 'README.md', 'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'config/app.json', 'docker-compose.yml', 'docs/guide.mdx']) {
+      const t1 = checkTask('T1', { edit_targets: ['apps/api/status.js', shared] })
+      const free = checkTask('T2', { edit_targets: ['apps/api/other.js', shared] })
+      expect(planCheck({ tasks: [t1, free], missionLiterals: [], waveOf: id => waves.get(id) }), `${shared} by wave`).toEqual([])
+      const dependent = checkTask('T2', { depends_on: ['T1'], edit_targets: ['apps/api/other.js', shared] })
+      expect(planCheck({ tasks: [t1, dependent], missionLiterals: [] }), `${shared} by depends_on`).toEqual([])
+    }
+  })
+
+  it('F1: a shared source file is a seam through depends_on only; a later wave alone is not (eca6705 behaviour)', () => {
+    const t1 = checkTask('T1', { edit_targets: ['src/store.ts'] })
+    const free = checkTask('T2', { edit_targets: ['src/store.ts'] })
+    const waves = new Map([['T1', 1], ['T2', 2]])
+    expect(planCheck({ tasks: [t1, free], missionLiterals: [], waveOf: id => waves.get(id) })).toEqual([])
+    const dependent = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/other.ts'], read_only_refs: ['src/store.ts'] })
+    expect(codesOf(planCheck({ tasks: [t1, dependent], missionLiterals: [], waveOf: id => waves.get(id) }))).toEqual(['PLAN_CHECK_MISSING_SEAM'])
+  })
+
+  it('F1/M10: an import of a test, artifact or non-source file an earlier wave edits is never a seam', () => {
+    const targets = ['test/helper.test.js', 'verify/models/store.model.mjs', '.swarm/plan/x.js', 'config/app.json', 'src/data.yml']
+    const t1 = checkTask('T1', { edit_targets: targets })
+    const t2 = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/api/handler.js'] })
+    expect(planCheck({ tasks: [t1, t2], missionLiterals: [], importsOf: () => targets })).toEqual([])
+  })
+})
+
+describe('F2/F4 · money needs real evidence: compound assignment, payment API calls and template code count; scroll amounts do not', () => {
+  it('F2: the judge table (Expected column)', () => {
+    expect(oneWaySignalsOf('src/checkout.ts', "await stripe.paymentIntents.create({ amount, currency: 'usd' })\n")).toEqual(['money'])
+    expect(oneWaySignalsOf('src/ledger.ts', 'export function move(from, to, n) {\n  from.total -= n; to.total += n\n}\n')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/account.ts', 'export function debit(acct, amountCents) {\n  acct.balanceCents -= amountCents\n}\n')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/tpl.ts', 'export const line = (amountCents: number) => `${amountCents * 2}`\n')).toEqual(['money'])
+  })
+
+  it('F4: money identifiers are whole words: scrollAmount and a load-balancer balance are two-way; an event-log ledger too (M23)', () => {
+    expect(oneWaySignalsOf('src/scroll.ts', 'export const next = scrollAmount * 2\n')).toEqual([])
+    expect(oneWaySignalsOf('src/lb.ts', 'export const pick = (balance, n) => (balance + 1) % n\n')).toEqual([])
+    expect(oneWaySignalsOf('src/ledger.ts', 'const events = []\nexport function append(e) { events.push(e) }\n')).toEqual([])
+    expect(oneWaySignalsOf('src/ledger.ts', '')).toEqual([])
+    // A header literal is not arithmetic, even in a template.
+    expect(oneWaySignalsOf('src/h.ts', "export const h = { 'X-Escrow-Fee-Cents': `X-Escrow-Fee-Cents` }\n")).toEqual([])
+  })
+})
+
+describe('F3 · TEST_PATH: SQL and migrations are never tests; _test only for go/py; .test./.spec. only on code', () => {
+  it('F3: migrations and *.test.sql keep their schema and destructive-db signals', () => {
+    expect(oneWaySignalsOf('migrations/003_create_ab_test.sql', 'DROP TABLE users;\nCREATE TABLE ab_test (id int);\n')).toEqual(['schema', 'destructive-db'])
+    expect(oneWaySignalsOf('db/schema.test.sql', 'DROP TABLE users;\n')).toEqual(['schema', 'destructive-db'])
+    expect(oneWaySignalsOf('test/migrations/001.sql', 'DROP TABLE users;\n')).toEqual(['schema', 'destructive-db'])
+    expect(oneWaySignalsOf('tests/fixtures/seed.sql', 'DROP TABLE users;\n')).toEqual(['schema', 'destructive-db'])
+    // Real tests stay two-way.
+    for (const path of ['pkg/escrow_test.go', 'app/escrow_test.py', 'src/escrow.test.ts', 'src/escrow.spec.rb']) expect(oneWaySignalsOf(path, 'DROP TABLE users;\n'), path).toEqual([])
+  })
+
+  it('F3: src/ab_test.ts (A/B feature code) is production: imported downstream, it needs a seam', () => {
+    const t1 = checkTask('T1', { edit_targets: ['src/ab_test.ts'] })
+    const t2 = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/api/handler.ts'] })
+    expect(codesOf(planCheck({ tasks: [t1, t2], missionLiterals: [], importsOf: path => (path === 'src/api/handler.ts' ? ['src/ab_test.ts'] : []) }))).toEqual(['PLAN_CHECK_MISSING_SEAM'])
+    expect(oneWaySignalsOf('src/ab_test.ts', 'export const total = amountCents * 2\n')).toEqual(['money'])
+  })
+})
+
+describe('F4 · auth, schema, destructive and prod-deploy need content evidence', () => {
+  it('F4: the judge table (Expected column)', () => {
+    const rows: [string, string, string[]][] = [
+      ['src/token-bucket.ts', 'export class TokenBucket { take() { return true } }\n', []],
+      ['src/theme/tokens.ts', "export const tokens = { color: 'red' }\n", []],
+      ['src/lexer/token.ts', 'export type Token = { kind: string }\n', []],
+      ['src/session-replay.ts', 'export const replay = () => 1\n', []],
+      ['src/notes.ts', '// we use passport photos\nexport const n = 1\n', []],
+      ['src/sql.ts', 'export const help = "use CREATE TABLE to make a table"\n', []],
+      ['scripts/clean.sh', '#!/bin/sh\nrm -rf dist\n', []],
+      ['package.json', '{"name":"x","private":true,"scripts":{"clean":"rm -rf dist"}}', []],
+      ['src/scroll.ts', 'export const next = scrollAmount * 2\n', []],
+      ['src/lb.ts', 'export const pick = (balance, n) => (balance + 1) % n\n', []],
+      ['src/str.ts', '// TRUNCATE the string\nexport const cut = (s) => s.slice(0, 8)\n', []],
+      ['src/repo.ts', '// never DROP TABLE users here\n/* TRUNCATE TABLE audit */\nexport const q = 1\n', []],
+      ['db/seed.sql', '-- DROP TABLE users;\nINSERT INTO users VALUES (1);\n', ['schema']],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: docker/build-push-action@v6\n        with:\n          push: false\n          tags: app:test\n', []],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: npm ci --prod\n', []],
+      ['.github/workflows/release-notes.yml', 'name: notes\non: push\n', []],
+    ]
+    for (const [path, content, expected] of rows) expect(oneWaySignalsOf(path, content), `${path}: ${content}`).toEqual(expected)
+  })
+
+  it('F4: true positives keep their signal', () => {
+    const rows: [string, string, string][] = [
+      ['src/verify-token.ts', "import jwt from 'jsonwebtoken'\nexport const check = t => jwt.verify(t, key)\n", 'auth'],
+      ['src/login.ts', 'export const ok = (pw, hash) => bcrypt.compare(pw, hash)\n', 'auth'],
+      ['src/app.ts', "app.post('/login', passport.authenticate('local'))\n", 'auth'],
+      ['src/app.ts', "res.cookie('session', id, { httpOnly: true })\n", 'auth'],
+      ['src/guard.ts', "export const guard = user => { if (!user.roles.includes('admin')) throw new Forbidden() }\n", 'auth'],
+      ['src/sign.ts', "export const mac = b => crypto.createHmac('sha256', key).update(b).digest('hex')\n", 'auth'],
+      ['src/auth/login.ts', '', 'auth'],
+      ['src/purge.ts', 'export const purge = dir => fs.rmSync(dir, { recursive: true })\n', 'destructive-fs'],
+      ['scripts/wipe.sh', 'rm -rf "$DATA_DIR" /var/lib/app\n', 'destructive-fs'],
+      ['scripts/clean.sh', 'rm -rf dist build /srv/uploads\n', 'destructive-fs'],
+      ['src/db.ts', "await db.exec('DROP TABLE users')\n", 'destructive-db'],
+      ['src/db.ts', "await db.exec('TRUNCATE TABLE sessions')\n", 'destructive-db'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    runs-on: ubuntu-24.04\n    environment: production\n    steps:\n      - run: npm test\n', 'prod-deploy'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: flyctl deploy --remote-only\n', 'prod-deploy'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - uses: pypa/gh-action-pypi-publish@release/v1\n', 'prod-deploy'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    environment: live\n    steps:\n      - run: aws s3 sync . s3://prod-bucket\n', 'prod-deploy'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: aws s3 sync dist s3://prod-site\n', 'prod-deploy'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: kubectl apply -f k8s/\n', 'prod-deploy'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: terraform apply -auto-approve\n', 'prod-deploy'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: npm publish\n', 'prod-deploy'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  b:\n    steps:\n      - uses: docker/build-push-action@v6\n        with:\n          push: true\n          tags: app:latest\n', 'prod-deploy'],
+      ['.github/workflows/deploy.yml', '', 'prod-deploy'],
+      ['migrations/001.sql', '', 'schema'],
+    ]
+    for (const [path, content, signal] of rows) expect(oneWaySignalsOf(path, content), `${path}: ${content}`).toContain(signal)
+  })
+})
+
+describe('F5 · a safe serializer: never [object Object]', () => {
+  it('F5: cycles, BigInt, Error, Map, Set and a throwing getter render readably', () => {
+    const circ: Record<string, unknown> = { a: 1 }
+    circ.self = circ
+    expect(formatErrorDetails([circ])).toBe('\n- {"a":1,"self":"[Circular]"}')
+    expect(new CswarmError('X', 'msg', circ).message).toBe('msg: {"a":1,"self":"[Circular]"}')
+    expect(formatErrorDetails([{ n: 1n }])).toBe('\n- {"n":"1"}')
+    expect(formatErrorDetails([new Error('boom')])).toBe('\n- boom')
+    expect(formatErrorDetails([{ cause: new RangeError('bad range') }])).toBe('\n- {"cause":"bad range"}')
+    expect(formatErrorDetails([new Map([['k', 1]])])).toBe('\n- [["k",1]]')
+    expect(formatErrorDetails([{ ids: new Set(['T1', 'T2']) }])).toBe('\n- {"ids":["T1","T2"]}')
+    const shared = { x: 1 }
+    expect(formatErrorDetails([{ a: shared, b: shared }])).toBe('\n- {"a":{"x":1},"b":{"x":1}}')
+    // M24: the last-resort fallback is a marker, never Object.prototype.toString.
+    const hostile = { get x(): never { throw new Error('getter') } }
+    expect(formatErrorDetails([hostile])).toBe('\n- [unserializable]')
+    for (const value of [circ, { n: 1n }, new Map(), hostile]) expect(new CswarmError('X', 'm', [value]).message).not.toContain('[object Object]')
+  })
+})
+
+describe('F6 · on and off markers sit on distinct rows; prose is not a marker; kind is case-insensitive', () => {
+  it('F6: one row carrying both words, or two identical such rows, is refused', () => {
+    expect(codesOf(THRESHOLD_TASK([{ case: 'on_point vs off_point', input: '8', expected: 'ok' }]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+    const both = { case: 'on_point vs off_point', input: '8', expected: 'ok' }
+    expect(codesOf(THRESHOLD_TASK([both, { ...both }]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+  })
+
+  it('F6: "depends on points" / "off points" prose is not a marker', () => {
+    expect(codesOf(THRESHOLD_TASK([{ case: 'bonus depends on points', input: '8', expected: 'ok' }, { case: 'discount off points', input: '8', expected: 'ok' }]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+    expect(codesOf(THRESHOLD_TASK([{ case: 'bonus depends on points', input: '8', expected: 'ok' }, { case: 'off_point: 7', input: '8', expected: 'ok' }]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+    expect(codesOf(THRESHOLD_TASK([{ case: 'on_point: 8', input: '8', expected: 'ok' }, { case: 'discount off points', input: '8', expected: 'ok' }]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+  })
+
+  it('F6 (M2/M22): markers alone carry a matrix whose rows share input and outcome, in any case and position', () => {
+    const spellings: [string, string][] = [['ON_POINT', 'OFF-POINT'], ['On point: 8', 'Off_Point: 7'], ['at limit on_point', 'below limit off_point'], ['x on-point', 'y off point']]
+    for (const [on, off] of spellings) expect(THRESHOLD_TASK([{ case: on, input: 'len', expected: 'checked' }, { case: off, input: 'len', expected: 'checked' }]), `${on} / ${off}`).toEqual([])
+  })
+
+  it('F6: kind is case-insensitive in the plan check and the strict validator', () => {
+    const rows = [row('8', 'ok', { kind: 'ON_POINT' as never }), row('8', 'ok', { case: 'other', kind: 'Off_Point' as never })]
+    expect(validateSpecCard({ ...cardOf(), boundary_matrix: rows }).ok).toBe(true)
+    expect(planCheckTask(checkTask('T1', { contract: THRESHOLD, spec_card: { ...cardOf(), boundary_matrix: rows } }))).toEqual([])
+  })
+})
+
+describe('F7 · >= 2 rows with distinct inputs and distinct expected outcomes (no keyword lexicon)', () => {
+  it('F7: valid/invalid or alternate outcome pairs pass', () => {
+    const pairs: [string, string][] = [
+      ['allowed', 'rate limited'],
+      ['remaining 1', 'remaining 0'],
+      ['PAID_OUT', 'INSUFFICIENT_FUNDS'],
+      ['200 cents', '450 cents'],
+      ['true', 'false'],
+      ['200', '429'],
+      ['returns 8', 'returns 9'],
+    ]
+    for (const [a, b] of pairs) expect(THRESHOLD_TASK([row('8', a), row('9', b)]), `${a} / ${b}`).toEqual([])
+  })
+
+  it('F7 (M6/M7): identical expected outcomes, or one input twice, are refused', () => {
+    const refused: [ReturnType<typeof row>, ReturnType<typeof row>][] = [
+      [row('8', 'accepted'), row('9', 'accepted')],
+      [row('8', 'ok'), row('9', ' OK ')],
+      [row('8', 'accepted'), row('8', 'rejected')],
+      [row('8', 'accepted'), row(' 8 ', 'TOO_SHORT')],
+      [row('8', 'TOO_SHORT'), row('7', 'TOO_SHORT')],
+    ]
+    for (const [a, b] of refused) expect(codesOf(THRESHOLD_TASK([a, b])), JSON.stringify([a, b])).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+  })
+
+  it('F7: the refusal hint and the tool description name the distinct-rows rule', () => {
+    const issues = THRESHOLD_TASK([row('8', 'accepted'), row('9', 'accepted')])
+    expect(issues[0]?.message).toContain('different inputs and different expected')
+    const tools = buildSessionTools({ request: { role: 'opus_orchestrator' } } as never)
+    const described = JSON.stringify(z.toJSONSchema(z.object(tools.find(tool => tool.name === 'measure_task')?.inputSchema as never)))
+    expect(described).toContain('distinct input and expected')
+  })
+})
+
+describe('F8 · import specifiers on their own line; #subpath imports (M27); test targets dropped (M21)', () => {
+  it('F8: a multi-line import resolves', () => {
+    const repo = repoOf({ 'src/a.ts': 'export const x = 1\n', 'src/b.ts': "import {x}\n  from\n  './a'\nexport const y = x\n", 'src/c.ts': "import {\n  x,\n} from './a'\nexport const z = x\n" })
+    const importsOf = repoImportsOf(repo.root)
+    expect(importsOf('src/b.ts')).toEqual(['src/a.ts'])
+    expect(importsOf('src/c.ts')).toEqual(['src/a.ts'])
+  })
+
+  it('M27: package.json #subpath imports resolve; M21: test-file targets are dropped', () => {
+    const repo = repoOf({
+      'package.json': '{"name":"p","type":"module","imports":{"#lib/*":"./src/lib/*"}}\n',
+      'src/lib/fee.js': 'export const f = 1\n',
+      'src/api.js': "import { f } from '#lib/fee.js'\nimport { h } from '../test/helpers.js'\nexport const g = f + h\n",
+      'test/helpers.js': 'export const h = 1\n',
+    })
+    expect(repoImportsOf(repo.root)('src/api.js')).toEqual(['src/lib/fee.js'])
+  })
+})
+
+describe('F11 · a multi-issue refusal: a code summary headline, each message once', () => {
+  it('F11: plan_waves headline is "N plan-check issues: CODES", every message appears once, the codes fit the 300-char board reason', { timeout: 60_000 }, async () => {
+    const repo = harnessRepo()
+    const twoWay = { ...HARNESS_CARD, door_type: 'two_way' }
+    const t1 = harnessTask('T1', ['.github/workflows/release.yml'], { spec_card: { ...twoWay, boundary_matrix: [], why: 'Harden the release workflow.' } })
+    const t2 = harnessTask('T2', ['packages/ledger/escrow.js'], { spec_card: { ...twoWay, error_partition: ['RangeError: 422'] } })
+    const result = await planReplay(repo, [t1, t2], harnessBoard())
+    const issues = issuesOf(result)
+    expect(issues.length).toBe(3)
+    let refused: CswarmError | undefined
+    try {
+      await planWaves({ tasksPath: join(repo.root, '.swarm', 'tasks.json'), boardPath: join(repo.root, '.swarm', 'board.json'), outPath: join(repo.root, '.swarm', 'p.md'), repo: repo.root, now: NOW })
+    } catch (error) {
+      refused = error as CswarmError
+    }
+    const message = refused?.message ?? ''
+    expect(message.split('\n')[0]).toBe('3 plan-check issues: PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION:')
+    for (const issue of issues) expect(message.split(issue.message.replace(/^T\d+: /, '')).length - 1, issue.message).toBe(1)
+    const reason = `${refused?.code}: ${message.replace(/\s+/g, ' ').trim()}`.slice(0, 300)
+    for (const code of new Set(codesOf(issues))) expect(reason).toContain(code)
+  })
+})
+
+describe('F12 · the wave packing reaches the plan check in plan_waves (M12) and in a replan (M13)', () => {
+  const oneWay = HARNESS_CARD
+
+  it('M12: two independent tasks sharing CHANGELOG.md land in waves 1 and 2; the wave-2 import of escrow.js needs a seam', { timeout: 60_000 }, async () => {
+    // docs/settlement.txt makes T1 the heavier task, so the risk-first packer puts it in wave 1.
+    const t1 = harnessTask('T1', ['packages/ledger/escrow.js', 'CHANGELOG.md'], { spec_card: oneWay, read_only_refs: ['docs/settlement.txt'] })
+    const t2 = harnessTask('T2', ['apps/api/payout-handler.js', 'CHANGELOG.md'], { spec_card: oneWay })
+    const issues = issuesOf(await planReplay(changelogRepo(), [t1, t2], harnessBoard()))
+    expect(codesOf(issues)).toEqual(['PLAN_CHECK_MISSING_SEAM'])
+    expect(issues[0]?.message).toContain('T2: apps/api/payout-handler.js imports packages/ledger/escrow.js')
+  })
+
+  it('M13: a replan packs before it checks: the same shape is refused there too', { timeout: 60_000 }, async () => {
+    const repo = changelogRepo()
+    expect(await planReplay(repo, [harnessTask('T1', ['apps/api/status.js'], { spec_card: { ...HARNESS_CARD, door_type: 'two_way' } })], harnessBoard())).toBe('PLANNED')
+    await updateBoard(repo.root, draft => {
+      draft.wave_number = 1
+      ;Object.assign(draft.waves[0] as object, { phase: 'MERGED', review_verdict: 'PASS', verify_passed: true, merged_commit: repo.git('rev-parse', 'HEAD') })
+      ;(draft.tasks.T1 as { status: string }).status = 'DONE'
+    })
+    const fresh: Record<string, unknown>[] = []
+    for (const task of [harnessTask('T2', ['packages/ledger/escrow.js', 'CHANGELOG.md'], { spec_card: oneWay, produces_proofs: [], read_only_refs: ['docs/settlement.txt'] }), harnessTask('T3', ['apps/api/payout-handler.js', 'CHANGELOG.md'], { spec_card: oneWay })]) {
+      const receipt = (await measureTask({ manifest: task, repo: repo.root, offlineFallback: true })) as BudgetReceipt
+      expect(receipt.verdict).toBe('ADMIT')
+      fresh.push({ ...task, receipt_hash: receipt.receipt_hash })
+    }
+    let refused: CswarmError | undefined
+    try {
+      await replanRemainingWaves({ repoRoot: repo.root, tasks: fresh, fromWave: 2, stagingHead: repo.git('rev-parse', 'HEAD') })
+    } catch (error) {
+      refused = error as CswarmError
+    }
+    expect(refused?.code, refused?.message).toBe('PLAN_CHECK_MISSING_SEAM')
+    expect(refused?.message).toContain('T3: apps/api/payout-handler.js imports packages/ledger/escrow.js')
   })
 })

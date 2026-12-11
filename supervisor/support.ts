@@ -21,12 +21,28 @@ const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim()
 const isIssue = (value: unknown): value is { code: string; message: string; task_id?: unknown } =>
   typeof value === 'object' && value !== null && typeof (value as { code?: unknown }).code === 'string' && typeof (value as { message?: unknown }).message === 'string'
 
+/**
+ * A JSON-safe copy (v0.1.16 audit W1-A F5): a cycle becomes "[Circular]", a BigInt its digits, an
+ * Error its message, a Map its entries, a Set its values.
+ */
+function plainOf(value: unknown, ancestors: readonly object[]): unknown {
+  if (typeof value === 'bigint') return String(value)
+  if (typeof value !== 'object' || value === null) return value
+  if (ancestors.includes(value)) return '[Circular]'
+  if (value instanceof Error) return value.message === '' ? value.name : value.message
+  const next = [...ancestors, value]
+  if (value instanceof Map) return [...value.entries()].map(entry => plainOf(entry, next))
+  if (value instanceof Set || Array.isArray(value)) return [...value].map(item => plainOf(item, next))
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return plainOf((value as { toJSON: () => unknown }).toJSON(), next)
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plainOf(item, next)]))
+}
+
 function compactJson(value: unknown): string {
   let text: string
   try {
-    text = JSON.stringify(value) ?? String(value)
+    text = JSON.stringify(plainOf(value, [])) ?? String(value)
   } catch {
-    text = Object.prototype.toString.call(value)
+    text = '[unserializable]'
   }
   return text.length > DETAIL_JSON_MAX_CHARS ? `${text.slice(0, DETAIL_JSON_MAX_CHARS - 3)}...` : text
 }
@@ -43,6 +59,7 @@ export function formatErrorDetail(item: unknown): string {
     return `${task === undefined ? '' : `${task}: `}${item.code}: ${message}`
   }
   if (Array.isArray(item)) return item.map(formatErrorDetail).filter(text => text !== '').join('; ')
+  if (item instanceof Error) return oneLine(item.message === '' ? item.name : item.message)
   if (typeof item === 'object' && item !== null) return compactJson(item)
   return item === undefined || item === null ? '' : oneLine(String(item))
 }

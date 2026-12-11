@@ -30,8 +30,14 @@ const EXPORTS_PER_FILE_MAX = 12
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'vendor', 'build', 'coverage', '.swarm', '.next', 'target', '__pycache__', '.venv', 'venv', '.turbo', '.cache'])
 const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py)$/
-/** Test paths: spec/, test(s)/, __tests__/ directories, or *.test.* / *.spec.* / *_test.* files. */
-export const TEST_PATH = /(^|\/)(spec|tests?|__tests__)\/|\.(test|spec)\.[^/]+$|_test\.[^/]+$/
+/** Source code by extension (tests included; TEST_PATH tells them apart). */
+export const CODE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$/
+/**
+ * Test paths: spec/, test(s)/, __tests__/ directories, *.test.* / *.spec.* code files, *_test.go /
+ * *_test.py. v0.1.16 audit: *.sql and anything under migrations/ are never tests (a destructive
+ * migration named 003_create_ab_test.sql is still a one-way door).
+ */
+export const TEST_PATH = /^(?!.*\.sql$)(?!(?:.*\/)?migrations?\/)(?:(?:.*\/)?(?:spec|tests?|__tests__)\/|.*\.(?:test|spec)\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$|.*_test\.(?:go|py)$)/
 /** v0.1.16 audit: verify/** and .swarm/** are harness artifacts (ledger, models, lint rules, plans), never product code. */
 export const ARTIFACT_PATH = /^(?:\.\/)?(?:verify|\.swarm)\//
 
@@ -153,62 +159,109 @@ function unwrapMission(mission: PlanScaffoldMission): Record<string, unknown> {
 // One-way door signals
 
 // v0.1.16 audit: word-boundary domain matches plus content evidence. A path segment names money
-// (escrow/, payments.ts) or a code line does arithmetic on a money identifier (amountCents * feeBps);
-// "Escrow" in a header string, a package name or a ledger.tsv is not a money door.
+// (escrow/, payments.ts), a code line does arithmetic or a compound assignment on a money
+// identifier (amountCents * feeBps, balanceCents -= n), a ledger-like file moves a total
+// (from.total -= n), or a payment API is called; "Escrow" in a header string, a package name, a
+// scroll amount or a load balancer is not a money door.
 const MONEY_WORDS = new Set(['money', 'cents', 'escrow', 'escrows', 'billing', 'payout', 'payouts', 'payment', 'payments', 'refund', 'refunds', 'invoice', 'invoices', 'currency', 'currencies'])
-const MONEY_IDENT = new Set(['money', 'cent', 'cents', 'amount', 'amounts', 'fee', 'fees', 'price', 'prices', 'balance', 'balances', 'payout', 'payouts', 'refund', 'refunds', 'currency', 'tax', 'subtotal'])
-const CODE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$/
-const ARITHMETIC = /(?:[\w)\]]\s*(?:[*/%]|\+(?!\+)|-(?![->]))\s*[\w(]|Math\.(?:floor|round|ceil|trunc)\b)/
+/** Identifier words that mean money on their own (feeCents, refundAmount, price). */
+const MONEY_IDENT = new Set(['money', 'cent', 'cents', 'fee', 'fees', 'price', 'prices', 'payout', 'payouts', 'refund', 'refunds', 'currency', 'tax', 'subtotal', 'escrow', 'payment', 'payments'])
+/** Words that mean money only in a money file (amount, balance, total): never alone. */
+const MONEY_WEAK = new Set(['amount', 'amounts', 'balance', 'balances', 'total', 'totals'])
+const MONEY_CONTEXT_PATH = new Set(['ledger', 'ledgers', 'wallet', 'wallets', 'account', 'accounts', 'accounting', 'checkout', 'pricing', 'transaction', 'transactions', 'bank', 'banking'])
+const ARITHMETIC = /(?:[\w)\]]\s*(?:[*/%]|\+(?![+=])|-(?![->=]))\s*[\w(]|[\w)\]]\s*[-+*/%]=\s*[\w(]|Math\.(?:floor|round|ceil|trunc)\b)/
+const PAYMENT_API = /\b(?:stripe|braintree|paypal|adyen|square)\s*\.\s*\w+|\b(?:paymentIntents|charges|refunds|transfers|payouts|checkout\.sessions)\s*\.\s*(?:create|capture|confirm|update)\s*\(/i
 const IDENT = /[A-Za-z_$][\w$]*/g
 const SCHEMA_PATH = /\.sql$|(?:^|\/)migrations?\//i
-const SCHEMA = /\b(?:CREATE|ALTER|DROP)\s+TABLE\b/i
-const DESTRUCTIVE_DB = /\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+(?:TABLE\s+)?[\w"`]/i
-const AUTH_PATH = /(?:^|[/_.-])(?:auth(?:n|z|entication|orization|orize)?|crypto|tokens?|permissions?|oauth|jwt|sessions?|passwords?|secrets?|acl|rbac)(?=$|[/_.-])/i
-const AUTH = /\b(?:jsonwebtoken|bcrypt|argon2|createHmac|createCipheriv|createSign|scrypt|passport|jwt\.sign|jwt\.verify)\b/i
-const DESTRUCTIVE = /\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bfs\.rm\(|\bfs\.unlink\(|\bunlinkSync\b|\brmSync\b|\brmdirSync\b/
+/** SQL statement form (comments are stripped first): DROP TABLE|DATABASE|SCHEMA, TRUNCATE [TABLE] name. */
+const DESTRUCTIVE_DB = /\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+TABLE\b|\bTRUNCATE\s+[\w"`.]+\s*(?:;|$|\bCASCADE\b|\bRESTART\b|['"`])/im
+/** Whole path words that name auth code; token(s) and session(s) alone never do (token-bucket, session-replay). */
+const AUTH_PATH = /(?:^|[/_.-])(?:auth(?:n|z|entication|orization|orize)?|oauth2?|jwt|permissions?|passwords?|secrets?|crypto|acl|rbac|login|credentials?)(?=$|[/_.-])/i
+/** Auth content evidence: jwt, password hashing, passport strategies, session cookies, role/permission checks, crypto sign/verify. */
+const AUTH = /\bjsonwebtoken\b|\bjwt\.(?:sign|verify|decode)\b|\b(?:bcrypt|argon2|scrypt)\b|\bpassport\.(?:authenticate|use)\b|\bpassport-[\w-]+|\b(?:express|cookie)-session\b|\bcookie\s*\(\s*['"](?:session|sid|token|auth)\w*['"]|\bset-cookie\b[^\n]*\b(?:session|sid)\b|\b(?:has|check|require|assert)(?:Permission|Role|Scope)s?\s*\(|\broles?\s*(?:===?|!==?|\.includes\s*\()|\bisAdmin\b|\bcreate(?:Hmac|Sign|Verify|Cipheriv|Decipheriv)\b|\bcrypto\.(?:sign|verify)\b|\btimingSafeEqual\b/i
+const DESTRUCTIVE_FS = /\bfs\.(?:rm|unlink|rmdir)(?:Sync)?\s*\(|\b(?:unlinkSync|rmSync|rmdirSync)\b/
+/** `rm -rf <targets>` (either flag order) up to the end of the command. */
+const RM_RF = /\brm\s+(?:-[a-zA-Z]*(?:r[a-zA-Z]*f|f[a-zA-Z]*r)[a-zA-Z]*|-[rR]\s+-f|-f\s+-[rR])\s+([^\n;&|"'`)]*(?:["'][^"'\n]*["'][^\n;&|)]*)*)/g
+/** Rebuildable build output: removing it is two-way. */
+const BUILD_ARTIFACT = /^(?:\.\/)?(?:dist|build|out|coverage|node_modules|\.cache|\.turbo|\.next|tmp|\.tmp|target)(?:\/.*)?$/
 const WORKFLOW_PATH = /^\.github\/workflows\/[^/]+\.ya?ml$/
-const DEPLOY_NAME = /^(?:deploy|release|publish|cd|prod|production)(?:[-_.][\w.-]*)?\.ya?ml$/i
+/** Path-only (content unknown): a workflow named exactly deploy/release/publish/cd/prod/production. */
+const DEPLOY_NAME = /^(?:deploy|release|publish|cd|prod|production)\.ya?ml$/i
 // Production deploy evidence in a workflow (comments stripped): a production environment, a
-// release/tag trigger, or a publish/push/apply step.
+// release trigger, or a real deploy/publish step. Not `npm ci --prod`, `push: false`, a bare `on: push`.
 const DEPLOY = [
-  /\benvironment\s*:\s*['"]?(?:prod|production)\b/i,
-  /\benvironment\s*:\s*\n\s+name\s*:\s*['"]?(?:prod|production)\b/i,
+  /\benvironment\s*:\s*['"]?(?:prod|production|live)\b/i,
+  /\benvironment\s*:\s*\n\s+name\s*:\s*['"]?(?:prod|production|live)\b/i,
   /^on\s*:.*\brelease\b/m,
   /^\s+release\s*:\s*$/m,
-  /^\s+tags\s*:/m,
-  /\b(?:npm|pnpm|yarn)\s+publish\b|\bgh\s+release\s+create\b|\bdocker\s+push\b|\bkubectl\s+apply\b|\bhelm\s+(?:upgrade|install)\b|\bterraform\s+apply\b|\bdeploy\.sh\b|--prod\b/,
+  /\b(?:npm|pnpm|yarn)\s+publish\b|\bgh\s+release\s+create\b|\bdocker\s+push\b|^\s+push\s*:\s*true\b|\bkubectl\s+(?:apply|rollout)\b|\bhelm\s+(?:upgrade|install)\b|\bterraform\s+apply\b|\b(?:flyctl|fly)\s+deploy\b|\bgh-action-pypi-publish\b|\btwine\s+upload\b|\bcargo\s+publish\b|\baws\s+s3\s+(?:sync|cp)\b[^\n]*\bs3:\/\/[\w.-]*prod|\b(?:vercel|netlify\s+deploy)\b[^\n]*--prod\b|\bdeploy\.sh\b/m,
 ]
 
 const wordsOf = (text: string): string[] => text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(word => word !== '')
 
-/** Code lines without comments and with string bodies blanked (best effort, one line at a time). */
+/**
+ * Code lines without comments, with quoted string bodies blanked; a template literal keeps only
+ * its `${...}` code (best effort, one line at a time).
+ */
 function codeLines(content: string): string[] {
-  return content.split('\n').map(line => line.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, "''").replace(/\/\*.*?\*\/|\/\/.*$|(?:^|\s)#.*$/g, '').trim()).filter(line => line !== '' && !line.startsWith('*'))
+  return content
+    .split('\n')
+    .map(line =>
+      line
+        .replace(/`(?:\\.|[^`\\])*`/g, tpl => ` ${[...tpl.matchAll(/\$\{([^}]*)\}/g)].map(hit => hit[1]).join(' ')} `)
+        .replace(/(['"])(?:\\.|(?!\1).)*\1/g, "''")
+        .replace(/\/\*.*?\*\/|\/\/.*$|(?:^|\s)#.*$/g, '')
+        .trim(),
+    )
+    .filter(line => line !== '' && !line.startsWith('*'))
 }
 
+/** Content without line comments (`//`, `#`, `--`) or one-line block comments: for SQL statement checks. */
+const uncommented = (content: string): string => content.split('\n').map(line => line.replace(/\/\*.*?\*\/|(?:^|\s)(?:\/\/|#|--).*$/g, '')).join('\n')
+
 function moneyOf(path: string, content: string): boolean {
-  if (wordsOf(path).some(word => MONEY_WORDS.has(word))) return true
-  if (!CODE_FILE.test(path)) return false
-  return codeLines(content).some(line => ARITHMETIC.test(line) && (line.match(IDENT) ?? []).some(id => wordsOf(id).some(word => MONEY_IDENT.has(word))))
+  const pathWords = wordsOf(path)
+  if (pathWords.some(word => MONEY_WORDS.has(word))) return true
+  if (!CODE_FILE.test(path) || content === '') return false
+  const context = pathWords.some(word => MONEY_CONTEXT_PATH.has(word))
+  if (PAYMENT_API.test(codeLines(content).join('\n'))) return true
+  return codeLines(content).some(line => {
+    if (!ARITHMETIC.test(line)) return false
+    const words = (line.match(IDENT) ?? []).flatMap(wordsOf)
+    return words.some(word => MONEY_IDENT.has(word)) || (context && words.some(word => MONEY_WEAK.has(word)))
+  })
+}
+
+/** `rm -rf` of anything but rebuildable build output, or an fs removal call. */
+function destructiveFsOf(content: string): boolean {
+  if (DESTRUCTIVE_FS.test(content)) return true
+  for (const hit of content.matchAll(RM_RF)) {
+    const targets = (hit[1] ?? '').trim().split(/\s+/).map(target => target.replace(/^["']|["']$/g, '').replace(/\/+$/, '')).filter(target => target !== '')
+    if (targets.length === 0 || targets.some(target => !BUILD_ARTIFACT.test(target))) return true
+  }
+  return false
 }
 
 function prodDeployOf(path: string, content: string): boolean {
   if (!WORKFLOW_PATH.test(path)) return false
-  if (DEPLOY_NAME.test(posix.basename(path))) return true
+  if (content === '') return DEPLOY_NAME.test(posix.basename(path))
   const text = content.split('\n').map(line => line.replace(/(^|\s)#.*$/, '$1')).join('\n')
   return DEPLOY.some(pattern => pattern.test(text))
 }
 
 /**
  * Hard-to-reverse signals of one file, by path and (when given) content; empty means two-way.
- * Tests, verify/** and .swarm/** artifacts and *.md are always two-way (v0.1.16 audit).
+ * Tests, verify/** and .swarm/** artifacts and *.md are always two-way. v0.1.16 audit: auth needs a
+ * whole auth path word or auth code; destructive-fs ignores build output; prod-deploy needs a real
+ * deploy step when the content is known.
  */
 export function oneWaySignalsOf(path: string, content: string): string[] {
   if (TEST_PATH.test(path) || ARTIFACT_PATH.test(path) || /\.(?:md|mdx|markdown)$/i.test(path)) return []
   const out: string[] = []
   const lower = path.toLowerCase()
   if (moneyOf(path, content)) out.push('money')
-  if (SCHEMA_PATH.test(lower) || SCHEMA.test(content)) out.push('schema')
+  // v0.1.16 audit: schema is a .sql / migrations/ file; SQL text in other code is not (a help string).
+  if (SCHEMA_PATH.test(lower)) out.push('schema')
   if (AUTH_PATH.test(lower) || AUTH.test(content)) out.push('auth')
   if (posix.basename(path) === 'package.json' && content !== '') {
     let manifest: unknown
@@ -219,8 +272,8 @@ export function oneWaySignalsOf(path: string, content: string): string[] {
     }
     if (isRecord(manifest) && (manifest.exports !== undefined || manifest.main !== undefined)) out.push('public-exports')
   }
-  if (DESTRUCTIVE.test(content)) out.push('destructive-fs')
-  if (DESTRUCTIVE_DB.test(content)) out.push('destructive-db')
+  if (destructiveFsOf(content)) out.push('destructive-fs')
+  if (DESTRUCTIVE_DB.test(uncommented(content))) out.push('destructive-db')
   if (prodDeployOf(path, content)) out.push('prod-deploy')
   return out
 }
@@ -333,6 +386,22 @@ function resolveSubpath(reader: WalkReader, map: SubpathMap, spec: string): stri
 }
 
 const IMPORTISH = /\b(?:import|require|from|export)\b/
+
+/**
+ * The lines of a JS/TS file that can carry an import specifier. v0.1.16 audit (F8): a statement
+ * split before its specifier (`import {x}` / `from` / `'./a'`) keeps up to 3 following lines.
+ */
+function importishLines(text: string): string {
+  const out: string[] = []
+  let carry = 0
+  for (const line of text.split('\n')) {
+    const hit = IMPORTISH.test(line)
+    if (!hit && carry === 0) continue
+    out.push(line)
+    carry = /['"`]/.test(line) ? 0 : hit ? 3 : carry - 1
+  }
+  return out.join('\n')
+}
 const HASH_SPECIFIER = /\b(?:from\s*|import\s*\(\s*|import\s*|require\s*\(\s*)(['"])(#[^'"\r\n]+)\1/g
 
 function nearestPackageDir(reader: WalkReader, file: string): string | undefined {
@@ -396,7 +465,7 @@ function importsOfText(scan: ImportScan, file: string, text: string): string[] {
   // JS/TS: only the lines that can carry a specifier are comment-stripped and scanned (a large
   // file is mostly body); Python/Go/PHP import blocks span lines, so they are scanned whole.
   const isJs = languageOf(file) === 'js'
-  const importText = isJs ? text.split('\n').filter(line => IMPORTISH.test(line)).join('\n') : text
+  const importText = isJs ? importishLines(text) : text
   let imports: string[] = []
   try {
     imports = scanLocalImports(reader, file, importText, config)

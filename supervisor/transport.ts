@@ -1000,7 +1000,7 @@ const candidateShape = {
   receipt_hash: z.string().describe("The receipt_hash measure_task answered ADMIT with, unchanged.").optional(),
   task_mode: z.enum(TASK_MODES as [string, ...string[]]).describe('How the worker proves it: feature (default), bugfix, refactor or wiring.').optional(),
   test_seam: z.string().max(TEST_SEAM_MAX_CHARS).describe('The public interface the tests cross: API, CLI, endpoint or package boundary.').optional(),
-  spec_card: z.object({}).loose().describe('Rule 2c card; the worker gets it as <SPEC_CARD>. boundary_matrix rows {case,input,expected,kind?}: kind "on_point" | "off_point" (or on_point/on-point/on point anywhere in the row) marks a threshold side.').optional(),
+  spec_card: z.object({}).loose().describe('Rule 2c card; the worker gets it as <SPEC_CARD>. boundary_matrix rows {case,input,expected,kind?}: kind "on_point" | "off_point" (or on_point/on-point/on point anywhere in the row) marks a threshold side; else >= 2 rows with distinct input and expected.').optional(),
 }
 const candidateArg = z.object(candidateShape).loose()
 /** Candidates one batched measure_task call takes. */

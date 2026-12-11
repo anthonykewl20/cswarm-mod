@@ -655,7 +655,7 @@ export type TaskPacket = {
 export type SpecCardPlaybook = 'bugfix' | 'feature' | 'refactor' | 'migration' | 'devops'
 export type SpecCardDoorType = 'two_way' | 'one_way'
 export type SpecCardBoundaryKind = 'on_point' | 'off_point'
-/** v0.1.16 audit: `kind` marks the row's side of a threshold (else an on_point/off_point token anywhere in the row). */
+/** v0.1.16 audit: `kind` (any case) marks the row's side of a threshold (else an on_point/off_point token anywhere in the row). */
 export type SpecCardBoundary = { case: string; input: string; expected: string; kind?: SpecCardBoundaryKind }
 export type SpecCardSeam = { upstream_files: string[]; invariant: string }
 export type SpecCard = {
@@ -669,8 +669,8 @@ export type SpecCard = {
   /** Strings the code must carry byte for byte (headers, codes, keys). */
   verbatim_literals: string[]
   /**
-   * Threshold logic carries an on_point and an off_point row (`kind`, or on_point / on-point / on point
-   * anywhere in case/input/expected), or >= 2 distinct input -> expected rows, one passing, one rejected.
+   * Threshold logic carries an on_point row and a different off_point row (`kind`, or on_point / on-point /
+   * on point anywhere in case/input/expected), or >= 2 rows with different inputs and different expected outcomes.
    */
   boundary_matrix: SpecCardBoundary[]
   /** Every error class, ending with an `otherwise:` rule. */
@@ -724,7 +724,8 @@ function checkSpecCard(value: unknown, path: string, errors: Errors): void {
     const entry = readObject(row, at, errors, ['case', 'input', 'expected'], ['kind'])
     if (entry === undefined) return
     for (const key of ['case', 'input', 'expected'] as const) readSpecLine(entry[key], `${at}.${key}`, errors, SPEC_CARD_ITEM_MAX_CHARS)
-    if (entry.kind !== undefined) readEnum(entry.kind, `${at}.kind`, errors, SPEC_CARD_BOUNDARY_KINDS)
+    // v0.1.16 audit (W1-A F6): kind is case-insensitive (ON_POINT marks the on side too).
+    if (entry.kind !== undefined) readEnum(typeof entry.kind === 'string' ? entry.kind.toLowerCase() : entry.kind, `${at}.kind`, errors, SPEC_CARD_BOUNDARY_KINDS)
   })
   if (card.seam_contract !== undefined) {
     const at = child(path, 'seam_contract')

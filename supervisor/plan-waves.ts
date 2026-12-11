@@ -114,10 +114,15 @@ const REQUIRED_TASK_FIELDS = [
   'receipt_hash',
 ] as const
 
-/** v0.1.16 audit: a refusal with more than one issue lists every one, `T1: CODE: message` per line. */
+/**
+ * v0.1.16 audit: a refusal with more than one issue opens with `N plan-check issues: CODE1, CODE2:`
+ * (so the codes survive the board's 300-char reason clip), then lists each issue once,
+ * `T1: CODE: message` per line.
+ */
 function fail(issues: PlanIssue[]): never {
   const first = issues[0] as PlanIssue
-  const summary = issues.length === 1 ? first.message : `${first.message} (and ${issues.length - 1} more issue(s)):${formatErrorDetails(issues, '', Number.POSITIVE_INFINITY)}`
+  const codes = [...new Set(issues.map(issue => issue.code))].join(', ')
+  const summary = issues.length === 1 ? first.message : `${issues.length} plan-check issues: ${codes}:${formatErrorDetails(issues, '', Number.POSITIVE_INFINITY)}`
   throw new CswarmError(first.code, summary, issues)
 }
 
