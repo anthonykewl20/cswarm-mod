@@ -340,11 +340,17 @@ function paths(value: unknown, allowLineRange: boolean): string[] {
   return out
 }
 
-/** Cuts text to `max` chars on a word boundary when one is close, with a trailing ellipsis. */
+/** v0.1.16 audit P2-15: a cut that ends on a high surrogate drops it, so no lone half of an emoji is written out. */
+function wholeCodePoints(text: string): string {
+  const last = text.charCodeAt(text.length - 1)
+  return last >= 0xd800 && last <= 0xdbff ? text.slice(0, -1) : text
+}
+
+/** Cuts text to `max` chars on a word boundary when one is close, with a trailing ellipsis (never mid-surrogate). */
 export function truncateDeterministic(text: string, max: number): string {
   if (text.length <= max) return text
-  if (max <= 1) return text.slice(0, Math.max(0, max))
-  const cut = text.slice(0, max - 1)
+  if (max <= 1) return wholeCodePoints(text.slice(0, Math.max(0, max)))
+  const cut = wholeCodePoints(text.slice(0, max - 1))
   const space = cut.lastIndexOf(' ')
   return `${(space >= max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`
 }

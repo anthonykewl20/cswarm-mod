@@ -359,28 +359,29 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
 const PLAN_CHECK_ADVICE = /;?\s*fix the spec_card \(or contract\), re-measure and plan_waves again\.?$/
 
 /** v0.1.16 audit P2-15: an over-budget measurement as text: the task, the overshoot, the sizes and the biggest file. */
-function describeSplit(id: string, measured: Record<string, unknown>): string {
+export function describeSplit(id: string, measured: Record<string, unknown>): string {
   const pieces = Array.isArray(measured.largest_first_breakdown) ? (measured.largest_first_breakdown as { spec?: unknown }[]) : []
-  const file = pieces.map(piece => piece.spec).find((spec): spec is string => typeof spec === 'string' && spec !== '(framing)')
+  const file = pieces.map(piece => piece?.spec).find((spec): spec is string => typeof spec === 'string' && spec !== '(framing)')
   const over = typeof measured.over_by === 'number' ? ` over by ${measured.over_by.toLocaleString('en-US')} tokens` : ' over budget'
   const sizes = typeof measured.measured_initial === 'number' && typeof measured.max_initial_allowed === 'number' ? ` (${measured.measured_initial.toLocaleString('en-US')} of ${measured.max_initial_allowed.toLocaleString('en-US')} allowed)` : ''
   return `${id}${over}${sizes}${file === undefined ? '' : `, largest ${file}`}`
 }
 
 /**
- * v0.1.16 audit P2-15: the ONE place a refusal becomes text. A CswarmError renders as `CODE: message`
- * (string details appended); several PlanIssues as `CODE1, CODE2 (N issues): first message (+N-1 more)`
- * with the orchestrator-addressed advice stripped; a Map of task id -> MUST_SPLIT measurement as
- * `MUST_SPLIT: T1 over by N tokens (m of M allowed), largest src/x.ts; T2, T3, T4 (+N more)`.
+ * v0.1.16 audit P2-15: the ONE place a thrown refusal becomes text; it never throws. A CswarmError
+ * renders as `CODE: message` (string details appended); several PlanIssues as
+ * `CODE1, CODE2 (N issues): first message (+N-1 more)` with the orchestrator-addressed advice stripped.
  */
 export function describeRefusal(source: unknown): string {
-  if (source instanceof Map) {
-    // The first task in full, the rest as ids: up to 4 ids, then `+N more`.
-    const entries = [...(source as Map<string, Record<string, unknown>>)]
-    const rest = entries.slice(1).map(([id]) => id)
-    return `MUST_SPLIT: ${describeSplit(entries[0]![0], entries[0]![1])}${rest.length === 0 ? '' : `; ${rest.slice(0, 3).join(', ')}${rest.length > 3 ? ` (+${rest.length - 3} more)` : ''}`}`
+  try {
+    return describeRefusalUnsafe(source)
+  } catch {
+    return 'ERROR: [unprintable]'
   }
-  if (!(source instanceof CswarmError)) return `ERROR: ${source instanceof Error ? source.message : safeText(source)}`
+}
+
+function describeRefusalUnsafe(source: unknown): string {
+  if (!(source instanceof CswarmError)) return `ERROR: ${source instanceof Error ? (typeof source.message === 'string' ? source.message : safeText(source.message)) : safeText(source)}`
   const details = Array.isArray(source.details) ? (source.details as unknown[]) : []
   const issues = details.filter((item): item is { code?: unknown; message: string } => typeof item === 'object' && item !== null && typeof (item as { message?: unknown }).message === 'string')
   if (issues.length === 0) {
@@ -394,13 +395,22 @@ export function describeRefusal(source: unknown): string {
   return `${codes.join(', ')} (${issues.length} issues): ${first} (+${issues.length - 1} more)`
 }
 
-/** A non-Error throw as text: strings as they are, anything else as JSON (never `[object Object]`). */
+/** Any thrown value as text: strings as they are, objects as JSON (cycles as "[Circular]", BigInt as digits); never `[object Object]`. */
 function safeText(value: unknown): string {
   if (typeof value === 'string') return value
+  if (typeof value === 'bigint') return value.toString()
   try {
-    return JSON.stringify(value) ?? String(value)
+    const seen = new WeakSet<object>()
+    const json = JSON.stringify(value, (_key, item: unknown) => {
+      if (typeof item === 'bigint') return item.toString()
+      if (typeof item !== 'object' || item === null) return item
+      if (seen.has(item)) return '[Circular]'
+      seen.add(item)
+      return item
+    })
+    return json ?? String(value)
   } catch {
-    return Object.prototype.toString.call(value)
+    return typeof value === 'object' && value !== null ? '[unprintable object]' : String(value)
   }
 }
 
@@ -414,7 +424,7 @@ function describeLast(last: { runId: string; turn: number; max: number; text: st
 
 function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
   // eslint-disable-next-line no-control-regex
-  const flat = text.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim()
+  const flat = text.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim()
   return truncateDeterministic(flat === '' ? '-' : flat, max)
 }
 
@@ -1163,7 +1173,7 @@ export class SwarmEngine {
           measureTask: async candidate => {
             try {
               const measured = await this.measure(candidate, stagingHead)
-              if (measured.verdict !== 'ADMIT') refused(describeRefusal(new Map([[typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>]])))
+              if (measured.verdict !== 'ADMIT') refused(`MUST_SPLIT: ${describeSplit(typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>)}`)
               return measured
             } catch (error) {
               refused(describeRefusal(error))
