@@ -20,6 +20,10 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
   - **One safe serializer everywhere.** The last `error instanceof Error ? error.message : String(error)` sites (CLI health checks, agent lint, workflow audit, verify ledger, worktree manager, NDJSON, deterministic runner, gh formatting) use `thrownText`, so a thrown plain object never prints `[object Object]`. `formatErrorDetail(s)`, `CswarmError`, `messageOf` and `errorJson` survive a revoked Proxy. Threshold logic no longer fires on `Promise<number> 3`.
   - **Known gaps** (README › Plan check): Python/Go auth, deploys outside the known CI files, lowercase SQL strings.
 
+### Known limits
+
+- An orchestrator that stops by itself without writing a plan ends `FAILED` on the board but `DONE` in the `/swarm-status` ledger, because the engine no longer emits a correcting `AGENT_USAGE` event. True turn exhaustion (`error_max_turns`, a thrown turn limit) shows `FAILED` in both, and the wake-up reason names the last refusal either way.
+
 ## [0.1.16] - 2026-12-11
 
 Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. Last, 100x verification: block and seam property models, a git-tracked `verify/ledger.tsv` with `/swarm-verify`, and strict assurance tiers in every wake-up. And the Michelin Kitchen orchestrator: a $0 plan scaffold, spec cards with a plan check, an in-loop agent lint, a post-wave seam check, first-pass-yield telemetry and a lint ratchet. `docs/assets/` is not in the npm package.
