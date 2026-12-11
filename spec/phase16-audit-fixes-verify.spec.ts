@@ -5,7 +5,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -1323,4 +1323,81 @@ describe('W1-B r5 F8: a runner that dies without a result is a crash, never a re
     expect(out).toMatch(/^pass gate\. block, bounded \(not a proof\) .*1 crashed \(counted killed\)/)
     expect(code).toBe(0)
   })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Judge round 6 (W1-B-fix6): an unusable lock path never loops forever; a dead runner is never a real kill of its file
+
+// limits.mjs is imported for nothing: its `!==` site makes the runner exit before it prints a result.
+const LIMITS_EXIT = "const LIMIT = 2\nif (LIMIT !== 2) process.exit(3)\nexport const LIMITS = { big: LIMIT > 1 }\n"
+
+/** Runs the bundled CLI as a child with a hard kill: a regression that spins fails the test instead of hanging the worker. */
+async function verifyWithin(repo: TempRepo, ms: number, ...argv: string[]): Promise<{ code: number | null; out: string; hung: boolean; ms: number }> {
+  const run = spawnVerify(repo, ...argv)
+  const started = Date.now()
+  const hung = (await Promise.race([run.done.then(() => false), new Promise<boolean>(resolve => setTimeout(() => resolve(true), ms))])) as boolean
+  if (hung) run.child.kill('SIGKILL')
+  const end = await run.done
+  return { code: end.code, out: run.out(), hung, ms: Date.now() - started }
+}
+
+describe('W1-B r6 F9: a lock path that is not a readable lock file fails closed, never spins', () => {
+  const unusable: Array<[string, (repo: TempRepo) => void]> = [
+    ['a directory', repo => mkdirSync(lockAt(repo))],
+    ['a dangling symlink', repo => symlinkSync(join(repo.root, 'no-such-target'), lockAt(repo))],
+    ['an unreadable file', repo => writeFileSync(lockAt(repo), '{"pid":1}', { mode: 0o000 })],
+  ]
+  for (const [name, plant] of unusable) {
+    for (const sub of ['run', 'mutate']) {
+      it(`F9: ${sub} with ${name} at the lock path waits waitMs, then VERIFY_LOCKED, exit 1, and removes nothing`, async () => {
+        if (name === 'an unreadable file' && process.getuid?.() === 0) return
+        const repo = gateRepo()
+        repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]))
+        plant(repo)
+        vi.stubEnv('CSWARM_VERIFY_LOCK_WAIT_MS', '300')
+        try {
+          const res = await verifyWithin(repo, 8_000, sub)
+          expect(res.hung, 'the run ignored its wait and kept spinning').toBe(false)
+          expect(res.out).toMatch(/^BROKEN VERIFY_LOCKED: .*\.cswarm-verify\.lock.*not a readable lock file/)
+          expect(res.code).toBe(1)
+          expect(res.ms).toBeGreaterThanOrEqual(250)
+          expect(lstatSync(lockAt(repo), { throwIfNoEntry: false })).toBeDefined()
+          expect(readFileSync(join(repo.root, 'src/gate.mjs'), 'utf8')).toBe(GATE)
+        } finally {
+          vi.unstubAllEnvs()
+          if (name === 'an unreadable file') chmodSync(lockAt(repo), 0o600)
+        }
+      }, 30_000)
+    }
+  }
+
+  it('F9: SIGTERM ends a run waiting on an unusable lock path (exit 143) and removes nothing', async () => {
+    const repo = gateRepo()
+    mkdirSync(lockAt(repo))
+    vi.stubEnv('CSWARM_VERIFY_LOCK_WAIT_MS', '60000')
+    const run = spawnVerify(repo, 'run')
+    try {
+      await new Promise(resolve => setTimeout(resolve, 800))
+      run.child.kill('SIGTERM')
+      const end = await Promise.race([run.done, new Promise<'hung'>(resolve => setTimeout(() => resolve('hung'), 5_000))])
+      expect(end, 'SIGTERM was ignored').toEqual({ code: 143, signal: null })
+      expect(statSync(lockAt(repo)).isDirectory()).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+      run.child.kill('SIGKILL')
+    }
+  }, 30_000)
+})
+
+describe('W1-B r6 F10: a dead runner is never a real kill of its file (plant P6)', () => {
+  it('F10/P6: a covered file whose only detected mutant exits the runner is crash-only: FAIL, exit 1', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/limits.mjs'], { 'src/dispatcher.mjs': DISP_USES_NOTHING, 'src/limits.mjs': LIMITS_EXIT })
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^FAIL gate\. SURVIVING_MODEL_MUTANT: .*src\/limits\.mjs.*only crashed or timed out/)
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail', red_proven: false })
+    const row = gateRow({ covered_files: ['src/dispatcher.mjs', 'src/limits.mjs'] })
+    const tally = await mutateRow(repo.root, row, await runRowModel(repo.root, row), 1)
+    expect(tally.crash_only).toEqual(['src/limits.mjs'])
+  }, 60_000)
 })

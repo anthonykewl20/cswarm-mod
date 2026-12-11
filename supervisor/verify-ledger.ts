@@ -624,7 +624,18 @@ async function acquireVerifyLock(root: string, waitMs: number): Promise<{ path: 
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw new CswarmError('VERIFY_LOCKED', `${VERIFY_LOCK}: ${messageOf(error)}`)
     }
     const seen = readLock(path)
-    if (seen === undefined) continue
+    if (seen === undefined) {
+      // W1-B r6: gone between open and read is a race (retry at once); a path that stays but cannot be read
+      // (directory, dangling symlink, unreadable file) is never followed or removed: wait out waitMs, then refuse.
+      if (lstatSync(path, { throwIfNoEntry: false }) === undefined) {
+        await new Promise(resolve => setTimeout(resolve, 1))
+        continue
+      }
+      const waitedInvalid = Date.now() - started
+      if (waitedInvalid >= waitMs) throw new CswarmError('VERIFY_LOCKED', `VERIFY_LOCKED: ${path} is not a readable lock file (a directory, a dangling symlink or an unreadable file); waited ${waitedInvalid} ms; remove it by hand once no verify run is using this tree`)
+      await new Promise(resolve => setTimeout(resolve, Math.min(LOCK_POLL_MS, Math.max(1, waitMs - waitedInvalid))))
+      continue
+    }
     const stale = seen.body === undefined ? seen.ageMs >= LOCK_UNWRITTEN_GRACE_MS : !pidAlive(seen.body.pid)
     if (stale) {
       // Break it by rename (atomic), then check what was moved: a fresh lock taken meanwhile goes back.
