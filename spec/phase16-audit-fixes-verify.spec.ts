@@ -970,7 +970,9 @@ describe('W1-B r4 F1: the restore sweep never clobbers a user edit; Ctrl-C resto
       const edit = `${HANG_DISP}// the user's own edit\n`
       repo.write('src/dispatcher.mjs', edit)
       const { out } = await cli(repo, 'run')
-      expect(out.split('\n')[0]).toMatch(/^warning \.cswarm-mutant-backup\.\d+: src\/dispatcher\.mjs changed since the interrupted mutant run; left as is/)
+      // W1-B r5: the killed run's lock is stale (its pid is dead) and is broken first.
+      expect(out.split('\n')[0]).toMatch(/^warning \.cswarm-verify\.lock: broke a stale lock of pid \d+ \(not alive\)$/)
+      expect(out.split('\n')[1]).toMatch(/^warning \.cswarm-mutant-backup\.\d+: src\/dispatcher\.mjs changed since the interrupted mutant run; left as is/)
       expect(out).not.toContain('restored src/dispatcher.mjs')
       expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(edit)
       expect(backupsIn(repo.root).filter(name => !name.endsWith('.stale'))).toEqual([])
@@ -1120,5 +1122,205 @@ describe('W1-B r4 F5: grandchildren, open handles (K2, K13, K14)', () => {
     const report = await verifyRun(repo.root, [], { modelTimeoutMs: 20_000 })
     expect(report.lines.map(line => line.line)).toEqual(['pass gate. block, exhaustive (3 states)'])
     expect(Date.now() - started).toBeLessThan(15_000)
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Judge round 5 (W1-B-fix5): one verify run per tree, crash-only files, a runner that dies without a result
+
+const LOCK = '.cswarm-verify.lock'
+const lockAt = (repo: TempRepo): string => join(repo.root, LOCK)
+/** A lock as another verify run leaves it while it works. */
+function holdLock(repo: TempRepo, pid: number): void {
+  writeFileSync(lockAt(repo), JSON.stringify({ pid, started_at: new Date().toISOString(), token: `other-${pid}` }))
+}
+const sleeper = (): ChildProcess => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' })
+const ledgerText = (repo: TempRepo): string => readFileSync(join(repo.root, 'verify/ledger.tsv'), 'utf8')
+
+describe('W1-B r5 F6: one verify run per tree (an exclusive lock)', () => {
+  it('F6: run takes the lock (pid and start time) while it works and releases it at the end; the lock is git-ignored', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA })
+    const run = verifyRun(repo.root)
+    expect(await until(() => existsSync(lockAt(repo)), 10_000), 'no lock while the run works').toBe(true)
+    const lock = JSON.parse(readFileSync(lockAt(repo), 'utf8')) as { pid: number; started_at: string }
+    expect(lock.pid).toBe(process.pid)
+    expect(Number.isNaN(Date.parse(lock.started_at))).toBe(false)
+    expect((await run).lines.map(line => line.line)).toEqual(['pass gate. block, exhaustive (3 states)'])
+    expect(existsSync(lockAt(repo))).toBe(false)
+    expect(repo.git('check-ignore', LOCK)).toBe(LOCK)
+    expect(readFileSync(join(PLUGIN_ROOT, '.gitignore'), 'utf8').split('\n')).toContain(`/${LOCK}`)
+  })
+
+  it('F6: a live lock makes run and mutate wait a bounded time, then refuse with VERIFY_LOCKED, exit 1; nothing is written', async () => {
+    const repo = gateRepo()
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]))
+    const other = sleeper()
+    vi.stubEnv('CSWARM_VERIFY_LOCK_WAIT_MS', '400')
+    try {
+      holdLock(repo, other.pid as number)
+      const before = ledgerText(repo)
+      for (const sub of ['run', 'mutate']) {
+        const started = Date.now()
+        const { code, out } = await cli(repo, sub)
+        expect(out).toMatch(new RegExp(`^BROKEN VERIFY_LOCKED: another verify run \\(pid ${other.pid}\\) holds ${LOCK.replaceAll('.', '\\.')}`))
+        expect(code).toBe(1)
+        expect(Date.now() - started).toBeGreaterThanOrEqual(350)
+        expect(ledgerText(repo)).toBe(before)
+        expect(readFileSync(join(repo.root, 'src/gate.mjs'), 'utf8')).toBe(GATE)
+        expect((JSON.parse(readFileSync(lockAt(repo), 'utf8')) as { pid: number }).pid).toBe(other.pid)
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      other.kill('SIGKILL')
+    }
+  })
+
+  it('F6: a run waits for a live lock to be released, then runs', async () => {
+    const repo = gateRepo()
+    const other = sleeper()
+    vi.stubEnv('CSWARM_VERIFY_LOCK_WAIT_MS', '20000')
+    try {
+      holdLock(repo, other.pid as number)
+      setTimeout(() => rmSync(lockAt(repo), { force: true }), 600)
+      const started = Date.now()
+      const { code, out } = await cli(repo, 'run')
+      expect(out).toBe('pass gate. block, exhaustive (3 states)')
+      expect(code).toBe(0)
+      expect(Date.now() - started).toBeGreaterThanOrEqual(550)
+      expect(existsSync(lockAt(repo))).toBe(false)
+    } finally {
+      vi.unstubAllEnvs()
+      other.kill('SIGKILL')
+    }
+  })
+
+  it('F6: a stale lock (its pid is dead) is broken with a one-line warning and the run goes on', async () => {
+    const repo = gateRepo()
+    const dead = deadPid()
+    holdLock(repo, dead)
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toBe(`warning ${LOCK}: broke a stale lock of pid ${dead} (not alive)\npass gate. block, exhaustive (3 states)`)
+    expect(code).toBe(0)
+    expect(existsSync(lockAt(repo))).toBe(false)
+  })
+
+  it('F6: status and cover never say pass or COVERED while another run holds the lock (it may have a mutant on disk)', async () => {
+    const repo = gateRepo()
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]))
+    expect((await cli(repo, 'status')).code).toBe(0)
+    const other = sleeper()
+    try {
+      holdLock(repo, other.pid as number)
+      const status = await cli(repo, 'status')
+      expect(status.out.split('\n')[0]).toMatch(/^BROKEN VERIFY_LOCKED: another verify run \(pid \d+\) holds /)
+      expect(status.code).toBe(1)
+      const cover = await cli(repo, 'cover', 'src/gate.mjs')
+      expect(cover.out).not.toContain('COVERED')
+      expect(cover.code).toBe(1)
+    } finally {
+      other.kill('SIGKILL')
+    }
+    rmSync(lockAt(repo), { force: true })
+    expect(await cli(repo, 'cover', 'src/gate.mjs')).toEqual({ code: 0, out: 'COVERED (gate) src/gate.mjs' })
+  })
+
+  it('F6: SIGTERM of a run mid-mutant releases the lock', { timeout: 150_000 }, async () => {
+    const repo = hangRepo()
+    const run = spawnVerify(repo, 'run')
+    try {
+      expect(await until(() => readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8') === HANG_MUTANT && runners(repo.root).length > 0, 90_000), 'the looping mutant never ran').toBe(true)
+      expect(existsSync(lockAt(repo))).toBe(true)
+      run.child.kill('SIGTERM')
+      expect(await run.done).toEqual({ code: 143, signal: null })
+      expect(existsSync(lockAt(repo))).toBe(false)
+      expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(HANG_DISP)
+    } finally {
+      run.child.kill('SIGKILL')
+      killRunners(repo.root)
+    }
+  })
+
+  it('F6: two verify run processes in one tree never leave a mutant on disk nor pin one in the ledger', { timeout: 240_000 }, async () => {
+    for (let i = 0; i < 3; i++) {
+      const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA })
+      repo.commit('fixture')
+      const a = spawnVerify(repo, 'run')
+      const b = spawnVerify(repo, 'run')
+      const ends = await Promise.all([a.done, b.done])
+      for (const [n, end] of ends.entries()) {
+        const out = [a, b][n]?.out() ?? ''
+        expect(end.code === 0 || (end.code === 1 && out.includes('VERIFY_LOCKED')), out).toBe(true)
+      }
+      expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(DISP)
+      expect(readFileSync(join(repo.root, 'src/quota.mjs'), 'utf8')).toBe(QUOTA)
+      expect(backupsIn(repo.root)).toEqual([])
+      expect(existsSync(lockAt(repo))).toBe(false)
+      expect(await cli(repo, 'cover', 'src/dispatcher.mjs')).toEqual({ code: 0, out: 'COVERED (gate) src/dispatcher.mjs' })
+    }
+  })
+})
+
+// limits.mjs is imported for nothing: its `>` site survives, its `!==` site throws at import (a crash, not an assertion).
+const LIMITS_THROW = "const LIMIT = 2\nif (LIMIT !== 2) throw new Error('bad import')\nexport const LIMITS = { big: LIMIT > 1 }\n"
+const DISP_USES_NOTHING = "import { LIMITS } from './limits.mjs'\nvoid LIMITS\nexport function dispatch(used, limit) {\n  return used >= 0 && used < limit ? used + 1 : -1\n}\n"
+
+describe('W1-B r5 F7: a covered file whose only detected mutants crashed or timed out is never COVERED', () => {
+  it('F7: run fails the row naming the crash-only file, exit 1; status and cover follow', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/limits.mjs'], { 'src/dispatcher.mjs': DISP_USES_NOTHING, 'src/limits.mjs': LIMITS_THROW })
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^FAIL gate\. SURVIVING_MODEL_MUTANT: .*src\/limits\.mjs.*only crashed or timed out/)
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified', red_proven: false })
+    expect((await cli(repo, 'status')).code).toBe(1)
+    const cover = await cli(repo, 'cover', 'src/limits.mjs')
+    expect(cover.out).not.toContain('COVERED')
+    expect(cover.code).toBe(1)
+  })
+
+  it('F7: mutateRow keeps trying a crash-only file and reports it in crash_only; mutantVerdict fails it', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/limits.mjs'], { 'src/dispatcher.mjs': DISP_USES_NOTHING, 'src/limits.mjs': LIMITS_THROW })
+    const row = gateRow({ covered_files: ['src/dispatcher.mjs', 'src/limits.mjs'] })
+    const baseline = await runRowModel(repo.root, row)
+    const tally = await mutateRow(repo.root, row, baseline, 1)
+    expect(tally).toMatchObject({ crashed: 1, undetected: [], crash_only: ['src/limits.mjs'] })
+    const verdict = mutantVerdict(gateRow(), baseline, tally)
+    expect(verdict).toMatchObject({ ok: false, status: 'fail', red_proven: false, code: 'SURVIVING_MODEL_MUTANT' })
+    expect(verdict.note).toContain('src/limits.mjs')
+    const result = { ok: true, assurance_level: 'exhaustive' as const, truncated: false, states_visited: 3, liveness_verdict: 'proved' as const }
+    const base = { killed: 4, tested: 5, total_sites: 5, survivors: ['src/limits.mjs:3 >->>='], baseline_ms: 1, cap: 12, undetected: [], timed_out: 1, crashed: 0 }
+    expect(mutantVerdict(gateRow(), result, { ...base, crash_only: ['src/limits.mjs'] })).toMatchObject({ ok: false, code: 'SURVIVING_MODEL_MUTANT' })
+  })
+
+  it('F7: mutate on a hand-pinned pass row with a crash-only file prints FAIL and sets the row fail', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/limits.mjs'], { 'src/dispatcher.mjs': DISP_USES_NOTHING, 'src/limits.mjs': LIMITS_THROW })
+    const draft = gateRow({ covered_files: ['src/dispatcher.mjs', 'src/limits.mjs'], status: 'pass', tier: 'bounded', red_proven: true })
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...draft, files_sha256: filesSha256(repo.root, pinnedFiles(draft)) }]))
+    const { code, out } = await cli(repo, 'mutate')
+    expect(out).toMatch(/^FAIL gate\. mutants .*SURVIVING_MODEL_MUTANT: .*src\/limits\.mjs.*only crashed or timed out/)
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)?.status).toBe('fail')
+    expect((await cli(repo, 'cover', 'src/limits.mjs')).code).toBe(1)
+  })
+})
+
+// `!==` -> `===` on line 2 makes the runner exit before it prints a result.
+const EXIT_DISP = "const LIMIT = 2\nif (LIMIT !== 2) process.exit(3)\nexport function dispatch(used, limit) {\n  return used >= 0 && used < limit ? used + 1 : -1\n}\n"
+
+describe('W1-B r5 F8: a runner that dies without a result is a crash, never a real kill', () => {
+  it('F8/L10: a blind model whose only "kill" is a mutant that exits the runner is INSENSITIVE, exit 1', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': EXIT_DISP }, BLIND_DISP_MODEL)
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^FAIL gate\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0\/\d+ .*1 crashed not counted without a real kill/)
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail', red_proven: false })
+  })
+
+  it('F8: the dead runner throws MODEL_ERROR "without a result"; a real model counts it crashed, never exhaustive', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': EXIT_DISP.replace('LIMIT !== 2', 'LIMIT === 2') })
+    await expect(runRowModel(repo.root, gateRow())).rejects.toThrow(/the model process exited \S+ without a result/)
+    repo.write('src/dispatcher.mjs', EXIT_DISP)
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^pass gate\. block, bounded \(not a proof\) .*1 crashed \(counted killed\)/)
+    expect(code).toBe(0)
   })
 })

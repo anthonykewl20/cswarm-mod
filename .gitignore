@@ -9,3 +9,4 @@ coverage/
 .env*
 .eval-staging/
 /.cswarm-mutant-backup*
+/.cswarm-verify.lock

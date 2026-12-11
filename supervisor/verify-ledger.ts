@@ -16,7 +16,7 @@
 // `files_sha256` pins each row to the bytes of its covered files and (block / seam) its model file:
 // an edit to either after the last sync makes the row STALE until `verify run` re-checks it.
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join, sep } from 'node:path'
 
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH, VERIFY_MODEL_FILE } from '../shared/verify-paths'
@@ -311,14 +311,17 @@ export function verifyStatus(root: string, now: () => number = () => performance
   const view = fileView(root)
   const rows = ledger.rows.map(row => rowStatus(root, row, view))
   const elapsed = Math.round(now() - started)
+  // W1-B r5: a live run may have a mutant on disk right now; nothing is pass until it ends.
+  const holder = verifyLockHolder(root)
   const lines = [
+    ...(holder === undefined ? [] : [`BROKEN ${lockedLine(holder)}`]),
     ...ledger.errors.map(error => `BROKEN ${VERIFY_LEDGER_PATH}: ${error}`),
     ...rows.map(row => (row.verdict === 'pass' ? `pass ${row.id}. ${row.detail}` : `${row.verdict} ${row.id}. ${row.detail}`)),
   ]
   const counts = new Map<string, number>()
   for (const row of rows) counts.set(row.verdict, (counts.get(row.verdict) ?? 0) + 1)
   lines.push(`verify status: ${[...counts].map(([verdict, n]) => `${n} ${verdict}`).join(', ') || 'no rows'} · ${elapsed}ms`)
-  return { ok: ledger.errors.length === 0 && rows.every(row => row.verdict === 'pass' || row.verdict === 'WAIVED'), rows, elapsed_ms: elapsed, lines }
+  return { ok: holder === undefined && ledger.errors.length === 0 && rows.every(row => row.verdict === 'pass' || row.verdict === 'WAIVED'), rows, elapsed_ms: elapsed, lines }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -358,6 +361,12 @@ export function verifyCover(root: string, files?: readonly string[]): { ok: bool
     const detail = ledger.errors.slice(0, 2).join('; ')
     const verdicts: CoverVerdict[] = asked.map(raw => ({ file: raw.replace(/^\.\//, ''), verdict: 'BROKEN', detail: VERIFY_LEDGER_PATH }))
     return { ok: false, verdicts, lines: [`BROKEN ${VERIFY_LEDGER_PATH}: ${detail}`, ...verdicts.map(item => `BROKEN (${item.detail}) ${item.file}`)] }
+  }
+  // W1-B r5: while another run holds the tree's lock a covered file may hold a mutant: never COVERED.
+  const holder = verifyLockHolder(root)
+  if (holder !== undefined) {
+    const verdicts: CoverVerdict[] = asked.map(raw => ({ file: raw.replace(/^\.\//, ''), verdict: 'BROKEN', detail: 'VERIFY_LOCKED' }))
+    return { ok: false, verdicts, lines: [`BROKEN ${lockedLine(holder)}`, ...verdicts.map(item => `BROKEN (${item.detail}) ${item.file}`)] }
   }
   const view = fileView(root)
   const read = (path: string): string | undefined => {
@@ -549,6 +558,128 @@ export function restoreMutantBackup(root: string): BackupSweep {
   return sweep
 }
 
+/**
+ * W1-B r5 `<root>/.cswarm-verify.lock`: one `verify run` / `verify mutate` (and any direct mutateRow)
+ * per tree. Created with O_EXCL ('wx') holding `{pid, started_at, token}`, git-ignored, released in
+ * `finally` and by the SIGINT/SIGTERM cleanup. A lock whose pid is dead is broken with a warning; a
+ * live one is waited for (VERIFY_LOCK_WAIT_MS, or CSWARM_VERIFY_LOCK_WAIT_MS in the CLI), then the run
+ * refuses with VERIFY_LOCKED. Nothing that plants a mutant, writes a backup or writes the ledger runs
+ * without it. `status` and `cover` report VERIFY_LOCKED while a live run holds it (a mutant may be on disk).
+ */
+export const VERIFY_LOCK = '.cswarm-verify.lock'
+export const VERIFY_LOCK_WAIT_MS = VERIFY_MODEL_TIMEOUT_MS + 5_000
+const LOCK_POLL_MS = 100
+/** A lock file that does not parse yet is a creator between open and write; past this age it is stale. */
+const LOCK_UNWRITTEN_GRACE_MS = 10_000
+type LockBody = { pid: number; started_at: string; token: string }
+/** Locks this process holds: path -> token, for release and the signal cleanup. */
+const heldLocks = new Map<string, string>()
+
+function readLock(path: string): { body?: LockBody; ageMs: number } | undefined {
+  try {
+    const text = readFileSync(path, 'utf8')
+    const ageMs = Date.now() - statSync(path).mtimeMs
+    try {
+      const body = JSON.parse(text) as LockBody
+      return Number.isInteger(body.pid) && body.pid > 0 ? { body, ageMs } : { ageMs }
+    } catch {
+      return { ageMs }
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** The live run holding the tree's lock (not this process's own hold), or undefined. */
+export function verifyLockHolder(root: string): LockBody | undefined {
+  const path = join(root, VERIFY_LOCK)
+  if (heldLocks.has(path)) return undefined
+  const seen = readLock(path)
+  if (seen === undefined) return undefined
+  if (seen.body === undefined) return seen.ageMs < LOCK_UNWRITTEN_GRACE_MS ? { pid: 0, started_at: '?', token: '' } : undefined
+  return pidAlive(seen.body.pid) ? seen.body : undefined
+}
+
+const lockedLine = (holder: LockBody, waitedMs?: number): string =>
+  `VERIFY_LOCKED: another verify run (pid ${holder.pid}) holds ${VERIFY_LOCK} since ${holder.started_at}${waitedMs === undefined ? '' : `; waited ${waitedMs} ms`}; rerun when it ends`
+
+/** Takes the tree's lock, waiting up to waitMs for a live holder; throws VERIFY_LOCKED past it. Returns the stale-break warnings. */
+async function acquireVerifyLock(root: string, waitMs: number): Promise<{ path: string; token: string; warnings: string[] }> {
+  const path = join(root, VERIFY_LOCK)
+  const warnings: string[] = []
+  const started = Date.now()
+  ensureGitInfoLine(root, 'exclude', VERIFY_LOCK)
+  for (;;) {
+    const token = `${process.pid}-${started}-${Math.random().toString(36).slice(2)}`
+    try {
+      const fd = openSync(path, 'wx', 0o644)
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, started_at: new Date().toISOString(), token }))
+      } finally {
+        closeSync(fd)
+      }
+      heldLocks.set(path, token)
+      return { path, token, warnings }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw new CswarmError('VERIFY_LOCKED', `${VERIFY_LOCK}: ${messageOf(error)}`)
+    }
+    const seen = readLock(path)
+    if (seen === undefined) continue
+    const stale = seen.body === undefined ? seen.ageMs >= LOCK_UNWRITTEN_GRACE_MS : !pidAlive(seen.body.pid)
+    if (stale) {
+      // Break it by rename (atomic), then check what was moved: a fresh lock taken meanwhile goes back.
+      const grave = `${path}.broken-${process.pid}`
+      try {
+        renameSync(path, grave)
+      } catch {
+        continue
+      }
+      const moved = readLock(grave)
+      if (moved?.body?.token !== seen.body?.token) {
+        try {
+          linkSync(grave, path)
+        } catch {
+          // Someone took the tree meanwhile; theirs stands.
+        }
+      } else warnings.push(`warning ${VERIFY_LOCK}: broke a stale lock of pid ${seen.body?.pid ?? '?'} (${seen.body === undefined ? 'never written' : 'not alive'})`)
+      rmSync(grave, { force: true })
+      continue
+    }
+    const waited = Date.now() - started
+    if (waited >= waitMs) throw new CswarmError('VERIFY_LOCKED', lockedLine(seen.body ?? { pid: 0, started_at: '?', token: '' }, waited))
+    await new Promise(resolve => setTimeout(resolve, Math.min(LOCK_POLL_MS, Math.max(1, waitMs - waited))))
+  }
+}
+
+/** Removes the lock only while it is still this hold's (its token). */
+function releaseVerifyLock(path: string): void {
+  const token = heldLocks.get(path)
+  heldLocks.delete(path)
+  if (token !== undefined && readLock(path)?.body?.token === token) rmSync(path, { force: true })
+}
+
+/** Runs `work` holding the tree's lock; a VERIFY_LOCKED refusal comes back as `locked`, never runs `work`. */
+async function withVerifyLock<T>(root: string, waitMs: number | undefined, work: (warnings: string[]) => Promise<T>): Promise<{ value: T; locked?: undefined } | { locked: string; warnings: string[] }> {
+  let lock: { path: string; warnings: string[] }
+  try {
+    lock = await acquireVerifyLock(root, waitMs ?? VERIFY_LOCK_WAIT_MS)
+  } catch (error) {
+    if (error instanceof CswarmError && error.code === 'VERIFY_LOCKED') return { locked: error.message.startsWith('VERIFY_LOCKED') ? error.message : `VERIFY_LOCKED: ${error.message}`, warnings: [] }
+    throw error
+  }
+  try {
+    return { value: await work(lock.warnings) }
+  } finally {
+    releaseVerifyLock(lock.path)
+  }
+}
+
+/** The lock wait the CLI uses: CSWARM_VERIFY_LOCK_WAIT_MS when set to a number of ms, else VERIFY_LOCK_WAIT_MS. */
+function cliLockWaitMs(): number {
+  const raw = Number(process.env.CSWARM_VERIFY_LOCK_WAIT_MS)
+  return Number.isFinite(raw) && raw >= 0 ? raw : VERIFY_LOCK_WAIT_MS
+}
+
 /** The mutant on disk right now (this process), for the CLI's SIGINT/SIGTERM cleanup. */
 const liveMutants = new Map<string, { abs: string; original: Buffer; mutantSha: string }>()
 
@@ -569,15 +700,17 @@ export function abortLiveMutants(): void {
       // The backup stays for the next run's sweep.
     }
   }
+  for (const path of [...heldLocks.keys()]) releaseVerifyLock(path)
 }
 
 /**
  * timed_out: mutants killed by the timeout; crashed: mutants whose run threw, gave no result, or failed
  * with a model-independent code (CRASH_CODES), e.g. a throw at import. Both are counted in killed, but
  * only on top of at least one real assertion kill (W1-B r4). retries: mutants beyond the cap, planted
- * in a file that had no kill yet.
+ * in a file that had no real kill yet. crash_only (W1-B r5): covered files whose detected mutants all
+ * crashed or timed out (no real kill of that file): the row is not proven for them.
  */
-export type MutantTally = { killed: number; tested: number; total_sites: number; survivors: string[]; baseline_ms: number; cap: number; skipped?: 'slow_verify_suite'; undetected?: string[]; timed_out?: number; crashed?: number; retries?: number }
+export type MutantTally = { killed: number; tested: number; total_sites: number; survivors: string[]; baseline_ms: number; cap: number; skipped?: 'slow_verify_suite'; undetected?: string[]; crash_only?: string[]; timed_out?: number; crashed?: number; retries?: number }
 
 /** Failures any model reports, whatever it checks: a mutant that only trips one of these proves nothing about the model. */
 const CRASH_CODES: ReadonlySet<string> = new Set(['MODEL_INVALID', 'TARGET_EXPORT_INVALID_PATH', 'SHADOW_MODEL_NO_TARGET_CALL', 'MODEL_SIX_QUESTIONS_INCOMPLETE', 'STEP_THREW_ON_VALID_PRECONDITION'])
@@ -597,14 +730,21 @@ export const MUTANTS_PER_FILE_BEFORE_UNDETECTED = 3
  * detected, and is then `undetected` (v0.1.16). A model slower than
  * 5 s skips with `slow_verify_suite`.
  */
-export async function mutateRow(root: string, row: VerifyRow, _baseline: PropertyCheckResult, baselineMs: number, max?: number): Promise<MutantTally> {
+export async function mutateRow(root: string, row: VerifyRow, baseline: PropertyCheckResult, baselineMs: number, max?: number): Promise<MutantTally> {
+  const held = await withVerifyLock(root, undefined, () => plantMutants(root, row, baseline, baselineMs, max))
+  if (held.locked !== undefined) throw new CswarmError('VERIFY_LOCKED', held.locked)
+  return held.value
+}
+
+/** mutateRow under the tree's lock (the caller holds it). */
+async function plantMutants(root: string, row: VerifyRow, _baseline: PropertyCheckResult, baselineMs: number, max?: number): Promise<MutantTally> {
   const sites: MutationSite[] = wholeFileSites(root, row.covered_files)
   const files = [...new Set(sites.map(site => site.file))].sort()
   const adaptive = max ?? adaptiveMutantCap(baselineMs)
   if (adaptive === 0) return { killed: 0, tested: 0, total_sites: sites.length, survivors: [], baseline_ms: baselineMs, cap: 0, skipped: 'slow_verify_suite' }
   const cap = Math.max(adaptive, files.length)
   const chosen = selectStratifiedMutants(sites, [], cap)
-  const perFile = new Map<string, { killed: number; tested: number }>(files.map(file => [file, { killed: 0, tested: 0 }]))
+  const perFile = new Map<string, { killed: number; real: number; tested: number }>(files.map(file => [file, { killed: 0, real: 0, tested: 0 }]))
   let killed = 0
   let tested = 0
   const survivors: string[] = []
@@ -631,6 +771,8 @@ export async function mutateRow(root: string, row: VerifyRow, _baseline: Propert
       },
     }
     let outcome: boolean | undefined
+    // A kill is real only when the model failed an assertion: not a timeout, a crash or a runner that died without a result.
+    let counted = false
     try {
       outcome = await withMutant(
         root,
@@ -638,12 +780,16 @@ export async function mutateRow(root: string, row: VerifyRow, _baseline: Propert
         async () => {
           try {
             const result = await runRowModel(root, row, { timeoutMs })
-            if (!result.ok && CRASH_CODES.has(result.code ?? '')) crashed += 1
+            if (!result.ok && CRASH_CODES.has(result.code ?? '')) {
+              crashed += 1
+              counted = true
+            }
             return result.ok
           } catch (error) {
             // A mutant that never finishes (or whose run crashes) is detected, but counts only beside a real kill.
             if (error instanceof CswarmError && error.code === 'VERIFY_MODEL_TIMEOUT') timedOut += 1
             else crashed += 1
+            counted = true
             return false
           }
         },
@@ -655,30 +801,30 @@ export async function mutateRow(root: string, row: VerifyRow, _baseline: Propert
     // Kept when the restore itself failed (MUTATION_RESTORE_FAILED): the next sweep has the bytes.
     rmSync(backup, { force: true })
     if (outcome === undefined) return
-    const count = perFile.get(site.file) as { killed: number; tested: number }
+    const count = perFile.get(site.file) as { killed: number; real: number; tested: number }
     tested += 1
     count.tested += 1
     if (outcome === false) {
       killed += 1
       count.killed += 1
+      if (!counted) count.real += 1
     } else survivors.push(siteLabel(site))
   }
   for (const site of chosen) await plant(site)
-  // A file none of whose sampled mutants died gets more tries before it is called undetected (an equivalent mutant is not a verdict).
+  // A file with no real kill yet gets more tries before it is called undetected or crash-only (an equivalent mutant is not a verdict).
   for (const file of files) {
-    const count = perFile.get(file) as { killed: number; tested: number }
+    const count = perFile.get(file) as { killed: number; real: number; tested: number }
     const more = selectStratifiedMutants(sites.filter(site => site.file === file && !tried.has(site)), [], MUTANTS_PER_FILE_BEFORE_UNDETECTED)
     for (const site of more) {
-      if (count.killed > 0 || count.tested >= MUTANTS_PER_FILE_BEFORE_UNDETECTED) break
+      if (count.real > 0 || count.tested >= MUTANTS_PER_FILE_BEFORE_UNDETECTED) break
       retries += 1
       await plant(site)
     }
   }
-  const undetected = files.filter(file => {
-    const count = perFile.get(file) as { killed: number; tested: number }
-    return count.tested > 0 && count.killed === 0
-  })
-  return { killed, tested, total_sites: sites.length, survivors, baseline_ms: baselineMs, cap, undetected, timed_out: timedOut, crashed, retries }
+  const counts = (file: string): { killed: number; real: number; tested: number } => perFile.get(file) as { killed: number; real: number; tested: number }
+  const undetected = files.filter(file => counts(file).tested > 0 && counts(file).killed === 0)
+  const crashOnly = files.filter(file => counts(file).killed > 0 && counts(file).real === 0)
+  return { killed, tested, total_sites: sites.length, survivors, baseline_ms: baselineMs, cap, undetected, crash_only: crashOnly, timed_out: timedOut, crashed, retries }
 }
 
 /** The strict tier a passing BFS earns: exhaustive only when complete and a planted mutant was killed. */
@@ -719,6 +865,9 @@ export function mutantVerdict(row: Pick<VerifyRow, 'tier' | 'red_proven'>, resul
   const withCounted = (note: string): string => (countedNote === '' ? note : `${note}; ${countedNote}`)
   const undetected = tally.undetected ?? []
   if (undetected.length > 0) return { ok: false, status: 'fail', tier: 'unverified', red_proven: false, code: 'SURVIVING_MODEL_MUTANT', note: `${undetectedNote(undetected)}; ${survived}; make the model fail when that file is wrong, or drop it from covered_files` }
+  // W1-B r5: the real-kill rule per file too: a file whose only detected mutants crashed or timed out is not proven.
+  const crashOnly = tally.crash_only ?? []
+  if (crashOnly.length > 0) return { ok: false, status: 'fail', tier: 'unverified', red_proven: false, code: 'SURVIVING_MODEL_MUTANT', note: `${crashOnlyNote(crashOnly)}; ${countedNote.replaceAll('(counted killed)', 'not counted')} without a real kill of that file${tally.survivors.length > 0 ? `; ${survived}` : ''}; make the model fail an assertion when that file is wrong, or drop it from covered_files` }
   if (tally.killed < tally.tested) {
     if (row.tier === 'exhaustive') return { ok: false, status: 'fail', tier: 'exhaustive', red_proven: true, code: 'SURVIVING_MODEL_MUTANT', note: `${tally.killed}/${tally.tested} mutants killed; ${survived}; strengthen the model or set the row's tier to bounded` }
     return pass('bounded', true, withCounted(`${tally.killed}/${tally.tested} mutants killed; ${survived}`))
@@ -736,6 +885,11 @@ function countedKills(tally: MutantTally): string {
 /** v0.1.16 names the covered files none of whose planted mutants the model detected. */
 function undetectedNote(files: readonly string[]): string {
   return `no mutant of ${files.slice(0, 3).join(', ')}${files.length > 3 ? ` (+${files.length - 3} more)` : ''} was detected by the model`
+}
+
+/** v0.1.16 W1-B r5 names the covered files whose detected mutants all crashed or timed out. */
+function crashOnlyNote(files: readonly string[]): string {
+  return `the mutants of ${files.slice(0, 3).join(', ')}${files.length > 3 ? ` (+${files.length - 3} more)` : ''} the model detected only crashed or timed out (crash-only)`
 }
 
 /** A typo'd id must not pass as "nothing to run". */
@@ -761,7 +915,17 @@ function lowerTier(a: VerifyTier, b: VerifyTier): VerifyTier {
  * exhaustive back without its mutants being killed again.
  * test:anchor rows are run by the swarm's verify gate, never from the ledger (zero RCE).
  */
-export async function verifyRun(root: string, ids: readonly string[] = [], options: { write?: boolean; modelTimeoutMs?: number } = {}): Promise<{ ok: boolean; lines: RunLine[]; errors: string[]; unsettled?: RowStatus[]; restored?: string[]; warnings?: string[] }> {
+type VerifyRunReport = { ok: boolean; lines: RunLine[]; errors: string[]; unsettled?: RowStatus[]; restored?: string[]; warnings?: string[] }
+/** lockWaitMs (W1-B r5): how long to wait for another run's lock before VERIFY_LOCKED (default VERIFY_LOCK_WAIT_MS). */
+export async function verifyRun(root: string, ids: readonly string[] = [], options: { write?: boolean; modelTimeoutMs?: number; lockWaitMs?: number } = {}): Promise<VerifyRunReport> {
+  const held = await withVerifyLock(root, options.lockWaitMs, async warnings => {
+    const report = await verifyRunLocked(root, ids, options)
+    return warnings.length === 0 ? report : { ...report, warnings: [...warnings, ...(report.warnings ?? [])] }
+  })
+  return held.locked === undefined ? held.value : { ok: false, lines: [], errors: [held.locked] }
+}
+
+async function verifyRunLocked(root: string, ids: readonly string[], options: { write?: boolean; modelTimeoutMs?: number }): Promise<VerifyRunReport> {
   const backup = restoreMutantBackup(root)
   const restored = { restored: backup.restored, warnings: backup.warnings }
   if (backup.error !== undefined) return { ok: false, lines: [], errors: [backup.error], ...restored }
@@ -810,7 +974,7 @@ export async function verifyRun(root: string, ids: readonly string[] = [], optio
       out.push({ id: row.property_id, ok: false, line: `FAIL ${row.property_id}. ${result.code}: ${cx.replace(/^FAIL /, '')}`, counterexample: cx, code: result.code ?? 'MODEL_FAILED' })
       continue
     }
-    const tally = await mutateRow(root, row, result, elapsed)
+    const tally = await plantMutants(root, row, result, elapsed)
     const verdict = mutantVerdict(row, result, tally)
     Object.assign(row, {
       status: verdict.status,
@@ -846,7 +1010,16 @@ export async function verifyRun(root: string, ids: readonly string[] = [], optio
  * syncs it, and only it can prove a red); otherwise only the mutants column and downgrades are
  * written: tier lowered, red_proven true -> false, status pass -> fail.
  */
-export async function verifyMutate(root: string, ids: readonly string[] = []): Promise<{ ok: boolean; lines: string[]; errors: string[]; restored?: string[]; warnings?: string[] }> {
+type VerifyMutateReport = { ok: boolean; lines: string[]; errors: string[]; restored?: string[]; warnings?: string[] }
+export async function verifyMutate(root: string, ids: readonly string[] = [], options: { lockWaitMs?: number } = {}): Promise<VerifyMutateReport> {
+  const held = await withVerifyLock(root, options.lockWaitMs, async warnings => {
+    const report = await verifyMutateLocked(root, ids)
+    return warnings.length === 0 ? report : { ...report, warnings: [...warnings, ...(report.warnings ?? [])] }
+  })
+  return held.locked === undefined ? held.value : { ok: false, lines: [], errors: [held.locked] }
+}
+
+async function verifyMutateLocked(root: string, ids: readonly string[]): Promise<VerifyMutateReport> {
   const backup = restoreMutantBackup(root)
   const restored = { restored: backup.restored, warnings: backup.warnings }
   if (backup.error !== undefined) return { ok: false, lines: [], errors: [backup.error], ...restored }
@@ -885,7 +1058,7 @@ export async function verifyMutate(root: string, ids: readonly string[] = []): P
       lines.push(`FAIL ${row.property_id}. the model fails unmutated${thrown}; run \`verify run\` first`)
       continue
     }
-    const tally = await mutateRow(root, row, baseline, Math.round(performance.now() - started))
+    const tally = await plantMutants(root, row, baseline, Math.round(performance.now() - started))
     if (tally.skipped !== undefined) {
       row.tier = lowerTier(row.tier, 'bounded')
       lines.push(`skip ${row.property_id}. ${tally.skipped} (baseline ${tally.baseline_ms}ms > 5000ms)`)
@@ -961,10 +1134,10 @@ function ensureGitInfoLine(repoRoot: string, file: 'attributes' | 'exclude', lin
 
 export const VERIFY_USAGE = 'supervisor-cli verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]'
 
-const brokenLine = (error: string): string => (error.startsWith(MUTANT_BACKUP) ? `BROKEN ${error}` : `BROKEN ${VERIFY_LEDGER_PATH}: ${error}`)
+const brokenLine = (error: string): string => (error.startsWith(MUTANT_BACKUP) || error.startsWith('VERIFY_LOCKED') ? `BROKEN ${error}` : `BROKEN ${VERIFY_LEDGER_PATH}: ${error}`)
 const restoredLine = (report: { restored?: string[]; warnings?: string[] }): string[] => [...(report.restored ?? []).map(file => `restored ${file} from an interrupted mutant run`), ...(report.warnings ?? [])]
 
-/** W1-B r4: Ctrl-C / SIGTERM during `verify run` / `verify mutate` kills the runner groups, restores the mutated file, exits 130 / 143. */
+/** W1-B r4: Ctrl-C / SIGTERM during `verify run` / `verify mutate` kills the runner groups, restores the mutated file, releases the tree's lock (r5), exits 130 / 143. */
 async function withSignalCleanup<T>(work: () => Promise<T>): Promise<T> {
   const handlers = (['SIGINT', 'SIGTERM'] as const).map(signal => {
     const handler = (): void => {
@@ -1011,12 +1184,12 @@ export async function verifyMain(argv: readonly string[], write: (text: string) 
       return emit(report.ok, report.lines, { verdicts: report.verdicts })
     }
     case 'run': {
-      const report = await withSignalCleanup(() => verifyRun(repo, params))
+      const report = await withSignalCleanup(() => verifyRun(repo, params, { lockWaitMs: cliLockWaitMs() }))
       const unsettled = (report.unsettled ?? []).map(state => `${state.verdict} ${state.id}. ${state.detail}`)
       return emit(report.ok, [...restoredLine(report), ...report.errors.map(brokenLine), ...report.lines.map(line => line.line), ...unsettled, ...(report.lines.length === 0 && report.errors.length === 0 ? ['verify run: no row to run'] : [])])
     }
     case 'mutate': {
-      const report = await withSignalCleanup(() => verifyMutate(repo, params))
+      const report = await withSignalCleanup(() => verifyMutate(repo, params, { lockWaitMs: cliLockWaitMs() }))
       return emit(report.ok, [...restoredLine(report), ...report.errors.map(brokenLine), ...report.lines, ...(report.lines.length === 0 && report.errors.length === 0 ? ['verify mutate: no model row'] : [])])
     }
     default:
