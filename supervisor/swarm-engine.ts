@@ -355,6 +355,14 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
     signal.addEventListener('abort', done, { once: true })
   })
 
+/** v0.1.16 audit P2-15: a refusal as `CODE: message`, PlanIssue objects rendered (never "[object Object]"). */
+function describeRefusal(error: unknown): string {
+  if (!(error instanceof CswarmError)) return `ERROR: ${error instanceof Error ? error.message : String(error)}`
+  const issues = Array.isArray(error.details) ? (error.details as unknown[]).filter((item): item is { code?: unknown; message?: unknown } => typeof item === 'object' && item !== null) : []
+  const named = issues.filter(issue => typeof issue.message === 'string').map(issue => `${typeof issue.code === 'string' ? issue.code : error.code}: ${issue.message as string}`)
+  return named.length > 0 ? named.join(' | ') : `${error.code}: ${error.headline}`
+}
+
 function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
   // eslint-disable-next-line no-control-regex
   const flat = text.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim()
@@ -1066,6 +1074,8 @@ export class SwarmEngine {
     const lessons = initial.kind === 'WAVE_REPLAN' ? this.lessonsForWave(wave) : repoLessonsBlock(this.repoRoot, [])
     let checkpoint: OrchestratorCheckpoint | undefined
     const admitted = new Map<string, Record<string, unknown>>()
+    // v0.1.16 audit P2-15: the last plan_waves / plan-check / measure_task refusal, named if no plan is written.
+    let lastRefusal: string | undefined
     for (let attempt = 0; attempt <= maxRollovers; attempt++) {
       this.throwIfAborted()
       const runId = attempt === 0 ? baseId : attempt === 1 ? `${baseId}-cont` : `${baseId}-cont${attempt}`
@@ -1093,12 +1103,23 @@ export class SwarmEngine {
         signal: this.controller.signal,
         onUsage: event => this.emit(event),
         orchestrator: {
-          measureTask: async candidate => this.measure(candidate, stagingHead),
+          measureTask: async candidate => {
+            const id = typeof candidate.task_id === 'string' ? `${candidate.task_id}: ` : ''
+            try {
+              const measured = await this.measure(candidate, stagingHead)
+              if (measured.verdict !== 'ADMIT') lastRefusal = `${measured.verdict}: ${id}over budget; split the task`
+              return measured
+            } catch (error) {
+              lastRefusal = describeRefusal(error)
+              throw error
+            }
+          },
           planWaves: async tasks => {
             let out: unknown
             try {
               out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
             } catch (error) {
+              lastRefusal = describeRefusal(error)
               this.notePlanCheckIssues(error)
               throw error
             }
@@ -1109,7 +1130,10 @@ export class SwarmEngine {
       })
       for (const item of result.admitted ?? []) if (typeof item.task_id === 'string') admitted.set(item.task_id, item)
       const softCapped = result.outcome === 'SOFT_CAPPED' && !planned && result.planned !== true
-      const entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : result.ledgerEntry
+      let entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : result.ledgerEntry
+      // v0.1.16 audit P2-15: an orchestrator that ended with no plan (and no blocker) did not finish: never DONE.
+      const unplanned = !planned && result.planned !== true && result.planBlocker === undefined && !softCapped
+      if (unplanned && entry.lifecycle_status === 'DONE') entry = { ...entry, lifecycle_status: 'FAILED' as const }
       await this.recordLedger(entry)
       if (planned || result.planned === true) return 'PLANNED'
       if (result.planBlocker !== undefined) {
@@ -1126,7 +1150,9 @@ export class SwarmEngine {
       if (!softCapped) {
         const packet = result.packet as { status?: unknown; reason?: unknown } | undefined
         const why = packet?.status === 'BLOCKED' && typeof packet.reason === 'string' ? packet.reason : (result.error ?? 'the orchestrator ended without writing a plan')
-        return new Stop('BLOCKED', `PLAN_NOT_WRITTEN: ${oneLine(why, 300)}`)
+        if (lastRefusal === undefined) return new Stop('BLOCKED', `PLAN_NOT_WRITTEN: ${oneLine(why, 300)}`)
+        const turns = entry.max_turns === undefined ? '' : `${runId} used ${entry.turns_completed}/${entry.max_turns} turns; `
+        return new Stop('BLOCKED', `PLAN_NOT_WRITTEN: ${turns}last refusal ${oneLine(lastRefusal, 500)}`)
       }
       const packet = (result.packet ?? {}) as { decisions?: unknown; next?: unknown }
       const decisions = Array.isArray(packet.decisions) ? packet.decisions.filter((d): d is string => typeof d === 'string').slice(0, 20).map(d => oneLine(d, 200)) : []
