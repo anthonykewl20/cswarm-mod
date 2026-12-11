@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname, join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import { thrownText } from '../shared/safe-json'
 import {
   clampCurrentAction,
   computeEffectiveReviewVerdict,
@@ -420,7 +421,8 @@ export function describeRefusal(source: unknown): string {
 }
 
 function describeRefusalUnsafe(source: unknown): string {
-  if (!(source instanceof CswarmError)) return `ERROR: ${source instanceof Error ? (typeof source.message === 'string' ? source.message : safeText(source.message)) : safeText(source)}`
+  // Integration: the one shared serializer (W1-A safeStringify via thrownText), never `[object Object]`.
+  if (!(source instanceof CswarmError)) return `ERROR: ${thrownText(source)}`
   const details = Array.isArray(source.details) ? (source.details as unknown[]) : []
   const issues = details.filter((item): item is { code?: unknown; message: string } => typeof item === 'object' && item !== null && typeof (item as { message?: unknown }).message === 'string')
   if (issues.length === 0) {
@@ -432,25 +434,6 @@ function describeRefusalUnsafe(source: unknown): string {
   const first = oneLine(issues[0]!.message.replace(PLAN_CHECK_ADVICE, ''), 240)
   if (issues.length === 1) return `${code(issues[0]!)}: ${first}`
   return `${codes.join(', ')} (${issues.length} issues): ${first} (+${issues.length - 1} more)`
-}
-
-/** Any thrown value as text: strings as they are, objects as JSON (cycles as "[Circular]", BigInt as digits); never `[object Object]`. */
-function safeText(value: unknown): string {
-  if (typeof value === 'string') return value
-  if (typeof value === 'bigint') return value.toString()
-  try {
-    const seen = new WeakSet<object>()
-    const json = JSON.stringify(value, (_key, item: unknown) => {
-      if (typeof item === 'bigint') return item.toString()
-      if (typeof item !== 'object' || item === null) return item
-      if (seen.has(item)) return '[Circular]'
-      seen.add(item)
-      return item
-    })
-    return json ?? String(value)
-  } catch {
-    return typeof value === 'object' && value !== null ? '[unprintable object]' : String(value)
-  }
 }
 
 /** v0.1.16 audit P2-15: a PLAN_NOT_WRITTEN / rollover-limit reason (prefix included) is at most this long. */

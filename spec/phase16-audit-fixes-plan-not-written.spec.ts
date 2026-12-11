@@ -364,14 +364,17 @@ describe('P2-15 r4: safe text', () => {
     const hostile = { toJSON() { throw new Error('boom') } }
     const cases: [unknown, string][] = [
       [circular, 'ERROR: {"n":1,"self":"[Circular]"}'],
-      [hostile, 'ERROR: [unprintable object]'],
+      // Integration: describeRefusal uses W1-A's shared safeStringify (one serializer); a hostile
+      // toJSON falls back to the object's own fields, and toJSON returning undefined never prints [object Object].
+      [hostile, 'ERROR: {"toJSON":"[Function toJSON]"}'],
+      [{ toJSON() { return undefined } }, 'ERROR: {"toJSON":"[Function toJSON]"}'],
       [{ message: { a: 1 }, __proto__: Error.prototype }, 'ERROR: {"a":1}'],
       [10n, 'ERROR: 10'],
       [Symbol('s'), 'ERROR: Symbol(s)'],
       [null, 'ERROR: null'],
       [undefined, 'ERROR: undefined'],
-      [new Map(), 'ERROR: {}'],
-      [new Set([1]), 'ERROR: {}'],
+      [new Map(), 'ERROR: []'],
+      [new Set([1]), 'ERROR: [1]'],
       [{ a: 1n }, 'ERROR: {"a":"1"}'],
       ['plain', 'ERROR: plain'],
       [new Error('real'), 'ERROR: real'],
@@ -379,6 +382,7 @@ describe('P2-15 r4: safe text', () => {
     for (const [input, expected] of cases) {
       expect(() => describeRefusal(input), String(expected)).not.toThrow()
       expect(describeRefusal(input)).toBe(expected)
+      expect(describeRefusal(input)).not.toContain('[object Object]')
     }
     for (const details of [null, undefined, 'x', 7, [null], [undefined, 3], [{}], [{ message: 5 }], [['nested']]]) {
       const text = describeRefusal(new CswarmError('INVALID_MANIFEST', 'bad', details as never))
@@ -391,7 +395,7 @@ describe('P2-15 r4: safe text', () => {
     const angry = new Error('x')
     Object.defineProperty(angry, 'message', { get() { throw new Error('getter') } })
     const proxy = new Proxy({}, { get() { throw new Error('trap') }, getPrototypeOf() { throw new Error('trap') } })
-    expect(describeRefusal(angry)).toBe('ERROR: [unprintable]')
+    expect(describeRefusal(angry)).toBe('ERROR: Error')
     expect(() => describeRefusal(proxy)).not.toThrow()
     expect(describeRefusal(proxy)).toMatch(/^ERROR: /)
   })
