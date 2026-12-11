@@ -208,7 +208,7 @@ export type HarvestManifest = {
 }
 
 /** One merged, anonymized repo lesson in `corpus/lessons.merged.jsonl`. */
-export type MergedLesson = Omit<LessonRecord, 'last_mission_id'> & { repo_tags: string[] }
+export type MergedLesson = Omit<LessonRecord, 'last_mission_id' | 'seen'> & { repo_tags: string[] }
 
 export type CorpusLine = { outcome_id: string; repo_tag: string; outcome: TelemetryOutcome }
 

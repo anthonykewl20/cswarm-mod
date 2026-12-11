@@ -1001,10 +1001,10 @@ export class SwarmEngine {
   }
 
   /** Records a lesson at $0. Lessons are advice: a failure here never touches the run. */
-  private async learn(input: LessonInput | undefined): Promise<void> {
+  private async learn(input: LessonInput | undefined, taskId?: string): Promise<void> {
     if (input === undefined) return
     try {
-      await recordLesson(this.repoRoot, input, { now: this.now() })
+      await recordLesson(this.repoRoot, taskId === undefined ? input : { ...input, task_id: taskId }, { now: this.now() })
     } catch {
       // recordLesson never throws; this guard keeps it that way.
     }
@@ -2008,14 +2008,14 @@ export class SwarmEngine {
     if (blocker !== undefined && blocker.kind !== 'missing_slice') {
       const code = workerBlockerCode(blocker.kind)
       await this.setTask(taskId, { status: 'FAILED', current_action: `blocked: ${blocker.kind}: ${blocker.summary}`, ...peak }, `${taskId}: ${code}`)
-      await this.learn(workerBlockerLesson({ kind: blocker.kind, edit_targets: packet.edit_targets, mission_id: this.missionId }))
+      await this.learn(workerBlockerLesson({ kind: blocker.kind, edit_targets: packet.edit_targets, mission_id: this.missionId }), packet.task_id)
       return { kind: 'STOP', stop: new Stop('BLOCKED', `${code}: ${taskId}: ${clipAtWord(blocker.summary, BLOCKER_SUMMARY_MAX_CHARS)}`, taskId, logRef), blockerKind: blocker.kind }
     }
     const needContext = result.outcome === 'NEED_CONTEXT' || blocker?.kind === 'missing_slice' || (capped.ok && capped.packet.status === 'NEED_CONTEXT')
     if (needContext) {
       const missing = [...new Set([...(result.missingFiles ?? []), ...(blocker?.requested_paths ?? []), ...(capped.ok ? (capped.packet.missing_files ?? []) : [])])]
       await this.setTask(taskId, { status: 'NEED_CONTEXT', current_action: '', ...peak }, `${taskId}: needs ${missing.join(', ') || 'more context'}`)
-      await this.learn(needContextLesson({ category: classifyNeedContext(missing), missing, edit_targets: packet.edit_targets, mission_id: this.missionId }))
+      await this.learn(needContextLesson({ category: classifyNeedContext(missing), missing, edit_targets: packet.edit_targets, mission_id: this.missionId }), packet.task_id)
       return { kind: 'NEED_CONTEXT', taskId, missing }
     }
     if (result.outcome === 'FAILED' && isRateLimitText(result.error)) {
@@ -2079,7 +2079,7 @@ export class SwarmEngine {
         ? `UNVERIFIED_FINAL_EDIT: ${taskId}: the worker edited after its last passing run_verify and \`${packet.verify_cmd}\` now exits ${exitCode} (log ${logRel ?? ''})`
         : `VERIFY_FAILED: ${taskId}: \`${packet.verify_cmd}\` exited ${exitCode} (log ${logRel ?? ''})`
       const logText = logPath === undefined ? '' : stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
-      await this.learn(gateStopLesson(unverified ? 'UNVERIFIED_FINAL_EDIT' : 'VERIFY_FAILED', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, log_text: logText, exit_code: exitCode }))
+      await this.learn(gateStopLesson(unverified ? 'UNVERIFIED_FINAL_EDIT' : 'VERIFY_FAILED', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, log_text: logText, exit_code: exitCode }), packet.task_id)
       return { kind: 'STOP', stop: new Stop('FAILED', reason, taskId, logRel) }
     }
     const disabled = this.verificationDisabled()
@@ -2088,7 +2088,7 @@ export class SwarmEngine {
     const vacuous = !disabled && reused === undefined && logPath !== undefined ? detectVacuousVerify({ cmd: packet.verify_cmd, output: readLogForScan(logPath), taskMode: mode }) : { vacuous: false as const }
     if (vacuous.vacuous) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify ran no test`)
-      await this.learn(gateStopLesson('VACUOUS_VERIFY_NO_TESTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }))
+      await this.learn(gateStopLesson('VACUOUS_VERIFY_NO_TESTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }), packet.task_id)
       return {
         kind: 'STOP',
         stop: new Stop('FAILED', `VACUOUS_VERIFY_NO_TESTS: ${taskId}: \`${packet.verify_cmd}\` exited 0 but ran no test ("${oneLine(vacuous.marker, 80)}", log ${logRel ?? ''})`, taskId, logRel),
@@ -2112,7 +2112,7 @@ export class SwarmEngine {
       if (stubs.length > 0) {
         await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: unfinished stub marker`)
         const where = stubs.slice(0, 3).map(hit => `${hit.file}:${hit.line} ${hit.marker}`).join(', ')
-        await this.learn(gateStopLesson('UNFINISHED_STUB_MARKER', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...(stubs[0] === undefined ? {} : { marker: stubs[0].marker }) }))
+        await this.learn(gateStopLesson('UNFINISHED_STUB_MARKER', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...(stubs[0] === undefined ? {} : { marker: stubs[0].marker }) }), packet.task_id)
         return { kind: 'STOP', stop: new Stop('FAILED', `UNFINISHED_STUB_MARKER: ${taskId}: added lines still hold ${stubs.length} unfinished marker(s): ${oneLine(where, 300)}`, taskId, logRef) }
       }
     }
@@ -2404,7 +2404,7 @@ export class SwarmEngine {
     const constraints = board.mission.constraints
     const fail = async (code: string, detail: string, logRel: string | undefined, lesson: { operator?: string } = {}): Promise<WorkerOutcome> => {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${code}`)
-      await this.learn(gateStopLesson(code, { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...lesson }))
+      await this.learn(gateStopLesson(code, { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...lesson }), packet.task_id)
       this.saveLedger()
       return { kind: 'STOP', stop: new Stop('FAILED', `${code}: ${taskId}: ${oneLine(detail, 400)}`, taskId, logRel) }
     }
@@ -2583,7 +2583,7 @@ export class SwarmEngine {
     }
     if (stopped !== undefined) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS`)
-      await this.learn(gateStopLesson('PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }))
+      await this.learn(gateStopLesson('PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }), packet.task_id)
       this.saveLedger()
       return { kind: 'STOP', stop: new Stop('FAILED', `PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: ${taskId}: ${stopped}`, taskId, input.logRel) }
     }

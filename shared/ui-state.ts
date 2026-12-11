@@ -2500,16 +2500,21 @@ export const ROUTING_HINT_MAX_TOKENS = 90
  * Skill call every turn), and a set-aside plan never asks for a re-proposal: a casual reply, a
  * model switch or an unrelated question is answered on its own.
  */
-export function formatRoutingHint(state: SwarmUiState, governance: GovernanceMode = 'auto'): string {
+export function formatRoutingHint(state: SwarmUiState, governance: GovernanceMode = 'auto', blocked?: { missionId: string; status: string }): string {
   const pending = state.pendingApproval
   let hint: string
+  let plain = true
   if (pending?.status === 'APPROVED') {
+    plain = false
     hint = `cswarm: the user approved plan ${pending.missionId}. Call mcp__cswarm-mod__dispatch_swarm with mission_hash "${pending.missionHash}" now.`
   } else if (isRunActive(state)) {
+    plain = false
     hint = `cswarm: swarm ${state.missionId ?? ''} runs in the background; Main Chat edits and shell wait for it. Answer questions; /swarm-status shows progress.`
   } else if (pending?.status === 'PENDING_APPROVAL') {
+    plain = false
     hint = `cswarm: plan ${pending.missionId} is staged for /approve; do not dispatch it.`
   } else if (pending?.status === 'STALE_ON_EDIT') {
+    plain = false
     hint = `cswarm: plan ${pending.missionId} was set aside (not approved). Answer this message on its own; propose again only if the user asks to change or run code.`
   } else if (governance === 'strict') {
     hint = 'cswarm (strict): no host reads or edits. Repo facts: scout_repo; GitHub: gh_read; code changes: propose_mission, then wait for /approve.'
@@ -2517,6 +2522,12 @@ export function formatRoutingHint(state: SwarmUiState, governance: GovernanceMod
     hint = 'cswarm (off): work natively; call propose_mission only after the user types /swarm.'
   } else {
     hint = 'cswarm (auto): answer chat, questions and 1-file tweaks natively; propose_mission only for 2+ file changes or an explicit swarm request.'
+  }
+  if (blocked !== undefined && governance !== 'off' && plain) {
+    // v0.1.16 audit: Main Chat never offers manual, unreviewed edits on a stopped mission's files.
+    const label = blocked.missionId === '' ? 'the mission' : `mission ${blocked.missionId}`
+    const never = `${label} is ${blocked.status}; never edit its files by hand or offer to. Offer /swarm-reset and a verified re-dispatch.`
+    hint = governance === 'strict' ? `${hint} Also ${never}` : `cswarm: ${never} Only the user may /swarm-mode off.`
   }
   return estimateTokens(hint) < ROUTING_HINT_MAX_TOKENS ? hint : hint.slice(0, ROUTING_HINT_MAX_TOKENS * 3)
 }
@@ -2544,6 +2555,7 @@ export const ROUTING_POLICY = [
   '- Strict mode: no host reads or edits; use scout_repo for local facts and gh_read for GitHub. Off mode: propose only after the user types /swarm.',
   '- A [cswarm wake-up] report: give the outcomes, branch and any blocker in plain words, citing its exact check tiers and verify/ledger.tsv status. Never call a sampled or bounded result "proven"; add no "I didn\'t re-run tests" disclaimer. Dispatch again only after a new approval.',
   '- After a failed or blocked swarm, never cd into .swarm/ or git commit onto swarm/<id>: inspect from the repo root (git log / git diff swarm/<id>), run /swarm-reset, then stage a verified follow-up batch.',
+  '- Never edit or offer to hand-edit a failed or blocked mission\'s files (Edit/Write refuse them): offer /swarm-reset and a verified re-dispatch; manual, unreviewed edits need the user\'s own /swarm-mode off.',
 ].join('\n')
 
 /**

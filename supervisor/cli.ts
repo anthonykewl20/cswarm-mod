@@ -442,9 +442,9 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       const specLiterals = flags['--literals-json'] === undefined ? [] : literalsFromFile(flags['--literals-json'])
       const loaded = loadAgentLintRules(root)
       const changed = workingTreeChanges(root, base)
-      const findings = runAgentLint({ repoRoot: root, cwd: root, changedFiles: changed, specLiterals, allowLargeFile: on.has('--allow-large-file'), rules: loaded.rules })
+      // v0.1.16 audit: a bad rules file is a blocking LINT_CONFIG_INVALID finding (exit 1), never "clean".
+      const findings = runAgentLint({ repoRoot: root, cwd: root, changedFiles: changed, specLiterals, allowLargeFile: on.has('--allow-large-file'), rules: loaded.rules, ruleErrors: loaded.errors })
       const lines = [
-        ...loaded.errors.map(error => `RULE_ERROR ${error}`),
         ...(findings.length === 0 ? [`agent-lint: clean (${changed.length} changed file(s), ${loaded.rules.length} rule(s))`] : formatAgentLintFindings(findings, 8_000).split('\n')),
       ]
       if (on.has('--json')) write({ ok: findings.length === 0, findings, rule_errors: loaded.errors, lines })

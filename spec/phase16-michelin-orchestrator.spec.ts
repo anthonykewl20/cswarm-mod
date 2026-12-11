@@ -1114,6 +1114,7 @@ describe('4 · agent-lint', () => {
       ])
     })
 
+    // v0.1.16 audit (P1-6): a bad rules file now fails closed with LINT_CONFIG_INVALID (still never a throw).
     it('reports an invalid or catastrophic regex as a load error, never a throw', () => {
       const root = tempDir()
       writeTree(root, {
@@ -1132,7 +1133,7 @@ describe('4 · agent-lint', () => {
       expect(loaded.errors[1]).toMatch(/^rules\[1\]\.forbid_regex: nested quantifier/)
       writeTree(root, { 'verify/agent-lint.json': '{ not json' })
       expect(loadAgentLintRules(root).errors[0]).toMatch(/invalid JSON/)
-      expect(codesOf(runAgentLint({ repoRoot: root, cwd: root, specLiterals: [], changedFiles: [added('src/a.js', 'debugger\n')] }))).toEqual([])
+      expect(codesOf(runAgentLint({ repoRoot: root, cwd: root, specLiterals: [], changedFiles: [added('src/a.js', 'debugger\n')] }))).toEqual(['LINT_CONFIG_INVALID'])
     })
 
     it('reports bounded-repeat nesting and quantified alternation as catastrophic load errors', () => {
@@ -1754,16 +1755,21 @@ describe('6 · FPY and mine-lints', () => {
       expect(existsSync(join(repo.root, 'verify', 'agent-lint.json'))).toBe(false)
     })
 
-    it('a one-off pattern lesson is held back until MODEL_DRIFT outcomes on its extension corroborate it', () => {
+    // v0.1.16 audit (F3/F4): "seen Nx" counts distinct sightings of the rule; an unrelated MODEL_DRIFT task
+    // on a shared extension no longer corroborates a one-off lesson (the old assertion encoded that bug).
+    it('a one-off pattern lesson is held back until a second, distinct sighting of the same rule', () => {
       const alone = mineLintProposals(minedRepo([LESSON_TAUTOLOGY]).root)
       expect(alone.proposals.map(item => item.id)).toEqual([])
       const drift = { ...driftRow('T3'), file_extensions: ['.ts'] }
-      const backed = mineLintProposals(minedRepo([LESSON_TAUTOLOGY], [drift]).root)
-      const expectRule = backed.proposals.find(item => item.id === 'no-tautological-expect')
-      expect(new RegExp(expectRule?.forbid_regex ?? '(?!)').test('expect(total.cents).toBe(total.cents)')).toBe(true)
-      expect(new RegExp(expectRule?.forbid_regex ?? '$^').test('expect(total.cents).toBe(500)')).toBe(false)
-      const assertRule = backed.proposals.find(item => item.id === 'no-tautological-assert')
-      expect(new RegExp(assertRule?.forbid_regex ?? '(?!)').test('assert.strictEqual(fee, fee)')).toBe(true)
+      expect(mineLintProposals(minedRepo([LESSON_TAUTOLOGY], [drift]).root).proposals).toEqual([])
+      const second = { ...LESSON_TAUTOLOGY, rule: 'Tests were tautological: expect(x).toBe(x) proves nothing', last_mission_id: 'other-mission' }
+      const backed = mineLintProposals(minedRepo([LESSON_TAUTOLOGY, second]).root)
+      // One tautology rule, one id, both patterns (W1-C r2).
+      const rule = backed.proposals.find(item => item.id === 'no-tautological-assertion')
+      expect(backed.proposals.filter(item => item.id.includes('tautolog'))).toHaveLength(1)
+      expect(new RegExp(rule?.forbid_regex ?? '(?!)').test('expect(total.cents).toBe(total.cents)')).toBe(true)
+      expect(new RegExp(rule?.forbid_regex ?? '$^').test('expect(total.cents).toBe(500)')).toBe(false)
+      expect(new RegExp(rule?.forbid_regex_also ?? '(?!)').test('assert.strictEqual(fee, fee)')).toBe(true)
     })
 
     it('drops a proposal verify/agent-lint.json already has', () => {

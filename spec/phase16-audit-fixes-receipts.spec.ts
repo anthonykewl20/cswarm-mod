@@ -949,6 +949,10 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     for (const dir of ['supervisor', 'hooks', 'shared']) walk(dir)
     // The attack harness tampers the file on purpose; archiving moves files by name without reading them.
     const harness = new Set(['supervisor/e2e-smoke.ts'])
+    // Integration (P0-2 x W1-C P1-10): the edit guard hook reads edit_targets only to WIDEN a
+    // deny on host edits of a blocked mission's files. Hooks have no Node imports and no receipt
+    // key, and that read never admits a worker; this one line is the only allowed hook read.
+    const hookGuardRead = /^hooks\/register\.ts:\d+ const packets = \(JSON\.parse\(await \$\.fs\.read\(`\$\{cwd\}\/\.swarm\/task-packets\.json`\)\)/
     const forbidden = /readTaskPackets|writeTaskPackets|taskPacketsPath|planBindingPath|bindPlannedPackets|verifyPlanBinding|plan-binding'|task-packets\.json|plan-binding\.json/
     const hits = files
       .filter(file => file !== 'supervisor/packet-store.ts' && !harness.has(file))
@@ -960,6 +964,7 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
           .filter(({ text }) => forbidden.test(text))
           .map(({ at, text }) => `${at} ${text.trim().slice(0, 120)}`),
       )
+      .filter(hit => !hookGuardRead.test(hit))
     expect(hits).toEqual([])
     const store = readFileSync(join(root, 'supervisor/packet-store.ts'), 'utf8')
     expect(store).toMatch(/export function loadVerifiedPackets\(/)

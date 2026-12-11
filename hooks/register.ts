@@ -95,6 +95,65 @@ export const GH_LOCKDOWN_MESSAGE = 'Strict mode: use gh_read for GitHub queries,
 export const WORKER_TOOL_MESSAGE = 'Swarm worker tools run only inside the swarm.'
 /** v0.1.16: Main Chat may not work inside `.swarm/` or commit onto `swarm/` after a failed run. */
 export const SWARM_DIR_MESSAGE = 'Failed swarm: inspect from repo root (git diff swarm/<id>) or run /swarm-reset.'
+/** v0.1.16 audit: Main Chat may not hand-edit (Edit/Write/NotebookEdit) a FAILED / BLOCKED mission's files (auto and strict); Bash is advised only. */
+export const BLOCKED_SCOPE_MESSAGE = 'Blocked mission file: run /swarm-reset, then re-dispatch; or /swarm-mode off to edit.'
+
+/** `path` resolved lexically to lowercase absolute segments (case-insensitive file systems): `\` is `/`, `//` and `.` vanish, `..` pops (clamped at the root). */
+function absoluteParts(cwd: string, path: string): string[] {
+  const flat = path.replace(/\\/g, '/')
+  const parts: string[] = []
+  for (const part of (flat.startsWith('/') ? flat : `${cwd.replace(/\\/g, '/')}/${flat}`).split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') parts.pop()
+    else parts.push(part.toLowerCase())
+  }
+  return parts
+}
+
+/**
+ * `path` (absolute, or relative to `cwd`) as a canonical repo path under `cwd`, or null when it lies
+ * outside. Pure string work (no fs): `..`, `.`, `//` and `\` spellings all reduce to one form.
+ */
+export function repoPathOf(cwd: string, path: string): string | null {
+  const root = absoluteParts('/', cwd)
+  const full = absoluteParts(cwd, path)
+  if (full.length < root.length || root.some((part, index) => full[index] !== part)) return null
+  return full.slice(root.length).join('/')
+}
+
+/** True when `file` (a repo path) is a scope entry or lies under one; an entry of `.` covers the repo. */
+export function inMissionScope(file: string, scope: readonly string[]): boolean {
+  return scope.some(entry => {
+    const clean = repoPathOf('/r', entry)
+    if (clean === null) return false
+    return clean === '' || file === clean || file.startsWith(`${clean}/`)
+  })
+}
+
+/** True when the repo path `file` is `entry` or lies under it, or is a parent directory of it (not the root itself). */
+function touches(file: string, entry: string): boolean {
+  return file !== '' && (file === entry || file.startsWith(`${entry}/`) || entry.startsWith(`${file}/`))
+}
+
+/** Longest advisory a Bash call to a blocked mission's files carries. */
+export const BASH_ADVICE_MAX = 300
+
+/**
+ * v0.1.16 audit: Bash is advised, not blocked (a lexical deny-list cannot be honest). When the
+ * command text names a scope path, a parent directory of one, or the mission's `swarm/<id>`
+ * branch, the one-line reminder to add; otherwise undefined. Pure string work, never a deny.
+ */
+export function bashAdvice(command: string, blocked: BlockedMission): string | undefined {
+  const scope = blocked.scope.map(entry => repoPathOf('/r', entry)).filter((entry): entry is string => entry !== null)
+  const named = blocked.missionId !== '' && command.includes(`swarm/${blocked.missionId}`)
+  const mentions = named || command.split(/[\s"'`;|&<>=,()]+/).some(word => {
+    const file = word === '' ? null : repoPathOf(blocked.cwd, word)
+    return file !== null && scope.some(entry => entry !== '' && touches(file, entry))
+  })
+  if (!mentions) return undefined
+  const label = blocked.missionId === '' ? 'The mission' : `Mission ${blocked.missionId}`
+  return `cswarm: ${label} is ${blocked.status}; its files take a verified re-dispatch, never hand edits. Run /swarm-reset (or the user: /swarm-mode off) first.`.slice(0, BASH_ADVICE_MAX)
+}
 
 /**
  * True for a Main Chat shell command that enters `.swarm/` or commits onto a swarm branch or
@@ -182,6 +241,49 @@ async function hasStoppedBoard($: Dollar): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/** A FAILED / BLOCKED board /swarm-reset has not archived: its mission, status and the files it owns. */
+type BlockedMission = { cwd: string; missionId: string; status: string; scope: string[] }
+
+/**
+ * v0.1.16 audit: the unarchived FAILED / BLOCKED mission on disk, if any. Its scope is
+ * mission.scope plus every task-packet edit target; a board that cannot be read is no mission.
+ */
+async function blockedMissionOf($: Dollar): Promise<BlockedMission | null> {
+  let cwd: string
+  let board: { status?: unknown; mission?: { mission_id?: unknown; scope?: unknown } }
+  try {
+    cwd = await cwdOf($)
+    board = JSON.parse(await $.fs.read(`${cwd}/.swarm/board.json`)) as typeof board
+  } catch {
+    return null
+  }
+  if (board.status !== 'FAILED' && board.status !== 'BLOCKED') return null
+  const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
+  const scope = strings(board.mission?.scope)
+  // Unverified read by design: hooks hold no receipt key, and these targets only widen a deny on
+  // host edits; they never admit a worker (the P0-2 choke-point spec allows this one line).
+  try {
+    const packets = (JSON.parse(await $.fs.read(`${cwd}/.swarm/task-packets.json`)) as { packets?: unknown }).packets
+    if (Array.isArray(packets)) for (const packet of packets) scope.push(...strings((packet as { edit_targets?: unknown } | null)?.edit_targets))
+  } catch {
+    // No packets (the run stopped before planning): the mission scope alone.
+  }
+  return { cwd, missionId: String(board.mission?.mission_id ?? ''), status: board.status, scope }
+}
+
+/** True when a host edit tool (either path field) targets a file of the unarchived FAILED / BLOCKED mission. */
+async function editsBlockedScope($: Dollar, tool: string, input: Record<string, unknown>): Promise<boolean> {
+  if (!HOST_EDIT_TOOLS.has(tool)) return false
+  const targets = [input.file_path, input.notebook_path].filter((item): item is string => typeof item === 'string' && item !== '')
+  if (targets.length === 0) return false
+  const blocked = await blockedMissionOf($)
+  if (blocked === null) return false
+  return targets.some(target => {
+    const file = repoPathOf(blocked.cwd, target)
+    return file !== null && inMissionScope(file, blocked.scope)
+  })
 }
 
 /**
@@ -832,10 +934,20 @@ export const register: Register = on => {
     const input = e as unknown as Record<string, unknown>
     const mode = (await read($, governance)).mode
     if (tool.startsWith(WORKER_TOOL_PREFIX)) return { deny: WORKER_TOOL_MESSAGE }
+    // v0.1.16 audit: a FAILED / BLOCKED mission's files take a verified re-dispatch, never a hand edit.
+    const blockedEdit = mode !== 'off' && (await editsBlockedScope($, tool, input))
+    // Bash is advised, not blocked: a command naming the blocked scope runs with a reminder (v0.1.16 audit).
+    const runWithAdvice = async () => {
+      const ran = await next(e)
+      const blocked = tool === 'Bash' && mode !== 'off' && typeof input.command === 'string' && ran.deny === undefined ? await blockedMissionOf($) : null
+      const advice = blocked === null ? undefined : bashAdvice(String(input.command), blocked)
+      return advice === undefined || ran.deny !== undefined ? ran : { ...ran, context: [...(ran.context ?? []), advice] }
+    }
     if (e.agentId !== undefined) {
+      if (blockedEdit) return { deny: BLOCKED_SCOPE_MESSAGE }
       if (mode === 'strict') return { deny: LOCKDOWN_MESSAGE }
       if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
-      return next(e)
+      return runWithAdvice()
     }
     if (tool.startsWith(TOOL_PREFIX)) return next(e)
     // A third-party MCP server the person installed (ai-memory, playwright, linear, sentry, ...).
@@ -849,10 +961,11 @@ export const register: Register = on => {
           deny: `/${name} is the user's to run; Claude may not run it.`,
         }
     }
+    if (blockedEdit) return { deny: BLOCKED_SCOPE_MESSAGE }
     if (mode === 'strict' && !MAIN_CHAT_TOOLS.has(tool)) return { deny: lockdownReason(tool, input) }
     if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
     if (tool === 'Bash' && isSwarmBypassCommand(String(input.command ?? '')) && (await hasStoppedBoard($))) return { deny: SWARM_DIR_MESSAGE }
-    return next(e)
+    return runWithAdvice()
   }).catch(($, e, next) => {
     if (next.called) return next(e)
     // Our own tools answer strings, even here; any other tool is refused.
@@ -1224,9 +1337,11 @@ export const register: Register = on => {
     const before = await read($, ui)
     const verdict = before.pendingApproval?.status === 'PENDING_APPROVAL' ? classifyApprovalReply(e.text) : 'INVALIDATE_ON_EDIT'
     const state = await dispatch($, { type: 'USER_MESSAGE', verdict, turn })
+    const mode = (await read($, governance)).mode
+    const blocked = mode === 'off' ? null : await blockedMissionOf($).catch(() => null)
     return next({
       ...e,
-      context: [...(e.context ?? []), formatRoutingHint(state, (await read($, governance)).mode)],
+      context: [...(e.context ?? []), formatRoutingHint(state, mode, blocked ?? undefined)],
     })
   }).catch(($, e, next) => next(e))
 

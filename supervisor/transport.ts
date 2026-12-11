@@ -20,7 +20,7 @@ import type { PlanBlocker, PlanBlockerCode } from '../shared/task-audit'
 import { isVerifyOutputPath } from '../shared/verify-paths'
 import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket, WorkerBlockerKind } from '../shared/schemas'
-import { fastTscCheck, formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
+import { AGENT_LINT_FILE, fastTscCheck, formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { AgentLintFinding, AgentLintRule, ChangedFile } from './agent-lint'
 import { EditVerifyTracker, detectVacuousVerify, readLogForScan } from './anti-slack'
 import { runGhRead } from './gh-read'
@@ -762,16 +762,16 @@ function writeTarget(session: Session, args: { path: string; content: string }):
 /** In-loop agent lint: files above this many bytes are skipped (the lint is $0 and < 50 ms). */
 const IN_LOOP_LINT_MAX_FILE_BYTES = 1024 * 1024
 const IN_LOOP_TSC_TIMEOUT_MS = 5_000
-/** verify/agent-lint.json of the repo root, loaded once per agent run. */
-const lintRulesBySession = new WeakMap<Session, AgentLintRule[]>()
+/** verify/agent-lint.json of the repo root (its rules and load errors), loaded once per agent run. */
+const lintRulesBySession = new WeakMap<Session, { rules: AgentLintRule[]; errors: string[] }>()
 
-function sessionLintRules(session: Session): AgentLintRule[] {
-  let rules = lintRulesBySession.get(session)
-  if (rules === undefined) {
-    rules = loadAgentLintRules(session.request.repoRoot).rules
-    lintRulesBySession.set(session, rules)
+function sessionLintRules(session: Session): { rules: AgentLintRule[]; errors: string[] } {
+  let loaded = lintRulesBySession.get(session)
+  if (loaded === undefined) {
+    loaded = loadAgentLintRules(session.request.repoRoot)
+    lintRulesBySession.set(session, loaded)
   }
-  return rules
+  return loaded
 }
 
 /** The task's edit targets as they are now in the worktree, against HEAD (`''` when new or absent). */
@@ -808,6 +808,7 @@ async function inLoopLint(session: Session, task: TaskPacket, commandPassed: boo
   const cwd = session.request.cwd
   const changed = editTargetChanges(cwd, task.edit_targets)
   const touched = new Set(changed.filter(file => file.before !== file.after).map(file => file.path))
+  const lint = sessionLintRules(session)
   const findings = runAgentLint({
     repoRoot: session.request.repoRoot,
     cwd,
@@ -815,8 +816,10 @@ async function inLoopLint(session: Session, task: TaskPacket, commandPassed: boo
     specLiterals: task.spec_card?.verbatim_literals ?? [],
     // God-file growth binds only carded tasks (legacy tasks keep the pre-Michelin lint); the card can waive it.
     allowLargeFile: task.spec_card === undefined || task.spec_card.allow_large_file === true,
-    rules: sessionLintRules(session),
-  }).filter(finding => finding.code === 'LINT_MISSING_SPEC_LITERAL' || touched.has(finding.file))
+    rules: lint.rules,
+    ruleErrors: lint.errors,
+    // v0.1.16 audit: a bad verify/agent-lint.json fails closed (LINT_CONFIG_INVALID), touched or not.
+  }).filter(finding => finding.code === 'LINT_MISSING_SPEC_LITERAL' || finding.code === 'LINT_CONFIG_INVALID' || touched.has(finding.file))
   if (!commandPassed || findings.length > 0 || touched.size === 0) return findings
   const targets = new Set(changed.map(file => file.path))
   return (await fastTscCheck(cwd, task.verify_cmd, IN_LOOP_TSC_TIMEOUT_MS)).filter(finding => targets.has(finding.file.replace(/^\.\//, '')))
@@ -853,7 +856,12 @@ async function runVerify(session: Session): Promise<string> {
     ? `\nVACUOUS_VERIFY_NO_TESTS: the command exited 0 but ran no test ("${vacuous.marker}"); this run does not count as passing. Add the test at the task's test_seam so verify_cmd runs it.`
     : ''
   const auditNote = audit === undefined || audit.findings.length === 0 ? '' : `\n${formatAuditDigest(audit, 12)}${audit.blocking > 0 ? '\nFix every BLOCK line (or waive it in the file with # cswarm-waive: DEVOPS-0N <reason>), then run_verify again.' : ''}`
-  const lintNote = lint.length === 0 ? '' : `\n${formatAgentLintFindings(lint)}\nFix every LINT line above (the spec card's literals verbatim, real assertions), then run_verify again.`
+  // The rules load from the repo root, once per run: a worker can never fix them from its worktree.
+  const configBroken = lintCodes.includes('LINT_CONFIG_INVALID')
+  const lintNote =
+    lint.length === 0
+      ? ''
+      : `\n${formatAgentLintFindings(lint)}\n${configBroken ? `${AGENT_LINT_FILE} in the repo root is invalid: report_blocker kind broken_toolchain.` : "Fix every LINT line above (the spec card's literals verbatim, real assertions), then run_verify again."}`
   return `${answer}${note}${auditNote}${lintNote}`
 }
 
