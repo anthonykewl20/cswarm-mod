@@ -1,13 +1,14 @@
 // v0.1.16 audit fixes (lint guard): agent-lint fails closed on a bad verify/agent-lint.json (P1-6),
 // never lints its own config or .swarm/** (P2-14), and mine-lints counts distinct tasks with one
 // unified tautology proposal (P2-13). The Main Chat blocked-scope guard (P1-10) is in tests/mod-shell.test.ts.
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { canonicalJson } from '../shared/canonical'
-import { telemetryArtifactDir, telemetryRecordId } from '../shared/schemas'
+import { estimateTokens, telemetryArtifactDir, telemetryRecordId } from '../shared/schemas'
+import { ROUTING_HINT_MAX_TOKENS, formatRoutingHint, initialUiState } from '../shared/ui-state'
 import type { SpecCard, TaskPacket, TelemetryOutcome } from '../shared/schemas'
 import { AGENT_LINT_FILE, loadAgentLintRules, runAgentLint } from '../supervisor/agent-lint'
 import type { AgentLintRule, ChangedFile } from '../supervisor/agent-lint'
@@ -207,31 +208,126 @@ describe('P2-13 · mine-lints support counts distinct tasks', () => {
   it('P2-13a: a 1-sighting literal shows "seen 1x", not one per unrelated drift task (was "seen 4x")', () => {
     const { lines } = mineLintProposals(minedRepo(AUDIT_LESSONS, AUDIT_ROWS).root)
     expect(seenOf(lines, 'literal-x-fee-cents')).toBe('1')
-    expect(seenOf(lines, 'no-call-eval')).toBe('2')
+    // F3: a lesson with occurrences 2 is one lesson line, one sighting (the old '2' counted retries).
+    expect(seenOf(lines, 'no-call-eval')).toBeUndefined()
   })
 
-  it('P2-13b: every tautological-test variant yields one unified proposal; a task counts once across lessons and attempts', () => {
+  it('P2-13b: every tautological-test lesson variant proposes the expect and assert rules; a lesson counts once across attempts', () => {
     const lessons = [AUDIT_LESSONS[1], { rule: 'Standards (tautology) on .js edits: compute expected values independently of the code under test.', trigger_code: 'STD', occurrences: 1, file_extensions: ['.js', '.ts'] }]
     const rows = [outcome('T1', 'MODEL_DRIFT'), outcome('T1', 'MODEL_DRIFT', { file_extensions: ['.js', '.ts'] }, 'mine-probe', 1), outcome('T2', 'MODEL_DRIFT', { file_extensions: ['.ts'] })]
     const { proposals, lines } = mineLintProposals(minedRepo(lessons, rows).root)
-    expect(proposals.map(item => item.id).filter(id => id.includes('tautolog'))).toEqual(['no-tautological-test'])
-    // 2 lesson sightings + 2 distinct fault tasks (T1's retry is the same task).
-    expect(seenOf(lines, 'no-tautological-test')).toBe('4')
-    const re = new RegExp(proposals.find(item => item.id === 'no-tautological-test')?.forbid_regex ?? '(?!)')
+    expect(proposals.map(item => item.id).filter(id => id.includes('tautolog'))).toEqual(['no-tautological-assert', 'no-tautological-expect'])
+    // 2 distinct lesson sightings; the fault tasks and T1's retry add none.
+    expect(seenOf(lines, 'no-tautological-expect')).toBe('2')
+    const re = anyOf(proposals.filter(item => item.id.includes('tautolog')).map(item => item.forbid_regex ?? '(?!)'))
     for (const hit of ['expect(total.cents).toBe(total.cents)', 'expect(x).toEqual(x)', 'assert.strictEqual(fee, fee)', 'assert.equal(v,v)']) expect(re.test(hit), hit).toBe(true)
     for (const miss of ['expect(total.cents).toBe(500)', 'assert.equal(fee, 5)']) expect(re.test(miss), miss).toBe(false)
   })
 
-  it('P2-13b: the unified rule loads clean in agent-lint, and a legacy split rule already in the config dedupes it', () => {
-    const repo = minedRepo([AUDIT_LESSONS[1]], AUDIT_ROWS)
-    const rule = mineLintProposals(repo.root).proposals.find(item => item.id === 'no-tautological-test')
+  it('P2-13b: both tautology rules load clean in agent-lint, and a legacy rule already in the config dedupes only its own half', () => {
+    const lessons = [AUDIT_LESSONS[1], { rule: 'Standards (tautology) on .js edits: compute expected values independently.', occurrences: 1, file_extensions: ['.js'] }]
+    const repo = minedRepo(lessons, AUDIT_ROWS)
+    const rules = mineLintProposals(repo.root).proposals
+    expect(rules.map(item => item.id)).toEqual(['no-tautological-assert', 'no-tautological-expect'])
     const adopted = tempDir()
-    writeTree(adopted, { [AGENT_LINT_FILE]: JSON.stringify({ rules: [rule] }) })
+    writeTree(adopted, { [AGENT_LINT_FILE]: JSON.stringify({ rules }) })
     expect(loadAgentLintRules(adopted).errors).toEqual([])
     repo.write(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-tautological-assert', forbid_regex: 'assert', message: 'm' }] }))
     const again = mineLintProposals(repo.root)
-    expect(again.proposals.map(item => item.id)).not.toContain('no-tautological-test')
+    expect(again.proposals.map(item => item.id)).toEqual(['no-tautological-expect'])
     expect(again.lines).toContain('1 already in verify/agent-lint.json')
+  })
+})
+
+// =============================================================================================
+// W1-C fix round (F3 F4 F5 F6 F9 F10)
+
+const taut = (lessonExtra: Record<string, unknown> = {}) => ({ rule: 'Tests were tautological: expect(x).toBe(x) proves nothing', occurrences: 1, file_extensions: ['.js'], last_mission_id: 'mine-probe', ...lessonExtra })
+/** Each proposed regex on its own (their capture groups are numbered separately). */
+const anyOf = (sources: readonly string[]) => ({ test: (text: string) => sources.some(source => new RegExp(source).test(text)) })
+const tautRegex = () => anyOf(mineLintProposals(minedRepo([taut(), taut({ rule: 'Tautology in tests', last_mission_id: 'm2' })], []).root).proposals.map(item => item.forbid_regex ?? '(?!)'))
+
+describe('W1-C fix · F3/F4 mine-lints counts distinct tasks, never one task alone', () => {
+  it('F3: one lesson plus the telemetry row of the same task is one sighting (no proposal)', () => {
+    const { proposals, lines } = mineLintProposals(minedRepo([taut()], [outcome('T1', 'MODEL_DRIFT')]).root)
+    expect(proposals).toEqual([])
+    expect(seenOf(lines, 'no-tautological-expect')).toBeUndefined()
+  })
+
+  it('F3: lesson occurrences (retries) never add sightings; the same lesson line twice is one sighting per mission', () => {
+    expect(mineLintProposals(minedRepo([taut({ occurrences: 3 })], []).root).proposals).toEqual([])
+    expect(mineLintProposals(minedRepo([taut(), taut()], []).root).proposals).toEqual([])
+  })
+
+  it('F3/M8: two missions with the same task id stay two sightings', () => {
+    const rows = [outcome('T1', 'MODEL_DRIFT', {}, 'm1'), outcome('T1', 'MODEL_DRIFT', {}, 'm2')]
+    const { proposals, lines } = mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ rule: 'Standards (tautology) on .js edits: compute expected values independently.', last_mission_id: 'm2' })], rows).root)
+    expect(proposals.map(item => item.id)).toEqual(['no-tautological-assert', 'no-tautological-expect'])
+    expect(seenOf(lines, 'no-tautological-expect')).toBe('2')
+  })
+
+  it('F3/M8: the same lesson text in two missions is two sightings; a lesson merges only with its own mission', () => {
+    expect(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' })], []).root).proposals.map(item => item.id)).toContain('no-tautological-expect')
+    const rows = [outcome('T1', 'MODEL_DRIFT', {}, 'm1')]
+    expect(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' })], rows).root).proposals.map(item => item.id)).toContain('no-tautological-expect')
+  })
+
+  it('F4: unrelated drift tasks on a shared extension add nothing to a pattern rule', () => {
+    const rows = [outcome('T1', 'MODEL_DRIFT'), outcome('T2', 'MODEL_DRIFT'), outcome('T3', 'PLAN_OMISSION')]
+    expect(mineLintProposals(minedRepo([taut()], rows).root).proposals).toEqual([])
+  })
+})
+
+describe('W1-C fix · F5 a present but unloadable rules file fails closed', () => {
+  it('F5: a dangling symlink is LINT_CONFIG_INVALID, an absent file stays clean', () => {
+    const root = tempDir()
+    mkdirSync(join(root, 'verify'), { recursive: true })
+    symlinkSync(join(root, 'nowhere.json'), join(root, AGENT_LINT_FILE))
+    expect(loadAgentLintRules(root).errors).toHaveLength(1)
+    expect(codesOf(runAgentLint({ repoRoot: root, cwd: root, specLiterals: [], changedFiles: [added('src/a.js', 'x\n')] }))).toEqual(['LINT_CONFIG_INVALID'])
+  })
+})
+
+describe('W1-C fix · F6 mutant killers (M7 M14)', () => {
+  it('F6/M7 F10: every spelling of the config and .swarm/** is excluded, nested .swarm/ too; lookalikes are linted', () => {
+    const files = ['./verify/agent-lint.json', '././verify/agent-lint.json', 'verify//agent-lint.json', 'src/../verify/agent-lint.json', './.swarm/x.js', 'src/../.swarm/x.js', 'pkg/.swarm/x.js', '.swarm\\x.js', 'verify\\agent-lint.json']
+    const findings = runAgentLint({ cwd: '/nonexistent', specLiterals: [], rules: TODO_RULES, changedFiles: [...files.map(path => added(path, 'TODO\n')), added('verify/agent-lint.jsonx', 'TODO\n'), added('a.swarm/x.js', 'TODO\n'), added('.swarmx/y.js', 'TODO\n')] })
+    expect(findings.map(finding => finding.file).sort()).toEqual(['.swarmx/y.js', 'a.swarm/x.js', 'verify/agent-lint.jsonx'])
+  })
+
+  it('F6/M14: run_verify tells the worker a broken rules file is a broken_toolchain blocker', async () => {
+    const repo = repoWith({ 'src/fee.ts': 'export const headers: Record<string, number> = {}\n', 'spec/fee.spec.ts': "import { test } from 'vitest'\n", [AGENT_LINT_FILE]: '{ "rules": [' })
+    const answers: string[] = []
+    await runWorker(repo, feePacket(), async call => {
+      await call('write_target', { path: 'src/fee.ts', content: "export const headers: Record<string, number> = { 'X-Escrow-Fee-Cents': 1 }\n" })
+      answers.push(await call('run_verify', {}))
+    })
+    expect(answers[0]).toContain('report_blocker kind broken_toolchain')
+  })
+})
+
+describe('W1-C fix · F9 the unified tautology regex', () => {
+  const rule = tautRegex
+  it('F9: catches spaced and assert-style tautologies', () => {
+    const re = rule()
+    for (const hit of ['expect(x).toBe(x)', 'expect( x ).toBe( x )', 'expect(a.b).toStrictEqual(a.b)', 'expect(a).toEqual(a)', 'expect(f(x)).toBe(f(x))', 'assert.equal(a,  a)', 'assert.strictEqual(a, a)', 'assert.deepEqual(a, a)', 'assert.deepStrictEqual(a,a)', 'assertEquals(a, a)', 'assert.equal(v,v)']) expect(re.test(hit), hit).toBe(true)
+  })
+  it('F9: no false positives on look-alikes', () => {
+    const re = rule()
+    for (const miss of ['expect(fn).toHaveBeenCalledWith(fn)', 'expect(list).toContain(list)', 'expect(x).toBeGreaterThanOrEqual(x)', 'setEqual(key, key)', 'isEqual(a, a)', 'expect(a).toEqual(b)', 'assert.equal(a, a.length)', 'expect(a).toBe(a.b)', 'expect(1).toBe(10)', 'deepEqual(obj.a, obj.ab)']) expect(re.test(miss), miss).toBe(false)
+  })
+})
+
+describe('W1-C fix · F8 the blocked hint stays within the per-turn cap', () => {
+  it('F8: a 64-char mission id in strict and auto stays under ROUTING_HINT_MAX_TOKENS, untruncated, strict guidance kept', () => {
+    const blocked = { missionId: 'm'.repeat(64), status: 'BLOCKED' }
+    for (const mode of ['auto', 'strict'] as const) {
+      const hint = formatRoutingHint(initialUiState(), mode, blocked)
+      expect(estimateTokens(hint), mode).toBeLessThan(ROUTING_HINT_MAX_TOKENS)
+      expect(hint, mode).toContain('/swarm-reset')
+    }
+    expect(formatRoutingHint(initialUiState(), 'strict', blocked)).toContain('scout_repo')
+    expect(formatRoutingHint(initialUiState(), 'off', blocked)).toContain('cswarm (off)')
   })
 })
 

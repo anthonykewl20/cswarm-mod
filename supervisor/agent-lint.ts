@@ -12,7 +12,7 @@
 // v0.1.16 audit: a bad rules file fails closed (LINT_CONFIG_INVALID, blocking), and the lint never
 // scans its own config or .swarm/**.
 import { execFile } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 export const AGENT_LINT_FILE = 'verify/agent-lint.json'
@@ -55,8 +55,13 @@ export type AgentLintInput = {
 
 /** v0.1.16 audit: the lint's own config and the swarm's run state are never scanned (no self-lint). */
 export function isLintExcluded(path: string): boolean {
-  const clean = path.replace(/^\.\//, '')
-  return clean === AGENT_LINT_FILE || clean === '.swarm' || clean.startsWith('.swarm/')
+  const parts: string[] = []
+  for (const part of path.replace(/\\/g, '/').split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') parts.pop()
+    else parts.push(part)
+  }
+  return parts.join('/') === AGENT_LINT_FILE || parts.includes('.swarm')
 }
 
 /** The most LINT_CONFIG_INVALID findings one run reports (the rest fold into the last one). */
@@ -303,6 +308,16 @@ export function parseAgentLintRules(value: unknown): { rules: AgentLintRule[]; e
   return { rules, errors }
 }
 
+/** True when something (a dangling symlink included) sits at `path`. */
+function lstatPresent(path: string): boolean {
+  try {
+    lstatSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * `verify/agent-lint.json` under repoRoot: absent is `{rules: [], errors: []}`; a bad file or rule is
  * an error, never a throw. Any error makes the lint fail closed (LINT_CONFIG_INVALID, v0.1.16 audit).
@@ -312,7 +327,7 @@ export function loadAgentLintRules(repoRoot: string): { rules: AgentLintRule[]; 
   try {
     text = readFileSync(join(repoRoot, AGENT_LINT_FILE), 'utf8')
   } catch (error) {
-    if ((error as { code?: unknown }).code === 'ENOENT') return { rules: [], errors: [] }
+    if ((error as { code?: unknown }).code === 'ENOENT' && !lstatPresent(join(repoRoot, AGENT_LINT_FILE))) return { rules: [], errors: [] }
     return { rules: [], errors: [`${AGENT_LINT_FILE}: unreadable: ${clip(error instanceof Error ? error.message : String(error), 120)}`] }
   }
   let parsed: unknown

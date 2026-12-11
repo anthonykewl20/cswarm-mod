@@ -94,32 +94,78 @@ export const GH_LOCKDOWN_MESSAGE = 'Strict mode: use gh_read for GitHub queries,
 export const WORKER_TOOL_MESSAGE = 'Swarm worker tools run only inside the swarm.'
 /** v0.1.16: Main Chat may not work inside `.swarm/` or commit onto `swarm/` after a failed run. */
 export const SWARM_DIR_MESSAGE = 'Failed swarm: inspect from repo root (git diff swarm/<id>) or run /swarm-reset.'
-/** v0.1.16 audit: Main Chat may not hand-edit a FAILED / BLOCKED mission's files (auto and strict). */
+/** v0.1.16 audit: Main Chat may not hand-edit (Edit/Write or a Bash write) a FAILED / BLOCKED mission's files (auto and strict). */
 export const BLOCKED_SCOPE_MESSAGE = 'Blocked mission file: run /swarm-reset, then re-dispatch; or /swarm-mode off to edit.'
 
-/** `path` as a canonical repo path under `cwd` (`.`/`..` resolved), or null when it lies outside. */
-export function repoPathOf(cwd: string, path: string): string | null {
-  const root = cwd.replace(/\/+$/, '')
-  const rel = path.startsWith('/') ? (path === root ? '' : path.startsWith(`${root}/`) ? path.slice(root.length + 1) : null) : path
-  if (rel === null) return null
+/** `path` resolved lexically to absolute segments: `\` is `/`, `//` and `.` vanish, `..` pops (clamped at the root). */
+function absoluteParts(cwd: string, path: string): string[] {
+  const flat = path.replace(/\\/g, '/')
   const parts: string[] = []
-  for (const part of rel.split('/')) {
+  for (const part of (flat.startsWith('/') ? flat : `${cwd.replace(/\\/g, '/')}/${flat}`).split('/')) {
     if (part === '' || part === '.') continue
-    if (part === '..') {
-      if (parts.length === 0) return null
-      parts.pop()
-    } else parts.push(part)
+    if (part === '..') parts.pop()
+    else parts.push(part)
   }
-  return parts.join('/')
+  return parts
+}
+
+/**
+ * `path` (absolute, or relative to `cwd`) as a canonical repo path under `cwd`, or null when it lies
+ * outside. Pure string work (no fs): `..`, `.`, `//` and `\` spellings all reduce to one form.
+ */
+export function repoPathOf(cwd: string, path: string): string | null {
+  const root = absoluteParts('/', cwd)
+  const full = absoluteParts(cwd, path)
+  if (full.length < root.length || root.some((part, index) => full[index] !== part)) return null
+  return full.slice(root.length).join('/')
 }
 
 /** True when `file` (a repo path) is a scope entry or lies under one; an entry of `.` covers the repo. */
 export function inMissionScope(file: string, scope: readonly string[]): boolean {
   return scope.some(entry => {
-    const clean = repoPathOf('/', entry)
+    const clean = repoPathOf('/r', entry)
     if (clean === null) return false
     return clean === '' || file === clean || file.startsWith(`${clean}/`)
   })
+}
+
+/** Commands whose every path argument is written, removed or created. */
+const WRITE_ANY = new Set(['rm', 'rmdir', 'mv', 'tee', 'truncate', 'shred', 'unlink', 'patch', 'touch', 'dd'])
+/** Commands that write only their last argument. */
+const WRITE_LAST = new Set(['cp', 'install', 'ln', 'rsync'])
+const GIT_WRITE = new Set(['checkout', 'restore', 'apply', 'reset', 'rm', 'mv', 'clean', 'switch', 'cherry-pick', 'am', 'merge', 'rebase', 'revert'])
+const WRAPPERS = new Set(['sudo', 'env', 'command', 'time', 'nice', 'nohup', 'exec'])
+
+/**
+ * v0.1.16 audit: the path words a shell command writes, lexically (redirect targets, `sed -i` /
+ * `perl -i` files, rm/mv/tee/touch args, the last arg of cp, git checkout|restore|apply paths).
+ * Read-only commands yield none. Conservative and incomplete by design: no quoting, `cd`, glob,
+ * variable or interpreter (`python -c`) analysis.
+ */
+export function bashWriteTargets(command: string): string[] {
+  const out: string[] = []
+  const unquote = (word: string) => word.replace(/^["']+|["']+$/g, '').replace(/^[a-z]+=/, '')
+  const flat = command.replace(/&>>?/g, '>').replace(/\d*>&\d*-?/g, ' ')
+  for (const segment of flat.split(/\|\||&&|[;&|\n]/)) {
+    const redirects = segment.matchAll(/\d*>>?\s*("[^"]*"|'[^']*'|[^\s<>]+)/g)
+    for (const match of redirects) out.push(unquote(match[1] as string))
+    const words = segment.replace(/\d*>>?\s*("[^"]*"|'[^']*'|[^\s<>]+)/g, ' ').split(/\s+/).filter(word => word !== '' && !word.startsWith('<'))
+    let at = 0
+    while (at < words.length && (/^[A-Za-z_]\w*=/.test(words[at] as string) || WRAPPERS.has(words[at] as string))) at++
+    const cmd = (words[at] ?? '').replace(/^.*\//, '')
+    const args = words.slice(at + 1).map(unquote)
+    const paths = args.filter(arg => !arg.startsWith('-'))
+    if (WRITE_ANY.has(cmd)) out.push(...paths)
+    else if (WRITE_LAST.has(cmd)) out.push(...paths.slice(-1))
+    else if ((cmd === 'sed' || cmd === 'perl' || cmd === 'ruby') && args.some(arg => /^-[A-Za-z]*i[^\s]*$/.test(arg) || arg === '--in-place')) out.push(...paths)
+    else if (cmd === 'git') {
+      let sub = 0
+      while (sub < args.length && args[sub]?.startsWith('-')) sub += args[sub] === '-C' || args[sub] === '-c' ? 2 : 1
+      const verb = args[sub]
+      if (verb !== undefined && (GIT_WRITE.has(verb) || (verb === 'stash' && /^(pop|apply)$/.test(args[sub + 1] ?? '')))) out.push(...args.slice(sub + 1).filter(arg => !arg.startsWith('-')))
+    }
+  }
+  return out
 }
 
 /**
@@ -238,14 +284,23 @@ async function blockedMissionOf($: Dollar): Promise<BlockedMission | null> {
   return { cwd, missionId: String(board.mission?.mission_id ?? ''), status: board.status, scope }
 }
 
-/** True when a host edit tool targets a file of the unarchived FAILED / BLOCKED mission. */
-async function editsBlockedScope($: Dollar, input: Record<string, unknown>): Promise<boolean> {
-  const target = input.file_path ?? input.notebook_path
-  if (typeof target !== 'string' || target === '') return false
+/**
+ * True when a host edit tool (either path field) or a Bash write form (v0.1.16 audit, lexical)
+ * targets a file of the unarchived FAILED / BLOCKED mission.
+ */
+async function editsBlockedScope($: Dollar, tool: string, input: Record<string, unknown>): Promise<boolean> {
+  const targets = HOST_EDIT_TOOLS.has(tool)
+    ? [input.file_path, input.notebook_path].filter((item): item is string => typeof item === 'string' && item !== '')
+    : tool === 'Bash' && typeof input.command === 'string'
+      ? bashWriteTargets(input.command)
+      : []
+  if (targets.length === 0) return false
   const blocked = await blockedMissionOf($)
   if (blocked === null) return false
-  const file = repoPathOf(blocked.cwd, target)
-  return file !== null && inMissionScope(file, blocked.scope)
+  return targets.some(target => {
+    const file = repoPathOf(blocked.cwd, target)
+    return file !== null && inMissionScope(file, blocked.scope)
+  })
 }
 
 /**
@@ -897,7 +952,7 @@ export const register: Register = on => {
     const mode = (await read($, governance)).mode
     if (tool.startsWith(WORKER_TOOL_PREFIX)) return { deny: WORKER_TOOL_MESSAGE }
     // v0.1.16 audit: a FAILED / BLOCKED mission's files take a verified re-dispatch, never a hand edit.
-    const blockedEdit = mode !== 'off' && HOST_EDIT_TOOLS.has(tool) && (await editsBlockedScope($, input))
+    const blockedEdit = mode !== 'off' && (await editsBlockedScope($, tool, input))
     if (e.agentId !== undefined) {
       if (blockedEdit) return { deny: BLOCKED_SCOPE_MESSAGE }
       if (mode === 'strict') return { deny: LOCKDOWN_MESSAGE }

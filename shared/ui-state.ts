@@ -2503,23 +2503,31 @@ export const ROUTING_HINT_MAX_TOKENS = 90
 export function formatRoutingHint(state: SwarmUiState, governance: GovernanceMode = 'auto', blocked?: { missionId: string; status: string }): string {
   const pending = state.pendingApproval
   let hint: string
+  let plain = true
   if (pending?.status === 'APPROVED') {
+    plain = false
     hint = `cswarm: the user approved plan ${pending.missionId}. Call mcp__cswarm-mod__dispatch_swarm with mission_hash "${pending.missionHash}" now.`
   } else if (isRunActive(state)) {
+    plain = false
     hint = `cswarm: swarm ${state.missionId ?? ''} runs in the background; Main Chat edits and shell wait for it. Answer questions; /swarm-status shows progress.`
   } else if (pending?.status === 'PENDING_APPROVAL') {
+    plain = false
     hint = `cswarm: plan ${pending.missionId} is staged for /approve; do not dispatch it.`
   } else if (pending?.status === 'STALE_ON_EDIT') {
+    plain = false
     hint = `cswarm: plan ${pending.missionId} was set aside (not approved). Answer this message on its own; propose again only if the user asks to change or run code.`
-  } else if (blocked !== undefined && governance !== 'off') {
-    // v0.1.16 audit: Main Chat never offers manual, unreviewed edits on a stopped mission's files.
-    hint = `cswarm: mission ${blocked.missionId} is ${blocked.status}; never edit its files by hand or offer to. Offer /swarm-reset and a verified re-dispatch; only the user may /swarm-mode off.`
   } else if (governance === 'strict') {
     hint = 'cswarm (strict): no host reads or edits. Repo facts: scout_repo; GitHub: gh_read; code changes: propose_mission, then wait for /approve.'
   } else if (governance === 'off') {
     hint = 'cswarm (off): work natively; call propose_mission only after the user types /swarm.'
   } else {
     hint = 'cswarm (auto): answer chat, questions and 1-file tweaks natively; propose_mission only for 2+ file changes or an explicit swarm request.'
+  }
+  if (blocked !== undefined && governance !== 'off' && plain) {
+    // v0.1.16 audit: Main Chat never offers manual, unreviewed edits on a stopped mission's files.
+    const label = blocked.missionId === '' ? 'the mission' : `mission ${blocked.missionId}`
+    const never = `${label} is ${blocked.status}; never edit its files by hand or offer to. Offer /swarm-reset and a verified re-dispatch.`
+    hint = governance === 'strict' ? `${hint} Also ${never}` : `cswarm: ${never} Only the user may /swarm-mode off.`
   }
   return estimateTokens(hint) < ROUTING_HINT_MAX_TOKENS ? hint : hint.slice(0, ROUTING_HINT_MAX_TOKENS * 3)
 }

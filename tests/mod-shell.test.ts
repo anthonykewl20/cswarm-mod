@@ -1658,3 +1658,126 @@ describe('v0.1.16 audit P1-10: a FAILED / BLOCKED mission scope is closed to Mai
     expect(h.prompts[h.prompts.length - 1]?.context.join(' ') ?? '').toContain('cswarm (off)')
   })
 })
+
+describe('v0.1.16 audit fix W1-C: blocked-scope guard hardening (F1 F2 F7 F8)', () => {
+  const reached = (on: On) => on('tool.call', () => ({ result: 'reached the engine' }))
+  const DENY = 'Blocked mission file: run /swarm-reset, then re-dispatch; or /swarm-mode off to edit.'
+  const stopped = (on: On, extra: Record<string, unknown> = {}, missionExtra: Partial<MissionPacket> = {}) =>
+    on('fs.read', (_, e) => {
+      if (e.path === `${CWD}/.swarm/board.json`) return { value: JSON.stringify({ status: 'BLOCKED', mission: mission({ scope: ['src/report.ts', 'lib/'], ...missionExtra }), tasks: {}, ...extra }) }
+      return { deny: 'ENOENT' }
+    })
+  const call = ($: Engine, input: Record<string, unknown>) => $.tool.call(input as never)
+
+  test('F1: non-canonical spellings of an in-scope file are denied; paths outside the repo stay editable', async ($, on) => {
+    stopped(on)
+    harness(on)
+    reached(on)
+    await start($)
+    for (const path of ['/repo/../repo/src/report.ts', '//repo/src/report.ts', '../repo/src/report.ts', '/repo//src/./report.ts', '/repo/lib\\x.ts', 'lib\\x.ts', '/repo/lib/a/../../src/report.ts']) {
+      expect((await call($, { tool: 'Edit', file_path: path })).deny, path).toBe(DENY)
+    }
+    for (const path of ['../src/report.ts', '/repo/../src/report.ts', '/src/report.ts', '../../repo2/lib/x.ts']) {
+      expect((await call($, { tool: 'Edit', file_path: path })).result, path).toBe('reached the engine')
+    }
+  })
+
+  test('F1/M4: a subagent edit of the blocked scope is denied too', async ($, on) => {
+    stopped(on)
+    harness(on)
+    reached(on)
+    await start($)
+    expect((await call($, { tool: 'Edit', file_path: `${CWD}/src/report.ts`, agentId: 'a1' })).deny).toBe(DENY)
+    expect((await call($, { tool: 'Edit', file_path: `${CWD}/README.md`, agentId: 'a1' })).result).toBe('reached the engine')
+  })
+
+  test('F2: Bash write forms on a blocked-scope path are denied (main chat and subagent, auto and strict)', async ($, on) => {
+    stopped(on)
+    harness(on)
+    reached(on)
+    await start($)
+    const writes = [
+      "sed -i 's/a/b/' src/report.ts",
+      "sed -i.bak 's/a/b/' ./src/../src/report.ts",
+      "perl -pi -e 's/a/b/' lib/x.ts",
+      "cat > src/report.ts <<'X'\nhi\nX",
+      'echo hi >> /repo/src/report.ts',
+      'printf x | tee src/report.ts',
+      'tee -a lib/x.ts < /tmp/in',
+      'git checkout swarm/csv-export -- src/report.ts',
+      'git restore --source=swarm/csv-export lib/a.ts',
+      'cp /tmp/x src/report.ts',
+      'mv /tmp/x lib/a.ts',
+      'mv src/report.ts /tmp/x',
+      'rm -f src/report.ts',
+      'truncate -s 0 src/report.ts',
+      'cd /repo && git apply fix.patch lib/a.ts',
+      'ls; rm -rf lib',
+    ]
+    for (const command of writes) {
+      expect((await call($, { tool: 'Bash', command })).deny, command).toBe(DENY)
+      expect((await call($, { tool: 'Bash', command, agentId: 'a1' })).deny, `subagent ${command}`).toBe(DENY)
+    }
+    await slash($, 'swarm-mode', 'strict')
+    expect((await call($, { tool: 'Bash', command: "sed -i 's/a/b/' src/report.ts" })).deny).toBeDefined()
+  })
+
+  test('F2: read-only commands, writes elsewhere and mode off pass', async ($, on) => {
+    stopped(on)
+    harness(on)
+    reached(on)
+    await start($)
+    const reads = [
+      'cat src/report.ts',
+      'grep -n foo src/report.ts lib/a.ts',
+      'git diff swarm/csv-export -- src/report.ts',
+      'git log -p -- lib/a.ts',
+      'git show swarm/csv-export:src/report.ts',
+      'cat src/report.ts > /tmp/copy.ts',
+      'cp src/report.ts /tmp/backup.ts',
+      'sed -n 1,5p src/report.ts',
+      "sed -i 's/a/b/' README.md",
+      'echo hi > notes.txt',
+      'rm -f /tmp/x',
+      'wc -l lib/a.ts 2>&1',
+      'git status --short',
+    ]
+    for (const command of reads) expect((await call($, { tool: 'Bash', command })).result, command).toBe('reached the engine')
+    await slash($, 'swarm-mode', 'off')
+    expect((await call($, { tool: 'Bash', command: "sed -i 's/a/b/' src/report.ts" })).result).toBe('reached the engine')
+  })
+
+  test('F7: NotebookEdit checks both file_path and notebook_path', async ($, on) => {
+    stopped(on)
+    harness(on)
+    reached(on)
+    await start($)
+    expect((await call($, { tool: 'NotebookEdit', file_path: `${CWD}/README.md`, notebook_path: `${CWD}/lib/n.ipynb` })).deny).toBe(DENY)
+    expect((await call($, { tool: 'NotebookEdit', file_path: `${CWD}/lib/n.ipynb`, notebook_path: `${CWD}/README.md` })).deny).toBe(DENY)
+    expect((await call($, { tool: 'NotebookEdit', file_path: `${CWD}/README.md`, notebook_path: `${CWD}/docs/n.ipynb` })).result).toBe('reached the engine')
+  })
+
+  test('F8/M12: strict mode keeps the strict hint and appends the blocked hint; a missing mission id leaves no double space', async ($, on) => {
+    stopped(on)
+    const h = harness(on)
+    on('prompt.context', (_, e) => ({ blocks: e.blocks }))
+    await start($)
+    await slash($, 'swarm-mode', 'strict')
+    await say($, 'fix it by hand')
+    const hint = h.prompts[h.prompts.length - 1]?.context.join(' ') ?? ''
+    expect(hint).toContain('scout_repo')
+    expect(hint).toContain('gh_read')
+    expect(hint).toMatch(/BLOCKED; never edit its files by hand/)
+    expect(hint).toContain('/swarm-reset')
+  })
+
+  test('F8: a board without a mission id renders no double space', async ($, on) => {
+    on('fs.read', (_, e) => (e.path === `${CWD}/.swarm/board.json` ? { value: JSON.stringify({ status: 'FAILED', mission: { scope: ['src'] }, tasks: {} }) } : { deny: 'ENOENT' }))
+    const h = harness(on)
+    await start($)
+    await say($, 'hello')
+    const hint = h.prompts[h.prompts.length - 1]?.context.join(' ') ?? ''
+    expect(hint).toContain('is FAILED')
+    expect(hint).not.toMatch(/mission {2}/)
+  })
+})

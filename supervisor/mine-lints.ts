@@ -110,21 +110,25 @@ const STUB_MARKERS: Readonly<Record<string, string>> = { TODO: '\\bTODO\\b', FIX
 
 /**
  * A candidate rule. `hits` holds one key per distinct sighting, `mission\0task\0rule` (v0.1.16
- * audit), so a task counts once however many lessons, extensions or attempts point at it.
- * `corroborate`: whether MODEL_DRIFT / PLAN_OMISSION tasks on the lesson's extensions count as
- * sightings (pattern rules); a literal is concrete, so only its own sightings count.
+ * audit): a lesson line is one sighting however many occurrences (retries) it records, and it
+ * merges with the fault task of its own mission that shares one of its extensions.
  */
-type Candidate = { rule: LintRuleProposal; min: number; corroborate: boolean; hits: Set<string>; check?: { matches: string; misses: string } }
+type Candidate = { rule: LintRuleProposal; min: number; hits: Set<string>; check?: { matches: string; misses: string } }
 
-/** v0.1.16 audit: every tautological-test variant is one rule (assert or expect on identical operands). */
-const TAUTOLOGY_RULE: LintRuleProposal = {
-  id: 'no-tautological-test',
-  // `expect(a).toX(a)` or `xEqual(a, a)`; terse so the snippet stays within 80 columns.
-  forbid_regex: '(expect|qual)\\(([\\w$.]+)(\\)\\.to\\w*\\(|, ?)\\2[,)]',
+/**
+ * v0.1.16 audit: the tautology rules (identical operands in an expect or assert). Two rules, because
+ * one regex for both cannot fit the 80-column snippet; a config holding either one dedupes it alone.
+ */
+const TAUTOLOGY_EXPECT: LintRuleProposal = {
+  id: 'no-tautological-expect',
+  forbid_regex: 'expect[(] *(.+?) *[)].to(Be|(Strict)?Equal)[(] *\\1[ )]',
   message: 'Tautology: compute the expected value independently.',
 }
-/** Ids an earlier mine-lints proposed for the same fault: a config holding one already has the rule. */
-const TAUTOLOGY_LEGACY_IDS = ['no-tautological-expect', 'no-tautological-assert']
+const TAUTOLOGY_ASSERT: LintRuleProposal = {
+  id: 'no-tautological-assert',
+  forbid_regex: '(assert[.]\\w*qual|Equals)[(] *(.+?) *, *\\2[ ,)]',
+  message: 'Tautology: compute the expected value independently.',
+}
 
 function literalRule(wrong: string, right: string): Candidate | undefined {
   if (wrong === right || wrong.trim() !== wrong || right.trim() !== right) return undefined
@@ -133,7 +137,6 @@ function literalRule(wrong: string, right: string): Candidate | undefined {
   return {
     rule: { id: `literal-${base}`, forbid_regex: forbid, message: `Spec literal is '${right}', not '${wrong}'.` },
     min: LITERAL_MIN_SUPPORT,
-    corroborate: false,
     hits: new Set(),
     check: { matches: wrong, misses: right },
   }
@@ -149,16 +152,19 @@ function candidatesOf(lesson: Lesson): Candidate[] {
     break
   }
   if (/tautolog/i.test(lesson.rule)) {
-    out.push({ rule: TAUTOLOGY_RULE, min: PATTERN_MIN_SUPPORT, corroborate: true, hits: new Set(), check: { matches: 'expect(x).toBe(x)', misses: 'expect(x).toBe(1)' } })
+    out.push(
+      { rule: TAUTOLOGY_EXPECT, min: PATTERN_MIN_SUPPORT, hits: new Set(), check: { matches: 'expect(x).toBe(x)', misses: 'expect(x).toBe(1)' } },
+      { rule: TAUTOLOGY_ASSERT, min: PATTERN_MIN_SUPPORT, hits: new Set(), check: { matches: 'assert.equal(x, x)', misses: 'assert.equal(x, 1)' } },
+    )
   }
   for (const match of lesson.rule.matchAll(FORBIDDEN_CALL)) {
     const path = CALL_PATH.exec((match[1] as string).trim())?.[0]
     if (path === undefined) continue
-    out.push({ rule: { id: `no-call-${slug(path)}`, forbid_regex: `(?<![\\w$.])${escapeRegExp(path)}\\s*\\(`, message: `Forbidden call: ${path}().` }, min: PATTERN_MIN_SUPPORT, corroborate: true, hits: new Set(), check: { matches: `${path}(x)`, misses: `${path}Safe(x)` } })
+    out.push({ rule: { id: `no-call-${slug(path)}`, forbid_regex: `(?<![\\w$.])${escapeRegExp(path)}\\s*\\(`, message: `Forbidden call: ${path}().` }, min: PATTERN_MIN_SUPPORT, hits: new Set(), check: { matches: `${path}(x)`, misses: `${path}Safe(x)` } })
   }
   if (lesson.trigger === 'UNFINISHED_STUB_MARKER') {
     const marker = Object.keys(STUB_MARKERS).find(key => lesson.rule.includes(` ${key} `)) ?? 'TODO'
-    out.push({ rule: { id: `no-${slug(marker)}-stub`, forbid_regex: STUB_MARKERS[marker] as string, message: `Finish the code: no ${marker} stubs in delivered files.` }, min: PATTERN_MIN_SUPPORT, corroborate: true, hits: new Set() })
+    out.push({ rule: { id: `no-${slug(marker)}-stub`, forbid_regex: STUB_MARKERS[marker] as string, message: `Finish the code: no ${marker} stubs in delivered files.` }, min: PATTERN_MIN_SUPPORT, hits: new Set() })
   }
   return out
 }
@@ -231,10 +237,9 @@ function variants(candidate: Candidate): LintRuleProposal[] {
 /**
  * Proposed `verify/agent-lint.json` rules for the repo's recurring faults, plus human-readable lines
  * (each <= 80 columns) ending in a ready-to-paste JSON snippet. Reads only; writes nothing.
- * A rule's support ("seen Nx") counts distinct (mission, task, rule) hits (v0.1.16 audit): each
- * lesson sighting, plus, for a pattern rule, each MODEL_DRIFT / PLAN_OMISSION task sharing one of
- * its lessons' file extensions, once however many lessons or attempts name it. A literal counts its
- * own sightings only. A proposal already in agent-lint.json (same id or regex) is dropped.
+ * A rule's support ("seen Nx") counts distinct (mission, task, rule) hits (v0.1.16 audit): one per
+ * lesson line, merged with the MODEL_DRIFT / PLAN_OMISSION task of the same mission that shares
+ * its file extension; retries and unrelated drift tasks add nothing. A proposal already in agent-lint.json (same id or regex) is dropped.
  */
 export function mineLintProposals(repoRoot: string): MineLintsResult {
   const outcomes = readTelemetryOutcomes(outcomesPath(repoRoot))
@@ -242,17 +247,16 @@ export function mineLintProposals(repoRoot: string): MineLintsResult {
   const faultExts = faultTasksByExtension(outcomes.rows)
   const existing = existingRules(repoRoot)
   const byId = new Map<string, Candidate>()
-  lessons.forEach((lesson, index) => {
+  for (const lesson of lessons) {
     for (const made of candidatesOf(lesson)) {
       const key = made.rule.id
       const candidate = byId.get(key) ?? made
       byId.set(key, candidate)
-      // A lesson line carries no task ids: each of its occurrences is one sighting of its own.
-      for (let n = 0; n < Math.min(lesson.occurrences, 10_000); n++) candidate.hits.add(`${lesson.missionId}\u0000lesson-${index}-${n}\u0000${key}`)
-      if (!candidate.corroborate) continue
-      for (const ext of lesson.extensions) for (const task of faultExts.get(ext) ?? []) candidate.hits.add(`${task}\u0000${key}`)
+      // A lesson line carries no task ids: it is one sighting, merged with its mission's fault task on a shared extension.
+      const task = lesson.extensions.flatMap(ext => [...(faultExts.get(ext) ?? [])]).filter(key => key.startsWith(`${lesson.missionId}\u0000`)).sort()[0]
+      candidate.hits.add(`${task ?? `${lesson.missionId}\u0000lesson:${lesson.rule}`}\u0000${key}`)
     }
-  })
+  }
   const proposals: LintRuleProposal[] = []
   const notes: string[] = []
   const supportOf = new Map<string, number>()
@@ -261,8 +265,7 @@ export function mineLintProposals(repoRoot: string): MineLintsResult {
     if (candidate.hits.size < candidate.min || !sound(candidate)) continue
     const rule = candidate.rule
     const key = rule.forbid_regex ?? `${rule.require_regex_when?.when}\u0000${rule.require_regex_when?.require}`
-    const aliases = rule.id === TAUTOLOGY_RULE.id ? TAUTOLOGY_LEGACY_IDS : []
-    if (existing.ids.has(rule.id) || existing.regexes.has(key) || aliases.some(id => existing.ids.has(id))) {
+    if (existing.ids.has(rule.id) || existing.regexes.has(key)) {
       duplicates++
       continue
     }
