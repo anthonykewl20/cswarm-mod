@@ -476,7 +476,7 @@ A Haiku task is admitted only if its worst case (`measured_initial + dynamicRese
 <details>
 <summary><b>$0 telemetry calibration and the multi-repo harvest</b></summary>
 
-Every worker attempt appends one row to `<repo>/.swarm/telemetry/outcomes.jsonl`, outside `skills/`. Two scripts read it and never call a model:
+Every worker attempt appends one row to `<repo>/.swarm/telemetry/outcomes.jsonl`, outside `skills/`. Every mission run that ends (DONE, FAILED, BLOCKED, NEEDS_USER or ABORTED, including a plan that was never written and a setup stop after the board exists) also appends one `record_kind: "mission"` row with a `run_seq`, the failure code, `plan_check_rejections` (only `PLAN_CHECK_*` refusals), `orch_tokens` (fresh + cache read + cache write + output, like `total_billed_tokens`), first-pass yield and rework tokens, all cumulative over the mission's runs; the row is written before `report.html`, and `supervisor-cli abort` writes the ABORTED row when it ends a board itself. `analyze-telemetry` and the HTML report show them; readers older than v0.1.16 count these rows as malformed. Two scripts read the file and never call a model:
 
 ```bash
 node skills/task-budgeting/scripts/analyze-telemetry.mjs --repo <repo> [--strict] [--format json|markdown|both] [--out <path>]

@@ -116,7 +116,23 @@ export type AnchorProgress = {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Zero-token telemetry: one row per worker attempt, in `<repo>/.swarm/telemetry/outcomes.jsonl`
+// Zero-token telemetry: one row per worker attempt, plus one `record_kind: 'mission'` row per mission run, in `<repo>/.swarm/telemetry/outcomes.jsonl`
+
+/** One mission run's terminal row (v0.1.16). Cumulative over the mission's runs; readers keep the highest run_seq. */
+export type MissionOutcome = {
+  record_kind: 'mission'
+  mission_id: string
+  recorded_at: string
+  run_seq: number
+  terminal_status: 'DONE' | 'FAILED' | 'BLOCKED' | 'NEEDS_USER' | 'ABORTED'
+  failure_code: string | null
+  /** plan_waves refusals carrying a PLAN_CHECK_* code. */
+  plan_check_rejections: number
+  /** Orchestrator tokens: fresh + cache read + cache write + output (the total_billed_tokens basis). */
+  orch_tokens: number
+  first_pass_yield: number | null
+  rework_tokens: number
+}
 
 export type TelemetryRole = 'worker' | 'fix_worker'
 

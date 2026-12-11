@@ -633,7 +633,7 @@ describe('FEAT-41 worker pacing tools', () => {
     expect(blocked).toHaveLength(1)
     expect(blocked[0]?.code).toBe('WORKER_BLOCKER_BROKEN_TOOLCHAIN')
     for (const event of run.events) expect(validateSwarmEvent(event).ok).toBe(true)
-    const rows = readFileSync(join(repo.root, '.swarm', 'telemetry', 'outcomes.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+    const rows = readFileSync(join(repo.root, '.swarm', 'telemetry', 'outcomes.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(row => row.record_kind !== 'mission')
     // One attempt: its provisional row and its final (stopped) row, both naming the blocker.
     expect(new Set(rows.map(row => row.record_id)).size).toBe(1)
     expect(rows.map(row => row.blocker_kind)).toEqual(rows.map(() => 'broken_toolchain'))

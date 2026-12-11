@@ -3057,6 +3057,56 @@ export function validateTelemetryOutcome(value: unknown): ValidationResult<Telem
   return result(value, errors)
 }
 
+/** v0.1.16: one mission-level terminal row of outcomes.jsonl (distinct from the per-attempt rows). */
+export const MISSION_OUTCOME_STATUSES = ['DONE', 'FAILED', 'BLOCKED', 'NEEDS_USER', 'ABORTED'] as const
+export type MissionOutcome = {
+  record_kind: 'mission'
+  mission_id: string
+  recorded_at: string
+  /** 1-based count of this mission's runs (supervise() runs and setup-time stops) in outcomes.jsonl. */
+  run_seq: number
+  terminal_status: (typeof MISSION_OUTCOME_STATUSES)[number]
+  /** The code prefix of the stop reason (e.g. PLAN_NOT_WRITTEN); null on DONE. */
+  failure_code: string | null
+  /** plan_waves refusals carrying a PLAN_CHECK_* code, cumulative over this mission's runs. */
+  plan_check_rejections: number
+  /** Orchestrator tokens, cumulative over runs; all four counts (fresh + cache read + cache write + output), the basis of total_billed_tokens. */
+  orch_tokens: number
+  /** First-pass yield over the mission's task rows (all runs); null when no task ran. */
+  first_pass_yield: number | null
+  rework_tokens: number
+}
+
+/** True for a parsed line that claims to be a mission row (the attempt validator never sees it). */
+export function isMissionOutcomeLine(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && (value as { record_kind?: unknown }).record_kind === 'mission'
+}
+
+export function validateMissionOutcome(value: unknown): ValidationResult<MissionOutcome> {
+  const errors: Errors = []
+  const row = readObject(value, '$', errors, ['record_kind', 'mission_id', 'recorded_at', 'run_seq', 'terminal_status', 'failure_code', 'plan_check_rejections', 'orch_tokens', 'first_pass_yield', 'rework_tokens'])
+  if (row !== undefined) {
+    if (row.record_kind !== 'mission') errors.push('$.record_kind: must be "mission"')
+    readString(row.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug' })
+    const at = readString(row.recorded_at, '$.recorded_at', errors, { nonEmpty: true, maxLength: 40 })
+    if (at !== undefined && !UTC_TIME.test(at)) errors.push('$.recorded_at: must be a UTC ISO-8601 time')
+    readInt(row.run_seq, '$.run_seq', errors, { min: 1 })
+    readEnum(row.terminal_status, '$.terminal_status', errors, MISSION_OUTCOME_STATUSES)
+    if (row.failure_code !== null && row.failure_code !== undefined) readString(row.failure_code, '$.failure_code', errors, { pattern: FAILURE_CODE, patternName: 'failure code' })
+    readInt(row.plan_check_rejections, '$.plan_check_rejections', errors, { min: 0 })
+    readInt(row.orch_tokens, '$.orch_tokens', errors, { min: 0 })
+    readInt(row.rework_tokens, '$.rework_tokens', errors, { min: 0 })
+    const fpy = row.first_pass_yield
+    if (fpy !== null && fpy !== undefined && (typeof fpy !== 'number' || !Number.isFinite(fpy) || fpy < 0 || fpy > 1)) errors.push('$.first_pass_yield: a number in [0, 1] or null')
+    // v0.1.16: cross-field rules: only a DONE run has no failure code; no task ran => no rework to report.
+    const hasCode = row.failure_code !== null && row.failure_code !== undefined
+    if (row.terminal_status === 'DONE' && hasCode) errors.push('$.failure_code: must be null when terminal_status is DONE')
+    if (typeof row.terminal_status === 'string' && row.terminal_status !== 'DONE' && (MISSION_OUTCOME_STATUSES as readonly string[]).includes(row.terminal_status) && !hasCode) errors.push('$.failure_code: required unless terminal_status is DONE')
+    if ((fpy === null || fpy === undefined) && typeof row.rework_tokens === 'number' && row.rework_tokens > 0) errors.push('$.rework_tokens: must be 0 when first_pass_yield is null (no task ran)')
+  }
+  return result(value, errors)
+}
+
 // ---------------------------------------------------------------------------------------------
 // EvalSuite (`skills/*/evals/evals.json`, skill-creator compatible)
 
