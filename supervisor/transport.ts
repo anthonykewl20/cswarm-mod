@@ -1078,7 +1078,7 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
         async (args: { code: string; reason: string; missing_items?: string[] }) => guarded(session, 'report_plan_blocker', () => reportPlanBlocker(session, args)),
       ),
     plan_waves: () =>
-      defineTool('plan_waves', 'Verify receipts, coverage and dependencies of every admitted task, pack them into waves and write the board.', { tasks: z.array(candidateArg).min(1).describe('Every admitted task, each with its receipt_hash.') }, async (args: { tasks: Record<string, unknown>[] }) => guarded(session, 'plan_waves', () => plan(session, args.tasks))),
+      defineTool('plan_waves', 'Verify receipts, coverage and dependencies of every admitted task, pack them into waves and write the board. A one_way task editing non-JS files needs a test file in its edit_targets or a PR-* only it produces.', { tasks: z.array(candidateArg).min(1).describe('Every admitted task, each with its receipt_hash.') }, async (args: { tasks: Record<string, unknown>[] }) => guarded(session, 'plan_waves', () => plan(session, args.tasks))),
   }
   return names.map(name => defs[name]())
 }

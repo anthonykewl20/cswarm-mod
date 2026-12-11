@@ -2086,6 +2086,7 @@ export class SwarmEngine {
       proofs: () => this.oneWayProofRuns(taskId, packet, worktree, own, shared),
       lint: () => this.oneWayLint(packet, worktree, base, files.filter(file => file.cls === 'non-js').map(file => file.path)),
       revert: paths => this.oneWayRevert(taskId, packet, worktree, base, paths, own),
+      tests: packet.edit_targets.filter(path => isTestFilePath(path)),
     })
     if (verdict.ok) {
       await this.transact(draft => {

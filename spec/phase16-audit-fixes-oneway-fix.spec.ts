@@ -13,6 +13,7 @@ import type { SpecCard, TaskPacket } from '../shared/schemas'
 import { GATE_REPAIR_CODES } from '../supervisor/swarm-engine'
 import { classifyOneWayFile, classifyOneWayPath, countedOneWayWaivers, judgeOneWayDoor, jsCodeOf, modelProves, mutantsHold, oneWayModelRows, oneWayMutantGuidance } from '../supervisor/one-way-proof'
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayProofs, OneWayWaiver } from '../supervisor/one-way-proof'
+import { buildSessionTools } from '../supervisor/transport'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
@@ -467,5 +468,72 @@ describe('P0-3 r3: one-way-proof.ts', () => {
     const deep = `src/${'very-deep-directory/'.repeat(12)}pay.js`
     const verdict = await judge({ files: [js(deep, 2, M(1, 2))] })
     expect(verdict.ok === false && verdict.detail.slice(0, 120)).toContain('one-way door: 1 killed + 0 timed out of 2 sampled changed-line mutant(s)')
+  })
+})
+
+// =============================================================================================
+// P0-3 r3b: a one-way door with NON-JS targets gets its check at plan time (the gatefix can only
+// strengthen a test that is an edit target; it can never add one or write a PR-*).
+
+describe('P0-3 r3b: non-JS one-way doors demand a check at plan time', () => {
+  const PR = `${VERIFY} && grep -q done src/other.txt`
+  // PR-1 is shared with T2, so T1 owns no PR-*: only a test path in its edit_targets can check it.
+  const tasks = (targets: string[]) => [
+    { ...cand('T1', { edit_targets: targets, verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'the module', spec_card: CARD } as never,
+    { ...cand('T2', { edit_targets: ['src/other.txt'], verify_cmd: 'grep -q done src/other.txt', produces_proofs: ['PR-1'] }), spec_card: { ...CARD, door_type: 'two_way' } } as never,
+  ]
+  const BUMP = PKG.replace('1.0.0', '1.1.0')
+  const IGNORES = nodeTest([], ['assert.equal(1, 1)'])
+  const READS = fileTest('package.json', '1\\.1\\.0')
+  const shared = (worker: (req: AgentTransportRequest) => Files, orchestrator = (req: AgentTransportRequest) => planVia(req, tasks(['package.json', 'test/pkg.test.js']))) =>
+    new ScriptedTransport({ orchestrator, worker: req => ((req.task as TaskPacket).task_id === 'T1' ? done(req, worker(req)) : doneWorker(req)) })
+  const repoOf = () => repoWith({ 'package.json': PKG, 'src/other.txt': 'todo\n' })
+
+  it('P0-3 r3b: a package.json-only one_way task with no test target and no owned PR-* is refused at plan time; the replan with a test target is DONE', { timeout: SLOW }, async () => {
+    const refused: string[] = []
+    const orchestrator = async (req: AgentTransportRequest) => {
+      try {
+        return await planVia(req, tasks(['package.json']))
+      } catch (error) {
+        refused.push(JSON.stringify((error as { details?: unknown }).details ?? String(error)))
+      }
+      return planVia(req, tasks(['package.json', 'test/pkg.test.js']))
+    }
+    const run = await runMission(repoOf(), mission(PR), shared(() => ({ 'package.json': BUMP, 'test/pkg.test.js': READS }), orchestrator))
+    expect(refused).toHaveLength(1)
+    expect(refused[0]).toContain('PLAN_CHECK_ONE_WAY_NEEDS_CHECK')
+    expect(refused[0]).toContain('T1: one_way edits non-JS package.json with no check: add a test file that reads package.json to edit_targets, or a PR-* this task owns')
+    expect(run.result.status, run.result.reason).toBe('DONE')
+  })
+
+  it('P0-3 r3b: package.json one_way task with a test target that reads package.json is DONE', { timeout: SLOW }, async () => {
+    const transport = shared(() => ({ 'package.json': BUMP, 'test/pkg.test.js': READS }))
+    const run = await runMission(repoOf(), mission(PR), transport)
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect(gatefixes(transport)).toBe(0)
+  })
+
+  it('P0-3 r3b: a test target that ignores package.json is UNPROVEN, the guidance names it, one gatefix strengthens it, DONE', { timeout: SLOW }, async () => {
+    const transport = shared(req => ({ 'package.json': BUMP, 'test/pkg.test.js': req.agentRunId.endsWith('-gatefix') ? READS : IGNORES }))
+    const run = await runMission(repoOf(), mission(PR), transport)
+    expect(gatefixes(transport)).toBe(1)
+    const fix = transport.calls.find(call => call.agentRunId === 'w1-T1-gatefix')
+    expect(fix?.prompt.userMessage).toContain('ONE_WAY_DOOR_UNPROVEN')
+    expect(fix?.prompt.userMessage).toContain('non-JS one-way door: restoring package.json to base leaves verify_cmd and the task\'s PR-* passing; make test/pkg.test.js (an edit target) fail when package.json is restored to base')
+    expect(run.result.status, run.result.reason).toBe('DONE')
+  })
+
+  it('P0-3 r3b: the orchestrator\'s plan_waves description states the plan-time rule in one sentence', () => {
+    const tool = buildSessionTools({ request: { role: 'opus_orchestrator' } } as never).find(item => item.name === 'plan_waves')
+    expect(tool?.description).toContain('A one_way task editing non-JS files needs a test file in its edit_targets or a PR-* only it produces.')
+  })
+
+  it('P0-3 r3b: the non-JS revert guidance names the test edit target to strengthen; none named without one', async () => {
+    const files = [nonjs('package.json'), nonjs('deploy/app.yml')]
+    const named = await judge({ files, revert: missed, tests: ['test/pkg.test.js', 'test/app.test.js'] })
+    expect(named).toEqual({ ok: false, code: 'ONE_WAY_DOOR_UNPROVEN', planFault: false, detail: "non-JS one-way door: restoring package.json, deploy/app.yml to base leaves verify_cmd and the task's PR-* passing; make test/pkg.test.js (an edit target) fail when package.json, deploy/app.yml are restored to base" })
+    const bare = await judge({ files, revert: missed })
+    expect(bare.ok ? '' : bare.detail).toBe("non-JS one-way door: restoring package.json, deploy/app.yml to base leaves verify_cmd and the task's PR-* passing; add a check (test or PR-*) that fails when package.json, deploy/app.yml are restored to base")
+    expect(await judge({ files, revert: caught, tests: ['test/pkg.test.js'] })).toEqual({ ok: true, notes: [] })
   })
 })

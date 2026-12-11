@@ -155,6 +155,8 @@ export async function judgeOneWayDoor(input: {
   lint: () => readonly OneWayLint[]
   proofs: () => Promise<OneWayProofs>
   revert: (paths: readonly string[]) => Promise<OneWayRevert>
+  /** P0-3 r3b: the task's test-path edit targets, the check a gatefix strengthens for NON-JS files. */
+  tests?: readonly string[]
 }): Promise<OneWayVerdict> {
   const js = input.files.filter(file => file.cls === 'js')
   const other = input.files.filter(file => file.cls === 'non-js').map(file => file.path)
@@ -204,7 +206,9 @@ export async function judgeOneWayDoor(input: {
   }
   if (other.length > 0 && !(await input.revert(other)).detected) {
     const list = listOf(other)
-    return unproven(`non-JS one-way door: restoring ${list} to base leaves verify_cmd and the task's PR-* passing; add a check (test or PR-*) that fails when ${list} ${other.length > 1 ? 'are' : 'is'} restored to base`)
+    const test = input.tests?.[0]
+    const fix = test === undefined ? 'add a check (test or PR-*) that fails' : `make ${test} (an edit target) fail`
+    return unproven(`non-JS one-way door: restoring ${list} to base leaves verify_cmd and the task's PR-* passing; ${fix} when ${list} ${other.length > 1 ? 'are' : 'is'} restored to base`)
   }
   if (input.files.length === 0) notes.push('neutral-only: no file needs a proof')
   return { ok: true, notes }
