@@ -27,6 +27,13 @@ The plan now carries the spec down to the worker, and the cheapest check catches
   - Receipts gain up to 6 `assumptions` and 6 `friction_signals`. The reviewer gets the assumptions.
   - `two_way` cards run the worker at medium effort; `one_way`, gatefix and uncarded tasks run at high effort.
   - One-way tasks read `[ONE-WAY DOOR]` in the Plan Preview and the wake-up.
+- **One-way door proof, per changed file.** Before a `one_way` task merges, each changed file is proven from its own type; there is no deny-list.
+  - Tests, docs, `verify/**`, `.swarm/**`, whole-file deletions and comment-only JS edits need no proof.
+  - A JS file (`.js .mjs .cjs .ts .mts .cts .jsx .tsx`) is proven by a passing block/seam model row that pins it, or by its own changed-line mutants (at least 1 tested, all killed or timed out, at least 1 real kill), or, when it has no mutable changed line, by its revert mutant: restored to base, verify_cmd or a task-owned PR-* must fail.
+  - All other files are proven together by one revert mutant (restored to base, new files removed). They also need 0 strict-audit findings on touched `.github` files and a clean agent-lint.
+  - A task-owned PR-* must exit 0. It runs fenced: a write to an edit target or tracked file is restored and refused as a plan fault; untracked output is removed and noted.
+  - `ONE_WAY_DOOR_UNPROVEN` and `ONE_WAY_DOOR_WAIVER_REFUSED` (a `cswarm-waive:` line, flagged when it predates the task) get one gatefix pass. Plan faults get none.
+  - **Known limit:** in `refactor` mode, a JS file with no mutable changed line whose revert mutant survives is accepted and labelled `behaviour-preserving refactor (unproven)` in the decisions log.
 - **Plan check.** `plan_waves`, the seam replan and the `SpawnGate` (as `PLAN_CHECK_FAILED`) refuse a carded plan with any of five codes: `PLAN_CHECK_DROPPED_LITERAL` (it names the near-miss paraphrase), `PLAN_CHECK_MISSING_BOUNDARIES`, `PLAN_CHECK_INCOMPLETE_ERROR_PARTITION`, `PLAN_CHECK_MISSING_SEAM` and `PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR`. Plans with no card pass unchanged.
 - **In-loop agent lint.** `run_verify` fails on any of these findings, under 50 ms and with no shell:
   - `LINT_MISSING_SPEC_LITERAL`;

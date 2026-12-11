@@ -107,7 +107,7 @@ describe('P0-3: one-way doors are proven by the file types they touched', () => 
     const transport = new ScriptedTransport({ orchestrator: oneWay(['package.json']), worker: req => done(req, { 'package.json': PKG.replace('1.0.0', '1.1.0') }) })
     const run = await runMission(repo, mission('grep -q 2.0.0 package.json'), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: config-only one-way door: PR-1 `grep -q 2\.0\.0 package\.json` exited 1/)
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: non-JS one-way door: PR-1 `grep -q 2\.0\.0 package\.json` exited 1/)
   })
 
   it('P0-3d: a config-only one_way task that breaks an agent-lint rule names the finding', { timeout: SLOW }, async () => {
@@ -116,7 +116,7 @@ describe('P0-3: one-way doors are proven by the file types they touched', () => 
     const transport = new ScriptedTransport({ orchestrator: oneWay(['package.json']), worker: req => done(req, { 'package.json': PKG.replace('"version"', '"dependencies": { "left-pad": "latest" }, "version"') }) })
     const run = await runMission(repo, mission(), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: config-only one-way door: agent-lint found 1 finding\(s\): LINT_\w+ package\.json:1; fix them/)
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: non-JS one-way door: agent-lint found 1 finding\(s\): LINT_\w+ package\.json:1; fix them/)
   })
 })
 
@@ -205,7 +205,7 @@ describe('P0-3: JS logic one-way doors keep the strict proof', () => {
     expect(run.result.status, run.result.reason).toBe('DONE')
   })
 
-  it('P0-3f: the same JS task without the model row still FAILS ONE_WAY_DOOR_WAIVER_REFUSED, naming the model row it needs', { timeout: SLOW }, async () => {
+  it('P0-3f: the same JS task without the model row FAILS ONE_WAY_DOOR_UNPROVEN, naming its own untested sites and the model row it needs', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/escrow.mjs': ESCROW })
     const transport = new ScriptedTransport({
       orchestrator: oneWay(['src/escrow.mjs'], 'true'),
@@ -213,6 +213,6 @@ describe('P0-3: JS logic one-way doors keep the strict proof', () => {
     })
     const run = await runMission(repo, mission('true'), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_WAIVER_REFUSED: T1: a one-way door task cannot pass on waived gates: micro_mutation \(non_test_verify_cmd\); \.mjs logic src\/escrow\.mjs: add a passing block\/seam verify model row pinning it/)
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: src\/escrow\.mjs \(\.mjs, \d+ mutable changed-line site\(s\), 0 own mutants tested\): make verify_cmd a test runner that kills its changed-line mutants, or add a passing block\/seam verify model row pinning it/)
   })
 })

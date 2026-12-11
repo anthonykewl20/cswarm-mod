@@ -707,10 +707,15 @@ describe('2 · SpecCard', () => {
 
     const oneTask = (door: SpecCard['door_type']) => async (req: AgentTransportRequest) => planVia(req, [{ ...cand('T1', { produces_proofs: ['PR-1'] }), spec_card: { ...CARD, door_type: door } } as never])
 
-    it('a one_way task that passes only on a waived gate fails ONE_WAY_DOOR_WAIVER_REFUSED', { timeout: SLOW }, async () => {
-      const run = await runMission(repoWith(), missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: oneTask('one_way') }))
+    // v0.1.16 P0-3 r3: the micro_mutation waiver is no longer counted; the file's own proof decides.
+    it('a one_way task whose changed JS line no test exercises (micro_mutation waived) fails ONE_WAY_DOOR_UNPROVEN', { timeout: SLOW }, async () => {
+      const worker = (req: AgentTransportRequest) => {
+        writeText(join(req.cwd, 'src/t1.ts'), 'export const ok = (n: number) => n > 1\n')
+        return doneWorker(req)
+      }
+      const run = await runMission(repoWith(), missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: oneTask('one_way'), worker }))
       expect(run.result.status).toBe('FAILED')
-      expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_WAIVER_REFUSED: T1: a one-way door task cannot pass on waived gates: micro_mutation \(non_test_verify_cmd\)/)
+      expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: src\/t1\.ts \(\.ts, 1 mutable changed-line site\(s\), 0 own mutants tested\)/)
       expect(run.board.tasks.T1?.status).toBe('FAILED')
     })
 

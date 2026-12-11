@@ -99,7 +99,7 @@ import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask } from './measure-task'
 import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
-import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, changedEditTargets, findMutationSites, opaqueLinesOf, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, testFilesOf } from './mutation-gate'
+import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
 import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
 import type { RowStatus, VerifyRow } from './verify-ledger'
@@ -151,8 +151,8 @@ import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
 import type { SeamDrift } from './seam-check'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
-import { ONE_WAY_PLAN_FIX, classifyOneWayPath, judgeOneWayDoor, oneWayModelRows, oneWayMutantGuidance } from './one-way-proof'
-import type { OneWayAudit, OneWayChange, OneWayModel, OneWayProofRun, OneWayProofs } from './one-way-proof'
+import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, oneWayModelRows, oneWayMutantGuidance } from './one-way-proof'
+import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRun, OneWayProofs, OneWayRevert } from './one-way-proof'
 import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
@@ -216,6 +216,7 @@ export const GATE_REPAIR_CODES: ReadonlySet<string> = new Set([
   'VERIFY_LEDGER_BROKEN',
   'VERIFY_LEDGER_RED_UNPROVEN',
   'ONE_WAY_DOOR_UNPROVEN',
+  'ONE_WAY_DOOR_WAIVER_REFUSED',
 ])
 /**
  * v0.1.16 (100x): the verify-ledger gate stops. PROPERTY_VIOLATED: a touched block / seam model
@@ -284,6 +285,8 @@ class Stop extends Error {
     readonly logPath?: string,
     /** NEEDS_USER (v0.1.16): what the person is asked. */
     readonly question?: string,
+    /** v0.1.16 P0-3: only the plan can fix it (no gate repair pass). */
+    readonly planFault = false,
   ) {
     super(reason)
   }
@@ -1766,8 +1769,8 @@ export class SwarmEngine {
     if (this.controller.signal.aborted) return false
     const code = failureCodeOf(verdict.stop.reason)
     if (!GATE_REPAIR_CODES.has(code)) return false
-    // P0-3: a one-way door shape only the plan can fix (a trivial verify, a PR-* writing the worktree) gets no repair pass.
-    if (code === 'ONE_WAY_DOOR_UNPROVEN' && verdict.stop.reason.includes(ONE_WAY_PLAN_FIX)) return false
+    // P0-3: a stop only the plan can fix (a counted waiver, a PR-* writing a tracked file) gets no repair pass.
+    if (verdict.stop.planFault) return false
     if (code !== 'UNVERIFIED_FINAL_EDIT' && probe.verifyExit !== 0) return false
     return peak.peak_step_context_tokens < lease.softCap
   }
@@ -2030,7 +2033,7 @@ export class SwarmEngine {
         recordTaskCheck(this.ledger(), { task_id: taskId, assurance_level: 'static_audit', files: devopsOnly, red_on_base: false, mutants_killed: 0, workflow_audit: 'pass', findings: auditFindings })
         this.saveLedger()
       }
-      const facts: GateFacts = { red: false, killed: 0, tested: 0, sites: 0, timedOut: 0 }
+      const facts: GateFacts = { red: false, killed: 0, tested: 0, sites: 0, timedOut: 0, perFile: {} }
       // A gatefix pass starts its task's mutant row afresh: the first attempt's counts never linger.
       if (isGatefixRun(runId) && (this.ledger().mutant_results ?? []).some(item => item.scope_id === taskId)) this.recordTaskMutants(taskId, runId, facts)
       if (devopsOnly === undefined && role !== 'fix_worker') {
@@ -2040,7 +2043,7 @@ export class SwarmEngine {
       const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel, mode }) : undefined
       if (stopped !== undefined) return stopped
       // v0.1.16 Michelin: a one-way door takes no waiver, bar micro_mutation under a passing verify model.
-      const refused = await this.oneWayWaiverGate(taskId, packet, worktree, lease.stagingHead, logRel, facts, board)
+      const refused = await this.oneWayWaiverGate(taskId, packet, worktree, lease.stagingHead, logRel, facts, board, mode)
       if (refused !== undefined) return refused
       // v0.1.16 (100x): sync the touched test:anchor rows to this passing verify, then every touched row must hold.
       const rows = await this.verifyRowsGate(taskId, packet, worktree, lease.stagingHead, facts, logRel)
@@ -2057,33 +2060,42 @@ export class SwarmEngine {
   }
 
   /**
-   * v0.1.16 Michelin, P0-3: a one-way door is proven by the files it changed or deleted
-   * (one-way-proof.ts): logic (0 counted waivers; a passing block / seam row per kept logic file, or
-   * its changed-line mutants all killed or timed out), config (a non-trivial verify or sole PR-*,
-   * agent-lint) or neutral docs. The strict workflow audit on touched .github files and the task's
-   * sole PR-* commands (snapshot and restored: they may not write the worktree) hold for both.
+   * v0.1.16 Michelin, P0-3 r3: a one-way door is proven file by file (one-way-proof.ts): each
+   * changed JS file by a passing block / seam row, its own changed-line mutants or its revert
+   * mutant; the non-JS files together by their revert mutant. 0 counted waivers, the strict audit
+   * of touched .github files, agent-lint on the non-JS files and every task-owned PR-* (fenced) hold for both.
    */
-  private async oneWayWaiverGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined, facts: GateFacts, board: BoardState): Promise<WorkerOutcome | undefined> {
+  private async oneWayWaiverGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined, facts: GateFacts, board: BoardState, mode: TaskMode): Promise<WorkerOutcome | undefined> {
     if (!isOneWayDoor(packet)) return undefined
-    const changed: OneWayChange[] = changedEditTargets(worktree, base, packet.edit_targets).map(item => ({ path: item.path, deleted: false }))
-    for (const path of packet.edit_targets) {
-      if (!existsSync(join(worktree, ...path.split('/'))) && git(worktree, ['cat-file', '-e', `${base}:${path}`]).status === 0) changed.push({ path, deleted: true })
+    const files: OneWayFile[] = []
+    for (const { path } of changedEditTargets(worktree, base, packet.edit_targets)) {
+      const after = readFileOrNull(join(worktree, ...path.split('/')))
+      const cls = classifyOneWayFile({ path, deleted: after === null, before: baseText(worktree, base, path) ?? '', after: after?.toString('utf8') ?? '' })
+      if (cls === 'neutral') continue
+      const sites = cls === 'js' ? findMutationSites(addedLinesOfTargets(worktree, base, [path]), opaqueLinesOf(worktree, [path]), { extended: true }).length : 0
+      files.push({ path, cls, sites, mutants: facts.perFile[path] ?? { killed: 0, tested: 0, timedOut: 0 } })
     }
-    const kept = changed.filter(item => !isTestFilePath(item.path))
+    const { own, shared } = this.oneWayOwnProofs(taskId, packet, board)
     const verdict = await judgeOneWayDoor({
-      changed: kept,
+      files,
       waivers: this.ledger().waivers.filter(waiver => waiver.scope_id === taskId),
-      models: this.oneWayModels(worktree, kept.map(item => item.path)),
-      mutants: { killed: facts.killed, tested: facts.tested, timedOut: facts.timedOut },
+      models: this.oneWayModels(worktree, files.map(file => file.path)),
       verifyCmd: packet.verify_cmd,
-      audit: this.oneWayAudit(worktree, kept),
-      proofs: () => this.oneWayProofRuns(taskId, packet, worktree, board),
-      lint: () => this.oneWayLint(packet, worktree, base, kept.filter(item => !item.deleted).map(item => item.path)),
+      refactor: mode === 'refactor',
+      audit: this.oneWayAudit(worktree, base, files.map(file => file.path)),
+      proofs: () => this.oneWayProofRuns(taskId, packet, worktree, own, shared),
+      lint: () => this.oneWayLint(packet, worktree, base, files.filter(file => file.cls === 'non-js').map(file => file.path)),
+      revert: paths => this.oneWayRevert(taskId, packet, worktree, base, paths, own),
     })
-    if (verdict.ok) return undefined
+    if (verdict.ok) {
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`ONE_WAY_DOOR ${taskId}: proven${verdict.notes.length === 0 ? '' : `; ${verdict.notes.join('; ')}`}`, 600) })
+      })
+      return undefined
+    }
     await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${verdict.code}`)
     this.saveLedger()
-    return { kind: 'STOP', stop: new Stop('FAILED', `${verdict.code}: ${taskId}: ${oneLine(verdict.detail, 400)}`, taskId, logRel) }
+    return { kind: 'STOP', stop: new Stop('FAILED', `${verdict.code}: ${taskId}: ${oneLine(verdict.detail, 400)}`, taskId, logRel, undefined, verdict.planFault) }
   }
 
   /** P0-3: every passing block / seam row of the worktree's verify/ledger.tsv pinning a changed file. */
@@ -2091,75 +2103,98 @@ export class SwarmEngine {
     return oneWayModelRows((readVerifyLedger(worktree)?.rows ?? []).map(row => ({ ...row, pinned: pinnedFiles(row) })), changed)
   }
 
-  /** P0-3: the strict audit of the touched .github files: warnings (in-file waivers included) and `cswarm-waive:` lines. */
-  private oneWayAudit(worktree: string, changed: readonly OneWayChange[]): OneWayAudit {
-    const touched = changed.filter(item => !item.deleted && devopsAuditKind(item.path) !== undefined).map(item => item.path)
+  /** P0-3: the strict audit of the touched .github files: warnings and `cswarm-waive:` lines (preexisting: the base has the line). */
+  private oneWayAudit(worktree: string, base: string, changed: readonly string[]): OneWayAudit {
+    const touched = changed.filter(path => devopsAuditKind(path) !== undefined)
     if (touched.length === 0) return { warnings: [], waivers: [] }
     const audit = auditDevopsFiles(worktree, touched, { touched: true })
-    const waivers = touched.flatMap(file =>
-      readFileSync(join(worktree, ...file.split('/')), 'utf8')
+    const waivers = touched.flatMap(file => {
+      const old = new Set((baseText(worktree, base, file) ?? '').split('\n').map(text => text.trim()))
+      return readFileSync(join(worktree, ...file.split('/')), 'utf8')
         .split('\n')
-        .flatMap((text, index) => (/cswarm-waive:/.test(text) ? [{ rule: /DEVOPS-\d\d/.exec(text)?.[0] ?? 'DEVOPS', file, line: index + 1 }] : [])),
-    )
+        .flatMap((text, index) => (/cswarm-waive:/.test(text) ? [{ rule: /DEVOPS-\d\d/.exec(text)?.[0] ?? 'DEVOPS', file, line: index + 1, preexisting: old.has(text.trim()) }] : []))
+    })
     return { warnings: audit.findings.filter(item => item.severity !== 'blocking').map(item => ({ rule: item.rule, file: item.file, line: item.line })), waivers }
   }
 
-  /**
-   * P0-3: the PR-* commands this task produces alone (a PR-* another board task lists is left to the
-   * post-merge wave gate), on its worktree bytes; one identical to its passing verify_cmd is not
-   * re-run. Each run is fenced: an edit target or worktree path it changes is restored and named.
-   */
-  private async oneWayProofRuns(taskId: string, packet: TaskPacket, worktree: string, board: BoardState): Promise<OneWayProofs> {
+  /** P0-3: the runnable PR-* commands this task produces alone; a PR-* another board task lists is shared (the post-merge wave gate runs it). */
+  private oneWayOwnProofs(taskId: string, packet: TaskPacket, board: BoardState): { own: { id: string; cmd: string }[]; shared: string[] } {
     const ids = new Set(packet.produces_proofs)
     const others = new Set(Object.entries(board.tasks).filter(([id]) => id !== taskId).flatMap(([, task]) => task.produces_proofs ?? []))
+    const runnable = board.outcome_anchor.proof_contract.filter(proof => ids.has(proof.id) && proof.type !== 'manual_check' && proof.cmd.trim() !== '')
+    return { own: runnable.filter(proof => !others.has(proof.id)).map(proof => ({ id: proof.id, cmd: proof.cmd })), shared: runnable.filter(proof => others.has(proof.id)).map(proof => proof.id) }
+  }
+
+  /** P0-3: the task-owned PR-* on the worker's bytes, each fenced (one identical to verify_cmd included). */
+  private async oneWayProofRuns(taskId: string, packet: TaskPacket, worktree: string, own: readonly { id: string; cmd: string }[], shared: readonly string[]): Promise<OneWayProofs> {
     const runs: OneWayProofRun[] = []
-    const shared: string[] = []
-    const status = (): Set<string> => new Set(git(worktree, ['status', '--porcelain', '-uall', '-z']).stdout.toString('utf8').split('\0').filter(line => line !== ''))
-    for (const proof of board.outcome_anchor.proof_contract) {
-      if (!ids.has(proof.id) || proof.type === 'manual_check' || proof.cmd.trim() === '') continue
-      if (others.has(proof.id)) {
-        shared.push(proof.id)
-        continue
-      }
-      if (proof.cmd.trim() === packet.verify_cmd.trim()) {
-        runs.push({ id: proof.id, cmd: proof.cmd, exitCode: 0, timedOut: false, modified: [] })
-        continue
-      }
+    for (const proof of own) {
       await this.setTask(taskId, { status: 'VERIFYING', current_action: `one-way door: ${proof.id}` }, `${taskId}: one-way ${proof.id}`)
-      const bytes = new Map(packet.edit_targets.map(path => [path, readFileOrNull(join(worktree, ...path.split('/')))]))
-      const before = status()
-      const run = await runDeterministicCommand({
-        cmd: proof.cmd,
-        cwd: worktree,
-        logPath: join(this.repoRoot, '.swarm', 'logs', `${taskId}-oneway-${proof.id}.log`),
-        signal: this.controller.signal,
-        prependPath: toolchainBinDirs(worktree, this.repoRoot),
-        onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
-      })
-      this.throwIfAborted()
-      const modified: string[] = []
-      for (const [path, was] of bytes) {
-        const abs = join(worktree, ...path.split('/'))
-        const now = readFileOrNull(abs)
-        if (was === null ? now === null : now !== null && was.equals(now)) continue
-        modified.push(path)
-        if (was === null) {
-          rmSync(abs, { force: true })
-        } else {
-          mkdirSync(dirname(abs), { recursive: true })
-          writeFileSync(abs, was)
-        }
-      }
-      for (const line of status()) {
-        const path = line.slice(3)
-        if (before.has(line) || bytes.has(path)) continue
-        modified.push(path)
-        if (line.startsWith('??')) rmSync(join(worktree, ...path.split('/')), { force: true, recursive: true })
-        else git(worktree, ['checkout', '--', path])
-      }
-      runs.push({ id: proof.id, cmd: proof.cmd, exitCode: run.exitCode, timedOut: run.timedOut, modified })
+      runs.push({ id: proof.id, cmd: proof.cmd, ...(await this.fencedRun(packet, worktree, proof.cmd, `${taskId}-oneway-${proof.id}`)) })
     }
     return { runs, shared }
+  }
+
+  /**
+   * P0-3: a revert mutant: `paths` restored to base (absent there: removed), then verify_cmd and
+   * each task-owned PR-* (fenced) until one fails; the worker's bytes come back either way.
+   */
+  private async oneWayRevert(taskId: string, packet: TaskPacket, worktree: string, base: string, paths: readonly string[], own: readonly { id: string; cmd: string }[]): Promise<OneWayRevert> {
+    await this.setTask(taskId, { status: 'VERIFYING', current_action: `one-way door: revert ${paths.join(', ')}` }, `${taskId}: one-way revert`)
+    const snapshot = snapshotFiles(worktree, [...packet.edit_targets, ...paths])
+    try {
+      for (const path of paths) {
+        const abs = join(worktree, ...path.split('/'))
+        const old = git(worktree, ['show', `${base}:${path}`])
+        if (old.status !== 0) {
+          rmSync(abs, { force: true })
+          continue
+        }
+        mkdirSync(dirname(abs), { recursive: true })
+        writeFileSync(abs, old.stdout)
+      }
+      const checks = [{ id: 'verify_cmd', cmd: packet.verify_cmd }, ...own.filter(proof => proof.cmd.trim() !== packet.verify_cmd.trim())]
+      for (const [n, check] of checks.entries()) {
+        const run = await this.fencedRun(packet, worktree, check.cmd, `${taskId}-oneway-revert-${n + 1}`)
+        if (run.exitCode !== 0 && !run.timedOut) return { detected: true, by: check.id }
+      }
+      return { detected: false, by: '' }
+    } finally {
+      restoreFiles(worktree, snapshot)
+    }
+  }
+
+  /**
+   * P0-3 fence: run `cmd` in the worktree; an edit target or tracked file it changed is restored
+   * (`modified`), an untracked file it left is deleted (`removed`).
+   */
+  private async fencedRun(packet: TaskPacket, worktree: string, cmd: string, log: string): Promise<{ exitCode: number; timedOut: boolean; modified: string[]; removed: string[] }> {
+    const status = (): Set<string> => new Set(git(worktree, ['status', '--porcelain', '-uall', '-z']).stdout.toString('utf8').split('\0').filter(line => line !== ''))
+    const bytes = snapshotFiles(worktree, packet.edit_targets)
+    const before = status()
+    const run = await runDeterministicCommand({
+      cmd,
+      cwd: worktree,
+      logPath: join(this.repoRoot, '.swarm', 'logs', `${log}.log`),
+      signal: this.controller.signal,
+      prependPath: toolchainBinDirs(worktree, this.repoRoot),
+      onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+    })
+    this.throwIfAborted()
+    const modified = restoreFiles(worktree, bytes)
+    const removed: string[] = []
+    for (const line of status()) {
+      const path = line.slice(3)
+      if (before.has(line) || bytes.has(path)) continue
+      if (line.startsWith('??')) {
+        rmSync(join(worktree, ...path.split('/')), { force: true, recursive: true })
+        removed.push(path)
+      } else {
+        git(worktree, ['checkout', '--', path])
+        modified.push(path)
+      }
+    }
+    return { exitCode: run.exitCode, timedOut: run.timedOut, modified, removed }
   }
 
   /** P0-3: agent-lint on the task's final changed bytes (the in-loop rules; spec literals from its card). */
@@ -2171,11 +2206,7 @@ export class SwarmEngine {
         return ''
       }
     }
-    const before = (path: string): string => {
-      const out = git(worktree, ['show', `${base}:${path}`])
-      return out.status === 0 ? out.stdout.toString('utf8') : ''
-    }
-    const files = changed.map(path => ({ path, before: before(path), after: read(path) }))
+    const files = changed.map(path => ({ path, before: baseText(worktree, base, path) ?? '', after: read(path) }))
     const touched = new Set(files.filter(file => file.before !== file.after).map(file => file.path))
     return runAgentLint({
       repoRoot: this.repoRoot,
@@ -2466,8 +2497,8 @@ export class SwarmEngine {
       }
     }
 
-    // 2. The bounded single-site micro-mutator. P0-3: a one-way door with a logic target runs it in every mode.
-    const oneWayLogic = isOneWayDoor(packet) && packet.edit_targets.some(path => !isTestFilePath(path) && classifyOneWayPath(path) === 'logic')
+    // 2. The bounded single-site micro-mutator. P0-3: a one-way door with a JS target runs it in every mode.
+    const oneWayLogic = isOneWayDoor(packet) && packet.edit_targets.some(path => classifyOneWayPath(path) === 'js')
     if (mode === 'wiring' && !oneWayLogic) {
       this.waive(taskId, 'micro_mutation', 'wiring_task')
     } else if (mode === 'feature' || mode === 'bugfix' || oneWayLogic) {
@@ -2515,6 +2546,16 @@ export class SwarmEngine {
           input.facts.tested += report.tested
           input.facts.timedOut += report.timedOut
           input.facts.sites += Math.max(candidates.length, report.tested)
+          // P0-3: each file's own tally (a one-way door proves file by file).
+          const fileOf = new Map(sites.map(site => [siteLabel(site), site.file]))
+          for (const mutant of report.mutants) {
+            const file = fileOf.get(mutant.site)
+            if (file === undefined) continue
+            const tally = (input.facts.perFile[file] ??= { killed: 0, tested: 0, timedOut: 0 })
+            tally.tested += 1
+            if (mutant.killed) tally.killed += 1
+            else if (mutant.timedOut) tally.timedOut += 1
+          }
           this.recordTaskMutants(taskId, runId, input.facts)
           await this.transact(draft => {
             draft.decisions.push({
@@ -2524,7 +2565,7 @@ export class SwarmEngine {
             })
           })
           // P0-3: a one-way door's repair leads with the kill ratio it needs.
-          const ratio = isOneWayDoor(packet) ? `${oneWayMutantGuidance(input.facts, sources.filter(path => classifyOneWayPath(path) === 'logic'))}; ` : ''
+          const ratio = isOneWayDoor(packet) ? `${oneWayMutantGuidance(input.facts, sources.filter(path => classifyOneWayPath(path) === 'js'))}; ` : ''
           if (report.weak) {
             const operator = report.mutants[0]?.operator
             return fail('WEAK_TESTS_SURVIVED_ALL_MUTANTS', `${ratio}\`${packet.verify_cmd}\` still passed with each of ${report.tested} single-token mutants: ${report.survivors.join(', ')}`, input.logRel, operator === undefined ? {} : { operator })
@@ -3778,6 +3819,12 @@ const isGatefixRun = (runId: string): boolean => runId.endsWith('-gatefix')
 
 /** v0.1.16 (100x): one gate pass's proof facts: red on base, and the mutants it killed / tested of the mutable sites. */
 /** P0-3: a file's bytes, or null when it does not exist. */
+/** P0-3: a file's text at `base`, or null when absent there. */
+function baseText(worktree: string, base: string, path: string): string | null {
+  const out = git(worktree, ['show', `${base}:${path}`])
+  return out.status === 0 ? out.stdout.toString('utf8') : null
+}
+
 function readFileOrNull(path: string): Buffer | null {
   try {
     return readFileSync(path)
@@ -3786,7 +3833,8 @@ function readFileOrNull(path: string): Buffer | null {
   }
 }
 
-type GateFacts = { red: boolean; killed: number; tested: number; sites: number; timedOut: number }
+/** `perFile`: P0-3, each changed file's own sampled mutant tally (one gate pass). */
+type GateFacts = { red: boolean; killed: number; tested: number; sites: number; timedOut: number; perFile: Record<string, OneWayMutants> }
 
 /** v0.1.16 Michelin: one task's FPY inputs, gathered as the run goes. */
 type QualityFacts = { gatefix: boolean; gateFailed: boolean; reviewFailed: boolean; fixCycles: number; lintCaughtInLoop: boolean; missingSpecEscalation: boolean; reworkTokens: number; totalTokens: number }
