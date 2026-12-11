@@ -629,6 +629,55 @@ describe('P1-9 fix3: abort token coverage, three runs, FPY labels', () => {
   })
 })
 
+describe('P1-9 r4 F4 (integration): the abort coverage rule, at its boundary and on both sides (K1, K4, K5)', () => {
+  /** An orphaned APPROVED board (5,800 orchestrator tokens, no row) plus one seeded prior row of the mission, dated `at(board)`. */
+  const orphanWithPrior = async (orchTokens: number, at: (boardUpdatedAt: string) => string): Promise<TempRepo> => {
+    const repo = limiterRepo()
+    const transport = new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) })
+    const engine = engineFor(repo, transport, [])
+    ;(engine as unknown as { runWaves: () => Promise<void> }).runWaves = async () => undefined
+    await engine.runMission(limiterMission())
+    const board = readBoard(repo.root)
+    expect(existsSync(outcomesPath(repo.root))).toBe(false)
+    await appendMissionOutcome(repo.root, {
+      record_kind: 'mission',
+      mission_id: board.mission.mission_id,
+      recorded_at: at(board.updated_at),
+      run_seq: 1,
+      terminal_status: 'BLOCKED',
+      failure_code: 'PLAN_NOT_WRITTEN',
+      plan_check_rejections: 0,
+      orch_tokens: orchTokens,
+      first_pass_yield: null,
+      rework_tokens: 0,
+    })
+    return repo
+  }
+  const shift = (iso: string, ms: number): string => new Date(Date.parse(iso) + ms).toISOString()
+  const abortedRow = async (repo: TempRepo): Promise<MissionOutcome> => {
+    await requestAbort(repo.root)
+    const lines = allMissionLines(repo.root)
+    expect(lines).toHaveLength(2)
+    expect(lines[1]).toMatchObject({ terminal_status: 'ABORTED', run_seq: 2 })
+    return lines[1] as MissionOutcome
+  }
+
+  it('K1: a prior row stamped at exactly board.updated_at covers the board (7,000 kept, not 12,800)', { timeout: SLOW }, async () => {
+    const repo = await orphanWithPrior(7_000, updatedAt => updatedAt)
+    expect((await abortedRow(repo)).orch_tokens).toBe(7_000)
+  })
+
+  it('K4: a prior row stamped BEFORE the board\'s last update does not cover it: prior 1,000 + board 5,800', { timeout: SLOW }, async () => {
+    const repo = await orphanWithPrior(1_000, updatedAt => shift(updatedAt, -1))
+    expect((await abortedRow(repo)).orch_tokens).toBe(6_800)
+  })
+
+  it('K5: a covering two-run prior (7,000 cumulative, run 1 on an earlier board) keeps run 1\'s 1,200: base = prior - board, not 0', { timeout: SLOW }, async () => {
+    const repo = await orphanWithPrior(7_000, updatedAt => shift(updatedAt, 1))
+    expect((await abortedRow(repo)).orch_tokens).toBe(7_000)
+  })
+})
+
 function tempRepoForRows(): string {
   return tempRepo({ commit: false }).root
 }
