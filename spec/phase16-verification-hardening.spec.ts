@@ -159,12 +159,13 @@ describe('cheat scenarios', () => {
     )
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason).toMatch(/^SURVIVING_MUTANT: T1: /)
-    // All 6 stratified mutants ran (no stop at the first kill). The boundary test kills 5 of them
-    // (the zero-cost flip shows up through the bucket); the unpinned RangeError guard at line 6 survives.
+    // v0.1.16: a fast suite earns the adaptive cap, so all 7 sites ran (no stop at the first kill). The
+    // boundary test kills 5 of them; the unpinned RangeError guard at line 6 and its throw survive.
     expect(run.result.reason).toBe(
-      'SURVIVING_MUTANT: T1: `node --test test/*.test.js` still passed with 1 of 6 mutant(s) applied: src/rate-limiter.js:6 <-><= (operator boundary); add a test that fails on src/rate-limiter.js:6 <-><= (gate repair w1-T1-gatefix changed no edit target)',
+      'SURVIVING_MUTANT: T1: `node --test test/*.test.js` still passed with 2 of 7 mutant(s) applied: src/rate-limiter.js:6 <-><=, src/rate-limiter.js:7 true->false (operator boundary); add a test that fails on src/rate-limiter.js:6 <-><= (gate repair w1-T1-gatefix changed no edit target)',
     )
-    expect(ledgerOf(repo.root).mutation_summary).toMatchObject({ mutants_tested: 6, mutants_killed: 5 })
+    // The gatefix pass replaces the first pass's counts: 7 tested, never 14.
+    expect(ledgerOf(repo.root).mutation_summary).toMatchObject({ mutants_tested: 7, mutants_killed: 5 })
   })
 
   it('Cheat B control: tests that pin all three branches kill every stratified mutant and merge', { timeout: SLOW }, async () => {

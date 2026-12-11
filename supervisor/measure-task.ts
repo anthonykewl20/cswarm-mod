@@ -45,6 +45,7 @@ import {
   writeFileAtomic,
 } from './support'
 import { GITHUB_DEVOPS_SPEC, devopsBlockForTask } from './devops-skill'
+import { VERIFY_MODELS_SPEC, verifyModelBlockForTask } from './verify-model-skill'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, fileFooter, fileHeader, reservePlaceholder, taskFraming, workerHeaderMaxTokens } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 
@@ -73,6 +74,8 @@ export type MeasureOptions = {
   fetchImpl?: FetchLike
   timeoutMs?: number
   policyPath?: string
+  /** v0.1.16: false when the mission's verification_mode is disabled (no verify-models block is sent). Default true. */
+  verificationOn?: boolean
 }
 
 export type MeasureResult = BudgetMeasurement | BudgetReceipt
@@ -374,6 +377,9 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   // here byte for byte (and token for token in exact mode) so the receipt stays exact.
   const devops = devopsBlockForTask(manifest)
   if (devops !== '') pieces.push({ kind: 'devops_skill', spec: GITHUB_DEVOPS_SPEC, bytes: Buffer.byteLength(devops, 'utf8'), tokens: 0, content: devops, frame: '', cacheKey: sha256Hex(devops) })
+  // v0.1.16: likewise the verify-models block a modelable source task carries while verification is on.
+  const verifyModels = options.verificationOn === false ? '' : verifyModelBlockForTask(manifest)
+  if (verifyModels !== '') pieces.push({ kind: 'verify_models_skill', spec: VERIFY_MODELS_SPEC, bytes: Buffer.byteLength(verifyModels, 'utf8'), tokens: 0, content: verifyModels, frame: '', cacheKey: sha256Hex(verifyModels) })
   const injectedBytes = pieces.reduce((sum, piece) => sum + piece.bytes, 0)
 
   // Static 1-hop imports of existing edit targets that the manifest does not cover.

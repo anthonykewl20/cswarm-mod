@@ -8,10 +8,10 @@ import { join } from 'node:path'
 
 import type { AgentTokenLedgerEntry, BoardState, TaskPacket } from '../shared/schemas'
 import { taskModeOf, transitiveDependents } from '../shared/schemas'
-import { computeRunTokenSummary, formatPercent, formatTokensK } from '../shared/ui-state'
+import { computeRunTokenSummary, formatMutantsPhrase, formatPercent, formatTokensK } from '../shared/ui-state'
 import { readBoard, readTaskPackets } from './board-store'
 import { readProofLedgerFile } from './proof-ledger'
-import type { ProofLedger } from './proof-ledger'
+import type { MutationSummary, ProofLedger } from './proof-ledger'
 import { writeFileAtomic } from './support'
 
 export const REPORT_FILE = 'report.html'
@@ -103,17 +103,27 @@ export function renderRunReport(board: BoardState, packets: readonly TaskPacket[
       esc(entry?.assurance_level ?? '-'),
     ]
   })
-  const ms = ledger?.mutation_summary
+  // v0.1.16: per-task mutation figures: total mutable sites and gate repairs that self-healed.
+  const ms: (MutationSummary & { mutant_sites?: number; self_healed?: number }) | undefined =
+    ledger?.mutation_summary === undefined
+      ? undefined
+      : {
+          ...ledger.mutation_summary,
+          ...(ledger.mutation_summary.total_mutable_sites === undefined ? {} : { mutant_sites: ledger.mutation_summary.total_mutable_sites }),
+          ...(ledger.gate_repairs_succeeded === undefined ? {} : { self_healed: ledger.gate_repairs_succeeded }),
+        }
   const integrationRows = (ledger?.integration_checks ?? []).slice(-limits.tasks).map(item => [esc(`w${item.wave} c${item.cycle}`), esc(item.gate), esc(item.status), esc(item.detail, 300)])
   const waiverRows = (ledger?.waivers ?? []).slice(0, limits.tasks).map(item => [esc(item.scope_id, 64), esc(item.gate), esc(item.reason), (item.excused_files ?? []).length === 0 ? '<span class="muted">-</span>' : (item.excused_files ?? []).map(file => `<code>${esc(file, 160)}</code>`).join('<br>')])
   const disabled = ledger?.verification_mode === 'disabled' || m.verification_mode === 'disabled'
   const tiers = assuranceTiers(ledger)
+  const unverifiedProofs = a.proof_contract.filter(proof => proof.type !== 'manual_check' && ledger?.entries.find(item => item.proof_id === proof.id)?.status !== 'VERIFIED').length
   const tierRows = [
-    [esc('Exhaustive'), esc(tiers.exhaustive.proofs), esc(tiers.exhaustive.tasks), esc('every reachable state of a finite model visited')],
-    [esc('Bounded (not a proof)'), esc(tiers.bounded.proofs), esc(tiers.bounded.tasks), esc('state search cut short, or a sampled test that went red on base / killed a mutant')],
-    [esc('Sampled'), esc(tiers.sampled.proofs), esc(tiers.sampled.tasks), esc('tests or checks passed on the cases they ran; silent outside them')],
+    [esc('Exhaustive'), esc(tiers.exhaustive.proofs), esc(tiers.exhaustive.tasks), esc('BFS visited every reachable state of a finite model (no bound hit) and a planted mutant made it fail')],
+    [esc('Bounded (not a proof)'), esc(tiers.bounded.proofs), esc(tiers.bounded.tasks), esc('BFS hit its state or depth bound before finishing: not a proof; liveness undecided')],
+    [esc('Sampled'), esc(tiers.sampled.proofs), esc(tiers.sampled.tasks), esc('tests passed on the cases they ran, with micro-mutation / red-on-base; no BFS; silent outside them')],
     [esc('Static audit'), esc('-'), esc(tiers.static_audit), esc('devops/config-only tasks: the $0 workflow audit passed with 0 blocking findings')],
     [esc('Waived'), esc('-'), esc(tiers.waived), esc('waivers below; their excused_files are named exactly')],
+    [esc('Unverified'), esc(unverifiedProofs), esc('-'), esc('no passing check: never run, failed, or stale since the last run')],
   ]
   const coverage = ledger?.coverage
   const summary = computeRunTokenSummary(board.agent_ledger, board.deterministic_zero_token_steps)
@@ -171,7 +181,7 @@ export function renderRunReport(board: BoardState, packets: readonly TaskPacket[
           `<p>Per-file coverage: <b>${esc(coverage.checked_files)}</b> changed non-test file(s) checked · uncovered: <b>${esc(coverage.uncovered.length)}</b></p>`,
           table(['Uncovered file (UNCOVERED_CODE_NO_RULE)'], coverage.uncovered.map(file => [`<code>${esc(file, 160)}</code>`]), 'Every changed non-test file is covered by a check or excused by a waiver.'),
         ]),
-    `<p>Red-on-base verified: <b>${esc(ms?.red_on_base_verified ?? 0)}</b> · micro-mutation: <b>${esc(ms?.mutants_killed ?? 0)}</b> killed of <b>${esc(ms?.mutants_tested ?? 0)}</b> tested over <b>${esc(ms?.tasks_checked ?? 0)}</b> task(s) · cached proof reuse: <b>${esc(ledger?.cached_reuse_count ?? 0)}</b></p>`,
+    `<p>Red-on-base verified: <b>${esc(ms?.red_on_base_verified ?? 0)}</b> · micro-mutation: <b>${esc(formatMutantsPhrase(ms?.mutants_killed ?? 0, ms?.mutants_tested ?? 0, ms?.mutant_sites, ms?.self_healed))}</b> over <b>${esc(ms?.tasks_checked ?? 0)}</b> task(s) · cached proof reuse: <b>${esc(ledger?.cached_reuse_count ?? 0)}</b></p>`,
     '<h2>Post-Merge Integration Gate</h2>',
     table(['Wave', 'Gate', 'Status', 'Detail'], integrationRows, 'No post-merge integration gate ran.'),
     '<h2>Waivers &amp; Excused Code</h2>',

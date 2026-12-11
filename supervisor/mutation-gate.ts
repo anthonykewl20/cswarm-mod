@@ -41,6 +41,18 @@ export const MUTATION_OPERATOR_ORDER: readonly MutationOperator[] = ['equality',
 export const STRATIFIED_MAX_MUTANTS = 6
 /** v0.1.16: the wall budget of a task's stratified mutants together. */
 export const STRATIFIED_BUDGET_MS = 20_000
+/**
+ * v0.1.16 adaptive cap: how many stratified mutants a task (or a model row) gets, from its baseline
+ * verify time. Under 500 ms: 12; up to 2.5 s: 6; up to 5 s: 3; slower: 0 (skip with a
+ * `slow_verify_suite` waiver, never stall a wave).
+ */
+export function adaptiveMutantCap(baselineMs: number): number {
+  if (!Number.isFinite(baselineMs) || baselineMs < 0) return STRATIFIED_MAX_MUTANTS
+  if (baselineMs < 500) return 12
+  if (baselineMs <= 2_500) return 6
+  if (baselineMs <= MUTATION_SLOW_VERIFY_MS) return 3
+  return 0
+}
 /** Boundary flips first, then equality, Math rounding, connectives, guard negation, arithmetic, boolean returns. */
 export const STRATIFIED_OPERATOR_PRIORITY: readonly MutationOperator[] = ['boundary', 'equality', 'math', 'logical', 'negation', 'arithmetic', 'boolean']
 

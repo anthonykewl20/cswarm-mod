@@ -4,7 +4,7 @@
 //   3. an intermediate wave is reviewed on the outcomes it covers (later ones are DEFERRED);
 //   4. a devops/config-only task records a static_audit check; PR-* rows carry the wave's commit;
 //   5. a stopped run's wake-up never says "nothing was merged" next to earlier merged commits;
-//   6. 280-char goals, a wrapped red error in the pane, and `Wave N · Failed` rows.
+//   6. 280-char (now 450-char) goals, a wrapped red error in the pane, and `Wave N · Failed` rows.
 // Every scenario runs a real git repo; no model.
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -390,9 +390,9 @@ describe('fix 5: a stopped run states its branch without contradiction', () => {
 })
 
 describe('fix 6: caps, a wrapped red error and a failed wave row', () => {
-  it('goal, checks and guards take 280 characters', () => {
-    expect(FLAT_GOAL_MAX).toBe(280)
-    expect(FLAT_CHECK_MAX).toBe(280)
+  it('goal, checks and guards take 450 characters (v0.1.16 100x planning raised 280)', () => {
+    expect(FLAT_GOAL_MAX).toBe(450)
+    expect(FLAT_CHECK_MAX).toBe(450)
   })
 
   it('wrapAtBreaks keeps every character in <= 64 columns, breaks after spaces, colons, commas and slashes, and never adds an ellipsis', () => {

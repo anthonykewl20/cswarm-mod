@@ -197,11 +197,11 @@ const say = ($: Engine, text: string) => $.prompt.submit({ text, wait: true, ori
 const slash = ($: Engine, command: string, args = '') => $.command.run({ command, args, origin: { kind: 'composer' }, presentation: PRESENTATION })
 
 describe('session start', () => {
-  test('registers the five always-loaded tools and eight commands, and stays idle with no board', async ($, on) => {
+  test('registers the five always-loaded tools and nine commands, and stays idle with no board', async ($, on) => {
     const h = harness(on)
     await start($)
     expect(h.tools).toEqual(['scout_repo', 'gh_read', 'propose_mission', 'dispatch_swarm', 'open_swarm_panel'])
-    expect(h.commands).toEqual(['approve', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm-mode', 'swarm'])
+    expect(h.commands).toEqual(['approve', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm-verify', 'swarm-mode', 'swarm'])
     expect(cliOf(h.runs)).toEqual(['status'])
     expect(h.runs[0]?.slice(3)).toEqual(['--repo', CWD, '--json'])
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
@@ -482,11 +482,11 @@ describe('custom tool output shape (string results only)', () => {
     const propose = specs.propose_mission as { required: string[]; properties: Record<string, { maxLength?: number; maxItems?: number; items?: { maxLength?: number }; description?: string }> }
     expect(propose.required).toEqual(['id', 'goal', 'files', 'checks', 'verify'])
     expect(propose.properties.id?.maxLength).toBe(36)
-    // v0.1.16 torture fixes: goal, checks and guards take up to 280 characters each.
-    expect(propose.properties.goal?.maxLength).toBe(280)
-    expect([propose.properties.checks?.maxItems, propose.properties.checks?.items?.maxLength]).toEqual([5, 280])
+    // v0.1.16 100x planning: goal, checks and guards take up to 450 characters each (was 280).
+    expect(propose.properties.goal?.maxLength).toBe(450)
+    expect([propose.properties.checks?.maxItems, propose.properties.checks?.items?.maxLength]).toEqual([5, 450])
     expect(propose.properties.verify?.maxItems).toBe(4)
-    expect([propose.properties.guards?.maxItems, propose.properties.guards?.items?.maxLength]).toEqual([3, 280])
+    expect([propose.properties.guards?.maxItems, propose.properties.guards?.items?.maxLength]).toEqual([3, 450])
     expect(String(propose.properties.files?.description)).toContain('Repo-relative POSIX file paths ONLY')
     expect(propose.properties).not.toHaveProperty('mission')
     expect(specs.open_swarm_panel?.properties).toEqual({ tab: { type: 'string', enum: ['progress', 'usage'], description: 'Which tab to show (default progress).' } })
@@ -548,6 +548,36 @@ describe('event pump and wake-ups', () => {
     const h = await launched($, on)
     await h.feed({ ...blockedEvent, proof_summary: { verified: 0, total: 1, red: 0, killed: 0, waivers: 0, tags: [] } } as SwarmEvent, { exit: { code: 1, signal: null } })
     expect(h.prompts[1]?.text ?? '').toContain('Proofs: 0/1 verified · mutants none tested · waivers 0')
+  })
+
+  test('DONE with every check exhaustive / seam / static_audit says "checks verified", never "outcomes proven"', async ($, on) => {
+    const h = await launched($, on)
+    const checks = { total: 5, passed: 5, exhaustive: 3, seam_exhaustive: 1, bounded: 0, sampled: 0, static_audit: 1, waived: 0, unverified: 0 }
+    await h.feed({ ...doneEvent, proof_summary: { verified: 1, total: 1, red: 0, killed: 0, waivers: 0, tags: [], checks } } as SwarmEvent, { exit: { code: 0, signal: null } })
+    const wake = h.prompts[1]?.text ?? ''
+    expect(wake.split('\n').join(' ')).toContain('Swarm finished csv-export: 5/5 checks verified (3 exhaustive, 1 seam exhaustive, 1 static_audit). Run: 1 wave, 1 commit.')
+    expect(wake).not.toContain('outcomes proven')
+    for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(98)
+  })
+
+  test('DONE with a sampled or bounded check says "checks passed" with the waivers, and mutants per task', async ($, on) => {
+    const h = await launched($, on)
+    const checks = { total: 5, passed: 5, exhaustive: 2, seam_exhaustive: 0, bounded: 0, sampled: 1, static_audit: 1, waived: 1, unverified: 0 }
+    const proof_summary = { verified: 1, total: 1, red: 0, killed: 14, mutants_tested: 14, mutant_sites: 18, self_healed: 2, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 }, checks }
+    await h.feed({ ...doneEvent, proof_summary } as SwarmEvent, { exit: { code: 0, signal: null } })
+    const wake = h.prompts[1]?.text ?? ''
+    expect(wake.split('\n').join(' ')).toContain('Swarm finished csv-export: 5/5 checks passed (2 exhaustive, 1 sampled, 1 static_audit, 1 waived · 0 waivers). Run: 1 wave, 1 commit.')
+    expect(wake).toContain('\nProof gates: mutants 14/14 killed (14/18 sites · 2 self-healed)\nWaivers 0\n')
+    expect(wake).not.toMatch(/outcomes proven|checks verified/)
+    for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(98)
+  })
+
+  test('a DONE with no checks tally reports outcomes passed, not proven', async ($, on) => {
+    const h = await launched($, on)
+    await h.feed(doneEvent, { exit: { code: 0, signal: null } })
+    const wake = h.prompts[1]?.text ?? ''
+    expect(wake).toContain('Swarm finished csv-export: 1/1 outcomes passed.\nRun: 1 wave, 1 commit.')
+    expect(wake).not.toContain('outcomes proven')
   })
 
   test('the DONE wake-up ledger fits a split Main Chat: no line over 98 columns', async ($, on) => {
@@ -795,6 +825,26 @@ describe('/swarm-reset and idle disk hydration', () => {
     await start($)
     expect((await slash($, 'swarm-status')).text).toContain('nothing running')
     expect((await slash($, 'swarm-tokens')).text).not.toContain(ARCHIVE_DIR)
+  })
+})
+
+describe('/swarm-verify', () => {
+  test('runs the CLI verify subcommand with its args, scoped to the session repo, and shows its lines', async ($, on) => {
+    const h = harness(on, { verify: { json: { ok: true, lines: ['Verify ledger: 3 rows', '  PR-1 exhaustive pass'] } } })
+    await start($)
+    expect(await slash($, 'swarm-verify', 'mutate PR-1 --cap 4')).toEqual({ text: 'Verify ledger: 3 rows\n  PR-1 exhaustive pass', isTextDisplayOnly: true })
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['verify', 'mutate', 'PR-1', '--cap', '4', '--repo', CWD, '--json'])
+    await slash($, 'swarm-verify')
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['verify', 'status', '--repo', CWD, '--json'])
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test('an unknown subcommand gets the usage line and runs nothing', async ($, on) => {
+    const h = harness(on)
+    await start($)
+    const runs = h.runs.length
+    expect(await slash($, 'swarm-verify', 'prove everything')).toEqual({ text: 'Usage: /swarm-verify [status | cover | run | mutate]', isTextDisplayOnly: true })
+    expect(h.runs).toHaveLength(runs)
   })
 })
 
@@ -1172,13 +1222,13 @@ describe('v0.1.16 native UX: auto governance, quiet drafts, flat plans, plain to
     expect((await slash($, 'swarm-mode', 'sideways')).text).toBe('Usage: /swarm-mode [auto | strict | off]')
   })
 
-  test('all 8 slash commands stay Skill-blocked in every mode', async ($, on) => {
+  test('all 9 slash commands stay Skill-blocked in every mode', async ($, on) => {
     harness(on)
     reached(on)
     await start($)
     for (const mode of ['auto', 'strict', 'off']) {
       await slash($, 'swarm-mode', mode)
-      for (const skill of ['approve', 'swarm', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm-mode', '/approve', 'cswarm-mod:swarm-mode']) {
+      for (const skill of ['approve', 'swarm', 'swarm-status', 'swarm-tokens', 'swarm-abort', 'swarm-reset', 'swarm-doctor', 'swarm-verify', '/swarm-verify', 'cswarm-mod:swarm-verify', 'swarm-mode', '/approve', 'cswarm-mod:swarm-mode']) {
         const deny = (await $.tool.call({ tool: 'Skill', skill } as never)).deny ?? ''
         expect(deny, `${mode} ${skill}`).toMatch(/^\/[a-z-]+ is the user's to run; Claude may not run it\.$/)
       }

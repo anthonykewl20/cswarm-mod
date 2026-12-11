@@ -70,6 +70,7 @@ export const PROPERTY_FAILURE_CODES = [
   'LIVENESS_DEAD_END_OR_TRAP_SCC',
   'BOUNDED_CANNOT_DECIDE_LIVENESS',
   'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS',
+  'MODEL_SIX_QUESTIONS_INCOMPLETE',
 ] as const
 export type PropertyFailureCode = (typeof PROPERTY_FAILURE_CODES)[number]
 
@@ -149,6 +150,12 @@ export type PropertyCheckOptions = {
   maxStates?: number
   maxDepth?: number
   requireLiveness?: boolean
+  /** v0.1.16 verify ledger: the model's named export (`verify/models/<block>.model.mjs#<export>`); default: `default`, then `model`. */
+  exportName?: string
+  /** v0.1.16 verify ledger: a fresh module instance of the model and its targets (a planted mutant is re-read, never cached). */
+  importNonce?: string
+  /** v0.1.16 block models: refuse a model that leaves one of the six questions unanswered (sixQuestionGaps). */
+  requireSixQuestions?: boolean
 }
 
 export type PropertyReceipt = {
@@ -491,7 +498,7 @@ export async function checkPropertyModel(options: PropertyCheckOptions): Promise
 
   let complete = false
   try {
-    complete = await explore(modelAbs, repoReal, maxStates, maxDepth, options.requireLiveness === true, result, fail)
+    complete = await explore(modelAbs, repoReal, maxStates, maxDepth, options.requireLiveness === true, result, fail, options)
   } catch (error) {
     if (error instanceof CheckFailure) fail(error.code, error.message, error.counterexample)
     else fail('MODEL_INVALID', `model error: ${messageOf(error)}`)
@@ -511,9 +518,13 @@ async function explore(
   requireLiveness: boolean,
   result: PropertyCheckResult,
   fail: (code: PropertyFailureCode, message: string, counterexample?: Counterexample) => void,
+  options: Pick<PropertyCheckOptions, 'exportName' | 'importNonce' | 'requireSixQuestions'> = {},
 ): Promise<boolean> {
-  const mod = (await import(pathToFileURL(modelAbs).href)) as Record<string, unknown>
-  let model = validateModel(mod.default ?? mod.model)
+  const fresh = (href: string): string => (options.importNonce === undefined ? href : `${href}?cswarm-mutant=${encodeURIComponent(options.importNonce)}`)
+  const mod = (await import(fresh(pathToFileURL(modelAbs).href))) as Record<string, unknown>
+  if (options.exportName !== undefined && !Object.hasOwn(mod, options.exportName)) throw new CheckFailure('MODEL_INVALID', `the model file has no export named ${clip(options.exportName, 80)}`)
+  const raw = options.exportName === undefined ? (mod.default ?? mod.model) : mod[options.exportName]
+  let model = validateModel(raw)
   if (typeof model.name === 'string' && model.name !== '') result.model = clip(model.name, 200)
 
   // 1. Real-export binding.
@@ -524,7 +535,7 @@ async function explore(
   for (const target of model.targetExports) {
     const { abs, rel } = resolveTarget(repoReal, target.modulePath)
     files.add(rel)
-    const real = (await import(pathToFileURL(abs).href)) as Record<string, unknown>
+    const real = (await import(fresh(pathToFileURL(abs).href))) as Record<string, unknown>
     const bucket = (wrapped[target.modulePath] ??= {})
     for (const symbol of target.symbols) {
       const fn = real[symbol]
@@ -544,6 +555,9 @@ async function explore(
     const { targetExports: _ignored, ...overrides } = bound as Record<string, unknown>
     model = { ...model, ...(overrides as Partial<PropertyModel>) }
   }
+  // The six questions are asked of the bound model: bind() may supply actions, invariants or liveness.
+  const gaps = options.requireSixQuestions === true ? sixQuestionGaps(model) : []
+  if (gaps.length > 0) throw new CheckFailure('MODEL_SIX_QUESTIONS_INCOMPLETE', `the block model leaves ${gaps.join(', ')} unanswered (state, transitions, preconditions, postconditions, invariants, liveness)`)
   validateShape(model)
 
   const actionNames = Object.keys(model.actions).sort()
@@ -927,6 +941,67 @@ export function parsePropertyArgs(argv: readonly string[]): PropertyCheckOptions
 
 function formatStep(s: TraceStep): string {
   return `${s.action}(${s.input})`
+}
+
+/**
+ * v0.1.16 default block model: the six questions every stateful block's model answers. Returns
+ * the unanswered ones ([] when complete): `state` (initialStates), `transitions` (1+ actions),
+ * `preconditions` (one per action), `postconditions` (1+ action postcondition, or a seam handoff),
+ * `invariants` (1+), `liveness` (1+ goal).
+ */
+export const SIX_QUESTIONS = ['state', 'transitions', 'preconditions', 'postconditions', 'invariants', 'liveness'] as const
+export function sixQuestionGaps(model: unknown): string[] {
+  if (typeof model !== 'object' || model === null) return [...SIX_QUESTIONS]
+  const m = model as Record<string, unknown>
+  const keys = (value: unknown): string[] => (typeof value === 'object' && value !== null && !Array.isArray(value) ? Object.keys(value) : [])
+  const actions = keys(m.actions).map(name => (m.actions as Record<string, unknown>)[name] as Record<string, unknown> | undefined)
+  const answered: Record<(typeof SIX_QUESTIONS)[number], boolean> = {
+    state: Array.isArray(m.initialStates) ? m.initialStates.length > 0 : typeof m.initialStates === 'function',
+    transitions: actions.length > 0,
+    preconditions: actions.length > 0 && actions.every(action => typeof action?.precondition === 'function'),
+    postconditions: actions.some(action => typeof action?.postcondition === 'function') || typeof (m.seam as Record<string, unknown> | undefined)?.handoffInvariant === 'function',
+    invariants: keys(m.invariants).length > 0,
+    liveness: keys(m.liveness).length > 0,
+  }
+  return SIX_QUESTIONS.filter(question => !answered[question])
+}
+
+/** `{"refund":2500}` -> `refund=2500`, `10000` -> `10000`, `null` -> ``: a trace input as a call argument. */
+function callArgs(serialized: string): string {
+  try {
+    const value = JSON.parse(serialized) as unknown
+    if (value === null || value === undefined) return ''
+    if (Array.isArray(value)) return value.map(item => JSON.stringify(item)).join(', ')
+    if (typeof value === 'object') return Object.entries(value as Record<string, unknown>).map(([key, item]) => `${key}=${JSON.stringify(item)}`).join(', ')
+    return JSON.stringify(value)
+  } catch {
+    return serialized
+  }
+}
+
+/**
+ * v0.1.16: a failed check as one line with its shortest BFS counterexample (breadth-first, so no
+ * shorter trace reaches the failure): `FAIL inv:conserves-cents · Steps: createEscrow(10000) ->
+ * settleEscrow(refund=2500)`. Undefined for a passing result.
+ */
+export function formatCounterexampleLine(r: Pick<PropertyCheckResult, 'ok' | 'code' | 'message' | 'counterexample'>): string | undefined {
+  if (r.ok || r.code === null) return undefined
+  const named = (pattern: RegExp): string | undefined => pattern.exec(r.message)?.[1]
+  const property =
+    r.code === 'INVARIANT_VIOLATED'
+      ? `inv:${named(/^invariant (\S+) is false/) ?? 'unknown'}`
+      : r.code === 'POSTCONDITION_FAILED'
+        ? `post:${named(/^postcondition of ([^(\s]+)\(/) ?? 'unknown'}`
+        : r.code === 'SEAM_HANDOFF_VIOLATED'
+          ? `seam:${named(/across ([^(\s]+)\(/) ?? 'handoff'}`
+          : r.code === 'LIVENESS_DEAD_END_OR_TRAP_SCC'
+            ? `live:${named(/^liveness (\S+)/) ?? 'unknown'}`
+            : r.code
+  const cx = r.counterexample
+  if (cx === undefined) return `FAIL ${property} · ${clip(r.message, 200)}`
+  const steps = cx.trace.map(step => `${step.action}(${callArgs(step.input)})`)
+  const cycle = cx.cycle === undefined ? '' : ` -> loop: ${cx.cycle.map(step => `${step.action}(${callArgs(step.input)})`).join(' -> ')}`
+  return `FAIL ${property} · Steps: ${steps.length === 0 ? '(initial state)' : steps.join(' -> ')}${cycle}${cx.dead_end === true ? ' -> dead end' : ''}`
 }
 
 export function formatPropertySummary(r: PropertyCheckResult): string {

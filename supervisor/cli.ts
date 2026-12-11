@@ -11,6 +11,7 @@
 //   doctor [--repo <path>] [--json]
 //   gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]
 //   audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]
+//   verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -28,6 +29,7 @@ import { preflightCodes } from '../shared/preflight'
 import { runScout } from './scout-runner'
 import { runGhRead } from './gh-read'
 import { auditDevopsFiles, formatAuditDigest } from './workflow-audit'
+import { verifyMain } from './verify-ledger'
 import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support'
 import { checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
@@ -53,6 +55,7 @@ export const USAGE = [
   '       supervisor-cli doctor [--repo <path>] [--json]',
   '       supervisor-cli gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]',
   '       supervisor-cli audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]',
+  '       supervisor-cli verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]',
 ].join('\n')
 
 function checkNode(): Check {
@@ -320,6 +323,10 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       if (on.has('--json')) write({ ok: report.blocking === 0, ...report })
       else process.stdout.write(`${formatAuditDigest(report, 60)}\n`)
       return report.blocking === 0 ? 0 : 1
+    }
+    if (command === 'verify') {
+      // $0, offline: the git-tracked verify/ledger.tsv (status < 30 ms, cover, run, mutate).
+      return await verifyMain(rest, text => process.stdout.write(`${text}\n`), process.cwd())
     }
     throw new CswarmError('USAGE', command === undefined ? 'a command is required' : `unknown command ${JSON.stringify(command)}`)
   } catch (error) {

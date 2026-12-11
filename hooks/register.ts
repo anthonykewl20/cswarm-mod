@@ -67,7 +67,9 @@ const MAIN_CHAT_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Skill'
 /** The swarm workers' in-process tools: never callable from Main Chat, in any mode. */
 const WORKER_TOOL_PREFIX = 'mcp__cswarm-tools__'
 /** Slash commands only the person may run: the model may not reach them through the Skill tool. */
-const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-doctor', 'swarm-mode', 'swarm-reset', 'swarm-status', 'swarm-tokens'])
+const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-doctor', 'swarm-mode', 'swarm-reset', 'swarm-status', 'swarm-tokens', 'swarm-verify'])
+/** The `/swarm-verify` subcommands (the CLI's `verify <sub>`); anything else gets the usage line. */
+const VERIFY_SUBCOMMANDS: ReadonlySet<string> = new Set(['status', 'cover', 'run', 'mutate'])
 const PERSON_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
 /** The host-file tools a strict Main Chat is refused with the host-ops reason. */
 const HOST_EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
@@ -759,6 +761,14 @@ export const register: Register = on => {
       .catch(() => undefined)
     await $.command
       .register({
+        name: 'swarm-verify',
+        description: 'Show or run the git-tracked verify ledger (verify/ledger.tsv).',
+        argumentHint: '[status | cover | run | mutate]',
+        isTerminalOnly: true,
+      })
+      .catch(() => undefined)
+    await $.command
+      .register({
         name: 'swarm-mode',
         description: 'Set how Main Chat uses the swarm: auto | strict | off (0 tokens).',
         argumentHint: '[auto | strict | off]',
@@ -1126,6 +1136,25 @@ export const register: Register = on => {
     return { text: line, isTextDisplayOnly: true as const }
   }).catch(() => ({
     text: 'Swarm doctor could not run; try `node dist/supervisor-cli.mjs doctor` by hand.',
+    isTextDisplayOnly: true as const,
+  }))
+
+  // /swarm-verify (person-only, 0 LLM tokens): the verify ledger's status, coverage, re-check or
+  // mutation run, through the CLI's `verify` subcommand, scoped to the session repo.
+  on('command.run', { command: 'swarm-verify' }, async ($, e) => {
+    const [first = 'status', ...rest] = e.args.trim().split(/\s+/).filter(word => word !== '')
+    const sub = first.toLowerCase()
+    if (!VERIFY_SUBCOMMANDS.has(sub)) return { text: 'Usage: /swarm-verify [status | cover | run | mutate]', isTextDisplayOnly: true as const }
+    const cwd = await cwdOf($)
+    const out = await cli($, cwd, ['verify', sub, ...rest, '--repo', cwd, '--json'])
+    const lines = out.json !== null && Array.isArray(out.json.lines) ? out.json.lines.map(String) : []
+    if (lines.length === 0) {
+      const { code, message } = errorOf(out.json)
+      return { text: `Swarm verify ${sub} could not run: ${code}: ${message}`, isTextDisplayOnly: true as const }
+    }
+    return { text: lines.join('\n'), isTextDisplayOnly: true as const }
+  }).catch(() => ({
+    text: 'Swarm verify could not run; try `node dist/supervisor-cli.mjs verify status` by hand.',
     isTextDisplayOnly: true as const,
   }))
 

@@ -351,12 +351,12 @@ describe('red-on-base bugfix gate', () => {
     expect(run.board.decisions.some(item => /^MICRO_MUTATION w1-T1: 3 killed of 3 tested \(3 of 3 site\(s\), stratified\)/.test(item.decision))).toBe(true)
     const ledger = ledgerOf(repo.root)
     expect(statSync(proofLedgerPath(repo.root)).mode & 0o777).toBe(0o600)
-    expect(ledger.mutation_summary).toEqual({ tasks_checked: 1, mutants_tested: 3, mutants_killed: 3, red_on_base_verified: 1 })
+    expect(ledger.mutation_summary).toEqual({ tasks_checked: 1, mutants_tested: 3, mutants_killed: 3, red_on_base_verified: 1, total_mutable_sites: 3 })
     expect(ledger.entries).toEqual([expect.objectContaining({ proof_id: 'PR-1', status: 'VERIFIED', command_sha256: commandSha256('true'), exit_code: 0 })])
     expect(ledger.entries[0]?.covered_tree_or_files_hash).toMatch(/^files:[0-9a-f]{64}$/)
     const done = ofType(run.events, 'DONE')[0]
-    expect(done?.proof_summary).toEqual({ verified: 1, total: 1, red: 1, killed: 3, mutants_tested: 3, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 } })
-    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 verified (1 sampled) · red-on-base 1 · mutants 3/3 killed · waivers 0')
+    expect(done?.proof_summary).toMatchObject({ verified: 1, total: 1, red: 1, killed: 3, mutants_tested: 3, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 }, mutant_sites: 3, self_healed: 0 })
+    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 verified (1 sampled) · red-on-base 1 · mutants 3/3 killed (3/3 sites) · waivers 0')
     const html = readFileSync(reportPath(repo.root), 'utf8')
     expect(statSync(reportPath(repo.root)).mode & 0o777).toBe(0o600)
     expect(bytes(html)).toBeLessThan(REPORT_MAX_BYTES)
@@ -441,12 +441,12 @@ describe('micro-mutator', () => {
     ])
   })
 
-  it('a baseline verify over 5s is waived slow_verify, never mutated', { timeout: SLOW }, async () => {
+  it('a baseline verify over 5s is waived slow_verify_suite, never mutated', { timeout: SLOW }, async () => {
     const repo = voteRepo({ 'bin/vitest': 'sleep 5.2\nnode test/run.mjs\n' })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('feature'), worker: writes({ 'src/vote.mjs': FIXED }) }))
     expect(run.result.status).toBe('DONE')
     const ledger = ledgerOf(repo.root)
-    expect(ledger.waivers).toEqual([{ scope_id: 'T1', gate: 'micro_mutation', reason: 'slow_verify' }])
+    expect(ledger.waivers).toEqual([{ scope_id: 'T1', gate: 'micro_mutation', reason: 'slow_verify_suite' }])
     expect(ledger.mutation_summary.mutants_tested).toBe(0)
   })
 })
@@ -481,7 +481,12 @@ describe('proof ledger', () => {
     expect(reusableEntry(ledger, { id: 'PR-2', cmd: 'npm run build' }, TREE_C)).toBeUndefined()
     addWaiver(ledger, { scope_id: 'T1', gate: 'micro_mutation', reason: 'slow_verify' })
     addWaiver(ledger, { scope_id: 'T1', gate: 'micro_mutation', reason: 'slow_verify' })
-    expect(summarizeProofLedger(ledger, anchor.proof_contract)).toEqual({ verified: 1, total: 2, red: 0, killed: 0, mutants_tested: 0, waivers: 1, tags: ['slow'], tiers: { exhaustive: 0, bounded: 0, sampled: 1 } })
+    expect(summarizeProofLedger(ledger, anchor.proof_contract)).toEqual({
+      verified: 1, total: 2, red: 0, killed: 0, mutants_tested: 0, waivers: 1, tags: ['slow'], tiers: { exhaustive: 0, bounded: 0, sampled: 1 },
+      checks: { total: 0, passed: 0, exhaustive: 0, seam_exhaustive: 0, bounded: 0, sampled: 0, static_audit: 0, waived: 0, unverified: 0 },
+      mutant_sites: 0,
+      self_healed: 0,
+    })
   })
 
   it('is 0600 and atomic; a foreign, malformed or git-tracked file is never trusted', () => {
@@ -882,10 +887,10 @@ describe('report.html', () => {
     ])
     expect(scanHtmlReport('r.ts', "'&': '&amp;'\nconst u = 'https://cdn.example/x.css'")).not.toEqual([])
     const register = "const PERSON_ONLY_COMMANDS = new Set(['a'])\n$.command.register({ name: 'a' })\n$.command.register({ name: 'b' })\n"
-    expect(scanSkillBlock('r.ts', register).map(item => item.message)).toEqual(['/b is registered but the model may run it through Skill', 'expected 8 slash commands, found 2'])
+    expect(scanSkillBlock('r.ts', register).map(item => item.message)).toEqual(['/b is registered but the model may run it through Skill', 'expected 9 slash commands, found 2'])
     expect(scanLessonsStore('l.ts', 'const rule = `Standards: ${finding}`').length).toBeGreaterThan(0)
     const audit = staticAudit(PLUGIN_ROOT)
-    for (const label of ['report.html escaped, no http(s)/assets', 'All 8 slash commands Skill-blocked', 'Lessons from closed templates only']) {
+    for (const label of ['report.html escaped, no http(s)/assets', 'All 9 slash commands Skill-blocked', 'Lessons from closed templates only']) {
       expect(audit.rows.find(row => row.label === label)?.findings).toEqual([])
     }
   })

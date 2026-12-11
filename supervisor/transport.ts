@@ -17,6 +17,7 @@ import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { deriveCapStatus } from '../shared/context-zone'
 import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS, PLAN_BLOCKER_CODES, clipAtWord } from '../shared/task-audit'
 import type { PlanBlocker, PlanBlockerCode } from '../shared/task-audit'
+import { isVerifyOutputPath } from '../shared/verify-paths'
 import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket, WorkerBlockerKind } from '../shared/schemas'
 import { EditVerifyTracker, detectVacuousVerify, readLogForScan } from './anti-slack'
@@ -153,6 +154,8 @@ export type AgentTransportRequest = {
   task?: TaskPacket
   /** Specs injected in turn 1 (edit targets whole, read refs whole or `:start-end`): reading them is free. */
   preInjected?: readonly string[]
+  /** v0.1.16: verification is on, so verify/ledger.tsv and verify/models/*.model.mjs are writable outputs too. */
+  verifyOutputs?: boolean
   orchestrator?: OrchestratorTools
   /** Reviewer: register read_staging_slice (the inline diff was truncated). */
   allowStagingSlices?: boolean
@@ -418,13 +421,13 @@ function resolveForRead(cwd: string, raw: unknown): Resolved {
 }
 
 /** A write target: in `editTargets`, inside `cwd`, never a symlink, its existing ancestors real directories inside `cwd`. */
-function resolveForWrite(cwd: string, raw: unknown, editTargets: readonly string[]): Resolved {
+function resolveForWrite(cwd: string, raw: unknown, editTargets: readonly string[], verifyOutputs = false): Resolved {
   const parsed = normalizeRepoPath(typeof raw === 'string' ? raw.trim().replace(/^\.\//, '') : raw, { allowLineRange: false, allowGlobs: false })
   if (!parsed.ok) throw new CswarmError('PATH_REFUSED', `path ${JSON.stringify(raw)}: ${parsed.error}`)
   const path = parsed.filePath
   if (reservedPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside .swarm/ or .git/`)
   if (isDependencyPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside a dependency tree (node_modules/ or vendor/); dependencies are never edited`)
-  if (!editTargets.includes(path)) throw new CswarmError('UNAUTHORIZED_EDIT', `${path} is not one of this task's edit_targets (${editTargets.join(', ') || 'none'})`)
+  if (!editTargets.includes(path) && !(verifyOutputs && isVerifyOutputPath(path))) throw new CswarmError('UNAUTHORIZED_EDIT', `${path} is not one of this task's edit_targets (${editTargets.join(', ') || 'none'})`)
   const root = realpathSync(cwd)
   const abs = join(root, ...path.split('/'))
   try {
@@ -729,7 +732,7 @@ function editTargetsOf(session: Session): string[] {
 }
 
 function surgicalEdit(session: Session, args: { path: string; old_text: string; new_text: string; replace_all?: boolean }): string {
-  const target = resolveForWrite(session.request.cwd, args.path, editTargetsOf(session))
+  const target = resolveForWrite(session.request.cwd, args.path, editTargetsOf(session), session.request.verifyOutputs === true)
   if (!exists(target.abs)) throw new CswarmError('FILE_NOT_FOUND', `${target.path} does not exist yet; create it with write_target`)
   if (args.old_text === '') throw new CswarmError('INVALID_EDIT', 'old_text must not be empty; to create or replace a whole file use write_target')
   const content = readFileText(target.abs, target.path)
@@ -745,7 +748,7 @@ function surgicalEdit(session: Session, args: { path: string; old_text: string; 
 }
 
 function writeTarget(session: Session, args: { path: string; content: string }): string {
-  const target = resolveForWrite(session.request.cwd, args.path, editTargetsOf(session))
+  const target = resolveForWrite(session.request.cwd, args.path, editTargetsOf(session), session.request.verifyOutputs === true)
   progress(session, { current_action: `editing ${target.path}`, current_file: target.path })
   mkdirSync(dirname(target.abs), { recursive: true })
   writeFileSync(target.abs, args.content)

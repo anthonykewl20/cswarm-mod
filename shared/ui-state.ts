@@ -23,7 +23,7 @@ import type {
 import { UNTRACKED_ENV_NOTE } from './preflight'
 import { computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
 import { addTokenCounts, estimateTokens, ledgerCountsFromModelUsage, sumTokenCounts, zeroTokenCounts } from './schemas'
-import type { AgentUsageEvent, BoardState, MissionPacket, ProgressEvent, ProofSummaryFacts, StagingFacts, SwarmEvent, SwarmEventType } from './schemas'
+import type { AgentUsageEvent, BoardState, MissionPacket, ProgressEvent, ProofCheckTally, ProofSummaryFacts, StagingFacts, SwarmEvent, SwarmEventType } from './schemas'
 
 export { WARN_AT, computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
 export type {
@@ -1654,12 +1654,17 @@ export function paneNoticeLines(state: SwarmUiState): PaneLine[] {
 /** Label column of the Plan Preview: `Files    `, `Checks   `, ... */
 const PLAN_LABEL = 9
 
+/** Rows the Plan Preview gives the goal: 8 rows of 64 hold a whole 450-char (FLAT_GOAL_MAX) goal. */
+export const PLAN_GOAL_ROWS = 8
+
 /** The untracked-.env note as one short Plan Preview row (the receipt keeps the full sentence). */
 export const UNTRACKED_ENV_PANE = 'root .env untracked · not in worktrees'
 
 /**
- * Tab 1 while a plan is staged (v0.1.16): the goal in 1-5 lines (up to 280 chars), then the target files, the
- * checks, the verify commands and the guards, each a labelled group, folded to fit `budget` rows.
+ * Tab 1 while a plan is staged (v0.1.16): the goal word-wrapped over up to PLAN_GOAL_ROWS lines (a whole
+ * 450-char goal), then the target files, the checks, the verify commands and the guards, each a labelled
+ * group, folded to fit `budget` rows. A check or guard longer than its row ends at a word with `…`; when
+ * the rows run short the goal folds last, down to 4 rows, its last row ending with `…`.
  */
 export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFINITY): PaneLine[] {
   const plan = state.planPreview
@@ -1682,15 +1687,14 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     if (over && max > 1) rows.push({ key: `${key}-more`, text: `${''.padEnd(PLAN_LABEL)}+${rest} more` })
     return rows
   }
-  const goal = wrapLine(plan.goal, PANE_TEXT_WIDTH, 5, true).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true }))
   const warning: PaneLine[] = plan.verificationDisabled ? [{ key: 'no-verify', text: fitLine('Verification is off for this plan: nothing will be verified.'), tone: 'warning' }] : []
   // Everything shows when it fits; otherwise groups shrink in this order until the plan fits.
-  const max = { file: 3, check: 5, verify: 4, guard: 3, env: 3 }
+  const max = { goal: PLAN_GOAL_ROWS, file: 3, check: 5, verify: 4, guard: 3, env: 3 }
   // What Main Chat probed (env_verified, word-wrapped to 2 rows, never cut mid-word) and the
   // worktree .env note, as muted rows.
   const env = (plan.env ?? []).flatMap(item => (item === UNTRACKED_ENV_NOTE ? [UNTRACKED_ENV_PANE] : wrapLine(item, PANE_TEXT_WIDTH - PLAN_LABEL, 2, true)))
   const build = (): PaneLine[] => [
-    ...goal,
+    ...wrapLine(plan.goal, PANE_TEXT_WIDTH, max.goal, true).map((text, index): PaneLine => ({ key: `goal-${index}`, text, bold: true })),
     { key: 'plan-gap', text: '' },
     ...group('file', 'Files', plan.files, max.file, false),
     ...group('check', 'Checks', plan.checks, max.check, true),
@@ -1699,11 +1703,11 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     ...group('guard', 'Guards', plan.guards, max.guard, false).map(line => ({ ...line, dim: true })),
     ...warning,
   ]
-  const shrink: Array<keyof typeof max> = ['guard', 'verify', 'guard', 'env', 'file', 'check', 'verify', 'check', 'file', 'guard', 'check']
+  const shrink: Array<keyof typeof max> = ['guard', 'verify', 'guard', 'env', 'file', 'check', 'verify', 'check', 'file', 'guard', 'check', 'goal', 'goal', 'goal', 'goal']
   let lines = build()
   for (const key of shrink) {
     if (lines.length <= budget) break
-    if (max[key] > 1) max[key] -= 1
+    if (max[key] > (key === 'goal' ? 4 : 1)) max[key] -= 1
     lines = build()
   }
   return lines.slice(0, Math.max(1, budget))
@@ -2241,7 +2245,7 @@ export function formatWakeLedger(state: SwarmUiState): string {
  * v0.1.16: the stop codes that mean the swarm's own code or proof gates rejected the work (title
  * `Swarm · Failed`), as opposed to an external, env, credential or review blocker (`Blocked`).
  */
-const CODE_GATE_FAILURE = /^(?:SURVIVING_MUTANT|WEAK_TESTS_[A-Z_]+|BASE_REGRESSION_BROKEN|TEST_TAMPER_[A-Z_]+|DEVOPS-\d+|WORKFLOW_AUDIT_FAILED|VERIFY_FAILED|UNVERIFIED_FINAL_EDIT|UNFINISHED_STUB_MARKER|VACUOUS_VERIFY_NO_TESTS|PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|BUGFIX_[A-Z_]+|UNCOVERED_CODE_NO_RULE|INTEGRATION_MERGE_VERIFY_FAILED|PROOF_LEDGER_UNVERIFIED)$/
+const CODE_GATE_FAILURE = /^(?:SURVIVING_MUTANT|WEAK_TESTS_[A-Z_]+|BASE_REGRESSION_BROKEN|TEST_TAMPER_[A-Z_]+|DEVOPS-\d+|WORKFLOW_AUDIT_FAILED|VERIFY_FAILED|UNVERIFIED_FINAL_EDIT|UNFINISHED_STUB_MARKER|VACUOUS_VERIFY_NO_TESTS|PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|BUGFIX_[A-Z_]+|UNCOVERED_CODE_NO_RULE|INTEGRATION_MERGE_VERIFY_FAILED|PROOF_LEDGER_UNVERIFIED|PROPERTY_VIOLATED|VERIFY_LEDGER_[A-Z_]+|MODEL_SIX_QUESTIONS_INCOMPLETE)$/
 
 /** True when `code` is a verification / code-gate failure (the work was rejected, not blocked). */
 export function isCodeGateFailure(code: string | null | undefined): boolean {
@@ -2333,25 +2337,59 @@ export function pluralize(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`
 }
 
+/** v0.1.16: how each verify-ledger tier reads to a person; `bounded` is never a proof. */
+export const CHECK_TIER_LABELS: readonly (readonly [Exclude<keyof ProofCheckTally, 'total' | 'passed'>, string])[] = [
+  ['exhaustive', 'exhaustive'],
+  ['seam_exhaustive', 'seam exhaustive'],
+  ['bounded', 'bounded (not a proof)'],
+  ['sampled', 'sampled'],
+  ['static_audit', 'static_audit'],
+  ['waived', 'waived'],
+  ['unverified', 'unverified'],
+]
+
+/**
+ * The run's checks in one phrase (v0.1.16): `5/5 checks verified (3 exhaustive, 1 seam
+ * exhaustive, 1 static_audit)` only when every check passed at a tier that proves it
+ * (exhaustive, seam exhaustive, static_audit); otherwise `5/5 checks passed (2 exhaustive,
+ * 1 sampled · 0 waivers)`. Zero tiers are omitted; nothing sampled or bounded is ever "verified".
+ */
+export function formatChecksHeadline(checks: ProofCheckTally, waivers: number): string {
+  const tiers = CHECK_TIER_LABELS.filter(([key]) => checks[key] > 0).map(([key, label]) => `${checks[key]} ${label}`)
+  const proven = checks.total > 0 && checks.passed === checks.total && checks.bounded === 0 && checks.sampled === 0 && checks.waived === 0 && checks.unverified === 0
+  const head = `${checks.passed}/${checks.total} checks`
+  if (proven) return `${head} verified (${tiers.join(', ')})`
+  return `${head} passed (${[...(tiers.length > 0 ? [tiers.join(', ')] : []), pluralize(waivers, 'waiver')].join(' · ')})`
+}
+
+/**
+ * The mutation gate per task (v0.1.16): `mutants 14/14 killed (14/18 sites · 2 self-healed)`:
+ * killed of tested, then tested of the mutable sites, then the tasks whose gate repair passed.
+ */
+export function formatMutantsPhrase(killed: number, tested: number | undefined, sites?: number, selfHealed?: number): string {
+  const head = tested === undefined ? (killed > 0 ? `mutants ${killed} killed` : 'mutants none tested') : tested === 0 ? 'mutants none tested' : `mutants ${killed}/${tested} killed`
+  const detail = [...(tested !== undefined && tested > 0 && sites !== undefined && sites > 0 ? [`${tested}/${sites} sites`] : []), ...(selfHealed !== undefined && selfHealed > 0 ? [`${selfHealed} self-healed`] : [])]
+  return detail.length === 0 ? head : `${head} (${detail.join(' · ')})`
+}
+
 /**
  * The proof ledger in plain words (v0.1.16): `Proofs: 1/1 verified (1 sampled) · mutants 1/1
- * killed · waivers 0`, naming exhaustive / bounded / sampled tiers and red-on-base checks only when
- * present. Lines are at most WAKE_PROMPT_MAX_COLUMNS: when one does not fit, the mutation and
- * waiver gates move to a second `Proof gates:` line, and waiver tags are dropped from the end.
- * A "no verification" run gets NOTHING_VERIFIED_PROOFS_LINE.
+ * killed · waivers 0`, naming exhaustive / bounded (not a proof) / sampled tiers and red-on-base
+ * checks only when present. Lines are at most WAKE_PROMPT_MAX_COLUMNS: when one does not fit, the
+ * mutation and waiver gates move to a second `Proof gates:` line, and waiver tags are dropped from
+ * the end. A "no verification" run gets NOTHING_VERIFIED_PROOFS_LINE.
  */
 export function formatProofsLine(summary: ProofSummaryFacts, width = WAKE_PROMPT_MAX_COLUMNS): string {
   if (summary.verification_disabled === true) return NOTHING_VERIFIED_PROOFS_LINE
   const t = summary.tiers ?? { exhaustive: 0, bounded: 0, sampled: summary.verified }
-  const tiers = ([['exhaustive', t.exhaustive], ['bounded', t.bounded], ['sampled', t.sampled]] as const).filter(([, n]) => n > 0).map(([name, n]) => `${n} ${name}`)
-  const tested = summary.mutants_tested
-  const mutants = tested === undefined ? (summary.killed > 0 ? `mutants ${summary.killed} killed` : 'mutants none tested') : tested === 0 ? 'mutants none tested' : `mutants ${summary.killed}/${tested} killed`
+  const tiers = ([['exhaustive', t.exhaustive], ['bounded (not a proof)', t.bounded], ['sampled', t.sampled]] as const).filter(([, n]) => n > 0).map(([name, n]) => `${n} ${name}`)
+  const mutants = formatMutantsPhrase(summary.killed, summary.mutants_tested, summary.mutant_sites, summary.self_healed)
   const verified = [`Proofs: ${summary.verified}/${summary.total} verified${tiers.length > 0 ? ` (${tiers.join(', ')})` : ''}`, ...(summary.red > 0 ? [`red-on-base ${summary.red}`] : [])].join(' · ')
   const tags = summary.waivers === 0 ? [] : summary.tags.filter(tag => /^[a-z0-9_-]{1,12}$/.test(tag))
-  const waivers = (n: number) => `waivers ${summary.waivers}${n === 0 ? '' : ` (${tags.slice(0, n).join(', ')}${n < tags.length ? ', …' : ''})`}`
-  const fit = (lead: string): string | undefined => {
+  const waivers = (n: number, word = 'waivers') => `${word} ${summary.waivers}${n === 0 ? '' : ` (${tags.slice(0, n).join(', ')}${n < tags.length ? ', …' : ''})`}`
+  const fit = (lead: string, word = 'waivers'): string | undefined => {
     for (let n = tags.length; n >= 0; n--) {
-      const line = `${lead}${mutants} · ${waivers(n)}`
+      const line = `${lead}${waivers(n, word)}`
       if (line.length <= width) return line
     }
     return undefined
@@ -2359,7 +2397,12 @@ export function formatProofsLine(summary: ProofSummaryFacts, width = WAKE_PROMPT
   // One line when it fits with every tag; else the gates move to a second line before any tag is dropped.
   const one = `${verified} · ${mutants} · ${waivers(tags.length)}`
   if (one.length <= width) return one
-  return `${clip(verified, width)}\n${fit('Proof gates: ') ?? clip(`Proof gates: ${mutants} · ${waivers(0)}`, width)}`
+  const gates = fit(`Proof gates: ${mutants} · `)
+  if (gates !== undefined) return `${clip(verified, width)}\n${gates}`
+  // v0.1.16: a per-task mutants phrase too long to share its line keeps it whole; waivers go below.
+  const alone = `Proof gates: ${mutants}`
+  if (alone.length <= width) return `${clip(verified, width)}\n${alone}\n${fit('', 'Waivers') ?? clip(waivers(0, 'Waivers'), width)}`
+  return `${clip(verified, width)}\n${clip(`Proof gates: ${formatMutantsPhrase(summary.killed, summary.mutants_tested)} · ${waivers(0)}`, width)}`
 }
 
 /**
@@ -2401,8 +2444,11 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
   switch (event.type) {
     case 'DONE': {
       const waves = Math.max(state.totalWaves, state.waves.length)
-      const facts = [`${event.outcomes_proven}/${event.outcomes_total} outcomes proven`, ...(waves > 0 ? [pluralize(waves, 'wave')] : []), pluralize(event.commits.length, 'commit')]
-      lines.push(`Swarm finished ${mission}: ${facts.join(', ')}.`, formatStagingLine(staging, event.staging_branch))
+      // v0.1.16: never "N/N outcomes proven": the checks by tier, or outcomes that passed.
+      const checks = event.proof_summary?.checks
+      const headline = checks === undefined ? `${event.outcomes_proven}/${event.outcomes_total} outcomes passed` : formatChecksHeadline(checks, event.proof_summary?.waivers ?? 0)
+      const facts = [...(waves > 0 ? [pluralize(waves, 'wave')] : []), pluralize(event.commits.length, 'commit')]
+      lines.push(`Swarm finished ${mission}: ${headline}.`, `Run: ${facts.join(', ')}.`, formatStagingLine(staging, event.staging_branch))
       const rows = matrixRowsOf(event.summary)
       if (rows.length > 0) lines.push('', 'Outcomes and proofs:', ...rows)
       break
@@ -2485,7 +2531,7 @@ export const ROUTING_POLICY = [
   '- A reply to a staged plan that is not an approval sets the plan aside. Answer the reply itself; call propose_mission again only if the user asks to change or run the code.',
   '- While a swarm runs, Edit, Write, Bash and Agent wait in Main Chat: answer questions and point to /swarm-status.',
   '- Strict mode: no host reads or edits; use scout_repo for local facts and gh_read for GitHub. Off mode: propose only after the user types /swarm.',
-  '- A [cswarm wake-up] report: summarize the outcomes, the branch and any blocker in plain words; dispatch again only after a new approval.',
+  '- A [cswarm wake-up] report: give the outcomes, branch and any blocker in plain words, citing its exact check tiers and verify/ledger.tsv status. Never call a sampled or bounded result "proven"; add no "I didn\'t re-run tests" disclaimer. Dispatch again only after a new approval.',
   '- After a failed or blocked swarm, never cd into .swarm/ or git commit onto swarm/<id>: inspect from the repo root (git log / git diff swarm/<id>), run /swarm-reset, then stage a verified follow-up batch.',
 ].join('\n')
 

@@ -24,10 +24,11 @@ import { join, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
 import { ASSURANCE_LEVELS, VERIFICATION_MODES } from '../shared/schemas'
-import type { AssuranceLevel, MissionPacket, ProofContract, VerificationMode } from '../shared/schemas'
+import type { AssuranceLevel, MissionPacket, ProofCheckTally, ProofContract, VerificationMode } from '../shared/schemas'
 import { isTestFilePath } from './anti-slack'
 import { parsePropertyReceipts } from './property-checker'
 import { ensureSwarmRoot, errnoOf, git, sha256Hex, writeFileAtomic } from './support'
+import type { VerifyRow } from './verify-ledger'
 
 export const PROOF_LEDGER_FILE = 'proof-ledger.json'
 
@@ -52,6 +53,12 @@ export type ProofLedgerEntry = {
   target_files?: string[]
   /** v0.1.16: the `swarm/<id>` commit OID the row was verified at (a merged wave's checkpoint). */
   commit?: string
+  /** v0.1.16 (100x): the row id (always equal to proof_id), the verify-ledger's name for it. */
+  id?: string
+  /** v0.1.16 (100x): the 64-hex digest of the covered files (the hash of `files:<sha>`, or sha256 of `tree:<id>`). */
+  files_sha256?: string
+  /** v0.1.16 (100x): one short line on what the run showed (exit, duration, tier, counterexample). */
+  details?: string
 }
 
 export type LivenessVerdict = 'proved' | 'violated' | 'undecided_on_bounded' | 'none'
@@ -76,7 +83,20 @@ export type TaskCheck = {
   mutants_killed: number
   workflow_audit?: 'pass'
   findings?: number
+  /** v0.1.16 (100x): this task's final mutant results (a gate repair replaces its first attempt's). */
+  mutants?: TaskMutants
 }
+
+/** v0.1.16 (100x): one task's final micro-mutation result. */
+export type TaskMutants = { killed: number; tested: number; total_sites: number; self_healed: boolean }
+
+/**
+ * v0.1.16 (100x): the final mutant result of one scope (a task id, or a PR-* proof's property
+ * cross-check). Recording a scope again replaces it: a gatefix's second run replaces the first
+ * attempt's counts instead of adding to them. mutation_summary is derived from these rows.
+ */
+export type MutantResult = { scope_id: string; killed: number; tested: number; total_sites: number; red_on_base: boolean; self_healed: boolean }
+export const MUTANT_RESULTS_MAX = 400
 export const TASK_CHECK_LEVELS: readonly TaskCheck['assurance_level'][] = ['exhaustive', 'bounded', 'sampled', 'static_audit']
 export const TASK_CHECKS_MAX = 200
 export const EXCUSED_FILES_MAX = 50
@@ -85,12 +105,13 @@ export const EXCUSED_FILES_MAX = 50
  * v0.1.16 post-merge combined wave gate rows: what ran on the merged `_staging` tree before the
  * wave's review. `DEVOPS_AUDIT` is the $0 workflow audit of the wave's .github/ and CODEOWNERS files.
  */
-export type IntegrationGate = 'PR_COMMANDS' | 'TEST_TAMPER_FOCUS_OR_SKIP' | 'BASE_REGRESSION_BROKEN' | 'DEVOPS_AUDIT'
-export const INTEGRATION_GATES: readonly IntegrationGate[] = ['PR_COMMANDS', 'TEST_TAMPER_FOCUS_OR_SKIP', 'BASE_REGRESSION_BROKEN', 'DEVOPS_AUDIT']
+export type IntegrationGate = 'PR_COMMANDS' | 'TEST_TAMPER_FOCUS_OR_SKIP' | 'BASE_REGRESSION_BROKEN' | 'DEVOPS_AUDIT' | 'PROPERTY_MODELS'
+export const INTEGRATION_GATES: readonly IntegrationGate[] = ['PR_COMMANDS', 'TEST_TAMPER_FOCUS_OR_SKIP', 'BASE_REGRESSION_BROKEN', 'DEVOPS_AUDIT', 'PROPERTY_MODELS']
 export type IntegrationCheck = { wave: number; cycle: number; gate: IntegrationGate; status: 'PASS' | 'FAIL' | 'SKIPPED'; detail: string }
 export const INTEGRATION_CHECKS_MAX = 200
 
-export type MutationSummary = { tasks_checked: number; mutants_tested: number; mutants_killed: number; red_on_base_verified: number }
+/** `total_mutable_sites` (v0.1.16): mutable sites in the covered files, of which `mutants_tested` ran. */
+export type MutationSummary = { tasks_checked: number; mutants_tested: number; mutants_killed: number; red_on_base_verified: number; total_mutable_sites?: number }
 
 export type FixDispositionRecord = { wave: number; cycle: number; finding_id: string; action: 'FIXED' | 'DISPUTED'; ref: string; summary: string; verified: boolean }
 
@@ -115,6 +136,10 @@ export type ProofLedger = {
   coverage?: { checked_files: number; uncovered: string[] }
   /** v0.1.16: the post-merge combined wave gate, one row per gate per wave cycle. */
   integration_checks?: IntegrationCheck[]
+  /** v0.1.16 (100x): final mutant results per scope; mutation_summary is derived from them. */
+  mutant_results?: MutantResult[]
+  /** v0.1.16 (100x): worker gate failures a bounded gate repair (gatefix) turned green. */
+  gate_repairs_succeeded?: number
 }
 
 export const WAIVERS_MAX = 200
@@ -130,11 +155,13 @@ export function emptyProofLedger(missionId: string, anchorHash: string): ProofLe
     mission_id: missionId,
     anchor_hash: anchorHash,
     entries: [],
-    mutation_summary: { tasks_checked: 0, mutants_tested: 0, mutants_killed: 0, red_on_base_verified: 0 },
+    mutation_summary: { tasks_checked: 0, mutants_tested: 0, mutants_killed: 0, red_on_base_verified: 0, total_mutable_sites: 0 },
     waivers: [],
     cached_reuse_count: 0,
     dispositions: [],
     task_checks: [],
+    mutant_results: [],
+    gate_repairs_succeeded: 0,
   }
 }
 
@@ -152,6 +179,9 @@ const fileList = (value: unknown, max: number): boolean => Array.isArray(value) 
 const isInt = (value: unknown, min = 0): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= min
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const oneLine = (value: unknown, max: number): value is string => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f<>]/.test(value)
+const DETAILS_MAX = 300
+const validTaskMutants = (value: unknown): boolean =>
+  isObject(value) && isInt(value.killed) && isInt(value.tested) && isInt(value.total_sites) && value.killed <= value.tested && value.tested <= value.total_sites && typeof value.self_healed === 'boolean'
 
 /** Every reason `value` is not a ProofLedger ([] when it is). */
 export function proofLedgerErrors(value: unknown): string[] {
@@ -177,9 +207,23 @@ export function proofLedgerErrors(value: unknown): string[] {
       if (entry.liveness_verdict !== undefined && !LIVENESS_VERDICTS.includes(entry.liveness_verdict as LivenessVerdict)) errors.push(`${at}.liveness_verdict: one of ${LIVENESS_VERDICTS.join(', ')}`)
       if (entry.target_files !== undefined && !fileList(entry.target_files, EXCUSED_FILES_MAX)) errors.push(`${at}.target_files: at most ${EXCUSED_FILES_MAX} repo paths`)
       if (entry.commit !== undefined && (typeof entry.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(entry.commit))) errors.push(`${at}.commit: a commit OID`)
+      if (entry.id !== undefined && entry.id !== entry.proof_id) errors.push(`${at}.id: equal to proof_id`)
+      if (entry.files_sha256 !== undefined && (typeof entry.files_sha256 !== 'string' || !HEX64.test(entry.files_sha256))) errors.push(`${at}.files_sha256: 64 hex`)
+      if (entry.details !== undefined && !oneLine(entry.details, DETAILS_MAX)) errors.push(`${at}.details: one line of at most ${DETAILS_MAX} characters`)
     })
   const summary = value.mutation_summary
   if (!isObject(summary) || !['tasks_checked', 'mutants_tested', 'mutants_killed', 'red_on_base_verified'].every(key => isInt(summary[key]))) errors.push('mutation_summary: four integers >= 0')
+  else if (summary.total_mutable_sites !== undefined && !isInt(summary.total_mutable_sites)) errors.push('mutation_summary.total_mutable_sites: an integer >= 0')
+  if (value.mutant_results !== undefined) {
+    if (!Array.isArray(value.mutant_results) || value.mutant_results.length > MUTANT_RESULTS_MAX) errors.push(`mutant_results: an array of at most ${MUTANT_RESULTS_MAX}`)
+    else
+      value.mutant_results.forEach((item, index) => {
+        if (!isObject(item) || typeof item.scope_id !== 'string' || !SCOPE_ID.test(item.scope_id) || !isInt(item.killed) || !isInt(item.tested) || !isInt(item.total_sites) || item.killed > item.tested || item.tested > item.total_sites || typeof item.red_on_base !== 'boolean' || typeof item.self_healed !== 'boolean') {
+          errors.push(`mutant_results[${index}]: { scope_id, killed <= tested <= total_sites, red_on_base, self_healed }`)
+        }
+      })
+  }
+  if (value.gate_repairs_succeeded !== undefined && !isInt(value.gate_repairs_succeeded)) errors.push('gate_repairs_succeeded: an integer >= 0')
   if (!Array.isArray(value.waivers) || value.waivers.length > WAIVERS_MAX) errors.push(`waivers: an array of at most ${WAIVERS_MAX}`)
   else
     value.waivers.forEach((waiver, index) => {
@@ -205,6 +249,7 @@ export function proofLedgerErrors(value: unknown): string[] {
           !isInt(item.mutants_killed) ||
           (item.workflow_audit !== undefined && item.workflow_audit !== 'pass') ||
           (item.findings !== undefined && !isInt(item.findings)) ||
+          (item.mutants !== undefined && !validTaskMutants(item.mutants)) ||
           ((item.assurance_level === 'static_audit') !== (item.workflow_audit === 'pass'))
         ) {
           errors.push(`task_checks[${index}]: { task_id, assurance_level, files, red_on_base, mutants_killed }`)
@@ -295,6 +340,7 @@ export function readProofLedgerFile(repoRoot: string, missionId: string, anchorH
     ledger.dispositions.length === 0 &&
     ledger.mutation_summary.tasks_checked === 0 &&
     ledger.mutation_summary.red_on_base_verified === 0 &&
+    (ledger.mutant_results ?? []).length === 0 &&
     (ledger.task_checks ?? []).length === 0 &&
     (ledger.integration_checks ?? []).length === 0 &&
     ledger.verification_mode === undefined
@@ -384,10 +430,18 @@ export function reusableEntry(ledger: ProofLedger, proof: Pick<ProofContract, 'i
   return entry !== undefined && entry.status === 'VERIFIED' && entry.command_sha256 === commandSha256(proof.cmd) && entry.covered_tree_or_files_hash === coveredHash ? entry : undefined
 }
 
+/** The 64-hex covered digest a row carries as files_sha256: the hash of `files:<sha>`, or sha256 of `tree:<id>`. */
+export function filesSha256Of(coveredHash: string): string {
+  return coveredHash.startsWith('files:') ? coveredHash.slice('files:'.length) : sha256Hex(coveredHash)
+}
+
+/** Records (or replaces) a PR-* row; v0.1.16 fills `id` (= proof_id) and `files_sha256` from the covered digest. */
 export function recordProofRun(ledger: ProofLedger, entry: ProofLedgerEntry): void {
+  const row: ProofLedgerEntry = { ...entry, id: entry.proof_id, files_sha256: filesSha256Of(entry.covered_tree_or_files_hash) }
+  if (row.details !== undefined) row.details = row.details.replace(/[\x00-\x1f\x7f<>]/g, ' ').slice(0, DETAILS_MAX)
   const at = ledger.entries.findIndex(item => item.proof_id === entry.proof_id)
-  if (at === -1) ledger.entries.push(entry)
-  else ledger.entries[at] = entry
+  if (at === -1) ledger.entries.push(row)
+  else ledger.entries[at] = row
   ledger.entries.sort((a, b) => (a.proof_id < b.proof_id ? -1 : a.proof_id > b.proof_id ? 1 : 0))
 }
 
@@ -425,6 +479,34 @@ export function stampVerifiedCommit(ledger: ProofLedger, commit: string): number
   return stamped
 }
 
+/**
+ * v0.1.16 (100x): records (or REPLACES) one scope's final mutant result and re-derives
+ * mutation_summary. A gate repair re-runs the gates under the same task id, so its counts replace
+ * the failed attempt's instead of adding to them. `total_sites` is never below `tested`.
+ */
+export function recordMutantResult(ledger: ProofLedger, result: MutantResult): void {
+  const list = ledger.mutant_results ?? (ledger.mutant_results = [])
+  const tested = Math.max(0, result.tested)
+  const row: MutantResult = { ...result, tested, killed: Math.min(Math.max(0, result.killed), tested), total_sites: Math.max(result.total_sites, tested) }
+  const at = list.findIndex(item => item.scope_id === result.scope_id)
+  if (at !== -1) list[at] = row
+  else if (list.length < MUTANT_RESULTS_MAX) list.push(row)
+  list.sort((a, b) => (a.scope_id < b.scope_id ? -1 : a.scope_id > b.scope_id ? 1 : 0))
+  ledger.mutation_summary = deriveMutationSummary(list)
+}
+
+/** mutation_summary as a pure function of the per-scope results (PR-* scopes are not tasks). */
+export function deriveMutationSummary(results: readonly MutantResult[]): MutationSummary {
+  const sum = (pick: (item: MutantResult) => number): number => results.reduce((total, item) => total + pick(item), 0)
+  return {
+    tasks_checked: results.filter(item => !item.scope_id.startsWith('PR-') && item.tested > 0).length,
+    mutants_tested: sum(item => item.tested),
+    mutants_killed: sum(item => item.killed),
+    red_on_base_verified: results.filter(item => item.red_on_base).length,
+    total_mutable_sites: sum(item => item.total_sites),
+  }
+}
+
 /** Records (or replaces) a task's passing verify and the files it covered. */
 export function recordTaskCheck(ledger: ProofLedger, check: TaskCheck): void {
   const list = ledger.task_checks ?? (ledger.task_checks = [])
@@ -451,15 +533,25 @@ export type RunAssurance = {
  * What a passing command's log proves: its strongest ok property receipt (exhaustive when every
  * reachable state was visited, bounded when the search was cut), else sampled. A receipt is only
  * a claim: an exhaustive one is cross-checked against production mutants before it counts.
+ * v0.1.16 (100x): a receipt claims exhaustive only for a complete search (not truncated, nothing
+ * left on the frontier) over at least 2 states and 1 transition; anything less is bounded. (A dead
+ * transition already fails the check: VACUOUS_DEAD_TRANSITION, so an ok receipt has none.)
  */
 export function assuranceOfLog(logText: string): RunAssurance {
-  const receipts = parsePropertyReceipts(logText).filter(receipt => receipt.ok)
+  const receipts = parsePropertyReceipts(logText)
+    .filter(receipt => receipt.ok)
+    .map(receipt => ({ ...receipt, assurance_level: receipt.assurance_level === 'exhaustive' && completeSearch(receipt) ? ('exhaustive' as const) : ('bounded' as const) }))
   const best = receipts.find(receipt => receipt.assurance_level === 'exhaustive') ?? receipts.find(receipt => receipt.assurance_level === 'bounded')
   if (best === undefined) return { level: 'sampled', target_files: [], receipt: false }
   const files = [...new Set(receipts.filter(receipt => receipt.assurance_level === best.assurance_level).flatMap(receipt => receipt.target_files))].filter(REPO_FILE).sort().slice(0, EXCUSED_FILES_MAX)
   const models = [...new Set(receipts.filter(receipt => receipt.assurance_level === best.assurance_level).map(receipt => receipt.model))].sort()
-  return { level: best.assurance_level === 'exhaustive' ? 'exhaustive' : 'bounded', liveness_verdict: best.liveness_verdict as LivenessVerdict, target_files: files, receipt: true, models }
+  const exhaustive = best.assurance_level === 'exhaustive'
+  const liveness = (best.liveness_verdict as LivenessVerdict) === 'proved' && !exhaustive ? 'undecided_on_bounded' : (best.liveness_verdict as LivenessVerdict)
+  return { level: exhaustive ? 'exhaustive' : 'bounded', liveness_verdict: liveness, target_files: files, receipt: true, models }
 }
+
+const completeSearch = (receipt: { truncated: boolean; frontier_remaining: number; states_visited: number; transitions_checked: number }): boolean =>
+  !receipt.truncated && receipt.frontier_remaining === 0 && receipt.states_visited >= 2 && receipt.transitions_checked >= 1
 
 /** No receipt evidence: what a log without a usable receipt proves. */
 export const SAMPLED_ONLY: RunAssurance = { level: 'sampled', target_files: [], receipt: false }
@@ -490,10 +582,17 @@ export function propertyTargets(cwd: string, files: readonly string[], allowed: 
   })
 }
 
-/** A sampled check that also went red on base or killed a mutant is bounded evidence, not only sampled. */
+/**
+ * v0.1.16 (100x, strict tier honesty): a task's tier is what its evidence proves, never upgraded.
+ * Tests stay `sampled` however many mutants they kill or whether they went red on base (that is a
+ * stronger sampled check, recorded in red_on_base / mutants, not a bound). `exhaustive` needs a
+ * complete search (assuranceOfLog) and at least one planted mutant killed (confirmReceipt);
+ * an exhaustive claim with no kill on record is `bounded`.
+ */
 export function taskAssurance(run: RunAssurance, redOnBase: boolean, mutantsKilled: number): TaskCheck['assurance_level'] {
-  if (run.level !== 'sampled') return run.level
-  return redOnBase || mutantsKilled >= 1 ? 'bounded' : 'sampled'
+  void redOnBase
+  if (run.level === 'exhaustive') return mutantsKilled >= 1 ? 'exhaustive' : 'bounded'
+  return run.level
 }
 
 const LAYOUT_OR_COPY_EXTS: ReadonlySet<string> = new Set(['css', 'scss', 'sass', 'less', 'md', 'mdx', 'markdown', 'txt', 'rst', 'svg', 'html', 'htm'])
@@ -559,22 +658,65 @@ export function waiverTag(reason: string): string {
 
 /** The compact proof facts the DONE / BLOCKED event carries to the Mod's wake-up line. */
 
-export type ProofSummary = ProofSummaryBase & { tiers: { exhaustive: number; bounded: number; sampled: number }; verification_disabled?: true }
+export type ProofSummary = ProofSummaryBase & {
+  tiers: { exhaustive: number; bounded: number; sampled: number }
+  verification_disabled?: true
+  /** v0.1.16 (100x): every check by tier (task checks plus the verify ledger's block / seam rows). */
+  checks: ProofCheckTally
+  /** v0.1.16 (100x): mutable sites in the covered files (>= mutants_tested). */
+  mutant_sites: number
+  /** v0.1.16 (100x): worker gate failures a gatefix turned green. */
+  self_healed: number
+}
 type ProofSummaryBase = { verified: number; total: number; red: number; killed: number; mutants_tested: number; waivers: number; tags: string[] }
 
-export function summarizeProofLedger(ledger: ProofLedger, proofs: readonly Pick<ProofContract, 'id'>[]): ProofSummary {
+/**
+ * v0.1.16 (100x): every check of the run by tier. A task check counts once at its tier (all are
+ * passing verifies); a verify-ledger block / seam row counts at its tier (a seam row's exhaustive is
+ * `seam_exhaustive`) and passes when its status is `pass`; each waiver that excuses files counts as
+ * one `waived` check (never passed).
+ */
+export function checkTally(ledger: ProofLedger, verifyRows: readonly VerifyRow[] = []): ProofCheckTally {
+  const tally: ProofCheckTally = { total: 0, passed: 0, exhaustive: 0, seam_exhaustive: 0, bounded: 0, sampled: 0, static_audit: 0, waived: 0, unverified: 0 }
+  for (const check of ledger.task_checks ?? []) {
+    tally.total += 1
+    tally.passed += 1
+    tally[check.assurance_level] += 1
+  }
+  for (const row of verifyRows) {
+    if (row.kind !== 'block' && row.kind !== 'seam') continue
+    tally.total += 1
+    if (row.status === 'pass') tally.passed += 1
+    if (row.kind === 'seam' && row.tier === 'exhaustive') tally.seam_exhaustive += 1
+    else if (row.tier === 'exhaustive' || row.tier === 'bounded' || row.tier === 'unverified') tally[row.tier] += 1
+    else tally.unverified += 1
+  }
+  for (const waiver of ledger.waivers) {
+    if ((waiver.excused_files ?? []).length === 0) continue
+    tally.total += 1
+    tally.waived += 1
+  }
+  return tally
+}
+
+export function summarizeProofLedger(ledger: ProofLedger, proofs: readonly Pick<ProofContract, 'id'>[], verifyRows: readonly VerifyRow[] = []): ProofSummary {
   const rows = proofs.map(proof => ledger.entries.find(entry => entry.proof_id === proof.id && entry.status === 'VERIFIED')).filter(entry => entry !== undefined)
   const tags = [...new Set(ledger.waivers.map(waiver => waiverTag(waiver.reason)))].sort().slice(0, 6)
   const level = (entry: ProofLedgerEntry): AssuranceLevel => entry.assurance_level ?? 'sampled'
+  const summary = ledger.mutant_results === undefined ? ledger.mutation_summary : deriveMutationSummary(ledger.mutant_results)
+  const tested = summary.mutants_tested
   return {
     verified: rows.length,
     total: proofs.length,
-    red: ledger.mutation_summary.red_on_base_verified,
-    killed: ledger.mutation_summary.mutants_killed,
-    mutants_tested: ledger.mutation_summary.mutants_tested,
+    red: summary.red_on_base_verified,
+    killed: Math.min(summary.mutants_killed, tested),
+    mutants_tested: tested,
     waivers: ledger.waivers.length,
     tags,
     tiers: { exhaustive: rows.filter(row => level(row) === 'exhaustive').length, bounded: rows.filter(row => level(row) === 'bounded').length, sampled: rows.filter(row => level(row) === 'sampled').length },
     ...(ledger.verification_mode === 'disabled' ? { verification_disabled: true as const } : {}),
+    checks: checkTally(ledger, verifyRows),
+    mutant_sites: Math.max(summary.total_mutable_sites ?? 0, tested),
+    self_healed: ledger.gate_repairs_succeeded ?? 0,
   }
 }

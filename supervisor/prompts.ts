@@ -6,8 +6,8 @@
 // (mission context, the verbatim outcome anchor) and what is specific to this call last (the task
 // and its pre-injected slices, the board checkpoint, the wave diff).
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
-import { compareCodeUnits, extractBudgetManifestPayload, stripLineRange, taskModeOf } from '../shared/schemas'
-import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPacket, WorkerTier } from '../shared/schemas'
+import { briefSaysNoVerification, compareCodeUnits, extractBudgetManifestPayload, stripLineRange, taskModeOf } from '../shared/schemas'
+import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPacket, VerificationMode, WorkerTier } from '../shared/schemas'
 import { truncateDeterministic } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
 import { decodeText, sliceLines } from './measure-task'
@@ -18,6 +18,7 @@ import { CswarmError } from './support'
 import { GITHUB_DEVOPS, devopsBlockForTask, isDevOpsOrGitHubScope } from './devops-skill'
 import { CSWARM_TOOL_PREFIX, ENGINEERING_CRAFT, MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS, REPO_LESSONS_MAX_BYTES, TIER_SYSTEM_PROMPTS, fileFooter, fileHeader, taskFraming, taskModeLine } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
+import { verifyModelBlockForTask } from './verify-model-skill'
 
 export type AgentRole = 'opus_orchestrator' | 'haiku_grunt' | 'sonnet_coder' | 'opus_reviewer'
 
@@ -142,6 +143,8 @@ function built(role: AgentRole, userMessage: string): BuiltPrompt {
 
 export type MissionContext = Pick<MissionPacket, 'mission_id' | 'goal' | 'scope' | 'non_goals' | 'constraints' | 'acceptance'> & {
   merge_cmd?: string
+  /** v0.1.16: 'disabled' ("no verification") drops the worker's verify-models block; absent reads the brief. */
+  verification_mode?: VerificationMode
   /** The verbatim outcome anchor: in every worker's shared header, after the mission. */
   outcome_anchor?: Pick<OutcomeAnchor, 'final_outcome_summary' | 'must_be_true' | 'must_not_break'>
 }
@@ -269,6 +272,11 @@ function lessonsBlock(lessons: string | undefined): string {
   return lessons
 }
 
+/** Verification is on unless the mission says 'disabled' (or, when the mode is not carried, its brief says "no verification"). */
+export function verificationOn(mission: Pick<MissionContext, 'verification_mode' | 'goal' | 'constraints'>): boolean {
+  return mission.verification_mode === undefined ? !briefSaysNoVerification(mission) : mission.verification_mode !== 'disabled'
+}
+
 function workerMessage(tier: WorkerTier, input: WorkerPromptInput): string {
   if (input.task.tier !== tier) throw new CswarmError('USAGE', `task ${input.task.task_id} is tier ${input.task.tier}, not ${tier}`)
   const manifest = extractBudgetManifestPayload(input.task)
@@ -284,6 +292,8 @@ function workerMessage(tier: WorkerTier, input: WorkerPromptInput): string {
     framing.open,
     // v0.1.16: the github-devops skill for a DevOps/GitHub task, measured by measure-task.
     devopsBlockForTask(manifest.value),
+    // v0.1.16 100x verification: a stateful source edit writes its block / seam models and ledger rows.
+    verificationOn(input.mission) ? verifyModelBlockForTask(input.task) : '',
     renderFiles(input.files),
     framing.close,
   ].join('')
@@ -339,32 +349,54 @@ export type OrchestratorPromptInput = {
   lessons?: string
   /** v0.1.16: `.swarm/context/<mission_id>-context.md` as propose_mission hydrated it (tickets, spec_file). */
   context?: string
+  /** v0.1.16: `.swarm/context/<mission_id>-file-index.md`, propose_mission's $0 file index (preflight readFileIndex). */
+  file_index?: string
 }
 
-/** The hydrated mission context's cap in the orchestrator's static prefix. */
+/** The hydrated mission context's cap in the orchestrator's static prefix (with the file index, both together). */
 export const ORCHESTRATOR_CONTEXT_MAX_CHARS = 24_000
+/** The file index's share of ORCHESTRATOR_CONTEXT_MAX_CHARS (preflight writes at most 4 KB). */
+export const ORCHESTRATOR_FILE_INDEX_MAX_CHARS = 4_096
 
 /** The `<MISSION_CONTEXT>` block, or '' when there is none. */
-export function missionContextBlock(context: string | undefined): string {
+export function missionContextBlock(context: string | undefined, max = ORCHESTRATOR_CONTEXT_MAX_CHARS): string {
   const text = (context ?? '').replace(/<\/?MISSION_CONTEXT>/g, '').trim()
-  return text === '' ? '' : `<MISSION_CONTEXT>\n${truncateDeterministic(text, ORCHESTRATOR_CONTEXT_MAX_CHARS)}\n</MISSION_CONTEXT>`
+  return text === '' ? '' : `<MISSION_CONTEXT>\n${truncateDeterministic(text, max)}\n</MISSION_CONTEXT>`
 }
+
+/** The `<FILE_INDEX>` block, or '' when there is none. */
+export function fileIndexBlock(index: string | undefined): string {
+  const text = (index ?? '').replace(/<\/?FILE_INDEX>/g, '').trim()
+  return text === '' ? '' : `<FILE_INDEX>\n${truncateDeterministic(text, ORCHESTRATOR_FILE_INDEX_MAX_CHARS)}\n</FILE_INDEX>`
+}
+
+/**
+ * Turn 1 of initial planning (v0.1.16 100x planning): plan from <FILE_INDEX> and <MISSION_CONTEXT>,
+ * then one batched measure and plan_waves, so planning takes about 2-3 turns, not 6.
+ */
+export const ORCHESTRATOR_INITIAL_TURN_ONE = 'Check feasibility, split the mission into self-contained tasks, measure them all in one measure_task call, then call plan_waves with all of them.'
+export const ORCHESTRATOR_FILE_INDEX_TURN_ONE =
+  'Turn 1: <FILE_INDEX> already holds each file\'s line count, exports (name:line), local imports and verify cover, so do not survey with list_files or whole-file reads: read_slice only a range the index lacks. Then at once make ONE batched measure_task call (candidates: every task; the measure-task --batch path), fix any MUST_SPLIT, and call plan_waves: about 2-3 turns in total. A stateful file marked NO RULE or a STALE row: give its sonnet task a contract line to add or refresh its verify/models block model and verify/ledger.tsv row.'
 
 export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPrompt {
   const lessons = lessonsBlock(input.lessons)
   const devops = isDevOpsOrGitHubScope(input.mission.scope, input.mission.goal) ? GITHUB_DEVOPS : ''
+  // The file index and the hydrated context share ORCHESTRATOR_CONTEXT_MAX_CHARS: the index first.
+  const index = fileIndexBlock(input.file_index)
+  const context = missionContextBlock(input.context, ORCHESTRATOR_CONTEXT_MAX_CHARS - (index === '' ? 0 : index.length))
   const staticPart = [
     `MISSION: ${missionJson(input.mission)}`,
     `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`,
     ...(lessons === '' ? [] : [lessons.trimEnd()]),
     ...(devops === '' ? [] : [devops.trimEnd()]),
-    ...(missionContextBlock(input.context) === '' ? [] : [missionContextBlock(input.context)]),
+    ...(context === '' ? [] : [context]),
+    ...(index === '' ? [] : [index]),
     `BASE_COMMIT: ${input.base_commit}`,
   ].join('\n')
   const dynamic: string[] = [`STAGING_HEAD: ${input.staging_head} (measure_task measures here)`]
   switch (input.mode.kind) {
     case 'INITIAL':
-      dynamic.push('MODE: INITIAL_PLANNING', 'Check feasibility, split the mission into self-contained tasks, measure them all in one measure_task call, then call plan_waves with all of them.')
+      dynamic.push('MODE: INITIAL_PLANNING', ORCHESTRATOR_INITIAL_TURN_ONE, ...(index === '' ? [] : [ORCHESTRATOR_FILE_INDEX_TURN_ONE]))
       break
     case 'CONTINUATION':
       dynamic.push(

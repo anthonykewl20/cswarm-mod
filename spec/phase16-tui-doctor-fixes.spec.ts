@@ -317,7 +317,7 @@ describe('FEAT-12/20/35 wake-up text', () => {
     const state = { ...blockedState(), phase: 'DONE' as const, missionId: 'strings-truncate' }
     const wake = formatWakePrompt(event, state, 'n0nce')
     expect(wake.match(/\b(?:DONE|done|finished)\b/g)?.filter(word => word !== 'DONE')).toHaveLength(1)
-    expect(wake).toContain('Swarm finished strings-truncate: 5/5 outcomes proven, 1 wave, 1 commit.')
+    expect(wake).toContain('Swarm finished strings-truncate: 5/5 outcomes passed.\nRun: 1 wave, 1 commit.')
     expect(wake).toContain('Branch: swarm/strings-truncate (1 commit ahead of main; main untouched)')
     expect(wake).toContain('Outcomes and proofs:')
     expect(wake).not.toMatch(/^## /m)
@@ -340,7 +340,7 @@ describe('FEAT-12/20/35 wake-up text', () => {
   it('the proofs line is plain words, names exhaustive / bounded / red-on-base, and keeps NOTHING WAS VERIFIED', () => {
     // 106 columns as one line: the gates move to a second line, each <= 97.
     expect(formatProofsLine({ verified: 3, total: 3, red: 2, killed: 4, mutants_tested: 5, waivers: 0, tags: [], tiers: { exhaustive: 1, bounded: 1, sampled: 1 } })).toBe(
-      'Proofs: 3/3 verified (1 exhaustive, 1 bounded, 1 sampled) · red-on-base 2\nProof gates: mutants 4/5 killed · waivers 0',
+      'Proofs: 3/3 verified (1 exhaustive, 1 bounded (not a proof), 1 sampled) · red-on-base 2\nProof gates: mutants 4/5 killed · waivers 0',
     )
     expect(formatProofsLine({ verified: 2, total: 2, red: 1, killed: 2, mutants_tested: 2, waivers: 0, tags: [], tiers: { exhaustive: 1, bounded: 0, sampled: 1 } })).toBe(
       'Proofs: 2/2 verified (1 exhaustive, 1 sampled) · red-on-base 1 · mutants 2/2 killed · waivers 0',

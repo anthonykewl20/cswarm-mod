@@ -2180,6 +2180,8 @@ export type MeasuredPieceKind =
   | 'framing'
   /** v0.1.16: the github-devops skill block in a DevOps/GitHub task's turn-1 context. */
   | 'devops_skill'
+  /** v0.1.16: the verify-models block (block/seam model + ledger row instructions) when verification is on. */
+  | 'verify_models_skill'
 
 /** One injected piece of the worker's turn-1 payload. */
 export type MeasuredPiece = {
@@ -2267,6 +2269,7 @@ const PIECE_KINDS: readonly MeasuredPieceKind[] = [
   'overlap_skipped',
   'framing',
   'devops_skill',
+  'verify_models_skill',
 ]
 const MEASUREMENT_FIELDS = [
   'receipt_version',
@@ -2641,15 +2644,46 @@ export type ProofSummaryFacts = {
   verification_disabled?: boolean
   /** v0.1.16: micro-mutants tested (killed counts those that failed a test). */
   mutants_tested?: number
+  /**
+   * v0.1.16 (100x verification): every check of the run by verify-ledger tier. `passed` of
+   * `total` passed; the tier counts say how much each pass proves (`bounded` is not a proof,
+   * `sampled` is tests only).
+   */
+  checks?: ProofCheckTally
+  /** v0.1.16: mutable sites in the covered files (`mutants_tested` of them were tested). */
+  mutant_sites?: number
+  /** v0.1.16: tasks whose bounded gate repair (gatefix) succeeded. */
+  self_healed?: number
 }
+
+export type ProofCheckTally = {
+  total: number
+  passed: number
+  exhaustive: number
+  seam_exhaustive: number
+  bounded: number
+  sampled: number
+  static_audit: number
+  waived: number
+  unverified: number
+}
+export const PROOF_CHECK_TALLY_KEYS: readonly (keyof ProofCheckTally)[] = ['total', 'passed', 'exhaustive', 'seam_exhaustive', 'bounded', 'sampled', 'static_audit', 'waived', 'unverified']
 
 /** How much a passing check actually proves (v0.1.14), strongest first. */
 export type AssuranceLevel = 'exhaustive' | 'bounded' | 'sampled' | 'waived' | 'unverified'
 export const ASSURANCE_LEVELS: readonly AssuranceLevel[] = ['exhaustive', 'bounded', 'sampled', 'waived', 'unverified']
 
 function checkProofSummary(value: unknown, path: string, errors: Errors): void {
-  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'], ['tiers', 'verification_disabled', 'mutants_tested'])
+  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'], ['tiers', 'verification_disabled', 'mutants_tested', 'checks', 'mutant_sites', 'self_healed'])
   if (summary === undefined) return
+  if (summary.checks !== undefined) {
+    const checks = readObject(summary.checks, `${path}.checks`, errors, [...PROOF_CHECK_TALLY_KEYS])
+    if (checks !== undefined) {
+      const n = Object.fromEntries(PROOF_CHECK_TALLY_KEYS.map(key => [key, readInt(checks[key], `${path}.checks.${key}`, errors, { min: 0 })]))
+      if (n.passed !== undefined && n.total !== undefined && n.passed > n.total) errors.push(`${path}.checks.passed: ${n.passed} exceeds total ${n.total}`)
+    }
+  }
+  for (const key of ['mutant_sites', 'self_healed'] as const) if (summary[key] !== undefined) readInt(summary[key], `${path}.${key}`, errors, { min: 0 })
   if (summary.tiers !== undefined) {
     const tiers = readObject(summary.tiers, `${path}.tiers`, errors, ['exhaustive', 'bounded', 'sampled'])
     if (tiers !== undefined) for (const key of ['exhaustive', 'bounded', 'sampled'] as const) readInt(tiers[key], `${path}.tiers.${key}`, errors, { min: 0 })
@@ -2664,6 +2698,7 @@ function checkProofSummary(value: unknown, path: string, errors: Errors): void {
   if (summary.mutants_tested !== undefined) {
     const tested = readInt(summary.mutants_tested, `${path}.mutants_tested`, errors, { min: 0 })
     if (tested !== undefined && typeof summary.killed === 'number' && summary.killed > tested) errors.push(`${path}.killed: ${summary.killed} exceeds mutants_tested ${tested}`)
+    if (tested !== undefined && typeof summary.mutant_sites === 'number' && tested > summary.mutant_sites) errors.push(`${path}.mutants_tested: ${tested} exceeds mutant_sites ${summary.mutant_sites}`)
   }
 }
 

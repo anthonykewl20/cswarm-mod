@@ -12,6 +12,7 @@ import type { GhExec } from './gh-read'
 import { discoverRepoProfile } from './repo-profile'
 import { scrubSecrets } from './scrub'
 import { git, resolveRepoRoot } from './support'
+import { readVerifyLedger, verifyCover, verifyStatus } from './verify-ledger'
 
 export type PreflightSummary = {
   /** Listed files that exist on disk. */
@@ -26,6 +27,8 @@ export type PreflightSummary = {
   env_verified?: string
   /** The hydrated cross-tier context the orchestrator reads on turn 1 (tickets and spec_file). */
   context?: { path: string; tickets: number[]; bytes: number }
+  /** v0.1.16: the $0 file index the orchestrator reads on turn 1 (files indexed, NO RULE and STALE counts). */
+  file_index?: { path: string; files: number; bytes: number; no_rule: number; stale: number }
 }
 
 export type PreflightResult = { ok: boolean; failures: PreflightFailure[]; summary: PreflightSummary }
@@ -437,6 +440,12 @@ export async function preflightAndHydrate(repo: string, input: unknown, extras: 
   }
   if (failures.length > 0) return { ok: false, failures, summary: result.summary }
   if (missionId === undefined) return result
+  // v0.1.16: the $0 file index (regex only) for the orchestrator's turn 1, beside the context file.
+  const named = [preflightPlanOf(input).goal, ...preflightPlanOf(input).checks, spec ?? '', ...fetched.map(ticket => ticket.body)].join('\n')
+  const index = buildFileIndex(repoRoot, missionId, [...result.summary.existing, ...result.summary.greenfield], named)
+  mkdirSync(join(repoRoot, '.swarm', 'context'), { recursive: true, mode: 0o700 })
+  writeFileSync(join(repoRoot, ...fileIndexRel(missionId).split('/')), index.text, { mode: 0o600 })
+  result.summary.file_index = { path: fileIndexRel(missionId), files: index.files, bytes: Buffer.byteLength(index.text), no_rule: index.noRule.length, stale: index.stale.length }
   const rel = contextFileRel(missionId)
   const abs = join(repoRoot, ...rel.split('/'))
   if (spec === undefined && fetched.length === 0) {
@@ -453,4 +462,182 @@ export async function preflightAndHydrate(repo: string, input: unknown, extras: 
   mkdirSync(join(repoRoot, '.swarm', 'context'), { recursive: true, mode: 0o700 })
   writeFileSync(abs, text, { mode: 0o600 })
   return { ...result, summary: { ...result.summary, context: { path: rel, tickets, bytes: Buffer.byteLength(text) } } }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The $0 file index (v0.1.16 100x planning): what the orchestrator would otherwise spend its first
+// turns reading. Pure regex over the files on disk, no parser, no dependency, no model call.
+
+/** The file index's hard cap: the orchestrator's turn 1 carries all of it. */
+export const FILE_INDEX_MAX_BYTES = 4 * 1024
+/** At most this many files are indexed: the plan's files first, then the ones its text names. */
+export const FILE_INDEX_MAX_FILES = 24
+/** The marker the last line of a cut index is. */
+export const FILE_INDEX_TRUNCATED = '… (truncated)'
+const INDEX_READ_MAX_BYTES = 1024 * 1024
+const INDEX_MAX_EXPORTS = 16
+const INDEX_MAX_IMPORTS = 12
+
+/** `.swarm/context/<mission_id>-file-index.md`, repo-relative. */
+export function fileIndexRel(missionId: string): string {
+  return `.swarm/context/${missionId}-file-index.md`
+}
+
+/** The file index propose_mission wrote for `missionId`, or undefined (absent or empty). */
+export function readFileIndex(repoRoot: string, missionId: string): string | undefined {
+  try {
+    const text = readFileSync(join(repoRoot, ...fileIndexRel(missionId).split('/')), 'utf8')
+    return text.trim() === '' ? undefined : text
+  } catch {
+    return undefined
+  }
+}
+
+const JS_FAMILY = /\.(?:[cm]?[jt]sx?)$/
+const NAMED_PATH = /(?:^|[\s`'"(\[])((?:\.\/)?[A-Za-z0-9_@.-]+(?:\/[A-Za-z0-9_@.-]+)+\.[A-Za-z0-9]{1,8})(?::\d+(?:-\d+)?)?(?=$|[\s`'"),:;\]])/gm
+
+/** Repo files a text names (`src/a.ts`, `lib/b.py:12-30`) that exist and are not under .git/.swarm/node_modules. */
+export function namedRepoFiles(repoRoot: string, text: string): string[] {
+  const out = new Set<string>()
+  for (const hit of text.matchAll(NAMED_PATH)) {
+    const path = (hit[1] ?? '').replace(/^\.\//, '')
+    const parts = path.split('/')
+    if (parts.some(part => part === '..' || part === '.' || part === '') || /^(?:\.git|\.swarm|node_modules)$/.test(parts[0] ?? '')) continue
+    if (isFile(join(repoRoot, ...parts))) out.add(path)
+  }
+  return [...out].sort()
+}
+
+export type IndexedFile = { path: string; lines: number | null; exports: string[]; imports: string[] }
+
+/** 1-based line numbers of offsets, one pass over the text (offsets sorted ascending). */
+function linesAt(text: string, offsets: readonly number[]): number[] {
+  let line = 1
+  let from = 0
+  return offsets.map(offset => {
+    for (let index = text.indexOf('\n', from); index !== -1 && index < offset; index = text.indexOf('\n', index + 1)) {
+      line += 1
+      from = index + 1
+    }
+    return line
+  })
+}
+
+/** Exported declarations (`name:line`, `type Name:line`) and local imports (`./x`, `../y`, `#sub/path`, `.mod`) of one file's text. */
+export function indexSource(path: string, text: string): Pick<IndexedFile, 'exports' | 'imports'> {
+  const exports: Array<{ name: string; at: number }> = []
+  const imports: string[] = []
+  const add = (name: string, at: number) => {
+    if (!exports.some(item => item.name === name)) exports.push({ name, at })
+  }
+  if (JS_FAMILY.test(path)) {
+    for (const hit of text.matchAll(/^[ \t]*export[ \t]+(default[ \t]+)?(?:declare[ \t]+)?(?:abstract[ \t]+)?(?:async[ \t]+)?(function\*?|class|const|let|var|type|interface|enum|namespace)[ \t]+([A-Za-z_$][\w$]*)/gm)) {
+      const kind = hit[2] === 'type' || hit[2] === 'interface' ? 'type ' : ''
+      add(`${kind}${hit[3]}`, hit.index)
+    }
+    for (const hit of text.matchAll(/^[ \t]*export[ \t]+default\b(?![ \t]+(?:async[ \t]+)?(?:function|class|abstract)\b[ \t*]*[A-Za-z_$])/gm)) add('default', hit.index)
+    for (const hit of text.matchAll(/^[ \t]*export[ \t]+(type[ \t]+)?\{([^}]*)\}/gm)) {
+      for (const part of (hit[2] ?? '').split(',')) {
+        const words = part.trim().replace(/^type\s+/, '').split(/\s+as\s+/)
+        const name = (words[words.length - 1] ?? '').trim()
+        if (/^[A-Za-z_$][\w$]*$/.test(name)) add(`${hit[1] === undefined ? '' : 'type '}${name}`, hit.index)
+      }
+    }
+    for (const hit of text.matchAll(/^[ \t]*export[ \t]*\*[ \t]*(?:as[ \t]+([A-Za-z_$][\w$]*)[ \t]+)?from[ \t]*['"]([^'"\n]+)['"]/gm)) add(hit[1] ?? `* from ${hit[2]}`, hit.index)
+    for (const hit of text.matchAll(/^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)[ \t]*=/gm)) add(hit[1] as string, hit.index)
+    for (const hit of text.matchAll(/^[ \t]*module\.exports[ \t]*=/gm)) add('module.exports', hit.index)
+    for (const hit of text.matchAll(/(?:^|\n)[ \t]*(?:import|export)\b[^'";]*?\bfrom[ \t]*['"]([^'"\n]+)['"]|(?:^|\n)[ \t]*import[ \t]*['"]([^'"\n]+)['"]|\b(?:require|import)\(\s*['"]([^'"\n]+)['"]\s*\)/g)) {
+      const spec = hit[1] ?? hit[2] ?? hit[3] ?? ''
+      if ((spec.startsWith('.') || spec.startsWith('#')) && !imports.includes(spec)) imports.push(spec)
+    }
+  } else if (/\.py$/.test(path)) {
+    for (const hit of text.matchAll(/^(?:async[ \t]+)?(?:def|class)[ \t]+([A-Za-z]\w*)/gm)) add(hit[1] as string, hit.index)
+    for (const hit of text.matchAll(/^[ \t]*from[ \t]+(\.+[\w.]*)[ \t]+import\b/gm)) if (!imports.includes(hit[1] as string)) imports.push(hit[1] as string)
+  } else if (/\.go$/.test(path)) {
+    for (const hit of text.matchAll(/^(?:func[ \t]+(?:\([^)\n]*\)[ \t]*)?|(?:type|var|const)[ \t]+)([A-Z]\w*)/gm)) add(hit[1] as string, hit.index)
+  } else if (/\.rs$/.test(path)) {
+    for (const hit of text.matchAll(/^[ \t]*pub(?:\([^)\n]*\))?[ \t]+(?:async[ \t]+)?(?:fn|struct|enum|trait|type|const|static|mod)[ \t]+([A-Za-z_]\w*)/gm)) add(hit[1] as string, hit.index)
+  } else if (/\.php$/.test(path)) {
+    for (const hit of text.matchAll(/^[ \t]*(?:final[ \t]+|abstract[ \t]+|readonly[ \t]+)*(?:class|interface|trait|enum)[ \t]+([A-Za-z_]\w*)|^function[ \t]+([A-Za-z_]\w*)/gm)) add((hit[1] ?? hit[2]) as string, hit.index)
+  }
+  exports.sort((a, b) => a.at - b.at)
+  const at = linesAt(text, exports.map(item => item.at))
+  return { exports: exports.map((item, index) => `${item.name}:${at[index]}`), imports }
+}
+
+function indexFile(repoRoot: string, path: string): IndexedFile {
+  const abs = join(repoRoot, ...path.split('/'))
+  if (!isFile(abs)) return { path, lines: null, exports: [], imports: [] }
+  let buffer: Buffer
+  try {
+    buffer = readFileSync(abs)
+  } catch {
+    return { path, lines: null, exports: [], imports: [] }
+  }
+  const head = buffer.subarray(0, INDEX_READ_MAX_BYTES)
+  if (head.includes(0)) return { path, lines: 0, exports: ['(binary)'], imports: [] }
+  const text = head.toString('utf8')
+  const lines = text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+  return { path, lines, ...indexSource(path, text) }
+}
+
+const listed = (items: readonly string[], max: number): string => (items.length <= max ? items.join(', ') : `${items.slice(0, max).join(', ')}, +${items.length - max} more`)
+
+/**
+ * The file index's Markdown, at most FILE_INDEX_MAX_BYTES (cut at a whole line, then the
+ * FILE_INDEX_TRUNCATED marker): NO RULE files and STALE ledger rows first, then per file its line
+ * count, verify cover, exported declarations with line numbers and local imports. The plan's files
+ * come first in their order, then the files its text names, sorted: the same input gives the same bytes.
+ */
+export function buildFileIndex(repoRoot: string, missionId: string, planFiles: readonly string[], namedText = ''): { text: string; files: number; noRule: string[]; stale: string[] } {
+  const ordered = [...new Set([...planFiles.map(file => file.replace(/^\.\//, '').replace(/:\d+(?:-\d+)?$/, '')).filter(file => file !== ''), ...namedRepoFiles(repoRoot, namedText)])].slice(0, FILE_INDEX_MAX_FILES)
+  const indexed = ordered.map(path => indexFile(repoRoot, path))
+  let cover: Map<string, { verdict: string; detail: string }> | undefined
+  let stale: Array<{ id: string; files: string[] }> = []
+  try {
+    cover = new Map(ordered.length === 0 ? [] : verifyCover(repoRoot, ordered).verdicts.map(item => [item.file, { verdict: item.verdict, detail: item.detail }]))
+    const covered = new Map((readVerifyLedger(repoRoot)?.rows ?? []).map(row => [row.property_id, row.covered_files]))
+    stale = verifyStatus(repoRoot)
+      .rows.filter(row => row.verdict === 'STALE')
+      .map(row => ({ id: row.id, files: covered.get(row.id) ?? [] }))
+      // The rows over this plan's files first, then the rest, each by id.
+      .sort((a, b) => Number(!a.files.some(file => ordered.includes(file))) - Number(!b.files.some(file => ordered.includes(file))) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  } catch {
+    cover = undefined
+  }
+  const coverOf = (path: string): string => {
+    const item = cover?.get(path)
+    if (item === undefined) return 'cover unknown'
+    return item.verdict === 'NO RULE' ? 'NO RULE' : `${item.verdict} (${item.detail})`
+  }
+  const noRule = ordered.filter(path => cover?.get(path)?.verdict === 'NO RULE')
+  const lines = [
+    `# File index: ${missionId}`,
+    '$0 regex index by propose_mission: line counts, exports (name:line), local imports, verify cover. Plan from it; read_slice only what it lacks.',
+    `NO RULE (no verify/ledger.tsv row covers it; a stateful one needs a block model + ledger row): ${noRule.length === 0 ? 'none' : noRule.join(', ')}`,
+    `STALE rows (covered code changed since the last sync): ${stale.length === 0 ? 'none' : stale.map(row => `${row.id} [${listed(row.files, 3)}]`).join('; ')}`,
+    ...(cover === undefined ? ['verify cover: unavailable (verify/ledger.tsv unreadable)'] : []),
+  ]
+  for (const file of indexed) {
+    lines.push('', `## ${file.path} · ${file.lines === null ? 'new file' : `${file.lines} lines`} · ${coverOf(file.path)}`)
+    if (file.exports.length > 0) lines.push(`exports: ${listed(file.exports, INDEX_MAX_EXPORTS)}`)
+    if (file.imports.length > 0) lines.push(`imports: ${listed(file.imports, INDEX_MAX_IMPORTS)}`)
+  }
+  return { text: capLines(lines, FILE_INDEX_MAX_BYTES), files: indexed.length, noRule, stale: stale.map(row => row.id) }
+}
+
+/** `lines` joined, at most `max` bytes: cut after the last whole line that fits with the marker. */
+function capLines(lines: readonly string[], max: number): string {
+  const whole = `${lines.join('\n')}\n`
+  if (Buffer.byteLength(whole) <= max) return whole
+  const room = max - Buffer.byteLength(`${FILE_INDEX_TRUNCATED}\n`)
+  let used = 0
+  const kept: string[] = []
+  for (const line of lines) {
+    const bytes = Buffer.byteLength(`${line}\n`)
+    if (used + bytes > room) break
+    kept.push(line)
+    used += bytes
+  }
+  return `${[...kept, FILE_INDEX_TRUNCATED].join('\n')}\n`
 }

@@ -129,7 +129,7 @@ describe('FEAT-39 assurance tiers', () => {
     expect(proofLedgerErrors({ ...ledger, verification_mode: 'off' })).toHaveLength(1)
   })
 
-  it('reads tiers from property receipts: exhaustive, bounded, else sampled; red-on-base or a kill upgrades sampled', () => {
+  it('reads tiers from property receipts: exhaustive, bounded, else sampled; red-on-base or a kill never upgrades sampled', () => {
     const receipt = (level: 'exhaustive' | 'bounded') =>
       `[CSWARM_PROPERTY_RECEIPT] ${canonicalJson({
         assurance_level: level,
@@ -150,8 +150,9 @@ describe('FEAT-39 assurance tiers', () => {
     const exhaustive = assuranceOfLog(`noise\n${receipt('exhaustive')}\n`)
     expect([exhaustive.level, exhaustive.liveness_verdict, exhaustive.target_files]).toEqual(['exhaustive', 'proved', ['src/bank.mjs']])
     expect(assuranceOfLog(receipt('bounded')).level).toBe('bounded')
-    expect(taskAssurance({ level: 'sampled', target_files: [], receipt: false }, true, 0)).toBe('bounded')
-    expect(taskAssurance({ level: 'sampled', target_files: [], receipt: false }, false, 1)).toBe('bounded')
+    // v0.1.16: an example test that went red on base or killed a mutant is still a sampled check.
+    expect(taskAssurance({ level: 'sampled', target_files: [], receipt: false }, true, 0)).toBe('sampled')
+    expect(taskAssurance({ level: 'sampled', target_files: [], receipt: false }, false, 1)).toBe('sampled')
     expect(taskAssurance({ level: 'sampled', target_files: [], receipt: false }, false, 0)).toBe('sampled')
   })
 
@@ -216,7 +217,9 @@ describe('FEAT-39 assurance tiers', () => {
     expect(run.result.status, run.result.reason).toBe('DONE')
     // v0.1.16: BANK holds logic, so the wiring label is denied its waiver and the task is checked as
     // sampled: the forged exhaustive receipt still counts for nothing.
-    expect(ledgerOf(repo.root).task_checks ?? []).toEqual([{ task_id: 'T1', assurance_level: 'sampled', files: ['src/bank.mjs'], red_on_base: false, mutants_killed: 0 }])
+    expect(ledgerOf(repo.root).task_checks ?? []).toEqual([
+      { task_id: 'T1', assurance_level: 'sampled', files: ['src/bank.mjs'], red_on_base: false, mutants_killed: 0, mutants: { killed: 0, tested: 0, total_sites: 0, self_healed: false } },
+    ])
     expect(ofType(run.events, 'DONE')[0]?.proof_summary?.tiers?.exhaustive).toBe(0)
   })
 
@@ -243,12 +246,15 @@ describe('FEAT-39 assurance tiers', () => {
     expect(run.result.status, run.result.reason).toBe('DONE')
     const ledger = ledgerOf(repo.root)
     expect(ledger.entries[0]).toMatchObject({ proof_id: 'PR-1', status: 'VERIFIED', assurance_level: 'exhaustive', target_files: ['src/bank.mjs'] })
-    expect(ledger.task_checks).toEqual([{ task_id: 'T1', assurance_level: 'exhaustive', files: ['src/bank.mjs'], red_on_base: false, mutants_killed: 0 }])
+    // v0.1.16: the task check carries the property mutant it killed and its own per-task mutant counts.
+    expect(ledger.task_checks).toEqual([
+      { task_id: 'T1', assurance_level: 'exhaustive', files: ['src/bank.mjs'], red_on_base: false, mutants_killed: 1, mutants: { killed: 1, tested: 1, total_sites: 3, self_healed: false } },
+    ])
     expect(ledger.mutation_summary.mutants_killed).toBeGreaterThanOrEqual(1)
     expect(ledger.coverage).toEqual({ checked_files: 1, uncovered: [] })
     const done = ofType(run.events, 'DONE')[0]
     expect(done?.proof_summary?.tiers).toEqual({ exhaustive: 1, bounded: 0, sampled: 0 })
-    expect(formatProofsLine(done!.proof_summary!)).toMatch(/^Proofs: 1\/1 verified \(1 exhaustive\) · mutants [1-9]\d*\/[1-9]\d* killed · waivers /)
+    expect(formatProofsLine(done!.proof_summary!)).toMatch(/^Proofs: 1\/1 verified \(1 exhaustive\) · mutants [1-9]\d*\/[1-9]\d* killed \([1-9]\d*\/[1-9]\d* sites\) · waivers /)
     expect(run.board.decisions.some(item => item.decision.startsWith('PROPERTY_MUTANTS PR-1: 1 killed'))).toBe(true)
   })
 
@@ -367,7 +373,7 @@ describe('FEAT-40 coverage gate and waivers', () => {
     const ledger = ledgerOf(repo.root)
     expect([ledger.verification_mode, ledger.summary_verdict]).toEqual(['disabled', 'NOTHING_WAS_VERIFIED'])
     expect(ledger.entries.map(entry => entry.assurance_level)).toEqual(['unverified'])
-    expect(ledger.mutation_summary).toEqual({ tasks_checked: 0, mutants_tested: 0, mutants_killed: 0, red_on_base_verified: 0 })
+    expect(ledger.mutation_summary).toEqual({ tasks_checked: 0, mutants_tested: 0, mutants_killed: 0, red_on_base_verified: 0, total_mutable_sites: 0 })
     expect(ledger.coverage).toBeUndefined()
     const done = ofType(run.events, 'DONE')[0]
     expect(done?.proof_summary?.verification_disabled).toBe(true)
@@ -398,7 +404,7 @@ describe('FEAT-40 coverage gate and waivers', () => {
 
   it('the standard wake-up line carries the tiers and stays within 97 columns', () => {
     const lines = formatProofsLine({ verified: 120, total: 120, red: 999, killed: 9999, waivers: 200, tags: ['constraint', 'few-ops', 'layout', 'no-runner', 'slow', 'wiring'], tiers: { exhaustive: 40, bounded: 40, sampled: 40 } }).split('\n')
-    expect(lines[0]).toBe('Proofs: 120/120 verified (40 exhaustive, 40 bounded, 40 sampled) · red-on-base 999')
+    expect(lines[0]).toBe('Proofs: 120/120 verified (40 exhaustive, 40 bounded (not a proof), 40 sampled) · red-on-base 999')
     expect(lines[1]?.startsWith('Proof gates: mutants 9999 killed · waivers 200 (')).toBe(true)
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(WAKE_PROMPT_MAX_COLUMNS)
   })

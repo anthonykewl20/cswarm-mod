@@ -9,6 +9,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
 import type { TaskPacket } from '../shared/schemas'
+import { isVerifyOutputPath } from '../shared/verify-paths'
 import { CswarmError, ensureSwarmRoot, resolveRepoRoot } from './support'
 
 const MISSION_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
@@ -575,7 +576,7 @@ function changedSince(cwd: string, base: string, head: string): ChangedEntry[] {
   return entries
 }
 
-function unauthorizedChanges(entries: readonly ChangedEntry[], editTargets: readonly string[]): string[] {
+function unauthorizedChanges(entries: readonly ChangedEntry[], editTargets: readonly string[], verifyOutputs = false): string[] {
   const allowed = new Set(
     editTargets.flatMap(spec => {
       const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
@@ -589,7 +590,7 @@ function unauthorizedChanges(entries: readonly ChangedEntry[], editTargets: read
     const inSwarm = path === '.swarm' || path.startsWith('.swarm/')
     // 120000: a symlink; 160000: a gitlink (submodule). Neither may be introduced by a worker.
     const badMode = entry.mode === '120000' || entry.mode === '160000'
-    if (!parsed.ok || inSwarm || badMode || !allowed.has(path)) offending.push(entry.path)
+    if (!parsed.ok || inSwarm || badMode || !(allowed.has(path) || (verifyOutputs && isVerifyOutputPath(path)))) offending.push(entry.path)
   }
   return [...new Set(offending)].sort()
 }
@@ -604,7 +605,7 @@ function isReadOnlyTask(task: TaskPacket): boolean {
  * edit targets (no symlinks, nothing under .swarm/), and merge without conflicts; any failure
  * preserves `.swarm/logs/<task_id>.partial.diff` and leaves `_staging` exactly as it was.
  */
-export function mergeWorkerIntoStaging(repoRootInput: string, missionId: string, task: TaskPacket): MergeResult {
+export function mergeWorkerIntoStaging(repoRootInput: string, missionId: string, task: TaskPacket, options: { verifyOutputs?: boolean } = {}): MergeResult {
   checkMissionId(missionId)
   checkWorkerId(task.worker_id)
   checkTaskId(task.task_id)
@@ -668,7 +669,7 @@ export function mergeWorkerIntoStaging(repoRootInput: string, missionId: string,
   }
 
   const base = forkPoint()
-  const offending = unauthorizedChanges(changedSince(repoRoot, base, workerHead), task.edit_targets)
+  const offending = unauthorizedChanges(changedSince(repoRoot, base, workerHead), task.edit_targets, options.verifyOutputs === true)
   if (offending.length > 0) {
     return fail('UNAUTHORIZED_FILE_MODIFICATION', `task ${task.task_id} changed file(s) outside its edit_targets`, {
       offendingFiles: offending,
@@ -801,7 +802,7 @@ export type WorkerCommit = {
  * one) with `--no-verify` and no repository hooks, then discards every other change in the
  * worktree: build or test artifacts left by verify_cmd never reach `swarm/<mission_id>`.
  */
-export function commitWorkerEditTargets(repoRootInput: string, missionId: string, task: TaskPacket, message?: string): WorkerCommit {
+export function commitWorkerEditTargets(repoRootInput: string, missionId: string, task: TaskPacket, message?: string, options: { verifyOutputs?: boolean } = {}): WorkerCommit {
   checkMissionId(missionId)
   checkWorkerId(task.worker_id)
   checkTaskId(task.task_id)
@@ -823,8 +824,10 @@ export function commitWorkerEditTargets(repoRootInput: string, missionId: string
   const forced = existingEditTargets(path, [...targets])
   const ignoredChanged = forced.filter(target => !dirty.includes(target) && runGit(path, ['diff', '--quiet', 'HEAD', '--', literalPathspec(target)]).status !== 0)
   const untrackedIgnored = forced.filter(target => runGit(path, ['ls-files', '--error-unmatch', '--', literalPathspec(target)]).status !== 0 && !dirty.includes(target))
-  const changedTargets = [...new Set([...dirty.filter(item => targets.has(item)), ...ignoredChanged, ...untrackedIgnored])].sort()
-  const discardedPaths = dirty.filter(item => !targets.has(item)).sort()
+  // v0.1.16: with verification on, the verify ledger and verify models are outputs too.
+  const output = (item: string): boolean => targets.has(item) || (options.verifyOutputs === true && isVerifyOutputPath(item))
+  const changedTargets = [...new Set([...dirty.filter(output), ...ignoredChanged, ...untrackedIgnored])].sort()
+  const discardedPaths = dirty.filter(item => !output(item)).sort()
 
   let commit: string | undefined
   if (changedTargets.length > 0) {

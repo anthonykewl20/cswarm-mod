@@ -37,6 +37,7 @@ import { applyWorkflowAuditOverrides } from '../supervisor/swarm-engine'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS } from '../supervisor/tier-prompts'
 import { ROLE_TOOLS } from '../supervisor/transport'
 import { auditDevopsFiles, auditDevopsText, formatAuditDigest, optionalLinters, parseYaml, repoPinsShas } from '../supervisor/workflow-audit'
+import { VERIFY_MODELS_SPEC, verifyModelBlockForTask } from '../supervisor/verify-model-skill'
 import { anchorOf, cand, missionOf, repoWith } from './engine-fixtures'
 import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, runCli, tempRepo } from './helpers'
 
@@ -531,9 +532,16 @@ describe('github-devops skill: hidden, preloaded for DevOps scope only, measured
     expect(piece).toEqual({ kind: 'devops_skill', spec: GITHUB_DEVOPS_SPEC, bytes, tokens: Math.ceil(bytes / 2) })
     expect(receipt.verdict).toBe('ADMIT')
     expect(validateBudgetReceipt(receipt, loadPolicy().policy).ok).toBe(true)
-    const plain = await measureTask({ manifest: cand('T2', { edit_targets: ['src/a.ts'], verify_cmd: 'true' }), repo: repo.root, offlineFallback: true })
+    const plain = await measureTask({ manifest: cand('T2', { edit_targets: ['src/a.ts'], verify_cmd: 'true' }), repo: repo.root, offlineFallback: true, verificationOn: false })
     expect(plain.largest_first_breakdown.some(item => item.kind === 'devops_skill')).toBe(false)
     expect(receipt.injected_bytes - plain.injected_bytes).toBeGreaterThanOrEqual(bytes)
+    // v0.1.16: a source task carries the verify-models block while verification is on, counted to the byte.
+    const modelled = await measureTask({ manifest: cand('T2', { edit_targets: ['src/a.ts'], verify_cmd: 'true' }), repo: repo.root, offlineFallback: true })
+    const verifyBytes = new TextEncoder().encode(verifyModelBlockForTask({ tier: 'sonnet', edit_targets: ['src/a.ts'] })).length
+    expect(verifyBytes).toBeGreaterThan(500)
+    expect(modelled.largest_first_breakdown.find(item => item.kind === 'verify_models_skill')).toEqual({ kind: 'verify_models_skill', spec: VERIFY_MODELS_SPEC, bytes: verifyBytes, tokens: Math.ceil(verifyBytes / 2) })
+    expect(modelled.injected_bytes - plain.injected_bytes).toBe(verifyBytes)
+    expect(validateBudgetReceipt(modelled, loadPolicy().policy).ok).toBe(true)
 
     // Exact mode counts the block with count_tokens like any injected file.
     const fetchImpl = async (_url: string, init: { body: string }) => {

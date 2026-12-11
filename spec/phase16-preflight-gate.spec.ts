@@ -264,7 +264,8 @@ describe('supervisor-cli propose / validate-mission --stdin run the gate first',
     const plan = ready({ files: [...ready().files, 'app/Health/Db.php'], verify: ['npm test', 'bash scripts/run-e2e.sh'], env_verified: 'Probed: Docker up on :3000' })
     const run = await runCli(CLI, ['propose', '--repo', repo.root, '--plan-json', JSON.stringify(plan)], repo.root)
     expect(run.code, run.stdout).toBe(0)
-    expect(run.json.preflight).toEqual({ existing: ready().files, greenfield: ['app/Health/Db.php'], missing: [], notes: [UNTRACKED_ENV_NOTE], env_verified: 'Probed: Docker up on :3000' })
+    // v0.1.16 100x planning: the $0 file index rides along (the test file is WAIVED, the rest NO RULE).
+    expect(run.json.preflight).toEqual({ existing: ready().files, greenfield: ['app/Health/Db.php'], missing: [], notes: [UNTRACKED_ENV_NOTE], env_verified: 'Probed: Docker up on :3000', file_index: { path: '.swarm/context/health-checks-batch-1-file-index.md', files: 4, bytes: expect.any(Number), no_rule: 3, stale: 0 } })
     expect(existsSync(join(repo.root, '.swarm', 'proposed-mission.json'))).toBe(true)
   })
 

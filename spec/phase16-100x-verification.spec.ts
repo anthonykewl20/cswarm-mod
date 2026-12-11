@@ -1,0 +1,577 @@
+// v0.1.16 verify ledger (verify/ledger.tsv + verify/models/*.model.mjs): zero-RCE model exports,
+// strict tiers, STALE / BROKEN pins, the shortest BFS counterexample line, six-question block
+// models, fresh-instance imports, the adaptive mutant cap, the swarm's touched-row gate, the
+// union-merge attribute and the `verify` CLI.
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { adaptiveMutantCap, wholeFileSites } from '../supervisor/mutation-gate'
+import { checkPropertyModel, formatCounterexampleLine, sixQuestionGaps, SIX_QUESTIONS } from '../supervisor/property-checker'
+import {
+  ensureLedgerUnionMerge,
+  filesSha256,
+  modelExportErrors,
+  modelTier,
+  parseVerifyLedger,
+  pinnedFiles,
+  readVerifyLedger,
+  runRowModel,
+  serializeVerifyLedger,
+  STALE_DETAIL,
+  tierLabel,
+  touchedRowProblems,
+  VERIFY_LEDGER_HEADER,
+  verifyCover,
+  verifyMain,
+  verifyMutate,
+  verifyRun,
+  verifyStatus,
+} from '../supervisor/verify-ledger'
+import type { VerifyRow } from '../supervisor/verify-ledger'
+import { cleanupTemp, forbidNetwork, PLUGIN_ROOT, runCli, tempRepo } from './helpers'
+import type { TempRepo } from './helpers'
+
+beforeEach(() => forbidNetwork())
+afterEach(() => {
+  vi.restoreAllMocks()
+  cleanupTemp()
+})
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures: an escrow block in cents, its six-question model, a bounded counter, a shadow model.
+
+const ESCROW = `export function createEscrow(amountCents) {
+  if (!Number.isInteger(amountCents) || amountCents <= 0) throw new Error('bad amount')
+  return { held: amountCents, paid: 0, refunded: 0, settled: false }
+}
+export function addFunds(escrow, cents) {
+  if (escrow.settled || !Number.isInteger(cents) || cents <= 0) throw new Error('bad top-up')
+  return { ...escrow, held: escrow.held + cents }
+}
+export function settleEscrow(escrow, refundCents) {
+  if (escrow.settled) throw new Error('already settled')
+  if (!Number.isInteger(refundCents) || refundCents < 0 || refundCents > escrow.held) throw new Error('bad refund')
+  return { held: 0, paid: escrow.held - refundCents, refunded: refundCents, settled: true }
+}
+// Not bound by the model: its mutants survive, so the tally is honest about what the model checks.
+export function feeCents(amountCents) {
+  return amountCents > 100000 ? 0 : amountCents >= 5000 ? 25 : 10
+}
+export function isRefundable(escrow) {
+  return !escrow.settled && escrow.held > 0 && escrow.held <= 1000000
+}
+`
+// Bug: the refund is paid out to the seller as well, so held + paid + refunded > deposited.
+const BUGGY_ESCROW = ESCROW.replace('paid: escrow.held - refundCents,', 'paid: escrow.held,')
+// Bug: a 1% fee on escrows of 100.00 or more vanishes, so only a held >= 10000 breaks conservation.
+const FEE_BUG_ESCROW = ESCROW.replace('paid: escrow.held - refundCents,', 'paid: escrow.held - refundCents - (escrow.held >= 10000 ? escrow.held / 100 : 0),')
+
+type ModelParts = { liveness?: string; createInputs?: string; countTopUps?: boolean }
+
+function escrowModel(p: ModelParts = {}): string {
+  return `let api
+export const escrowModel = {
+  name: 'escrow',
+  targetExports: [{ modulePath: 'src/escrow.mjs', symbols: ['createEscrow', 'addFunds', 'settleEscrow'] }],
+  bind(exports) { api = exports['src/escrow.mjs'] },
+  initialStates: [{ escrow: null, deposited: 0 }],
+  actions: {
+    createEscrow: {
+      inputs: ${p.createInputs ?? '[10000, 0]'},
+      precondition: (s, cents) => s.escrow === null && Number.isInteger(cents) && cents > 0,
+      step: (s, cents) => (s.escrow !== null ? { refused: true } : { escrow: api.createEscrow(cents), deposited: cents }),
+      postcondition: (before, cents, after) => after.escrow.held === cents,
+    },
+    addFunds: {
+      inputs: [5000],
+      precondition: (s, cents) => s.escrow !== null && !s.escrow.settled && s.deposited + cents <= 15000,
+      step: (s, cents) => (s.escrow === null || s.deposited + cents > 15000 ? { refused: true } : { escrow: api.addFunds(s.escrow, cents), deposited: s.deposited + cents${p.countTopUps === true ? ', topUps: (s.topUps ?? 0) + 1' : ''} }),
+    },
+    settleEscrow: {
+      inputs: [{ refund: 2500 }, { refund: 99999 }],
+      precondition: (s, i) => s.escrow !== null && !s.escrow.settled && i.refund <= s.escrow.held,
+      step: (s, i) => (s.escrow === null ? { refused: true } : { escrow: api.settleEscrow(s.escrow, i.refund), deposited: s.deposited }),
+      postcondition: (before, i, after) => after.escrow.settled === true && after.escrow.refunded === i.refund,
+    },
+  },
+  invariants: {
+    'conserves-cents': s => s.escrow === null || s.escrow.held + s.escrow.paid + s.escrow.refunded === s.deposited,
+  },
+  ${p.liveness ?? "liveness: { settles: { isGoal: s => s.escrow !== null && s.escrow.settled } },"}
+}
+`
+}
+
+const COUNTER = `export function bump(n, by) {
+  if (!Number.isInteger(by) || by <= 0) throw new Error('bad step')
+  return n + by
+}
+`
+// Never bounded: every bump reaches a new state, so the BFS stops at its depth bound.
+const COUNTER_MODEL = `let c
+export const counterModel = {
+  targetExports: [{ modulePath: 'src/counter.mjs', symbols: ['bump'] }],
+  bind(e) { c = e['src/counter.mjs'] },
+  initialStates: [0],
+  actions: { bump: { inputs: [1, 0], precondition: (n, by) => by > 0, step: (n, by) => c.bump(n, by), postcondition: (b, by, a) => a === b + by } },
+  invariants: { nonNegative: n => n >= 0 },
+  liveness: { positive: { isGoal: n => n > 0 } },
+}
+`
+
+const MODEL_PATH = 'verify/models/escrow.model.mjs'
+const ESCROW_EXPORT = `${MODEL_PATH}#escrowModel`
+
+function row(p: Partial<VerifyRow> & { property_id: string }): VerifyRow {
+  return {
+    kind: 'block',
+    tier: 'unverified',
+    status: 'never_run',
+    covered_files: ['src/escrow.mjs'],
+    files_sha256: '-',
+    model_export: ESCROW_EXPORT,
+    red_proven: false,
+    mutants: '-',
+    updated_commit: '-',
+    ...p,
+  }
+}
+
+const line = (r: VerifyRow): string =>
+  [r.property_id, r.kind, r.tier, r.status, r.covered_files.join(','), r.files_sha256, r.model_export, String(r.red_proven), r.mutants, r.updated_commit].join('\t')
+
+function escrowRepo(files: Record<string, string> = {}, rows: VerifyRow[] = [row({ property_id: 'escrow-conserves' })]): TempRepo {
+  const repo = tempRepo()
+  repo.write('src/escrow.mjs', ESCROW)
+  repo.write(MODEL_PATH, escrowModel())
+  for (const [path, text] of Object.entries(files)) repo.write(path, text)
+  repo.write('verify/ledger.tsv', serializeVerifyLedger(rows))
+  repo.commit('escrow')
+  return repo
+}
+
+const ledgerRow = (repo: TempRepo, id: string): VerifyRow | undefined => readVerifyLedger(repo.root)?.rows.find(r => r.property_id === id)
+
+// ---------------------------------------------------------------------------------------------
+
+describe('verify ledger: zero-RCE model_export and strict parsing', () => {
+  it('accepts exactly the three closed forms', () => {
+    expect(modelExportErrors('verify/models/escrow.model.mjs#escrowModel')).toEqual([])
+    expect(modelExportErrors('static:workflow-audit')).toEqual([])
+    expect(modelExportErrors('test:anchor')).toEqual([])
+    // A model whose file name happens to be a shell's name is still a model (no false positive).
+    expect(modelExportErrors('verify/models/bash.model.mjs#m')).toEqual([])
+  })
+
+  it.each([
+    ["sh -c 'x'", 'is a shell command'],
+    ['verify/models/a.model.mjs#x;rm -rf /', 'holds a shell metacharacter'],
+    ['$(id)', 'holds a shell metacharacter'],
+    ['/etc/passwd#x', 'points outside verify/models/'],
+    ['../x.model.mjs#m', 'points outside verify/models/'],
+    ['verify/models/../../x.model.mjs#m', 'points outside verify/models/'],
+    ['node -e process.exit(0)', 'is a shell command'],
+    ['verify/models/escrow.model.mjs', 'needs #<export>'],
+    ['src/escrow.mjs#createEscrow', 'is not verify/models/<name>.model.mjs#<export>'],
+  ])('refuses %s', (value, reason) => {
+    const errors = modelExportErrors(value)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain(reason)
+  })
+
+  it('parseVerifyLedger keeps valid rows and names every malformed one', () => {
+    const good = row({ property_id: 'a-good' })
+    const text = [
+      VERIFY_LEDGER_HEADER,
+      line(good),
+      line(row({ property_id: 'b-rce', model_export: 'verify/models/a.model.mjs#x;rm -rf /' })),
+      line(row({ property_id: 'c-sh', model_export: "sh -c 'x'" })),
+      ['d-short', 'block', 'unverified'].join('\t'),
+      line(good),
+      line(row({ property_id: 'e-test-bounded', kind: 'test', tier: 'bounded', model_export: 'test:anchor' })),
+      line(row({ property_id: 'f-exh', tier: 'exhaustive', status: 'pass', red_proven: false })),
+      line(row({ property_id: 'g-red' })).replace('\tfalse\t', '\tyes\t'),
+      line(row({ property_id: 'h-test-sampled', kind: 'test', tier: 'sampled', status: 'pass', model_export: 'test:anchor' })),
+    ].join('\n')
+    const parsed = parseVerifyLedger(text)
+    expect(parsed.rows.map(r => r.property_id)).toEqual(['a-good', 'h-test-sampled'])
+    const joined = parsed.errors.join('\n')
+    expect(parsed.errors.find(e => e.startsWith('line 3:'))).toContain('holds a shell metacharacter')
+    expect(parsed.errors.find(e => e.startsWith('line 4:'))).toContain('is a shell command')
+    expect(joined).toContain('line 5: 3 columns, need 10')
+    expect(joined).toContain('line 6: row a-good: duplicate property_id')
+    expect(joined).toContain("line 7: row e-test-bounded: a test row's tier is one of sampled, waived, unverified (got bounded)")
+    expect(joined).toContain('line 8: row f-exh: exhaustive needs red_proven=true')
+    expect(joined).toContain('line 9: row g-red: red_proven is true or false')
+  })
+
+  it('refuses a wrong header outright and caps the rows at 500', () => {
+    const wrong = parseVerifyLedger(`${VERIFY_LEDGER_HEADER.replace('tier', 'level')}\n${line(row({ property_id: 'x' }))}\n`)
+    expect(wrong.rows).toEqual([])
+    expect(wrong.errors[0]).toContain('the first line must be the header')
+    const many = Array.from({ length: 501 }, (_, i) => line(row({ property_id: `p${String(i).padStart(3, '0')}` })))
+    const capped = parseVerifyLedger([VERIFY_LEDGER_HEADER, ...many].join('\n'))
+    expect(capped.rows).toHaveLength(500)
+    expect(capped.errors).toEqual(['more than 500 rows'])
+  })
+
+  it('serialize/parse round-trips, sorted by property_id with deduped, sorted covered files', () => {
+    const rows = [
+      row({ property_id: 'zeta', covered_files: ['src/b.mjs', 'src/a.mjs', 'src/b.mjs'] }),
+      row({ property_id: 'alpha', kind: 'static', tier: 'static_audit', status: 'pass', model_export: 'static:workflow-audit', covered_files: ['.github/workflows/ci.yml'] }),
+      row({ property_id: 'mid', kind: 'test', tier: 'waived', status: 'waived:legacy_code', model_export: 'test:anchor', red_proven: true, mutants: '3/4/9' }),
+    ]
+    const text = serializeVerifyLedger(rows)
+    expect(text.split('\n')[0]).toBe(VERIFY_LEDGER_HEADER)
+    expect(text.split('\n').slice(1, 4).map(l => l.split('\t')[0])).toEqual(['alpha', 'mid', 'zeta'])
+    const parsed = parseVerifyLedger(text)
+    expect(parsed.errors).toEqual([])
+    expect(parsed.rows.find(r => r.property_id === 'zeta')?.covered_files).toEqual(['src/a.mjs', 'src/b.mjs'])
+    expect(serializeVerifyLedger(parsed.rows)).toBe(text)
+  })
+})
+
+describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample line', () => {
+  it('a real escrow block and its six-question model pass exhaustive once a planted mutant fails the model', async () => {
+    const repo = escrowRepo()
+    const run = await verifyRun(repo.root)
+    expect(run.errors).toEqual([])
+    expect(run.lines.map(l => l.line)).toEqual(['pass escrow-conserves. block, exhaustive (5 states)'])
+    expect(run.ok).toBe(true)
+    const synced = ledgerRow(repo, 'escrow-conserves')
+    expect(synced?.tier).toBe('exhaustive')
+    expect(synced?.status).toBe('pass')
+    expect(synced?.red_proven).toBe(true)
+    expect(synced?.updated_commit).toBe(repo.git('rev-parse', 'HEAD'))
+    expect(synced?.files_sha256).toBe(filesSha256(repo.root, ['src/escrow.mjs', MODEL_PATH]))
+    // Every planted mutant was put back.
+    expect(readFileSync(join(repo.root, 'src/escrow.mjs'), 'utf8')).toBe(ESCROW)
+
+    const status = verifyStatus(repo.root)
+    expect(status.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, exhaustive' }])
+    expect(status.ok).toBe(true)
+    expect(status.elapsed_ms).toBeLessThan(30)
+
+    // One byte appended to the covered code: STALE until the next `verify run`.
+    appendFileSync(join(repo.root, 'src/escrow.mjs'), ' ')
+    const stale = verifyStatus(repo.root)
+    expect(stale.rows).toEqual([{ id: 'escrow-conserves', verdict: 'STALE', detail: STALE_DETAIL }])
+    expect(STALE_DETAIL).toBe('the covered code changed after the last sync')
+    expect(stale.ok).toBe(false)
+    expect(stale.lines[0]).toBe('STALE escrow-conserves. the covered code changed after the last sync')
+
+    // The model is gone: BROKEN.
+    rmSync(join(repo.root, MODEL_PATH))
+    const broken = verifyStatus(repo.root)
+    expect(broken.rows).toEqual([{ id: 'escrow-conserves', verdict: 'BROKEN', detail: `${MODEL_PATH} is missing` }])
+  })
+
+  it('a model weakened after the last sync makes its row STALE (the model file is pinned too)', async () => {
+    const repo = escrowRepo()
+    await verifyRun(repo.root)
+    expect(verifyStatus(repo.root).rows[0]?.verdict).toBe('pass')
+    expect(pinnedFiles(ledgerRow(repo, 'escrow-conserves') as VerifyRow)).toEqual(['src/escrow.mjs', MODEL_PATH])
+    writeFileSync(join(repo.root, MODEL_PATH), escrowModel().replace("'conserves-cents': s =>", "'conserves-cents': () => true || "))
+    expect(verifyStatus(repo.root).rows).toEqual([{ id: 'escrow-conserves', verdict: 'STALE', detail: STALE_DETAIL }])
+    // ...and the swarm gate sees it when only the model was touched.
+    expect(touchedRowProblems(repo.root, [MODEL_PATH]).map(r => r.verdict)).toEqual(['STALE'])
+  })
+
+  it('status time is measured, not echoed, and stays under 30 ms (2 rows and 500 rows)', () => {
+    const repo = escrowRepo({}, [
+      row({ property_id: 'escrow-conserves' }),
+      row({ property_id: 'escrow-t', kind: 'test', tier: 'sampled', status: 'pass', model_export: 'test:anchor' }),
+    ])
+    const ticks = [100, 117]
+    const fake = verifyStatus(repo.root, () => ticks.shift() as number)
+    expect(fake.elapsed_ms).toBe(17)
+    expect(fake.lines.at(-1)).toBe('verify status: 2 NEVER_RUN · 17ms')
+    const started = performance.now()
+    const real = verifyStatus(repo.root)
+    const wall = performance.now() - started
+    expect(real.elapsed_ms).toBeLessThan(30)
+    expect(wall).toBeLessThan(30)
+    const big = escrowRepo({}, Array.from({ length: 500 }, (_, i) => row({ property_id: `r${i}`, files_sha256: '0'.repeat(64), status: 'pass', tier: 'bounded' })))
+    // A full 500-row ledger over one shared file: each file's realpath and hash are taken once.
+    const bigStatus = verifyStatus(big.root)
+    expect(bigStatus.rows).toHaveLength(500)
+    expect(bigStatus.rows.every(r => r.verdict === 'STALE')).toBe(true)
+    expect(bigStatus.elapsed_ms).toBeLessThan(30)
+  })
+
+  it('a buggy refund fails with the shortest BFS counterexample', async () => {
+    const repo = escrowRepo({ 'src/escrow.mjs': BUGGY_ESCROW })
+    const run = await verifyRun(repo.root)
+    expect(run.ok).toBe(false)
+    const [fail] = run.lines
+    expect(fail?.counterexample).toBe('FAIL inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)')
+    expect(fail?.line).toBe('FAIL escrow-conserves. INVARIANT_VIOLATED: inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)')
+    expect(ledgerRow(repo, 'escrow-conserves')).toMatchObject({ status: 'fail', tier: 'unverified', red_proven: false })
+    expect(verifyStatus(repo.root).rows[0]).toEqual({ id: 'escrow-conserves', verdict: 'FAIL', detail: 'the last run failed' })
+
+    const direct = await runRowModel(repo.root, ledgerRow(repo, 'escrow-conserves') as VerifyRow)
+    expect(direct.counterexample?.trace).toEqual([
+      { action: 'createEscrow', input: '10000' },
+      { action: 'settleEscrow', input: '{"refund":2500}' },
+    ])
+  })
+
+  it('the counterexample is depth-minimal: BFS beats the deeper 5000 -> addFunds -> settle path', async () => {
+    // Only held >= 10000 breaks conservation. Two distinct states reach it (the model counts
+    // top-ups, so they do not merge): createEscrow(10000) -> settleEscrow (2 steps) and
+    // createEscrow(5000) -> addFunds(5000) -> settleEscrow (3 steps). A last-in-first-out search
+    // expands the 5000 branch first and reports the 3-step trace.
+    const repo = escrowRepo({ 'src/escrow.mjs': FEE_BUG_ESCROW, [MODEL_PATH]: escrowModel({ createInputs: '[10000, 5000, 0]', countTopUps: true }) })
+    const run = await verifyRun(repo.root)
+    expect(run.lines[0]?.counterexample).toBe('FAIL inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)')
+  })
+
+  it('formats every failure kind as one line', () => {
+    const base = { ok: false, counterexample: undefined }
+    expect(formatCounterexampleLine({ ...base, code: 'POSTCONDITION_FAILED', message: 'postcondition of settleEscrow({"refund":1}) is false; after = x' })).toBe('FAIL post:settleEscrow · postcondition of settleEscrow({"refund":1}) is false; after = x')
+    expect(
+      formatCounterexampleLine({
+        ok: false,
+        code: 'LIVENESS_DEAD_END_OR_TRAP_SCC',
+        message: 'liveness settles (weak): a reachable dead end that is not a goal',
+        counterexample: { initial: '0', trace: [{ action: 'createEscrow', input: '[1,"a"]' }], state: 's', dead_end: true },
+      }),
+    ).toBe('FAIL live:settles · Steps: createEscrow(1, "a") -> dead end')
+    expect(formatCounterexampleLine({ ok: false, code: 'INVARIANT_VIOLATED', message: 'invariant x is false on an initial state', counterexample: { initial: '0', trace: [], state: '0' } })).toBe(
+      'FAIL inv:x · Steps: (initial state)',
+    )
+    expect(formatCounterexampleLine({ ok: true, code: null, message: '', counterexample: undefined })).toBeUndefined()
+  })
+
+  it('an unbounded counter is bounded (not a proof), never exhaustive', async () => {
+    const repo = tempRepo()
+    repo.write('src/counter.mjs', COUNTER)
+    repo.write('verify/models/counter.model.mjs', COUNTER_MODEL)
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([row({ property_id: 'counter', covered_files: ['src/counter.mjs'], model_export: 'verify/models/counter.model.mjs#counterModel' })]))
+    repo.commit('counter')
+    const run = await verifyRun(repo.root)
+    expect(run.lines.map(l => l.line)).toEqual(['pass counter. block, bounded (not a proof) (31 states, liveness undecided_on_bounded)'])
+    expect(ledgerRow(repo, 'counter')?.tier).toBe('bounded')
+    expect(tierLabel('bounded')).toBe('bounded (not a proof)')
+
+    // A truncated BFS never earns exhaustive, even with a killed mutant.
+    const tiny = await runRowModel(escrowRepo().root, row({ property_id: 'escrow' }), { maxStates: 2 })
+    expect(tiny.ok).toBe(true)
+    expect(tiny.truncated).toBe(true)
+    expect(modelTier(tiny, true)).toBe('bounded')
+    expect(modelTier({ ok: true, assurance_level: 'exhaustive', truncated: false, states_visited: 5 }, true)).toBe('exhaustive')
+    expect(modelTier({ ok: true, assurance_level: 'exhaustive', truncated: false, states_visited: 5 }, false)).toBe('bounded')
+  })
+})
+
+describe('verify cover', () => {
+  it('names the covering rows, the waiver reason, or NO RULE for each explicit file', () => {
+    const repo = escrowRepo({ 'src/legacy.mjs': 'export const x = 1\n', 'src/other.mjs': 'export const y = 2\n', 'web/site.css': 'a{}\n' }, [
+      row({ property_id: 'escrow-conserves' }),
+      row({ property_id: 'escrow-refund', covered_files: ['src/escrow.mjs'] }),
+      row({ property_id: 'legacy', kind: 'test', tier: 'waived', status: 'waived:legacy_code', model_export: 'test:anchor', covered_files: ['src/legacy.mjs'] }),
+    ])
+    const cover = verifyCover(repo.root, ['src/escrow.mjs', './src/legacy.mjs', 'src/other.mjs', 'web/site.css'])
+    expect(cover.lines).toEqual([
+      'COVERED (escrow-conserves, escrow-refund) src/escrow.mjs',
+      'WAIVED (legacy_code) src/legacy.mjs',
+      'NO RULE (src/other.mjs)',
+      'WAIVED (layout_or_copy) web/site.css',
+    ])
+    expect(cover.ok).toBe(false)
+    expect(verifyCover(repo.root, ['src/escrow.mjs', 'src/legacy.mjs']).ok).toBe(true)
+  })
+})
+
+describe('property checker v0.1.16 options', () => {
+  it('requireSixQuestions refuses a block model without liveness; sixQuestionGaps names exactly the gaps', async () => {
+    const repo = escrowRepo()
+    writeFileSync(join(repo.root, MODEL_PATH), escrowModel({ liveness: '' }))
+    const block = await runRowModel(repo.root, row({ property_id: 'b' }))
+    expect(block.code).toBe('MODEL_SIX_QUESTIONS_INCOMPLETE')
+    expect(block.message).toContain('leaves liveness unanswered')
+    // A seam row is not held to the six questions.
+    expect((await runRowModel(repo.root, row({ property_id: 's', kind: 'seam' }))).ok).toBe(true)
+
+    const mod = (await import(`${pathToFileURL(join(repo.root, MODEL_PATH)).href}?gaps`)) as { escrowModel: Record<string, unknown> }
+    expect(sixQuestionGaps(mod.escrowModel)).toEqual(['liveness'])
+    const { liveness: _l, ...noLive } = mod.escrowModel
+    const actions = mod.escrowModel.actions as Record<string, Record<string, unknown>>
+    const stripped = Object.fromEntries(Object.entries(actions).map(([k, v]) => [k, { ...v, postcondition: undefined, precondition: k === 'addFunds' ? undefined : v.precondition }]))
+    expect(sixQuestionGaps({ ...noLive, actions: stripped })).toEqual(['preconditions', 'postconditions', 'liveness'])
+    expect(sixQuestionGaps({ ...mod.escrowModel, invariants: {}, initialStates: [] })).toEqual(['state', 'invariants', 'liveness'])
+    expect(sixQuestionGaps(null)).toEqual([...SIX_QUESTIONS])
+    expect(sixQuestionGaps({ seam: { handoffInvariant: () => true }, actions: { a: { precondition: () => true } }, initialStates: () => [0], invariants: { i: () => true }, liveness: { l: {} } })).toEqual([])
+  })
+
+  it('asks the six questions of the bound model (bind may supply liveness)', async () => {
+    const repo = escrowRepo()
+    const viaBind = escrowModel({ liveness: '' }).replace("bind(exports) { api = exports['src/escrow.mjs'] },", "bind(exports) { api = exports['src/escrow.mjs']; return { liveness: { settles: { isGoal: s => s.escrow !== null && s.escrow.settled } } } },")
+    writeFileSync(join(repo.root, MODEL_PATH), viaBind)
+    const r = await runRowModel(repo.root, row({ property_id: 'b' }))
+    expect(r.code).toBeNull()
+    expect(r.liveness_verdict).toBe('proved')
+  })
+
+  it('exportName picks the named export; a missing one is MODEL_INVALID', async () => {
+    const repo = escrowRepo()
+    // The default export is a broken model: the named export must win over it.
+    writeFileSync(join(repo.root, MODEL_PATH), `${escrowModel()}\nexport default { targetExports: [] }\n`)
+    const named = await checkPropertyModel({ modelPath: join(repo.root, MODEL_PATH), repo: repo.root, exportName: 'escrowModel' })
+    expect(named.ok).toBe(true)
+    const missing = await checkPropertyModel({ modelPath: join(repo.root, MODEL_PATH), repo: repo.root, exportName: 'nope' })
+    expect(missing.code).toBe('MODEL_INVALID')
+    expect(missing.message).toBe('the model file has no export named nope')
+  })
+
+  it('importNonce loads a fresh module instance, so a file mutated on disk is seen', async () => {
+    const repo = escrowRepo()
+    const opts = { modelPath: join(repo.root, MODEL_PATH), repo: repo.root, exportName: 'escrowModel' }
+    expect((await checkPropertyModel({ ...opts, importNonce: 'n1' })).ok).toBe(true)
+    writeFileSync(join(repo.root, 'src/escrow.mjs'), BUGGY_ESCROW)
+    const fresh = await checkPropertyModel({ ...opts, importNonce: 'n2' })
+    expect(fresh.code).toBe('INVARIANT_VIOLATED')
+    // The same nonce reuses the cached (correct) instance: the nonce is what makes it fresh.
+    expect((await checkPropertyModel({ ...opts, importNonce: 'n1' })).ok).toBe(true)
+  })
+
+  it('a shadow model that never calls the target is SHADOW_MODEL_NO_TARGET_CALL', async () => {
+    const repo = escrowRepo()
+    const shadow = escrowModel().replace(
+      "(s, cents) => (s.escrow !== null ? { refused: true } : { escrow: api.createEscrow(cents), deposited: cents })",
+      "(s, cents) => (s.escrow !== null || cents <= 0 ? { refused: true } : { escrow: { held: cents, paid: 0, refunded: 0, settled: false }, deposited: cents })",
+    ).replace(
+      "(s, i) => (s.escrow === null ? { refused: true } : { escrow: api.settleEscrow(s.escrow, i.refund), deposited: s.deposited })",
+      "(s, i) => (s.escrow === null || s.escrow.settled || i.refund > s.escrow.held ? { refused: true } : { escrow: { held: 0, paid: s.escrow.held - i.refund, refunded: i.refund, settled: true }, deposited: s.deposited })",
+    ).replace(
+      '(s.escrow === null || s.deposited + cents > 15000 ? { refused: true } : { escrow: api.addFunds(s.escrow, cents), deposited: s.deposited + cents })',
+      '(s.escrow === null || s.escrow.settled || s.deposited + cents > 15000 ? { refused: true } : { escrow: { ...s.escrow, held: s.escrow.held + cents }, deposited: s.deposited + cents })',
+    )
+    expect(shadow).not.toContain('api.')
+    writeFileSync(join(repo.root, MODEL_PATH), shadow)
+    const r = await runRowModel(repo.root, row({ property_id: 'b' }))
+    expect(r.code).toBe('SHADOW_MODEL_NO_TARGET_CALL')
+    expect(r.ok).toBe(false)
+  })
+})
+
+describe('verify mutate and the adaptive cap', () => {
+  it('records mutants=<killed>/<tested>/<total_sites> and red_proven', async () => {
+    const repo = escrowRepo()
+    const sites = wholeFileSites(repo.root, ['src/escrow.mjs']).length
+    expect(sites).toBe(15)
+    const mutate = await verifyMutate(repo.root)
+    expect(mutate.errors).toEqual([])
+    const r = ledgerRow(repo, 'escrow-conserves')
+    expect(r?.mutants).toBe('3/12/15')
+    expect(r?.red_proven).toBe(true)
+    expect(mutate.lines[0]).toBe('FAIL escrow-conserves. mutants 3/12 killed (12/15 sites, cap 12); survived: src/escrow.mjs:6 <=-><, src/escrow.mjs:11 <-><=, src/escrow.mjs:16 >->>=')
+    expect(mutate.ok).toBe(false)
+    expect(readFileSync(join(repo.root, 'src/escrow.mjs'), 'utf8')).toBe(ESCROW)
+  })
+
+  it('zero planted mutants is never a pass', async () => {
+    const repo = escrowRepo({ 'src/plain.mjs': 'export const plain = 1\n' }, [row({ property_id: 'escrow-conserves', covered_files: ['src/plain.mjs'] })])
+    const mutate = await verifyMutate(repo.root)
+    expect(mutate.ok).toBe(false)
+    expect(mutate.lines).toEqual(['FAIL escrow-conserves. no mutant could be planted (0 site(s) in the covered files the model binds)'])
+    expect(ledgerRow(repo, 'escrow-conserves')?.mutants).toBe('0/0/0')
+  })
+
+  it.each([
+    [0, 12],
+    [499, 12],
+    [500, 6],
+    [2500, 6],
+    [2501, 3],
+    [5000, 3],
+    [5001, 0],
+  ])('adaptiveMutantCap(%i) = %i', (ms, cap) => {
+    expect(adaptiveMutantCap(ms)).toBe(cap)
+  })
+})
+
+describe('the swarm gate, union merge and unknown ids', () => {
+  it('touchedRowProblems reports STALE / FAIL / NEVER_FAILED rows of touched files only', () => {
+    const repo = tempRepo()
+    for (const f of ['a', 'b', 'c', 'd']) repo.write(`src/${f}.mjs`, `export const ${f} = 1\n`)
+    const pin = (file: string): string => filesSha256(repo.root, [file])
+    const t = (id: string, file: string, p: Partial<VerifyRow>): VerifyRow =>
+      row({ property_id: id, kind: 'test', tier: 'sampled', status: 'pass', model_export: 'test:anchor', covered_files: [file], files_sha256: pin(file), red_proven: true, ...p })
+    repo.write(
+      'verify/ledger.tsv',
+      serializeVerifyLedger([
+        t('a-stale', 'src/a.mjs', { files_sha256: '0'.repeat(64) }),
+        t('b-fail', 'src/b.mjs', { status: 'fail' }),
+        t('c-never-failed', 'src/c.mjs', { red_proven: false }),
+        t('d-pass', 'src/d.mjs', {}),
+      ]),
+    )
+    expect(touchedRowProblems(repo.root, ['src/d.mjs', 'README.md'])).toEqual([])
+    expect(touchedRowProblems(repo.root, ['src/a.mjs', 'src/d.mjs'])).toEqual([{ id: 'a-stale', verdict: 'STALE', detail: STALE_DETAIL }])
+    expect(touchedRowProblems(repo.root, ['src/a.mjs', 'src/b.mjs', 'src/c.mjs', 'src/d.mjs']).map(r => `${r.id}:${r.verdict}`)).toEqual(['a-stale:STALE', 'b-fail:FAIL', 'c-never-failed:NEVER_FAILED'])
+  })
+
+  it('ensureLedgerUnionMerge writes the attribute once, and creates .git/info when absent', () => {
+    const repo = tempRepo()
+    const attributes = join(repo.root, '.git', 'info', 'attributes')
+    writeFileSync(attributes, '*.png binary')
+    ensureLedgerUnionMerge(repo.root)
+    ensureLedgerUnionMerge(repo.root)
+    expect(readFileSync(attributes, 'utf8')).toBe('*.png binary\nverify/ledger.tsv merge=union\n')
+
+    const bare = tempRepo()
+    rmSync(join(bare.root, '.git', 'info'), { recursive: true, force: true })
+    ensureLedgerUnionMerge(bare.root)
+    expect(readFileSync(join(bare.root, '.git', 'info', 'attributes'), 'utf8')).toBe('verify/ledger.tsv merge=union\n')
+  })
+
+  it('a typo\'d id is an error, never "nothing to run"', async () => {
+    const repo = escrowRepo()
+    const run = await verifyRun(repo.root, ['escrow-conserve'])
+    expect(run.ok).toBe(false)
+    expect(run.errors).toEqual(['no row "escrow-conserve" in verify/ledger.tsv'])
+    const mutate = await verifyMutate(repo.root, ['nope'])
+    expect(mutate.ok).toBe(false)
+    expect(mutate.errors).toEqual(['no row "nope" in verify/ledger.tsv'])
+  })
+})
+
+describe('verify CLI', () => {
+  it('verifyMain: JSON status, exit 0 when clean, exit 1 on a FAIL run', async () => {
+    const good = escrowRepo()
+    const out: string[] = []
+    expect(await verifyMain(['run', '--json'], text => out.push(text), good.root)).toBe(0)
+    expect(await verifyMain(['status', '--json'], text => out.push(text), good.root)).toBe(0)
+    const status = JSON.parse(out[1] as string) as { ok: boolean; rows: unknown[]; elapsed_ms: number }
+    expect(status.ok).toBe(true)
+    expect(status.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, exhaustive' }])
+    expect(status.elapsed_ms).toBeLessThan(30)
+
+    const bad = escrowRepo({ 'src/escrow.mjs': BUGGY_ESCROW })
+    const lines: string[] = []
+    expect(await verifyMain(['run', '--repo', bad.root], text => lines.push(text), good.root)).toBe(1)
+    expect(lines).toEqual(['FAIL escrow-conserves. INVARIANT_VIOLATED: inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)'])
+    expect(await verifyMain(['status'], () => {}, bad.root)).toBe(1)
+    await expect(verifyMain(['frobnicate'], () => {}, bad.root)).rejects.toThrow('verify needs status, cover, run or mutate')
+  })
+
+  it('dist/supervisor-cli.mjs verify: status JSON exit 0, run exit 1 on FAIL', async () => {
+    const cli = join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs')
+    expect(existsSync(cli)).toBe(true)
+    const good = escrowRepo()
+    expect((await runCli(cli, ['verify', 'run', '--repo', good.root], good.root)).code).toBe(0)
+    const status = await runCli(cli, ['verify', 'status', '--json'], good.root)
+    expect(status.code).toBe(0)
+    expect(status.json.ok).toBe(true)
+    expect(status.json.rows).toEqual([{ id: 'escrow-conserves', verdict: 'pass', detail: 'block, exhaustive' }])
+    const bad = escrowRepo({ 'src/escrow.mjs': BUGGY_ESCROW })
+    const run = await runCli(cli, ['verify', 'run', '--repo', bad.root], bad.root)
+    expect(run.code).toBe(1)
+    expect(run.stdout).toContain('FAIL escrow-conserves. INVARIANT_VIOLATED: inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)')
+    const usage = await runCli(cli, ['verify'], bad.root)
+    expect(usage.code).toBe(2)
+  })
+})

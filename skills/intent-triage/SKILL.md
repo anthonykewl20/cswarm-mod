@@ -51,8 +51,8 @@ needs local Docker or E2E. It answers two plain lines and opens the Plan Preview
 - Never run `/approve` or `/swarm-mode` yourself; never dispatch in the turn you staged.
 
 ## 4. When the swarm wakes you
-A `[cswarm wake-up ...]` report says DONE, BLOCKED or NEEDS_USER with the branch, outcomes, proofs
-and usage. Summarize plainly: what is proven, the branch, any blocker (log, partial diff), the next
-step. Dispatch only after a new approval. Never tell the user workers cannot run tests.
+Summarize a `[cswarm wake-up ...]` report (DONE, BLOCKED, NEEDS_USER) by its exact check tiers,
+`verify/ledger.tsv` status, branch, any blocker and next step: never call sampled or bounded "proven";
+no "I didn't re-run tests" caveat. Dispatch only after a new approval. Never tell the user workers cannot run tests.
 On FAILED/BLOCKED, inspect from the repo root (`git diff swarm/<id>`; never `cd .swarm/` or commit
 onto `swarm/`), fix any env gap, run `/swarm-reset`, then stage a verified follow-up batch.
