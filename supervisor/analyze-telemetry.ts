@@ -13,7 +13,7 @@ import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
 import { validateBudgetPolicy } from '../shared/schemas'
-import type { BudgetPolicy, TelemetryEstimateMode, TelemetryOutcome, WorkerTier } from '../shared/schemas'
+import type { BudgetPolicy, MissionOutcome, TelemetryEstimateMode, TelemetryOutcome, WorkerTier } from '../shared/schemas'
 import { CswarmError, PLUGIN_ROOT, POLICY_PATH, errorJson, isEntryPoint, messageOf, sha256Hex, writeFileAtomic } from './support'
 import { outcomesPath, readTelemetryOutcomes } from './telemetry'
 
@@ -133,6 +133,36 @@ export type EstimatorReport = {
   findings: EstimatorFinding[]
 }
 
+/** v0.1.16: the mission-level rows (latest run of each mission): outcome counts, plan-check refusals, tokens and FPY. */
+export type MissionSummary = {
+  total: number
+  by_status: Record<string, number>
+  by_failure_code: Record<string, number>
+  plan_check_rejections: number
+  orch_tokens: number
+  rework_tokens: number
+  /** Mean first_pass_yield over the missions that ran a task; null when none did. */
+  first_pass_yield: number | null
+}
+
+export function summarizeMissions(missions: readonly MissionOutcome[]): MissionSummary {
+  const by_status: Record<string, number> = {}
+  const by_failure_code: Record<string, number> = {}
+  const yields: number[] = []
+  let plan_check_rejections = 0
+  let orch_tokens = 0
+  let rework_tokens = 0
+  for (const mission of missions) {
+    by_status[mission.terminal_status] = (by_status[mission.terminal_status] ?? 0) + 1
+    if (mission.failure_code !== null) by_failure_code[mission.failure_code] = (by_failure_code[mission.failure_code] ?? 0) + 1
+    plan_check_rejections += mission.plan_check_rejections
+    orch_tokens += mission.orch_tokens
+    rework_tokens += mission.rework_tokens
+    if (mission.first_pass_yield !== null) yields.push(mission.first_pass_yield)
+  }
+  return { total: missions.length, by_status, by_failure_code, plan_check_rejections, orch_tokens, rework_tokens, first_pass_yield: yields.length === 0 ? null : round(yields.reduce((a, b) => a + b, 0) / yields.length) }
+}
+
 export type AnalyzeReport = {
   total_records: number
   malformed_lines: number
@@ -141,6 +171,9 @@ export type AnalyzeReport = {
   estimator?: EstimatorReport
   raw_lines?: number
   duplicates_dropped?: number
+  /** v0.1.16: mission lines (one per run) in the file: unique + re-flushes + mission rows + malformed = raw_lines. */
+  mission_rows?: number
+  missions?: MissionSummary
   warnings?: string[]
   min_samples?: number
   policy_hash?: string
@@ -544,7 +577,7 @@ export function analyzeTelemetry(options: AnalyzeOptions): AnalyzeReport {
   if (options.strict === true && read.malformed_lines > 0) {
     throw new CswarmError('MALFORMED_TELEMETRY', `${read.malformed_lines} malformed line(s) in ${telemetryPath}`, read.warnings)
   }
-  if (read.rows.length === 0 && read.malformed_lines === 0) return { total_records: 0, malformed_lines: 0, groups: [], proposals: [] }
+  if (read.rows.length === 0 && read.malformed_lines === 0 && read.mission_runs.length === 0) return { total_records: 0, malformed_lines: 0, groups: [], proposals: [] }
   const { policy, hash } = loadPolicyFile(options.policyPath ?? POLICY_PATH)
   const { groups, proposals, estimator } = analyzeRows(read.rows, policy, hash, minSamples)
   return {
@@ -555,6 +588,8 @@ export function analyzeTelemetry(options: AnalyzeOptions): AnalyzeReport {
     estimator,
     raw_lines: read.raw_lines,
     duplicates_dropped: read.duplicates_dropped,
+    mission_rows: read.mission_runs.length,
+    ...(read.missions.length === 0 ? {} : { missions: summarizeMissions(read.missions) }),
     warnings: read.warnings,
     min_samples: minSamples,
     policy_hash: hash,
@@ -582,8 +617,8 @@ const pct = (value: number | null): string => (value === null ? 'n/a' : `${round
 
 export function renderMarkdown(report: AnalyzeReport): string {
   const lines = ['# cswarm telemetry calibration', '']
-  if (report.total_records === 0 && report.malformed_lines === 0) return `${[...lines, 'No telemetry yet: `.swarm/telemetry/outcomes.jsonl` is missing or empty.'].join('\n')}\n`
-  lines.push(`Records: ${report.total_records} unique (${report.raw_lines ?? report.total_records} lines, ${report.duplicates_dropped ?? 0} re-flushes merged, ${report.malformed_lines} malformed). Min samples: ${report.min_samples ?? DEFAULT_MIN_SAMPLES}.`, '')
+  if (report.total_records === 0 && report.malformed_lines === 0 && report.missions === undefined) return `${[...lines, 'No telemetry yet: `.swarm/telemetry/outcomes.jsonl` is missing or empty.'].join('\n')}\n`
+  lines.push(`Records: ${report.total_records} unique (${report.raw_lines ?? report.total_records} lines, ${report.duplicates_dropped ?? 0} re-flushes merged, ${report.mission_rows ?? 0} mission row(s), ${report.malformed_lines} malformed). Min samples: ${report.min_samples ?? DEFAULT_MIN_SAMPLES}.`, '')
   for (const warning of report.warnings ?? []) lines.push(`> warning: ${warning}`)
   if ((report.warnings ?? []).length > 0) lines.push('')
   lines.push('## Groups', '', '| skill | policy | tier | n | confidence | p50 peak | p95 peak | p50 waste | splits | soft breach | hard breach | NEED_CONTEXT | haiku FAIL | >95k | missing spec | abort | cache hit | triggers |', '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
@@ -592,6 +627,11 @@ export function renderMarkdown(report: AnalyzeReport): string {
     lines.push(
       `| ${g.skill_version} | ${g.policy_hash.slice(0, 12)} | ${g.tier} | ${g.n} | ${g.sample_confidence} | ${g.p50_peak_context} | ${g.p95_peak_context} | ${g.p50_headroom_waste} | ${g.avg_splits} | ${pct(g.soft_cap_breach_rate)} | ${pct(g.hard_cap_breach_rate)} | ${pct(g.need_context_rate)} | ${pct(g.haiku_review_fail_rate)} | ${g.haiku_over_95k_count} | ${pct(g.missing_spec_escalation_rate)} | ${pct(g.abort_rate)} | ${pct(g.cache_hit_ratio)} | ${triggers} |`,
     )
+  }
+  if (report.missions !== undefined) {
+    const m = report.missions
+    const counts = (record: Record<string, number>): string => Object.entries(record).map(([key, n]) => `${key} ${n}`).join(', ') || 'none'
+    lines.push('', '## Mission outcomes', '', `Missions: ${m.total} (latest run of each). Status: ${counts(m.by_status)}. Failure codes: ${counts(m.by_failure_code)}.`, `Plan-check rejections: ${m.plan_check_rejections}. Orchestrator tokens: ${m.orch_tokens}. Rework tokens: ${m.rework_tokens}. Mission first-pass yield: ${m.first_pass_yield === null ? 'n/a (no task ran)' : pct(m.first_pass_yield)}.`)
   }
   lines.push('', ...renderEstimatorMarkdown(report.estimator))
   lines.push('', '## Proposals (not applied: review, then edit by hand)', '')

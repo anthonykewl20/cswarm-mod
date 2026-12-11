@@ -3033,12 +3033,16 @@ export type MissionOutcome = {
   record_kind: 'mission'
   mission_id: string
   recorded_at: string
+  /** 1-based count of this mission's runs (supervise() runs and setup-time stops) in outcomes.jsonl. */
+  run_seq: number
   terminal_status: (typeof MISSION_OUTCOME_STATUSES)[number]
   /** The code prefix of the stop reason (e.g. PLAN_NOT_WRITTEN); null on DONE. */
   failure_code: string | null
+  /** plan_waves refusals carrying a PLAN_CHECK_* code, cumulative over this mission's runs. */
   plan_check_rejections: number
+  /** Orchestrator tokens, cumulative over runs; all four counts (fresh + cache read + cache write + output), the basis of total_billed_tokens. */
   orch_tokens: number
-  /** First-pass yield over the mission's task rows; null when no task ran. */
+  /** First-pass yield over the mission's task rows (all runs); null when no task ran. */
   first_pass_yield: number | null
   rework_tokens: number
 }
@@ -3050,11 +3054,12 @@ export function isMissionOutcomeLine(value: unknown): boolean {
 
 export function validateMissionOutcome(value: unknown): ValidationResult<MissionOutcome> {
   const errors: Errors = []
-  const row = readObject(value, '$', errors, ['record_kind', 'mission_id', 'recorded_at', 'terminal_status', 'failure_code', 'plan_check_rejections', 'orch_tokens', 'first_pass_yield', 'rework_tokens'])
+  const row = readObject(value, '$', errors, ['record_kind', 'mission_id', 'recorded_at', 'run_seq', 'terminal_status', 'failure_code', 'plan_check_rejections', 'orch_tokens', 'first_pass_yield', 'rework_tokens'])
   if (row !== undefined) {
     if (row.record_kind !== 'mission') errors.push('$.record_kind: must be "mission"')
     readString(row.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug' })
     readString(row.recorded_at, '$.recorded_at', errors, { nonEmpty: true, maxLength: 40 })
+    readInt(row.run_seq, '$.run_seq', errors, { min: 1 })
     readEnum(row.terminal_status, '$.terminal_status', errors, MISSION_OUTCOME_STATUSES)
     if (row.failure_code !== null && row.failure_code !== undefined) readString(row.failure_code, '$.failure_code', errors, { pattern: FAILURE_CODE, patternName: 'failure code' })
     readInt(row.plan_check_rejections, '$.plan_check_rejections', errors, { min: 0 })

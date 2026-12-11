@@ -43,6 +43,7 @@ import type {
   LedgerRole,
   MatrixEntry,
   MatrixStatus,
+  MissionOutcome,
   MissionPacket,
   ProofContract,
   ProofSummaryFacts,
@@ -304,6 +305,16 @@ export function reviewScopeOf(board: Pick<BoardState, 'waves' | 'tasks' | 'outco
   return { required: [...active, ...invs, ...prs], active, deferred, final }
 }
 
+/** v0.1.16: setup refusals where the run never started, so no mission row is written. */
+const NOT_STARTED_CODES: ReadonlySet<string> = new Set(['BOARD_EXISTS', 'BOARD_NOT_PLANNED', 'BOARD_NOT_RESUMABLE'])
+
+/** v0.1.16: the board's orchestrator tokens on the attempt rows' total_billed_tokens basis (fresh + cache read + cache write + output). */
+function orchestratorTokens(board: BoardState): number {
+  let sum = 0
+  for (const entry of board.agent_ledger) if (entry.role === 'orchestrator') sum += entry.fresh_input_tokens + entry.cache_read_input_tokens + entry.cache_creation_input_tokens + entry.output_tokens
+  return sum
+}
+
 /** The failure code a stop reason leads with (`VERIFY_FAILED: ...` -> `VERIFY_FAILED`). */
 export function failureCodeOf(reason: string): string {
   const match = /^([A-Z][A-Z0-9_]{1,63}):/.exec(reason)
@@ -414,8 +425,10 @@ export class SwarmEngine {
   private stagingOwned = false
   /** v0.1.16 Michelin: PLAN_CHECK_* codes a rejected plan_waves call named, by task id (FPY telemetry). */
   private readonly planCheckCodes = new Map<string, Set<string>>()
-  /** v0.1.16: plan_waves calls refused (plan-check or otherwise) this run, for the mission row. */
+  /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
   private planRefusals = 0
+  /** v0.1.16: this run's place in the mission's rows, and what earlier runs already counted (mission row fields are cumulative). */
+  private runBase = { seq: 1, rejections: 0, orchTokens: 0 }
   /** v0.1.16 Michelin: what the engine saw per task for its FPY row (telemetry only, never a gate). */
   private readonly qualityFacts = new Map<string, QualityFacts>()
   /** v0.1.16 Michelin: fix task id -> the owner task ids whose files it fixes. */
@@ -460,6 +473,7 @@ export class SwarmEngine {
     const mission = parsed.value
     this.missionId = mission.mission_id
     this.telemetry = new TelemetryRecorder(this.repoRoot, this.missionId)
+    this.loadRunBase(undefined)
     await this.guardSetup(async () => {
       // A finished run's board is archived first, so consecutive missions never hit BOARD_EXISTS.
       await archiveIfTerminal(this.repoRoot, { now: this.now() })
@@ -486,6 +500,7 @@ export class SwarmEngine {
     checkAnchorIntegrity(board)
     this.missionId = board.mission.mission_id
     this.telemetry = new TelemetryRecorder(this.repoRoot, this.missionId)
+    this.loadRunBase(board)
     sweepRedCheckWorktrees(this.repoRoot)
     await this.guardSetup(async () => {
       if (board.total_waves < 1) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
@@ -542,16 +557,31 @@ export class SwarmEngine {
    * NEEDS_USER, ABORTED, incl. PLAN_NOT_WRITTEN): a mission stopped before dispatch writes no attempt
    * row, so without this the FPY ratchet never sees it. Telemetry only: a failed write changes nothing.
    */
+  /**
+   * v0.1.16: the mission's last row (highest run_seq) fixes this run's run_seq and what earlier runs
+   * counted, so every row is cumulative for the mission. A resumed board keeps its own ledger, so its
+   * orchestrator tokens are not counted twice. Unreadable telemetry leaves a first run.
+   */
+  private loadRunBase(resumed: BoardState | undefined): void {
+    this.runBase = { seq: 1, rejections: 0, orchTokens: 0 }
+    try {
+      const runs = readTelemetryOutcomes(outcomesPath(this.repoRoot)).mission_runs.filter(row => row.mission_id === this.missionId)
+      const prior = runs.reduce<MissionOutcome | undefined>((best, row) => (best === undefined || row.run_seq >= best.run_seq ? row : best), undefined)
+      if (prior === undefined) return
+      this.runBase = { seq: prior.run_seq + 1, rejections: prior.plan_check_rejections, orchTokens: resumed === undefined ? prior.orch_tokens : Math.max(0, prior.orch_tokens - orchestratorTokens(resumed)) }
+    } catch {
+      // Telemetry never decides anything.
+    }
+  }
+
   private async recordMissionOutcome(status: string, failureCode: string | null): Promise<void> {
     if (this.missionId === '' || !['DONE', 'FAILED', 'BLOCKED', 'NEEDS_USER', 'ABORTED'].includes(status)) return
     await this.telemetrySafe(async () => {
       let orchTokens = 0
       try {
-        for (const entry of readBoard(this.repoRoot).agent_ledger) {
-          if (entry.role === 'orchestrator') orchTokens += entry.fresh_input_tokens + entry.cache_read_input_tokens + entry.cache_creation_input_tokens + entry.output_tokens
-        }
+        orchTokens = orchestratorTokens(readBoard(this.repoRoot))
       } catch {
-        // No readable board: the orchestrator share stays 0.
+        // No readable board: this run adds no orchestrator share.
       }
       const mine = readTelemetryOutcomes(outcomesPath(this.repoRoot)).rows.filter(row => row.mission_id === this.missionId)
       const fpy = summarizeFpy(mine)
@@ -559,10 +589,11 @@ export class SwarmEngine {
         record_kind: 'mission',
         mission_id: this.missionId,
         recorded_at: this.now().toISOString(),
+        run_seq: this.runBase.seq,
         terminal_status: status as 'DONE',
         failure_code: status === 'DONE' ? null : failureCode,
-        plan_check_rejections: this.planRefusals,
-        orch_tokens: orchTokens,
+        plan_check_rejections: this.runBase.rejections + this.planRefusals,
+        orch_tokens: this.runBase.orchTokens + orchTokens,
         first_pass_yield: fpy.attempts === 0 ? null : fpy.fpy,
         rework_tokens: Math.round(fpy.rework_tokens),
       })
@@ -622,6 +653,8 @@ export class SwarmEngine {
         boardStatus = undefined
       }
       this.releaseStaging()
+      // v0.1.16: a setup stop after the mission has a board (or a staging branch) is a terminal BLOCKED run; one refused before it starts (BOARD_EXISTS, BOARD_NOT_*) is not.
+      if (!NOT_STARTED_CODES.has(code) && (boardStatus !== undefined || code === 'STAGING_BRANCH_EXISTS')) await this.recordMissionOutcome('BLOCKED', failureCodeOf(reason))
       this.emitTerminalBlocked({ reason, code: failureCodeOf(reason), ...(boardStatus === undefined ? {} : { board_status: boardStatus }) })
       throw error
     }
@@ -1138,8 +1171,7 @@ export class SwarmEngine {
             try {
               out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
             } catch (error) {
-              this.planRefusals++
-              this.notePlanCheckIssues(error)
+              if (this.notePlanCheckIssues(error)) this.planRefusals++
               throw error
             }
             planned = true
@@ -1198,15 +1230,19 @@ export class SwarmEngine {
   }
 
   /** v0.1.16 Michelin: PLAN_CHECK_* issues a rejected plan_waves call named, per task, for telemetry. */
-  private notePlanCheckIssues(error: unknown): void {
-    if (!(error instanceof CswarmError)) return
+  private notePlanCheckIssues(error: unknown): boolean {
+    if (!(error instanceof CswarmError)) return false
     const issues = Array.isArray(error.details) ? error.details : []
+    let refused = false
     for (const issue of issues as { code?: unknown; task_id?: unknown }[]) {
-      if (typeof issue?.code !== 'string' || !issue.code.startsWith('PLAN_CHECK_') || typeof issue.task_id !== 'string') continue
+      if (typeof issue?.code !== 'string' || !issue.code.startsWith('PLAN_CHECK_')) continue
+      refused = true
+      if (typeof issue.task_id !== 'string') continue
       const codes = this.planCheckCodes.get(issue.task_id) ?? new Set<string>()
       codes.add(issue.code)
       this.planCheckCodes.set(issue.task_id, codes)
     }
+    return refused
   }
 
   /**

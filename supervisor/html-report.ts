@@ -6,7 +6,7 @@
 // own `updated_at`, so the same board renders the same bytes.
 import { join } from 'node:path'
 
-import type { AgentTokenLedgerEntry, BoardState, TaskPacket, TelemetryOutcome } from '../shared/schemas'
+import type { AgentTokenLedgerEntry, BoardState, MissionOutcome, TaskPacket, TelemetryOutcome } from '../shared/schemas'
 import { taskModeOf, transitiveDependents } from '../shared/schemas'
 import { computeRunTokenSummary, formatMutantsPhrase, formatPercent, formatTokensK } from '../shared/ui-state'
 import { readBoard, readTaskPackets } from './board-store'
@@ -63,9 +63,9 @@ export function assuranceTiers(ledger: ProofLedger | null): { exhaustive: TierCo
  * v0.1.16: the "First-pass yield" section from outcomes rows (FPY %, rework tokens and ratio, counts
  * by fault attribution, and the tasks that missed first pass). Empty when no row carries the fields.
  */
-export function renderFpySection(rows: readonly TelemetryOutcome[], maxTasks: number): string[] {
+export function renderFpySection(rows: readonly TelemetryOutcome[], maxTasks: number, missions: readonly MissionOutcome[] = []): string[] {
   const fpy = summarizeFpy(rows)
-  if (fpy.attempts === 0) return []
+  if (fpy.attempts === 0) return missions.length === 0 ? [] : ['<h2>First-pass yield</h2>', ...missionLines(missions)]
   const last = new Map<string, TelemetryOutcome>()
   for (const row of rows) if (typeof row.first_pass_yield === 'boolean') last.set(`${row.mission_id}\u0000${row.task_id}`, row)
   const missed = [...last.values()].filter(row => row.first_pass_yield !== true)
@@ -77,11 +77,32 @@ export function renderFpySection(rows: readonly TelemetryOutcome[], maxTasks: nu
     table(['Fault attribution', 'Tasks'], faultRows, 'No fault attribution was recorded.'),
     table(['Missed first pass', 'Fault', 'Rework', 'Rework ratio'], missRows, 'Every task passed first time.'),
     missed.length > maxTasks ? `<p class="muted">${esc(missed.length - maxTasks)} more not shown.</p>` : '',
+    ...missionLines(missions),
   ]
 }
 
+/** v0.1.16: the mission-level outcome rows (terminal status, failure code, plan-check rejections, orchestrator tokens). */
+function missionLines(missions: readonly MissionOutcome[]): string[] {
+  return missions.map(m =>
+    [
+      '<p>Mission outcome: <b>',
+      esc(m.terminal_status),
+      '</b>',
+      m.failure_code === null ? '' : ` (<code>${esc(m.failure_code, 64)}</code>)`,
+      ' · run ',
+      esc(m.run_seq),
+      ' · ',
+      esc(m.plan_check_rejections),
+      ' plan-check rejections · orchestrator ',
+      esc(formatTokensK(m.orch_tokens)),
+      m.first_pass_yield === null ? ' · no task ran' : ` · mission FPY ${esc(formatPercent(m.first_pass_yield * 100))}`,
+      '</p>',
+    ].join(''),
+  )
+}
+
 /** The report's HTML for a board (and, when given, its task packets, proof ledger and outcomes rows). Pure. */
-export function renderRunReport(board: BoardState, packets: readonly TaskPacket[], ledger: ProofLedger | null, limits: ReportLimits = FULL, outcomes: readonly TelemetryOutcome[] = []): string {
+export function renderRunReport(board: BoardState, packets: readonly TaskPacket[], ledger: ProofLedger | null, limits: ReportLimits = FULL, outcomes: readonly TelemetryOutcome[] = [], missions: readonly MissionOutcome[] = []): string {
   const m = board.mission
   const a = board.outcome_anchor
   const packetOf = new Map(packets.map(packet => [packet.task_id, packet]))
@@ -208,7 +229,7 @@ export function renderRunReport(board: BoardState, packets: readonly TaskPacket[
     table(['Wave', 'Gate', 'Status', 'Detail'], integrationRows, 'No post-merge integration gate ran.'),
     '<h2>Waivers &amp; Excused Code</h2>',
     table(['Scope', 'Gate', 'Waiver reason', 'Excused files'], waiverRows, 'No waiver: every gate ran.'),
-    ...renderFpySection(outcomes, limits.tasks),
+    ...renderFpySection(outcomes, limits.tasks, missions),
     '<h2>Whole-Run Token &amp; Cache Ledger</h2>',
     `<p>Total <b>${esc(formatTokensK(summary.grandTotal))}</b> over ${esc(summary.agents)} agent run(s) · in ${esc(formatTokensK(summary.freshInput))} · hit ${esc(formatTokensK(summary.cacheRead))} · write ${esc(formatTokensK(summary.cacheWrite))} · out ${esc(formatTokensK(summary.output))} · Warm % <b>${esc(formatPercent(summary.warmReuseRatio * 100))}</b> · Net % <b>${esc(formatPercent(summary.netCacheRatio * 100))}</b> · zero-token steps ${esc(summary.deterministicSteps)}</p>`,
     table(['Agent', 'Tier', 'Lifecycle', 'In', 'Hit', 'Write', 'Out', 'Total'], agentRows, 'No agent ran.'),
@@ -219,12 +240,12 @@ export function renderRunReport(board: BoardState, packets: readonly TaskPacket[
 }
 
 /** The report under REPORT_MAX_BYTES: full row caps, then tighter ones; the last resort cuts the page and closes it. */
-export function fitRunReport(board: BoardState, packets: readonly TaskPacket[], ledger: ProofLedger | null, outcomes: readonly TelemetryOutcome[] = []): string {
+export function fitRunReport(board: BoardState, packets: readonly TaskPacket[], ledger: ProofLedger | null, outcomes: readonly TelemetryOutcome[] = [], missions: readonly MissionOutcome[] = []): string {
   for (const limits of [FULL, TIGHT, { tasks: 8, decisions: 2, agents: 4 }]) {
-    const html = renderRunReport(board, packets, ledger, limits, outcomes)
+    const html = renderRunReport(board, packets, ledger, limits, outcomes, missions)
     if (Buffer.byteLength(html, 'utf8') < REPORT_MAX_BYTES) return html
   }
-  const html = renderRunReport(board, packets, ledger, { tasks: 0, decisions: 0, agents: 0 }, outcomes)
+  const html = renderRunReport(board, packets, ledger, { tasks: 0, decisions: 0, agents: 0 }, outcomes, missions)
   const tail = '\n<p class="muted">Report truncated at 45 KB.</p></body></html>\n'
   if (Buffer.byteLength(html, 'utf8') < REPORT_MAX_BYTES) return html
   const body = Buffer.from(html, 'utf8').subarray(0, REPORT_MAX_BYTES - 1024).toString('utf8').replace(/<[^>]*$/, '').replace(/&[a-z#0-9]*$/i, '')
@@ -242,12 +263,16 @@ export function writeRunReport(repoRoot: string): { path: string; bytes: number 
   }
   // This mission's outcomes rows (FPY fields); unreadable telemetry never blocks the report.
   let outcomes: TelemetryOutcome[] = []
+  let missions: MissionOutcome[] = []
   try {
-    outcomes = readTelemetryOutcomes(outcomesPath(repoRoot)).rows.filter(row => row.mission_id === board.mission.mission_id)
+    const read = readTelemetryOutcomes(outcomesPath(repoRoot))
+    outcomes = read.rows.filter(row => row.mission_id === board.mission.mission_id)
+    missions = read.missions.filter(row => row.mission_id === board.mission.mission_id)
   } catch {
     outcomes = []
+    missions = []
   }
-  const html = fitRunReport(board, packets, readProofLedgerFile(repoRoot, board.mission.mission_id, board.outcome_anchor.anchor_hash), outcomes)
+  const html = fitRunReport(board, packets, readProofLedgerFile(repoRoot, board.mission.mission_id, board.outcome_anchor.anchor_hash), outcomes, missions)
   const path = reportPath(repoRoot)
   writeFileAtomic(path, html, 0o600)
   return { path, bytes: Buffer.byteLength(html, 'utf8') }

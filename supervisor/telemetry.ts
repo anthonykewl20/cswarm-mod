@@ -1,5 +1,6 @@
-// Zero-token telemetry: one validated row per worker attempt in `<repo>/.swarm/telemetry/outcomes.jsonl`
-// (0600) and per-task artifacts under `<repo>/.swarm/telemetry/artifacts/<mission_id>/<task_id>/`
+// Zero-token telemetry: one validated row per worker attempt, plus (v0.1.16) one `record_kind: 'mission'`
+// row per mission run (terminal status, failure code, run_seq, plan-check rejections, orchestrator tokens,
+// FPY, rework), in `<repo>/.swarm/telemetry/outcomes.jsonl` (0600) and per-task artifacts under `<repo>/.swarm/telemetry/artifacts/<mission_id>/<task_id>/`
 // (0700 dirs, 0600 files). Never inside a skill directory, never a model call.
 //
 // Rows are appended under an exclusive lockfile with one write(2) per flush, so concurrent
@@ -548,8 +549,10 @@ export { telemetryRecordId }
 export type TelemetryReadResult = {
   /** Unique attempts, the last row of each record_id, in first-seen order. */
   rows: TelemetryOutcome[]
-  /** v0.1.16: mission-level terminal rows (`record_kind: 'mission'`), file order; never counted as malformed. */
+  /** v0.1.16: the latest run (highest run_seq) of each mission's terminal row, first-seen order; never counted as malformed. */
   missions: MissionOutcome[]
+  /** v0.1.16: every valid mission line (one per run), file order. */
+  mission_runs: MissionOutcome[]
   /** Non-empty lines read. */
   raw_lines: number
   malformed_lines: number
@@ -569,12 +572,12 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
   try {
     text = readFileSync(path, 'utf8')
   } catch (error) {
-    if (errnoOf(error) === 'ENOENT') return { rows: [], missions: [], raw_lines: 0, malformed_lines: 0, duplicates_dropped: 0, warnings: [], missing: true }
+    if (errnoOf(error) === 'ENOENT') return { rows: [], missions: [], mission_runs: [], raw_lines: 0, malformed_lines: 0, duplicates_dropped: 0, warnings: [], missing: true }
     throw new CswarmError('IO_ERROR', `cannot read ${path}: ${messageOf(error)}`)
   }
   const byId = new Map<string, TelemetryOutcome>()
   const warnings: string[] = []
-  const missions: MissionOutcome[] = []
+  const runs: MissionOutcome[] = []
   let raw = 0
   let malformed = 0
   let valid = 0
@@ -591,7 +594,7 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
     }
     if (isMissionOutcomeLine(parsed)) {
       const mission = validateMissionOutcome(parsed)
-      if (mission.ok) missions.push(mission.value)
+      if (mission.ok) runs.push(mission.value)
       else {
         malformed++
         warnings.push(`line ${index + 1}: mission row fails validation: ${mission.errors.slice(0, 3).join('; ')}`)
@@ -608,5 +611,10 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
     // Map.set keeps the first position and the last content of a re-flushed attempt.
     byId.set(check.value.record_id, check.value)
   })
-  return { rows: [...byId.values()], missions, raw_lines: raw, malformed_lines: malformed, duplicates_dropped: valid - byId.size, warnings, missing: false }
+  const latest = new Map<string, MissionOutcome>()
+  for (const run of runs) {
+    const kept = latest.get(run.mission_id)
+    if (kept === undefined || run.run_seq >= kept.run_seq) latest.set(run.mission_id, run)
+  }
+  return { rows: [...byId.values()], missions: [...latest.values()], mission_runs: runs, raw_lines: raw, malformed_lines: malformed, duplicates_dropped: valid - byId.size, warnings, missing: false }
 }

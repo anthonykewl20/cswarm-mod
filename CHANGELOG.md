@@ -4,6 +4,8 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
+- **Mission rows in `outcomes.jsonl`.** Each mission run that ends writes one `record_kind: "mission"` row (run_seq, terminal status, failure code, plan-check rejections, orchestrator tokens, first-pass yield, rework), including blocked plans and setup stops after the board exists. `analyze-telemetry` and the HTML report read them. Readers older than this release count the new rows as malformed (`analyze-telemetry --strict` throws `MALFORMED_TELEMETRY` on a file written by this version), so downgrade or merge a mixed-version harvest only after removing `"record_kind":"mission"` lines.
+
 ## [0.1.16] - 2026-12-11
 
 Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. Last, 100x verification: block and seam property models, a git-tracked `verify/ledger.tsv` with `/swarm-verify`, and strict assurance tiers in every wake-up. And the Michelin Kitchen orchestrator: a $0 plan scaffold, spec cards with a plan check, an in-loop agent lint, a post-wave seam check, first-pass-yield telemetry and a lint ratchet. `docs/assets/` is not in the npm package.
