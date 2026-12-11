@@ -56,6 +56,7 @@ import {
   resolveCommit,
   resolveRepoRoot,
   sha256Hex,
+  specCardSha256,
   isEntryPoint,
   writeFileAtomic,
 } from './support'
@@ -402,6 +403,10 @@ function verifyReceipt(
   if (receipt.verdict !== 'ADMIT') {
     return { issue: { code: 'RECEIPT_NOT_ADMITTED', message: `task ${id}: receipt verdict is ${JSON.stringify(receipt.verdict)}, not "ADMIT"; split the task and re-measure`, task_id: id } }
   }
+  // v0.1.16: a receipt signed before spec_card_sha256 existed cannot vouch for the card; refuse it rather than trust it.
+  if (typeof receipt.spec_card_sha256 !== 'string') {
+    return { issue: { code: 'INVALID_RECEIPT', message: `task ${id}: receipt ${task.receipt_hash} predates spec_card_sha256 (v0.1.16); re-measure`, task_id: id } }
+  }
   let expected: string | undefined
   try {
     expected = hmacSha256Hex(
@@ -413,6 +418,7 @@ function verifyReceipt(
         measured_initial: receipt.measured_initial as number,
         verdict: 'ADMIT',
         assumed_upstream_creations: Array.isArray(receipt.assumed_upstream_creations) ? (receipt.assumed_upstream_creations as string[]) : [],
+        spec_card_sha256: receipt.spec_card_sha256 as string,
       }),
     )
   } catch {
@@ -434,6 +440,9 @@ function verifyReceipt(
   }
   if (canonicalJson(receipt.manifest) !== canonicalJson(task.payload)) {
     return { issue: { code: 'MANIFEST_RECEIPT_MISMATCH', message: `task ${id}: tier/read_only_refs/edit_targets/contract/verify_cmd changed after measurement; re-measure`, task_id: id } }
+  }
+  if (receipt.spec_card_sha256 !== specCardSha256(task.raw.spec_card)) {
+    return { issue: { code: 'RECEIPT_SPEC_CARD_TAMPERED', message: `task ${id}: spec_card differs from the card the signed receipt measured (edited, added or removed after measurement); re-measure`, task_id: id } }
   }
   const verdict = validateBudgetReceipt(receipt, policy)
   if (!verdict.ok) {

@@ -597,8 +597,9 @@ describe('2 · SpecCard', () => {
       const repo = srcRepo()
       const options = await planInputs(repo, [{ measured: candidate('T1'), planned: candidate('T1', TWO) }])
       const issues = await planIssues(options)
-      expect(issues.map(issue => issue.code)).toContain('MANIFEST_RECEIPT_MISMATCH')
-      expect(issues.find(issue => issue.code === 'MANIFEST_RECEIPT_MISMATCH')?.message).toContain('spec_card changed after measurement')
+      // P0-2: the signed spec_card_sha256 catches this before the byte-length check (code was MANIFEST_RECEIPT_MISMATCH).
+      expect(issues.map(issue => issue.code)).toContain('RECEIPT_SPEC_CARD_TAMPERED')
+      expect(issues.find(issue => issue.code === 'RECEIPT_SPEC_CARD_TAMPERED')?.message).toContain('after measurement')
     })
   })
 

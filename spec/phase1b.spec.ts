@@ -928,6 +928,7 @@ describe('BudgetPolicy and BudgetReceipt', () => {
   it('checks receipt arithmetic against the policy', () => {
     const measurement = {
       receipt_version: 1,
+      spec_card_sha256: 'none',
       verdict: 'ADMIT',
       tier: 'haiku',
       model: 'claude-haiku-5-5',
