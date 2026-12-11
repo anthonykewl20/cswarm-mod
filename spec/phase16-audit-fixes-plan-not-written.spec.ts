@@ -60,6 +60,23 @@ describe('P2-15: transparent PLAN_NOT_WRITTEN', () => {
     expect(run.board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('FAILED')
   })
 
+  it('P2-15 r4 F2 (integration): the measureTask wrapper records the refusal AND rethrows it to the orchestrator', { timeout: SLOW }, async () => {
+    let seen: { resolved: unknown } | { rejected: unknown } | undefined
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      try {
+        seen = { resolved: await req.orchestrator?.measureTask({ task_id: 'T1' }) }
+      } catch (error) {
+        seen = { rejected: error }
+      }
+      return { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
+    expect(seen, 'a swallowed throw resolves undefined instead').toHaveProperty('rejected')
+    const thrown = (seen as { rejected: unknown }).rejected
+    expect(thrown).toBeInstanceOf(CswarmError)
+    expect(run.result.reason).toContain(`last refusal (turn 1 of 6, orch-w1): ${(thrown as CswarmError).code}: `)
+  })
+
   it('P2-15: with no refusal the text names the run and turns (ledger still FAILED, never DONE)', { timeout: SLOW }, async () => {
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'PLANNING' } }) }))
     // F8: the no-refusal text now names the run and its turns (it was a bare sentence with neither).
