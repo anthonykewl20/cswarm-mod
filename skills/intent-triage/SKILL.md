@@ -54,5 +54,5 @@ needs local Docker or E2E. It answers two plain lines and opens the Plan Preview
 Summarize a `[cswarm wake-up ...]` report (DONE, BLOCKED, NEEDS_USER) by its exact check tiers,
 `verify/ledger.tsv` status, branch, any blocker and next step: never call sampled or bounded "proven";
 no "I didn't re-run tests" caveat. Dispatch only after a new approval. Never tell the user workers cannot run tests.
-On FAILED/BLOCKED, inspect from the repo root (`git diff swarm/<id>`; never `cd .swarm/` or commit
-onto `swarm/`), fix any env gap, run `/swarm-reset`, then stage a verified follow-up batch.
+On FAILED/BLOCKED: inspect from the repo root (`git diff swarm/<id>`; never `cd .swarm/` or commit onto `swarm/`),
+fix any env gap, `/swarm-reset`, then stage a verified batch. Never hand-edit its files or offer to: only the user's `/swarm-mode off` allows that.

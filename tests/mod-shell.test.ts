@@ -1584,3 +1584,77 @@ describe('v0.1.17 native tool rows: `● Propose mission(id · N files · N chec
     expect(await (await $.ui.mount(row({ tool: 'mcp__other__propose_mission' }))).find({ text: /^Propose mission$/ })).toBeUndefined()
   })
 })
+
+describe('v0.1.16 audit P1-10: a FAILED / BLOCKED mission scope is closed to Main Chat edits', () => {
+  const reached = (on: On) => on('tool.call', () => ({ result: 'reached the engine' }))
+  const BLOCKED_SCOPE = 'Blocked mission file: run /swarm-reset, then re-dispatch; or /swarm-mode off to edit.'
+  const EDITS = ['Edit', 'Write', 'NotebookEdit', 'MultiEdit'] as const
+  /** A board on disk with `status`, scope ['src/report.ts', 'lib/'], and one packet edit target. */
+  const stoppedRepo = (on: On, board: { status: string } | null, packets = true) =>
+    on('fs.read', (_, e) => {
+      if (e.path === `${CWD}/.swarm/board.json` && board !== null) return { value: JSON.stringify({ status: board.status, mission: mission({ scope: ['src/report.ts', 'lib/'] }), tasks: {} }) }
+      if (e.path === `${CWD}/.swarm/task-packets.json` && packets) return { value: JSON.stringify({ schema_version: 1, packets: [{ task_id: 'T1', edit_targets: ['docs/csv.md'] }] }) }
+      return { deny: 'ENOENT' }
+    })
+  const edit = ($: Engine, tool: string, path: string) => $.tool.call({ tool, ...(tool === 'NotebookEdit' ? { notebook_path: path } : { file_path: path }) } as never)
+
+  test('P1-10: Edit, Write, NotebookEdit and MultiEdit on scope paths and packet edit targets are denied in auto and strict', async ($, on) => {
+    const board = { status: 'BLOCKED' }
+    stoppedRepo(on, board)
+    harness(on)
+    reached(on)
+    await start($)
+    for (const status of ['BLOCKED', 'FAILED']) {
+      board.status = status
+      for (const tool of EDITS) {
+        for (const path of [`${CWD}/src/report.ts`, 'src/report.ts', './lib/csv/x.ts', `${CWD}/lib`, `${CWD}/docs/csv.md`, `${CWD}/src/../lib/a.ts`]) {
+          expect((await edit($, tool, path)).deny, `${status} ${tool} ${path}`).toBe(BLOCKED_SCOPE)
+        }
+      }
+    }
+    await slash($, 'swarm-mode', 'strict')
+    for (const tool of EDITS) expect((await edit($, tool, `${CWD}/src/report.ts`)).deny, tool).toBe(BLOCKED_SCOPE)
+    expect(BLOCKED_SCOPE.length).toBeLessThanOrEqual(90)
+  })
+
+  test('P1-10: files outside the scope, mode off, DONE boards and archived (absent) boards stay editable', async ($, on) => {
+    const board = { status: 'FAILED' }
+    let present = true
+    on('fs.read', (_, e) => {
+      if (e.path === `${CWD}/.swarm/board.json` && present) return { value: JSON.stringify({ status: board.status, mission: mission({ scope: ['src/report.ts', 'lib/'] }), tasks: {} }) }
+      return { deny: 'ENOENT' }
+    })
+    harness(on)
+    reached(on)
+    await start($)
+    for (const path of [`${CWD}/src/report.test.ts`, `${CWD}/src/report.tsx`, `${CWD}/library/a.ts`, '/elsewhere/src/report.ts', `${CWD}/README.md`]) {
+      expect((await edit($, 'Edit', path)).result, path).toBe('reached the engine')
+    }
+    board.status = 'DONE'
+    expect((await edit($, 'Edit', `${CWD}/src/report.ts`)).result).toBe('reached the engine')
+    board.status = 'FAILED'
+    present = false
+    expect((await edit($, 'Write', `${CWD}/src/report.ts`)).result).toBe('reached the engine')
+    present = true
+    expect((await edit($, 'Write', `${CWD}/src/report.ts`)).deny).toBe(BLOCKED_SCOPE)
+    await slash($, 'swarm-mode', 'off')
+    for (const tool of EDITS) expect((await edit($, tool, `${CWD}/src/report.ts`)).result, tool).toBe('reached the engine')
+  })
+
+  test('P1-10: the per-turn hint tells Main Chat never to offer manual edits on the blocked files; the policy says the same', async ($, on) => {
+    stoppedRepo(on, { status: 'BLOCKED' })
+    const h = harness(on)
+    on('prompt.context', (_, e) => ({ blocks: e.blocks }))
+    await start($)
+    const policy = (await $.prompt.context({ blocks: [] })).blocks.find(block => block.name === 'cswarmRouting')?.text ?? ''
+    expect(policy).toMatch(/never (?:edit|offer)[^\n]*(?:failed or blocked|blocked)[^\n]*mission/i)
+    await say($, 'just fix src/report.ts by hand')
+    const hint = h.prompts[h.prompts.length - 1]?.context.join(' ') ?? ''
+    expect(hint).toContain(`mission ${MISSION_ID} is BLOCKED`)
+    expect(hint).toMatch(/never edit its files by hand or offer to/)
+    expect(hint).toContain('/swarm-reset')
+    await slash($, 'swarm-mode', 'off')
+    await say($, 'ok edit it')
+    expect(h.prompts[h.prompts.length - 1]?.context.join(' ') ?? '').toContain('cswarm (off)')
+  })
+})

@@ -57,7 +57,7 @@ function compiles(source: string): boolean {
   }
 }
 
-type Lesson = { rule: string; trigger: string; occurrences: number; extensions: string[] }
+type Lesson = { rule: string; trigger: string; occurrences: number; extensions: string[]; missionId: string }
 
 /** Every JSON line of `.swarm/lessons.jsonl` with a string `rule` (or `text`); the rest is counted as skipped. */
 function readLessonTexts(repoRoot: string): { lessons: Lesson[]; skipped: number } {
@@ -86,7 +86,8 @@ function readLessonTexts(repoRoot: string): { lessons: Lesson[]; skipped: number
     }
     const occurrences = Number.isSafeInteger(record.occurrences) && (record.occurrences as number) >= 1 ? (record.occurrences as number) : 1
     const extensions = Array.isArray(record.file_extensions) ? record.file_extensions.filter((ext): ext is string => typeof ext === 'string') : []
-    lessons.push({ rule: oneLine(rule).slice(0, 400), trigger: typeof record.trigger_code === 'string' ? record.trigger_code : '', occurrences, extensions })
+    const missionId = typeof record.last_mission_id === 'string' ? record.last_mission_id : ''
+    lessons.push({ rule: oneLine(rule).slice(0, 400), trigger: typeof record.trigger_code === 'string' ? record.trigger_code : '', occurrences, extensions, missionId })
   }
   return { lessons, skipped }
 }
@@ -107,7 +108,23 @@ const FORBIDDEN_CALL = new RegExp(`(?:(?:forbidden|banned|disallowed)\\s+calls?\
 const CALL_PATH = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*/
 const STUB_MARKERS: Readonly<Record<string, string>> = { TODO: '\\bTODO\\b', FIXME: '\\bFIXME\\b', XXX: '\\bXXX\\b', 'not-implemented': '[Nn]ot[- ][Ii]mplemented' }
 
-type Candidate = { rule: LintRuleProposal; min: number; support: number; check?: { matches: string; misses: string } }
+/**
+ * A candidate rule. `hits` holds one key per distinct sighting, `mission\0task\0rule` (v0.1.16
+ * audit), so a task counts once however many lessons, extensions or attempts point at it.
+ * `corroborate`: whether MODEL_DRIFT / PLAN_OMISSION tasks on the lesson's extensions count as
+ * sightings (pattern rules); a literal is concrete, so only its own sightings count.
+ */
+type Candidate = { rule: LintRuleProposal; min: number; corroborate: boolean; hits: Set<string>; check?: { matches: string; misses: string } }
+
+/** v0.1.16 audit: every tautological-test variant is one rule (assert or expect on identical operands). */
+const TAUTOLOGY_RULE: LintRuleProposal = {
+  id: 'no-tautological-test',
+  // `expect(a).toX(a)` or `xEqual(a, a)`; terse so the snippet stays within 80 columns.
+  forbid_regex: '(expect|qual)\\(([\\w$.]+)(\\)\\.to\\w*\\(|, ?)\\2[,)]',
+  message: 'Tautology: compute the expected value independently.',
+}
+/** Ids an earlier mine-lints proposed for the same fault: a config holding one already has the rule. */
+const TAUTOLOGY_LEGACY_IDS = ['no-tautological-expect', 'no-tautological-assert']
 
 function literalRule(wrong: string, right: string): Candidate | undefined {
   if (wrong === right || wrong.trim() !== wrong || right.trim() !== right) return undefined
@@ -116,7 +133,8 @@ function literalRule(wrong: string, right: string): Candidate | undefined {
   return {
     rule: { id: `literal-${base}`, forbid_regex: forbid, message: `Spec literal is '${right}', not '${wrong}'.` },
     min: LITERAL_MIN_SUPPORT,
-    support: 0,
+    corroborate: false,
+    hits: new Set(),
     check: { matches: wrong, misses: right },
   }
 }
@@ -131,19 +149,16 @@ function candidatesOf(lesson: Lesson): Candidate[] {
     break
   }
   if (/tautolog/i.test(lesson.rule)) {
-    out.push(
-      { rule: { id: 'no-tautological-expect', forbid_regex: 'expect\\(([\\w$.]+)\\)\\.to(?:Be|Equal)\\(\\1\\)', message: 'Tautology: compute the expected value independently.' }, min: PATTERN_MIN_SUPPORT, support: 0 },
-      { rule: { id: 'no-tautological-assert', forbid_regex: 'assert\\.\\w*[eE]qual\\(([\\w$.]+), ?\\1[,)]', message: 'Tautology: compute the expected value independently.' }, min: PATTERN_MIN_SUPPORT, support: 0 },
-    )
+    out.push({ rule: TAUTOLOGY_RULE, min: PATTERN_MIN_SUPPORT, corroborate: true, hits: new Set(), check: { matches: 'expect(x).toBe(x)', misses: 'expect(x).toBe(1)' } })
   }
   for (const match of lesson.rule.matchAll(FORBIDDEN_CALL)) {
     const path = CALL_PATH.exec((match[1] as string).trim())?.[0]
     if (path === undefined) continue
-    out.push({ rule: { id: `no-call-${slug(path)}`, forbid_regex: `(?<![\\w$.])${escapeRegExp(path)}\\s*\\(`, message: `Forbidden call: ${path}().` }, min: PATTERN_MIN_SUPPORT, support: 0, check: { matches: `${path}(x)`, misses: `${path}Safe(x)` } })
+    out.push({ rule: { id: `no-call-${slug(path)}`, forbid_regex: `(?<![\\w$.])${escapeRegExp(path)}\\s*\\(`, message: `Forbidden call: ${path}().` }, min: PATTERN_MIN_SUPPORT, corroborate: true, hits: new Set(), check: { matches: `${path}(x)`, misses: `${path}Safe(x)` } })
   }
   if (lesson.trigger === 'UNFINISHED_STUB_MARKER') {
     const marker = Object.keys(STUB_MARKERS).find(key => lesson.rule.includes(` ${key} `)) ?? 'TODO'
-    out.push({ rule: { id: `no-${slug(marker)}-stub`, forbid_regex: STUB_MARKERS[marker] as string, message: `Finish the code: no ${marker} stubs in delivered files.` }, min: PATTERN_MIN_SUPPORT, support: 0 })
+    out.push({ rule: { id: `no-${slug(marker)}-stub`, forbid_regex: STUB_MARKERS[marker] as string, message: `Finish the code: no ${marker} stubs in delivered files.` }, min: PATTERN_MIN_SUPPORT, corroborate: true, hits: new Set() })
   }
   return out
 }
@@ -187,14 +202,14 @@ function existingRules(repoRoot: string): { ids: Set<string>; regexes: Set<strin
   }
 }
 
-/** Tasks whose final row blames MODEL_DRIFT or PLAN_OMISSION, keyed by file extension. */
-function faultTasksByExtension(rows: readonly TelemetryOutcome[]): Map<string, number> {
+/** The `mission\0task` keys of tasks whose final row blames MODEL_DRIFT or PLAN_OMISSION, by file extension. */
+function faultTasksByExtension(rows: readonly TelemetryOutcome[]): Map<string, Set<string>> {
   const last = new Map<string, TelemetryOutcome>()
   for (const row of rows) if (row.fault_attribution !== undefined) last.set(`${row.mission_id}\u0000${row.task_id}`, row)
-  const out = new Map<string, number>()
-  for (const row of last.values()) {
+  const out = new Map<string, Set<string>>()
+  for (const [task, row] of last) {
     if (row.fault_attribution !== 'MODEL_DRIFT' && row.fault_attribution !== 'PLAN_OMISSION') continue
-    for (const ext of row.file_extensions ?? []) out.set(ext, (out.get(ext) ?? 0) + 1)
+    for (const ext of row.file_extensions ?? []) out.set(ext, (out.get(ext) ?? new Set()).add(task))
   }
   return out
 }
@@ -216,8 +231,10 @@ function variants(candidate: Candidate): LintRuleProposal[] {
 /**
  * Proposed `verify/agent-lint.json` rules for the repo's recurring faults, plus human-readable lines
  * (each <= 80 columns) ending in a ready-to-paste JSON snippet. Reads only; writes nothing.
- * A lesson's support is its occurrences plus the MODEL_DRIFT / PLAN_OMISSION tasks that share one
- * of its file extensions; a proposal already in agent-lint.json (same id or regex) is dropped.
+ * A rule's support ("seen Nx") counts distinct (mission, task, rule) hits (v0.1.16 audit): each
+ * lesson sighting, plus, for a pattern rule, each MODEL_DRIFT / PLAN_OMISSION task sharing one of
+ * its lessons' file extensions, once however many lessons or attempts name it. A literal counts its
+ * own sightings only. A proposal already in agent-lint.json (same id or regex) is dropped.
  */
 export function mineLintProposals(repoRoot: string): MineLintsResult {
   const outcomes = readTelemetryOutcomes(outcomesPath(repoRoot))
@@ -225,24 +242,27 @@ export function mineLintProposals(repoRoot: string): MineLintsResult {
   const faultExts = faultTasksByExtension(outcomes.rows)
   const existing = existingRules(repoRoot)
   const byId = new Map<string, Candidate>()
-  for (const lesson of lessons) {
-    const corroborating = Math.max(0, ...lesson.extensions.map(ext => faultExts.get(ext) ?? 0))
-    for (const candidate of candidatesOf(lesson)) {
-      const seen = byId.get(candidate.rule.id)
-      const support = lesson.occurrences + corroborating
-      if (seen === undefined) byId.set(candidate.rule.id, { ...candidate, support })
-      else seen.support += support
+  lessons.forEach((lesson, index) => {
+    for (const made of candidatesOf(lesson)) {
+      const key = made.rule.id
+      const candidate = byId.get(key) ?? made
+      byId.set(key, candidate)
+      // A lesson line carries no task ids: each of its occurrences is one sighting of its own.
+      for (let n = 0; n < Math.min(lesson.occurrences, 10_000); n++) candidate.hits.add(`${lesson.missionId}\u0000lesson-${index}-${n}\u0000${key}`)
+      if (!candidate.corroborate) continue
+      for (const ext of lesson.extensions) for (const task of faultExts.get(ext) ?? []) candidate.hits.add(`${task}\u0000${key}`)
     }
-  }
+  })
   const proposals: LintRuleProposal[] = []
   const notes: string[] = []
   const supportOf = new Map<string, number>()
   let duplicates = 0
-  for (const candidate of [...byId.values()].sort((a, b) => b.support - a.support || (a.rule.id < b.rule.id ? -1 : 1))) {
-    if (candidate.support < candidate.min || !sound(candidate)) continue
+  for (const candidate of [...byId.values()].sort((a, b) => b.hits.size - a.hits.size || (a.rule.id < b.rule.id ? -1 : 1))) {
+    if (candidate.hits.size < candidate.min || !sound(candidate)) continue
     const rule = candidate.rule
     const key = rule.forbid_regex ?? `${rule.require_regex_when?.when}\u0000${rule.require_regex_when?.require}`
-    if (existing.ids.has(rule.id) || existing.regexes.has(key)) {
+    const aliases = rule.id === TAUTOLOGY_RULE.id ? TAUTOLOGY_LEGACY_IDS : []
+    if (existing.ids.has(rule.id) || existing.regexes.has(key) || aliases.some(id => existing.ids.has(id))) {
       duplicates++
       continue
     }
@@ -252,7 +272,7 @@ export function mineLintProposals(repoRoot: string): MineLintsResult {
       continue
     }
     proposals.push(fitted)
-    supportOf.set(fitted.id, candidate.support)
+    supportOf.set(fitted.id, candidate.hits.size)
   }
   const fpy = summarizeFpy(outcomes.rows)
   const lines = [clip(`mine-lints: ${proposals.length} proposal(s) from ${lessons.length} lesson(s), ${outcomes.rows.length} outcome row(s)`)]

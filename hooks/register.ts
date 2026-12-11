@@ -94,6 +94,33 @@ export const GH_LOCKDOWN_MESSAGE = 'Strict mode: use gh_read for GitHub queries,
 export const WORKER_TOOL_MESSAGE = 'Swarm worker tools run only inside the swarm.'
 /** v0.1.16: Main Chat may not work inside `.swarm/` or commit onto `swarm/` after a failed run. */
 export const SWARM_DIR_MESSAGE = 'Failed swarm: inspect from repo root (git diff swarm/<id>) or run /swarm-reset.'
+/** v0.1.16 audit: Main Chat may not hand-edit a FAILED / BLOCKED mission's files (auto and strict). */
+export const BLOCKED_SCOPE_MESSAGE = 'Blocked mission file: run /swarm-reset, then re-dispatch; or /swarm-mode off to edit.'
+
+/** `path` as a canonical repo path under `cwd` (`.`/`..` resolved), or null when it lies outside. */
+export function repoPathOf(cwd: string, path: string): string | null {
+  const root = cwd.replace(/\/+$/, '')
+  const rel = path.startsWith('/') ? (path === root ? '' : path.startsWith(`${root}/`) ? path.slice(root.length + 1) : null) : path
+  if (rel === null) return null
+  const parts: string[] = []
+  for (const part of rel.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') {
+      if (parts.length === 0) return null
+      parts.pop()
+    } else parts.push(part)
+  }
+  return parts.join('/')
+}
+
+/** True when `file` (a repo path) is a scope entry or lies under one; an entry of `.` covers the repo. */
+export function inMissionScope(file: string, scope: readonly string[]): boolean {
+  return scope.some(entry => {
+    const clean = repoPathOf('/', entry)
+    if (clean === null) return false
+    return clean === '' || file === clean || file.startsWith(`${clean}/`)
+  })
+}
 
 /**
  * True for a Main Chat shell command that enters `.swarm/` or commits onto a swarm branch or
@@ -181,6 +208,44 @@ async function hasStoppedBoard($: Dollar): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/** A FAILED / BLOCKED board /swarm-reset has not archived: its mission, status and the files it owns. */
+type BlockedMission = { cwd: string; missionId: string; status: string; scope: string[] }
+
+/**
+ * v0.1.16 audit: the unarchived FAILED / BLOCKED mission on disk, if any. Its scope is
+ * mission.scope plus every task-packet edit target; a board that cannot be read is no mission.
+ */
+async function blockedMissionOf($: Dollar): Promise<BlockedMission | null> {
+  let cwd: string
+  let board: { status?: unknown; mission?: { mission_id?: unknown; scope?: unknown } }
+  try {
+    cwd = await cwdOf($)
+    board = JSON.parse(await $.fs.read(`${cwd}/.swarm/board.json`)) as typeof board
+  } catch {
+    return null
+  }
+  if (board.status !== 'FAILED' && board.status !== 'BLOCKED') return null
+  const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
+  const scope = strings(board.mission?.scope)
+  try {
+    const packets = (JSON.parse(await $.fs.read(`${cwd}/.swarm/task-packets.json`)) as { packets?: unknown }).packets
+    if (Array.isArray(packets)) for (const packet of packets) scope.push(...strings((packet as { edit_targets?: unknown } | null)?.edit_targets))
+  } catch {
+    // No packets (the run stopped before planning): the mission scope alone.
+  }
+  return { cwd, missionId: String(board.mission?.mission_id ?? ''), status: board.status, scope }
+}
+
+/** True when a host edit tool targets a file of the unarchived FAILED / BLOCKED mission. */
+async function editsBlockedScope($: Dollar, input: Record<string, unknown>): Promise<boolean> {
+  const target = input.file_path ?? input.notebook_path
+  if (typeof target !== 'string' || target === '') return false
+  const blocked = await blockedMissionOf($)
+  if (blocked === null) return false
+  const file = repoPathOf(blocked.cwd, target)
+  return file !== null && inMissionScope(file, blocked.scope)
 }
 
 /**
@@ -831,7 +896,10 @@ export const register: Register = on => {
     const input = e as unknown as Record<string, unknown>
     const mode = (await read($, governance)).mode
     if (tool.startsWith(WORKER_TOOL_PREFIX)) return { deny: WORKER_TOOL_MESSAGE }
+    // v0.1.16 audit: a FAILED / BLOCKED mission's files take a verified re-dispatch, never a hand edit.
+    const blockedEdit = mode !== 'off' && HOST_EDIT_TOOLS.has(tool) && (await editsBlockedScope($, input))
     if (e.agentId !== undefined) {
+      if (blockedEdit) return { deny: BLOCKED_SCOPE_MESSAGE }
       if (mode === 'strict') return { deny: LOCKDOWN_MESSAGE }
       if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
       return next(e)
@@ -848,6 +916,7 @@ export const register: Register = on => {
           deny: `/${name} is the user's to run; Claude may not run it.`,
         }
     }
+    if (blockedEdit) return { deny: BLOCKED_SCOPE_MESSAGE }
     if (mode === 'strict' && !MAIN_CHAT_TOOLS.has(tool)) return { deny: lockdownReason(tool, input) }
     if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
     if (tool === 'Bash' && isSwarmBypassCommand(String(input.command ?? '')) && (await hasStoppedBoard($))) return { deny: SWARM_DIR_MESSAGE }
@@ -1223,9 +1292,11 @@ export const register: Register = on => {
     const before = await read($, ui)
     const verdict = before.pendingApproval?.status === 'PENDING_APPROVAL' ? classifyApprovalReply(e.text) : 'INVALIDATE_ON_EDIT'
     const state = await dispatch($, { type: 'USER_MESSAGE', verdict, turn })
+    const mode = (await read($, governance)).mode
+    const blocked = mode === 'off' ? null : await blockedMissionOf($).catch(() => null)
     return next({
       ...e,
-      context: [...(e.context ?? []), formatRoutingHint(state, (await read($, governance)).mode)],
+      context: [...(e.context ?? []), formatRoutingHint(state, mode, blocked ?? undefined)],
     })
   }).catch(($, e, next) => next(e))
 

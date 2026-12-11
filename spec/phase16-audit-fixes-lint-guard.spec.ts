@@ -1,0 +1,282 @@
+// v0.1.16 audit fixes (lint guard): agent-lint fails closed on a bad verify/agent-lint.json (P1-6),
+// never lints its own config or .swarm/** (P2-14), and mine-lints counts distinct tasks with one
+// unified tautology proposal (P2-13). The Main Chat blocked-scope guard (P1-10) is in tests/mod-shell.test.ts.
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { canonicalJson } from '../shared/canonical'
+import { telemetryArtifactDir, telemetryRecordId } from '../shared/schemas'
+import type { SpecCard, TaskPacket, TelemetryOutcome } from '../shared/schemas'
+import { AGENT_LINT_FILE, loadAgentLintRules, runAgentLint } from '../supervisor/agent-lint'
+import type { AgentLintRule, ChangedFile } from '../supervisor/agent-lint'
+import { mineLintProposals } from '../supervisor/mine-lints'
+import { buildSonnetCoderPrompt, loadInjectedFiles } from '../supervisor/prompts'
+import { loadPolicy } from '../supervisor/support'
+import { outcomesPath } from '../supervisor/telemetry'
+import { SdkAgentTransport } from '../supervisor/transport'
+import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
+import { CLI, MISSION_ID, anchorOf, cand, missionOf, repoWith } from './engine-fixtures'
+import { cleanupTemp, forbidNetwork, runCli, stripClock, tempDir, tempRepo } from './helpers'
+import type { TempRepo } from './helpers'
+
+beforeAll(forbidNetwork)
+afterAll(cleanupTemp)
+
+const codesOf = (issues: readonly { code: string }[]) => issues.map(issue => issue.code)
+const added = (path: string, after: string, before = ''): ChangedFile => ({ path, before, after })
+
+function writeTree(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), content)
+  }
+}
+
+// =============================================================================================
+// P1-6 · agent-lint fails closed on a malformed verify/agent-lint.json
+
+const BAD_CONFIGS: Record<string, string> = {
+  'invalid JSON': '{ "rules": [',
+  'schema error': JSON.stringify({ rules: [{ id: 'x', message: 'm', forbid_regex: 'debugger', eval: true }] }),
+  'not a rules object': JSON.stringify(['debugger']),
+  'regex compile failure': JSON.stringify({ rules: [{ id: 'x', message: 'm', forbid_regex: '(((' }] }),
+  'catastrophic regex': JSON.stringify({ rules: [{ id: 'x', message: 'm', forbid_regex: '(a+)+$' }] }),
+}
+
+describe('P1-6 · a bad verify/agent-lint.json is a blocking LINT_CONFIG_INVALID finding', () => {
+  for (const [label, body] of Object.entries(BAD_CONFIGS)) {
+    it(`P1-6a: ${label} blocks the lint (never a throw, never "clean")`, () => {
+      const root = tempDir()
+      writeTree(root, { [AGENT_LINT_FILE]: body })
+      const findings = runAgentLint({ repoRoot: root, cwd: root, specLiterals: [], changedFiles: [added('src/a.js', 'export const a = 1\n')] })
+      expect(codesOf(findings)).toContain('LINT_CONFIG_INVALID')
+      const config = findings.find(finding => finding.code === 'LINT_CONFIG_INVALID')
+      expect(config?.file).toBe(AGENT_LINT_FILE)
+      expect(config?.message).toMatch(/fix verify\/agent-lint\.json/)
+    })
+  }
+
+  it('P1-6a: an unreadable rules file (a directory) fails closed; an absent one stays clean', () => {
+    const root = tempDir()
+    mkdirSync(join(root, AGENT_LINT_FILE), { recursive: true })
+    expect(loadAgentLintRules(root).errors).toHaveLength(1)
+    expect(codesOf(runAgentLint({ repoRoot: root, cwd: root, specLiterals: [], changedFiles: [added('src/a.js', 'x\n')] }))).toEqual(['LINT_CONFIG_INVALID'])
+    const empty = tempDir()
+    expect(runAgentLint({ repoRoot: empty, cwd: empty, specLiterals: [], changedFiles: [added('src/a.js', 'x\n')] })).toEqual([])
+  })
+
+  it('P1-6a: explicit rules plus ruleErrors report the load errors as LINT_CONFIG_INVALID', () => {
+    const findings = runAgentLint({ cwd: '/nonexistent', specLiterals: [], rules: [], ruleErrors: ['rules[0].forbid_regex: invalid regex: x'], changedFiles: [added('src/a.js', 'x\n')] })
+    expect(findings).toEqual([{ code: 'LINT_CONFIG_INVALID', file: AGENT_LINT_FILE, message: 'rules[0].forbid_regex: invalid regex: x; fix verify/agent-lint.json (it fails closed)' }])
+  })
+
+  it('P1-6b: `supervisor-cli lint` with only a malformed committed rule exits 1 (was "clean ... 0 rule(s)", exit 0)', async () => {
+    const repo = tempRepo()
+    repo.write(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-console', message: 'no console.log', forbid_regex: '(((' }] }))
+    repo.write('src/a.js', 'export const a = 1\n')
+    repo.commit('rules')
+    repo.write('src/a.js', 'export const a = 1\nconsole.log(a)\n')
+    const human = await runCli(CLI, ['lint', '--repo', repo.root], repo.root)
+    expect(human.code).toBe(1)
+    expect(human.stdout).toMatch(/^LINT_CONFIG_INVALID verify\/agent-lint\.json rules\[0\]\.forbid_regex: invalid regex/m)
+    expect(human.stdout).not.toContain('clean')
+    const json = await runCli(CLI, ['lint', '--repo', repo.root, '--json'], repo.root)
+    expect(json.code).toBe(1)
+    expect(json.json.ok).toBe(false)
+    expect(codesOf(json.json.findings as { code: string }[])).toEqual(['LINT_CONFIG_INVALID'])
+  })
+
+  it('P1-6c: in-loop run_verify fails on a malformed rules file even when verify_cmd exits 0', async () => {
+    const repo = repoWith({ 'src/fee.ts': 'export const headers: Record<string, number> = {}\n', 'spec/fee.spec.ts': "import { test } from 'vitest'\n", [AGENT_LINT_FILE]: '{ "rules": [' })
+    const answers: string[] = []
+    const result = await runWorker(repo, feePacket(), async call => {
+      await call('write_target', { path: 'src/fee.ts', content: "export const headers: Record<string, number> = { 'X-Escrow-Fee-Cents': 1 }\n" })
+      answers.push(await call('run_verify', {}))
+    })
+    expect(result.verifyRuns?.[0]).toMatchObject({ exitCode: 0, passed: false, lintCodes: ['LINT_CONFIG_INVALID'] })
+    expect(answers[0]).toContain('LINT_CONFIG_INVALID verify/agent-lint.json')
+  })
+})
+
+// =============================================================================================
+// P2-14 · agent-lint never lints its own config or .swarm/**
+
+const TODO_RULES: AgentLintRule[] = [{ id: 'no-todo', message: 'finish the TODO', forbid_regex: 'TODO' }]
+
+describe('P2-14 · no self-lint', () => {
+  it('P2-14a: rules never fire on verify/agent-lint.json or .swarm/** (they still fire on code)', () => {
+    const findings = runAgentLint({
+      cwd: '/nonexistent',
+      specLiterals: [],
+      rules: TODO_RULES,
+      changedFiles: [
+        added(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-todo', message: 'finish the TODO', forbid_regex: 'TODO' }] })),
+        added('.swarm/plan/orch-w1-tasks.json', '{"note": "TODO"}\n'),
+        added('.swarm/lessons.jsonl', '{"rule": "TODO"}\n'),
+        added('src/a.js', '// TODO\n'),
+      ],
+    })
+    expect(findings).toEqual([{ code: 'LINT_RULE_NO_TODO', file: 'src/a.js', line: 1, message: 'finish the TODO' }])
+  })
+
+  it('P2-14b: `supervisor-cli lint` after adding a TODO rule is clean (was LINT_RULE_* on agent-lint.json)', async () => {
+    const repo = tempRepo()
+    repo.write('src/a.js', 'export const a = 1\n')
+    repo.commit('code')
+    repo.write(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-todo', message: 'no TODO stubs', forbid_regex: 'TODO' }] }))
+    const run = await runCli(CLI, ['lint', '--repo', repo.root], repo.root)
+    expect(run.stdout).toMatch(/^agent-lint: clean/)
+    expect(run.code).toBe(0)
+  })
+})
+
+// =============================================================================================
+// P2-13 · mine-lints: distinct-task support, one unified tautology proposal
+
+const { policy, policyHash } = loadPolicy()
+
+function outcome(task: string, fault: TelemetryOutcome['fault_attribution'], extra: Partial<TelemetryOutcome> = {}, mission = 'mine-probe', attempt = 0): TelemetryOutcome {
+  return {
+    record_id: telemetryRecordId(mission, 1, task, attempt),
+    mission_id: mission,
+    wave: 1,
+    task_id: task,
+    attempt,
+    role: 'worker',
+    ts: '2026-12-11T10:00:00.000Z',
+    skill_version: policy.skill_version,
+    policy_hash: policyHash,
+    git_head: 'a'.repeat(40),
+    tier: 'sonnet',
+    model: 'claude-sonnet-5-5',
+    prediction: { measured_initial: 30_000, dynamic_reserve: policy.sonnet.dynamicReserve, max_initial_allowed: policy.sonnet.maxInitial, splits_before_admit: 0, verdict: 'ADMIT', measurement_mode: 'exact_count_tokens' },
+    actual: {
+      peak_context: 60_000,
+      turns: 2,
+      max_turns: policy.sonnet.maxTurns,
+      soft_cap_hit: false,
+      hard_cap_hit: false,
+      truncations: 0,
+      blocked_reads: 0,
+      status: 'DONE',
+      verify_exit: 0,
+      duration_ms: 1_000,
+      fresh_input_tokens: 1_000,
+      cache_read_input_tokens: 30_000,
+      cache_creation_input_tokens: 9_000,
+      output_tokens: 2_000,
+      total_billed_tokens: 42_000,
+      accounting_source: 'RECONCILED_MODEL_USAGE',
+    },
+    review: { opus_verdict: 'PASS', fix_cycles: 0, failure_category: 'NONE' },
+    escalated_for_missing_spec: false,
+    user_aborted_after_dispatch: false,
+    artifact_dir: telemetryArtifactDir(mission, task),
+    first_pass_yield: fault === 'NONE',
+    rework_tokens: fault === 'NONE' ? 0 : 4_000,
+    rework_ratio: fault === 'NONE' ? 0 : 0.7,
+    fault_attribution: fault,
+    file_extensions: ['.js'],
+    ...extra,
+  }
+}
+
+function minedRepo(lessons: readonly unknown[], rows: readonly TelemetryOutcome[]): TempRepo {
+  const repo = tempRepo()
+  const jsonl = (path: string, items: readonly unknown[]) => {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, items.map(item => canonicalJson(item)).join('\n') + '\n')
+  }
+  jsonl(join(repo.root, '.swarm', 'lessons.jsonl'), lessons)
+  if (rows.length > 0) jsonl(outcomesPath(repo.root), rows)
+  return repo
+}
+
+// The audit's mine-lints fixture: 1 literal sighting, 1 tautology sighting, 3 fault tasks on .js.
+const AUDIT_LESSONS = [
+  { rule: "found 'X-Fee-Cents'; the spec says 'X-Escrow-Fee-Cents'", trigger_code: 'DROPPED_LITERAL', occurrences: 1, file_extensions: ['.js'] },
+  { rule: 'Tests were tautological: expect(x).toBe(x) proves nothing', occurrences: 1, file_extensions: ['.js'] },
+  { rule: "Never call 'eval' anywhere", occurrences: 2 },
+]
+const AUDIT_ROWS = [outcome('T1', 'MODEL_DRIFT'), outcome('T2', 'MODEL_DRIFT'), outcome('T3', 'PLAN_OMISSION'), outcome('T4', 'NONE')]
+const seenOf = (lines: readonly string[], id: string) => /\(seen (\d+)x\)/.exec(lines.find(line => line.startsWith(`  ${id} `)) ?? '')?.[1]
+
+describe('P2-13 · mine-lints support counts distinct tasks', () => {
+  it('P2-13a: a 1-sighting literal shows "seen 1x", not one per unrelated drift task (was "seen 4x")', () => {
+    const { lines } = mineLintProposals(minedRepo(AUDIT_LESSONS, AUDIT_ROWS).root)
+    expect(seenOf(lines, 'literal-x-fee-cents')).toBe('1')
+    expect(seenOf(lines, 'no-call-eval')).toBe('2')
+  })
+
+  it('P2-13b: every tautological-test variant yields one unified proposal; a task counts once across lessons and attempts', () => {
+    const lessons = [AUDIT_LESSONS[1], { rule: 'Standards (tautology) on .js edits: compute expected values independently of the code under test.', trigger_code: 'STD', occurrences: 1, file_extensions: ['.js', '.ts'] }]
+    const rows = [outcome('T1', 'MODEL_DRIFT'), outcome('T1', 'MODEL_DRIFT', { file_extensions: ['.js', '.ts'] }, 'mine-probe', 1), outcome('T2', 'MODEL_DRIFT', { file_extensions: ['.ts'] })]
+    const { proposals, lines } = mineLintProposals(minedRepo(lessons, rows).root)
+    expect(proposals.map(item => item.id).filter(id => id.includes('tautolog'))).toEqual(['no-tautological-test'])
+    // 2 lesson sightings + 2 distinct fault tasks (T1's retry is the same task).
+    expect(seenOf(lines, 'no-tautological-test')).toBe('4')
+    const re = new RegExp(proposals.find(item => item.id === 'no-tautological-test')?.forbid_regex ?? '(?!)')
+    for (const hit of ['expect(total.cents).toBe(total.cents)', 'expect(x).toEqual(x)', 'assert.strictEqual(fee, fee)', 'assert.equal(v,v)']) expect(re.test(hit), hit).toBe(true)
+    for (const miss of ['expect(total.cents).toBe(500)', 'assert.equal(fee, 5)']) expect(re.test(miss), miss).toBe(false)
+  })
+
+  it('P2-13b: the unified rule loads clean in agent-lint, and a legacy split rule already in the config dedupes it', () => {
+    const repo = minedRepo([AUDIT_LESSONS[1]], AUDIT_ROWS)
+    const rule = mineLintProposals(repo.root).proposals.find(item => item.id === 'no-tautological-test')
+    const adopted = tempDir()
+    writeTree(adopted, { [AGENT_LINT_FILE]: JSON.stringify({ rules: [rule] }) })
+    expect(loadAgentLintRules(adopted).errors).toEqual([])
+    repo.write(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-tautological-assert', forbid_regex: 'assert', message: 'm' }] }))
+    const again = mineLintProposals(repo.root)
+    expect(again.proposals.map(item => item.id)).not.toContain('no-tautological-test')
+    expect(again.lines).toContain('1 already in verify/agent-lint.json')
+  })
+})
+
+// =============================================================================================
+// The in-loop worker harness (a fake SDK driving the real SdkAgentTransport tools)
+
+type FakeTool = { name: string; handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[] }> }
+type Call = (name: string, args: Record<string, unknown>) => Promise<string>
+
+const FEE_RESULT = '{"status":"DONE","files_changed":["src/fee.ts"],"verify":{"cmd":"x","exit_code":0,"passed":true,"summary":"ok"},"notes":"n"}'
+
+function fakeSdk(script: (call: Call) => Promise<void>): { query: SdkQueryFn; factory: (name: string, list: unknown[]) => never } {
+  let tools: FakeTool[] = []
+  const factory = (_name: string, list: unknown[]) => {
+    tools = list as FakeTool[]
+    return { type: 'sdk', name: 'cswarm-tools', instance: {} } as never
+  }
+  const query = ((args: { prompt: AsyncIterable<unknown> }) =>
+    (async function* () {
+      await args.prompt[Symbol.asyncIterator]().next()
+      const call: Call = async (name, input) => {
+        const tool = tools.find(item => item.name === name) as FakeTool
+        return stripClock((await tool.handler(input, {})).content.map(part => part.text).join(''))
+      }
+      await script(call)
+      yield { type: 'result', subtype: 'success', is_error: false, result: FEE_RESULT, modelUsage: {} }
+    })()) as unknown as SdkQueryFn
+  return { query, factory }
+}
+
+function feePacket(card?: SpecCard): TaskPacket {
+  return {
+    ...cand('T1', { edit_targets: ['src/fee.ts', 'spec/fee.spec.ts'], verify_cmd: 'grep -q Cents src/fee.ts' }),
+    worker_id: 'w1-T1',
+    worktree: '.swarm/wt/w1-T1',
+    receipt_hash: 'f'.repeat(64),
+    task_mode: 'wiring',
+    ...(card === undefined ? {} : { spec_card: card }),
+  }
+}
+
+async function runWorker(repo: TempRepo, task: TaskPacket, script: (call: Call) => Promise<void>) {
+  const head = repo.git('rev-parse', 'HEAD')
+  const prompt = buildSonnetCoderPrompt({ mission: missionOf(anchorOf(['OC-1'], [])), task, files: loadInjectedFiles(repo.root, head, task) })
+  const request: AgentTransportRequest = { role: 'sonnet_coder', agentRunId: 'w1-T1', ledgerRole: 'worker', missionId: MISSION_ID, wave: 1, taskId: 'T1', taskTitle: task.title, prompt, repoRoot: repo.root, cwd: repo.root, task, preInjected: task.edit_targets, maxTurns: 8 }
+  const fake = fakeSdk(script)
+  return new SdkAgentTransport({ sdkQueryFn: fake.query, mcpServerFactory: fake.factory }).runAgent(request)
+}

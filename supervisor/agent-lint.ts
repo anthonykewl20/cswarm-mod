@@ -9,6 +9,8 @@
 //   `expect(x).toBe(x)`), a test()/it() body with no assertion, or typeof-only assertions.
 // - LINT_GOD_FILE_GROWTH: > 150 net added lines onto a non-test file that had > 500.
 // Declarative rules from verify/agent-lint.json report as LINT_RULE_<ID>; fastTscCheck adds LINT_TSC.
+// v0.1.16 audit: a bad rules file fails closed (LINT_CONFIG_INVALID, blocking), and the lint never
+// scans its own config or .swarm/**.
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -47,6 +49,28 @@ export type AgentLintInput = {
   allowLargeFile?: boolean
   /** Declarative rules; absent loads verify/agent-lint.json from repoRoot (or cwd). */
   rules?: AgentLintRule[]
+  /** v0.1.16 audit: the load errors of `rules` (from loadAgentLintRules), each a blocking LINT_CONFIG_INVALID. */
+  ruleErrors?: readonly string[]
+}
+
+/** v0.1.16 audit: the lint's own config and the swarm's run state are never scanned (no self-lint). */
+export function isLintExcluded(path: string): boolean {
+  const clean = path.replace(/^\.\//, '')
+  return clean === AGENT_LINT_FILE || clean === '.swarm' || clean.startsWith('.swarm/')
+}
+
+/** The most LINT_CONFIG_INVALID findings one run reports (the rest fold into the last one). */
+const CONFIG_FINDINGS_MAX = 8
+
+/** v0.1.16 audit: every rule-file load error as a blocking LINT_CONFIG_INVALID finding (fail closed). */
+export function lintConfigFindings(errors: readonly string[]): AgentLintFinding[] {
+  const shown = errors.slice(0, CONFIG_FINDINGS_MAX)
+  const rest = errors.length - shown.length
+  return shown.map((error, index) => ({
+    code: 'LINT_CONFIG_INVALID',
+    file: AGENT_LINT_FILE,
+    message: clip(`${error}${rest > 0 && index === shown.length - 1 ? ` (+${rest} more)` : ''}; fix ${AGENT_LINT_FILE} (it fails closed)`),
+  }))
 }
 
 const clip = (text: string, max = MESSAGE_MAX_CHARS) => (text.length <= max ? text : `${text.slice(0, max - 3)}...`)
@@ -279,13 +303,17 @@ export function parseAgentLintRules(value: unknown): { rules: AgentLintRule[]; e
   return { rules, errors }
 }
 
-/** `verify/agent-lint.json` under repoRoot: absent is `{rules: [], errors: []}`; a bad file or rule is an error, never a throw. */
+/**
+ * `verify/agent-lint.json` under repoRoot: absent is `{rules: [], errors: []}`; a bad file or rule is
+ * an error, never a throw. Any error makes the lint fail closed (LINT_CONFIG_INVALID, v0.1.16 audit).
+ */
 export function loadAgentLintRules(repoRoot: string): { rules: AgentLintRule[]; errors: string[] } {
   let text: string
   try {
     text = readFileSync(join(repoRoot, AGENT_LINT_FILE), 'utf8')
-  } catch {
-    return { rules: [], errors: [] }
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return { rules: [], errors: [] }
+    return { rules: [], errors: [`${AGENT_LINT_FILE}: unreadable: ${clip(error instanceof Error ? error.message : String(error), 120)}`] }
   }
   let parsed: unknown
   try {
@@ -481,9 +509,10 @@ function testBodyFindings(path: string, text: string, added: Set<number>, out: A
 // The lint
 
 export function runAgentLint(input: AgentLintInput): AgentLintFinding[] {
-  const out: AgentLintFinding[] = []
-  const rules = (input.rules ?? loadAgentLintRules(input.repoRoot ?? input.cwd).rules).slice(0, AGENT_LINT_MAX_RULES)
-  const present = input.changedFiles.filter(file => file.after !== '')
+  const loaded = input.rules === undefined ? loadAgentLintRules(input.repoRoot ?? input.cwd) : { rules: input.rules, errors: input.ruleErrors ?? [] }
+  const out: AgentLintFinding[] = lintConfigFindings(loaded.errors)
+  const rules = loaded.rules.slice(0, AGENT_LINT_MAX_RULES)
+  const present = input.changedFiles.filter(file => file.after !== '' && !isLintExcluded(file.path))
   const code = present.filter(file => !TEST_FILE.test(file.path))
 
   // Spec literals, searched in changed non-test files (or every changed file when only tests changed).

@@ -1100,6 +1100,7 @@ describe('4 · agent-lint', () => {
       ])
     })
 
+    // v0.1.16 audit (P1-6): a bad rules file now fails closed with LINT_CONFIG_INVALID (still never a throw).
     it('reports an invalid or catastrophic regex as a load error, never a throw', () => {
       const root = tempDir()
       writeTree(root, {
@@ -1118,7 +1119,7 @@ describe('4 · agent-lint', () => {
       expect(loaded.errors[1]).toMatch(/^rules\[1\]\.forbid_regex: nested quantifier/)
       writeTree(root, { 'verify/agent-lint.json': '{ not json' })
       expect(loadAgentLintRules(root).errors[0]).toMatch(/invalid JSON/)
-      expect(codesOf(runAgentLint({ repoRoot: root, cwd: root, specLiterals: [], changedFiles: [added('src/a.js', 'debugger\n')] }))).toEqual([])
+      expect(codesOf(runAgentLint({ repoRoot: root, cwd: root, specLiterals: [], changedFiles: [added('src/a.js', 'debugger\n')] }))).toEqual(['LINT_CONFIG_INVALID'])
     })
 
     it('reports bounded-repeat nesting and quantified alternation as catastrophic load errors', () => {
@@ -1745,11 +1746,11 @@ describe('6 · FPY and mine-lints', () => {
       expect(alone.proposals.map(item => item.id)).toEqual([])
       const drift = { ...driftRow('T3'), file_extensions: ['.ts'] }
       const backed = mineLintProposals(minedRepo([LESSON_TAUTOLOGY], [drift]).root)
-      const expectRule = backed.proposals.find(item => item.id === 'no-tautological-expect')
-      expect(new RegExp(expectRule?.forbid_regex ?? '(?!)').test('expect(total.cents).toBe(total.cents)')).toBe(true)
-      expect(new RegExp(expectRule?.forbid_regex ?? '$^').test('expect(total.cents).toBe(500)')).toBe(false)
-      const assertRule = backed.proposals.find(item => item.id === 'no-tautological-assert')
-      expect(new RegExp(assertRule?.forbid_regex ?? '(?!)').test('assert.strictEqual(fee, fee)')).toBe(true)
+      // v0.1.16 audit (P2-13): one unified tautology rule replaces the split expect/assert pair.
+      const rule = backed.proposals.find(item => item.id === 'no-tautological-test')
+      expect(new RegExp(rule?.forbid_regex ?? '(?!)').test('expect(total.cents).toBe(total.cents)')).toBe(true)
+      expect(new RegExp(rule?.forbid_regex ?? '$^').test('expect(total.cents).toBe(500)')).toBe(false)
+      expect(new RegExp(rule?.forbid_regex ?? '(?!)').test('assert.strictEqual(fee, fee)')).toBe(true)
     })
 
     it('drops a proposal verify/agent-lint.json already has', () => {
