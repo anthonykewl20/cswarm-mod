@@ -1751,6 +1751,15 @@ describe('v0.1.16 audit fix W1-C: blocked-scope guard hardening (F1 F2 F7 F8)', 
     expect(id.length).toBe(64)
   })
 
+  test('INTEG-2 (INTEG-1 F2): DEL and C1 controls (U+007F, U+0085 NEL, U+009B CSI) are stripped from the mission id too', async ($, on) => {
+    stopped(on, {}, { mission_id: 'm\u007fi\u0085s\u009bsion-7' })
+    harness(on)
+    reached(on)
+    await start($)
+    const out = await call($, { tool: 'Bash', command: 'rm -rf src' })
+    expect(/Mission (.*) is BLOCKED;/.exec(ADVICE(out))?.[1]).toBe('mission-7')
+  })
+
   test('F5: case variants of an in-scope path are denied on Edit', async ($, on) => {
     stopped(on)
     harness(on)

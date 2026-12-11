@@ -1800,7 +1800,7 @@ export class SwarmEngine {
       if (!(error instanceof CswarmError)) throw error
       const id = /^task ([^\s:,]+)/.exec(error.message)?.[1]
       // The loader may already end in the reset advice; say it once (P0-2 r5 F1).
-      const why = oneLine(messageOf(error), 300).replace(/;? ?re-measure$/, '').replace(/;\s*run \/swarm-reset and re-plan$/, '')
+      const why = oneLine(messageOf(error), 300).replace(/;\s*run \/swarm-reset and re-plan$/, '')
       throw new Stop('BLOCKED', `${error.code}: ${id ?? 'packets'}: ${why}; no worker was started for it; run /swarm-reset and re-plan`, id)
     }
   }

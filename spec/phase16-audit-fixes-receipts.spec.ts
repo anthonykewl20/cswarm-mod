@@ -500,6 +500,24 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     stopped(run, transport, /^MANIFEST_RECEIPT_MISMATCH: T2/, 'w2-T2')
   })
 
+  // INTEG-1 F4: no loader message ends in "; re-measure" any more (packet-store says "after planning"), so the
+  // engine's strip of it was dead and is gone; this pins the observable rule instead.
+  it('INTEG-2 (INTEG-1 F4): a packet-load stop never advises a re-measure, only /swarm-reset, once', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const transport = new ScriptedTransport({
+      orchestrator: twoWaves(t2(CARD, { satisfies_outcomes: ['OC-2'] })),
+      worker: req => {
+        if (req.agentRunId === 'w1-T1') editPacket(repo.root, 'T2', packet => void ((packet.spec_card as { why: string }).why = 'Edited after measurement.'))
+        return doneWorker(req)
+      },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1', 'OC-2'], [])), transport)
+    expect(run.result.status).toBe('BLOCKED')
+    expect(run.result.reason).toMatch(/^RECEIPT_SPEC_CARD_TAMPERED: T2: task T2: spec_card differs .*; no worker was started for it; run \/swarm-reset and re-plan$/)
+    expect(run.result.reason).not.toContain('re-measure')
+    expect(run.result.reason?.split('run /swarm-reset and re-plan').length).toBe(2)
+  })
+
   it('P0-2q (F8): SpawnGate.admit itself runs the sandbox audit (TASK_PACKET_OUT_OF_SANDBOX) on a packet sent to gh', async () => {
     const repo = srcRepo()
     const { gate, edit, restore } = await gateFor(repo, [same(candidate('T1'))])
@@ -951,20 +969,22 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     const harness = new Set(['supervisor/e2e-smoke.ts'])
     // Integration (P0-2 x W1-C P1-10): the edit guard hook reads edit_targets only to WIDEN a
     // deny on host edits of a blocked mission's files. Hooks have no Node imports and no receipt
-    // key, and that read never admits a worker; this one line is the only allowed hook read.
-    const hookGuardRead = /^hooks\/register\.ts:\d+ const packets = \(JSON\.parse\(await \$\.fs\.read\(`\$\{cwd\}\/\.swarm\/task-packets\.json`\)\)/
+    // key, and that read never admits a worker; this one line is the only allowed hook read
+    // (INTEG-1 F6: the whole line, in hooks/register.ts, exactly once).
+    const hookGuardRead = 'hooks/register.ts const packets = (JSON.parse(await $.fs.read(`${cwd}/.swarm/task-packets.json`)) as { packets?: unknown }).packets'
     const forbidden = /readTaskPackets|writeTaskPackets|taskPacketsPath|planBindingPath|bindPlannedPackets|verifyPlanBinding|plan-binding'|task-packets\.json|plan-binding\.json/
-    const hits = files
+    const all = files
       .filter(file => file !== 'supervisor/packet-store.ts' && !harness.has(file))
       .flatMap(file =>
         readFileSync(join(root, file), 'utf8')
           .split('\n')
-          .map((text, index) => ({ text, at: `${file}:${index + 1}` }))
+          .map((text, index) => ({ text, file, at: `${file}:${index + 1}` }))
           .filter(({ text }) => !/^\s*(\/\/|\*|\/\*\*)/.test(text) && !text.startsWith('export const ARCHIVED_RUN_FILES'))
-          .filter(({ text }) => forbidden.test(text))
-          .map(({ at, text }) => `${at} ${text.trim().slice(0, 120)}`),
+          .filter(({ text }) => forbidden.test(text)),
       )
-      .filter(hit => !hookGuardRead.test(hit))
+    const allowed = all.filter(({ file, text }) => `${file} ${text.trim()}` === hookGuardRead)
+    expect(allowed.map(({ at }) => at.replace(/:\d+$/, ''))).toEqual(['hooks/register.ts'])
+    const hits = all.filter(hit => !allowed.includes(hit)).map(({ at, text }) => `${at} ${text.trim().slice(0, 120)}`)
     expect(hits).toEqual([])
     const store = readFileSync(join(root, 'supervisor/packet-store.ts'), 'utf8')
     expect(store).toMatch(/export function loadVerifiedPackets\(/)

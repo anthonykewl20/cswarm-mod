@@ -343,6 +343,10 @@ describe('W1-C r3 F1/F2 (integration): the engine keys review lessons by task; f
     expect(reviewLessonTaskId(['src/a.ts', 'src/b.ts'], wave)).toBeUndefined()
     expect(reviewLessonTaskId(['src/c.ts'], wave)).toBeUndefined()
     expect(reviewLessonTaskId([], wave)).toBeUndefined()
+    // INTEG-1 F3: two wave tasks that both own every named file: no single owner, mission only.
+    const shared = [{ task_id: 'T1', edit_targets: ['CHANGELOG.md', 'src/a.ts'] }, { task_id: 'T2', edit_targets: ['CHANGELOG.md', 'src/b.ts'] }]
+    expect(reviewLessonTaskId(['CHANGELOG.md'], shared)).toBeUndefined()
+    expect(reviewLessonTaskId(['CHANGELOG.md', 'src/b.ts'], shared)).toBe('T2')
   })
 
   it.each([

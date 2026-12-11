@@ -2,7 +2,7 @@
 // Replays carry the rejected Opus orch-w1 drafts byte for byte (spec/fixtures/phase16-audit-*.json,
 // copied from the audit's /tmp/cswarm-torture-replay and /tmp/cswarm-seam-live-replay). Temp git
 // repos, offline measurement: zero live model or API calls.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -10,6 +10,7 @@ import { z } from 'zod'
 
 import { validateSpecCard } from '../shared/schemas'
 import type { BudgetReceipt, OutcomeAnchor, SpecCard, TaskPacket } from '../shared/schemas'
+import { loadAgentLintRules } from '../supervisor/agent-lint'
 import { updateBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
 import { writeBoundPackets } from '../supervisor/packet-store'
@@ -1334,9 +1335,24 @@ describe('F30 · one safe serializer, a revoked Proxy and a generic then a digit
   })
 
   it('F30: the remaining String(error) sites are gone', () => {
+    // Tripwire, not a proof (INTEG-1 F1): it now also refuses a bare String(<caught value>) in every
+    // supervisor/, shared/ and hooks/ source file, not only the old instanceof ternary.
     for (const path of ['supervisor/agent-lint.ts', 'supervisor/workflow-audit.ts', 'supervisor/verify-ledger.ts', 'supervisor/worktree-manager.ts', 'shared/ndjson.ts', 'supervisor/cli.ts', 'supervisor/deterministic-runner.ts', 'shared/gh-format.ts']) {
       expect(READ(path), path).not.toMatch(/instanceof Error \? [\w.]+\.message(?:\.split\([^)]*\)\[0\])? : String\(/)
     }
+    const sources = ['supervisor', 'shared', 'hooks'].flatMap(dir => readdirSync(join(import.meta.dirname, '..', dir)).filter(name => /\.ts$/.test(name)).map(name => `${dir}/${name}`))
+    expect(sources.length).toBeGreaterThan(40)
+    for (const path of sources) expect(READ(path), path).not.toMatch(/\bString\(\s*(?:error|err|e|cause|caught|thrown)\s*\)/)
+  })
+
+  it('F30 (INTEG-1 F1): an unreadable verify/agent-lint.json reports the safe thrown text, never String(error)\'s "Error: " prefix', () => {
+    const root = dirOf({ 'src/a.js': 'export const a = 1\n' })
+    mkdirSync(join(root, 'verify', 'agent-lint.json'), { recursive: true })
+    const { rules, errors } = loadAgentLintRules(root)
+    expect(rules).toEqual([])
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatch(/^verify\/agent-lint\.json: unreadable: EISDIR/)
+    expect(errors[0]).not.toContain('Error: ')
   })
 
   it('F30: shared/ keeps 0 Node/npm imports', () => {
