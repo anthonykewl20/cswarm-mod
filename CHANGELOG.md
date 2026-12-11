@@ -319,6 +319,12 @@ Every item the v0.1.16 audit blocks left as a known limit or deferred, in one pl
   - In `refactor` mode, a JS file with no mutable changed line whose revert mutant survives is accepted and labelled `behaviour-preserving refactor (unproven)` in the decisions log.
   - A task-owned PR-* of type `manual_check` is never run, so a one-way task whose only owned check is one passes plan time and fails honestly with `ONE_WAY_DOOR_UNPROVEN` after one gatefix pass.
   - The non-JS files of one task are proven together by one revert mutant, so a check that reads one of them vouches for its non-JS siblings.
+- **Verify honesty (W1-B: P1-4, P1-5, P1-7, P1-8).**
+  - The constant-check detector reads one property deep (`s => s.used === s.used` passes it); deeper AST tautology analysis is out of scope, and the mutant kill is the backstop.
+  - A kill is "the model failed on a later run", with no unmutated control run, so a model that deliberately cheats through global state can still earn `exhaustive`.
+  - A hand-typed `red_proven` on a row whose covered files have 0 mutable sites is not re-checked (the ledger is git-tracked and reviewed).
+  - A covered file whose every mutable site is an equivalent mutant can never be detected and fails the row `SURVIVING_MODEL_MUTANT`; drop it from the row's `covered_files`.
+  - One `verify run` or `mutate` per tree (`.cswarm-verify.lock`): a second waits up to 35 s, then exits 1 `VERIFY_LOCKED`; the lock and the mutant backups are excluded from agent-lint, `cover` and the changed-file list.
 - **Integration (INTEG-1, INTEG-2).**
   - The `spawnSync('rm', [...])` argv read stops at 2,000 characters and allows at most 64 spaces around the comma, so an `rm` argv past that is not seen as destructive.
   - The Edit/Write guard and the Bash advisory read `.swarm/board.json` and `.swarm/task-packets.json` without the receipt and binding checks of `loadVerifiedPackets`. They only advise or guard scope; they never admit work.
