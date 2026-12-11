@@ -588,4 +588,16 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     expect((await refusal(gate.verifyPlannedPacket(packet))).code).toBe('RECEIPT_SPEC_CARD_TAMPERED')
     expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toBe('RECEIPT_SPEC_CARD_TAMPERED')
   })
+
+  it('P0-2x (plant P4): a contract the binding vouches for but the receipt did not measure is still MANIFEST_RECEIPT_MISMATCH', async () => {
+    const repo = srcRepo()
+    const { gate, edit } = await gateFor(repo, [same(candidate('T1', CARD))])
+    edit('T1', packet => {
+      packet.contract = `${packet.contract} and also ${EVIL}`
+    })
+    const packet = (JSON.parse(readFileSync(packetsOf(repo.root), 'utf8')) as { packets: TaskPacket[] }).packets[0] as TaskPacket
+    bindPlannedPackets(repo.root, [packet])
+    expect((await refusal(gate.verifyPlannedPacket(packet))).code).toBe('MANIFEST_RECEIPT_MISMATCH')
+    expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toBe('MANIFEST_RECEIPT_MISMATCH')
+  })
 })
