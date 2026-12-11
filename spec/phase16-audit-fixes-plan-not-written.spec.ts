@@ -1,8 +1,12 @@
 // v0.1.16 audit block P2-15 (also P0-1e): PLAN_NOT_WRITTEN names the last plan_waves / measure_task refusal.
 import { afterAll, describe, expect, it } from 'vitest'
 
-import type { SpecCard } from '../shared/schemas'
-import type { AgentTransportRequest } from '../supervisor/transport'
+import { CswarmError } from '../supervisor/support'
+import type { SpecCard, SwarmEvent } from '../shared/schemas'
+import { formatProgressSnapshot, formatWakePrompt, initialUiState, paneNoticeLines, reduceUiState } from '../shared/ui-state'
+import type { SwarmUiState } from '../shared/ui-state'
+import { describeRefusal } from '../supervisor/swarm-engine'
+import type { AgentTransportRequest, AgentTransportResult } from '../supervisor/transport'
 import { SLOW, ScriptedTransport, anchorOf, cand, missionOf, ofType, planVia, repoWith, runMission } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork } from './helpers'
@@ -52,9 +56,225 @@ describe('P2-15: transparent PLAN_NOT_WRITTEN', () => {
     expect(run.board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('FAILED')
   })
 
-  it('P2-15: with no refusal the generic text is unchanged (ledger still FAILED, never DONE)', { timeout: SLOW }, async () => {
+  it('P2-15: with no refusal the text names the run and turns (ledger still FAILED, never DONE)', { timeout: SLOW }, async () => {
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'PLANNING' } }) }))
-    expect(run.result.reason).toBe('PLAN_NOT_WRITTEN: the orchestrator ended without writing a plan')
+    // F8: the no-refusal text now names the run and its turns (it was a bare sentence with neither).
+    expect(run.result.reason).toMatch(/^PLAN_NOT_WRITTEN: orch-w1 used 1\/\d+ turns; the orchestrator ended without writing a plan$/)
     expect(run.board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('FAILED')
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Round 2 (judge F1-F8)
+
+/** A transport whose orchestrator results are patched (a transport error, a turn-limit error). */
+class PatchedTransport extends ScriptedTransport {
+  constructor(handlers: ConstructorParameters<typeof ScriptedTransport>[0], private readonly patch: (result: AgentTransportResult, nth: number) => AgentTransportResult) {
+    super(handlers)
+  }
+  override async runAgent(request: AgentTransportRequest): Promise<AgentTransportResult> {
+    const result = await super.runAgent(request)
+    return request.role === 'opus_orchestrator' ? this.patch(result, this.calls.filter(call => call.role === 'opus_orchestrator').length) : result
+  }
+}
+
+const refuseOnce = async (req: AgentTransportRequest): Promise<void> => {
+  await planVia(req, [carded()]).catch(() => undefined)
+}
+const stateAfter = (events: readonly SwarmEvent[]): SwarmUiState => {
+  let state: SwarmUiState = { ...initialUiState(false), phase: 'STARTING' }
+  for (const event of events) state = reduceUiState(state, { type: 'SWARM_EVENT', event })
+  return state
+}
+const BIG = `${'export const filler = 1\n'.repeat(20_000)}`
+const bigCand = (id: string) => cand(id, { read_only_refs: ['src/big.ts'], edit_targets: [`src/${id.toLowerCase()}.ts`] })
+
+describe('P2-15 round 2: the reason names what really ended the run', () => {
+  it('P2-15-F1a: a transport error after a refusal is the cause; the refusal is context', { timeout: SLOW }, async () => {
+    const transport = new PatchedTransport({ orchestrator: async req => { await refuseOnce(req); return { outcome: 'FAILED', packet: undefined } } }, result => ({ ...result, outcome: 'FAILED', error: 'socket hang up (ECONNRESET) talking to the API' }))
+    const run = await runMission(repoWith(), mission(), transport)
+    expect(run.result.reason).toContain('socket hang up (ECONNRESET)')
+    expect(run.result.reason).toContain('last refusal PLAN_CHECK_DROPPED_LITERAL')
+    expect(run.result.reason!.indexOf('socket hang up')).toBeLessThan(run.result.reason!.indexOf('last refusal'))
+  })
+
+  it('P2-15-F1b: the orchestrator\'s own BLOCKED reason is the cause; the refusal is context', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await refuseOnce(req)
+      return { packet: { status: 'BLOCKED', reason: 'the repo has no test runner; nothing can be verified' } }
+    }
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
+    expect(run.result.reason).toContain('the repo has no test runner')
+    expect(run.result.reason).toContain('last refusal PLAN_CHECK_DROPPED_LITERAL')
+    expect(run.result.reason!.indexOf('no test runner')).toBeLessThan(run.result.reason!.indexOf('last refusal'))
+  })
+
+  it('P2-15-F1c: pure turn exhaustion (FAILED, "Reached maximum number of turns") headlines the refusal', { timeout: SLOW }, async () => {
+    const transport = new PatchedTransport({ orchestrator: async req => { await refuseOnce(req); return {} } }, result => ({ ...result, outcome: 'FAILED', error: 'Reached maximum number of turns (6)' }))
+    const run = await runMission(repoWith(), mission(), transport)
+    expect(run.result.reason).toMatch(/^PLAN_NOT_WRITTEN: orch-w1 used 1\/6 turns; last refusal PLAN_CHECK_DROPPED_LITERAL/)
+    expect(run.result.reason).not.toContain('Reached maximum')
+  })
+})
+
+describe('P2-15 round 2: MUST_SPLIT is not a stale, opaque refusal', () => {
+  it('P2-15-F2a: a later ADMIT clears an earlier MUST_SPLIT', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await req.orchestrator?.measureTask({ ...bigCand('T1') })
+      await req.orchestrator?.measureTask({ ...cand('T1a') })
+      return { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith({ 'src/big.ts': BIG }), mission(), new ScriptedTransport({ orchestrator }))
+    expect(run.result.reason).not.toContain('MUST_SPLIT')
+    expect(run.result.reason).toMatch(/^PLAN_NOT_WRITTEN: orch-w1 used 1\/6 turns; the orchestrator ended without writing a plan$/)
+  })
+
+  it('P2-15-F2b: a MUST_SPLIT batch names every refused task, the overshoot and the file', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await req.orchestrator?.measureTask({ ...bigCand('T1') })
+      await req.orchestrator?.measureTask({ ...bigCand('T2') })
+      return { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith({ 'src/big.ts': BIG }), mission(), new ScriptedTransport({ orchestrator }))
+    const reason = run.result.reason!
+    expect(reason).toContain('last refusal MUST_SPLIT')
+    expect(reason).toContain('T1')
+    expect(reason).toContain('T2')
+    expect(reason).toMatch(/over by [\d,]+/)
+    expect(reason).toContain('src/big.ts')
+    expect(reason).not.toContain('split the task')
+  })
+})
+
+describe('P2-15 round 2: multi-issue refusals keep every code', () => {
+  const fiveLiterals = () => missionOf(anchorOf(['OC-1'], []), { goal: "Report the fees in the headers 'X-Fee-One', 'X-Fee-Two', 'X-Fee-Three', 'X-Fee-Four' and 'X-Fee-Five'" })
+
+  it('P2-15-F3a: five issues render as a code list, a count and "+N more", without the orchestrator-addressed suffix', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await refuseOnce(req)
+      return { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith(), fiveLiterals(), new ScriptedTransport({ orchestrator }))
+    const reason = run.result.reason!
+    expect(reason).toMatch(/last refusal PLAN_CHECK_DROPPED_LITERAL \(5 issues\): /)
+    expect(reason).toMatch(/\(\+4 more\)/)
+    expect(reason).not.toContain('fix the spec_card')
+    expect(reason).not.toContain(' | ')
+    expect(reason.length).toBeLessThanOrEqual('PLAN_NOT_WRITTEN: '.length + 520)
+    // The pane's five 64-column lines show the code list, not a dangling separator.
+    const pane = paneNoticeLines(stateAfter(run.events)).map(line => line.text).join(' ')
+    expect(pane).toContain('PLAN_CHECK_DROPPED_LITERAL')
+    expect(pane).toContain('(5 issues)')
+  })
+
+  it('P2-15-F3b: a later issue with a different code survives the cap', () => {
+    const issue = (code: string, n: number) => ({ code, message: `${code} message number ${n} ${'x'.repeat(200)}; fix the spec_card (or contract), re-measure and plan_waves again` })
+    const error = new CswarmError('PLAN_REJECTED', 'the plan is refused', [issue('PLAN_CHECK_DROPPED_LITERAL', 1), issue('PLAN_CHECK_DROPPED_LITERAL', 2), issue('PLAN_CHECK_DROPPED_LITERAL', 3), issue('MISSING_SEAM', 4)])
+    const text = describeRefusal(error)
+    expect(text).toMatch(/^PLAN_CHECK_DROPPED_LITERAL, MISSING_SEAM \(4 issues\): /)
+    expect(text).toContain('(+3 more)')
+    expect(text).not.toContain('fix the spec_card')
+  })
+
+  it('P2-15-F3c: a single issue stays "CODE: message"', () => {
+    const error = new CswarmError('PLAN_REJECTED', 'refused', [{ code: 'MISSING_SEAM', message: 'T2 reads src/a.ts but no task lists it' }])
+    expect(describeRefusal(error)).toBe('MISSING_SEAM: T2 reads src/a.ts but no task lists it')
+  })
+})
+
+describe('P2-15 round 2: the spec pins first-vs-last, the turn numbers and the wake-up', () => {
+  it('P2-15-F4a: plan_waves keeps the LAST refusal (a later UNCOVERED_PROOFS beats the plan-check one)', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await refuseOnce(req)
+      // No spec_card: plan-check is skipped and the uncovered proof PR-9 is what the plan is refused for.
+      await planVia(req, [cand('T1', { produces_proofs: [] })]).catch(() => undefined)
+      return { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
+    expect(run.result.reason).toContain('last refusal UNCOVERED_PROOFS')
+    expect(run.result.reason).not.toContain('PLAN_CHECK_DROPPED_LITERAL')
+  })
+
+  it('P2-15-F4b: measure_task keeps the LAST thrown refusal', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await req.orchestrator?.measureTask({ task_id: 'T1' }).catch(() => undefined)
+      await req.orchestrator?.measureTask({ task_id: 'T2', tier: 'sonnet', read_only_refs: ['src/nope.ts'], edit_targets: [], contract: 'c', verify_cmd: 'true' }).catch(() => undefined)
+      return { packet: { status: 'PLANNING' } }
+    }
+    const first = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: async req => { await req.orchestrator?.measureTask({ task_id: 'T1' }).catch(() => undefined); return { packet: { status: 'PLANNING' } } } }))
+    const both = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
+    expect(first.result.reason).toContain('last refusal')
+    expect(both.result.reason).not.toBe(first.result.reason)
+  })
+
+  it('P2-15-F4c: the turns prefix carries the real numbers', { timeout: SLOW }, async () => {
+    const transport = new ScriptedTransport({ orchestrator: async req => { await refuseOnce(req); return { packet: { status: 'PLANNING' } } } })
+    const run = await runMission(repoWith(), mission(), transport)
+    const max = transport.calls[0]?.maxTurns
+    expect(max).toBeGreaterThan(1)
+    expect(run.result.reason).toContain(`orch-w1 used 1/${max} turns; `)
+  })
+
+  it('P2-15-F4d: the wake-up text carries the reason and the pane carries the code', { timeout: SLOW }, async () => {
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: refusedEveryTurn }))
+    const blocked = ofType(run.events, 'BLOCKED').at(-1)!
+    const state = stateAfter(run.events)
+    const wake = formatWakePrompt(blocked, state, 'n0nce').replace(/\s+/g, ' ')
+    expect(wake).toContain('PLAN_NOT_WRITTEN')
+    expect(wake).toContain('PLAN_CHECK_DROPPED_LITERAL')
+    expect(wake).not.toContain('[object Object]')
+    expect(paneNoticeLines(state).map(line => line.text).join(' ')).toContain('PLAN_CHECK_DROPPED_LITERAL')
+  })
+
+  it('P2-15-F4e: an orchestrator that planned (after a refusal) stays DONE', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await refuseOnce(req)
+      return planVia(req, [cand('T1', { produces_proofs: ['PR-1'] })])
+    }
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
+    expect(run.board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('DONE')
+  })
+
+  it('P2-15-F4f: a soft-capped unplanned orchestrator stays RETIRED', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest, nth: number): Promise<Partial_> => {
+      if (nth === 1) await refuseOnce(req)
+      return nth === 1 ? { outcome: 'SOFT_CAPPED', packet: { status: 'PLANNING', decisions: [], next: 'retry' } } : { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
+    expect(run.board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('RETIRED')
+  })
+})
+
+describe('P2-15 round 2: details, attribution and visibility', () => {
+  it('P2-15-F5: string details the validator named reach the reason', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await req.orchestrator?.measureTask({ task_id: 'T1' }).catch(() => undefined)
+      return { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
+    expect(run.result.reason).toMatch(/last refusal INVALID_MANIFEST: the candidate manifest is invalid: \$\./)
+    expect(describeRefusal(new CswarmError('INVALID_MANIFEST', 'bad', ['$.tier: required field missing', '$.contract: required field missing']))).toBe('INVALID_MANIFEST: bad: $.tier: required field missing; $.contract: required field missing')
+  })
+
+  it('P2-15-F6: a refusal is attributed to the run that received it, not its continuation', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest, nth: number): Promise<Partial_> => {
+      if (nth === 1) {
+        await refuseOnce(req)
+        return { outcome: 'SOFT_CAPPED', packet: { status: 'PLANNING', decisions: [], next: 'retry' } }
+      }
+      return { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
+    const reason = run.result.reason!
+    expect(reason).toMatch(/^PLAN_NOT_WRITTEN: orch-w1-cont used 1\/\d+ turns; the orchestrator ended without writing a plan/)
+    expect(reason).toMatch(/orch-w1 refusal PLAN_CHECK_DROPPED_LITERAL/)
+    expect(reason).not.toMatch(/orch-w1-cont used [^;]*; last refusal/)
+  })
+
+  it('P2-15-F7: the unplanned orchestrator shows as FAILED in /swarm-status and the UI ledger', { timeout: SLOW }, async () => {
+    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: refusedEveryTurn }))
+    const state = stateAfter(run.events)
+    expect(state.agentLedger.find(entry => entry.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('FAILED')
+    expect(formatProgressSnapshot(state)).toMatch(/- Failed orch-w1 /)
   })
 })
