@@ -49,6 +49,7 @@ import type {
   StagingFacts,
   ReviewFix,
   ReviewPacket,
+  ResultPacket,
   SwarmEvent,
   TaskMode,
   TaskPacket,
@@ -146,11 +147,15 @@ import {
 } from './prompts'
 import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt } from './prompts'
 import { SpawnGate } from './spawn-gate'
+import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
+import type { SeamDrift } from './seam-check'
+import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
+import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import type { SpawnLease } from './spawn-gate'
-import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
+import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
 import type { AuditReport } from './workflow-audit'
-import { TelemetryRecorder, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf } from './telemetry'
+import { TelemetryRecorder, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf, taskQualityOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
 import { buildLedgerEntry, cleanTitle } from './transport'
 import {
@@ -356,6 +361,22 @@ function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
   return truncateDeterministic(flat === '' ? '-' : flat, max)
 }
 
+/**
+ * The seam check's reader over the merged staging tree: a repo-relative path's first
+ * SEAM_SOURCE_MAX_BYTES as UTF-8, undefined when the path is unsafe, missing or not a regular file.
+ */
+export function seamSourceReader(staging: string): (path: string) => string | undefined {
+  return path => {
+    const parsed = normalizeRepoPath(path, { allowLineRange: false, allowGlobs: false })
+    if (!parsed.ok) return undefined
+    try {
+      return readFilePrefix(join(staging, parsed.filePath), SEAM_SOURCE_MAX_BYTES).toString('utf8')
+    } catch {
+      return undefined
+    }
+  }
+}
+
 export class SwarmEngine {
   readonly repoRoot: string
   private readonly transport: AgentTransport
@@ -391,6 +412,16 @@ export class SwarmEngine {
   private lastProofFailures = new Map<string, ProofFailure>()
   /** Set once this supervisor added (or re-attached) `.swarm/wt/_staging`: it releases it on every exit path. */
   private stagingOwned = false
+  /** v0.1.16 Michelin: PLAN_CHECK_* codes a rejected plan_waves call named, by task id (FPY telemetry). */
+  private readonly planCheckCodes = new Map<string, Set<string>>()
+  /** v0.1.16 Michelin: what the engine saw per task for its FPY row (telemetry only, never a gate). */
+  private readonly qualityFacts = new Map<string, QualityFacts>()
+  /** v0.1.16 Michelin: fix task id -> the owner task ids whose files it fixes. */
+  private readonly fixOwners = new Map<string, string[]>()
+  /** v0.1.16 Michelin: the first review verdict of each wave. */
+  private readonly firstReview = new Map<number, 'PASS' | 'FAIL'>()
+  /** v0.1.16 Michelin: each task's latest accepted result packet signals (reviewer + seam check). */
+  private readonly taskSignals = new Map<string, Pick<ResultPacket, 'task_id' | 'files_changed' | 'assumptions' | 'friction_signals'>>()
 
   constructor(options: SwarmEngineOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
@@ -595,6 +626,7 @@ export class SwarmEngine {
     }
     const diff = stop.taskId === undefined ? undefined : partialDiffPath(this.repoRoot, stop.taskId)
     const diffPath = diff !== undefined && existsSync(diff) ? relative(this.repoRoot, diff) : undefined
+    if (board !== undefined && board.wave_number > 0) await this.noteWaveQuality(board, board.wave_number, stop.kind === 'ABORTED' ? 'ABORTED' : 'FAILED')
     await this.telemetrySafe(recorder =>
       recorder.flushStopped({
         aborted: stop.kind === 'ABORTED',
@@ -700,6 +732,65 @@ export class SwarmEngine {
   }
 
   /** Telemetry is evidence, never a gate: a write that fails is dropped, the run goes on. */
+  /** v0.1.16 Michelin: one task's FPY facts (created on first use). */
+  private qualityOf(taskId: string): QualityFacts {
+    let facts = this.qualityFacts.get(taskId)
+    if (facts === undefined) {
+      facts = { gatefix: false, gateFailed: false, reviewFailed: false, fixCycles: 0, lintCaughtInLoop: false, missingSpecEscalation: false, reworkTokens: 0, totalTokens: 0 }
+      this.qualityFacts.set(taskId, facts)
+    }
+    return facts
+  }
+
+  /** v0.1.16 Michelin: one worker or fixer attempt's tokens and signals; a fixer's tokens are its owners' rework. */
+  private noteAttemptQuality(taskId: string, role: LedgerRole, result: AgentTransportResult, verdict: WorkerOutcome): void {
+    const billed = billedOf(result.ledgerEntry)
+    if (role === 'fix_worker') {
+      const owners = this.fixOwners.get(taskId) ?? []
+      for (const owner of owners) {
+        const facts = this.qualityOf(owner)
+        facts.reworkTokens += billed / owners.length
+        facts.totalTokens += billed / owners.length
+      }
+      return
+    }
+    const facts = this.qualityOf(taskId)
+    facts.totalTokens += billed
+    const runs = result.verifyRuns ?? []
+    if (runs.some(run => (run.lintCodes ?? []).length > 0) && runs[runs.length - 1]?.passed === true) facts.lintCaughtInLoop = true
+    if (verdict.kind === 'NEED_CONTEXT' && verdict.missing.length === 0) facts.missingSpecEscalation = true
+    if (verdict.kind === 'STOP' && verdict.stop.kind === 'FAILED') facts.gateFailed = true
+  }
+
+  /** v0.1.16 Michelin: the FPY fields of a wave's own tasks (fix tasks excluded), before its rows flush. */
+  private async noteWaveQuality(board: BoardState, wave: number, status: TelemetryTaskStatus): Promise<void> {
+    const ids = (board.waves[wave - 1]?.task_ids ?? []).filter(id => !this.fixOwners.has(id) && !/^fix-w\d+-c\d+-\d+$/.test(id))
+    const first = this.firstReview.get(wave)
+    await this.telemetrySafe(recorder => {
+      for (const id of ids) {
+        const facts = this.qualityOf(id)
+        // A task no review finding named passed its first review even when a sibling's did not.
+        const reviewVerdict = first === undefined ? 'SKIPPED' : facts.reviewFailed ? 'FAIL' : 'PASS'
+        recorder.noteQuality(
+          id,
+          taskQualityOf({
+            planCheckCodes: [...(this.planCheckCodes.get(id) ?? [])],
+            lintCaughtInLoop: facts.lintCaughtInLoop,
+            gateFailed: facts.gateFailed,
+            reviewFailed: facts.reviewFailed,
+            missingSpecEscalation: facts.missingSpecEscalation,
+            status,
+            gatefix: facts.gatefix,
+            fixCycles: facts.fixCycles,
+            reviewVerdict,
+            reworkTokens: facts.reworkTokens,
+            totalTokens: facts.totalTokens,
+          }),
+        )
+      }
+    })
+  }
+
   private async telemetrySafe(fn: (recorder: TelemetryRecorder) => unknown): Promise<void> {
     const recorder = this.telemetry
     if (recorder === undefined) return
@@ -966,13 +1057,16 @@ export class SwarmEngine {
    * (`orch-w<wave>-cont`, `-cont2`) that start fresh from the checkpoint. Returns PLANNED once
    * plan_waves (or the wave re-plan) wrote the board, else the Stop to end the run with.
    */
-  private async runOrchestrator(wave: number, initial: OrchestratorMode): Promise<'PLANNED' | Stop> {
-    const baseId = `orch-w${wave}`
+  private async runOrchestrator(wave: number, initial: OrchestratorMode, options: { runIdSuffix?: string; maxTurns?: number; maxRollovers?: number } = {}): Promise<'PLANNED' | Stop> {
+    const baseId = `orch-w${wave}${options.runIdSuffix ?? ''}`
+    const maxRollovers = options.maxRollovers ?? MAX_ORCHESTRATOR_ROLLOVERS
+    // v0.1.16 Michelin: the $0 plan scaffold (literals, one-way doors, core/seam/leaf) for orch-w1.
+    const planScaffold = initial.kind === 'INITIAL' ? this.planScaffoldDigest() : undefined
     // Initial planning sees every lesson (no wave yet); a wave re-plan sees the wave's snapshot.
     const lessons = initial.kind === 'WAVE_REPLAN' ? this.lessonsForWave(wave) : repoLessonsBlock(this.repoRoot, [])
     let checkpoint: OrchestratorCheckpoint | undefined
     const admitted = new Map<string, Record<string, unknown>>()
-    for (let attempt = 0; attempt <= MAX_ORCHESTRATOR_ROLLOVERS; attempt++) {
+    for (let attempt = 0; attempt <= maxRollovers; attempt++) {
       this.throwIfAborted()
       const runId = attempt === 0 ? baseId : attempt === 1 ? `${baseId}-cont` : `${baseId}-cont${attempt}`
       const board = readBoard(this.repoRoot)
@@ -981,7 +1075,7 @@ export class SwarmEngine {
       const context = this.hydratedContext()
       // v0.1.16: the $0 file index propose_mission wrote (line counts, exports, imports, verify cover).
       const fileIndex = readFileIndex(this.repoRoot, board.mission.mission_id)
-      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons, ...(context === undefined ? {} : { context }), ...(fileIndex === undefined ? {} : { file_index: fileIndex }) })
+      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons, ...(context === undefined ? {} : { context }), ...(fileIndex === undefined ? {} : { file_index: fileIndex }), ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }) })
       let planned = false
       const ledgerWave = initial.kind === 'INITIAL' ? 0 : wave
       const result = await this.runAgent({
@@ -995,13 +1089,19 @@ export class SwarmEngine {
         repoRoot: this.repoRoot,
         cwd: stagingWorktreePath(this.repoRoot),
         // v0.1.16: planning is bounded: feasibility on turn 1, the tools freeze from turn 5.
-        maxTurns: ORCHESTRATOR_MAX_TURNS,
+        maxTurns: Math.min(ORCHESTRATOR_MAX_TURNS, options.maxTurns ?? ORCHESTRATOR_MAX_TURNS),
         signal: this.controller.signal,
         onUsage: event => this.emit(event),
         orchestrator: {
           measureTask: async candidate => this.measure(candidate, stagingHead),
           planWaves: async tasks => {
-            const out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
+            let out: unknown
+            try {
+              out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
+            } catch (error) {
+              this.notePlanCheckIssues(error)
+              throw error
+            }
             planned = true
             return out
           },
@@ -1044,7 +1144,29 @@ export class SwarmEngine {
       })
       this.emit({ type: 'PROGRESS', wave_number: 0, message: oneLine(`${runId} reached its soft cap; a fresh orchestrator continues from its checkpoint`) })
     }
-    return new Stop('BLOCKED', `ORCHESTRATOR_ROLLOVER_LIMIT: planning needed more than ${MAX_ORCHESTRATOR_ROLLOVERS} orchestrator rollovers`)
+    return new Stop('BLOCKED', `ORCHESTRATOR_ROLLOVER_LIMIT: planning needed more than ${maxRollovers} orchestrator rollovers`)
+  }
+
+  /** v0.1.16 Michelin: orch-w1's `<PLAN_SCAFFOLD>` digest ($0); undefined when it cannot be built. */
+  private planScaffoldDigest(): string | undefined {
+    try {
+      const board = readBoard(this.repoRoot)
+      return formatPlanScaffoldDigest(preparePlanScaffold(this.repoRoot, { ...board.mission, outcome_anchor: board.mission.outcome_anchor ?? board.outcome_anchor }))
+    } catch {
+      return undefined
+    }
+  }
+
+  /** v0.1.16 Michelin: PLAN_CHECK_* issues a rejected plan_waves call named, per task, for telemetry. */
+  private notePlanCheckIssues(error: unknown): void {
+    if (!(error instanceof CswarmError)) return
+    const issues = Array.isArray(error.details) ? error.details : []
+    for (const issue of issues as { code?: unknown; task_id?: unknown }[]) {
+      if (typeof issue?.code !== 'string' || !issue.code.startsWith('PLAN_CHECK_') || typeof issue.task_id !== 'string') continue
+      const codes = this.planCheckCodes.get(issue.task_id) ?? new Set<string>()
+      codes.add(issue.code)
+      this.planCheckCodes.set(issue.task_id, codes)
+    }
   }
 
   /**
@@ -1247,11 +1369,72 @@ export class SwarmEngine {
       draft.status = wave < draft.total_waves ? 'WAVE_ROLLOVER' : draft.status
       draft.anchor_progress = this.anchorProgress(draft)
     })
+    await this.noteWaveQuality(board, wave, 'DONE')
     await this.telemetrySafe(recorder => recorder.flushWave(wave))
     this.emitWave(wave, 'MERGED', `wave ${wave} merged at ${merged.slice(0, 12)}`, {
       anchor_progress: board.anchor_progress ?? this.anchorProgress(board),
       deterministic_steps: board.deterministic_zero_token_steps,
     })
+    if (wave < board.total_waves) await this.seamCheck(wave, board)
+  }
+
+  /**
+   * v0.1.16 Michelin: the $0 post-wave seam check. Wave N+1's seam contracts are read against the
+   * merged staging tree, with wave N's friction signals. Clean: no model turn. Drift: one bounded
+   * re-plan (`orch-w<N+1>-replan`, at most SEAM_REPLAN_MAX_TURNS turns, no rollover) handed the drift
+   * lines; a re-plan that does not write a plan stops the mission like a failed WAVE_REPLAN.
+   */
+  private async seamCheck(wave: number, board: BoardState): Promise<void> {
+    const next = board.waves[wave]
+    if (next === undefined) return
+    const packets = readTaskPackets(this.repoRoot).packets
+    const nextTasks = next.task_ids.flatMap(id => packets.filter(packet => packet.task_id === id))
+    const mergedResults = (board.waves[wave - 1]?.task_ids ?? []).flatMap(id => {
+      const signals = this.taskSignals.get(id)
+      return signals === undefined ? [] : [signals]
+    })
+    const seams = nextTasks.filter(task => task.spec_card?.seam_contract !== undefined).length
+    const flagged = mergedResults.some(result => (result.friction_signals ?? []).length > 0)
+    if (seams === 0 && !flagged) return
+    const staging = stagingWorktreePath(this.repoRoot)
+    const check = checkSeams({
+      readFile: seamSourceReader(staging),
+      mergedResults,
+      nextWaveTasks: nextTasks,
+    })
+    await recordZeroTokenStep(this.repoRoot, { now: this.now() })
+    if (check.clean) {
+      this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`seam check before wave ${wave + 1}: ${plural(seams, 'seam contract')} hold (0 tokens)`) })
+      return
+    }
+    await this.replanForSeamDrift(wave, board, packets, check.drift)
+  }
+
+  private async replanForSeamDrift(wave: number, board: BoardState, packets: readonly TaskPacket[], drift: readonly SeamDrift[]): Promise<void> {
+    const lines = seamDriftLines(drift)
+    this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`seam drift before wave ${wave + 1}: ${lines.join('; ')}; re-planning`) })
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`SEAM_DRIFT before wave ${wave + 1}: ${lines.join('; ')}`, 600) })
+    })
+    const remaining = board.waves.slice(wave).flatMap(item => item.task_ids).flatMap(id => packets.filter(packet => packet.task_id === id))
+    const completed = board.waves.slice(0, wave).flatMap(item => item.task_ids)
+    const outcome = await this.runOrchestrator(
+      wave + 1,
+      {
+        kind: 'WAVE_REPLAN',
+        from_wave: wave + 1,
+        completed_task_ids: completed,
+        remaining,
+        oversized: [],
+        // Code-verified drift keeps the factual label; worker friction goes in as unverified reports.
+        seam_drift: seamDriftLines(drift.filter(entry => entry.source !== 'worker')),
+        seam_reports: seamDriftLines(drift.filter(entry => entry.source === 'worker')),
+      },
+      { runIdSuffix: '-replan', maxTurns: SEAM_REPLAN_MAX_TURNS, maxRollovers: 0 },
+    )
+    if (outcome !== 'PLANNED') throw outcome
+    const after = readBoard(this.repoRoot)
+    this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`re-planned waves ${wave + 1}..${after.total_waves} after seam drift`), deterministic_steps: after.deterministic_zero_token_steps })
   }
 
   // -------------------------------------------------------------------------------------------
@@ -1550,6 +1733,7 @@ export class SwarmEngine {
       if (result !== undefined && verdict !== undefined) {
         const ran = { result, verdict }
         await this.telemetrySafe(recorder => this.recordAttempt(recorder, { wave, lease, role, attempt, runId, result: ran.result, peak, probe, verdict: ran.verdict, startedMs, turn1Actual }))
+        this.noteAttemptQuality(taskId, role, ran.result, ran.verdict)
       }
       if (!keepWorktree) {
         try {
@@ -1602,6 +1786,9 @@ export class SwarmEngine {
     const packet = lease.packet
     const runId = `${lease.workerId}-gatefix`
     const code = failureCodeOf(first.reason)
+    const quality = this.qualityOf(taskId)
+    quality.gatefix = true
+    quality.gateFailed = true
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
     const before = editTargetsFingerprint(worktree, packet.edit_targets)
     const board = readBoard(this.repoRoot)
@@ -1642,6 +1829,8 @@ export class SwarmEngine {
       return { kind: 'STOP', stop: new Stop('FAILED', `${first.reason} (gate repair ${runId} errored: ${oneLine(messageOf(error), 200)})`, taskId, first.logPath) }
     }
     await this.recordLedger(result.ledgerEntry)
+    quality.reworkTokens += billedOf(result.ledgerEntry)
+    quality.totalTokens += billedOf(result.ledgerEntry)
     const peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
     if (!this.controller.signal.aborted && editTargetsFingerprint(worktree, packet.edit_targets) === before) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${code} (gate repair changed nothing)`)
@@ -1693,6 +1882,10 @@ export class SwarmEngine {
     this.writeResult(runId, { outcome: result.outcome, packet: capped.ok ? capped.packet : null, rejected: capped.ok ? null : capped.reason, breaker: result.breaker ?? null })
     // A fixer's dispositions are claims, checked mechanically before the next review.
     if (role === 'fix_worker') this.fixDispositions.set(taskId, capped.ok ? (capped.packet.dispositions ?? []) : [])
+    else if (capped.ok) {
+      const { files_changed, assumptions, friction_signals } = capped.packet
+      this.taskSignals.set(taskId, { task_id: taskId, files_changed, ...(assumptions === undefined ? {} : { assumptions }), ...(friction_signals === undefined ? {} : { friction_signals }) })
+    }
 
     if (result.outcome === 'ABORTED' || this.controller.signal.aborted) {
       await this.setTask(taskId, { status: 'ABORTED', current_action: '', ...peak }, `${taskId}: aborted`)
@@ -1840,6 +2033,9 @@ export class SwarmEngine {
       }
       const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel, mode }) : undefined
       if (stopped !== undefined) return stopped
+      // v0.1.16 Michelin: a one-way door takes no waiver, bar micro_mutation under a passing verify model.
+      const refused = await this.oneWayWaiverGate(taskId, packet, worktree, lease.stagingHead, logRel)
+      if (refused !== undefined) return refused
       // v0.1.16 (100x): sync the touched test:anchor rows to this passing verify, then every touched row must hold.
       const rows = await this.verifyRowsGate(taskId, packet, worktree, lease.stagingHead, facts, logRel)
       if (rows !== undefined) return rows
@@ -1852,6 +2048,25 @@ export class SwarmEngine {
     const commit = commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`, { verifyOutputs: !disabled })
     await this.setTask(taskId, { status: 'VERIFYING', current_action: commit.committed ? 'verified; awaiting merge' : 'verified; no changes' }, `${taskId}: verified`)
     return { kind: 'READY', taskId, lease }
+  }
+
+  /**
+   * v0.1.16 Michelin: a one-way door task fails ONE_WAY_DOOR_WAIVER_REFUSED when any gate was waived
+   * for it, unless the only waived gate is micro_mutation and a passing block / seam row of the
+   * worktree's verify/ledger.tsv pins one of its changed non-test edit targets. Two-way: unchanged.
+   */
+  private async oneWayWaiverGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
+    if (!isOneWayDoor(packet)) return undefined
+    const waived = this.ledger().waivers.filter(waiver => waiver.scope_id === taskId)
+    if (waived.length === 0) return undefined
+    const changed = new Set(changedEditTargets(worktree, base, packet.edit_targets).map(item => item.path).filter(path => !isTestFilePath(path)))
+    const modeled = (readVerifyLedger(worktree)?.rows ?? []).some(row => (row.kind === 'block' || row.kind === 'seam') && row.status === 'pass' && pinnedFiles(row).some(file => changed.has(file)))
+    const refused = waived.filter(waiver => !(waiver.gate === 'micro_mutation' && modeled))
+    if (refused.length === 0) return undefined
+    const list = refused.map(waiver => `${waiver.gate} (${waiver.reason})`).join(', ')
+    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ONE_WAY_DOOR_WAIVER_REFUSED`)
+    this.saveLedger()
+    return { kind: 'STOP', stop: new Stop('FAILED', `ONE_WAY_DOOR_WAIVER_REFUSED: ${taskId}: ${oneLine(`a one-way door task cannot pass on waived gates: ${list}; prove it with a test verify_cmd${modeled ? '' : ' or a passing verify model row'}`, 400)}`, taskId, logRel) }
   }
 
   /** v0.1.16: the changed non-test files of a task whose edit targets are all devops/config paths (else undefined). */
@@ -2143,7 +2358,7 @@ export class SwarmEngine {
           ? 'non_test_verify_cmd'
           : input.baselineMs === undefined
             ? 'no_baseline_duration'
-            : adaptiveMutantCap(input.baselineMs) === 0
+            : mutantCapFor(packet, input.baselineMs) === 0
               ? 'slow_verify_suite'
               : undefined
       if (waiver !== undefined) {
@@ -2153,8 +2368,9 @@ export class SwarmEngine {
         const added = addedLinesOfTargets(worktree, lease.stagingHead, sources)
         // v0.1.16: stratified over files, hunks and lines (boundary flips first), every mutant run.
         const candidates = findMutationSites(added, opaqueLinesOf(worktree, sources), { extended: true })
-        // v0.1.16 (100x): the cap adapts to the baseline verify time (12 / 6 / 3 mutants).
-        const cap = adaptiveMutantCap(input.baselineMs ?? 0)
+        // v0.1.16 (100x): the cap adapts to the baseline verify time (12 / 6 / 3 mutants);
+        // a one-way door gets ONE_WAY_DOOR_MUTANT_FLOOR, inside the same time budget.
+        const cap = mutantCapFor(packet, input.baselineMs ?? 0)
         const sites = selectStratifiedMutants(candidates, added, cap)
         if (sites.length < 2) this.waive(taskId, 'micro_mutation', 'insufficient_mutable_operators')
         if (sites.length > 0) {
@@ -2965,6 +3181,11 @@ export class SwarmEngine {
       cumulative_diff: diff(`${board.base_commit}...${board.staging_branch}`),
       lessons: this.lessonsForWave(wave),
       ...(fixDispositions === undefined || fixDispositions === '' ? {} : { fix_dispositions: fixDispositions }),
+      // v0.1.16 Michelin: what each worker assumed, from its accepted result packet.
+      worker_assumptions: entry.task_ids.flatMap(id => {
+        const assumptions = this.taskSignals.get(id)?.assumptions ?? []
+        return assumptions.length === 0 ? [] : [{ task_id: id, assumptions }]
+      }),
     })
     if (prompt.current_wave_too_large) {
       throw new Stop('BLOCKED', `REVIEW_DIFF_TOO_LARGE: wave ${wave}'s own diff is ${prompt.current_wave_diff_bytes} bytes, over the reviewer's 160,000-byte inline limit`)
@@ -3003,6 +3224,7 @@ export class SwarmEngine {
       draft.decisions.push({ at: this.now().toISOString(), by: 'reviewer', decision: oneLine(`REVIEW ${runId}: ${verdict}${reasons.length > 0 ? ` (${reasons.slice(0, 4).join('; ')})` : ''} - ${effective.summary}`, 600) })
     })
     await this.telemetrySafe(recorder => recorder.noteReview(wave, verdict, failureCategoryOfReview(effective, required)))
+    if (!this.firstReview.has(wave)) this.firstReview.set(wave, verdict)
     if (verdict !== 'PASS') {
       const waveTargets = entry.task_ids.flatMap(id => packets.find(packet => packet.task_id === id)?.edit_targets ?? [])
       for (const lesson of reviewLessons(effective, required, waveTargets, this.missionId)) await this.learn(lesson)
@@ -3140,6 +3362,13 @@ export class SwarmEngine {
       byFile.set(parsed.filePath, [...(byFile.get(parsed.filePath) ?? []), fix])
     }
     const files = [...byFile.keys()].sort()
+    // v0.1.16 Michelin (FPY): each owner of a fixed file ran one more fix cycle.
+    for (const ownerId of new Set(files.map(file => (owners.get(file) as TaskPacket).task_id))) {
+      const quality = this.qualityOf(ownerId)
+      quality.fixCycles += 1
+      if (options.joint === true) quality.gateFailed = true
+      else quality.reviewFailed = true
+    }
     const groups: string[][] = options.joint === true ? [files] : files.map(file => [file])
     for (let start = 0; start < groups.length; start += FIX_BATCH_SIZE) {
       this.throwIfAborted()
@@ -3155,6 +3384,7 @@ export class SwarmEngine {
         const items = group.flatMap(item => byFile.get(item) ?? [])
         const verifyCmd = [...new Set(groupOwners.map(item => item.verify_cmd).filter(cmd => cmd !== ''))].join(' && ')
         const taskId = `fix-w${wave}-c${cycle}-${start + offset + 1}`
+        this.fixOwners.set(taskId, [...new Set(groupOwners.map(item => item.task_id))])
         const findingIds = [...new Set(items.map(fix => fix.outcome_id))].sort(compareIds)
         if (this.triage?.wave === wave) this.triage.handed.set(taskId, new Set(findingIds))
         const contract = truncateDeterministic(
@@ -3299,8 +3529,13 @@ export class SwarmEngine {
       return `- ${id}: ${status}${entry === undefined ? '' : ` - ${oneLine(entry.evidence, 160)}`}`
     })
     const ui = { ...initialUiState(false), missionId: this.missionId, phase: 'DONE' as const, agentLedger: done.agent_ledger, deterministicSteps: done.deterministic_zero_token_steps }
+    // v0.1.16 Michelin: hard-to-reverse tasks are named in the wake-up, for a deliberate merge.
+    const oneWay = readTaskPackets(this.repoRoot)
+      .packets.filter(packet => isOneWayDoor(packet))
+      .map(packet => `${ONE_WAY_DOOR_CALLOUT} ${packet.task_id}: ${oneLine(packet.spec_card?.why ?? packet.title, 140)}`)
     const summary = [
       `Mission ${this.missionId} is done: ${plural(done.total_waves, 'wave')} merged into ${done.staging_branch}${mergeCmd === undefined ? '' : ' and merge_cmd passed'}.`,
+      ...(oneWay.length === 0 ? [] : ['', ...oneWay.slice(0, 12)]),
       '',
       '## Outcome matrix',
       ...matrixLines,
@@ -3422,6 +3657,14 @@ const isGatefixRun = (runId: string): boolean => runId.endsWith('-gatefix')
 /** v0.1.16 (100x): one gate pass's proof facts: red on base, and the mutants it killed / tested of the mutable sites. */
 type GateFacts = { red: boolean; killed: number; tested: number; sites: number }
 
+/** v0.1.16 Michelin: one task's FPY inputs, gathered as the run goes. */
+type QualityFacts = { gatefix: boolean; gateFailed: boolean; reviewFailed: boolean; fixCycles: number; lintCaughtInLoop: boolean; missingSpecEscalation: boolean; reworkTokens: number; totalTokens: number }
+
+/** Billed tokens of one ledger row: fresh input + cache read + cache creation + output. */
+function billedOf(entry: Pick<AgentTokenLedgerEntry, 'fresh_input_tokens' | 'cache_read_input_tokens' | 'cache_creation_input_tokens' | 'output_tokens'>): number {
+  return entry.fresh_input_tokens + entry.cache_read_input_tokens + entry.cache_creation_input_tokens + entry.output_tokens
+}
+
 type GateProbe = { verifyExit: number | null; verifyLog?: string; /** Wall-clock ms of the gate's own verify run (null: none ran). */ verifyDurationMs?: number | null }
 
 type ReceiptPrediction = {
@@ -3482,7 +3725,23 @@ export function workerBlockerCode(kind: Exclude<WorkerBlockerKind, 'missing_slic
 }
 
 function manifestOf(packet: TaskPacket): Record<string, unknown> {
-  return { tier: packet.tier, read_only_refs: packet.read_only_refs, edit_targets: packet.edit_targets, contract: packet.contract, verify_cmd: packet.verify_cmd }
+  // v0.1.16 Michelin: the card is part of the measured bytes, so a refreshed receipt still matches it.
+  return { tier: packet.tier, read_only_refs: packet.read_only_refs, edit_targets: packet.edit_targets, contract: packet.contract, verify_cmd: packet.verify_cmd, ...(packet.spec_card === undefined ? {} : { spec_card: packet.spec_card }) }
+}
+
+/** v0.1.16 Michelin: a one-way door's micro-mutation floor (still bounded by STRATIFIED_BUDGET_MS). */
+export const ONE_WAY_DOOR_MUTANT_FLOOR = 12
+/** v0.1.16 Michelin: the bounded re-plan after post-wave seam drift (`orch-w<N+1>-replan`). */
+export const SEAM_REPLAN_MAX_TURNS = 3
+
+/**
+ * The micro-mutation cap: the adaptive cap, raised to ONE_WAY_DOOR_MUTANT_FLOOR for a one-way door
+ * whose suite is fast enough to mutate at all. A too-slow suite stays 0 (the slow_verify_suite
+ * waiver), which oneWayWaiverGate refuses unless a passing block / seam verify model covers the task.
+ */
+export function mutantCapFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number): number {
+  const cap = adaptiveMutantCap(baselineMs)
+  return isOneWayDoor(task) && cap > 0 ? Math.max(ONE_WAY_DOOR_MUTANT_FLOOR, cap) : cap
 }
 
 function relative(root: string, path: string): string {

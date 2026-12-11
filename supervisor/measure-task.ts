@@ -15,6 +15,7 @@ import {
   stripLineRange,
   validateBudgetMeasurement,
   validateBudgetReceipt,
+  validateSpecCard,
 } from '../shared/schemas'
 import type {
   BudgetManifestPayload,
@@ -23,6 +24,7 @@ import type {
   BudgetReceipt,
   MeasuredPiece,
   MeasurementMode,
+  SpecCard,
   UnlistedImport,
   WorkerTier,
 } from '../shared/schemas'
@@ -46,6 +48,7 @@ import {
 } from './support'
 import { GITHUB_DEVOPS_SPEC, devopsBlockForTask } from './devops-skill'
 import { VERIFY_MODELS_SPEC, verifyModelBlockForTask } from './verify-model-skill'
+import { renderSpecCardBlock } from './spec-card'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, fileFooter, fileHeader, reservePlaceholder, taskFraming, workerHeaderMaxTokens } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 
@@ -83,7 +86,10 @@ export type MeasureResult = BudgetMeasurement | BudgetReceipt
 // ---------------------------------------------------------------------------------------------
 // Manifest
 
-type Candidate = { payload: BudgetManifestPayload; upstreamCreations: string[] }
+type Candidate = { payload: BudgetManifestPayload; upstreamCreations: string[]; specCard?: SpecCard }
+
+/** The breakdown spec of a task's `<SPEC_CARD>` piece. */
+export const SPEC_CARD_SPEC = '(spec_card)'
 
 export function parseCandidate(value: unknown): Candidate {
   const errors: string[] = []
@@ -116,8 +122,14 @@ export function parseCandidate(value: unknown): Candidate {
       })
     }
   }
+  let specCard: SpecCard | undefined
+  if (record.spec_card !== undefined) {
+    const card = validateSpecCard(record.spec_card)
+    if (card.ok) specCard = card.value
+    else errors.push(...card.errors.map(error => `$.spec_card${error.slice(1)}`))
+  }
   if (errors.length > 0 || !payload.ok) throw new CswarmError('INVALID_MANIFEST', 'the candidate manifest is invalid', errors)
-  return { payload: payload.value, upstreamCreations: upstream.sort(compareCodeUnits) }
+  return { payload: payload.value, upstreamCreations: upstream.sort(compareCodeUnits), ...(specCard === undefined ? {} : { specCard }) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -278,7 +290,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   }
   const { policy, policyHash } = loadPolicy(options.policyPath)
   const raw = options.manifest ?? readJsonFile(options.manifestPath ?? '', 'INVALID_MANIFEST', 'manifest')
-  const { payload: manifest, upstreamCreations } = parseCandidate(raw)
+  const { payload: manifest, upstreamCreations, specCard } = parseCandidate(raw)
   const tierPolicy = policy[manifest.tier]
 
   const root = resolveRepoRoot(options.repo)
@@ -373,6 +385,9 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const framing = taskFraming(manifest)
   const framingText = framing.open + framing.close
   pieces.push({ kind: 'framing', spec: '(framing)', bytes: Buffer.byteLength(framingText, 'utf8'), tokens: 0, content: '', frame: '' })
+  // v0.1.16 Michelin: the task's <SPEC_CARD> block, the very bytes workerMessage injects.
+  const card = specCard === undefined ? '' : renderSpecCardBlock(specCard)
+  if (card !== '') pieces.push({ kind: 'spec_card', spec: SPEC_CARD_SPEC, bytes: Buffer.byteLength(card, 'utf8'), tokens: 0, content: card, frame: '', cacheKey: sha256Hex(card) })
   // v0.1.16: a DevOps/GitHub task carries the github-devops skill in its turn-1 context, counted
   // here byte for byte (and token for token in exact mode) so the receipt stays exact.
   const devops = devopsBlockForTask(manifest)

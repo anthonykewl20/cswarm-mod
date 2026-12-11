@@ -645,6 +645,95 @@ export type TaskPacket = {
   task_mode?: TaskMode
   /** The public interface the tests cross (API, CLI, endpoint, package boundary); <= 160 chars, one line. */
   test_seam?: string
+  /** v0.1.16 Michelin: the task's SpecCard (dynamic turn-1 context, counted by measure-task; not a budget field). */
+  spec_card?: SpecCard
+}
+
+// ---------------------------------------------------------------------------------------------
+// SpecCard (v0.1.16 Michelin orchestrator): the verbatim, testable shape of one task
+
+export type SpecCardPlaybook = 'bugfix' | 'feature' | 'refactor' | 'migration' | 'devops'
+export type SpecCardDoorType = 'two_way' | 'one_way'
+export type SpecCardBoundary = { case: string; input: string; expected: string }
+export type SpecCardSeam = { upstream_files: string[]; invariant: string }
+export type SpecCard = {
+  /** Why the task exists, <= 140 chars. */
+  why: string
+  playbook: SpecCardPlaybook
+  /** one_way: hard to reverse (money, schema, auth, public exports, deletes, prod deploys). */
+  door_type: SpecCardDoorType
+  /** <= 280 chars; required on feature and migration. */
+  data_shape?: string
+  /** Strings the code must carry byte for byte (headers, codes, keys). */
+  verbatim_literals: string[]
+  /** Threshold logic carries >= 2 off_point / on_point pairs (`case` starts with `off_point` or `on_point`). */
+  boundary_matrix: SpecCardBoundary[]
+  /** Every error class, ending with an `otherwise:` rule. */
+  error_partition: string[]
+  /** The upstream contract a later-wave task builds on. */
+  seam_contract?: SpecCardSeam
+  /** true lets the task grow a > 500-line file by > 150 lines (the in-loop LINT_GOD_FILE_GROWTH waiver). */
+  allow_large_file?: boolean
+}
+
+export const SPEC_CARD_PLAYBOOKS: readonly SpecCardPlaybook[] = ['bugfix', 'feature', 'refactor', 'migration', 'devops']
+export const SPEC_CARD_DOOR_TYPES: readonly SpecCardDoorType[] = ['two_way', 'one_way']
+export const SPEC_CARD_WHY_MAX_CHARS = 140
+export const SPEC_CARD_DATA_SHAPE_MAX_CHARS = 280
+export const SPEC_CARD_ITEM_MAX_CHARS = 200
+export const SPEC_CARD_MAX_ITEMS = 16
+const SPEC_CARD_FIELDS = ['why', 'playbook', 'door_type', 'verbatim_literals', 'boundary_matrix', 'error_partition'] as const
+const ONE_LINE = /^[^\x00-\x1f\x7f]*$/
+
+function readSpecLine(value: unknown, path: string, errors: Errors, max: number): string | undefined {
+  const text = readString(value, path, errors, { nonEmpty: true, maxLength: max })
+  if (text !== undefined && !ONE_LINE.test(text)) errors.push(`${path}: must be one line with no control characters`)
+  return text
+}
+
+function readSpecList(value: unknown, path: string, errors: Errors): string[] | undefined {
+  const list = readStringArray(value, path, errors, { unique: true, item: { nonEmpty: true, maxLength: SPEC_CARD_ITEM_MAX_CHARS } })
+  if (list !== undefined && list.length > SPEC_CARD_MAX_ITEMS) errors.push(`${path}: at most ${SPEC_CARD_MAX_ITEMS} items, got ${list.length}`)
+  list?.forEach((item, index) => {
+    if (!ONE_LINE.test(item)) errors.push(`${path}[${index}]: must be one line with no control characters`)
+  })
+  return list
+}
+
+function checkSpecCard(value: unknown, path: string, errors: Errors): void {
+  const card = readObject(value, path, errors, SPEC_CARD_FIELDS, ['data_shape', 'seam_contract', 'allow_large_file'])
+  if (card === undefined) return
+  if (card.allow_large_file !== undefined) readBoolean(card.allow_large_file, child(path, 'allow_large_file'), errors)
+  readSpecLine(card.why, child(path, 'why'), errors, SPEC_CARD_WHY_MAX_CHARS)
+  const playbook = readEnum(card.playbook, child(path, 'playbook'), errors, SPEC_CARD_PLAYBOOKS)
+  readEnum(card.door_type, child(path, 'door_type'), errors, SPEC_CARD_DOOR_TYPES)
+  if (card.data_shape !== undefined) readSpecLine(card.data_shape, child(path, 'data_shape'), errors, SPEC_CARD_DATA_SHAPE_MAX_CHARS)
+  else if (playbook === 'feature' || playbook === 'migration') errors.push(`${child(path, 'data_shape')}: required on a ${playbook} playbook`)
+  readSpecList(card.verbatim_literals, child(path, 'verbatim_literals'), errors)
+  readSpecList(card.error_partition, child(path, 'error_partition'), errors)
+  const rows = readArray(card.boundary_matrix, child(path, 'boundary_matrix'), errors)
+  if (rows !== undefined && rows.length > SPEC_CARD_MAX_ITEMS) errors.push(`${child(path, 'boundary_matrix')}: at most ${SPEC_CARD_MAX_ITEMS} rows, got ${rows.length}`)
+  rows?.forEach((row, index) => {
+    const at = `${child(path, 'boundary_matrix')}[${index}]`
+    const entry = readObject(row, at, errors, ['case', 'input', 'expected'])
+    if (entry === undefined) return
+    for (const key of ['case', 'input', 'expected'] as const) readSpecLine(entry[key], `${at}.${key}`, errors, SPEC_CARD_ITEM_MAX_CHARS)
+  })
+  if (card.seam_contract !== undefined) {
+    const at = child(path, 'seam_contract')
+    const seam = readObject(card.seam_contract, at, errors, ['upstream_files', 'invariant'])
+    if (seam !== undefined) {
+      const files = readRepoPaths(seam.upstream_files, `${at}.upstream_files`, errors, { allowLineRange: false, allowGlobs: false }, { nonEmpty: true })
+      if (files !== undefined && files.length > 8) errors.push(`${at}.upstream_files: at most 8 files, got ${files.length}`)
+      readSpecLine(seam.invariant, `${at}.invariant`, errors, SPEC_CARD_DATA_SHAPE_MAX_CHARS)
+    }
+  }
+}
+
+export function validateSpecCard(value: unknown): ValidationResult<SpecCard> {
+  const errors: Errors = []
+  checkSpecCard(value, '$', errors)
+  return result(value, errors)
 }
 
 export type TaskMode = 'feature' | 'bugfix' | 'refactor' | 'wiring'
@@ -695,7 +784,7 @@ const TASK_FIELDS = [
 ] as const
 
 function checkTaskPacket(value: unknown, path: string, errors: Errors): void {
-  const task = readObject(value, path, errors, TASK_FIELDS, ['exclusive_resources', 'task_mode', 'test_seam'])
+  const task = readObject(value, path, errors, TASK_FIELDS, ['exclusive_resources', 'task_mode', 'test_seam', 'spec_card'])
   if (task === undefined) return
   const taskId = readString(task.task_id, child(path, 'task_id'), errors, { pattern: TOKEN_ID, patternName: 'task id' })
   readTaskTitle(task.title, child(path, 'title'), errors)
@@ -736,6 +825,7 @@ function checkTaskPacket(value: unknown, path: string, errors: Errors): void {
     const seam = readString(task.test_seam, child(path, 'test_seam'), errors, { nonEmpty: true, maxLength: TEST_SEAM_MAX_CHARS })
     if (seam !== undefined && /[\x00-\x1f\x7f]/.test(seam)) errors.push(`${child(path, 'test_seam')}: must be one line with no control characters`)
   }
+  if (task.spec_card !== undefined) checkSpecCard(task.spec_card, child(path, 'spec_card'), errors)
 
   if (tier === 'haiku' && Array.isArray(task.edit_targets) && task.edit_targets.length > 0) {
     errors.push(`${path}.edit_targets: must be empty for tier "haiku" (read-only), got ${task.edit_targets.length}`)
@@ -788,7 +878,14 @@ export type ResultPacket = {
   log_ref: string
   /** Fix tasks only: one disposition per finding id the fixer was handed. */
   dispositions?: FixDisposition[]
+  /** v0.1.16: one-line assumptions the worker made (surfaced to rev-wN). */
+  assumptions?: string[]
+  /** v0.1.16: one-line friction signals (contract gaps, seam surprises) for the post-wave seam check. */
+  friction_signals?: string[]
 }
+
+export const RESULT_SIGNAL_MAX_ITEMS = 6
+export const RESULT_SIGNAL_MAX_CHARS = 140
 
 export const RESULT_STATUSES: readonly ResultStatus[] = ['DONE', 'NEED_CONTEXT', 'SOFT_CAPPED', 'HARD_CAPPED', 'FAILED']
 
@@ -798,9 +895,14 @@ function checkResultPacket(value: unknown, path: string, errors: Errors): void {
     path,
     errors,
     ['task_id', 'status', 'files_changed', 'verify', 'notes', 'log_ref'],
-    ['commit', 'missing_files', 'dispositions'],
+    ['commit', 'missing_files', 'dispositions', 'assumptions', 'friction_signals'],
   )
   if (packet === undefined) return
+  for (const name of ['assumptions', 'friction_signals'] as const) {
+    if (packet[name] === undefined) continue
+    const list = readStringArray(packet[name], child(path, name), errors, { item: { maxLength: RESULT_SIGNAL_MAX_CHARS, pattern: /^[^\x00-\x1f\x7f]*$/, patternName: 'one line' } })
+    if (list !== undefined && list.length > RESULT_SIGNAL_MAX_ITEMS) errors.push(`${path}.${name}: at most ${RESULT_SIGNAL_MAX_ITEMS} items`)
+  }
   if (packet.dispositions !== undefined) {
     const list = readArray(packet.dispositions, child(path, 'dispositions'), errors)
     if (list !== undefined && list.length > FIX_DISPOSITIONS_MAX) errors.push(`${path}.dispositions: at most ${FIX_DISPOSITIONS_MAX} items`)
@@ -1290,10 +1392,11 @@ function checkTaskProgressRecord(value: unknown, path: string, errors: Errors): 
       'step_context_tokens',
       'peak_step_context_tokens',
     ],
-    ['current_file'],
+    ['current_file', 'door_type'],
   )
   if (task === undefined) return
   const taskId = readString(task.task_id, `${path}.task_id`, errors, { pattern: TOKEN_ID, patternName: 'task id' })
+  if (task.door_type !== undefined) readEnum(task.door_type, `${path}.door_type`, errors, ['one_way'] as const)
   readTaskTitle(task.title, `${path}.title`, errors)
   readInt(task.wave, `${path}.wave`, errors, { min: 1 })
   readString(task.worker_id, `${path}.worker_id`, errors, { pattern: TOKEN_ID, patternName: 'worker id' })
@@ -2140,6 +2243,7 @@ export const CANDIDATE_EXTRA_FIELDS = [
   'receipt_hash',
   'task_mode',
   'test_seam',
+  'spec_card',
 ] as const
 
 /** The file part of a canonical spec: `src/a.ts:3-9` -> `src/a.ts`. */
@@ -2182,6 +2286,8 @@ export type MeasuredPieceKind =
   | 'devops_skill'
   /** v0.1.16: the verify-models block (block/seam model + ledger row instructions) when verification is on. */
   | 'verify_models_skill'
+  /** v0.1.16 Michelin: the task's <SPEC_CARD> block (dynamic turn-1 context, never the static prefix). */
+  | 'spec_card'
 
 /** One injected piece of the worker's turn-1 payload. */
 export type MeasuredPiece = {
@@ -2270,6 +2376,7 @@ const PIECE_KINDS: readonly MeasuredPieceKind[] = [
   'framing',
   'devops_skill',
   'verify_models_skill',
+  'spec_card',
 ]
 const MEASUREMENT_FIELDS = [
   'receipt_version',
@@ -2766,7 +2873,11 @@ export const TELEMETRY_NEED_CONTEXT_CATEGORIES: readonly TelemetryNeedContextCat
 export const TELEMETRY_MAX_FILE_EXTENSIONS = 8
 const FILE_EXTENSION = /^\.[a-z0-9]{1,16}$/
 /** Optional on every row: v0.1.10 rows have none of them and still validate. */
-const TELEMETRY_CALIBRATION_FIELDS = ['estimate_mode', 'admitted_initial_tokens', 'admitted_slice_bytes', 'turn1_actual_tokens', 'verify_duration_ms', 'need_context_category', 'file_extensions', 'blocker_kind'] as const
+const TELEMETRY_CALIBRATION_FIELDS = ['estimate_mode', 'admitted_initial_tokens', 'admitted_slice_bytes', 'turn1_actual_tokens', 'verify_duration_ms', 'need_context_category', 'file_extensions', 'blocker_kind', 'first_pass_yield', 'rework_tokens', 'rework_ratio', 'fault_attribution'] as const
+
+/** v0.1.16: where a fault entered the pipeline (NONE when no fault was recorded). */
+export type TelemetryFaultAttribution = 'NONE' | 'PLAN_OMISSION' | 'MODEL_DRIFT' | 'LINT_CAUGHT_IN_LOOP'
+export const TELEMETRY_FAULT_ATTRIBUTIONS: readonly TelemetryFaultAttribution[] = ['NONE', 'PLAN_OMISSION', 'MODEL_DRIFT', 'LINT_CAUGHT_IN_LOOP']
 
 /** What a worker's report_blocker named (v0.1.14). */
 export type WorkerBlockerKind = 'missing_slice' | 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'
@@ -2897,6 +3008,13 @@ function checkTelemetryCalibration(row: Record<string, unknown>, errors: Errors)
   if (row.verify_duration_ms !== undefined && row.verify_duration_ms !== null) readInt(row.verify_duration_ms, '$.verify_duration_ms', errors, { min: 0 })
   if (row.need_context_category !== undefined && row.need_context_category !== null) readEnum(row.need_context_category, '$.need_context_category', errors, TELEMETRY_NEED_CONTEXT_CATEGORIES)
   if (row.blocker_kind !== undefined) readEnum(row.blocker_kind, '$.blocker_kind', errors, WORKER_BLOCKER_KINDS)
+  if (row.first_pass_yield !== undefined) readBoolean(row.first_pass_yield, '$.first_pass_yield', errors)
+  if (row.rework_tokens !== undefined) readInt(row.rework_tokens, '$.rework_tokens', errors, { min: 0 })
+  if (row.rework_ratio !== undefined) {
+    const ratio = row.rework_ratio
+    if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) errors.push('$.rework_ratio: a number in [0, 1]')
+  }
+  if (row.fault_attribution !== undefined) readEnum(row.fault_attribution, '$.fault_attribution', errors, TELEMETRY_FAULT_ATTRIBUTIONS)
   if (row.file_extensions !== undefined) {
     const list = readStringArray(row.file_extensions, '$.file_extensions', errors, { unique: true, item: { pattern: FILE_EXTENSION, patternName: 'lowercase file extension' } })
     if (list !== undefined && list.length > TELEMETRY_MAX_FILE_EXTENSIONS) errors.push(`$.file_extensions: at most ${TELEMETRY_MAX_FILE_EXTENSIONS} items, got ${list.length}`)

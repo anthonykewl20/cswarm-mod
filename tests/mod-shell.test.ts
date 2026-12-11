@@ -843,8 +843,19 @@ describe('/swarm-verify', () => {
     const h = harness(on)
     await start($)
     const runs = h.runs.length
-    expect(await slash($, 'swarm-verify', 'prove everything')).toEqual({ text: 'Usage: /swarm-verify [status | cover | run | mutate]', isTextDisplayOnly: true })
+    expect(await slash($, 'swarm-verify', 'prove everything')).toEqual({ text: 'Usage: /swarm-verify [status | cover | run | mutate | lints]', isTextDisplayOnly: true })
     expect(h.runs).toHaveLength(runs)
+  })
+
+  test('lints runs the read-only mine-lints CLI in the session repo and shows its proposal lines', async ($, on) => {
+    const lines = ['mine-lints: 1 proposal(s) from 1 lesson(s), 2 outcome row(s)', '  literal-x-fee-cents (seen 2x): Use the spec literal.']
+    const h = harness(on, { 'mine-lints': { json: { ok: true, proposals: [{ id: 'literal-x-fee-cents', forbid_regex: 'X-Fee-Cents', message: 'Use the spec literal.' }], lines } } })
+    await start($)
+    const runs = h.runs.length
+    expect(await slash($, 'swarm-verify', 'lints')).toEqual({ text: lines.join('\n'), isTextDisplayOnly: true })
+    expect(h.runs).toHaveLength(runs + 1)
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['mine-lints', '--repo', CWD, '--json'])
+    expect(h.prompts).toHaveLength(0)
   })
 })
 

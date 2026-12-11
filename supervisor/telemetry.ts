@@ -11,7 +11,7 @@ import { join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
 import { TELEMETRY_MAX_FILE_EXTENSIONS, stripLineRange, telemetryArtifactDir, telemetryRecordId, validateTelemetryOutcome } from '../shared/schemas'
-import type { ReviewPacket, TelemetryEstimateMode, TelemetryFailureCategory, TelemetryNeedContextCategory, TelemetryOutcome, TelemetryReviewVerdict } from '../shared/schemas'
+import type { ReviewPacket, TelemetryEstimateMode, TelemetryFailureCategory, TelemetryFaultAttribution, TelemetryNeedContextCategory, TelemetryOutcome, TelemetryReviewVerdict, TelemetryTaskStatus } from '../shared/schemas'
 import { CswarmError, PLUGIN_ROOT, ensureSwarmRoot, errnoOf, messageOf, writeFileAtomic } from './support'
 
 export const OUTCOMES_FILE = 'outcomes.jsonl'
@@ -242,6 +242,118 @@ export function fileExtensionsOf(editTargets: readonly string[]): string[] {
 }
 
 // ---------------------------------------------------------------------------------------------
+// First-pass yield and fault attribution (v0.1.16, pure, 0 tokens)
+
+/** What the engine saw for one task, for attributeFault. Every field defaults to "did not happen". */
+export type FaultSignals = {
+  /** plan-check codes (PLAN_CHECK_*) that fired on this task. */
+  planCheckCodes?: readonly string[]
+  /** The in-loop agent-lint caught a fault that the worker fixed before it finished. */
+  lintCaughtInLoop?: boolean
+  /** A post-worker gate stop (the task needed a gatefix pass, or stopped). */
+  gateFailed?: boolean
+  /** The wave's review failed this task (a fix cycle ran). */
+  reviewFailed?: boolean
+  /** The attempt escalated because its contract (not a file) was missing something. */
+  missingSpecEscalation?: boolean
+}
+
+/**
+ * Where a task's fault entered, first match wins: PLAN_OMISSION (plan-check codes fired, or the
+ * attempt escalated for a missing spec); LINT_CAUGHT_IN_LOOP (agent-lint caught it in the loop and
+ * neither the gate nor the review failed afterwards); MODEL_DRIFT (the gate or the review failed
+ * with no plan omission); NONE otherwise.
+ */
+export function attributeFault(signals: FaultSignals): TelemetryFaultAttribution {
+  if ((signals.planCheckCodes ?? []).length > 0 || signals.missingSpecEscalation === true) return 'PLAN_OMISSION'
+  const failedLate = signals.gateFailed === true || signals.reviewFailed === true
+  if (signals.lintCaughtInLoop === true && !failedLate) return 'LINT_CAUGHT_IN_LOOP'
+  if (failedLate) return 'MODEL_DRIFT'
+  return 'NONE'
+}
+
+export type FirstPassSignals = {
+  status: TelemetryTaskStatus
+  /** A `<worker>-gatefix` repair pass ran for the task. */
+  gatefix: boolean
+  /** Fix cycles the task's wave ran (review FAIL -> fix workers). */
+  fixCycles: number
+  /** The task's first review verdict. */
+  reviewVerdict: TelemetryReviewVerdict
+}
+
+/** DONE with no gatefix, no fix cycle and a review PASS on cycle 1 (a SKIPPED review is no pass). */
+export function firstPassYieldOf(signals: FirstPassSignals): boolean {
+  return signals.status === 'DONE' && !signals.gatefix && signals.fixCycles === 0 && signals.reviewVerdict === 'PASS'
+}
+
+/** rework / total, clamped to [0, 1] and rounded to 4 places (0 when total is 0). */
+export function reworkRatioOf(reworkTokens: number, totalTokens: number): number {
+  if (!(totalTokens > 0) || !(reworkTokens > 0)) return 0
+  return Math.round(Math.min(1, reworkTokens / totalTokens) * 10_000) / 10_000
+}
+
+/** The four optional FPY fields one task's final row carries. */
+export type TaskQuality = Required<Pick<TelemetryOutcome, 'first_pass_yield' | 'rework_tokens' | 'rework_ratio' | 'fault_attribution'>>
+
+/**
+ * One call for the engine: the task's FPY fields from what it saw. `reworkTokens` is the billed
+ * tokens of the task's gatefix and fix-worker attempts; `totalTokens` every billed token of the task
+ * (first attempt included).
+ */
+export function taskQualityOf(input: FaultSignals & FirstPassSignals & { reworkTokens: number; totalTokens: number }): TaskQuality {
+  const rework = Math.max(0, Math.round(input.reworkTokens))
+  return {
+    first_pass_yield: firstPassYieldOf(input),
+    rework_tokens: rework,
+    rework_ratio: reworkRatioOf(rework, input.totalTokens),
+    fault_attribution: attributeFault(input),
+  }
+}
+
+export type FpySummary = {
+  /** Tasks whose final row carries first_pass_yield (one per mission_id + task_id). */
+  attempts: number
+  first_pass: number
+  /** first_pass / attempts, 0 when there is none. */
+  fpy: number
+  rework_tokens: number
+  /** Token-weighted: total rework over the tasks' total billed tokens, 0..1. */
+  rework_ratio: number
+  by_fault: Record<TelemetryFaultAttribution, number>
+}
+
+/**
+ * FPY over outcomes rows. Legacy rows (no first_pass_yield) are skipped; a task seen twice keeps its
+ * last row. A task's total is rework_tokens / rework_ratio when both are > 0, else the row's
+ * total_billed_tokens.
+ */
+export function summarizeFpy(rows: readonly TelemetryOutcome[]): FpySummary {
+  const byTask = new Map<string, TelemetryOutcome>()
+  for (const row of rows) if (typeof row.first_pass_yield === 'boolean') byTask.set(`${row.mission_id}\u0000${row.task_id}`, row)
+  const by_fault: Record<TelemetryFaultAttribution, number> = { NONE: 0, PLAN_OMISSION: 0, MODEL_DRIFT: 0, LINT_CAUGHT_IN_LOOP: 0 }
+  let firstPass = 0
+  let rework = 0
+  let total = 0
+  for (const row of byTask.values()) {
+    if (row.first_pass_yield === true) firstPass++
+    if (row.fault_attribution !== undefined) by_fault[row.fault_attribution]++
+    const taskRework = row.rework_tokens ?? 0
+    rework += taskRework
+    total += taskRework > 0 && (row.rework_ratio ?? 0) > 0 ? taskRework / (row.rework_ratio as number) : Math.max(row.actual.total_billed_tokens, taskRework)
+  }
+  const attempts = byTask.size
+  return {
+    attempts,
+    first_pass: firstPass,
+    fpy: attempts === 0 ? 0 : firstPass / attempts,
+    rework_tokens: rework,
+    rework_ratio: total > 0 ? Math.min(1, rework / total) : 0,
+    by_fault,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The engine's recorder: attempts recorded as workers finish, finalized per wave or on a stop
 
 export type AttemptArtifacts = {
@@ -262,6 +374,7 @@ type Pending = { row: TelemetryOutcome; evidence: AttemptArtifacts['evidence']; 
 export class TelemetryRecorder {
   private readonly pending = new Map<string, Pending>()
   private readonly fixCycles = new Map<number, number>()
+  private readonly quality = new Map<string, Partial<TaskQuality>>()
 
   constructor(
     readonly repoRoot: string,
@@ -304,6 +417,30 @@ export class TelemetryRecorder {
     this.fixCycles.set(wave, (this.fixCycles.get(wave) ?? 0) + 1)
   }
 
+  /**
+   * v0.1.16: the task's FPY fields (taskQualityOf). Call before the wave's flushWave (or a stop's
+   * flushStopped): they land on the task's latest pending attempt row; a later call for the same
+   * task overrides field by field.
+   */
+  noteQuality(taskId: string, quality: Partial<TaskQuality>): void {
+    this.quality.set(taskId, { ...this.quality.get(taskId), ...quality })
+  }
+
+  /** The noted FPY fields on each task's highest pending attempt; the note is consumed. */
+  private withQuality(items: readonly Pending[]): void {
+    const latest = new Map<string, Pending>()
+    for (const item of items) {
+      const seen = latest.get(item.row.task_id)
+      if (seen === undefined || item.row.attempt >= seen.row.attempt) latest.set(item.row.task_id, item)
+    }
+    for (const [taskId, item] of latest) {
+      const quality = this.quality.get(taskId)
+      if (quality === undefined) continue
+      item.row = { ...item.row, ...quality }
+      this.quality.delete(taskId)
+    }
+  }
+
   private take(filter: (item: Pending) => boolean): Pending[] {
     const out: Pending[] = []
     for (const [id, item] of this.pending) {
@@ -335,6 +472,7 @@ export class TelemetryRecorder {
   /** A merged wave: its attempts are final with the review verdict and the wave's fix cycles. */
   async flushWave(wave: number): Promise<TelemetryOutcome[]> {
     const items = this.take(item => item.row.wave === wave)
+    this.withQuality(items)
     const rows = items.map(item => (item.row = this.withFixCycles(item.row)))
     for (const item of items) this.writeFailure(item, item.row.review.failure_category === 'NONE' ? '' : `wave ${wave} merged after review ${item.row.review.opus_verdict}`, undefined)
     await appendTelemetryRows(this.repoRoot, rows)
@@ -348,6 +486,7 @@ export class TelemetryRecorder {
    */
   async flushStopped(stop: StopSummary): Promise<TelemetryOutcome[]> {
     const items = this.take(() => true)
+    this.withQuality(items)
     const stopCategory = failureCategoryOfCode(stop.code)
     const noActionableFix = stop.code === 'REVIEW_FAILED' && /no actionable fix/.test(stop.reason)
     for (const item of items) {

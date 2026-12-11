@@ -68,8 +68,8 @@ const MAIN_CHAT_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Skill'
 const WORKER_TOOL_PREFIX = 'mcp__cswarm-tools__'
 /** Slash commands only the person may run: the model may not reach them through the Skill tool. */
 const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['approve', 'swarm', 'swarm-abort', 'swarm-doctor', 'swarm-mode', 'swarm-reset', 'swarm-status', 'swarm-tokens', 'swarm-verify'])
-/** The `/swarm-verify` subcommands (the CLI's `verify <sub>`); anything else gets the usage line. */
-const VERIFY_SUBCOMMANDS: ReadonlySet<string> = new Set(['status', 'cover', 'run', 'mutate'])
+/** The `/swarm-verify` subcommands (the CLI's `verify <sub>`, and `lints` -> `mine-lints`); anything else gets the usage line. */
+const VERIFY_SUBCOMMANDS: ReadonlySet<string> = new Set(['status', 'cover', 'run', 'mutate', 'lints'])
 const PERSON_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
 /** The host-file tools a strict Main Chat is refused with the host-ops reason. */
 const HOST_EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
@@ -763,7 +763,7 @@ export const register: Register = on => {
       .register({
         name: 'swarm-verify',
         description: 'Show or run the git-tracked verify ledger (verify/ledger.tsv).',
-        argumentHint: '[status | cover | run | mutate]',
+        argumentHint: '[status | cover | run | mutate | lints]',
         isTerminalOnly: true,
       })
       .catch(() => undefined)
@@ -1140,13 +1140,14 @@ export const register: Register = on => {
   }))
 
   // /swarm-verify (person-only, 0 LLM tokens): the verify ledger's status, coverage, re-check or
-  // mutation run, through the CLI's `verify` subcommand, scoped to the session repo.
+  // mutation run, through the CLI's `verify` subcommand, scoped to the session repo. `lints`
+  // (v0.1.16) shows the read-only agent-lint rule proposals mined from telemetry and lessons.
   on('command.run', { command: 'swarm-verify' }, async ($, e) => {
     const [first = 'status', ...rest] = e.args.trim().split(/\s+/).filter(word => word !== '')
     const sub = first.toLowerCase()
-    if (!VERIFY_SUBCOMMANDS.has(sub)) return { text: 'Usage: /swarm-verify [status | cover | run | mutate]', isTextDisplayOnly: true as const }
+    if (!VERIFY_SUBCOMMANDS.has(sub)) return { text: 'Usage: /swarm-verify [status | cover | run | mutate | lints]', isTextDisplayOnly: true as const }
     const cwd = await cwdOf($)
-    const out = await cli($, cwd, ['verify', sub, ...rest, '--repo', cwd, '--json'])
+    const out = await cli($, cwd, sub === 'lints' ? ['mine-lints', '--repo', cwd, '--json'] : ['verify', sub, ...rest, '--repo', cwd, '--json'])
     const lines = out.json !== null && Array.isArray(out.json.lines) ? out.json.lines.map(String) : []
     if (lines.length === 0) {
       const { code, message } = errorOf(out.json)

@@ -52,6 +52,8 @@ export type TaskProgressRecord = {
   /** Context-window occupancy of the latest request (what the circuit breaker gates on). */
   step_context_tokens: number
   peak_step_context_tokens: number
+  /** v0.1.16 Michelin: set by plan-waves when the task's spec_card says one_way (hard to reverse once merged). */
+  door_type?: 'one_way'
 }
 
 export type LedgerRole = 'scout' | 'orchestrator' | 'worker' | 'fix_worker' | 'reviewer'
@@ -219,6 +221,15 @@ export type TelemetryOutcome = {
   file_extensions?: string[]
   /** v0.1.14: the kind a worker's report_blocker named, when it ended the attempt. */
   blocker_kind?: 'missing_slice' | 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'
+  // v0.1.16 first-pass-yield ratchet. Optional: older rows carry none of them.
+  /** DONE with no gatefix, no fix cycle and review PASS on cycle 1. */
+  first_pass_yield?: boolean
+  /** Billed tokens of gatefix and fix-worker attempts for the task. */
+  rework_tokens?: number
+  /** rework_tokens / total billed tokens of the task, 0..1. */
+  rework_ratio?: number
+  /** Where the fault entered: NONE when no fault was recorded. */
+  fault_attribution?: 'NONE' | 'PLAN_OMISSION' | 'MODEL_DRIFT' | 'LINT_CAUGHT_IN_LOOP'
 }
 
 export type TelemetryEstimateMode = 'count_tokens' | 'pessimistic_fallback'

@@ -2,7 +2,7 @@
 // `.swarm/` hygiene, the budget policy and git.
 import { spawnSync } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, constants as fsConstants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -81,6 +81,27 @@ export function loadPolicy(path: string = POLICY_PATH): LoadedPolicy {
   const verdict = validateBudgetPolicy(parsed)
   if (!verdict.ok) throw new CswarmError('INVALID_POLICY', `budget policy ${path} is invalid`, verdict.errors)
   return { policy: verdict.value, policyHash: sha256Hex(canonicalJson(verdict.value)), path }
+}
+
+/**
+ * The first `max` bytes of a regular file, reading no more than that: a multi-GB file costs one
+ * small buffer, not its whole size. Throws when the path cannot be opened or is not a regular file.
+ */
+export function readFilePrefix(path: string, max: number): Buffer {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0))
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`)
+    const buffer = Buffer.alloc(Math.max(0, max))
+    let got = 0
+    while (got < buffer.length) {
+      const n = readSync(fd, buffer, got, buffer.length - got, got)
+      if (n === 0) break
+      got += n
+    }
+    return buffer.subarray(0, got)
+  } finally {
+    closeSync(fd)
+  }
 }
 
 export function readJsonFile(path: string, code: string, what: string): unknown {

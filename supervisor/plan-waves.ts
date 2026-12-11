@@ -30,12 +30,17 @@ import type {
   BudgetPolicy,
   BudgetReceipt,
   OutcomeAnchor,
+  SpecCard,
   TaskMode,
   TaskPacket,
   TaskProgressRecord,
   WaveProofGate,
 } from '../shared/schemas'
 import { isTestFilePath } from './anti-slack'
+import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock } from './spec-card'
+import { planCheck } from './plan-check'
+import type { PlanCheckTask } from './plan-check'
+import { READ_MAX_BYTES, missionLiteralsOf, oneWaySignalsOf } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, readTaskPackets, resolveBaseBranch, withBoardLock, writeBoardAtomic, writeTaskPackets } from './board-store'
 import {
   CswarmError,
@@ -45,6 +50,7 @@ import {
   hmacSha256Hex,
   loadPolicy,
   messageOf,
+  readFilePrefix,
   readJsonFile,
   readReceiptKey,
   resolveCommit,
@@ -216,6 +222,7 @@ function packetOf(task: Record<string, unknown>, payload: BudgetManifestPayload,
     // Not budget fields: the receipt does not cover them, the packet carries them to the worker and reviewer.
     ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode as TaskMode }),
     ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam as string }),
+    ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card as SpecCard }),
   }
 }
 
@@ -432,6 +439,12 @@ function verifyReceipt(
   if (!verdict.ok) {
     return { issue: { code: 'INVALID_RECEIPT', message: `task ${id}: receipt is malformed: ${verdict.errors.join('; ')}`, task_id: id } }
   }
+  // v0.1.16 Michelin: the worker sees the card's <SPEC_CARD> block, so its measured bytes must be the planned card's.
+  const card = task.raw.spec_card === undefined ? 0 : Buffer.byteLength(renderSpecCardBlock(task.raw.spec_card as SpecCard), 'utf8')
+  const measured = verdict.value.largest_first_breakdown.find(piece => piece.kind === 'spec_card')?.bytes ?? 0
+  if (card !== measured) {
+    return { issue: { code: 'MANIFEST_RECEIPT_MISMATCH', message: `task ${id}: spec_card changed after measurement (${measured} measured bytes, ${card} planned); re-measure`, task_id: id } }
+  }
   return { receipt: verdict.value }
 }
 
@@ -614,6 +627,7 @@ function renderPlan(
         ...(candidate.pickup_pr === undefined ? [] : [`PR ${candidate.pickup_pr}`]),
       ]
       if (pickup.length > 0) lines.push(`  - picks up from ${pickup.join(' · ')}`)
+      if (isOneWayDoor(packet)) lines.push(`  - ${ONE_WAY_DOOR_CALLOUT} hard to reverse once merged: ${packet.spec_card?.why ?? ''}`)
     }
     const waveOutcomes = [...new Set(wave.task_ids.flatMap(id => (packets.get(id) as TaskPacket).satisfies_outcomes))].sort(compareCodeUnits)
     const waveProofs = [
@@ -662,6 +676,42 @@ function renderPlan(
 
 // ---------------------------------------------------------------------------------------------
 // Plan
+
+/** A repo file's hard-to-reverse signals by path and content (the first READ_MAX_BYTES), as plan-prep scans them. */
+export function repoOneWaySignals(root: string): (path: string) => string[] {
+  return path => {
+    let content = ''
+    try {
+      content = readFilePrefix(join(root, ...path.split('/')), READ_MAX_BYTES).toString('utf8')
+    } catch {
+      content = ''
+    }
+    return oneWaySignalsOf(path, content)
+  }
+}
+
+/**
+ * The plan check over `tasks`. A replan passes the merged waves' packets as `merged`: they resolve
+ * depends_on seams and count toward the mission literals, but only the new tasks are reported.
+ */
+function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks: readonly Candidate[], merged: readonly PlanCheckTask[] = []): PlanIssue[] {
+  const checked: PlanCheckTask[] = tasks.map(task => ({
+    task_id: task.task_id,
+    contract: task.payload.contract,
+    edit_targets: task.payload.edit_targets,
+    read_only_refs: task.payload.read_only_refs,
+    depends_on: task.depends_on,
+    ...(task.raw.spec_card === undefined ? {} : { spec_card: task.raw.spec_card as SpecCard }),
+  }))
+  if (!checked.some(task => task.spec_card !== undefined)) return []
+  const ids = new Set(checked.map(task => task.task_id))
+  const found = planCheck({ tasks: [...merged, ...checked], missionLiterals: missionLiteralsOf(root, mission), oneWaySignals: repoOneWaySignals(root) })
+  return found.filter(issue => issue.task_id === undefined || ids.has(issue.task_id)).map(issue => ({
+    code: issue.code,
+    message: `${issue.message}; fix the spec_card (or contract), re-measure and plan_waves again`,
+    ...(issue.task_id === undefined ? {} : { task_id: issue.task_id }),
+  }))
+}
 
 /**
  * Plans the waves. The whole read-check-write runs under the board lock that board-store's
@@ -765,6 +815,9 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
       }
     }
   }
+  // v0.1.16 Michelin: the $0 plan check (spec cards hold the mission's literals, boundaries, error
+  // partitions, seams and door types). A plan with no spec_card passes unchanged.
+  issues.push(...michelinPlanIssues(root, draft.mission, tasks))
   if (issues.length > 0) fail(issues)
 
   // Pack, stamp and validate.
@@ -795,6 +848,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
         max_turns: policy[packet.tier].maxTurns,
         step_context_tokens: 0,
         peak_step_context_tokens: 0,
+        ...(isOneWayDoor(packet) ? { door_type: 'one_way' as const } : {}),
       }
     }
     return { wave_number: n, phase: 'QUEUED', task_ids: ids, review_cycles: 0, reviewer_id: `reviewer-w${n}` }
@@ -977,12 +1031,14 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
         }
       }
     }
+    const { packets: oldPackets } = readTaskPackets(root)
+    const keptPackets = oldPackets.filter(packet => keptIds.has(packet.task_id))
+    // v0.1.16 Michelin: the same plan check as plan_waves, so a replanned card SpawnGate would refuse is refused here.
+    issues.push(...michelinPlanIssues(root, previous.mission, tasks, keptPackets))
     if (issues.length > 0) fail(issues)
 
     const packable = tasks.map(task => ({ ...task, depends_on: deps.get(task.task_id) ?? [] }))
     const waveIds = packWaves(packable, maxPerWave, new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial])))
-    const { packets: oldPackets } = readTaskPackets(root)
-    const keptPackets = oldPackets.filter(packet => keptIds.has(packet.task_id))
     const usedWorkers = new Set(keptPackets.map(packet => packet.worker_id))
     const packets: TaskPacket[] = []
     const records: Record<string, TaskProgressRecord> = Object.fromEntries([...keptIds].map(id => [id, previous.tasks[id] as TaskProgressRecord]))
@@ -1011,6 +1067,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
           max_turns: policy[packet.tier].maxTurns,
           step_context_tokens: 0,
           peak_step_context_tokens: 0,
+          ...(isOneWayDoor(packet) ? { door_type: 'one_way' as const } : {}),
         }
       }
       return { wave_number: n, phase: 'QUEUED', task_ids: ids, review_cycles: 0, reviewer_id: `reviewer-w${n}` }

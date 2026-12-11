@@ -20,6 +20,8 @@ import type { PlanBlocker, PlanBlockerCode } from '../shared/task-audit'
 import { isVerifyOutputPath } from '../shared/verify-paths'
 import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket, WorkerBlockerKind } from '../shared/schemas'
+import { fastTscCheck, formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
+import type { AgentLintFinding, AgentLintRule, ChangedFile } from './agent-lint'
 import { EditVerifyTracker, detectVacuousVerify, readLogForScan } from './anti-slack'
 import { runGhRead } from './gh-read'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest } from './workflow-audit'
@@ -128,7 +130,7 @@ export type ProgressPatch = {
 }
 
 /** `passed` is exit 0 with real tests: a vacuous test run (`vacuous`) exits 0 yet never passes. */
-export type VerifyRecord = { cmd: string; exitCode: number; passed: boolean; excerpt: string; logPath: string; fingerprint: string; vacuous?: boolean; /** Wall-clock ms of the run (the micro-mutator's baseline). */ durationMs?: number }
+export type VerifyRecord = { cmd: string; exitCode: number; passed: boolean; excerpt: string; logPath: string; fingerprint: string; vacuous?: boolean; /** Wall-clock ms of the run (the micro-mutator's baseline). */ durationMs?: number; /** v0.1.16: in-loop agent-lint codes that failed this run (empty or absent when clean). */ lintCodes?: string[] }
 
 /** In-process planning hooks the orchestrator's measure_task / plan_waves call (no shell, no skill dir). */
 export type OrchestratorTools = {
@@ -757,6 +759,69 @@ function writeTarget(session: Session, args: { path: string; content: string }):
   return `ok: wrote ${Buffer.byteLength(args.content, 'utf8')} bytes to ${target.path}`
 }
 
+/** In-loop agent lint: files above this many bytes are skipped (the lint is $0 and < 50 ms). */
+const IN_LOOP_LINT_MAX_FILE_BYTES = 1024 * 1024
+const IN_LOOP_TSC_TIMEOUT_MS = 5_000
+/** verify/agent-lint.json of the repo root, loaded once per agent run. */
+const lintRulesBySession = new WeakMap<Session, AgentLintRule[]>()
+
+function sessionLintRules(session: Session): AgentLintRule[] {
+  let rules = lintRulesBySession.get(session)
+  if (rules === undefined) {
+    rules = loadAgentLintRules(session.request.repoRoot).rules
+    lintRulesBySession.set(session, rules)
+  }
+  return rules
+}
+
+/** The task's edit targets as they are now in the worktree, against HEAD (`''` when new or absent). */
+function editTargetChanges(cwd: string, editTargets: readonly string[]): ChangedFile[] {
+  const out: ChangedFile[] = []
+  const paths = new Set(editTargets.flatMap(spec => {
+    const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
+    return parsed.ok ? [parsed.filePath] : []
+  }))
+  for (const path of paths) {
+    let after: string
+    try {
+      const abs = join(cwd, ...path.split('/'))
+      const stat = lstatSync(abs)
+      if (!stat.isFile() || stat.size > IN_LOOP_LINT_MAX_FILE_BYTES) continue
+      after = readFileSync(abs, 'utf8')
+    } catch {
+      continue
+    }
+    const shown = spawnSync('git', ['-C', cwd, 'show', `HEAD:${path}`], { encoding: 'utf8', maxBuffer: IN_LOOP_LINT_MAX_FILE_BYTES * 2, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } })
+    const before = shown.status === 0 && typeof shown.stdout === 'string' ? shown.stdout : ''
+    out.push({ path, before, after })
+  }
+  return out
+}
+
+/**
+ * v0.1.16 Michelin: the $0 agent lint over the worker's edit targets (spec literals, tautological
+ * tests, god-file growth, verify/agent-lint.json rules) plus the repo's own fast tsc when verify
+ * passed. Findings on an untouched file count only for a missing spec literal; tsc findings count
+ * only on edit targets, so a repo's pre-existing type errors elsewhere never block the worker.
+ */
+async function inLoopLint(session: Session, task: TaskPacket, commandPassed: boolean): Promise<AgentLintFinding[]> {
+  const cwd = session.request.cwd
+  const changed = editTargetChanges(cwd, task.edit_targets)
+  const touched = new Set(changed.filter(file => file.before !== file.after).map(file => file.path))
+  const findings = runAgentLint({
+    repoRoot: session.request.repoRoot,
+    cwd,
+    changedFiles: changed,
+    specLiterals: task.spec_card?.verbatim_literals ?? [],
+    // God-file growth binds only carded tasks (legacy tasks keep the pre-Michelin lint); the card can waive it.
+    allowLargeFile: task.spec_card === undefined || task.spec_card.allow_large_file === true,
+    rules: sessionLintRules(session),
+  }).filter(finding => finding.code === 'LINT_MISSING_SPEC_LITERAL' || touched.has(finding.file))
+  if (!commandPassed || findings.length > 0 || touched.size === 0) return findings
+  const targets = new Set(changed.map(file => file.path))
+  return (await fastTscCheck(cwd, task.verify_cmd, IN_LOOP_TSC_TIMEOUT_MS)).filter(finding => targets.has(finding.file.replace(/^\.\//, '')))
+}
+
 async function runVerify(session: Session): Promise<string> {
   const task = session.request.task
   if (task === undefined || task.verify_cmd.trim() === '') throw new CswarmError('NO_VERIFY_CMD', 'this task has no verify_cmd; finish with the final packet, or report_blocker kind contradictory_spec if the change needs a check')
@@ -777,15 +842,19 @@ async function runVerify(session: Session): Promise<string> {
   // v0.1.16: touched workflows, actions, dependabot.yml and CODEOWNERS pass the $0 workflow audit too.
   const audited = task.edit_targets.filter(path => devopsAuditKind(path) !== undefined)
   const audit = audited.length === 0 ? undefined : auditDevopsFiles(session.request.cwd, audited, { touched: true })
-  const passed = run.exitCode === 0 && !vacuous.vacuous && (audit === undefined || audit.blocking === 0)
-  session.verifyRuns.push({ cmd: task.verify_cmd, exitCode: run.exitCode, passed, excerpt: run.excerpt, logPath, fingerprint, durationMs: run.durationMs, ...(vacuous.vacuous ? { vacuous: true } : {}) })
+  const commandPassed = run.exitCode === 0 && !vacuous.vacuous && (audit === undefined || audit.blocking === 0)
+  const lint = await inLoopLint(session, task, commandPassed)
+  const lintCodes = [...new Set(lint.map(finding => finding.code))]
+  const passed = commandPassed && lint.length === 0
+  session.verifyRuns.push({ cmd: task.verify_cmd, exitCode: run.exitCode, passed, excerpt: run.excerpt, logPath, fingerprint, durationMs: run.durationMs, ...(vacuous.vacuous ? { vacuous: true } : {}), ...(lintCodes.length > 0 ? { lintCodes } : {}) })
   session.editVerify.noteVerify(passed)
   const answer = compactVerifyOutput({ exitCode: run.exitCode, durationMs: run.durationMs, timedOut: run.timedOut, raw, logPath: swarmRelativeLogPath(logPath) })
   const note = vacuous.vacuous
     ? `\nVACUOUS_VERIFY_NO_TESTS: the command exited 0 but ran no test ("${vacuous.marker}"); this run does not count as passing. Add the test at the task's test_seam so verify_cmd runs it.`
     : ''
   const auditNote = audit === undefined || audit.findings.length === 0 ? '' : `\n${formatAuditDigest(audit, 12)}${audit.blocking > 0 ? '\nFix every BLOCK line (or waive it in the file with # cswarm-waive: DEVOPS-0N <reason>), then run_verify again.' : ''}`
-  return `${answer}${note}${auditNote}`
+  const lintNote = lint.length === 0 ? '' : `\n${formatAgentLintFindings(lint)}\nFix every LINT line above (the spec card's literals verbatim, real assertions), then run_verify again.`
+  return `${answer}${note}${auditNote}${lintNote}`
 }
 
 /**
@@ -931,6 +1000,7 @@ const candidateShape = {
   receipt_hash: z.string().describe("The receipt_hash measure_task answered ADMIT with, unchanged.").optional(),
   task_mode: z.enum(TASK_MODES as [string, ...string[]]).describe('How the worker proves it: feature (default), bugfix, refactor or wiring.').optional(),
   test_seam: z.string().max(TEST_SEAM_MAX_CHARS).describe('The public interface the tests cross: API, CLI, endpoint or package boundary.').optional(),
+  spec_card: z.object({}).loose().describe('Rule 2c card; the worker gets it as <SPEC_CARD>.').optional(),
 }
 const candidateArg = z.object(candidateShape).loose()
 /** Candidates one batched measure_task call takes. */

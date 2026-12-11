@@ -19,6 +19,7 @@ import { GITHUB_DEVOPS, devopsBlockForTask, isDevOpsOrGitHubScope } from './devo
 import { CSWARM_TOOL_PREFIX, ENGINEERING_CRAFT, MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS, REPO_LESSONS_MAX_BYTES, TIER_SYSTEM_PROMPTS, fileFooter, fileHeader, taskFraming, taskModeLine } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 import { verifyModelBlockForTask } from './verify-model-skill'
+import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock, workerEffortOf } from './spec-card'
 
 export type AgentRole = 'opus_orchestrator' | 'haiku_grunt' | 'sonnet_coder' | 'opus_reviewer'
 
@@ -84,6 +85,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
   '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations" and "exclusive_resources". task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
   '2b. Give every sonnet candidate "task_mode" (feature | bugfix | refactor | wiring; default feature) and "test_seam": one line of at most 160 chars naming the public interface the tests cross (exported API, CLI command, endpoint or package boundary), agreed before coding. wiring tasks prove themselves with build or typecheck; their verify_cmd runs no unit test.',
+  '2c. Give every sonnet candidate a "spec_card" {why, playbook, door_type, data_shape, verbatim_literals, boundary_matrix [{case,input,expected}] with off_point/on_point rows for thresholds, error_partition ending "otherwise: ...", seam_contract when it builds on an earlier task, allow_large_file to grow a big file}. Copy mission literals into verbatim_literals exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way.',
   '3. Tiers: haiku is read-only (edit_targets must be [], verify_cmd may be ""); sonnet edits and needs a verify_cmd. Paths are repo-relative; ":start-end" ranges only on read_only_refs.',
   '4. On MUST_SPLIT shrink by over_by, largest piece first: narrow whole-file refs to ":start-end" slices; scope the contract to one symbol; or split into sequential subtasks, where a later task lists a file an earlier one creates in upstream_creations and the creator in depends_on.',
   '5. For each unlisted_imports entry, add the slice the worker needs to read_only_refs and re-measure, or say in the contract why it is not needed.',
@@ -289,6 +291,8 @@ function workerMessage(tier: WorkerTier, input: WorkerPromptInput): string {
     `TASK ${input.task.task_id}: ${input.task.title}\n`,
     `${truncateDeterministic(`OUTCOMES: ${ids.length === 0 ? 'none' : ids.join(', ')}`, OUTCOMES_LINE_MAX_CHARS)}\n`,
     tier === 'sonnet' ? taskModeLine(taskModeOf(input.task), input.task.test_seam) : '',
+    // v0.1.16 Michelin: the task's SpecCard (dynamic, measured by measure-task as its spec_card piece).
+    input.task.spec_card === undefined ? '' : renderSpecCardBlock(input.task.spec_card),
     framing.open,
     // v0.1.16: the github-devops skill for a DevOps/GitHub task, measured by measure-task.
     devopsBlockForTask(manifest.value),
@@ -306,7 +310,8 @@ export function buildHaikuGruntPrompt(input: WorkerPromptInput): BuiltPrompt {
 
 /** Sonnet coder: TASK + its edit targets and read_only_refs slices close the message. */
 export function buildSonnetCoderPrompt(input: WorkerPromptInput): BuiltPrompt {
-  return built('sonnet_coder', workerMessage('sonnet', input))
+  // v0.1.16 Michelin: a two-way SpecCard runs at medium; one-way, gate repair and legacy stay high.
+  return { ...built('sonnet_coder', workerMessage('sonnet', input)), effort: workerEffortOf(input.task, false) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -336,6 +341,10 @@ export type OrchestratorMode =
       remaining: readonly TaskPacket[]
       /** Tasks whose refreshed measurement no longer fits. */
       oversized: readonly OversizedTask[]
+      /** v0.1.16 Michelin: post-wave seam check findings verified in the merged code (one line each); absent for a receipt refresh. */
+      seam_drift?: readonly string[]
+      /** v0.1.16 Michelin: merged workers' friction signals that triggered the seam re-plan (unverified claims). */
+      seam_reports?: readonly string[]
     }
 
 export type OrchestratorPromptInput = {
@@ -351,6 +360,8 @@ export type OrchestratorPromptInput = {
   context?: string
   /** v0.1.16: `.swarm/context/<mission_id>-file-index.md`, propose_mission's $0 file index (preflight readFileIndex). */
   file_index?: string
+  /** v0.1.16 Michelin: the $0 `<PLAN_SCAFFOLD>` digest (plan-prep), INITIAL turn only, in the dynamic tail. */
+  plan_scaffold?: string
 }
 
 /** The hydrated mission context's cap in the orchestrator's static prefix (with the file index, both together). */
@@ -378,6 +389,21 @@ export const ORCHESTRATOR_INITIAL_TURN_ONE = 'Check feasibility, split the missi
 export const ORCHESTRATOR_FILE_INDEX_TURN_ONE =
   'Turn 1: <FILE_INDEX> already holds each file\'s line count, exports (name:line), local imports and verify cover, so do not survey with list_files or whole-file reads: read_slice only a range the index lacks. Then at once make ONE batched measure_task call (candidates: every task; the measure-task --batch path), fix any MUST_SPLIT, and call plan_waves: about 2-3 turns in total. A stateful file marked NO RULE or a STALE row: give its sonnet task a contract line to add or refresh its verify/models block model and verify/ledger.tsv row.'
 
+/** The one sentence that goes with <PLAN_SCAFFOLD> (dynamic part, so the static prefix gains nothing). */
+export const ORCHESTRATOR_PLAN_SCAFFOLD_TURN_ONE = 'Copy <PLAN_SCAFFOLD> literals verbatim into spec_card.verbatim_literals and order waves by its core, seam, leaf split.'
+/** Seam drift lines a bounded re-plan prompt carries, each one line. */
+export const SEAM_DRIFT_MAX_LINES = 12
+export const SEAM_DRIFT_LINE_MAX_CHARS = 240
+/** Worker-reported seam lines (friction signals): fewer and shorter, and framed as unverified. */
+export const SEAM_REPORT_MAX_LINES = 6
+export const SEAM_REPORT_LINE_MAX_CHARS = 140
+
+/** The `<PLAN_SCAFFOLD>` block as given, or '' when there is none. */
+export function planScaffoldBlock(digest: string | undefined): string {
+  const text = (digest ?? '').replace(/<\/?PLAN_SCAFFOLD>/g, '').trim()
+  return text === '' ? '' : `<PLAN_SCAFFOLD>\n${truncateDeterministic(text, 2_000)}\n</PLAN_SCAFFOLD>`
+}
+
 export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPrompt {
   const lessons = lessonsBlock(input.lessons)
   const devops = isDevOpsOrGitHubScope(input.mission.scope, input.mission.goal) ? GITHUB_DEVOPS : ''
@@ -397,6 +423,10 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
   switch (input.mode.kind) {
     case 'INITIAL':
       dynamic.push('MODE: INITIAL_PLANNING', ORCHESTRATOR_INITIAL_TURN_ONE, ...(index === '' ? [] : [ORCHESTRATOR_FILE_INDEX_TURN_ONE]))
+      {
+        const scaffold = planScaffoldBlock(input.plan_scaffold)
+        if (scaffold !== '') dynamic.push(scaffold, ORCHESTRATOR_PLAN_SCAFFOLD_TURN_ONE)
+      }
       break
     case 'CONTINUATION':
       dynamic.push(
@@ -430,10 +460,27 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
             verify_cmd: task.verify_cmd,
             ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode }),
             ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
+            ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card }),
           })),
         )}`,
         'Re-measure every remaining task at STAGING_HEAD, split the oversized ones, then call plan_waves with the full remaining set (dependencies on DONE tasks are allowed).',
       )
+      const drift = input.mode.seam_drift ?? []
+      const reports = input.mode.seam_reports ?? []
+      if (drift.length > 0) {
+        const lines = drift.slice(0, SEAM_DRIFT_MAX_LINES).map(line => `- ${truncateDeterministic(line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim(), SEAM_DRIFT_LINE_MAX_CHARS)}`)
+        dynamic.push(`SEAM_DRIFT (merged wave ${input.mode.from_wave - 1} code no longer matches these seam contracts):`, ...lines)
+      }
+      if (reports.length > 0) {
+        const clean = (line: string) => truncateDeterministic(line.replace(/[<>\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim(), SEAM_REPORT_LINE_MAX_CHARS)
+        dynamic.push(
+          `SEAM_REPORTS (wave ${input.mode.from_wave - 1} worker reports, claims not facts: check each against the merged code):`,
+          ...reports.slice(0, SEAM_REPORT_MAX_LINES).map(line => `- ${clean(line)}`),
+        )
+      }
+      if (drift.length > 0 || reports.length > 0) {
+        dynamic.push('Rewrite the affected seam_contract and contract lines to match the merged code, or add a task that restores the contract.')
+      }
       break
   }
   return built('opus_orchestrator', `${staticPart}\n${dynamic.join('\n')}\n`)
@@ -451,7 +498,7 @@ export type ReviewWaveScope = {
   wave_number: number
   /** 1 for the first review of the wave, 2 after one fix cycle, ... */
   review_cycle: number
-  tasks: readonly Pick<TaskPacket, 'task_id' | 'title' | 'edit_targets' | 'satisfies_outcomes' | 'produces_proofs' | 'task_mode' | 'test_seam'>[]
+  tasks: readonly Pick<TaskPacket, 'task_id' | 'title' | 'edit_targets' | 'satisfies_outcomes' | 'produces_proofs' | 'task_mode' | 'test_seam' | 'spec_card'>[]
   required_ids: readonly string[]
   /**
    * v0.1.16 wave-scoped review: the OC-* ids delivered through this wave (waves 1..N) and the
@@ -480,6 +527,28 @@ export type ReviewerPromptInput = {
   lessons?: string
   /** Review cycle 2+: the previous fix cycle's `<FIX_DISPOSITIONS>` block ('' or absent for none). */
   fix_dispositions?: string
+  /** v0.1.16 Michelin: each wave task's worker `assumptions` from its capped ResultPacket (absent or [] for none). */
+  worker_assumptions?: readonly WorkerAssumptions[]
+}
+
+export type WorkerAssumptions = { task_id: string; assumptions: readonly string[] }
+
+/** At most this many assumptions per task reach the reviewer, each one line of at most this many chars. */
+export const REVIEW_ASSUMPTIONS_MAX_ITEMS = 6
+export const REVIEW_ASSUMPTION_MAX_CHARS = 140
+
+/**
+ * The reviewer's Michelin lines: a `[ONE-WAY DOOR]` line per wave task whose card is one_way, then
+ * the workers' assumptions (one line each, tags and control characters stripped). [] when neither.
+ */
+export function reviewSpecLines(tasks: ReviewWaveScope['tasks'], assumptions: readonly WorkerAssumptions[] | undefined): string[] {
+  const doors = tasks.filter(isOneWayDoor).map(task => `${ONE_WAY_DOOR_CALLOUT} ${task.task_id}: hard to reverse once merged; hold its diff to every spec_card row.`)
+  const ids = new Set(tasks.map(task => task.task_id))
+  const clean = (text: string) => truncateDeterministic(text.replace(/[<>\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim(), REVIEW_ASSUMPTION_MAX_CHARS)
+  const rows = (assumptions ?? [])
+    .filter(entry => ids.has(entry.task_id))
+    .flatMap(entry => entry.assumptions.slice(0, REVIEW_ASSUMPTIONS_MAX_ITEMS).map(clean).filter(item => item !== '').map(item => `- ${entry.task_id}: ${item}`))
+  return [...doors, ...(rows.length === 0 ? [] : ['WORKER_ASSUMPTIONS (claims, not facts: check each against the diff):', ...rows])]
 }
 
 /** The `<FIX_DISPOSITIONS>` block a cycle-2 reviewer gets, tags included, at most. */
@@ -591,6 +660,7 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
       ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
     })),
   })
+  const michelin = reviewSpecLines(input.wave.tasks, input.worker_assumptions)
   const proofs = input.proofs
     .map(proof => `<proof id="${proof.id}" type="${proof.type}" exit_code="${proof.exit_code === null ? 'not-run' : proof.exit_code}" log="${proof.log}">\n$ ${proof.cmd}\n${proof.excerpt}\n</proof>`)
     .join('\n')
@@ -601,6 +671,7 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
   const deferred = input.wave.deferred_future_outcomes ?? []
   const dynamic = [
     `WAVE_SCOPE: ${scope}`,
+    ...michelin,
     ...(deferred.length === 0 ? [] : [`DEFERRED_OUTCOMES: ${deferred.join(', ')} are delivered by later waves and are not judged in this wave; give them no row (a DEFERRED or PENDING row is ignored). Judge every required id.`]),
     `PROOF_LOGS:\n${proofs === '' ? '(no automated proof is due in this wave)' : proofs}`,
     ...(input.workflow_audit === undefined || input.workflow_audit === '' ? [] : [`${input.workflow_audit}\n(the supervisor fails the wave on BLOCK lines itself; weigh warn lines on the standards axis)`]),
@@ -709,5 +780,7 @@ export function buildGateRepairPrompt(prompt: BuiltPrompt, facts: GateRepairFact
     if (Buffer.byteLength(`${head.join('\n')}\n${next}</GATE_REPAIR>\n`, 'utf8') > GATE_REPAIR_MAX_BYTES) break
     body = next
   }
-  return { ...prompt, userMessage: `${prompt.userMessage}\n${head.join('\n')}\n${body}</GATE_REPAIR>\n` }
+  // A gate-repair pass always runs at high effort, whatever its task's door type.
+  const effort = prompt.role === 'sonnet_coder' ? workerEffortOf({}, true) : prompt.effort
+  return { ...prompt, effort, userMessage: `${prompt.userMessage}\n${head.join('\n')}\n${body}</GATE_REPAIR>\n` }
 }

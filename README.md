@@ -48,7 +48,7 @@ cd /your/repo && claude --plugin-dir /path/to/cswarm-mod
 
 Then type `/swarm-doctor` in Claude Code. It checks the install and the repo offline and costs 0 tokens.
 
-**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.16.tgz` (1,122,709 bytes, packed) from the `v0.1.16` GitHub Release; it already contains `dist/`.
+**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.16.tgz` (1,194,942 bytes, packed) from the `v0.1.16` GitHub Release; it already contains `dist/`.
 
 ```bash
 mkdir cswarm-mod && tar -xzf cswarm-mod-0.1.16.tgz -C cswarm-mod --strip-components=1
@@ -122,7 +122,7 @@ All 9 commands are handled by the Mod itself: **0 model tokens**, and the model 
 | `/swarm-abort` | abort now; uncommitted worker edits are saved to `.swarm/logs/<task_id>.partial.diff` |
 | `/swarm-reset` | archive a finished or orphaned run into `.swarm/archive/` and return to ready (`Archived swarm board and reset panel to ready`); refuses while a run is live |
 | `/swarm-doctor` | offline install and repo check (dist freshness, Node, git, versions, measurement mode, policy hash, board lock, lessons store, toolchains, and an informational `gh`/`actionlint`/`zizmor` and workflow-audit line): `Swarm doctor passed (12/12 checks, 12 ms)`, or `Swarm doctor found 2 issues (10/12 passed, 13 ms)` with one line per issue within 88 columns |
-| `/swarm-verify [status \| cover \| run \| mutate]` | the git-tracked verify ledger (`verify/ledger.tsv`), $0 and offline: `status` (the default, under 30 ms) gives each row `pass`, `STALE`, `BROKEN`, `FAIL`, `NEVER_FAILED`, `NEVER_RUN` or `WAIVED`; `cover` gives each changed file `COVERED`, `WAIVED` or `NO RULE`; `run` re-checks the models (`pass <id>. <kind>, <tier> (<N> states)` or `FAIL <id>. ...`); `mutate` records `mutants=<killed>/<tested>/<total_sites>`. The same as `node dist/supervisor-cli.mjs verify <status\|cover\|run\|mutate>` |
+| `/swarm-verify [status \| cover \| run \| mutate \| lints]` | the git-tracked verify ledger (`verify/ledger.tsv`), $0 and offline: `status` (the default, under 30 ms) gives each row `pass`, `STALE`, `BROKEN`, `FAIL`, `NEVER_FAILED`, `NEVER_RUN` or `WAIVED`; `cover` gives each changed file `COVERED`, `WAIVED` or `NO RULE`; `run` re-checks the models (`pass <id>. <kind>, <tier> (<N> states)` or `FAIL <id>. ...`); `mutate` records `mutants=<killed>/<tested>/<total_sites>`. The same as `node dist/supervisor-cli.mjs verify <status\|cover\|run\|mutate>`. `lints` shows the read-only `verify/agent-lint.json` rule proposals mined from outcomes and lessons (`supervisor-cli mine-lints`) |
 | `/swarm-mode [auto \| strict \| off]` | `auto` (default): native tools for quick tasks, swarm for multi-file changes, edits wait while a swarm runs. `strict` (alias `locked`): Main Chat plans and scouts only. `off` (aliases `unlocked`, `direct`): native tools only, a swarm runs only when you type `/swarm`. No argument shows the mode |
 
 Claude can also open the panel itself with `open_swarm_panel` (`{tab?: "progress" \| "usage"}`, 0 tokens), for example when you ask to see the TUI.
@@ -164,7 +164,7 @@ The design choices map to published findings. Each study's figures come from its
 
 | Command | Latest result (v0.1.16 release gate) |
 |---|---|
-| `npm run review:check` | 20/20 checks · 848 unit tests · 98 Mod tests · strict plugin and marketplace validation 0 errors / 0 warnings / 0 advice · E2E 1,324 assertions, digest `ea3f6d51747e05c4` x2 · `npm pack` 52 files |
+| `npm run review:check` | 20/20 checks · 936 unit tests · 99 Mod tests · strict plugin and marketplace validation 0 errors / 0 warnings / 0 advice · E2E 1,324 assertions, digest `ea3f6d51747e05c4` x2 · `npm pack` 52 files |
 | `node scripts/e2e-smoke.mjs --dry-run --repeat 5 --compact` | 5/5 equal digests `ea3f6d51747e05c4` · 3,310 assertions |
 | `npm run test:soak` | 6,470 assertions over 2 runs · digest `37400facbf583970` x2 |
 
@@ -229,6 +229,70 @@ A run, end to end:
 4. **Plan:** the orchestrator reads the hydrated tickets (`.swarm/context/<id>-context.md`) as `<MISSION_CONTEXT>`. If the mission is not workable, it stops on turn 1 with `report_plan_blocker`, and you are asked. Otherwise it measures all candidate tasks in one `measure_task` call (signed `ADMIT` receipt, or `MUST_SPLIT`), within at most 6 turns, and `plan-waves` packs the admitted tasks into waves of 3 or fewer with 100% `OC-*`/`PR-*` coverage.
 5. **Waves:** each wave refreshes its receipts at the staging head. Every worker spawns through the `SpawnGate` (HMAC receipt, policy hash, staging commit, manifest, pinned model and tools) into its own `.swarm/wt/<worker_id>`. A mechanical gate runs `verify_cmd` and commits only the edit targets, then proofs run in `.swarm/wt/_staging`. A fresh Opus reviewer checks the outcome matrix, and if it fails, silent fix cycles run (no Main Chat wake-up) before the wave merges into `swarm/<mission_id>`.
 6. **Finish:** an optional `merge_cmd` runs on your branch. Exactly one `DONE`, `BLOCKED` or `NEEDS_USER` event wakes Main Chat.
+
+</details>
+
+<details>
+<summary><b>Feature reference: the Michelin Kitchen orchestrator (v0.1.16)</b></summary>
+
+Seven upgrades make the plan carry the spec down to the worker, and make the cheapest check catch a fault first. Each costs $0 in tokens unless it says otherwise.
+
+- **Plan scaffold** (`supervisor-cli plan-prep --repo <path> [--mission <json-path | ->] [--json]`, under 100 ms, no model). It reads the mission and `.swarm/context/<id>-context.md` and returns four things:
+  - the verbatim literals: quoted strings, `X-*` headers, `Retry-After`, `Idempotency-Key`, `ALL_CAPS_CODES`, HTTP statuses and export names;
+  - the import topology, including `package.json` `#subpath` maps such as `#ledger/*`, split into core (wave 1), seam and leaf files;
+  - the one-way doors: money, schema and migrations, auth and crypto, public package exports, destructive fs calls and production deploy workflows;
+  - the narrowing tools (`tsc --noEmit`, `eslint`, `biome check`, `phpstan`, `go vet`, `ruff`).
+
+  The orchestrator gets it as `<PLAN_SCAFFOLD>` on turn 1. It sits in the dynamic tail, so the static prefix gains nothing.
+- **`spec_card`.** Every Sonnet candidate carries `{why, playbook, door_type, data_shape, verbatim_literals, boundary_matrix, error_partition, seam_contract?}`.
+  - The worker gets it as a `<SPEC_CARD>` block in its turn-1 message, and `measure_task` counts that block as a `spec_card` receipt piece with the same bytes.
+  - The block holds the Spec-Matrix-First order (write the matrix rows as tests first) and the Laziness Protocol (no stubs, no skipped rows, no paraphrased literals, `run_verify` after the last edit).
+  - The receipt gains `assumptions` and `friction_signals`, at most 6 lines each. The reviewer sees the assumptions.
+  - A `two_way` card runs the worker at medium effort. A `one_way` card, a gatefix pass or a task with no card runs at high effort.
+  - A `one_way` task is marked `[ONE-WAY DOOR]` in the Plan Preview and the wake-up.
+- **Plan check.** `plan_waves`, a replan and the `SpawnGate` refuse a carded plan that breaks any of five rules:
+  - `PLAN_CHECK_DROPPED_LITERAL` names a paraphrase, such as `'X-Fee-Cents'` for `'X-Escrow-Fee-Cents'`;
+  - `PLAN_CHECK_MISSING_BOUNDARIES` fires on threshold logic with no `on_point`/`off_point` rows;
+  - `PLAN_CHECK_INCOMPLETE_ERROR_PARTITION` fires when `error_partition` has no `otherwise:` rule;
+  - `PLAN_CHECK_MISSING_SEAM` fires when a task builds on a dependency's files without a `seam_contract`;
+  - `PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR` fires when a `two_way` card edits a one-way file.
+
+  A plan with no `spec_card` passes unchanged.
+- **In-loop agent lint** (`supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]`, under 50 ms, no shell). `run_verify` runs it after the verify command, and any finding fails that run with one `LINT_*` line per finding:
+  - `LINT_MISSING_SPEC_LITERAL`: `found "X-Fee-Cents"; the spec says "X-Escrow-Fee-Cents" (verbatim)`;
+  - `LINT_TAUTOLOGICAL_TEST`: `assert.equal(x, x)`, an `it()` with no assertion, or a typeof-only check;
+  - `LINT_GOD_FILE_GROWTH`: more than 150 lines added to a file that already had over 500;
+  - `LINT_RULE_<ID>`: a rule from `verify/agent-lint.json`;
+  - `LINT_TSC`: the repo's own `tsc --noEmit` on the edit targets.
+
+  The worker fixes the finding on its next turn, so the run needs no gatefix pass.
+- **Post-wave seam check.** After wave N merges, each `seam_contract` invariant in wave N+1, such as `computeEscrowFee(amount, rate)`, is checked against the merged exports by name and arity.
+  - The fast path is one `seam check before wave N+1: ... hold (0 tokens)` progress line.
+  - On drift, a bounded `orch-w<N+1>-replan` runs (at most 3 turns, no rollover). It gets the `SEAM_DRIFT` lines and refuses the same plan-check codes.
+- **First-pass yield.** The final `.swarm/telemetry/outcomes.jsonl` row for each task gains four fields:
+  - `first_pass_yield`: DONE with no gatefix, no fix cycle and a first-cycle review PASS;
+  - `rework_tokens`: the billed tokens of its gatefix and fix workers;
+  - `rework_ratio`;
+  - `fault_attribution`: `NONE`, `PLAN_OMISSION`, `MODEL_DRIFT` or `LINT_CAUGHT_IN_LOOP`.
+
+  `report.html` adds a First-pass yield section.
+- **Lint ratchet** (`supervisor-cli mine-lints --repo <path> [--json]`, or `/swarm-verify lints`, read-only). It turns recurring faults in `outcomes.jsonl` and `.swarm/lessons.jsonl` into proposed `verify/agent-lint.json` rules, which you paste in yourself; it never writes a file.
+  - A paraphrased-literal lesson becomes, for example, `literal-x-fee-cents`, which matches `X-Fee-Cents` and never `X-Escrow-Fee-Cents`.
+  - The `board-orchestration` skill's Chief-of-Staff Root-Cause Clustering and the `engineering-craft` skill fix a shared root (literal, seam, export) once.
+
+**`verify/agent-lint.json`** has this shape:
+
+```json
+{ "rules": [{ "id": "no-console", "forbid_regex": "console\\.log", "paths": ["src/"], "message": "use the logger" }] }
+```
+
+Each rule has an `id` and a `message`, plus any of these:
+- `forbid_regex`;
+- `require_regex_when: {"when", "require"}`;
+- `max_file_lines`;
+- `paths`, up to 32 path prefixes or `*` globs (default: every changed file).
+
+A finding's code is `LINT_RULE_<ID>`: the id is uppercased, and each character that is not a letter or digit becomes `_`. A bad regex is reported as a rule error and never thrown.
 
 </details>
 

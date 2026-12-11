@@ -22,6 +22,12 @@ Never order waves by hand. A deterministic script checks the plan and packs it.
 - **Coverage.** Every `OC-*` must be satisfied by at least one task. Every `PR-*` must be produced by a task, or listed in the board's `wave_proof_gates`. Unknown ids are refused (`UNCOVERED_OUTCOMES`, `UNCOVERED_PROOFS`, `UNKNOWN_OUTCOME_OR_PROOF_ID`).
 - **Graph.** `depends_on` ids must exist (`UNKNOWN_DEPENDENCY_ID`) and form no cycle (`DEPENDENCY_CYCLE` gives the exact path). Every `assumed_upstream_creations` file must be an edit target of a transitive dependency (`UNPRODUCED_UPSTREAM_CREATION`).
 
+- **Plan check** (v0.1.16, $0). Each task's `spec_card` keeps every mission literal verbatim, gives threshold logic on_point/off_point rows, ends `error_partition` with an `otherwise:` rule, names a `seam_contract` when it builds on a dependency's files, and says `one_way` for money, schema, auth, public-export, destructive or deploy files (`PLAN_CHECK_*`). A plan with no `spec_card` skips it.
+
+## Chief-of-Staff Root-Cause Clustering
+
+Start from the $0 pre-planner digest (`supervisor-cli plan-prep`): its literals, core files and one-way doors go into each task's `spec_card`. Before replanning or fixing, cluster the failures and findings by shared root cause: the same literal, seam, upstream export or missing boundary row. Fix the root once, in the task that owns it. Then prefer a rule over a reminder: `supervisor-cli mine-lints` proposes `verify/agent-lint.json` rules, so the class cannot recur.
+
 ## How waves are packed
 
 Paths are normalized and `:start-end` ranges stripped before comparing. Two tasks never share a wave when:

@@ -2418,6 +2418,15 @@ export function formatStagingLine(staging: StagingFacts | undefined, branch?: st
   return clip(`Branch: ${staging.branch} (${ahead}; ${base})`, WAKE_PROMPT_MAX_COLUMNS)
 }
 
+/** v0.1.16 Michelin: the callout of a task whose spec_card says one_way (supervisor/spec-card.ts's ONE_WAY_DOOR_CALLOUT). */
+export const ONE_WAY_DOOR_MARK = '[ONE-WAY DOOR]'
+
+/** The wake-up line naming the plan's one-way-door tasks; undefined when there are none. */
+export function formatOneWayDoorLine(tasks: readonly Pick<TaskProgressRecord, 'task_id' | 'door_type'>[]): string | undefined {
+  const ids = tasks.filter(task => task.door_type === 'one_way').map(task => task.task_id)
+  return ids.length === 0 ? undefined : `${ONE_WAY_DOOR_MARK} hard to reverse once merged, review first: ${ids.join(', ')}`
+}
+
 /** The Outcome matrix rows of a DONE summary (`- OC-1: PASS - ...`), without its heading or the ledger after it. */
 function matrixRowsOf(summary: string): string[] {
   const at = summary.indexOf('## Outcome matrix')
@@ -2475,6 +2484,8 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
       break
     }
   }
+  const doors = formatOneWayDoorLine(allTasks(state))
+  if (doors !== undefined) lines.push('', doors)
   const proofs = event.type === 'SUPERVISOR_UNEXPECTED_EXIT' ? undefined : event.proof_summary
   if (proofs !== undefined) lines.push(...(event.type === 'DONE' ? [''] : []), formatProofsLine(proofs, WAKE_PROSE_COLUMNS))
   lines.push('', formatWakeLedger(state))
@@ -2554,7 +2565,7 @@ export function formatPlanSummary(plan: NonNullable<ProgressEvent['plan']>, miss
     lines.push(`- Wave ${wave.wave_number}`)
     for (const id of wave.task_ids) {
       const task = tasks.get(id)
-      lines.push(task === undefined ? `  - ${id}` : `  - ${id} ${task.title} · ${task.tier} · ~${formatTokens(task.measured_initial_tokens)} start`)
+      lines.push(task === undefined ? `  - ${id}` : `  - ${id} ${task.title} · ${task.tier} · ~${formatTokens(task.measured_initial_tokens)} start${task.door_type === 'one_way' ? ` · ${ONE_WAY_DOOR_MARK}` : ''}`)
     }
   }
   return lines.join('\n')

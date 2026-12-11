@@ -16,7 +16,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
-import { FIX_DISPOSITIONS_MAX, FIX_DISPOSITION_REF_MAX_CHARS, FIX_DISPOSITION_SUMMARY_MAX_CHARS, RESULT_NOTES_MAX_CHARS, RESULT_NOTES_MAX_TOKENS, RESULT_STATUSES, estimateTokens } from '../shared/schemas'
+import { FIX_DISPOSITIONS_MAX, FIX_DISPOSITION_REF_MAX_CHARS, FIX_DISPOSITION_SUMMARY_MAX_CHARS, RESULT_NOTES_MAX_CHARS, RESULT_NOTES_MAX_TOKENS, RESULT_SIGNAL_MAX_CHARS, RESULT_SIGNAL_MAX_ITEMS, RESULT_STATUSES, estimateTokens } from '../shared/schemas'
 import type { BudgetPolicy, FixDisposition, ResultPacket, ResultStatus } from '../shared/schemas'
 import { extractJsonObject } from './scout-runner'
 import { CswarmError, ensureSwarmRoot } from './support'
@@ -396,7 +396,35 @@ export function capResultPacket(output: unknown, taskId: string, logRef: string)
   const room = Math.max(0, Math.min(RESULT_NOTES_MAX_CHARS, RESULT_PACKET_MAX_CHARS - JSON.stringify(authored).length))
   let notes = truncateDeterministic(notesRaw, room)
   while (estimateTokens(notes) > RESULT_NOTES_MAX_TOKENS) notes = truncateDeterministic(notes, notes.length - 4)
-  return { ok: true, packet: { ...base, notes, ...(dispositions.length > 0 ? { dispositions } : {}) }, notesTruncated: notes !== notesRaw }
+  const assumptions = signalsOf(record.assumptions)
+  const friction = signalsOf(record.friction_signals)
+  return {
+    ok: true,
+    packet: {
+      ...base,
+      notes,
+      ...(dispositions.length > 0 ? { dispositions } : {}),
+      ...(assumptions.length > 0 ? { assumptions } : {}),
+      ...(friction.length > 0 ? { friction_signals: friction } : {}),
+    },
+    notesTruncated: notes !== notesRaw,
+  }
+}
+
+/**
+ * v0.1.16 Michelin: a worker's `assumptions` / `friction_signals`, bounded: the first 6 non-empty
+ * strings, each one line cut to 140 chars, `<` and `>` stripped. Anything else is dropped.
+ */
+export function signalsOf(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const item of value) {
+    if (out.length >= RESULT_SIGNAL_MAX_ITEMS) break
+    if (typeof item !== 'string') continue
+    const line = truncateDeterministic(clean(item).replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim(), RESULT_SIGNAL_MAX_CHARS)
+    if (line !== '') out.push(line)
+  }
+  return out
 }
 
 const DISPOSITION_ID = /^(?:(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*|STD-[1-9][0-9]*)$/

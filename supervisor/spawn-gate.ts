@@ -10,6 +10,8 @@ import { canonicalJson } from '../shared/canonical'
 import { extractBudgetManifestPayload, receiptSignedPayload, validateBudgetReceipt } from '../shared/schemas'
 import type { BudgetManifestPayload, BudgetPolicy, BudgetReceipt, TaskPacket, WorkerTier } from '../shared/schemas'
 import { readBoard, readTaskPackets } from './board-store'
+import { workerEffortOf } from './spec-card'
+import { planCheckTask } from './plan-check'
 import { CswarmError, errnoOf, git, hexDigestsEqual, hmacSha256Hex, loadPolicy, messageOf, readReceiptKey, resolveRepoRoot } from './support'
 
 export const DEFAULT_MAX_CONCURRENT_WORKERS = 3
@@ -162,8 +164,10 @@ export class SpawnGate {
     if (request.requestedModel !== undefined && request.requestedModel !== pinned.model) {
       fail('MODEL_OVERRIDE_FORBIDDEN', `${tier} workers run ${pinned.model}; ${JSON.stringify(request.requestedModel)} was requested`)
     }
-    if (request.requestedEffort !== undefined && request.requestedEffort !== pinned.effort) {
-      fail('EFFORT_OVERRIDE_FORBIDDEN', `${tier} workers run at effort ${pinned.effort}; ${JSON.stringify(request.requestedEffort)} was requested`)
+    // v0.1.16 Michelin: a Sonnet task's door type sets its effort (two_way medium; one_way or no card high).
+    const effort: Effort = tier === 'sonnet' ? workerEffortOf(task, false) : pinned.effort
+    if (request.requestedEffort !== undefined && request.requestedEffort !== effort) {
+      fail('EFFORT_OVERRIDE_FORBIDDEN', `${tier} task ${taskId} runs at effort ${effort}; ${JSON.stringify(request.requestedEffort)} was requested`)
     }
     const readOnly = tier === 'haiku'
     if (readOnly && task.edit_targets.length > 0) fail('HAIKU_EDIT_FORBIDDEN', `haiku task ${taskId} lists edit_targets; haiku is read-only`)
@@ -176,6 +180,9 @@ export class SpawnGate {
     // v0.1.16 hermetic bridge: the last check before a worker starts (a packet plan-waves never saw included).
     const audit = auditTaskPacket(task)
     if (audit[0] !== undefined) fail(audit[0].code, audit.map(issue => issue.message).join('; '))
+    // v0.1.16 Michelin: the task's spec_card passes the per-task plan check (no card: nothing to check).
+    const planIssues = planCheckTask(task, { tasks: packets })
+    if (planIssues.length > 0) fail('PLAN_CHECK_FAILED', planIssues.map(issue => `${issue.code}: ${issue.message}`).join('; '))
 
     const stagingHead = this.stagingHead(board.staging_branch)
     const receipt = await this.verifyReceipt(task, policy, policyHash, stagingHead)
@@ -186,7 +193,7 @@ export class SpawnGate {
       workerId: task.worker_id,
       tier,
       model: pinned.model,
-      effort: pinned.effort,
+      effort,
       maxTurns: tierPolicy.maxTurns,
       softCap: tierPolicy.softCap,
       hardCap: tierPolicy.hardCap,

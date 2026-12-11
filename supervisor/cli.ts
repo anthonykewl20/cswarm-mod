@@ -12,7 +12,11 @@
 //   gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]
 //   audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]
 //   verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]
-import { readFileSync } from 'node:fs'
+//   mine-lints --repo <path> [--json]
+//   plan-prep --repo <path> [--mission <json-path | ->] [--json]
+//   lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]
+import { execFileSync } from 'node:child_process'
+import { lstatSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,6 +34,11 @@ import { runScout } from './scout-runner'
 import { runGhRead } from './gh-read'
 import { auditDevopsFiles, formatAuditDigest } from './workflow-audit'
 import { verifyMain } from './verify-ledger'
+import { mineLintProposals } from './mine-lints'
+import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
+import type { PlanScaffoldMission } from './plan-prep'
+import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
+import type { ChangedFile } from './agent-lint'
 import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support'
 import { checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
@@ -56,6 +65,9 @@ export const USAGE = [
   '       supervisor-cli gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]',
   '       supervisor-cli audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]',
   '       supervisor-cli verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]',
+  '       supervisor-cli mine-lints --repo <path> [--json]',
+  '       supervisor-cli plan-prep --repo <path> [--mission <json-path | ->] [--json]',
+  '       supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]',
 ].join('\n')
 
 function checkNode(): Check {
@@ -144,6 +156,75 @@ function parseJsonFlag(text: string, flag: string, code: string): unknown {
 function hintsFromJson(value: unknown): string[] {
   if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw new CswarmError('USAGE', '--hints-json must be a JSON array of strings')
   return value.map(hint => hint.trim()).filter(hint => hint !== '')
+}
+
+// ---------------------------------------------------------------------------------------------
+// plan-prep and lint (v0.1.16 Michelin, $0)
+
+/** The newest of `.swarm/proposed-mission.json` and `.swarm/board.json` that holds a mission; else an empty mission. */
+function latestMission(root: string): PlanScaffoldMission {
+  const found: { mtimeMs: number; value: Record<string, unknown> }[] = []
+  for (const name of ['proposed-mission.json', 'board.json']) {
+    const path = join(root, '.swarm', name)
+    try {
+      const value = JSON.parse(readFileSync(path, 'utf8')) as unknown
+      if (typeof value === 'object' && value !== null && !Array.isArray(value) && typeof (value as { mission?: unknown }).mission === 'object') {
+        found.push({ mtimeMs: statSync(path).mtimeMs, value: value as Record<string, unknown> })
+      }
+    } catch {
+      // Absent or unreadable: not a mission.
+    }
+  }
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  return (found[0]?.value ?? {}) as PlanScaffoldMission
+}
+
+const LINT_CLI_MAX_FILE_BYTES = 1024 * 1024
+
+function gitOut(root: string, args: string[]): string {
+  return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } })
+}
+
+/** Changed files of the working tree against `base` (tracked diff plus untracked), before = `base`'s blob or ''. */
+function workingTreeChanges(root: string, base: string): ChangedFile[] {
+  let names: string[]
+  try {
+    names = [...gitOut(root, ['diff', '--name-only', '-z', base, '--']).split('\0'), ...gitOut(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0')]
+  } catch (error) {
+    throw new CswarmError('GIT_FAILED', `git could not diff against ${JSON.stringify(base)}: ${messageOf(error).split('\n')[0] ?? ''}`)
+  }
+  const out: ChangedFile[] = []
+  for (const path of [...new Set(names.filter(name => name !== ''))].sort()) {
+    let after = ''
+    try {
+      // As the in-loop lint: a symlink or other non-regular file is never followed or read.
+      const abs = join(root, ...path.split('/'))
+      const stat = lstatSync(abs)
+      if (stat.isSymbolicLink()) continue
+      if (stat.isFile() && stat.size <= LINT_CLI_MAX_FILE_BYTES) after = readFileSync(abs, 'utf8')
+    } catch {
+      after = ''
+    }
+    let before = ''
+    try {
+      before = gitOut(root, ['show', `${base}:${path}`])
+    } catch {
+      before = ''
+    }
+    out.push({ path, before, after })
+  }
+  return out
+}
+
+function literalsFromFile(path: string): string[] {
+  let value: unknown
+  try {
+    value = JSON.parse(readFileSync(path, 'utf8')) as unknown
+  } catch (error) {
+    throw new CswarmError('USAGE', `--literals-json ${path}: ${messageOf(error)}`)
+  }
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw new CswarmError('USAGE', '--literals-json must name a JSON file holding an array of strings')
+  return value
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -327,6 +408,47 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
     if (command === 'verify') {
       // $0, offline: the git-tracked verify/ledger.tsv (status < 30 ms, cover, run, mutate).
       return await verifyMain(rest, text => process.stdout.write(`${text}\n`), process.cwd())
+    }
+    if (command === 'mine-lints') {
+      // $0, offline, read-only (v0.1.16): verify/agent-lint.json rule proposals mined from
+      // .swarm/telemetry/outcomes.jsonl and .swarm/lessons.jsonl. Never writes a file.
+      const { rest: valued, on } = takeSwitches(rest, ['--json'])
+      const flags = parseFlags(valued, ['--repo'], ['--repo'])
+      const mined = mineLintProposals(resolveRepoRoot(flags['--repo'] as string))
+      if (on.has('--json')) write({ ok: true, proposals: mined.proposals, lines: mined.lines })
+      else process.stdout.write(`${mined.lines.join('\n')}\n`)
+      return 0
+    }
+    if (command === 'plan-prep') {
+      // $0, offline, < 100 ms (v0.1.16): literals, import topology, one-way doors and narrowing tools.
+      const { rest: valued, on } = takeSwitches(rest, ['--json'])
+      const flags = parseFlags(valued, ['--repo', '--mission'], ['--repo'])
+      const root = resolveRepoRoot(flags['--repo'] as string)
+      const mission = flags['--mission'] === undefined ? latestMission(root) : (readMissionInput(flags['--mission']) as PlanScaffoldMission)
+      const scaffold = preparePlanScaffold(root, mission)
+      const digest = formatPlanScaffoldDigest(scaffold)
+      if (on.has('--json')) write({ ok: true, scaffold, digest })
+      else process.stdout.write(`${digest}\n`)
+      return 0
+    }
+    if (command === 'lint') {
+      // $0, offline (v0.1.16): the in-loop agent lint over the working tree's changes against --base.
+      const { rest: valued, on } = takeSwitches(rest, ['--json', '--allow-large-file'])
+      const flags = parseFlags(valued, ['--repo', '--base', '--literals-json'], ['--repo'])
+      const root = resolveRepoRoot(flags['--repo'] as string)
+      const base = flags['--base'] ?? 'HEAD'
+      if (base.startsWith('-') || /[\s\0]/.test(base)) throw new CswarmError('USAGE', `--base ${JSON.stringify(base)} is not a git ref`)
+      const specLiterals = flags['--literals-json'] === undefined ? [] : literalsFromFile(flags['--literals-json'])
+      const loaded = loadAgentLintRules(root)
+      const changed = workingTreeChanges(root, base)
+      const findings = runAgentLint({ repoRoot: root, cwd: root, changedFiles: changed, specLiterals, allowLargeFile: on.has('--allow-large-file'), rules: loaded.rules })
+      const lines = [
+        ...loaded.errors.map(error => `RULE_ERROR ${error}`),
+        ...(findings.length === 0 ? [`agent-lint: clean (${changed.length} changed file(s), ${loaded.rules.length} rule(s))`] : formatAgentLintFindings(findings, 8_000).split('\n')),
+      ]
+      if (on.has('--json')) write({ ok: findings.length === 0, findings, rule_errors: loaded.errors, lines })
+      else process.stdout.write(`${lines.join('\n')}\n`)
+      return findings.length === 0 ? 0 : 1
     }
     throw new CswarmError('USAGE', command === undefined ? 'a command is required' : `unknown command ${JSON.stringify(command)}`)
   } catch (error) {

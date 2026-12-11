@@ -6,9 +6,43 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [0.1.16] - 2026-12-11
 
-Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. Last, 100x verification: block and seam property models, a git-tracked `verify/ledger.tsv` with `/swarm-verify`, and strict assurance tiers in every wake-up. `docs/assets/` is not in the npm package.
+Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. Last, 100x verification: block and seam property models, a git-tracked `verify/ledger.tsv` with `/swarm-verify`, and strict assurance tiers in every wake-up. And the Michelin Kitchen orchestrator: a $0 plan scaffold, spec cards with a plan check, an in-loop agent lint, a post-wave seam check, first-pass-yield telemetry and a lint ratchet. `docs/assets/` is not in the npm package.
 
-Release gate (offline, $0): `npm run review:check` passes 20/20 with 848 unit tests and 98 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 662 assertions per run (`--repeat 5` gives 5 equal digests `ea3f6d51747e05c4` over 3,310 assertions). The soak makes 3,235 assertions per run (`--repeat 2` digest `37400facbf583970`, 6,470 in total). The `npm pack` tarball `cswarm-mod-0.1.16.tgz` has 52 files (1,122,709 bytes packed, 4.7 MB unpacked). Every hermetic-bridge fix was mutation-checked (24 of 24 deliberate reverts make a test fail), so was every verification-hardening fix (9 of 9), every torture fix (13 of 13) and every 100x-verification fix (each revert turns a test red). A live 180x48 tmux run covered the panel, a casual question, the `health-m26-grouped` request shape (refused with `PREFLIGHT_*`, nothing staged) and a valid 2-task batch (DONE, 2 merges on `swarm/<id>`, 75.4k tokens, orchestrator 4/6 turns).
+Release gate (offline, $0): `npm run review:check` passes 20/20 with 936 unit tests and 99 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 662 assertions per run (`--repeat 5` gives 5 equal digests `ea3f6d51747e05c4` over 3,310 assertions). The soak makes 3,235 assertions per run (`--repeat 2` digest `37400facbf583970`, 6,470 in total). The `npm pack` tarball `cswarm-mod-0.1.16.tgz` has 52 files (1,194,942 bytes packed, 4.9 MB unpacked). Every hermetic-bridge fix was mutation-checked (24 of 24 deliberate reverts make a test fail), so was every verification-hardening fix (9 of 9), every torture fix (13 of 13), every 100x-verification fix (each revert turns a test red) and every Michelin release proof (15 of 15, the `/swarm-verify lints` Mod test included). A live 180x48 tmux run covered the panel, a casual question, the `health-m26-grouped` request shape (refused with `PREFLIGHT_*`, nothing staged) and a valid 2-task batch (DONE, 2 merges on `swarm/<id>`, 75.4k tokens, orchestrator 4/6 turns).
+
+### Michelin Kitchen orchestrator
+
+The plan now carries the spec down to the worker, and the cheapest check catches a fault first. `tier-prompts.ts` and `budget-policy.json` are unchanged, the Sonnet spare stays at 350 tokens, and there are still exactly 9 slash commands.
+
+- **Plan scaffold (`plan-prep`).** `node dist/supervisor-cli.mjs plan-prep --repo <path> [--mission <json-path | ->] [--json]` is $0 and runs in under 100 ms. It returns four things:
+  - the mission's verbatim literals (quoted strings, `X-*` headers, `ALL_CAPS_CODES`, HTTP statuses, export names);
+  - the import topology, with `package.json` `#subpath` maps, split into core (wave 1), seam and leaf files;
+  - the one-way doors (money, schema, auth, public exports, destructive fs, production deploys);
+  - the narrowing tools.
+
+  The orchestrator gets the digest as `<PLAN_SCAFFOLD>` on turn 1, in the dynamic tail.
+- **`spec_card`.** Every Sonnet candidate carries `{why, playbook, door_type, data_shape, verbatim_literals, boundary_matrix, error_partition, seam_contract?}`.
+  - The worker gets it as a `<SPEC_CARD>` block, which holds the Spec-Matrix-First order and the Laziness Protocol.
+  - `measure_task` counts it as a `spec_card` piece, and a card changed after measurement is `MANIFEST_RECEIPT_MISMATCH`.
+  - Receipts gain up to 6 `assumptions` and 6 `friction_signals`. The reviewer gets the assumptions.
+  - `two_way` cards run the worker at medium effort; `one_way`, gatefix and uncarded tasks run at high effort.
+  - One-way tasks read `[ONE-WAY DOOR]` in the Plan Preview and the wake-up.
+- **Plan check.** `plan_waves`, the seam replan and the `SpawnGate` (as `PLAN_CHECK_FAILED`) refuse a carded plan with any of five codes: `PLAN_CHECK_DROPPED_LITERAL` (it names the near-miss paraphrase), `PLAN_CHECK_MISSING_BOUNDARIES`, `PLAN_CHECK_INCOMPLETE_ERROR_PARTITION`, `PLAN_CHECK_MISSING_SEAM` and `PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR`. Plans with no card pass unchanged.
+- **In-loop agent lint.** `run_verify` fails on any of these findings, under 50 ms and with no shell:
+  - `LINT_MISSING_SPEC_LITERAL`;
+  - `LINT_TAUTOLOGICAL_TEST`;
+  - `LINT_GOD_FILE_GROWTH`;
+  - `LINT_RULE_<ID>`, from `verify/agent-lint.json` rules (`{ "rules": [{ "id", "forbid_regex"?, "require_regex_when"?: {"when","require"}, "max_file_lines"?, "paths"?, "message" }] }`);
+  - `LINT_TSC`, the repo's own `tsc --noEmit` on the edit targets.
+
+  The worker fixes the finding on turn 2 with no gatefix pass. `node dist/supervisor-cli.mjs lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]` runs the same lint on the working tree.
+- **Post-wave seam check.** Wave N+1's `seam_contract` invariants are checked against the merged exports by name and arity.
+  - A match costs one `seam check before wave N+1: ... hold (0 tokens)` line.
+  - Drift runs a bounded `orch-w<N+1>-replan` (at most 3 turns) with the `SEAM_DRIFT` lines.
+- **First-pass yield.** A task's final `outcomes.jsonl` row gains `first_pass_yield`, `rework_tokens`, `rework_ratio` and `fault_attribution` (`NONE`, `PLAN_OMISSION`, `MODEL_DRIFT`, `LINT_CAUGHT_IN_LOOP`). `report.html` gains a First-pass yield section.
+- **Lint ratchet.** `node dist/supervisor-cli.mjs mine-lints --repo <path> [--json]` and `/swarm-verify lints` are read-only and never write a file. They propose `verify/agent-lint.json` rules from recurring faults in `outcomes.jsonl` and `.swarm/lessons.jsonl`. For example, a paraphrased-literal lesson becomes `literal-x-fee-cents`, which matches `X-Fee-Cents` but never `X-Escrow-Fee-Cents`.
+- **Root-Cause Clustering.** The `board-orchestration` skill starts from the `plan-prep` digest and clusters failures by shared root before it replans. The `engineering-craft` skill fixes a shared root (literal, seam, export) once; it stays at 1,240 bytes.
+- **Tests:** `spec/phase16-michelin-orchestrator.spec.ts` has 88 tests. Its 14 `release proof (a)`–`(f)` tests each turn red when their guarding production line is neutralised. There is also 1 new Mod test (`/swarm-verify lints`).
 
 ### 100x verification
 
@@ -23,7 +57,7 @@ A stateful block a worker changes now carries a property model and a git-tracked
   - `static_audit`, `waived` and `unverified`. `report.html`'s tier table gains an **Unverified** row.
 - **Wake-ups by tier.** `Swarm finished <id>: 5/5 checks verified (3 exhaustive, 1 seam exhaustive, 1 static_audit).` only when every check passed at a proving tier; otherwise `Swarm finished <id>: 5/5 checks passed (2 exhaustive, 1 bounded (not a proof), 1 sampled, 1 static_audit · 0 waivers).` Waves and commits move to a `Run: 2 waves, 2 commits.` line. Without a tally the line reads `5/5 outcomes passed`.
 - **Git-tracked verify ledger.** `verify/ledger.tsv` and `verify/models/*.model.mjs` are committed on `swarm/<mission_id>` with the code they cover. The ledger has 10 tab-separated columns (`property_id`, `kind`, `tier`, `status`, `covered_files`, `files_sha256`, `model_export`, `red_proven`, `mutants`, `updated_commit`) and at most 500 rows. It never holds a command: `model_export` is only `verify/models/<name>.model.mjs#<export>`, `static:workflow-audit` or `test:anchor`, and a shell metacharacter, `sh -c`, `node -e`, an absolute path or `..` is refused. `files_sha256` pins the covered files and the model file. While verification is on, workers may write these files besides their edit targets. The supervisor adds `verify/ledger.tsv merge=union` to `.git/info/attributes`, so parallel workers' rows merge line by line, and duplicate copies of one row are collapsed before the integration gate re-syncs them (a ledger-only commit on `_staging`).
-- **`verify` CLI and `/swarm-verify`.** `node dist/supervisor-cli.mjs verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]`, $0 and offline; `/swarm-verify [status | cover | run | mutate]` (person-only, 0 tokens, `status` by default) runs it in the session repo. All 9 slash commands are Skill-blocked.
+- **`verify` CLI and `/swarm-verify`.** `node dist/supervisor-cli.mjs verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]`, $0 and offline; `/swarm-verify [status | cover | run | mutate | lints]` (person-only, 0 tokens, `status` by default) runs it in the session repo. All 9 slash commands are Skill-blocked.
   - `status` (under 30 ms for 500 rows) gives each row `pass`, `STALE` (`the covered code changed after the last sync`), `BROKEN` (a missing model or covered file, or an unparsable ledger), `FAIL`, `NEVER_FAILED` (no planted mutant or base run ever made it fail), `NEVER_RUN` or `WAIVED`, then a tally line.
   - `cover` gives each changed (or named) file `COVERED (<ids>)`, `WAIVED (<reason>)` or `NO RULE (<file>)`.
   - `run` re-checks models and static rows (`pass <id>. <kind>, <tier> (<N> states)` or `FAIL <id>. <code>: <counterexample>`) and syncs each row; a model earns `exhaustive` only once a planted mutant has failed it (`run` tries up to 3). `test:anchor` rows run only in the swarm verify gate.
