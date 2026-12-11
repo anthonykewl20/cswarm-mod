@@ -1334,6 +1334,38 @@ describe('F30 · one safe serializer, a revoked Proxy and a generic then a digit
   })
 })
 
+describe('W1-A r4 F31/F34 (integration): linear spawn-rm scan; plant survivors Q2, Q3, Q12', () => {
+  it('F31: a 900 KB line of unclosed spawnSync(\'rm\', [ calls scans in linear time (25 s before)', { timeout: 120_000 }, () => {
+    const line = "spawnSync('rm', [ ".repeat(50_000)
+    expect(line.length).toBeGreaterThan(890_000)
+    const started = performance.now()
+    expect(oneWaySignalsOf('src/a.ts', `import { spawnSync } from 'node:child_process'\n${line}\n`)).toEqual([])
+    // Generous: linear is well under a second unloaded; the quadratic scan took ~25 s.
+    expect(performance.now() - started).toBeLessThan(8_000)
+  })
+
+  it('F31: the bounded argv read still finds a real rm -rf (newline before the comma, long argv) and still skips build output', () => {
+    expect(oneWaySignalsOf('src/a.ts', "import { spawnSync } from 'node:child_process'\nexport const wipe = d => spawnSync('rm'\n  , ['-rf', d])\n")).toEqual(['destructive-fs'])
+    expect(oneWaySignalsOf('src/a.ts', `import { spawnSync } from 'node:child_process'\nexport const wipe = d => spawnSync('rm', ['-rf', ${"'-v', ".repeat(100)}d])\n`)).toEqual(['destructive-fs'])
+    expect(oneWaySignalsOf('src/a.ts', "import { spawnSync } from 'node:child_process'\nexport const clean = () => spawnSync('rm', ['-rf', 'dist'])\n")).toEqual([])
+  })
+
+  it('F34 Q2: a named fs-extra emptyDir import alone is a remover', () => {
+    expect(oneWaySignalsOf('src/a.ts', "import { emptyDir } from 'fs-extra'\nexport const wipe = d => emptyDir(d)\n")).toEqual(['destructive-fs'])
+  })
+
+  it('F34 Q3: execFileSync and execFile of rm -rf on a variable are doors', () => {
+    expect(oneWaySignalsOf('src/a.ts', "import { execFileSync } from 'node:child_process'\nexport const wipe = d => execFileSync('rm', ['-rf', d])\n")).toEqual(['destructive-fs'])
+    expect(oneWaySignalsOf('src/a.ts', "import { execFile } from 'node:child_process'\nexport const wipe = d => execFile('rm', ['-rf', d], () => {})\n")).toEqual(['destructive-fs'])
+  })
+
+  it('F34 Q12 (tripwire, not a proof): restoreStaging reports a git failure through thrownText, never String(error)', () => {
+    const body = /function restoreStaging\([\s\S]*?\n}\n/.exec(READ('supervisor/worktree-manager.ts'))?.[0] ?? ''
+    expect(body).toContain('return thrownText(error).split')
+    expect(body).not.toMatch(/String\(error\)/)
+  })
+})
+
 describe('W1-A r3 · plant survivor P1: tsconfig extends depth', () => {
   it('P1: five extends hops resolve a paths alias, six do not', () => {
     const chain = (hops: number): Record<string, string> => {

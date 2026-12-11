@@ -430,6 +430,11 @@ const FSX_REMOVERS = new Set(['remove', 'removeSync', 'emptyDir', 'emptyDirSync'
 const MODULE_REF = /\bfrom\s*(['"])|\brequire\s*\(\s*(['"])|\bimport\s*\(\s*(['"])|\bimport\s*(['"])/g
 const NAMED_IMPORT = /\bimport\s+(type\s+)?\{([^}]{0,4096})\}\s*from\s*(['"])|\b(?:const|let|var)\s*\{([^}]{0,4096})\}\s*=\s*(?:await\s+)?(?:require\s*\(|import\s*\()\s*(['"])/g
 const SPAWN_CALL = /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*(['"])/g
+/**
+ * The `rm` argv right after a SPAWN_CALL hit, read in place (sticky, no slice) and capped, so a long
+ * line of unclosed `spawnSync('rm', [` calls scans in linear time (v0.1.16 W1-A r4 F31: 25 s before).
+ */
+const SPAWN_RM_ARGV = /rm['"]\s{0,64},\s{0,64}\[([^\]\n]{0,2000})\]/y
 
 /** The module name after an opening quote at `at`, read from the original text (the lexer blanks it in `code`). */
 const moduleAt = (content: string, at: number): string => {
@@ -483,7 +488,8 @@ function importedRemoves(lexed: Lexed, content: string): boolean {
 /** `spawnSync('rm', ['-rf', dir])`: the argv is read from the original text and judged as an rm command. */
 function spawnRemoves(lexed: Lexed, content: string): boolean {
   for (const hit of lexed.code.matchAll(SPAWN_CALL)) {
-    const args = /^rm['"]\s*,\s*\[([^\]\n]*)\]/.exec(content.slice((hit.index ?? 0) + hit[0].length))
+    SPAWN_RM_ARGV.lastIndex = (hit.index ?? 0) + hit[0].length
+    const args = SPAWN_RM_ARGV.exec(content)
     if (args === null) continue
     const words = (args[1] as string).split(',').map(item => item.trim()).filter(item => item !== '').map(item => /^(['"`])(.*)\1$/.exec(item)?.[2] ?? '$arg')
     const text = `rm ${words.join(' ')}`
