@@ -394,9 +394,11 @@ vi.mock('../hooks/pane-view', () => ({ DASHBOARD_PANE_ID: 'cswarm-pane', renderD
 vi.mock('../hooks/tool-row-view', () => ({ renderToolRow: () => null }))
 
 type Handler = (...args: unknown[]) => Promise<unknown>
+const REGISTER_MODULE: string = '../hooks/register'
 
 async function toolCallHandlers(): Promise<{ handlers: Handler[]; message: string }> {
-  const mod = (await import('../hooks/register')) as unknown as { register: (on: unknown) => void; BLOCKED_SCOPE_MESSAGE: string }
+  // A variable specifier keeps tsconfig.node.json (no jsx, no claude-code types) off the hook module.
+  const mod = (await import(/* @vite-ignore */ REGISTER_MODULE)) as unknown as { register: (on: unknown) => void; BLOCKED_SCOPE_MESSAGE: string }
   const handlers: Handler[] = []
   const on = (name: string, ...rest: unknown[]) => {
     const fn = rest.at(-1) as Handler
