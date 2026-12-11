@@ -2,9 +2,9 @@
 //
 // NEUTRAL (tests, docs, verify/**, .swarm/**, whole-file deletions, comment-only JS) needs nothing.
 // JS (.js .mjs .cjs .ts .mts .cts .jsx .tsx): a passing block / seam model row pins it, or >= 1 of
-// its OWN changed-line mutants was tested and every one detected (>= 1 real kill), or, with no
-// mutable changed line, its revert mutant (the file restored to base) fails verify_cmd or a
-// task-owned PR-*. A refactor whose revert survives is accepted and labelled unproven.
+// its OWN changed-line mutants was tested and every one detected (>= 1 real kill task-wide), or,
+// none of its mutants sampled, its revert mutant (the file restored to base) fails verify_cmd or a
+// task-owned PR-*. A refactor with no mutable changed line whose revert survives is labelled unproven.
 // NON-JS (everything else): the revert mutant of all of them together is detected the same way.
 // Both: 0 counted waivers, the strict workflow audit on touched .github files, agent-lint on the
 // NON-JS files, every task-owned PR-* exits 0 and writes no tracked file or edit target.
@@ -51,7 +51,10 @@ export function classifyOneWayPath(path: string): OneWayClass {
   return JS_EXTS.has(extOf(path)) && !/\.d\.[cm]?ts$/.test(base) ? 'js' : 'non-js'
 }
 
-/** JS source with comments and whitespace outside string literals dropped (regex literals are not parsed). */
+/**
+ * JS source with comments and whitespace outside string literals dropped. Regex literals are not
+ * parsed: fail closed, a lone `/` (division or a regex) keeps the rest of its line verbatim.
+ */
 export function jsCodeOf(text: string): string {
   let out = ''
   let i = 0
@@ -62,6 +65,10 @@ export function jsCodeOf(text: string): string {
     } else if (c === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2)
       i = end < 0 ? text.length : end + 2
+    } else if (c === '/') {
+      const end = text.indexOf('\n', i)
+      out += text.slice(i, end < 0 ? text.length : end)
+      i = end < 0 ? text.length : end
     } else if (c === "'" || c === '"' || c === '`') {
       let j = i + 1
       while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1
@@ -75,11 +82,11 @@ export function jsCodeOf(text: string): string {
   return out
 }
 
-/** A changed file's class: a deletion or a comment-only JS edit is neutral. */
-export function classifyOneWayFile(file: { path: string; deleted: boolean; before: string; after: string }): OneWayClass {
+/** A changed file's class: a deletion, or a comment-only JS edit whose changed lines have 0 mutation `sites`, is neutral. */
+export function classifyOneWayFile(file: { path: string; deleted: boolean; before: string; after: string; sites: number }): OneWayClass {
   if (file.deleted) return 'neutral'
   const cls = classifyOneWayPath(file.path)
-  return cls === 'js' && jsCodeOf(file.before) === jsCodeOf(file.after) ? 'neutral' : cls
+  return cls === 'js' && file.sites === 0 && jsCodeOf(file.before) === jsCodeOf(file.after) ? 'neutral' : cls
 }
 
 /** The waivers a one-way door may not pass on: all but those of the gates the per-file proof replaces. */
@@ -87,7 +94,7 @@ export function countedOneWayWaivers(waivers: readonly OneWayWaiver[]): OneWayWa
   return waivers.filter(waiver => !REPLACED_GATES.has(waiver.gate))
 }
 
-/** >= 1 own mutant tested, every one killed or timed out, and >= 1 real kill. */
+/** >= 1 mutant tested, every one killed or timed out, and >= 1 real kill (applied to the task-wide tally). */
 export function mutantsHold(m: OneWayMutants): boolean {
   return m.tested >= 1 && m.killed >= 1 && m.killed + m.timedOut === m.tested
 }
@@ -127,17 +134,26 @@ const refuse = (code: 'ONE_WAY_DOOR_WAIVER_REFUSED' | 'ONE_WAY_DOOR_UNPROVEN', d
 const unproven = (detail: string, planFault = false): OneWayVerdict => refuse('ONE_WAY_DOOR_UNPROVEN', detail, planFault)
 const listOf = (paths: readonly string[]): string => `${paths.slice(0, 3).join(', ')}${paths.length > 3 ? ` (+${paths.length - 3})` : ''}`
 
-/** Why a JS file's own facts do not prove it, or undefined when they do; 'revert' when only its revert mutant can. */
-function jsProof(file: OneWayFile, models: readonly OneWayModel[]): string | 'revert' | undefined {
-  if (models.some(model => model.files.includes(file.path) && modelProves(model))) return undefined
+/** Why a JS file's own facts do not prove it, or undefined when its mutants do; 'model' / 'revert': a model row proves it / none of its mutants was sampled. */
+function jsProof(file: OneWayFile, models: readonly OneWayModel[]): string | 'revert' | 'model' | undefined {
+  if (models.some(model => model.files.includes(file.path) && modelProves(model))) return 'model'
   const m = file.mutants
-  if (m.tested >= 1) {
-    if (mutantsHold(m)) return undefined
-    if (m.killed === 0 && m.killed + m.timedOut === m.tested) return `${oneWayRatio(m)} of ${file.path}; needs >= 1 real kill: add a test that fails fast on one of its mutants`
-    return oneWayMutantGuidance(m, [file.path])
-  }
-  if (file.sites > 0) return `one-way door: ${file.path} (${kindOf(file.path)}, ${file.sites} mutable changed-line site(s), 0 own mutants tested): make verify_cmd a test runner that kills its changed-line mutants, or add a passing block/seam verify model row pinning it`
-  return 'revert'
+  if (m.tested === 0) return 'revert'
+  return m.killed + m.timedOut === m.tested ? undefined : oneWayMutantGuidance(m, [file.path])
+}
+
+/** P0-3 r3 (F24): a JS file whose revert mutant survived; `testRunner`: the mutation gate ran but did not sample it. */
+function jsRevertSurvived(file: OneWayFile, testRunner: boolean): string {
+  const restored = `restoring ${file.path} (${kindOf(file.path)}`
+  const passing = "to base leaves verify_cmd and the task's PR-* passing"
+  if (file.sites === 0) return `one-way door: ${restored}, no mutable changed line) ${passing}; add a test that fails on its old bytes`
+  if (testRunner) return `one-way door: ${restored}, ${file.sites} mutable changed-line site(s) not sampled by the mutation gate) ${passing}; add a test that fails on its old bytes, or a passing block/seam verify model row pinning it`
+  return `one-way door: ${file.path} (${kindOf(file.path)}, ${file.sites} mutable changed-line site(s), 0 own mutants tested): make verify_cmd a test runner that kills its changed-line mutants, or add a passing block/seam verify model row pinning it; restoring it ${passing}`
+}
+
+/** P0-3 r3 (J8): a revert mutant is detected only by a check that failed; a timed-out run proves nothing. */
+export function revertCaught(run: { exitCode: number; timedOut: boolean }): boolean {
+  return run.exitCode !== 0 && !run.timedOut
 }
 
 /**
@@ -150,7 +166,10 @@ export async function judgeOneWayDoor(input: {
   waivers: readonly OneWayWaiver[]
   models: readonly OneWayModel[]
   verifyCmd: string
-  refactor: boolean
+  /** The task mode: only `refactor` accepts a no-site JS file whose revert mutant survives. */
+  mode: string
+  /** verify_cmd is a test runner: a JS file with 0 tested mutants was not sampled (cap or budget). */
+  testRunner?: boolean
   audit: OneWayAudit
   lint: () => readonly OneWayLint[]
   proofs: () => Promise<OneWayProofs>
@@ -181,11 +200,18 @@ export async function judgeOneWayDoor(input: {
       return unproven(`${label}: agent-lint found ${lint.length} finding(s): ${where}; fix them`)
     }
   }
-  const revertJs: string[] = []
+  const revertJs: OneWayFile[] = []
+  const sampled: OneWayFile[] = []
   for (const file of js) {
     const why = jsProof(file, input.models)
-    if (why === 'revert') revertJs.push(file.path)
-    else if (why !== undefined) return unproven(why)
+    if (why === 'revert') revertJs.push(file)
+    else if (why === undefined) sampled.push(file)
+    else if (why !== 'model') return unproven(why)
+  }
+  // F28: timeouts count as detected, but >= 1 real kill task-wide among the files their mutants prove.
+  const tally = sampled.reduce((sum, file) => ({ killed: sum.killed + file.mutants.killed, tested: sum.tested + file.mutants.tested, timedOut: sum.timedOut + file.mutants.timedOut }), { killed: 0, tested: 0, timedOut: 0 })
+  if (sampled.length > 0 && !mutantsHold(tally)) {
+    return unproven(`${oneWayRatio(tally)} of ${listOf(sampled.map(file => file.path))}; needs >= 1 real kill: add a test that fails fast on one of its mutants`)
   }
   const proofs = await input.proofs()
   const wrote = proofs.runs.find(run => run.modified.length > 0)
@@ -199,10 +225,10 @@ export async function judgeOneWayDoor(input: {
     return unproven(`${label}: ${what}; make every task-owned runnable PR-* command exit 0 on the task's bytes${shared}`)
   }
   const notes = proofs.runs.filter(run => run.removed.length > 0).map(run => `${run.id} output removed: ${listOf(run.removed)}`)
-  for (const path of revertJs) {
-    if ((await input.revert([path])).detected) continue
-    if (input.refactor) notes.push(`behaviour-preserving refactor (unproven): ${path}`)
-    else return unproven(`one-way door: restoring ${path} (${kindOf(path)}, no mutable changed line) to base leaves verify_cmd and the task's PR-* passing; add a test that fails on its old bytes`)
+  for (const file of revertJs) {
+    if ((await input.revert([file.path])).detected) continue
+    if (input.mode === 'refactor' && file.sites === 0) notes.push(`behaviour-preserving refactor (unproven): ${file.path}`)
+    else return unproven(jsRevertSurvived(file, input.testRunner === true))
   }
   if (other.length > 0 && !(await input.revert(other)).detected) {
     const list = listOf(other)

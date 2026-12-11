@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import type { SpecCard, TaskPacket } from '../shared/schemas'
 import { GATE_REPAIR_CODES } from '../supervisor/swarm-engine'
-import { classifyOneWayFile, classifyOneWayPath, countedOneWayWaivers, judgeOneWayDoor, jsCodeOf, modelProves, mutantsHold, oneWayModelRows, oneWayMutantGuidance } from '../supervisor/one-way-proof'
+import { classifyOneWayFile, classifyOneWayPath, countedOneWayWaivers, judgeOneWayDoor, jsCodeOf, modelProves, mutantsHold, oneWayModelRows, oneWayMutantGuidance, revertCaught } from '../supervisor/one-way-proof'
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayProofs, OneWayWaiver } from '../supervisor/one-way-proof'
 import { buildSessionTools } from '../supervisor/transport'
 import type { AgentTransportRequest } from '../supervisor/transport'
@@ -327,7 +327,7 @@ const pass = (cmd = 'node --test') => ({ id: 'PR-1', cmd, exitCode: 0, timedOut:
 const caught = async () => ({ detected: true, by: 'verify_cmd' })
 const missed = async () => ({ detected: false, by: '' })
 const judge = (over: Partial<Parameters<typeof judgeOneWayDoor>[0]>) =>
-  judgeOneWayDoor({ files: [js()], waivers: [], models: [], verifyCmd: 'node --test', refactor: false, audit: noAudit, proofs: proofsOf([pass()]), lint: () => [], revert: caught, ...over })
+  judgeOneWayDoor({ files: [js()], waivers: [], models: [], verifyCmd: 'node --test', mode: 'feature', audit: noAudit, proofs: proofsOf([pass()]), lint: () => [], revert: caught, ...over })
 const MM: OneWayWaiver = { gate: 'micro_mutation', reason: 'insufficient_mutable_operators' }
 const audit = (over: Partial<OneWayAudit>): OneWayAudit => ({ ...noAudit, ...over })
 
@@ -339,10 +339,10 @@ describe('P0-3 r3: one-way-proof.ts', () => {
   })
 
   it('F17: deletions and comment-only JS changes are neutral; a string change is not', () => {
-    expect(classifyOneWayFile({ path: 'src/a.js', deleted: true, before: 'x', after: '' })).toBe('neutral')
-    expect(classifyOneWayFile({ path: 'src/a.js', deleted: false, before: 'const a = 1\n', after: '// why\nconst a = 1 /* c */\n\n' })).toBe('neutral')
-    expect(classifyOneWayFile({ path: 'src/a.js', deleted: false, before: "const u = 'https://staging'\n", after: "const u = 'https://prod'\n" })).toBe('js')
-    expect(classifyOneWayFile({ path: 'src/a.py', deleted: false, before: 'a = 1\n', after: '# c\na = 1\n' })).toBe('non-js')
+    expect(classifyOneWayFile({ path: 'src/a.js', deleted: true, before: 'x', after: '', sites: 0 })).toBe('neutral')
+    expect(classifyOneWayFile({ path: 'src/a.js', deleted: false, before: 'const a = 1\n', after: '// why\nconst a = 1 /* c */\n\n', sites: 0 })).toBe('neutral')
+    expect(classifyOneWayFile({ path: 'src/a.js', deleted: false, before: "const u = 'https://staging'\n", after: "const u = 'https://prod'\n", sites: 0 })).toBe('js')
+    expect(classifyOneWayFile({ path: 'src/a.py', deleted: false, before: 'a = 1\n', after: '# c\na = 1\n', sites: 0 })).toBe('non-js')
     expect(jsCodeOf("const u = 'a//b' // c\n/* x */ `t/*${1}*/`")).toBe("constu='a//b'`t/*${1}*/`")
   })
 
@@ -362,7 +362,7 @@ describe('P0-3 r3: one-way-proof.ts', () => {
   })
 
   it('F15: each JS file needs its own proof: a fully killed sibling never vouches for a file with 0 own tested mutants', async () => {
-    const verdict = await judge({ files: [js('src/a.js'), js('src/b.js', 2, M(0, 0))] })
+    const verdict = await judge({ files: [js('src/a.js'), js('src/b.js', 2, M(0, 0))], revert: missed })
     expect(verdict).toMatchObject({ ok: false, code: 'ONE_WAY_DOOR_UNPROVEN' })
     expect(verdict.ok === false && verdict.detail).toMatch(/^one-way door: src\/b\.js \(\.js, 2 mutable changed-line site\(s\), 0 own mutants tested\)/)
   })
@@ -377,7 +377,7 @@ describe('P0-3 r3: one-way-proof.ts', () => {
     expect(reverted).toEqual([['src/c.js']])
     const verdict = await judge({ files: [js('src/a.js'), js('src/b.js', 0, M(0, 0))], revert })
     expect(verdict.ok === false && verdict.detail).toMatch(/restoring src\/b\.js \(\.js, no mutable changed line\) to base/)
-    expect(await judge({ files: [js('src/b.js', 0, M(0, 0))], revert: missed, refactor: true })).toEqual({ ok: true, notes: ['behaviour-preserving refactor (unproven): src/b.js'] })
+    expect(await judge({ files: [js('src/b.js', 0, M(0, 0))], revert: missed, mode: 'refactor' })).toEqual({ ok: true, notes: ['behaviour-preserving refactor (unproven): src/b.js'] })
   })
 
   it('F16: the non-JS files share one revert mutant; never a JS model demand', async () => {
@@ -535,5 +535,158 @@ describe('P0-3 r3b: non-JS one-way doors demand a check at plan time', () => {
     const bare = await judge({ files, revert: missed })
     expect(bare.ok ? '' : bare.detail).toBe("non-JS one-way door: restoring package.json, deploy/app.yml to base leaves verify_cmd and the task's PR-* passing; add a check (test or PR-*) that fails when package.json, deploy/app.yml are restored to base")
     expect(await judge({ files, revert: caught, tests: ['test/pkg.test.js'] })).toEqual({ ok: true, notes: [] })
+  })
+})
+
+// =============================================================================================
+// P0-3 r3 judge round 3: F24 (unsampled JS files fall back to their revert mutant), F28 (>= 1 real
+// kill task-wide), F25 (fail-closed comment-only check) and the surviving plants J6, J8, J9, J10, J14.
+
+describe('P0-3 r3 (F24, F25, F28, J6, J8, J14): one-way-proof.ts', () => {
+  it('F24: a JS file with sites but 0 sampled mutants rests on its revert mutant, not a refusal', async () => {
+    const reverted: string[][] = []
+    const revert = async (paths: readonly string[]) => {
+      reverted.push([...paths])
+      return { detected: true, by: 'verify_cmd' }
+    }
+    expect(await judge({ files: [js('src/a.js'), js('src/b.js', 2, M(0, 0))], revert, testRunner: true })).toEqual({ ok: true, notes: [] })
+    expect(reverted).toEqual([['src/b.js']])
+  })
+
+  it('F24: an unsampled JS file whose revert survives is unproven; with a test runner it says "not sampled", never "make verify_cmd a test runner"', async () => {
+    const sampled = await judge({ files: [js('src/a.js'), js('src/b.js', 2, M(0, 0))], revert: missed, testRunner: true })
+    expect(sampled).toMatchObject({ ok: false, code: 'ONE_WAY_DOOR_UNPROVEN', planFault: false })
+    const detail = sampled.ok ? '' : sampled.detail
+    expect(detail).toBe("one-way door: restoring src/b.js (.js, 2 mutable changed-line site(s) not sampled by the mutation gate) to base leaves verify_cmd and the task's PR-* passing; add a test that fails on its old bytes, or a passing block/seam verify model row pinning it")
+    expect(detail).not.toMatch(/make verify_cmd a test runner/)
+    const bare = await judge({ files: [js('src/b.js', 2, M(0, 0))], revert: missed, testRunner: false })
+    expect(bare.ok ? '' : bare.detail).toMatch(/^one-way door: src\/b\.js \(\.js, 2 mutable changed-line site\(s\), 0 own mutants tested\): make verify_cmd a test runner .*; restoring it to base leaves verify_cmd/)
+    // An unsampled file with sites never gets the refactor pass.
+    expect((await judge({ files: [js('src/b.js', 2, M(0, 0))], revert: missed, mode: 'refactor' })).ok).toBe(false)
+  })
+
+  it('F28: timeouts count as detected and the >= 1 real kill is task-wide, not per file', async () => {
+    // The budget run: s1 killed, s5's only sampled mutant timed out, s6 never sampled (revert).
+    expect(await judge({ files: [js('src/s1.js', 1, M(1, 1)), js('src/s5.js', 1, M(0, 1, 1)), js('src/s6.js', 1, M(0, 0))], testRunner: true })).toEqual({ ok: true, notes: [] })
+    const none = await judge({ files: [js('src/a.js', 2, M(0, 2, 2)), js('src/b.js', 1, M(0, 1, 1))] })
+    expect(none).toMatchObject({ ok: false, code: 'ONE_WAY_DOOR_UNPROVEN' })
+    expect(none.ok ? '' : none.detail).toBe('one-way door: 0 killed + 3 timed out of 3 sampled changed-line mutant(s) of src/a.js, src/b.js; needs >= 1 real kill: add a test that fails fast on one of its mutants')
+  })
+
+  it('F25: a `//` inside a regex literal never hides a logic change (fail closed: neutral needs equal code AND 0 sites)', () => {
+    const before = 'export const ok = (s, n) => /^https:\\/\\//.test(s) && n > 100\n'
+    const after = 'export const ok = (s, n) => /^https:\\/\\//.test(s) && n > 100 || n > 0\n'
+    expect(jsCodeOf(before)).not.toBe(jsCodeOf(after))
+    expect(classifyOneWayFile({ path: 'src/redir.js', deleted: false, before, after, sites: 0 })).toBe('js')
+    expect(jsCodeOf('const r = a / b // why\n')).toBe('constr=a/ b // why')
+    expect(classifyOneWayFile({ path: 'src/a.js', deleted: false, before: 'const a = 1\n', after: '// why\nconst a = 1\n', sites: 1 })).toBe('js')
+  })
+
+  it('J6: JS files with no mutable changed line are reverted one by one, never together', async () => {
+    const reverted: string[][] = []
+    const revert = async (paths: readonly string[]) => {
+      reverted.push([...paths])
+      return { detected: paths.includes('src/c.js'), by: 'verify_cmd' }
+    }
+    const verdict = await judge({ files: [js('src/b.js', 0, M(0, 0)), js('src/c.js', 0, M(0, 0))], revert })
+    expect(reverted).toEqual([['src/b.js']])
+    expect(verdict.ok ? '' : verdict.detail).toMatch(/^one-way door: restoring src\/b\.js \(\.js, no mutable changed line\)/)
+    reverted.length = 0
+    expect((await judge({ files: [js('src/c.js', 0, M(0, 0)), js('src/d.js', 0, M(0, 0))], revert })).ok).toBe(false)
+    expect(reverted).toEqual([['src/c.js'], ['src/d.js']])
+  })
+
+  it('J8: a revert check that timed out does not count as detected', () => {
+    expect([revertCaught({ exitCode: 1, timedOut: false }), revertCaught({ exitCode: 124, timedOut: true }), revertCaught({ exitCode: 0, timedOut: false })]).toEqual([true, false, false])
+  })
+
+  it('J14: only refactor mode accepts a no-site JS file whose revert survives; feature, bugfix and wiring are unproven', async () => {
+    for (const mode of ['feature', 'bugfix', 'wiring']) {
+      expect([mode, (await judge({ files: [js('src/b.js', 0, M(0, 0))], revert: missed, mode })).ok]).toEqual([mode, false])
+    }
+    expect((await judge({ files: [js('src/b.js', 0, M(0, 0))], revert: missed, mode: 'refactor' })).ok).toBe(true)
+  })
+})
+
+describe('P0-3 r3 (F24, F25, J8, J9, J10, J14): engine repros', () => {
+  const gtFile = (i: number) => `export const f${i} = n => n > ${i}\n`
+  const gtTest = (count: number) => nodeTest(Array.from({ length: count }, (_, i) => `import { f${i} } from '../src/m${i}.js'`), Array.from({ length: count }, (_, i) => `assert.deepEqual([f${i}(${i}), f${i}(${i + 1})], [false, true])`))
+  const manyFiles = (count: number) => {
+    const files: Files = { 'test/m.test.js': gtTest(count) }
+    for (let i = 0; i < count; i++) files[`src/m${i}.js`] = gtFile(i)
+    return files
+  }
+
+  for (const count of [13, 14]) {
+    it(`F24: ${count} JS files, each one boundary site, one test killing all: DONE (the unsampled file rests on its revert mutant)`, { timeout: SLOW * 4 }, async () => {
+      const files = manyFiles(count)
+      const { run, transport } = await one(repoWith({ 'package.json': PKG }), Object.keys(files), files)
+      expect(run.result.status, run.result.reason).toBe('DONE')
+      expect(decisions(run)).toMatch(new RegExp(`MICRO_MUTATION w1-T1: 12 killed of 12 tested \\(12 of ${count} site`))
+      expect(gatefixes(transport)).toBe(0)
+    })
+  }
+
+  it('F24: the mutation budget runs out before any mutant: every file rests on its revert mutant, DONE', { timeout: SLOW * 2 }, async () => {
+    const files = manyFiles(3)
+    const transport = new ScriptedTransport({ orchestrator: plan(Object.keys(files)), worker: req => done(req, files) })
+    const run = await runMission(repoWith({ 'package.json': PKG }), mission(), transport, { mutationBudgetMs: 1 })
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect(decisions(run)).toMatch(/MICRO_MUTATION w1-T1: 0 killed of 0 tested .*budget exhausted/)
+  })
+
+  it('F24: an unsampled file whose revert mutant no check detects is still UNPROVEN, "not sampled", never "make verify_cmd a test runner"', { timeout: SLOW * 2 }, async () => {
+    const repo = repoWith({ 'package.json': PKG, 'src/m0.js': 'export const f0 = n => n > 9\n', 'src/m1.js': 'export const f1 = n => n > 9\n' })
+    const files: Files = { 'src/m0.js': gtFile(0), 'src/m1.js': gtFile(1), 'test/m.test.js': gtTest(1) }
+    const transport = new ScriptedTransport({ orchestrator: plan(Object.keys(files)), worker: req => done(req, files) })
+    const run = await runMission(repo, mission(), transport, { mutationBudgetMs: 1 })
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: restoring src\/m1\.js \(\.js, 1 mutable changed-line site\(s\) not sampled by the mutation gate\) to base/)
+    expect(run.result.reason).not.toMatch(/make verify_cmd a test runner/)
+  })
+
+  it('F25: a logic change after a `//`-bearing regex literal is not "neutral-only"', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': PKG, 'src/redir.js': 'export const ok = (s, n) => /^https:\\/\\//.test(s) && n > 100\n' })
+    const { run } = await one(repo, ['src/redir.js'], { 'src/redir.js': 'export const ok = (s, n) => /^https:\\/\\//.test(s) && n > 100 || n > 0\n' }, { verify: 'grep -q ok src/redir.js' })
+    expect(run.result.status).not.toBe('DONE')
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: restoring src\/redir\.js/)
+    expect(decisions(run)).not.toMatch(/neutral-only/)
+  })
+
+  const REFUND = "export const REFUND_URL = 'https://staging.example/refund'\n"
+  const REFUND_NEXT = "export const REFUND_URL = 'https://prod.example/refund'\n"
+  const okTest = nodeTest([], ['assert.equal(1, 1)'])
+
+  it('J9: the revert mutant runs the task-owned PR-*: verify_cmd ignores the file, PR-1 reads it, DONE', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': PKG, 'src/refund.js': REFUND, 'test/ok.test.js': okTest })
+    const { run } = await one(repo, ['src/refund.js'], { 'src/refund.js': REFUND_NEXT }, { pr: 'grep -q prod src/refund.js' })
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect(decisions(run)).toMatch(/ONE_WAY_DOOR T1: proven/)
+  })
+
+  it('J14: a wiring-mode no-site JS change whose revert survives is UNPROVEN (no refactor pass)', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': PKG, 'src/refund.js': REFUND, 'test/ok.test.js': okTest })
+    const { run } = await one(repo, ['src/refund.js'], { 'src/refund.js': REFUND_NEXT }, { mode: 'wiring', verify: 'node --check src/refund.js' })
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: restoring src\/refund\.js \(\.js, no mutable changed line\)/)
+  })
+
+  it('J10: a manual_check PR-* the task owns is never executed as a command', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': PKG, 'src/fee.js': FEE_BASE })
+    const transport = new ScriptedTransport({ orchestrator: plan(['src/fee.js', 'test/fee.test.js']), worker: req => done(req, { 'src/fee.js': FEE, 'test/fee.test.js': FEE_TEST }) })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', type: 'manual_check', cmd: 'touch manual-ran && exit 1' }])), transport)
+    expect(decisions(run)).toMatch(/ONE_WAY_DOOR T1: proven/)
+    expect(run.result.reason ?? '').not.toMatch(/ONE_WAY_DOOR/)
+    expect(existsSync(join(repo.root, 'manual-ran'))).toBe(false)
+  })
+
+  it('J8: a revert check that times out is not a detection: UNPROVEN', { timeout: SLOW * 2 }, async () => {
+    // On the base bytes the test hangs (an open interval), so the revert run can only time out.
+    const hang = nodeTest(["import { readFileSync } from 'node:fs'"], ["if (readFileSync('src/refund.js', 'utf8').includes('staging')) setInterval(() => {}, 1000)"])
+    const repo = repoWith({ 'package.json': PKG, 'src/refund.js': REFUND, 'test/hang.test.js': hang })
+    const transport = new ScriptedTransport({ orchestrator: plan(['src/refund.js']), worker: req => done(req, { 'src/refund.js': REFUND_NEXT }) })
+    const run = await runMission(repo, mission(), transport, { revertTimeoutMs: 4_000 })
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: restoring src\/refund\.js/)
   })
 })

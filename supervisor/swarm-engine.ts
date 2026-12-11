@@ -151,7 +151,7 @@ import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
 import type { SeamDrift } from './seam-check'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
-import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, oneWayModelRows, oneWayMutantGuidance } from './one-way-proof'
+import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, oneWayModelRows, oneWayMutantGuidance, revertCaught } from './one-way-proof'
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRun, OneWayProofs, OneWayRevert } from './one-way-proof'
 import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
@@ -271,6 +271,10 @@ export type SwarmEngineOptions = {
   /** Turn SIGTERM / SIGINT into an orderly abort (the CLI sets this). */
   handleSignals?: boolean
   now?: () => Date
+  /** The micro-mutation time budget (tests shrink it); defaults to STRATIFIED_BUDGET_MS. */
+  mutationBudgetMs?: number
+  /** A one-way revert mutant's per-check timeout (tests shrink it); defaults to the runner's. */
+  revertTimeoutMs?: number
 }
 
 export type EngineResult = { status: BoardStatus; reason?: string; board: BoardState }
@@ -393,6 +397,8 @@ export class SwarmEngine {
   private readonly policyPath: string | undefined
   private readonly handleSignals: boolean
   private readonly now: () => Date
+  private readonly mutationBudgetMs: number
+  private readonly revertTimeoutMs: number | undefined
   private readonly controller = new AbortController()
   private readonly gate: SpawnGate
   private missionId = ''
@@ -439,6 +445,8 @@ export class SwarmEngine {
     this.policyPath = options.policyPath
     this.handleSignals = options.handleSignals === true
     this.now = options.now ?? (() => new Date())
+    this.mutationBudgetMs = options.mutationBudgetMs ?? STRATIFIED_BUDGET_MS
+    this.revertTimeoutMs = options.revertTimeoutMs
     this.gate = new SpawnGate({ repoRoot: this.repoRoot, ...(options.policyPath === undefined ? {} : { policyPath: options.policyPath }) })
     if (options.signal?.aborted === true) this.controller.abort('ABORTED')
     else options.signal?.addEventListener('abort', () => this.abort(), { once: true })
@@ -2070,9 +2078,9 @@ export class SwarmEngine {
     const files: OneWayFile[] = []
     for (const { path } of changedEditTargets(worktree, base, packet.edit_targets)) {
       const after = readFileOrNull(join(worktree, ...path.split('/')))
-      const cls = classifyOneWayFile({ path, deleted: after === null, before: baseText(worktree, base, path) ?? '', after: after?.toString('utf8') ?? '' })
+      const sites = after !== null && classifyOneWayPath(path) === 'js' ? findMutationSites(addedLinesOfTargets(worktree, base, [path]), opaqueLinesOf(worktree, [path]), { extended: true }).length : 0
+      const cls = classifyOneWayFile({ path, deleted: after === null, before: baseText(worktree, base, path) ?? '', after: after?.toString('utf8') ?? '', sites })
       if (cls === 'neutral') continue
-      const sites = cls === 'js' ? findMutationSites(addedLinesOfTargets(worktree, base, [path]), opaqueLinesOf(worktree, [path]), { extended: true }).length : 0
       files.push({ path, cls, sites, mutants: facts.perFile[path] ?? { killed: 0, tested: 0, timedOut: 0 } })
     }
     const { own, shared } = this.oneWayOwnProofs(taskId, packet, board)
@@ -2081,7 +2089,8 @@ export class SwarmEngine {
       waivers: this.ledger().waivers.filter(waiver => waiver.scope_id === taskId),
       models: this.oneWayModels(worktree, files.map(file => file.path)),
       verifyCmd: packet.verify_cmd,
-      refactor: mode === 'refactor',
+      mode,
+      testRunner: isTestRunnerCommand(packet.verify_cmd),
       audit: this.oneWayAudit(worktree, base, files.map(file => file.path)),
       proofs: () => this.oneWayProofRuns(taskId, packet, worktree, own, shared),
       lint: () => this.oneWayLint(packet, worktree, base, files.filter(file => file.cls === 'non-js').map(file => file.path)),
@@ -2156,8 +2165,8 @@ export class SwarmEngine {
       }
       const checks = [{ id: 'verify_cmd', cmd: packet.verify_cmd }, ...own.filter(proof => proof.cmd.trim() !== packet.verify_cmd.trim())]
       for (const [n, check] of checks.entries()) {
-        const run = await this.fencedRun(packet, worktree, check.cmd, `${taskId}-oneway-revert-${n + 1}`)
-        if (run.exitCode !== 0 && !run.timedOut) return { detected: true, by: check.id }
+        const run = await this.fencedRun(packet, worktree, check.cmd, `${taskId}-oneway-revert-${n + 1}`, this.revertTimeoutMs)
+        if (revertCaught(run)) return { detected: true, by: check.id }
       }
       return { detected: false, by: '' }
     } finally {
@@ -2169,13 +2178,14 @@ export class SwarmEngine {
    * P0-3 fence: run `cmd` in the worktree; an edit target or tracked file it changed is restored
    * (`modified`), an untracked file it left is deleted (`removed`).
    */
-  private async fencedRun(packet: TaskPacket, worktree: string, cmd: string, log: string): Promise<{ exitCode: number; timedOut: boolean; modified: string[]; removed: string[] }> {
+  private async fencedRun(packet: TaskPacket, worktree: string, cmd: string, log: string, timeoutMs?: number): Promise<{ exitCode: number; timedOut: boolean; modified: string[]; removed: string[] }> {
     const status = (): Set<string> => new Set(git(worktree, ['status', '--porcelain', '-uall', '-z']).stdout.toString('utf8').split('\0').filter(line => line !== ''))
     const bytes = snapshotFiles(worktree, packet.edit_targets)
     const before = status()
     const run = await runDeterministicCommand({
       cmd,
       cwd: worktree,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
       logPath: join(this.repoRoot, '.swarm', 'logs', `${log}.log`),
       signal: this.controller.signal,
       prependPath: toolchainBinDirs(worktree, this.repoRoot),
@@ -2539,7 +2549,7 @@ export class SwarmEngine {
             onZeroTokenStep: zeroTokenStep,
             stratified: true,
             maxMutants: cap,
-            budgetMs: STRATIFIED_BUDGET_MS,
+            budgetMs: this.mutationBudgetMs,
           })
           if (this.controller.signal.aborted) return aborted()
           // This attempt's result REPLACES any earlier attempt's (a gatefix re-runs every gate).
