@@ -4,7 +4,7 @@ import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFile
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { canonicalJson } from '../shared/canonical'
 import { receiptSignedPayload, validateBudgetReceipt } from '../shared/schemas'
@@ -970,6 +970,27 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(store).toMatch(/export function loadVerifiedPackets\(/)
     expect(store).toMatch(/export function writeBoundPackets\(/)
   })
+
+  it('P0-2ar (integration, r5 F1): the engine stop for a missing binding carries the reset advice exactly once', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const transport = new ScriptedTransport({ orchestrator: plan(() => [cand('T1', { produces_proofs: ['PR-1'] })], () => rmSync(join(repo.root, '.swarm', 'plan-binding.json'))) })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(run.result.status).toBe('BLOCKED')
+    expect(run.result.reason).toMatch(/^MANIFEST_RECEIPT_MISMATCH: T1: .*no plan binding signed.*; no worker was started for it; run \/swarm-reset and re-plan$/)
+    expect(run.result.reason?.split('run /swarm-reset and re-plan').length).toBe(2)
+  })
+
+  it('P0-2as (integration, r5 F2/K8): a gate refusal in runWorker goes through spawnRefusedText (reset advice on a receipt code)', { timeout: SLOW }, async () => {
+    const admit = vi.spyOn(SpawnGate.prototype, 'admit').mockRejectedValueOnce(new CswarmError('INVALID_RECEIPT_SIGNATURE', 'task T1: receipt signature does not verify'))
+    try {
+      const run = await runMission(repoWith(), missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: plan(() => [cand('T1', { produces_proofs: ['PR-1'] })]) }))
+      expect(admit).toHaveBeenCalled()
+      expect(run.result.status).toBe('BLOCKED')
+      expect(run.result.reason).toBe('SPAWN_REFUSED: INVALID_RECEIPT_SIGNATURE: task T1: receipt signature does not verify; run /swarm-reset and re-plan')
+    } finally {
+      admit.mockRestore()
+    }
+  })
 })
 
 describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (judge r4 F1-F4)', () => {
@@ -1087,5 +1108,31 @@ describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (
     expect(spawnRefusedText('RECEIPT_SPEC_CARD_TAMPERED', 'T2: card edited')).toBe('SPAWN_REFUSED: RECEIPT_SPEC_CARD_TAMPERED: T2: card edited; run /swarm-reset and re-plan')
     expect(spawnRefusedText('MANIFEST_RECEIPT_MISMATCH', 'x; run /swarm-reset and re-plan')).toBe('SPAWN_REFUSED: MANIFEST_RECEIPT_MISMATCH: x; run /swarm-reset and re-plan')
     expect(spawnRefusedText('TASK_PACKET_OUT_OF_SANDBOX', 'nope')).toBe('SPAWN_REFUSED: TASK_PACKET_OUT_OF_SANDBOX: nope')
+  })
+
+  it.each(['MANIFEST_RECEIPT_MISMATCH', 'RECEIPT_SPEC_CARD_TAMPERED', 'INVALID_RECEIPT', 'INVALID_RECEIPT_SIGNATURE', 'MISSING_RECEIPT'])('P0-2at (integration, r5 F2/K7): %s gets the reset advice once', code => {
+    expect(spawnRefusedText(code, 'task T1: x')).toBe(`SPAWN_REFUSED: ${code}: task T1: x; run /swarm-reset and re-plan`)
+  })
+
+  it.each(['TASK_PACKET_OUT_OF_SANDBOX', 'STALE_RECEIPT_COMMIT', 'STALE_POLICY_HASH', 'RECEIPT_OVER_BUDGET', 'MISSING_RECEIPT_KEY', 'SPAWN_REFUSED'])('P0-2at (integration, r5 F2): %s gets no reset advice', code => {
+    expect(spawnRefusedText(code, 'task T1: x')).toBe(`SPAWN_REFUSED: ${code}: task T1: x`)
+  })
+
+  it('P0-2au (integration, r5 K10): plan_waves over an existing board runs assertBoardTransition (a fixed field cannot change)', async () => {
+    const repo = srcRepo()
+    await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
+    const planned = readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')
+    const options = await planInputs(repo, [same(candidate('T1', CARD))])
+    // The re-plan reads its draft from another file; the board on disk stays the planned one.
+    const draftPath = join(repo.root, '.swarm', 'draft-2.json')
+    const draft = JSON.parse(readFileSync(options.boardPath, 'utf8')) as Record<string, unknown>
+    writeFileSync(draftPath, JSON.stringify({ ...draft, staging_branch: 'swarm/hijacked' }))
+    writeFileSync(join(repo.root, '.swarm', 'board.json'), planned)
+    expect(await refusal(planWaves({ ...options, boardPath: draftPath }))).toMatchObject({ code: 'IMMUTABLE_BOARD_FIELD_MUTATION' })
+    expect(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')).toBe(planned)
+    // Control: the same draft without the edit re-plans.
+    writeFileSync(draftPath, JSON.stringify(draft))
+    await planWaves({ ...options, boardPath: draftPath })
+    expect(readBoard(repo.root).staging_branch).toBe(JSON.parse(planned).staging_branch)
   })
 })
