@@ -26,6 +26,7 @@ import { mineLintProposals } from '../supervisor/mine-lints'
 import { planCheck, planCheckTask } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { formatPlanScaffoldDigest, oneWaySignalsOf, preparePlanScaffold } from '../supervisor/plan-prep'
+import { writeBoundPackets } from '../supervisor/packet-store'
 import { planWaves, repoOneWaySignals } from '../supervisor/plan-waves'
 import type { PlanIssue, PlanOptions } from '../supervisor/plan-waves'
 import {
@@ -871,16 +872,23 @@ describe('3 · plan-check', () => {
       })
       const packetsPath = join(repo.root, '.swarm', 'task-packets.json')
       const original = readFileSync(packetsPath, 'utf8')
-      const file = JSON.parse(original) as { packets: TaskPacket[] }
+      const file = JSON.parse(original) as { base_commit: string; packets: TaskPacket[] }
       const t1 = file.packets.find(packet => packet.task_id === 'T1') as TaskPacket
-      t1.spec_card = { ...TWO, error_partition: ['negative amount: 400'] }
+      const lost = { ...TWO, error_partition: ['negative amount: 400'] }
+      t1.spec_card = lost
       writeFileSync(packetsPath, JSON.stringify(file))
 
       const gate = new SpawnGate({ repoRoot: repo.root })
+      // v0.1.16 audit P0-2 r4: an unsigned card edit stops at the one packet loader first.
+      expect(await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).toMatchObject({ code: 'RECEIPT_SPEC_CARD_TAMPERED' })
+      // A key holder's measured and bound packet passes the loader; admit's own plan check still refuses it.
+      const receipt = (await measureTask({ manifest: candidate('T1', lost), repo: repo.root, offlineFallback: true })) as BudgetReceipt
+      t1.receipt_hash = receipt.receipt_hash
+      await updateBoard(repo.root, draft => void writeBoundPackets(repo.root, file, draft))
       const refused = await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))
       expect(refused).toMatchObject({ code: 'PLAN_CHECK_FAILED', message: 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION: T1: error_partition has no "otherwise:" rule for the errors it does not name' })
 
-      writeFileSync(packetsPath, original)
+      await updateBoard(repo.root, draft => void writeBoundPackets(repo.root, JSON.parse(original) as { base_commit: string; packets: TaskPacket[] }, draft))
       const lease = await gate.admit({ taskId: 'T1', waveNumber: 1 })
       expect(lease.taskId).toBe('T1')
       lease.release()

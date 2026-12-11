@@ -26,7 +26,6 @@ import {
   validateAgentTokenLedgerEntry,
   validateBoardState,
   validateMissionPacket,
-  validateTaskPacket,
 } from '../shared/schemas'
 import type {
   AgentTokenLedgerEntry,
@@ -36,7 +35,6 @@ import type {
   BoardWave,
   MissionPacket,
   OutcomeAnchor,
-  TaskPacket,
   TaskProgressRecord,
   WaveProofGate,
 } from '../shared/schemas'
@@ -57,9 +55,6 @@ export function boardLockPath(repoRoot: string): string {
   return `${boardPath(repoRoot)}.lock`
 }
 
-export function taskPacketsPath(repoRoot: string): string {
-  return join(repoRoot, '.swarm', 'task-packets.json')
-}
 
 // ---------------------------------------------------------------------------------------------
 // Lockfile
@@ -415,6 +410,10 @@ export function assertBoardTransition(previous: BoardState, next: BoardState): v
   if (canonicalJson(next.mission?.outcome_anchor ?? null) !== canonicalJson(anchorBefore)) {
     throw new CswarmError('ANCHOR_HASH_TAMPERED', 'mission.outcome_anchor is fixed once the board exists')
   }
+  // v0.1.16 audit P0-2: the plan generation the binding is signed for only counts up (a whole-board rollback is a known limit).
+  if ((next.plan_generation ?? 0) < (previous.plan_generation ?? 0)) {
+    throw new CswarmError('PLAN_GENERATION_ROLLBACK', `plan_generation only counts up: ${previous.plan_generation} -> ${next.plan_generation ?? 'absent'}`)
+  }
   const nextIds = new Set(Array.isArray(next.agent_ledger) ? next.agent_ledger.map(entry => entry?.agent_run_id) : [])
   const missing = previous.agent_ledger.map(entry => entry.agent_run_id).filter(id => !nextIds.has(id))
   if (missing.length > 0) {
@@ -470,83 +469,6 @@ export async function recordZeroTokenStep(repoRoot: string, options: UpdateOptio
     },
     options,
   )
-}
-
-// ---------------------------------------------------------------------------------------------
-// Task packets (.swarm/task-packets.json, written by plan-waves)
-
-export type TaskPacketsFile = { base_commit: string; packets: TaskPacket[] }
-
-export function readTaskPackets(repoRoot: string): TaskPacketsFile {
-  const path = taskPacketsPath(repoRoot)
-  const text = readText(path)
-  if (text === undefined) throw new CswarmError('TASK_PACKETS_MISSING', `${path} does not exist: run plan-waves first`)
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch (error) {
-    throw new CswarmError('INVALID_TASK_PACKETS', `${path} is not valid JSON: ${messageOf(error)}`)
-  }
-  const errors: string[] = []
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new CswarmError('INVALID_TASK_PACKETS', `${path} must hold a JSON object`)
-  }
-  const file = parsed as Record<string, unknown>
-  for (const key of Object.keys(file)) {
-    if (key !== 'schema_version' && key !== 'base_commit' && key !== 'packets') errors.push(`$.${key}: unknown field`)
-  }
-  if (file.schema_version !== 1) errors.push(`$.schema_version: expected 1, got ${JSON.stringify(file.schema_version)}`)
-  if (typeof file.base_commit !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(file.base_commit)) {
-    errors.push('$.base_commit: expected a full git commit id')
-  }
-  const packets: TaskPacket[] = []
-  if (!Array.isArray(file.packets)) {
-    errors.push('$.packets: expected array')
-  } else {
-    const seenTasks = new Set<string>()
-    const seenWorkers = new Set<string>()
-    file.packets.forEach((item, index) => {
-      const verdict = validateTaskPacket(item)
-      if (!verdict.ok) {
-        errors.push(...verdict.errors.map(error => error.replace(/^\$/, `$.packets[${index}]`)))
-        return
-      }
-      const packet = verdict.value
-      if (seenTasks.has(packet.task_id)) errors.push(`$.packets[${index}].task_id: duplicate ${JSON.stringify(packet.task_id)}`)
-      if (seenWorkers.has(packet.worker_id)) errors.push(`$.packets[${index}].worker_id: duplicate ${JSON.stringify(packet.worker_id)}`)
-      seenTasks.add(packet.task_id)
-      seenWorkers.add(packet.worker_id)
-      packets.push(packet)
-    })
-  }
-  if (errors.length > 0) throw new CswarmError('INVALID_TASK_PACKETS', `${path} fails validation`, errors)
-  return { base_commit: file.base_commit as string, packets }
-}
-
-/** Validates every packet, then writes `.swarm/task-packets.json` through a temp file and a rename. */
-export function writeTaskPackets(repoRoot: string, file: TaskPacketsFile): void {
-  const errors: string[] = []
-  const seenTasks = new Set<string>()
-  const seenWorkers = new Set<string>()
-  file.packets.forEach((packet, index) => {
-    const verdict = validateTaskPacket(packet)
-    if (!verdict.ok) errors.push(...verdict.errors.map(error => error.replace(/^\$/, `$.packets[${index}]`)))
-    if (seenTasks.has(packet.task_id)) errors.push(`$.packets[${index}].task_id: duplicate ${JSON.stringify(packet.task_id)}`)
-    if (seenWorkers.has(packet.worker_id)) errors.push(`$.packets[${index}].worker_id: duplicate ${JSON.stringify(packet.worker_id)}`)
-    seenTasks.add(packet.task_id)
-    seenWorkers.add(packet.worker_id)
-  })
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(file.base_commit)) errors.push('$.base_commit: expected a full git commit id')
-  if (errors.length > 0) throw new CswarmError('INVALID_TASK_PACKETS', 'refusing to write invalid task packets', errors)
-  const target = taskPacketsPath(repoRoot)
-  const temp = `${target}.tmp.${process.pid}.${++writeSeq}`
-  try {
-    writeFileSync(temp, `${JSON.stringify({ schema_version: 1, base_commit: file.base_commit, packets: file.packets }, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
-    renameSync(temp, target)
-  } catch (error) {
-    tryUnlink(temp)
-    throw new CswarmError('IO_ERROR', `cannot write ${target}: ${messageOf(error)}`)
-  }
 }
 
 // ---------------------------------------------------------------------------------------------

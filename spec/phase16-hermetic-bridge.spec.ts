@@ -25,7 +25,7 @@ import {
   refitPaneLine,
 } from '../shared/ui-state'
 import type { SwarmUiState } from '../shared/ui-state'
-import { taskPacketsPath } from '../supervisor/board-store'
+import { taskPacketsPath } from '../supervisor/packet-store'
 import { runGhRead } from '../supervisor/gh-read'
 import type { GhExec } from '../supervisor/gh-read'
 import { measureBatch } from '../supervisor/measure-task'

@@ -53,7 +53,8 @@ import type { EngineResult } from './swarm-engine'
 import { buildLedgerEntry } from './transport'
 import type { AgentOutcome, AgentTransport, AgentTransportRequest, AgentTransportResult } from './transport'
 import { sweepRedCheckWorktrees, createRedCheckWorktree, redCheckWorktreePath } from './worktree-manager'
-import { CORRUPT_LOCK_STALE_MS, acquireBoardLock, boardLockPath, isPidAlive, readBoard, readTaskPackets } from './board-store'
+import { CORRUPT_LOCK_STALE_MS, acquireBoardLock, boardLockPath, isPidAlive, readBoard } from './board-store'
+import { loadVerifiedPackets } from './packet-store'
 
 export const SOAK_USAGE = 'usage: enterprise-soak [--repeat <1..5>] [--compact]'
 const AT = '2026-12-10T00:00:00.000Z'
@@ -602,7 +603,7 @@ async function engineRolloverScenario(note: (line: string) => void): Promise<voi
   expect(checkpoints.map(item => item.from).join(',') === 'orch-w1,orch-w2', `checkpoints from ${checkpoints.map(item => item.from).join(',')}`)
   expect(checkpoints[1]?.must_split?.from_wave === 2 && checkpoints[1].must_split.oversized.map(item => item.task_id).join(',') === 'T2', 'the orch-w2 checkpoint lost its MUST_SPLIT breakdown')
   expect(board.tasks.T2 === undefined && board.waves[1]?.task_ids.slice().sort().join(',') === 'T2a,T2b', `wave 2 holds ${board.waves[1]?.task_ids.join(',') ?? 'nothing'}`)
-  expect(readTaskPackets(root).packets.find(packet => packet.task_id === 'T2b')?.read_only_refs.join(',') === 'src/big.ts:401-800', 'T2b lost its ranged slice')
+  expect(loadVerifiedPackets(root).packets.find(packet => packet.task_id === 'T2b')?.read_only_refs.join(',') === 'src/big.ts:401-800', 'T2b lost its ranged slice')
   note(`engine: ${orchestrators.join(' -> ')}: 2 soft-cap rollovers at 120,800 (initial plan + wave-2 boundary re-plan), MUST_SPLIT T2 -> T2a,T2b, DONE`)
 }
 

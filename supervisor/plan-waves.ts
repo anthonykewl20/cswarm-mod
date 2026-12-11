@@ -38,11 +38,11 @@ import type {
 } from '../shared/schemas'
 import { isTestFilePath } from './anti-slack'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
-import { bindPlannedPackets } from './plan-binding'
+import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { planCheck } from './plan-check'
 import type { PlanCheckTask } from './plan-check'
 import { READ_MAX_BYTES, missionLiteralsOf, oneWaySignalsOf } from './plan-prep'
-import { assertBoardTransition, boardPath as boardFilePath, readBoard, readTaskPackets, resolveBaseBranch, withBoardLock, writeBoardAtomic, writeTaskPackets } from './board-store'
+import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
   CswarmError,
   EXECUTION_PLAN_TEMPLATE_PATH,
@@ -253,6 +253,8 @@ const BOARD_FIELDS = new Set([
   'review_cycles',
   'escalation',
   'wave_proof_gates',
+  // v0.1.16 audit P0-2: a re-plan of the written board carries its generation forward.
+  'plan_generation',
 ])
 
 type Draft = Record<string, unknown> & { mission: BoardState['mission']; outcome_anchor: OutcomeAnchor }
@@ -902,21 +904,20 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   if (!boardCheck.ok) fail([{ code: 'INVALID_BOARD_STATE', message: `the planned board is invalid: ${boardCheck.errors.join('; ')}` }])
   // Same contract as updateBoard: fixed fields, the anchor and the append-only ledger hold.
   if (existing !== undefined) assertBoardTransition(existing, board)
+  // v0.1.16 audit P0-2: a re-plan of an unstarted board keeps counting, so its old binding never verifies again.
+  if (existing?.plan_generation !== undefined) board.plan_generation = existing.plan_generation
 
   const template = readFileSync(options.templatePath ?? EXECUTION_PLAN_TEMPLATE_PATH, 'utf8')
   const plan = renderPlan(template, board, packets, byId, policy, policyHash, maxPerWave)
 
   // Write the plan and packets first; the board is the commit point.
-  const swarmDir = join(root, '.swarm')
   const planPath = resolve(options.outPath)
-  const packetsPath = join(swarmDir, 'task-packets.json')
   const boardPath = boardFilePath(root)
   mkdirSync(dirname(planPath), { recursive: true })
   writeFileAtomic(planPath, plan.endsWith('\n') ? plan : `${plan}\n`, 0o644)
   const orderedPackets = waveIds.flat().map(id => packets.get(id) as TaskPacket)
-  writeTaskPackets(root, { base_commit: baseCommit, packets: orderedPackets })
-  // v0.1.16 audit P0-2: the accepted packets and receipts are bound (HMAC) before the board commits.
-  bindPlannedPackets(root, orderedPackets, { reset: true })
+  // v0.1.16 audit P0-2: the one writer binds the packets to this mission + plan generation before the board commits.
+  const packetsPath = writeBoundPackets(root, { base_commit: baseCommit, packets: orderedPackets }, board)
   writeBoardAtomic(root, board)
 
   return {
@@ -1037,7 +1038,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
         }
       }
     }
-    const { packets: oldPackets } = readTaskPackets(root)
+    const { packets: oldPackets } = loadVerifiedPackets(root, previous)
     const keptPackets = oldPackets.filter(packet => keptIds.has(packet.task_id))
     // v0.1.16 Michelin: the same plan check as plan_waves, so a replanned card SpawnGate would refuse is refused here.
     issues.push(...michelinPlanIssues(root, previous.mission, tasks, keptPackets))
@@ -1093,8 +1094,8 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     const check = validateBoardState(next)
     if (!check.ok) fail([{ code: 'INVALID_BOARD_STATE', message: `the re-planned board is invalid: ${check.errors.join('; ')}` }])
     assertBoardTransition(previous, next)
-    writeTaskPackets(root, { base_commit: previous.base_commit, packets: [...keptPackets, ...packets] })
-    bindPlannedPackets(root, packets)
+    // v0.1.16 audit P0-2: the binding names exactly these packets (stale ids pruned) under a new generation.
+    writeBoundPackets(root, { base_commit: previous.base_commit, packets: [...keptPackets, ...packets] }, next)
     writeBoardAtomic(root, next)
     return {
       total_waves: totalWaves,

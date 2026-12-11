@@ -14,14 +14,13 @@ import {
   boardPath,
   initBoard,
   readBoard,
-  readTaskPackets,
   recordZeroTokenStep,
   updateBoard,
   upsertLedgerEntry,
 } from '../supervisor/board-store'
 import { buildRunnerEnv, runDeterministicCommand } from '../supervisor/deterministic-runner'
 import { measureTask } from '../supervisor/measure-task'
-import { bindPlannedPackets } from '../supervisor/plan-binding'
+import { loadVerifiedPackets, writeBoundPackets } from '../supervisor/packet-store'
 import { ROOT_GREP_EXCLUDE_GLOB, buildSanitizedWorkerEnv, checkScoutToolUse, runScout } from '../supervisor/scout-runner'
 import type { SdkQueryFn } from '../supervisor/scout-runner'
 import { SpawnGate } from '../supervisor/spawn-gate'
@@ -321,14 +320,15 @@ describe('board-store', () => {
   it('validates .swarm/task-packets.json', async () => {
     const repo = srcRepo()
     await initBoard({ repoRoot: repo.root, mission: mission() })
-    expect(syncCode(() => readTaskPackets(repo.root))).toBe('TASK_PACKETS_MISSING')
+    expect(syncCode(() => loadVerifiedPackets(repo.root))).toBe('TASK_PACKETS_MISSING')
     const good = packetOf({ id: 'T1' })
     const write = (packets: unknown[]) =>
       writeFileSync(join(repo.root, '.swarm', 'task-packets.json'), JSON.stringify({ schema_version: 1, base_commit: repo.git('rev-parse', 'HEAD'), packets }))
     write([good])
-    expect(readTaskPackets(repo.root).packets).toEqual([good])
+    // v0.1.16 audit P0-2: there is no unverified read; a schema-valid file gets as far as the receipt key.
+    expect(syncCode(() => loadVerifiedPackets(repo.root))).toBe('MISSING_RECEIPT_KEY')
     write([good, { ...good, tier: 'haiku' }])
-    expect(syncCode(() => readTaskPackets(repo.root))).toBe('INVALID_TASK_PACKETS')
+    expect(syncCode(() => loadVerifiedPackets(repo.root))).toBe('INVALID_TASK_PACKETS')
   })
 })
 
@@ -755,9 +755,6 @@ async function gateFixture(): Promise<GateFixture> {
     expect(validateTaskPacket(packet).ok).toBe(true)
     packets.set(spec.id, packet)
   }
-  writeFileSync(join(root, '.swarm', 'task-packets.json'), JSON.stringify({ schema_version: 1, base_commit: stagingHead, packets: [...packets.values()] }, null, 2))
-  // v0.1.16 audit P0-2: planWaves signs a plan binding with the packets; a hand-written plan binds them the same way.
-  bindPlannedPackets(root, [...packets.values()], { reset: true })
   const waveOf = (id: string) => GATE_TASKS.find(spec => spec.id === id)?.wave ?? 1
   await initBoard({
     repoRoot: root,
@@ -769,6 +766,8 @@ async function gateFixture(): Promise<GateFixture> {
   await updateBoard(root, draft => {
     draft.wave_number = 1
     draft.waves[0]!.phase = 'CODING'
+    // v0.1.16 audit P0-2: a hand-written plan goes through the one writer, bound to this board.
+    writeBoundPackets(root, { base_commit: stagingHead, packets: [...packets.values()] }, draft)
   })
   return { repo, root, stagingHead, packets }
 }

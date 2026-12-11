@@ -1697,6 +1697,8 @@ export type BoardState = {
    * stops, so a fresh session hydrating a finished board shows `INV 2/2`, not `INV 0/2`.
    */
   anchor_progress?: AnchorProgress
+  /** v0.1.16 audit P0-2: bumped by every packet write; the plan binding's HMAC names it. */
+  plan_generation?: number
 }
 
 export const BOARD_STATUSES: readonly BoardStatus[] = [
@@ -1776,9 +1778,10 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
       'decisions',
       'review_cycles',
     ],
-    ['supervisor_pid', 'escalation', 'wave_proof_gates', 'anchor_progress'],
+    ['supervisor_pid', 'escalation', 'wave_proof_gates', 'anchor_progress', 'plan_generation'],
   )
   if (board === undefined) return result(value, errors)
+  readInt(board.plan_generation, '$.plan_generation', errors, { min: 1 })
 
   if (board.schema_version !== undefined && board.schema_version !== 1) {
     errors.push(`$.schema_version: expected 1, got ${JSON.stringify(board.schema_version) ?? describe(board.schema_version)}`)

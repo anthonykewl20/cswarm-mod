@@ -10,7 +10,8 @@ import { anchorHashPreimage, transitiveDependents, validateResultPacket, validat
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { formatProofsLine, WAKE_PROMPT_MAX_COLUMNS } from '../shared/ui-state'
 import { constraintsWaiveGate, isTestFilePath } from '../supervisor/anti-slack'
-import { archiveTerminalBoard, boardLockPath, readTaskPackets } from '../supervisor/board-store'
+import { archiveTerminalBoard, boardLockPath } from '../supervisor/board-store'
+import { loadVerifiedPackets } from '../supervisor/packet-store'
 import { capResultPacket } from '../supervisor/circuit-breaker'
 import { scanHtmlReport, scanLessonsStore, scanSkillBlock, staticAudit } from '../supervisor/code-review-check'
 import { checkDist, checkGitVersion, checkVersions, formatDoctorLine, runDoctor } from '../supervisor/doctor'
@@ -782,7 +783,7 @@ describe('risk-first wave ordering', () => {
     expect(md).toMatch(/\*\*T1\*\*[^\n]* · unlocks: 2\n/)
     expect(md).toMatch(/\*\*T2\*\*[^\n]* · unlocks: 1\n/)
     expect(md).toMatch(/\*\*T3\*\*[^\n]* · unlocks: 0\n/)
-    expect(readTaskPackets(repo.root).packets).toHaveLength(3)
+    expect(loadVerifiedPackets(repo.root).packets).toHaveLength(3)
   })
 })
 
