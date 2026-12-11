@@ -98,10 +98,15 @@ export function stripComments(text: string, language: ImportLanguage): string {
   return out
 }
 
+// W1-A r3 F25: the scan never crosses a newline outside a brace list (a statement is one line or a `{}` list), and a brace
+// list is capped, so a 600 KB generated file of `export const K = 1` lines scans in linear time.
+// v0.1.16 audit (W1-A F16): a brace list may hold quoted names (`'a-b' as c`); a dynamic import may
+// span lines, use a static template (no `${}`) or carry import attributes.
 const JS_PATTERNS = [
-  /\b(?:import|export)\s[^;'"`]*?\bfrom\s*(['"])([^'"\r\n]+)\1/g,
+  /\b(?:import|export)\s(?:[^;'"`{}\n]|\{[^}]{0,4096}\})*?(?:\n\s*)?\bfrom\s*(['"])([^'"\r\n]+)\1/g,
   /\bimport\s*(['"])([^'"\r\n]+)\1/g,
-  /\bimport\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
+  /\bimport\s*\(\s*(['"])([^'"\r\n]+)\1\s*[,)]/g,
+  /\bimport\s*\(\s*(`)([^`$\r\n]+)\1\s*[,)]/g,
   /\brequire\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
 ]
 
@@ -234,36 +239,74 @@ function compilerOptionsOf(config: Record<string, unknown>, dir: string): Compil
   return out
 }
 
+/** v0.1.16 audit (W1-A F16): how many `extends` hops a tsconfig chain follows. */
+const EXTENDS_MAX_DEPTH = 5
+
+const dirOf = (file: string): string => (posix.dirname(file) === '.' ? '' : posix.dirname(file))
+
+/** A local config file a relative `extends` / `references` entry names (`x`, `x.json`, or `x/tsconfig.json`). */
+function configFileOf(reader: RepoReader, dir: string, ref: unknown): string | undefined {
+  if (typeof ref !== 'string' || !(ref.startsWith('./') || ref.startsWith('../'))) return undefined
+  const path = repoJoin(dir, ref)
+  if (path === undefined) return undefined
+  return [path, `${path}.json`, `${path}/tsconfig.json`].find(candidate => reader.probe(candidate) === 'file')
+}
+
+/** A config's compilerOptions, then its local `extends` chain's (nearest first, at most EXTENDS_MAX_DEPTH hops). */
+function optionsChain(reader: RepoReader, file: string, depth: number, seen: Set<string>): CompilerOptions[] {
+  if (seen.has(file)) return []
+  seen.add(file)
+  const config = readJsonc(reader, file)
+  if (config === undefined) return []
+  const dir = dirOf(file)
+  const out = [compilerOptionsOf(config, dir)]
+  if (depth >= EXTENDS_MAX_DEPTH) return out
+  // A later `extends` entry overrides an earlier one, so it is looked at first.
+  const parents = (Array.isArray(config.extends) ? [...config.extends].reverse() : [config.extends]).map(item => configFileOf(reader, dir, item))
+  for (const parent of parents) if (parent !== undefined) out.push(...optionsChain(reader, parent, depth + 1, seen))
+  return out
+}
+
+/** One config file's aliases (its extends chain merged: the nearest baseUrl / paths win). */
+function aliasesOfFile(reader: RepoReader, file: string, depth: number, seen: Set<string>): TsAliases | undefined {
+  const chain = optionsChain(reader, file, depth, seen)
+  const baseUrl = chain.find(item => item.baseUrl !== undefined)?.baseUrl
+  const declared = chain.find(item => item.paths !== undefined)
+  const pathsBase = baseUrl ?? declared?.dir ?? dirOf(file)
+  const paths: TsAliases['paths'] = []
+  for (const [pattern, raw] of Object.entries(declared?.paths ?? {})) {
+    if ((pattern.match(/\*/g) ?? []).length > 1 || !Array.isArray(raw)) continue
+    const targets = raw.filter((item): item is string => typeof item === 'string' && (item.match(/\*/g) ?? []).length <= 1)
+    if (targets.length > 0) paths.push({ pattern, targets: targets.map(target => (pathsBase === '' ? target : `${pathsBase}/${target}`)) })
+  }
+  if (paths.length === 0 && baseUrl === undefined) return undefined
+  return { paths, ...(baseUrl === undefined ? {} : { baseUrl }) }
+}
+
 /**
- * The repo's TS/JS path aliases: `tsconfig.json` (else `jsconfig.json`) at the root, merged over at
- * most one local relative `extends` file inside the repo (the child's baseUrl / paths win; paths
- * resolve against baseUrl, else against the file that declares them). Undefined with no config,
- * no alias, or anything malformed.
+ * The repo's TS/JS path aliases: `tsconfig.json` (else `jsconfig.json`) in `dir`, merged over its
+ * local relative `extends` chain (up to EXTENDS_MAX_DEPTH hops; the nearest baseUrl / paths win;
+ * paths resolve against baseUrl, else against the file that declares them). A solution config with
+ * no aliases of its own (Vite's `files: []` + `references`) takes its referenced configs' paths.
+ * Package `extends` (`@tsconfig/node20`) is not followed. Undefined with no config, no alias, or
+ * anything malformed.
  */
 export function readTsAliases(reader: RepoReader, dir = ''): TsAliases | undefined {
   try {
     const name = tsConfigNameIn(reader, dir)
     if (name === undefined) return undefined
+    const own = aliasesOfFile(reader, name, 0, new Set())
+    if (own !== undefined) return own
     const config = readJsonc(reader, name)
-    if (config === undefined) return undefined
-    const own = compilerOptionsOf(config, dir)
-    let parent: CompilerOptions | undefined
-    const extendsList = Array.isArray(config.extends) ? config.extends : [config.extends]
-    const local = extendsList.find((item): item is string => typeof item === 'string' && (item.startsWith('./') || item.startsWith('../')))
-    if (local !== undefined) {
-      const path = repoJoin(dir, local)
-      const file = path === undefined ? undefined : [path, `${path}.json`].find(candidate => reader.probe(candidate) === 'file')
-      const parentConfig = file === undefined ? undefined : readJsonc(reader, file)
-      if (file !== undefined && parentConfig !== undefined) parent = compilerOptionsOf(parentConfig, posix.dirname(file) === '.' ? '' : posix.dirname(file))
-    }
-    const baseUrl = own.baseUrl ?? parent?.baseUrl
-    const declared = own.paths !== undefined ? own : parent?.paths !== undefined ? parent : undefined
-    const pathsBase = baseUrl ?? declared?.dir ?? dir
+    const references = Array.isArray(config?.references) ? config.references : []
     const paths: TsAliases['paths'] = []
-    for (const [pattern, raw] of Object.entries(declared?.paths ?? {})) {
-      if ((pattern.match(/\*/g) ?? []).length > 1 || !Array.isArray(raw)) continue
-      const targets = raw.filter((item): item is string => typeof item === 'string' && (item.match(/\*/g) ?? []).length <= 1)
-      if (targets.length > 0) paths.push({ pattern, targets: targets.map(target => (pathsBase === '' ? target : `${pathsBase}/${target}`)) })
+    let baseUrl: string | undefined
+    for (const reference of references) {
+      const file = configFileOf(reader, dir, typeof reference === 'object' && reference !== null ? (reference as { path?: unknown }).path : undefined)
+      const aliases = file === undefined ? undefined : aliasesOfFile(reader, file, 1, new Set([name]))
+      if (aliases === undefined) continue
+      paths.push(...aliases.paths)
+      baseUrl ??= aliases.baseUrl
     }
     if (paths.length === 0 && baseUrl === undefined) return undefined
     return { paths, ...(baseUrl === undefined ? {} : { baseUrl }) }

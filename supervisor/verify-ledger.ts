@@ -27,6 +27,7 @@ import { checkPropertyModel, formatCounterexampleLine } from './property-checker
 import type { PropertyCheckResult } from './property-checker'
 import { isLayoutOrCopyFile } from './proof-ledger'
 import { CswarmError, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
+import { thrownText } from '../shared/safe-json'
 import { auditDevopsFiles } from './workflow-audit'
 
 export const VERIFY_LEDGER_COLUMNS = ['property_id', 'kind', 'tier', 'status', 'covered_files', 'files_sha256', 'model_export', 'red_proven', 'mutants', 'updated_commit'] as const
@@ -462,7 +463,7 @@ export async function verifyRun(root: string, ids: readonly string[] = [], optio
       result = await runRowModel(root, row, { importNonce: nextNonce() })
     } catch (error) {
       Object.assign(row, { status: 'fail', tier: 'unverified', updated_commit: commit })
-      out.push({ id: row.property_id, ok: false, line: `FAIL ${row.property_id}. ${error instanceof Error ? error.message : String(error)}` })
+      out.push({ id: row.property_id, ok: false, line: `FAIL ${row.property_id}. ${thrownText(error)}` })
       continue
     }
     const elapsed = Math.round(performance.now() - started)

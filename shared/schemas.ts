@@ -654,7 +654,9 @@ export type TaskPacket = {
 
 export type SpecCardPlaybook = 'bugfix' | 'feature' | 'refactor' | 'migration' | 'devops'
 export type SpecCardDoorType = 'two_way' | 'one_way'
-export type SpecCardBoundary = { case: string; input: string; expected: string }
+export type SpecCardBoundaryKind = 'on_point' | 'off_point'
+/** v0.1.16 audit: `kind` (any case) marks the row's side of a threshold (else an on_point/off_point token anywhere in the row). */
+export type SpecCardBoundary = { case: string; input: string; expected: string; kind?: SpecCardBoundaryKind }
 export type SpecCardSeam = { upstream_files: string[]; invariant: string }
 export type SpecCard = {
   /** Why the task exists, <= 140 chars. */
@@ -666,7 +668,10 @@ export type SpecCard = {
   data_shape?: string
   /** Strings the code must carry byte for byte (headers, codes, keys). */
   verbatim_literals: string[]
-  /** Threshold logic carries >= 2 off_point / on_point pairs (`case` starts with `off_point` or `on_point`). */
+  /**
+   * Threshold logic carries an on_point row and a different off_point row (`kind`, or on_point / on-point /
+   * on point anywhere in case/input/expected), or >= 2 rows with different inputs and different expected outcomes.
+   */
   boundary_matrix: SpecCardBoundary[]
   /** Every error class, ending with an `otherwise:` rule. */
   error_partition: string[]
@@ -678,6 +683,17 @@ export type SpecCard = {
 
 export const SPEC_CARD_PLAYBOOKS: readonly SpecCardPlaybook[] = ['bugfix', 'feature', 'refactor', 'migration', 'devops']
 export const SPEC_CARD_DOOR_TYPES: readonly SpecCardDoorType[] = ['two_way', 'one_way']
+export const SPEC_CARD_BOUNDARY_KINDS: readonly SpecCardBoundaryKind[] = ['on_point', 'off_point']
+
+/**
+ * v0.1.16 audit (W1-A F17): the side a whole boundary value names: on_point, on-point, on point or
+ * bare on (and the off forms), trimmed, any case. planCheck and the validator share it.
+ */
+export function boundarySideOf(value: unknown): 'on' | 'off' | undefined {
+  if (typeof value !== 'string') return undefined
+  const side = /^(on|off)(?:[ _-]?point)?$/.exec(value.trim().replace(/\s+/g, ' ').toLowerCase())?.[1]
+  return side === 'on' || side === 'off' ? side : undefined
+}
 export const SPEC_CARD_WHY_MAX_CHARS = 140
 export const SPEC_CARD_DATA_SHAPE_MAX_CHARS = 280
 export const SPEC_CARD_ITEM_MAX_CHARS = 200
@@ -715,9 +731,14 @@ function checkSpecCard(value: unknown, path: string, errors: Errors): void {
   if (rows !== undefined && rows.length > SPEC_CARD_MAX_ITEMS) errors.push(`${child(path, 'boundary_matrix')}: at most ${SPEC_CARD_MAX_ITEMS} rows, got ${rows.length}`)
   rows?.forEach((row, index) => {
     const at = `${child(path, 'boundary_matrix')}[${index}]`
-    const entry = readObject(row, at, errors, ['case', 'input', 'expected'])
+    const entry = readObject(row, at, errors, ['case', 'input', 'expected'], ['kind'])
     if (entry === undefined) return
     for (const key of ['case', 'input', 'expected'] as const) readSpecLine(entry[key], `${at}.${key}`, errors, SPEC_CARD_ITEM_MAX_CHARS)
+    // v0.1.16 audit (W1-A F6, F17): kind is any spelling boundarySideOf reads (ON_POINT, on-point, off).
+    if (entry.kind !== undefined) {
+      const side = boundarySideOf(entry.kind)
+      readEnum(side === undefined ? entry.kind : `${side}_point`, `${at}.kind`, errors, SPEC_CARD_BOUNDARY_KINDS)
+    }
   })
   if (card.seam_contract !== undefined) {
     const at = child(path, 'seam_contract')

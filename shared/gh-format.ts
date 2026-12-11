@@ -2,6 +2,8 @@
 // whose first line always says what came back, so the host's 3-line preview of a tool result is
 // useful whatever gh printed. Pure: no process, no I/O.
 
+import { safeStringify } from './safe-json'
+
 export type GhCommandSplit = { ok: true; argv: string[] } | { ok: false; message: string }
 
 /** Unquoted characters a shell would act on: gh_read runs no shell, so they are refused, not passed. */
@@ -108,7 +110,7 @@ function compactValue(key: string, value: unknown): string {
       if (name !== undefined) return name
     }
   }
-  return JSON.stringify(value) ?? String(value)
+  return safeStringify(value)
 }
 
 const stateOf = (item: unknown): string | undefined => {

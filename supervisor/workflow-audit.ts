@@ -17,6 +17,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { delimiter, join, relative, sep } from 'node:path'
+import { thrownText } from '../shared/safe-json'
 
 export type AuditSeverity = 'blocking' | 'warning'
 export type AuditFinding = { rule: string; severity: AuditSeverity; file: string; line: number; message: string }
@@ -434,7 +435,7 @@ export function auditDevopsText(file: string, text: string, options: { touched?:
       root = parseYaml(text)
     } catch (error) {
       const line = error instanceof YamlError ? error.line : 1
-      return [{ rule: 'DEVOPS-08', severity: 'blocking', file, line, message: `malformed YAML: ${error instanceof Error ? error.message : String(error)}` }]
+      return [{ rule: 'DEVOPS-08', severity: 'blocking', file, line, message: `malformed YAML: ${thrownText(error)}` }]
     }
     if (kind === 'dependabot') auditDependabot(ctx, root)
     else auditWorkflow(ctx, root, kind)

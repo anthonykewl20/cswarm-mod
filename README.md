@@ -258,6 +258,21 @@ Seven upgrades make the plan carry the spec down to the worker, and make the che
   - `PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR` fires when a `two_way` card edits a one-way file.
 
   A plan with no `spec_card` passes unchanged.
+
+  Precision comes first, so the plan check refuses only on evidence:
+  - **One-way signals come from content only.** A path alone never makes a file one-way, so an empty `migrations/001.sql` or `src/auth/login.ts` is two-way. Tests, fixtures, mocks, `verify/**`, `.swarm/**`, build output and docs (`.md`, `.mdx`, `.markdown`, `README`, in any case) are always two-way. Comments and string bodies are masked before matching. SQL and shell text count only where they run: `.sql` files, shell scripts, `package.json` scripts, and code string literals that start with an SQL verb or an `rm`/`git` command. A `DELETE FROM` counts only as a whole statement: `DELETE FROM t;`, `DELETE FROM t WHERE`, `USING` or `RETURNING`.
+  - **Threshold logic needs a bound.** The bound is a comparison, or a bound word (`limit`, `minimum`, `maximum`, `threshold`, `up to`) next to a number. `no limits here` does not trigger; `Return up to 10 rows` does.
+  - **Seams are 1-hop.** A seam is a shared source file in the `depends_on` closure, or an edited file that directly imports a file an earlier wave edits. Only the edited file is read, whole up to 1 MB, with no repo walk. That covers relative imports, dynamic and template imports, `#subpath` maps, tsconfig/jsconfig `paths` (including `extends` chains up to 5 deep and `references`), PSR-4, `go.mod`, Python, and Vue/Svelte `<script>` blocks.
+  - **A `seam_contract` silences the seam only if its `upstream_files` names an upstream source file.** A `.d.ts` file never makes a seam.
+  - **Known gaps.** These are deliberate, because the check prefers precision:
+    - no import is followed more than 1 hop;
+    - workspace packages, a package's own name and non-JS module systems beyond those listed above are not followed;
+    - Python/Ruby file removal, ORMs other than knex/Prisma/TypeORM-style `dropTable`/`deleteMany`, and deploy CLIs not on the list do not signal;
+    - an empty new migration is two-way until it has SQL, and a file under `migration(s)/` needs SQL or a migration-API call (knex, Sequelize `queryInterface`, Rails, alembic `op.*`) to count as schema;
+    - run commands in quoted YAML strings are masked;
+    - auth is detected for JS/TS only (the `jsonwebtoken`, `jose`, `bcrypt(js)`, `argon2`, `passport` and `next-auth` imports, `SignJWT`/`jwtVerify`, `verifyToken(`, `crypto.subtle.sign`, `.permissions.includes(`); Python and Go auth (`@login_required`, Go jwt/bcrypt), `isAdmin`/403 guards and OAuth token exchanges do not signal;
+    - deploys are read only in `.github/workflows/*.yml`, `.gitlab-ci.yml` and `scripts/deploy*.sh`; a Makefile deploy target, a `package.json` `wrangler deploy`, CircleCI and `deploy-prod.sh` do not signal;
+    - SQL inside a code string counts only when it starts with an UPPERCASE keyword; `'DELETE FROM ' + table`, lowercase SQL strings and Django `.all().delete()` do not signal.
 - **In-loop agent lint** (`supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]`, under 50 ms, no shell). `run_verify` runs it after the verify command, and any finding fails that run with one `LINT_*` line per finding:
   - `LINT_MISSING_SPEC_LITERAL`: `found "X-Fee-Cents"; the spec says "X-Escrow-Fee-Cents" (verbatim)`;
   - `LINT_TAUTOLOGICAL_TEST`: `assert.equal(x, x)`, an `it()` with no assertion, or a typeof-only check;

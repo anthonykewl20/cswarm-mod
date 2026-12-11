@@ -11,6 +11,7 @@ import { normalizeRepoPath } from '../shared/canonical'
 import type { TaskPacket } from '../shared/schemas'
 import { isVerifyOutputPath } from '../shared/verify-paths'
 import { CswarmError, ensureSwarmRoot, resolveRepoRoot } from './support'
+import { thrownText } from '../shared/safe-json'
 
 const MISSION_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
@@ -477,7 +478,7 @@ function restoreStaging(staging: string, head: string): string | undefined {
       mustGit(staging, ['clean', '-fdq', '--', ...NOT_SWARM])
     }
   } catch (error) {
-    return error instanceof Error ? error.message.split('\n')[0] : String(error)
+    return thrownText(error).split('\n')[0]
   }
   return undefined
 }

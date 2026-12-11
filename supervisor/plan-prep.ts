@@ -10,10 +10,11 @@
 // - oneWayDoors: files with hard-to-reverse signals (money, schema, auth, public exports,
 //   destructive fs, production deploys).
 // - narrowingTools: the repo's own fast static checks.
-import { readdirSync } from 'node:fs'
+import { readdirSync, realpathSync } from 'node:fs'
 import { join, posix } from 'node:path'
 
 import { jsCandidates, loadImportConfig, parseJsonc, scanLocalImports, stripComments, languageOf } from './import-scan'
+import { WorkingTreeReader } from './repo-reader'
 import type { EntryKind, RepoReader } from './repo-reader'
 import { loadAgentLintRules } from './agent-lint'
 import { readFilePrefix } from './support'
@@ -22,6 +23,8 @@ import type { MissionPacket } from '../shared/schemas'
 export const WALK_MAX_ENTRIES = 5_000
 export const SCAN_MAX_FILES = 400
 export const READ_MAX_BYTES = 64 * 1024
+/** v0.1.16 audit (W1-A F16): an edited file is read whole for its imports up to 1 MB. */
+export const IMPORT_READ_MAX_BYTES = 1024 * 1024
 export const CONTEXT_MAX_BYTES = 24 * 1024
 export const LITERALS_MAX = 40
 export const LITERAL_MAX_CHARS = 80
@@ -30,8 +33,20 @@ const EXPORTS_PER_FILE_MAX = 12
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'vendor', 'build', 'coverage', '.swarm', '.next', 'target', '__pycache__', '.venv', 'venv', '.turbo', '.cache'])
 const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py)$/
-/** Test paths: spec/, test(s)/, __tests__/ directories, or *.test.* / *.spec.* files. */
-export const TEST_PATH = /(^|\/)(spec|tests?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/
+/** Source code by extension (tests included; TEST_PATH tells them apart). */
+export const CODE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$/
+/**
+ * Test paths, checked before anything else (v0.1.16 audit W1-A F14: a test fixture's .sql or a
+ * test/migrations/ file is a test): test(s)/, __tests__/, __mocks__/, __fixtures__/, fixtures/,
+ * testdata/, test-utils/, e2e/, cypress/, playwright/, testing/, mocks/ at any depth (W1-A r3 F28);
+ * spec/ at the root only (src/spec/ is code); *.test.* / *.spec.* / *.cy.* / *.e2e.* / *.stories.*
+ * code files, test_*.py, conftest.py, tests.py, *_test.go|py|rb, *_spec.rb, setupTests.ts,
+ * jest.setup.ts, FooTest.java. A 003_create_ab_test.sql migration is not a test.
+ */
+export const TEST_PATH =
+  /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|fixtures|testdata|test-utils|tests?|e2e|cypress|playwright|testing|mocks)\/|^(?:\.\/)?spec\/|\.(?:test|spec|cy|e2e|stories)\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$|(?:^|\/)(?:test_[^/]*|conftest|tests)\.py$|_test\.(?:go|py|rb)$|_spec\.rb$|(?:^|\/)(?:setupTests?|setup-tests|(?:jest|vitest)\.setup)\.[cm]?[jt]sx?$|(?:^|\/)[A-Z]\w*Tests?\.(?:java|kt|cs|scala|swift)$/
+/** v0.1.16 audit: verify/** and .swarm/** are harness artifacts (ledger, models, lint rules, plans), never product code. */
+export const ARTIFACT_PATH = /^(?:\.\/)?(?:verify|\.swarm)\//
 
 export type MissionLike = {
   mission_id?: unknown
@@ -149,39 +164,421 @@ function unwrapMission(mission: PlanScaffoldMission): Record<string, unknown> {
 
 // ---------------------------------------------------------------------------------------------
 // One-way door signals
+//
+// v0.1.16 audit (W1-A F14, F15, F22): precision first. Tests, harness artifacts and docs are
+// excluded before anything else; no signal ever comes from a path alone (path words only scope
+// which content checks run); every content check reads code with comments and string bodies
+// blanked by a per-family lexer (JS/TS-like `//` `/* */` quotes and templates, sh/yml/py/rb `#`,
+// SQL `--` `/* */`). SQL and shell text inside a string literal counts only when the string starts
+// with an SQL verb or an rm/git command. Deferred (documented): Python/Ruby file removal, ORM
+// calls beyond knex/prisma, deploy tools beyond the listed CLIs, and a new empty migration.
 
-const MONEY = /\b(?:money|cents?|escrow|billing|payouts?|payments?|refunds?|invoices?|currency)\b/i
-const MONEY_PATH = /(?:money|cents|escrow|billing|payout|payment|refund|invoice|ledger|currency)/i
-const SCHEMA_PATH = /\.sql$|(?:^|\/)migrations?\//i
-const SCHEMA = /\b(?:CREATE|ALTER|DROP)\s+TABLE\b/i
-const AUTH_PATH = /(?:^|[/_.-])(?:auth(?:n|z|entication|orization|orize)?|crypto|tokens?|permissions?|oauth|jwt|sessions?|passwords?|secrets?|acl|rbac)(?=$|[/_.-])/i
-const AUTH = /\b(?:jsonwebtoken|bcrypt|argon2|createHmac|createCipheriv|createSign|scrypt|passport|jwt\.sign|jwt\.verify)\b/i
-const DESTRUCTIVE = /\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bfs\.rm\(|\bfs\.unlink\(|\bunlinkSync\b|\brmSync\b|\brmdirSync\b/
-const WORKFLOW_PATH = /^\.github\/workflows\/[^/]+\.ya?ml$/
-const DEPLOY = /\b(?:deploy\w*|release\w*|publish\w*|production|prod)\b/i
+const MONEY_WORDS = new Set(['cents', 'escrow', 'escrows', 'billing', 'payout', 'payouts', 'payment', 'payments', 'refund', 'refunds', 'invoice', 'invoices', 'currency', 'currencies'])
+/** Identifier words that mean money inside a compound identifier (feeCents, refundAmount, amount_cents). */
+const MONEY_IDENT = new Set(['cent', 'cents', 'fee', 'fees', 'price', 'prices', 'payout', 'payouts', 'refund', 'refunds', 'currency', 'subtotal', 'escrow', 'payment', 'payments'])
+/** Words that mean money only in a money-scoped path (amount, balance, total). */
+const MONEY_WEAK = new Set(['amount', 'amounts', 'balance', 'balances', 'total', 'totals'])
+const MONEY_CONTEXT_PATH = new Set(['ledger', 'ledgers', 'wallet', 'wallets', 'account', 'accounts', 'accounting', 'checkout', 'pricing', 'transaction', 'transactions', 'bank', 'banking'])
+const ARITHMETIC = /(?:[\w)\]]\s*(?:[*/%]|\+(?![+=])|-(?![->=]))\s*[\w(]|[\w)\]]\s*[-+*/%]=\s*[\w(]|Math\.(?:floor|round|ceil|trunc)\b)/
+const PAYMENT_API = /\b(?:chargeCard|chargeCustomer|chargePayment|refundPayment|capturePayment|createPaymentIntent)\s*\(|\bstripe\s*\.\s*(?:charges|paymentIntents|refunds|transfers|payouts|invoices|subscriptions|checkout)\b|\b(?:paypal|braintree|adyen)\s*\.\s*\w+|\b(?:paymentIntents|charges|refunds|transfers|payouts|checkout\.sessions)\s*\.\s*(?:create|capture|confirm|update)\s*\(/i
+/** A balance mutation: `x.balance = ...`, `x.balance -= n`, `balanceCents += n`. */
+const BALANCE_MUTATION = /\.\s*balance(?:Cents|_cents)\s*[-+]?=(?![=>])|\bbalance(?:Cents|_cents)\s*[-+]=|(?:\.\s*balances?|\bbalance)\s*[-+]=(?!\s*[\d_.]+\s*(?:[;,)}\]]|$))/im
+/** A plain `balance = x` assignment is money only in a money-scoped path (a gauge's `this.balance = 0`, a load balancer's `node.balance += 1` are not). */
+const BALANCE_MUTATION_SCOPED = /\.\s*balances?\s*[-+]?=(?![=>])|\bbalance\s*[-+]=/i
+/** `ident op= rhs`: a compound assignment (the rhs up to `;`). */
+const COMPOUND = /([A-Za-z_$][\w$]*)\s*([-+*])=\s*([^;]*)/g
+const IDENT = /[A-Za-z_$][\w$]*/g
+/** SQL that is hard to undo: DROP TABLE|DATABASE|SCHEMA|COLUMN, ALTER TABLE .. DROP, TRUNCATE, DELETE FROM. */
+const DESTRUCTIVE_SQL = /\bDROP\s+(?:TABLE|DATABASE|SCHEMA|COLUMN)\b|\bALTER\s+TABLE\b[^;]{0,500}?\bDROP\b|\bTRUNCATE\s+TABLE\b|\bTRUNCATE\s+[\w"`.]+(?:\s*,\s*[\w"`.]+)*\s*(?:;|$|\bCASCADE\b|\bRESTART\b)|\bDELETE\s+FROM\s+[\w."`]+(?:\s+(?:AS\s+)?\w+)?\s*(?:;|$|\bWHERE\b|\bUSING\b|\bRETURNING\b)/im
+const SQL_BALANCE = /\bUPDATE\s+[\w."`]+\s+SET\b[^;]{0,500}?\bbalance\w*\s*=/i
+/** A real DDL/DML statement in a .sql file (a bare SELECT, BEGIN or psql command is not a schema change). */
+const SQL_STATEMENT = /^\s*(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|MERGE|REPLACE|RENAME|GRANT|REVOKE|COMMENT\s+ON)\b/im
+/** SQL text in a code string: an UPPERCASE keyword first (W1-A r3 F27: 'Delete from cart' is UI text). */
+const SQL_STRING = /^\s*(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|WITH|MERGE|REPLACE)\b/
+const SQL_SCHEMA_STRING = /^\s*(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|MERGE|REPLACE|RENAME|GRANT|REVOKE|COMMENT\s+ON)\b/
+const SHELL_STRING = /^\s*(?:sudo\s+)?(?:rm|git)\s/
+/** ORM / query-builder drops: knex dropTable/dropColumn, prisma deleteMany, prisma migrate reset / --force-reset. */
+const DESTRUCTIVE_ORM = /\.\s*drop(?:Table(?:IfExists)?|Column|Schema(?:IfExists)?)\s*\(|\.\s*deleteMany\s*\(|\.\s*sync\s*\(\s*\{[^}]{0,200}\bforce\s*:\s*true\b/
+const DESTRUCTIVE_CLI = /\bprisma\s+migrate\s+reset\b|\bprisma\s+db\s+push\b[^\n]*--force-reset\b/
+/** Auth code (W1-A F15): token signing, password hashing, HMAC/cipher, session issuance, permission checks. Never a role compare. */
+const AUTH = new RegExp(
+  [
+    /\bjwt\s*\.\s*(?:sign|verify)\s*\(/,
+    /\b(?:bcrypt(?:js)?|argon2|scrypt)\s*\.\s*(?:hash\w*|compare\w*|verify|gensalt)\s*\(/,
+    /\bcrypto\s*\.\s*(?:scrypt(?:Sync)?|randomBytes|sign|verify|timingSafeEqual|pbkdf2(?:Sync)?)\s*\(/,
+    /\bcreate(?:Hmac|Sign|Verify|Cipheriv|Decipheriv)\s*\(/,
+    /\btimingSafeEqual\s*\(/,
+    /\bpassport\s*\.\s*(?:authenticate|use)\s*\(/,
+    /\b(?:issue|sign|mint)(?:Access|Refresh|Session|Auth|Jwt|Api)?Token\s*\(|\b(?:create|generate)(?:Access|Refresh|Session|Auth|Jwt|Api)Token\s*\(|\bcreateSession\s*\(|\bverifyToken\s*\(/,
+    /\b(?:has|check|require|assert|ensure)Permissions?\s*\(|\bauthori[sz]e\w*\s*\(|\.\s*permissions\s*\.\s*includes\s*\(/,
+    /\b(?:SignJWT|EncryptJWT)\b|\bjwt(?:Verify|Decrypt)\s*\(|\bcrypto\s*\.\s*subtle\s*\.\s*(?:sign|verify)\s*\(/,
+    /\b(?:hash|verify|compare|check)_?[Pp]assword\w*\s*\(|\bpassword_(?:hash|verify)\s*\(/,
+  ]
+    .map(pattern => pattern.source)
+    .join('|'),
+)
+/** A `.cookie(` call whose name (read from the original text) is a session or token cookie. */
+const COOKIE_CALL = /\.\s*cookie\s*\(\s*(?=['"`])/g
+const SESSION_COOKIE = /^['"`](?:session|sid|token|auth|jwt|access|refresh)/i
+/** fs removal calls (the first argument is read from the original text for the build-output exemption). */
+const FS_REMOVE = /\b(?:fs(?:\s*\.\s*promises)?|fsp|fsPromises)\s*\.\s*(?:rm|rmdir|unlink)(?:Sync)?\s*\(|\b(?:fs|fse|fsExtra)\s*\.\s*(?:remove|emptyDir)(?:Sync)?\s*\(|\b(?:rmSync|rmdirSync|unlinkSync)\s*\(|\brimraf(?:\s*\.\s*sync|Sync)?\s*\(/g
+/** `rm` with flags; the recursive + force pair is checked on the flags, targets read without comments. */
+const RM_COMMAND = /\brm\s+((?:-{1,2}[A-Za-z][\w-]*\s+)+)([^\n;&|)]*)/g
+const GIT_CLEAN = /\bgit\s+clean\b[^\n;&|]*?\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b/
+/** Rebuildable build output: removing it is two-way, unless `..` climbs out. */
+const BUILD_ARTIFACT = /^(?:\.\/)?(?:dist|build|out|coverage|node_modules|\.cache|\.turbo|\.next|tmp|\.tmp|target)(?:\/.*)?$|(?:^|\/)\*?[\w.-]*\.tsbuildinfo$/
+/** Files whose content is read for production deploys: GitHub workflows, .gitlab-ci.yml, scripts/deploy*.sh. */
+const DEPLOY_SCOPE = /^\.github\/workflows\/[^/]+\.ya?ml$|^\.gitlab-ci\.ya?ml$|(?:^|\/)scripts\/deploy[^/]*\.sh$/
+/** Production environment, release trigger, image push (read with comments blanked, strings kept). */
+const DEPLOY_SETTING = [
+  /^\s*environment\s*:\s*(['"]?)(?:prod|production|live)\1\s*$/im,
+  /^\s*environment\s*:\s*\n\s+name\s*:\s*(['"]?)(?:prod|production|live)\1\s*$/im,
+  /^on\s*:.*\brelease\b/m,
+  /^\s+release\s*:\s*$/m,
+  /^\s+push\s*:\s*true\b/m,
+]
+/** A deploy or publish command (read with comments and strings blanked, `--dry-run` lines dropped). */
+const DEPLOY_COMMAND =
+  /\b(?:npm|pnpm|yarn)\s+publish\b|\bgh\s+release\s+create\b|\bdocker\s+push\b|\bkubectl\s+(?:apply|rollout)\b|\bhelm\s+(?:upgrade|install)\b|\bterraform\s+apply\b|\b(?:flyctl|fly)\s+deploy\b|\bgh-action-pypi-publish\b|\btwine\s+upload\b|\bcargo\s+publish\b|\baws\s+s3\s+(?:sync|cp)\b[^\n]*\bs3:\/\/[\w.-]*prod|\b(?:vercel|netlify\s+deploy)\b[^\n]*--prod\b|\bdeploy\.sh\b|\bwrangler\s+(?:deploy|publish)\b|\bgcloud\b[^\n]*\bdeploy\b|\b(?:serverless|sls)\s+deploy\b|\bgit\s+push\s+heroku\b/
+/** Migration API calls (knex, Sequelize queryInterface, Rails, alembic op.*): a migration-path code file needs one (W1-A r3 F26). */
+const SCHEMA_API =
+  /\b(?:queryInterface|knex\s*\.\s*schema|schema\s*\.\s*(?:create|table|alter|drop|rename)\w*)\b|\.\s*(?:createTable|dropTable|addColumn|removeColumn|dropColumn|alterTable|renameColumn|renameTable|createIndex|addIndex|removeIndex|dropIndex|changeColumn|addConstraint|createSchema)\s*\(|\bop\s*\.\s*(?:create|drop|add|alter|rename|execute|batch|bulk)\w*\s*\(|\b(?:create_table|drop_table|add_column|remove_column|rename_column|change_column|add_index|remove_index|add_foreign_key|change_table|alter_column)\b|\bexecute\s*\(?\s*(?:['"]|<<)/
+const SCHEMA_SCOPE = /(?:^|\/)migrations?\/|(?:^|\/)prisma\/(?:schema\/)?[^/]+\.prisma$|(?:^|\/)db\/migrate\/[^/]+\.rb$|(?:^|\/)alembic\/versions\/[^/]+\.py$/i
+const JS_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte)$/i
+const SHELL_FILE = /\.(?:sh|bash|zsh|ksh|ya?ml|mk)$|(?:^|\/)(?:Makefile|GNUmakefile|Dockerfile[^/]*|Containerfile|justfile|Procfile)$/i
+/** Docs: never a door (extensionless README/CHANGELOG/LICENSE/NOTICE too). */
+const DOC_PATH = /\.(?:md|mdx|markdown|txt|rst|adoc)$|(?:^|\/)(?:README|CHANGELOG|LICENSE|LICENCE|NOTICE|COPYING|AUTHORS)$/i
+const C_FAMILY = /\.(?:[cm]?[jt]sx?|java|kts?|cs|rs|swift|scala|go|php|prisma|vue|svelte|c|cc|cpp|h|hpp|dart|groovy|gradle)$/i
+const HASH_FAMILY = /\.(?:sh|bash|zsh|ksh|ya?ml|py|rb|toml|pl|mk|tf|cfg|conf|ini|env)$|(?:^|\/)(?:Makefile|GNUmakefile|Dockerfile[^/]*|Containerfile|justfile|Procfile|Gemfile|Rakefile)$|(?:^|\/)[^/.]+$/i
+
+const jsonOf = (text: string): unknown => {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+const wordsOf = (text: string): string[] => text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(word => word !== '')
+
+type Lexed = {
+  /** Comments and string bodies blanked (quote marks and newlines kept: offsets match the original). */
+  code: string
+  /** Comments blanked, strings kept. */
+  bare: string
+  /** [start, end) of every string body. */
+  strings: [number, number][]
+}
 
 /**
- * Hard-to-reverse signals of one file, by path and (when given) content; empty means two-way.
- * Test files are always two-way.
+ * v0.1.16 audit (W1-A F15a): a length-preserving lexer per family. `c`: `//`, `/* *\/`, quotes
+ * (to end of line) and templates (whose `${}` stays code). `hash`: `#` at a word start, quotes
+ * opening after a non-word char (Python prefixes and triple quotes too). `sql`: `--`, `/* *\/`, '…'.
+ */
+function lex(path: string, content: string): Lexed {
+  const family = /\.sql$/i.test(path) ? 'sql' : C_FAMILY.test(path) ? 'c' : HASH_FAMILY.test(path) ? 'hash' : 'none'
+  if (family === 'none') return { code: content, bare: content, strings: [] }
+  const code = content.split('')
+  const bare = content.split('')
+  const strings: [number, number][] = []
+  const n = content.length
+  const blank = (out: string[], from: number, to: number) => {
+    for (let k = from; k < to; k++) if (out[k] !== '\n') out[k] = ' '
+  }
+  const comment = (from: number, to: number) => {
+    blank(code, from, to)
+    blank(bare, from, to)
+  }
+  const body = (from: number, to: number) => {
+    if (to > from) strings.push([from, to])
+    blank(code, from, to)
+  }
+  const lineEnd = (from: number) => {
+    const at = content.indexOf('\n', from)
+    return at === -1 ? n : at
+  }
+  // Templates: a stack of `${` brace depths; a `}` at depth 0 returns to the template body.
+  const braces: number[] = []
+  let i = 0
+  const template = (start: number): number => {
+    let k = start
+    while (k < n) {
+      const ch = content[k]
+      if (ch === '\\') k += 2
+      else if (ch === '`') {
+        body(start, k)
+        return k + 1
+      } else if (ch === '$' && content[k + 1] === '{') {
+        body(start, k)
+        braces.push(0)
+        return k + 2
+      } else k++
+    }
+    body(start, n)
+    return n
+  }
+  // Regex literals (JS/TS only): after an operator or opener, not after a word, `)`, `]` or `}`.
+  const regexOk = family === 'c' && /\.(?:[cm]?[jt]sx?|vue|svelte)$/i.test(path)
+  const regexStartsAt = (at: number): boolean => {
+    let k = at - 1
+    while (k >= 0 && /\s/.test(code[k] as string)) k--
+    if (k < 0) return true
+    const c = code[k] as string
+    if ('(,=:[!&|?{;'.includes(c)) return true
+    return /[\w$]/.test(c) && /(?:^|[^\w$])(?:return|typeof|case|in|of|delete|void|throw|new|else|do|yield|await)$/.test(code.slice(Math.max(0, k - 8), k + 1).join(''))
+  }
+  const regexEnd = (at: number): number => {
+    let k = at + 1
+    let inClass = false
+    while (k < n) {
+      const c = content[k] as string
+      if (c === '\n') return -1
+      if (c === '\\') k += 2
+      else if (c === '[') (inClass = true), k++
+      else if (c === ']') (inClass = false), k++
+      else if (c === '/' && !inClass) {
+        k++
+        while (k < n && /[a-z]/i.test(content[k] as string)) k++
+        return k
+      } else k++
+    }
+    return -1
+  }
+  while (i < n) {
+    const ch = content[i] as string
+    const next = content[i + 1]
+    if (family !== 'hash' && ch === '/' && next === '*') {
+      const end = content.indexOf('*/', i + 2)
+      const stop = end === -1 ? n : end + 2
+      comment(i, stop)
+      i = stop
+    } else if ((family === 'c' && ch === '/' && next === '/') || (family === 'sql' && ch === '-' && next === '-')) {
+      const stop = lineEnd(i)
+      comment(i, stop)
+      i = stop
+    } else if (family === 'hash' && ch === '#' && (i === 0 || /\s/.test(content[i - 1] as string))) {
+      const stop = lineEnd(i)
+      comment(i, stop)
+      i = stop
+    } else if (family === 'c' && ch === '/' && regexOk && regexStartsAt(i)) {
+      const end = regexEnd(i)
+      if (end === -1) i++
+      else {
+        blank(code, i, end)
+        i = end
+      }
+    } else if (family === 'c' && ch === '`') {
+      i = template(i + 1)
+    } else if (family === 'c' && braces.length > 0 && (ch === '{' || ch === '}')) {
+      const depth = braces.length - 1
+      if (ch === '{') braces[depth] = (braces[depth] as number) + 1
+      else if (braces[depth] === 0) {
+        braces.pop()
+        i = template(i + 1)
+        continue
+      } else braces[depth] = (braces[depth] as number) - 1
+      i++
+    } else if ((ch === "'" || ch === '"') && (family !== 'sql' || ch === "'") && (family !== 'hash' || i === 0 || !/[\w$]/.test(content[i - 1] as string) || /(?:^|[^\w$])[rRbBfFuU]{1,2}$/.test(content.slice(Math.max(0, i - 3), i)))) {
+      const triple = family === 'hash' && content.startsWith(ch.repeat(3), i)
+      const open = triple ? 3 : 1
+      let k = i + open
+      const limit = triple || family === 'sql' ? n : lineEnd(i)
+      while (k < limit) {
+        if (content[k] === '\\' && family !== 'sql') k += 2
+        else if (triple ? content.startsWith(ch.repeat(3), k) : content[k] === ch) break
+        else k++
+      }
+      const end = Math.min(k, limit)
+      body(i + open, end)
+      i = end < limit ? end + open : limit
+    } else i++
+  }
+  return { code: code.join(''), bare: bare.join(''), strings }
+}
+
+/** A removal target is rebuildable build output (and does not climb out with `..`). */
+const isBuildOutput = (target: string): boolean => {
+  const clean = target.replace(/^["'`]|["'`]$/g, '').replace(/\/+$/, '')
+  return clean !== '' && !clean.split('/').includes('..') && BUILD_ARTIFACT.test(clean)
+}
+
+/** Shell text: `rm` with recursive + force flags on anything but build output, or `git clean -f`. */
+function shellRemoves(code: string, bare: string): boolean {
+  if (GIT_CLEAN.test(code)) return true
+  for (const hit of code.matchAll(RM_COMMAND)) {
+    const flags = hit[1] ?? ''
+    if (!/(?:^|\s)-[a-zA-Z]*[rR]|--recursive\b/.test(flags) || !/(?:^|\s)-[a-zA-Z]*f|--force\b/.test(flags)) continue
+    const from = (hit.index ?? 0) + hit[0].length - (hit[2] ?? '').length
+    const targets = bare.slice(from, (hit.index ?? 0) + hit[0].length).trim().split(/\s+/).filter(target => target !== '')
+    if (targets.length === 0 || targets.some(target => !isBuildOutput(target))) return true
+  }
+  return false
+}
+
+/** An fs removal call whose first argument is not a build-output string literal. */
+function codeRemoves(lexed: Lexed, content: string): boolean {
+  for (const hit of lexed.code.matchAll(FS_REMOVE)) {
+    const literal = /^\s*(['"`])([^'"`$\n]*)\1/.exec(content.slice((hit.index ?? 0) + hit[0].length))
+    if (literal === null || !isBuildOutput(literal[2] as string)) return true
+  }
+  return false
+}
+
+const AUTH_MODULE = /^(?:jsonwebtoken|jose|bcrypt|bcryptjs|argon2|passport(?:-[\w.-]+)?|next-auth(?:\/[\w./-]*)?)$/
+const FS_MODULE = /^(?:node:)?fs(?:\/promises)?$/
+const FS_REMOVERS = new Set(['rm', 'rmdir', 'unlink'])
+const FSX_REMOVERS = new Set(['remove', 'removeSync', 'emptyDir', 'emptyDirSync'])
+const MODULE_REF = /\bfrom\s*(['"])|\brequire\s*\(\s*(['"])|\bimport\s*\(\s*(['"])|\bimport\s*(['"])/g
+const NAMED_IMPORT = /\bimport\s+(type\s+)?\{([^}]{0,4096})\}\s*from\s*(['"])|\b(?:const|let|var)\s*\{([^}]{0,4096})\}\s*=\s*(?:await\s+)?(?:require\s*\(|import\s*\()\s*(['"])/g
+const SPAWN_CALL = /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*(['"])/g
+
+/** The module name after an opening quote at `at`, read from the original text (the lexer blanks it in `code`). */
+const moduleAt = (content: string, at: number): string => {
+  const end = content.indexOf(content[at - 1] as string, at)
+  return content.slice(at, end === -1 ? at : Math.min(end, at + 120))
+}
+
+/** A (non type-only) import or require of an auth library; the module name is read before strings are masked. */
+function authModuleImported(lexed: Lexed, content: string): boolean {
+  const { code } = lexed
+  for (const hit of code.matchAll(MODULE_REF)) {
+    const at = (hit.index ?? 0) + hit[0].length
+    if (!AUTH_MODULE.test(moduleAt(content, at))) continue
+    if (hit[0].startsWith('from')) {
+      const head = code.slice(Math.max(0, at - 4096), at)
+      if (/^(?:import|export)\s+type\b/.test(head.slice(Math.max(head.lastIndexOf('import'), head.lastIndexOf('export'))))) continue
+    }
+    return true
+  }
+  return false
+}
+
+/** Local names of `rm`/`rmdir`/`unlink` (fs) and `remove`/`emptyDir(Sync)` (fs-extra) imported by name. */
+function importedRemovers(lexed: Lexed, content: string): string[] {
+  const names: string[] = []
+  for (const hit of lexed.code.matchAll(NAMED_IMPORT)) {
+    if (hit[1] !== undefined) continue
+    const at = (hit.index ?? 0) + hit[0].length
+    const module = moduleAt(content, at)
+    const removers = FS_MODULE.test(module) ? FS_REMOVERS : module === 'fs-extra' ? FSX_REMOVERS : undefined
+    if (removers === undefined) continue
+    for (const item of (hit[2] ?? hit[4] ?? '').split(',')) {
+      const parts = /^\s*(\w+)\s*(?:(?:as|:)\s*(\w+))?\s*$/.exec(item)
+      if (parts !== null && removers.has(parts[1] as string)) names.push((parts[2] ?? parts[1]) as string)
+    }
+  }
+  return names
+}
+
+/** A call of an imported remover whose first argument is not a build-output string literal. */
+function importedRemoves(lexed: Lexed, content: string): boolean {
+  const names = [...new Set(importedRemovers(lexed, content))]
+  if (names.length === 0) return false
+  for (const hit of lexed.code.matchAll(new RegExp(`(?<![\\w$.])(?:${names.join('|')})\\s*\\(`, 'g'))) {
+    const literal = /^\s*(['"`])([^'"`$\n]*)\1/.exec(content.slice((hit.index ?? 0) + hit[0].length))
+    if (literal === null || !isBuildOutput(literal[2] as string)) return true
+  }
+  return false
+}
+
+/** `spawnSync('rm', ['-rf', dir])`: the argv is read from the original text and judged as an rm command. */
+function spawnRemoves(lexed: Lexed, content: string): boolean {
+  for (const hit of lexed.code.matchAll(SPAWN_CALL)) {
+    const args = /^rm['"]\s*,\s*\[([^\]\n]*)\]/.exec(content.slice((hit.index ?? 0) + hit[0].length))
+    if (args === null) continue
+    const words = (args[1] as string).split(',').map(item => item.trim()).filter(item => item !== '').map(item => /^(['"`])(.*)\1$/.exec(item)?.[2] ?? '$arg')
+    const text = `rm ${words.join(' ')}`
+    if (shellRemoves(text, text)) return true
+  }
+  return false
+}
+
+/** Schema change: a .sql file with a real DDL/DML statement, or a migration-path file with SQL strings or migration API calls (a path alone never counts). */
+function schemaOf(path: string, content: string, lexed: Lexed, quoted: string[]): boolean {
+  if (/\.sql$/i.test(path)) return SQL_STATEMENT.test(lexed.code)
+  if (!SCHEMA_SCOPE.test(path)) return false
+  if (/\.prisma$/i.test(path)) return /^\s*(?:model|enum|datasource)\s+\w+/m.test(lexed.code)
+  if (!CODE_FILE.test(path)) return false
+  return SCHEMA_API.test(lexed.code) || quoted.some(text => SQL_SCHEMA_STRING.test(text))
+}
+
+/** A weak money word (total, balance, amount) changed by a compound assignment whose rhs is not a bare number (`total += 1` is a counter). */
+function weakMutation(line: string): boolean {
+  for (const hit of line.matchAll(COMPOUND)) {
+    if (/^[\d_.]+\s*[,)}\]]*$/.test((hit[3] ?? '').trim())) continue
+    if (wordsOf(hit[1] as string).some(word => MONEY_WEAK.has(word))) return true
+  }
+  return false
+}
+
+/**
+ * v0.1.16 audit (W1-A r3 F24): `scope` 2 is a money path (payments/, refund.ts: any money or weak
+ * word in arithmetic), 1 a money-context path (ledger/, accounts/: a money identifier in arithmetic,
+ * or a weak word changed by a compound assignment of a non-literal), 0 no money path (a compound
+ * identifier with a money word in arithmetic).
+ */
+function moneyLine(line: string, scope: 0 | 1 | 2): boolean {
+  if (scope === 1 && weakMutation(line)) return true
+  if (!ARITHMETIC.test(line)) return false
+  return (line.match(IDENT) ?? []).some(ident => {
+    if (/^[A-Z][a-z]/.test(ident)) return false // a type or class name (TierSubtotal), not a value
+    const words = wordsOf(ident)
+    if (scope === 2) return words.some(word => MONEY_IDENT.has(word) || MONEY_WEAK.has(word))
+    if (scope === 1) return words.some(word => MONEY_IDENT.has(word))
+    return words.length > 1 && words.some(word => MONEY_IDENT.has(word))
+  })
+}
+
+/**
+ * v0.1.16 audit (W1-A r2): a repo file's hard-to-reverse signals from its content (the first
+ * IMPORT_READ_MAX_BYTES), as oneWaySignalsOf scans them; an unreadable file has none. Used by
+ * plan_waves and SpawnGate alike, so the door check judges the same text in both.
+ */
+export function repoOneWaySignals(root: string): (path: string) => string[] {
+  return path => {
+    let content = ''
+    try {
+      content = readFilePrefix(join(root, ...path.split('/')), IMPORT_READ_MAX_BYTES).toString('utf8')
+    } catch {
+      content = ''
+    }
+    return oneWaySignalsOf(path, content)
+  }
+}
+
+/**
+ * Hard-to-reverse signals of one file from its content; empty means two-way. v0.1.16 audit (W1-A
+ * F14, F15, F22): tests, verify/** and .swarm/**
+ * artifacts and docs are always two-way; a path never
+ * signals alone (an empty file has no signal); content checks see code only.
  */
 export function oneWaySignalsOf(path: string, content: string): string[] {
-  if (TEST_PATH.test(path)) return []
+  if (TEST_PATH.test(path) || ARTIFACT_PATH.test(path) || DOC_PATH.test(path)) return []
+  const lexed = lex(path, content)
+  const { code, bare } = lexed
+  if (code.trim() === '') return []
+  const isCode = CODE_FILE.test(path) || /\.(?:vue|svelte)$/i.test(path)
+  const isSql = /\.sql$/i.test(path)
+  const isJs = JS_FILE.test(path)
+  const quoted = lexed.strings.map(([from, to]) => content.slice(from, to))
+  const sqlText = [...(isSql ? [code] : []), ...(isCode ? quoted.filter(text => SQL_STRING.test(text)) : [])].join('\n;\n')
+  const shellCode = SHELL_FILE.test(path) ? [{ code, bare }] : []
+  if (isCode) for (const text of quoted.filter(text => SHELL_STRING.test(text))) shellCode.push({ code: text, bare: text })
+  const manifest = posix.basename(path) === 'package.json' ? jsonOf(content) : undefined
+  if (isRecord(manifest) && isRecord(manifest.scripts)) for (const script of Object.values(manifest.scripts)) if (typeof script === 'string') shellCode.push({ code: script, bare: script })
+
   const out: string[] = []
-  const lower = path.toLowerCase()
-  if (MONEY_PATH.test(lower) || MONEY.test(content)) out.push('money')
-  if (SCHEMA_PATH.test(lower) || SCHEMA.test(content)) out.push('schema')
-  if (AUTH_PATH.test(lower) || AUTH.test(content)) out.push('auth')
-  if (posix.basename(path) === 'package.json' && content !== '') {
-    let manifest: unknown
-    try {
-      manifest = JSON.parse(content)
-    } catch {
-      manifest = undefined
-    }
-    if (isRecord(manifest) && (manifest.exports !== undefined || manifest.main !== undefined)) out.push('public-exports')
+  const pathWords = wordsOf(path)
+  const scope: 0 | 1 | 2 = pathWords.some(word => MONEY_WORDS.has(word)) ? 2 : pathWords.some(word => MONEY_CONTEXT_PATH.has(word)) ? 1 : 0
+  if (SQL_BALANCE.test(sqlText) || (isCode && (PAYMENT_API.test(code) || BALANCE_MUTATION.test(code) || (scope > 0 && BALANCE_MUTATION_SCOPED.test(code)) || code.split('\n').some(line => moneyLine(line, scope))))) out.push('money')
+  if (schemaOf(path, content, lexed, quoted)) out.push('schema')
+  if (isCode && (AUTH.test(code) || (isJs && authModuleImported(lexed, content)) || [...code.matchAll(COOKIE_CALL)].some(hit => SESSION_COOKIE.test(content.slice((hit.index ?? 0) + hit[0].length))))) out.push('auth')
+  if (isRecord(manifest) && (manifest.exports !== undefined || manifest.main !== undefined)) out.push('public-exports')
+  if ((isCode && (codeRemoves(lexed, content) || (isJs && (importedRemoves(lexed, content) || spawnRemoves(lexed, content))))) || shellCode.some(shell => shellRemoves(shell.code, shell.bare))) out.push('destructive-fs')
+  if (DESTRUCTIVE_SQL.test(sqlText) || (isCode && DESTRUCTIVE_ORM.test(code)) || shellCode.some(shell => DESTRUCTIVE_CLI.test(shell.code))) out.push('destructive-db')
+  if (DEPLOY_SCOPE.test(path)) {
+    const commands = code.split('\n').filter(line => !/--dry-run\b/.test(line)).join('\n')
+    if (DEPLOY_SETTING.some(pattern => pattern.test(bare)) || DEPLOY_COMMAND.test(commands)) out.push('prod-deploy')
   }
-  if (DESTRUCTIVE.test(content)) out.push('destructive-fs')
-  if (WORKFLOW_PATH.test(path) && (DEPLOY.test(content) || DEPLOY.test(posix.basename(path)))) out.push('prod-deploy')
   return out
 }
 
@@ -238,6 +635,31 @@ class WalkReader implements RepoReader {
   }
 }
 
+/**
+ * v0.1.16 audit (W1-A F16): the seam check's reader. No walk: every probe asks the disk through
+ * WorkingTreeReader (realpath containment, never .swarm/ or .git/), reads are capped at
+ * IMPORT_READ_MAX_BYTES.
+ */
+class DiskReader implements RepoReader {
+  readonly source = 'working_tree' as const
+  private readonly tree: WorkingTreeReader
+  constructor(private readonly root: string) {
+    this.tree = new WorkingTreeReader(root)
+  }
+  inspect(path: string): EntryKind {
+    return this.tree.inspect(path)
+  }
+  probe(path: string): EntryKind | 'unsafe' {
+    return this.tree.probe(path)
+  }
+  read(path: string): Buffer {
+    return readFilePrefix(join(this.root, path), IMPORT_READ_MAX_BYTES)
+  }
+  listFiles(dir: string): string[] {
+    return this.tree.listFiles(dir)
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // package.json `imports` (#subpath maps)
 
@@ -255,7 +677,7 @@ function subpathTarget(value: unknown): string | undefined {
   return undefined
 }
 
-function readSubpathMap(reader: WalkReader, dir: string): SubpathMap | undefined {
+function readSubpathMap(reader: RepoReader, dir: string): SubpathMap | undefined {
   const name = dir === '' ? 'package.json' : `${dir}/package.json`
   if (reader.probe(name) !== 'file') return undefined
   let manifest: unknown
@@ -273,7 +695,7 @@ function readSubpathMap(reader: WalkReader, dir: string): SubpathMap | undefined
   return out
 }
 
-function resolveSubpath(reader: WalkReader, map: SubpathMap, spec: string): string | undefined {
+function resolveSubpath(reader: RepoReader, map: SubpathMap, spec: string): string | undefined {
   for (const { pattern, target } of map) {
     let base: string | undefined
     const star = pattern.indexOf('*')
@@ -292,10 +714,9 @@ function resolveSubpath(reader: WalkReader, map: SubpathMap, spec: string): stri
   return undefined
 }
 
-const IMPORTISH = /\b(?:import|require|from|export)\b/
 const HASH_SPECIFIER = /\b(?:from\s*|import\s*\(\s*|import\s*|require\s*\(\s*)(['"])(#[^'"\r\n]+)\1/g
 
-function nearestPackageDir(reader: WalkReader, file: string): string | undefined {
+function nearestPackageDir(reader: RepoReader, file: string): string | undefined {
   let dir = posix.dirname(file) === '.' ? '' : posix.dirname(file)
   for (;;) {
     if (reader.probe(dir === '' ? 'package.json' : `${dir}/package.json`) === 'file') return dir
@@ -343,10 +764,89 @@ function scopeSeeds(walk: Walk, scope: string[]): string[] {
   return sources.filter(file => prefixes.some(prefix => prefix === '' || prefix === '.' || file === prefix || file.startsWith(`${prefix}/`)))
 }
 
+type ImportScan = { reader: RepoReader; config: ReturnType<typeof loadImportConfig>; subpathMaps: Map<string, SubpathMap | undefined> }
+
+function importScanOf(reader: RepoReader): ImportScan {
+  return { reader, config: loadImportConfig(reader), subpathMaps: new Map() }
+}
+
+const SFC_SCRIPT = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi
+
+/**
+ * A Vue / Svelte SFC's `<script>` blocks as one JS/TS text and the pseudo importer that scans it
+ * (same directory, `.ts` when a block says lang="ts"), so specifiers resolve as from the SFC.
+ */
+function sfcScriptOf(file: string, text: string): { importer: string; text: string } {
+  const blocks = [...text.matchAll(SFC_SCRIPT)]
+  const ts = blocks.some(block => /\blang\s*=\s*['"]?ts/i.test(block[1] ?? ''))
+  return { importer: `${file}${ts ? '.ts' : '.js'}`, text: blocks.map(block => block[2] ?? '').join('\n;\n') }
+}
+
+/** 1-hop local imports of one file: relative, tsconfig/jsconfig paths, PSR-4, go.mod, Python, package.json `#subpath`. */
+function importsOfText(scan: ImportScan, file: string, text: string): string[] {
+  const { reader, config, subpathMaps } = scan
+  // v0.1.16 audit (W1-A F16): the whole file is scanned (a statement split over lines is whole).
+  const sfc = /\.(?:vue|svelte)$/i.test(file) ? sfcScriptOf(file, text) : undefined
+  const importer = sfc?.importer ?? file
+  const importText = sfc?.text ?? text
+  const isJs = languageOf(importer) === 'js'
+  let imports: string[] = []
+  try {
+    imports = scanLocalImports(reader, importer, importText, config).filter(target => target !== file)
+  } catch {
+    imports = []
+  }
+  if (isJs && importText.includes('#')) {
+    const dir = nearestPackageDir(reader, file)
+    if (dir !== undefined) {
+      if (!subpathMaps.has(dir)) subpathMaps.set(dir, readSubpathMap(reader, dir))
+      const map = subpathMaps.get(dir)
+      if (map !== undefined && map.length > 0) {
+        const stripped = stripComments(importText, 'js')
+        for (const hit of stripped.matchAll(HASH_SPECIFIER)) {
+          const target = resolveSubpath(reader, map, hit[2] as string)
+          if (target !== undefined && target !== file) imports.push(target)
+        }
+      }
+    }
+  }
+  return [...new Set(imports)]
+}
+
+/**
+ * v0.1.16 audit: the 1-hop import lookup plan-check follows for seams (P0-1a). W1-A F16: no repo
+ * walk; only the asked (edited) file is read, whole up to IMPORT_READ_MAX_BYTES, and each specifier
+ * is resolved by probing the disk: relative, package.json `#subpath`, tsconfig/jsconfig paths
+ * (extends chain, references), PSR-4, go.mod, Python, and Vue/Svelte `<script>` blocks. Not
+ * followed (documented): workspace packages, a package's own name, other languages. Test files are
+ * never import targets; an unknown or unreadable file imports nothing.
+ */
+export function repoImportsOf(repoRoot: string): (path: string) => string[] {
+  let scan: ImportScan | null | undefined
+  const cache = new Map<string, string[]>()
+  return (path: string) => {
+    const file = path.replace(/^\.\//, '').replace(/:\d+(?:-\d+)?$/, '')
+    const hit = cache.get(file)
+    if (hit !== undefined) return hit
+    if (scan === undefined) {
+      try {
+        scan = importScanOf(new DiskReader(realpathSync(repoRoot)))
+      } catch {
+        scan = null
+      }
+    }
+    let imports: string[] = []
+    if (scan !== null && scan.reader.probe(file) === 'file') {
+      const text = readCapped(join(repoRoot, file), IMPORT_READ_MAX_BYTES)
+      if (text !== undefined) imports = importsOfText(scan, file, text).filter(target => !TEST_PATH.test(target))
+    }
+    cache.set(file, imports)
+    return imports
+  }
+}
+
 function buildTopology(repoRoot: string, walk: Walk, scope: string[], texts: Map<string, string>): PlanTopology {
-  const reader = new WalkReader(repoRoot, walk)
-  const config = loadImportConfig(reader)
-  const subpathMaps = new Map<string, SubpathMap | undefined>()
+  const scan = importScanOf(new WalkReader(repoRoot, walk))
   const importsOf = new Map<string, string[]>()
   const queue = scopeSeeds(walk, scope)
   const queued = new Set(queue)
@@ -354,31 +854,7 @@ function buildTopology(repoRoot: string, walk: Walk, scope: string[], texts: Map
     const file = queue.shift() as string
     const text = readCapped(join(repoRoot, file), READ_MAX_BYTES) ?? ''
     texts.set(file, text)
-    // JS/TS: only the lines that can carry a specifier are comment-stripped and scanned (a large
-    // file is mostly body); Python/Go/PHP import blocks span lines, so they are scanned whole.
-    const isJs = languageOf(file) === 'js'
-    const importText = isJs ? text.split('\n').filter(line => IMPORTISH.test(line)).join('\n') : text
-    let imports: string[] = []
-    try {
-      imports = scanLocalImports(reader, file, importText, config)
-    } catch {
-      imports = []
-    }
-    if (isJs && importText.includes('#')) {
-      const dir = nearestPackageDir(reader, file)
-      if (dir !== undefined) {
-        if (!subpathMaps.has(dir)) subpathMaps.set(dir, readSubpathMap(reader, dir))
-        const map = subpathMaps.get(dir)
-        if (map !== undefined && map.length > 0) {
-          const stripped = stripComments(importText, 'js')
-          for (const hit of stripped.matchAll(HASH_SPECIFIER)) {
-            const target = resolveSubpath(reader, map, hit[2] as string)
-            if (target !== undefined && target !== file) imports.push(target)
-          }
-        }
-      }
-    }
-    imports = [...new Set(imports)].filter(target => !TEST_PATH.test(target))
+    const imports = importsOfText(scan, file, text).filter(target => !TEST_PATH.test(target))
     importsOf.set(file, imports)
     for (const target of imports) {
       if (!queued.has(target) && SOURCE_FILE.test(target)) {
@@ -456,7 +932,7 @@ export function preparePlanScaffold(repoRoot: string, mission: PlanScaffoldMissi
   const candidates = new Set<string>(topology.files.map(file => file.path))
   for (const file of walk.files) {
     if (candidates.size >= SCAN_MAX_FILES + ONE_WAY_MAX) break
-    if (WORKFLOW_PATH.test(file) || file === 'package.json' || SCHEMA_PATH.test(file)) candidates.add(file)
+    if (DEPLOY_SCOPE.test(file) || file === 'package.json' || SCHEMA_SCOPE.test(file) || /\.sql$/i.test(file)) candidates.add(file)
   }
   const prefixes = scope.map(item => item.replace(/^\.\//, '').replace(/\/+$/, ''))
   for (const file of walk.files) {

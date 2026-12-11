@@ -1,5 +1,7 @@
 // Pure TypeScript: no Node built-ins, no npm imports. Runs in the Mod engine and in Node.
 
+import { thrownText } from './safe-json'
+
 export const DEFAULT_MAX_LINE_LENGTH = 262_144
 
 /** One item the buffer yields. `lineNumber` is 1-based and counts every physical line, blank ones too. */
@@ -160,6 +162,6 @@ export function parseNdjsonLine(line: string): NdjsonParse {
   try {
     return { ok: true, value: JSON.parse(line) as unknown }
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    return { ok: false, error: thrownText(error) }
   }
 }

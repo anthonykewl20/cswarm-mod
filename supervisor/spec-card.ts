@@ -37,7 +37,7 @@ export function renderSpecCardBlock(card: SpecCard): string {
   lines.push(`WHY: ${safe(card.why)}`)
   if (card.data_shape !== undefined) lines.push(`DATA_SHAPE: ${safe(card.data_shape)}`)
   if (card.verbatim_literals.length > 0) lines.push('LITERALS (byte for byte):', ...card.verbatim_literals.map(item => `- ${safe(item)}`))
-  if (card.boundary_matrix.length > 0) lines.push('BOUNDARY_MATRIX (case: input => expected):', ...card.boundary_matrix.map(row => `- ${safe(row.case)}: ${safe(row.input)} => ${safe(row.expected)}`))
+  if (card.boundary_matrix.length > 0) lines.push('BOUNDARY_MATRIX (case: input => expected):', ...card.boundary_matrix.map(row => `- ${safe(row.case)}${row.kind === undefined ? '' : ` [${row.kind}]`}: ${safe(row.input)} => ${safe(row.expected)}`))
   if (card.error_partition.length > 0) lines.push('ERROR_PARTITION:', ...card.error_partition.map(item => `- ${safe(item)}`))
   if (card.seam_contract !== undefined) lines.push(`SEAM: ${card.seam_contract.upstream_files.join(', ')}; invariant: ${safe(card.seam_contract.invariant)}`)
   lines.push(
