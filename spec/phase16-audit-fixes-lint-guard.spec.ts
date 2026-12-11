@@ -19,7 +19,8 @@ import { loadPolicy } from '../supervisor/support'
 import { outcomesPath } from '../supervisor/telemetry'
 import { SdkAgentTransport } from '../supervisor/transport'
 import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
-import { CLI, MISSION_ID, anchorOf, cand, missionOf, repoWith } from './engine-fixtures'
+import { reviewLessonTaskId } from '../supervisor/swarm-engine'
+import { CLI, MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, reviewPacket, runMission } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork, runCli, stripClock, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -303,6 +304,61 @@ describe('W1-C r2 F1 · mine-lints counts distinct mission/task pairs written by
     expect(proposals.filter(item => item.id.includes('tautolog')).map(item => item.id)).toEqual(['no-tautological-assertion'])
     expect(lines.filter(line => line.includes('tautolog') && line.includes('seen'))).toHaveLength(1)
     expect(seenOf(lines, 'no-tautological-assertion')).toBe('3')
+  })
+})
+
+describe('W1-C r3 F1/F2 (integration): the engine keys review lessons by task; forbid_regex_also fails closed', () => {
+  it('F1/F2: one wave, two tasks, two tautology findings: the engine records two mission/task sightings and mine-lints proposes', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n', 'src/b.ts': 'export const b = 0\n' })
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.ts'] })]),
+      reviewer: (req, nth) =>
+        nth === 1
+          ? {
+              packet: {
+                ...reviewPacket(req, 'PASS', [
+                  { outcome_id: 'STD-1', file: 'src/a.ts', issue: 'tautology', required_fix: 'compute the expected value' },
+                  { outcome_id: 'STD-2', file: 'src/b.ts', issue: 'tautology', required_fix: 'compute the expected value' },
+                ]),
+                standards_verdict: 'FAIL',
+                standards_findings: ['the test of a is a tautology', 'the test of b is a tautology'],
+              },
+            }
+          : { packet: reviewPacket(req, 'PASS') },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    const lesson = readLessons(repo.root).lessons.find(item => item.trigger_code === 'STD') as unknown as { seen: string[]; occurrences: number }
+    expect(lesson.occurrences).toBe(2)
+    expect(lesson.seen).toEqual([`${MISSION_ID}/T1`, `${MISSION_ID}/T2`])
+    const { proposals, lines } = mineLintProposals(repo.root)
+    expect(proposals.map(item => item.id)).toEqual(['no-tautological-assertion'])
+    expect(seenOf(lines, 'no-tautological-assertion')).toBe('2')
+  })
+
+  it('F1: a lesson is keyed to the one task that owns all its files, else to the mission only', () => {
+    const wave = [{ task_id: 'T1', edit_targets: ['src/a.ts', 'test/a.test.ts'] }, { task_id: 'T2', edit_targets: ['src/b.ts'] }]
+    expect(reviewLessonTaskId(['src/a.ts'], wave)).toBe('T1')
+    expect(reviewLessonTaskId(['src/a.ts', 'test/a.test.ts'], wave)).toBe('T1')
+    expect(reviewLessonTaskId(['src/a.ts', 'src/b.ts'], wave)).toBeUndefined()
+    expect(reviewLessonTaskId(['src/c.ts'], wave)).toBeUndefined()
+    expect(reviewLessonTaskId([], wave)).toBeUndefined()
+  })
+
+  it.each([
+    ['an empty string', ''],
+    ['a number', 7],
+    ['an array', ['BBB']],
+    ['a regex that does not compile', '('],
+    ['a catastrophic regex', '(a+)+$'],
+    ['a regex over the length cap', 'a'.repeat(501)],
+  ])('F2: forbid_regex_also as %s is a load error and the rule is not loaded', (_label, also) => {
+    const root = tempDir()
+    writeTree(root, { [AGENT_LINT_FILE]: JSON.stringify({ rules: [{ id: 'x', message: 'm', forbid_regex: 'debugger', forbid_regex_also: also }] }) })
+    const loaded = loadAgentLintRules(root)
+    expect(loaded.errors.join('\n')).toMatch(/rules\[0\]\.forbid_regex_also: /)
+    expect(loaded.rules.find(rule => rule.id === 'x')?.forbid_regex_also).toBeUndefined()
+    expect(codesOf(runAgentLint({ repoRoot: root, cwd: root, specLiterals: [], changedFiles: [added('src/a.js', 'export const a = 1\n')] }))).toContain('LINT_CONFIG_INVALID')
   })
 })
 

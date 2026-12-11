@@ -3412,8 +3412,9 @@ export class SwarmEngine {
     await this.telemetrySafe(recorder => recorder.noteReview(wave, verdict, failureCategoryOfReview(effective, required)))
     if (!this.firstReview.has(wave)) this.firstReview.set(wave, verdict)
     if (verdict !== 'PASS') {
-      const waveTargets = entry.task_ids.flatMap(id => packets.find(packet => packet.task_id === id)?.edit_targets ?? [])
-      for (const lesson of reviewLessons(effective, required, waveTargets, this.missionId)) await this.learn(lesson)
+      const wavePackets = entry.task_ids.flatMap(id => packets.filter(packet => packet.task_id === id))
+      const waveTargets = wavePackets.flatMap(packet => packet.edit_targets)
+      for (const lesson of reviewLessons(effective, required, waveTargets, this.missionId)) await this.learn(lesson, reviewLessonTaskId(lesson.edit_targets, wavePackets))
     }
     if (verdict === 'PASS') {
       for (const item of [...effective.outcome_matrix, ...effective.invariant_matrix, ...effective.proof_matrix]) this.matrix.set(item.id, item)
@@ -3970,6 +3971,17 @@ export function reviewLessons(packet: ReviewPacket, requiredIds: readonly string
     }
   }
   return out.slice(0, REVIEW_LESSONS_MAX)
+}
+
+/**
+ * v0.1.16 (W1-C r3 F1): the task a review lesson is about, so mine-lints counts two tasks of one
+ * mission as two sightings: the one wave task whose edit_targets hold every file the lesson names.
+ * Undefined (the lesson stays `mission/`) when the files span tasks or match none.
+ */
+export function reviewLessonTaskId(targets: readonly string[], wavePackets: readonly Pick<TaskPacket, 'task_id' | 'edit_targets'>[]): string | undefined {
+  if (targets.length === 0) return undefined
+  const owners = wavePackets.filter(packet => targets.every(target => packet.edit_targets.includes(target)))
+  return owners.length === 1 ? owners[0]?.task_id : undefined
 }
 
 /** What the mission anchor and the mission's constraints say, for anchorPermitsPlaceholders. */
