@@ -8,15 +8,15 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { canonicalJson } from '../shared/canonical'
 import { receiptSignedPayload, validateBudgetReceipt } from '../shared/schemas'
-import type { BudgetReceipt, SpecCard, TaskPacket } from '../shared/schemas'
-import { archiveTerminalBoard, readBoard, updateBoard } from '../supervisor/board-store'
+import type { BoardState, BudgetReceipt, SpecCard, TaskPacket } from '../shared/schemas'
+import { archiveTerminalBoard, assertBoardTransition, readBoard, updateBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
 import { bindingEntryHmac, loadVerifiedPackets, packetSha256, writeBoundPackets } from '../supervisor/packet-store'
 import { planWaves } from '../supervisor/plan-waves'
 import type { PlanIssue, PlanOptions } from '../supervisor/plan-waves'
 import { SpawnGate } from '../supervisor/spawn-gate'
 import { CswarmError, POLICY_PATH, hmacSha256Hex, readReceiptKey, sha256Hex, specCardSha256 } from '../supervisor/support'
-import { SwarmEngine } from '../supervisor/swarm-engine'
+import { SwarmEngine, spawnRefusedText } from '../supervisor/swarm-engine'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, reviewPacket, runMission } from './engine-fixtures'
 import type { AgentTransportRequest } from '../supervisor/transport'
@@ -964,5 +964,123 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     const store = readFileSync(join(root, 'supervisor/packet-store.ts'), 'utf8')
     expect(store).toMatch(/export function loadVerifiedPackets\(/)
     expect(store).toMatch(/export function writeBoundPackets\(/)
+  })
+})
+
+describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (judge r4 F1-F4)', () => {
+  const REVISED = "Implement the T2 part of the 'X-Escrow-Fee-Cents' header, revised"
+  const readJson = <T>(path: string): T => JSON.parse(readFileSync(path, 'utf8')) as T
+  const generationOf = (root: string) => readBoard(root).plan_generation as number
+
+  it('P0-2al (r4 F1): a second plan_waves on an unstarted board succeeds, the generation counts up and only the revised packets verify', async () => {
+    const repo = srcRepo()
+    await planWaves(await planInputs(repo, [same(candidate('T1', CARD)), same({ ...candidate('T2', CARD), depends_on: ['T1'] })]))
+    const first = generationOf(repo.root)
+    const oldPacket = loadVerifiedPackets(repo.root).packets.find(packet => packet.task_id === 'T2') as TaskPacket
+    const oldPackets = readFileSync(join(repo.root, '.swarm', 'task-packets.json'), 'utf8')
+    const oldBinding = readFileSync(join(repo.root, '.swarm', 'plan-binding.json'), 'utf8')
+    // planInputs rewrites the board file as a fresh draft; keep the planned board so this is a true re-plan.
+    const plannedBoard = readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')
+    const options = await planInputs(repo, [same(candidate('T1', CARD)), same({ ...candidate('T2', CARD), depends_on: ['T1'], contract: REVISED })])
+    writeFileSync(join(repo.root, '.swarm', 'board.json'), plannedBoard)
+    await planWaves(options)
+    expect(generationOf(repo.root)).toBeGreaterThan(first)
+    const loaded = loadVerifiedPackets(repo.root).packets
+    expect((loaded.find(packet => packet.task_id === 'T2') as TaskPacket).contract).toBe(REVISED)
+    expect(oldPacket.contract).not.toBe(REVISED)
+    // The first plan's packets + binding no longer verify against the board's new generation.
+    writeFileSync(join(repo.root, '.swarm', 'task-packets.json'), oldPackets)
+    writeFileSync(join(repo.root, '.swarm', 'plan-binding.json'), oldBinding)
+    expect(loadRefusal(repo.root)).toBe('MANIFEST_RECEIPT_MISMATCH')
+  })
+
+  it('P0-2am (r4 F1): the orchestrator revises its plan with a second planWaves; the mission runs the REVISED plan to DONE', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const REV = 'Implement the T1 part of the CSV exporter, revised'
+    const transport = new ScriptedTransport({
+      orchestrator: async (req: AgentTransportRequest) => {
+        const tools = req.orchestrator as NonNullable<AgentTransportRequest['orchestrator']>
+        for (const contract of [undefined, REV]) {
+          const c = cand('T1', { produces_proofs: ['PR-1'], ...(contract === undefined ? {} : { contract }) })
+          const measured = (await tools.measureTask({ ...c })) as { receipt_hash?: string }
+          await tools.planWaves([{ ...c, receipt_hash: measured.receipt_hash }])
+        }
+        return { packet: { status: 'PLANNED', total_waves: 1, task_ids: ['T1'] }, planned: true }
+      },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect((loadVerifiedPackets(repo.root).packets.find(packet => packet.task_id === 'T1') as TaskPacket).contract).toBe(REV)
+    expect(transport.calls.some(call => call.role !== 'opus_orchestrator' && JSON.stringify(call.prompt).includes(REV))).toBe(true)
+  })
+
+  it('P0-2an (r4 F4, plant J14): assertBoardTransition refuses a lower or absent plan_generation and accepts equal or higher', async () => {
+    const repo = srcRepo()
+    await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
+    const previous = { ...readBoard(repo.root), plan_generation: 3 } as BoardState
+    const at = (generation: number | undefined): BoardState => {
+      const next = structuredClone(previous)
+      if (generation === undefined) delete next.plan_generation
+      else next.plan_generation = generation
+      return next
+    }
+    const code = (next: BoardState): string => {
+      try {
+        assertBoardTransition(previous, next)
+      } catch (error) {
+        if (error instanceof CswarmError) return error.code
+        throw error
+      }
+      return 'OK'
+    }
+    expect(code(at(2))).toBe('PLAN_GENERATION_ROLLBACK')
+    expect(code(at(undefined))).toBe('PLAN_GENERATION_ROLLBACK')
+    expect(code(at(3))).toBe('OK')
+    expect(code(at(4))).toBe('OK')
+  })
+
+  it('P0-2ao (r4 F4, plant J6): writeBoundPackets refuses a packet whose receipt does not vouch for it, and writes nothing', async () => {
+    const repo = srcRepo()
+    await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
+    const board = readBoard(repo.root)
+    const file = readJson<{ base_commit: string; packets: TaskPacket[] }>(join(repo.root, '.swarm', 'task-packets.json'))
+    const before = readFileSync(join(repo.root, '.swarm', 'plan-binding.json'), 'utf8')
+    const forged = structuredClone(file)
+    ;(forged.packets[0] as TaskPacket).verify_cmd = `${(forged.packets[0] as TaskPacket).verify_cmd} && echo forged`
+    expect(() => writeBoundPackets(repo.root, forged, board)).toThrow(CswarmError)
+    expect(readFileSync(join(repo.root, '.swarm', 'plan-binding.json'), 'utf8')).toBe(before)
+    expect(() => writeBoundPackets(repo.root, file, structuredClone(board))).not.toThrow()
+  })
+
+  it('P0-2ap (r4 F2): the engine validates the board before the writer binds, so a schema failure leaves the generation alone', async () => {
+    const repo = srcRepo()
+    await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
+    const before = generationOf(repo.root)
+    const binding = readFileSync(join(repo.root, '.swarm', 'plan-binding.json'), 'utf8')
+    const engine = new SwarmEngine({ repoRoot: repo.root, transport: new ScriptedTransport({}), measure: { offlineFallback: true } })
+    const transact = (engine as unknown as { transact: (mutate: (board: BoardState) => void, options: { packets: boolean }) => Promise<BoardState> }).transact.bind(engine)
+    await expect(transact(board => void ((board as unknown as Record<string, unknown>).review_cycles = 'many'), { packets: true })).rejects.toMatchObject({ code: 'INVALID_BOARD_STATE' })
+    expect(generationOf(repo.root)).toBe(before)
+    expect(readFileSync(join(repo.root, '.swarm', 'plan-binding.json'), 'utf8')).toBe(binding)
+  })
+
+  it('P0-2aq (r4 F3): the no-binding refusal and the SPAWN_REFUSED re-wrap both end in "run /swarm-reset and re-plan"', async () => {
+    const repo = srcRepo()
+    await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
+    await updateBoard(repo.root, draft => {
+      draft.plan_generation = (draft.plan_generation ?? 0) + 1
+    })
+    let message = ''
+    try {
+      loadVerifiedPackets(repo.root)
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message).toMatch(/^task T1: no plan binding signed for mission \S+ at plan generation \d+ \(missing, edited, or replayed from another mission or an earlier plan\); run \/swarm-reset and re-plan$/)
+    const inner = 'task T1: no plan binding signed for mission m at plan generation 2 (missing)'
+    expect(spawnRefusedText('MANIFEST_RECEIPT_MISMATCH', inner)).toBe(`SPAWN_REFUSED: MANIFEST_RECEIPT_MISMATCH: ${inner}; run /swarm-reset and re-plan`)
+    expect(spawnRefusedText('RECEIPT_SPEC_CARD_TAMPERED', 'T2: card edited')).toBe('SPAWN_REFUSED: RECEIPT_SPEC_CARD_TAMPERED: T2: card edited; run /swarm-reset and re-plan')
+    expect(spawnRefusedText('MANIFEST_RECEIPT_MISMATCH', 'x; run /swarm-reset and re-plan')).toBe('SPAWN_REFUSED: MANIFEST_RECEIPT_MISMATCH: x; run /swarm-reset and re-plan')
+    expect(spawnRefusedText('TASK_PACKET_OUT_OF_SANDBOX', 'nope')).toBe('SPAWN_REFUSED: TASK_PACKET_OUT_OF_SANDBOX: nope')
   })
 })

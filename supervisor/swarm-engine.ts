@@ -62,6 +62,7 @@ import type {
 import { formatTokenLedgerReport, initialUiState } from '../shared/ui-state'
 import {
   assertBoardTransition,
+  assertBoardValid,
   boardExists,
   archiveIfTerminal,
   checkAnchorIntegrity,
@@ -709,6 +710,8 @@ export class SwarmEngine {
       board.updated_at = Date.parse(now) < Date.parse(previous.updated_at) ? previous.updated_at : now
       checkAnchorIntegrity(board)
       // v0.1.16 audit P0-2: the one writer re-binds every packet to this mission and the next plan generation.
+      // Validate before the writer bumps the generation, so a schema failure cannot leave the binding ahead of the board.
+      assertBoardValid(board)
       if (file !== undefined) writeBoundPackets(this.repoRoot, { base_commit: file.base_commit, packets }, board)
       writeBoardAtomic(this.repoRoot, board)
       return board
@@ -1657,7 +1660,7 @@ export class SwarmEngine {
       lease = await this.gate.admit({ taskId, waveNumber: wave })
     } catch (error) {
       const code = error instanceof CswarmError ? error.code : 'SPAWN_REFUSED'
-      return { kind: 'STOP', stop: new Stop('BLOCKED', `SPAWN_REFUSED: ${code}: ${oneLine(messageOf(error), 300)}`, taskId) }
+      return { kind: 'STOP', stop: new Stop('BLOCKED', spawnRefusedText(code, messageOf(error)), taskId) }
     }
     let keepWorktree = false
     if (slot !== undefined) slot.lease = lease
@@ -3571,6 +3574,14 @@ export class SwarmEngine {
 /** `1 wave`, `2 waves`: never `wave(s)`. */
 export function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`
+}
+
+const RESET_ADVICE_CODES = /^(MANIFEST_RECEIPT_MISMATCH|RECEIPT_SPEC_CARD_TAMPERED|INVALID_RECEIPT|INVALID_RECEIPT_SIGNATURE|MISSING_RECEIPT)$/
+
+/** The one-line BLOCKED reason when the spawn gate refuses; a receipt/tamper refusal says how to recover. */
+export function spawnRefusedText(code: string, message: string): string {
+  const text = `SPAWN_REFUSED: ${code}: ${oneLine(message, 300)}`
+  return RESET_ADVICE_CODES.test(code) && !text.includes('/swarm-reset') ? `${text}; run /swarm-reset and re-plan` : text
 }
 
 const STAGED_SUBJECT = /^cswarm\([^)]*\): (?:merge )?([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s|$)/

@@ -230,13 +230,17 @@ function fsyncDir(dir: string): void {
  * Validates, then writes `<board>.tmp.<pid>.<seq>`, fsyncs it and renames it over the board.
  * The caller must hold the board lock (`withBoardLock`).
  */
-export function writeBoardAtomic(repoRoot: string, board: BoardState): void {
+export function assertBoardValid(board: BoardState): void {
   // A display string never blocks a run: every task's current_action is clamped before validation.
   for (const task of Object.values(board.tasks ?? {})) {
     if (typeof task?.current_action === 'string') task.current_action = clampCurrentAction(task.current_action)
   }
   const verdict = validateBoardState(board)
   if (!verdict.ok) throw new CswarmError('INVALID_BOARD_STATE', 'refusing to write an invalid board', verdict.errors)
+}
+
+export function writeBoardAtomic(repoRoot: string, board: BoardState): void {
+  assertBoardValid(board)
   const target = boardPath(repoRoot)
   const temp = `${target}.tmp.${process.pid}.${++writeSeq}`
   const data = `${JSON.stringify(board, null, 2)}\n`

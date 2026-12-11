@@ -126,7 +126,7 @@ function checkBinding(entry: Partial<BindingEntry> | undefined, keyHex: string, 
     typeof entry.hmac === 'string' &&
     hexDigestsEqual(entry.hmac, bindingEntryHmac(keyHex, identity, id, { packet_sha256: String(entry.packet_sha256), spec_card_sha256: String(entry.spec_card_sha256), receipt_hash: String(entry.receipt_hash) }))
   if (!signed) {
-    fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: no plan binding signed for mission ${identity.mission_id} at plan generation ${identity.plan_generation} (missing, edited, or replayed from another mission or an earlier plan)`)
+    fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: no plan binding signed for mission ${identity.mission_id} at plan generation ${identity.plan_generation} (missing, edited, or replayed from another mission or an earlier plan); run /swarm-reset and re-plan`)
   }
   if (entry.spec_card_sha256 !== specCardSha256(packet.spec_card)) fail('RECEIPT_SPEC_CARD_TAMPERED', `task ${id}: spec_card differs from the card the plan accepted (edited, added or removed after planning)`)
   if (entry.packet_sha256 !== packetSha256(packet)) fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: the packet differs from the one the plan accepted (a field was edited after planning)`)

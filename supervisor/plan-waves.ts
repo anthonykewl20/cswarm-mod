@@ -902,10 +902,11 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   }
   const boardCheck = validateBoardState(board)
   if (!boardCheck.ok) fail([{ code: 'INVALID_BOARD_STATE', message: `the planned board is invalid: ${boardCheck.errors.join('; ')}` }])
+  // v0.1.16 audit P0-2: a re-plan of an unstarted board keeps counting, so its old binding never verifies again.
+  // (Carried forward BEFORE the transition check: that check refuses a lower or absent generation.)
+  if (existing?.plan_generation !== undefined) board.plan_generation = existing.plan_generation
   // Same contract as updateBoard: fixed fields, the anchor and the append-only ledger hold.
   if (existing !== undefined) assertBoardTransition(existing, board)
-  // v0.1.16 audit P0-2: a re-plan of an unstarted board keeps counting, so its old binding never verifies again.
-  if (existing?.plan_generation !== undefined) board.plan_generation = existing.plan_generation
 
   const template = readFileSync(options.templatePath ?? EXECUTION_PLAN_TEMPLATE_PATH, 'utf8')
   const plan = renderPlan(template, board, packets, byId, policy, policyHash, maxPerWave)
