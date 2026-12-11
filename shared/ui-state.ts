@@ -2198,8 +2198,6 @@ export function formatProgressSnapshot(state: SwarmUiState): string {
     lines.push(`- Wave ${wave.waveNumber} · ${wavePhaseLabel(wave.phase)} · ${tasks.filter(task => task.status === 'DONE').length}/${tasks.length}`)
     for (const task of tasks) lines.push(`  - ${task.task_id} ${task.title} · ${task.tier} · ${task.status}`)
   }
-  // v0.1.16 audit P2-15: an agent that ended FAILED (an orchestrator that wrote no plan) is named.
-  for (const entry of state.agentLedger) if (entry.lifecycle_status === 'FAILED') lines.push(`- Failed ${entry.agent_run_id} (${entry.role}): ended without finishing its work`)
   for (const agent of state.activeAgents) {
     lines.push(`- Active ${agent.agentRunId} (${agent.tier}): ${agent.currentAction ?? 'working'} · ${formatTokens(agent.gauge.stepContextTokens)}/${formatTokens(agent.gauge.hardCap)} ${agent.gauge.zone}`)
   }

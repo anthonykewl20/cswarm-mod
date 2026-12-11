@@ -371,14 +371,16 @@ function describeSplit(id: string, measured: Record<string, unknown>): string {
  * v0.1.16 audit P2-15: the ONE place a refusal becomes text. A CswarmError renders as `CODE: message`
  * (string details appended); several PlanIssues as `CODE1, CODE2 (N issues): first message (+N-1 more)`
  * with the orchestrator-addressed advice stripped; a Map of task id -> MUST_SPLIT measurement as
- * `MUST_SPLIT: T1 over by N tokens (m of M allowed), largest src/x.ts; T2 ...`.
+ * `MUST_SPLIT: T1 over by N tokens (m of M allowed), largest src/x.ts; T2, T3, T4 (+N more)`.
  */
 export function describeRefusal(source: unknown): string {
   if (source instanceof Map) {
-    const parts = [...(source as Map<string, Record<string, unknown>>)].map(([id, measured]) => describeSplit(id, measured))
-    return `MUST_SPLIT: ${parts.slice(0, 4).join('; ')}${parts.length > 4 ? ` (+${parts.length - 4} more)` : ''}`
+    // The first task in full, the rest as ids: up to 4 ids, then `+N more`.
+    const entries = [...(source as Map<string, Record<string, unknown>>)]
+    const rest = entries.slice(1).map(([id]) => id)
+    return `MUST_SPLIT: ${describeSplit(entries[0]![0], entries[0]![1])}${rest.length === 0 ? '' : `; ${rest.slice(0, 3).join(', ')}${rest.length > 3 ? ` (+${rest.length - 3} more)` : ''}`}`
   }
-  if (!(source instanceof CswarmError)) return `ERROR: ${source instanceof Error ? source.message : String(source)}`
+  if (!(source instanceof CswarmError)) return `ERROR: ${source instanceof Error ? source.message : safeText(source)}`
   const details = Array.isArray(source.details) ? (source.details as unknown[]) : []
   const issues = details.filter((item): item is { code?: unknown; message: string } => typeof item === 'object' && item !== null && typeof (item as { message?: unknown }).message === 'string')
   if (issues.length === 0) {
@@ -390,6 +392,24 @@ export function describeRefusal(source: unknown): string {
   const first = oneLine(issues[0]!.message.replace(PLAN_CHECK_ADVICE, ''), 240)
   if (issues.length === 1) return `${code(issues[0]!)}: ${first}`
   return `${codes.join(', ')} (${issues.length} issues): ${first} (+${issues.length - 1} more)`
+}
+
+/** A non-Error throw as text: strings as they are, anything else as JSON (never `[object Object]`). */
+function safeText(value: unknown): string {
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value) ?? String(value)
+  } catch {
+    return Object.prototype.toString.call(value)
+  }
+}
+
+/** v0.1.16 audit P2-15: a PLAN_NOT_WRITTEN / rollover-limit reason (prefix included) is at most this long. */
+const PLAN_NOT_WRITTEN_MAX = 500
+
+/** The last refusal in time with the turn it came in and the run that received it. */
+function describeLast(last: { runId: string; turn: number; max: number; text: string }): string {
+  return `last refusal (turn ${last.turn} of ${last.max}, ${last.runId}): ${last.text}`
 }
 
 function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
@@ -1103,8 +1123,8 @@ export class SwarmEngine {
     const lessons = initial.kind === 'WAVE_REPLAN' ? this.lessonsForWave(wave) : repoLessonsBlock(this.repoRoot, [])
     let checkpoint: OrchestratorCheckpoint | undefined
     const admitted = new Map<string, Record<string, unknown>>()
-    // v0.1.16 audit P2-15: a refusal an earlier (soft-capped) run of this planning received; named, never owned by a continuation.
-    let earlier: { runId: string; text: string } | undefined
+    // v0.1.16 audit P2-15: the literal LAST plan_waves / measure_task refusal in time, across continuations.
+    let last: { runId: string; turn: number; max: number; text: string } | undefined
     for (let attempt = 0; attempt <= maxRollovers; attempt++) {
       this.throwIfAborted()
       const runId = attempt === 0 ? baseId : attempt === 1 ? `${baseId}-cont` : `${baseId}-cont${attempt}`
@@ -1116,12 +1136,11 @@ export class SwarmEngine {
       const fileIndex = readFileIndex(this.repoRoot, board.mission.mission_id)
       const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons, ...(context === undefined ? {} : { context }), ...(fileIndex === undefined ? {} : { file_index: fileIndex }), ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }) })
       let planned = false
-      // v0.1.16 audit P2-15: THIS run's last refusal: a thrown measure/plan_waves error, or the tasks still MUST_SPLIT (an ADMIT clears its task).
-      let thrown: string | undefined
-      const splits = new Map<string, Record<string, unknown>>()
-      let latest: 'thrown' | 'split' | undefined
-      let unnamed = 0
-      const lastRefusal = (): string | undefined => (latest === 'split' ? describeRefusal(splits) : latest === 'thrown' ? thrown : undefined)
+      const runMax = Math.min(ORCHESTRATOR_MAX_TURNS, options.maxTurns ?? ORCHESTRATOR_MAX_TURNS)
+      let turnNow = 1
+      const refused = (text: string): void => {
+        last = { runId, turn: turnNow, max: runMax, text }
+      }
       const ledgerWave = initial.kind === 'INITIAL' ? 0 : wave
       const result = await this.runAgent({
         role: 'opus_orchestrator',
@@ -1134,26 +1153,20 @@ export class SwarmEngine {
         repoRoot: this.repoRoot,
         cwd: stagingWorktreePath(this.repoRoot),
         // v0.1.16: planning is bounded: feasibility on turn 1, the tools freeze from turn 5.
-        maxTurns: Math.min(ORCHESTRATOR_MAX_TURNS, options.maxTurns ?? ORCHESTRATOR_MAX_TURNS),
+        maxTurns: runMax,
         signal: this.controller.signal,
-        onUsage: event => this.emit(event),
+        onUsage: event => {
+          turnNow = Math.max(1, event.turn)
+          this.emit(event)
+        },
         orchestrator: {
           measureTask: async candidate => {
-            const id = typeof candidate.task_id === 'string' ? candidate.task_id : `candidate ${++unnamed}`
             try {
               const measured = await this.measure(candidate, stagingHead)
-              if (measured.verdict === 'ADMIT') {
-                // An ADMIT clears its own task and the task it was split out of (T1 -> T1a, T1b).
-                for (const split of [...splits.keys()]) if (id.startsWith(split)) splits.delete(split)
-                if (latest === 'split' && splits.size === 0) latest = thrown === undefined ? undefined : 'thrown'
-              } else {
-                splits.set(id, measured as unknown as Record<string, unknown>)
-                latest = 'split'
-              }
+              if (measured.verdict !== 'ADMIT') refused(describeRefusal(new Map([[typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>]])))
               return measured
             } catch (error) {
-              thrown = describeRefusal(error)
-              latest = 'thrown'
+              refused(describeRefusal(error))
               throw error
             }
           },
@@ -1162,8 +1175,7 @@ export class SwarmEngine {
             try {
               out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
             } catch (error) {
-              thrown = describeRefusal(error)
-              latest = 'thrown'
+              refused(describeRefusal(error))
               this.notePlanCheckIssues(error)
               throw error
             }
@@ -1174,12 +1186,10 @@ export class SwarmEngine {
       })
       for (const item of result.admitted ?? []) if (typeof item.task_id === 'string') admitted.set(item.task_id, item)
       const softCapped = result.outcome === 'SOFT_CAPPED' && !planned && result.planned !== true
-      let entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : result.ledgerEntry
       // v0.1.16 audit P2-15: an orchestrator that ended with no plan (and no blocker) did not finish: never DONE.
       const unplanned = !planned && result.planned !== true && result.planBlocker === undefined && !softCapped
-      if (unplanned && entry.lifecycle_status === 'DONE') entry = { ...entry, lifecycle_status: 'FAILED' as const }
+      const entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : unplanned && result.ledgerEntry.lifecycle_status === 'DONE' ? { ...result.ledgerEntry, lifecycle_status: 'FAILED' as const } : result.ledgerEntry
       await this.recordLedger(entry)
-      if (unplanned && entry.lifecycle_status === 'FAILED') this.emitLedgerState(entry)
       if (planned || result.planned === true) return 'PLANNED'
       if (result.planBlocker !== undefined) {
         const blocker = result.planBlocker
@@ -1198,15 +1208,11 @@ export class SwarmEngine {
         const turnLimited = result.error !== undefined && /maximum number of turns/i.test(result.error)
         const cause = packet?.status === 'BLOCKED' && typeof packet.reason === 'string' ? packet.reason : turnLimited ? undefined : result.error
         const head = entry.max_turns === undefined ? runId : `${runId} used ${entry.turns_completed}/${entry.max_turns} turns`
-        const refusal = lastRefusal()
         const parts = [cause === undefined ? head : `${head}: ${oneLine(cause, 160)}`]
-        if (cause === undefined && refusal === undefined) parts.push('the orchestrator ended without writing a plan')
-        if (refusal !== undefined) parts.push(`last refusal ${refusal}`)
-        else if (earlier !== undefined) parts.push(`${earlier.runId} refusal ${earlier.text}`)
-        return new Stop('BLOCKED', `PLAN_NOT_WRITTEN: ${oneLine(parts.join('; '), 500)}`)
+        if (cause === undefined && last === undefined) parts.push('the orchestrator ended without writing a plan')
+        if (last !== undefined) parts.push(describeLast(last))
+        return new Stop('BLOCKED', `PLAN_NOT_WRITTEN: ${oneLine(parts.join('; '), PLAN_NOT_WRITTEN_MAX - 'PLAN_NOT_WRITTEN: '.length)}`)
       }
-      const refused = lastRefusal()
-      if (refused !== undefined) earlier = { runId, text: refused }
       const packet = (result.packet ?? {}) as { decisions?: unknown; next?: unknown }
       const decisions = Array.isArray(packet.decisions) ? packet.decisions.filter((d): d is string => typeof d === 'string').slice(0, 20).map(d => oneLine(d, 200)) : []
       // A wave re-plan that rolls over hands its MUST_SPLIT breakdown to the continuation verbatim.
@@ -1223,37 +1229,7 @@ export class SwarmEngine {
       })
       this.emit({ type: 'PROGRESS', wave_number: 0, message: oneLine(`${runId} reached its soft cap; a fresh orchestrator continues from its checkpoint`) })
     }
-    return new Stop('BLOCKED', `ORCHESTRATOR_ROLLOVER_LIMIT: planning needed more than ${maxRollovers} orchestrator rollovers`)
-  }
-
-  /** v0.1.16 audit P2-15: the engine's own ledger verdict (an unplanned orchestrator FAILED) as an AGENT_USAGE event, so the UI ledger shows what board.json holds. */
-  private emitLedgerState(entry: AgentTokenLedgerEntry): void {
-    const counts = (item: Record<string, number>, minus: Record<string, number> = {}) => ({
-      inputTokens: (item.fresh_input_tokens ?? 0) - (minus.fresh_input_tokens ?? 0),
-      outputTokens: (item.output_tokens ?? 0) - (minus.output_tokens ?? 0),
-      cacheReadInputTokens: (item.cache_read_input_tokens ?? 0) - (minus.cache_read_input_tokens ?? 0),
-      cacheCreationInputTokens: (item.cache_creation_input_tokens ?? 0) - (minus.cache_creation_input_tokens ?? 0),
-    })
-    const aux = Object.entries(entry.auxiliary_by_model ?? {})
-    const auxSum: Record<string, number> = {}
-    for (const [, item] of aux) for (const [key, value] of Object.entries(item)) auxSum[key] = (auxSum[key] ?? 0) + (value as number)
-    this.emit({
-      type: 'AGENT_USAGE',
-      agent_run_id: entry.agent_run_id,
-      role: entry.role,
-      tier: entry.tier,
-      primary_model: entry.primary_model,
-      wave: entry.wave,
-      task_title: entry.task_title,
-      turn: entry.turns_completed,
-      ...(entry.max_turns === undefined ? {} : { max_turns: entry.max_turns }),
-      step_context_tokens: entry.peak_step_context_tokens,
-      soft_cap: entry.soft_cap,
-      hard_cap: entry.hard_cap,
-      accounting_source: 'RECONCILED_MODEL_USAGE',
-      lifecycle_status: 'FAILED',
-      model_usage: { [entry.primary_model]: counts(entry as unknown as Record<string, number>, auxSum), ...Object.fromEntries(aux.map(([model, item]) => [model, counts(item as unknown as Record<string, number>)])) },
-    })
+    return new Stop('BLOCKED', oneLine(`ORCHESTRATOR_ROLLOVER_LIMIT: planning needed more than ${maxRollovers} orchestrator rollovers${last === undefined ? '' : `; ${describeLast(last)}`}`, PLAN_NOT_WRITTEN_MAX))
   }
 
   /** v0.1.16 Michelin: orch-w1's `<PLAN_SCAFFOLD>` digest ($0); undefined when it cannot be built. */
