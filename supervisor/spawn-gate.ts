@@ -12,6 +12,7 @@ import type { BudgetManifestPayload, BudgetPolicy, BudgetReceipt, TaskPacket, Wo
 import { readBoard, readTaskPackets } from './board-store'
 import { workerEffortOf } from './spec-card'
 import { planCheckTask } from './plan-check'
+import { repoImportsOf } from './plan-prep'
 import { CswarmError, errnoOf, git, hexDigestsEqual, hmacSha256Hex, loadPolicy, messageOf, readReceiptKey, resolveRepoRoot } from './support'
 
 export const DEFAULT_MAX_CONCURRENT_WORKERS = 3
@@ -181,7 +182,9 @@ export class SpawnGate {
     const audit = auditTaskPacket(task)
     if (audit[0] !== undefined) fail(audit[0].code, audit.map(issue => issue.message).join('; '))
     // v0.1.16 Michelin: the task's spec_card passes the per-task plan check (no card: nothing to check).
-    const planIssues = planCheckTask(task, { tasks: packets })
+    // v0.1.16 audit: the board's waves and the repo's 1-hop imports, so an import seam is checked too.
+    const waveOf = new Map(board.waves.flatMap(wave => wave.task_ids.map(id => [id, wave.wave_number] as const)))
+    const planIssues = planCheckTask(task, { tasks: packets, importsOf: repoImportsOf(this.repoRoot), waveOf: id => waveOf.get(id) })
     if (planIssues.length > 0) fail('PLAN_CHECK_FAILED', planIssues.map(issue => `${issue.code}: ${issue.message}`).join('; '))
 
     const stagingHead = this.stagingHead(board.staging_branch)

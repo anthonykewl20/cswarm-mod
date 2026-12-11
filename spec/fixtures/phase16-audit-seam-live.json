@@ -1,0 +1,270 @@
+{
+ "board": {
+  "base_branch": "main",
+  "mission": {
+   "acceptance": [
+    "Wave 1 (src/quota.ts, test/quota.test.ts, quota.model.mjs): checkQuota(used, limit) returns { allowed: boolean; remaining: number }; allowed keeps today's rule; remaining = max(0, limit - used), and 0 on invalid input; tests cover both fields.",
+    "Wave 1: the probe action in verify/models/quota.model.mjs reads checkQuota(...).allowed; its postcondition, invariants and liveness are not weakened.",
+    "Wave 2 starts only after wave 1 merges (src/dispatcher.ts, test/dispatcher.test.ts): dispatch branches on .allowed, never on the returned object, which is always truthy.",
+    "Wave 2: Dispatch is { status, used, remaining }, remaining being the quota left after this call, e.g. dispatch(0,2) gives sent/1/1, dispatch(1,2) sent/2/0, dispatch(2,2) throttled/2/0; invalid input gives remaining 0.",
+    "At the end npm test and npm run typecheck pass and verify/ledger.tsv row quota-block is pass for the final sources, refreshed by the verify tooling rather than hand-edited."
+   ],
+   "constraints": [],
+   "goal": "In two ordered waves, make checkQuota return { allowed, remaining }, then have dispatch use that shape and report the remaining quota.",
+   "mission_id": "quota-remaining-shape",
+   "non_goals": [
+    "Changes outside the listed files"
+   ],
+   "open_questions": [],
+   "outcome_anchor": {
+    "anchor_hash": "96da883b764e47dd577a89cbff442b0ee5252af2bc8235cd63dd24c425d3c324",
+    "final_outcome_summary": "In two ordered waves, make checkQuota return { allowed, remaining }, then have dispatch use that shape and report the remaining quota.",
+    "must_be_true": [
+     {
+      "assertion": "Wave 1 (src/quota.ts, test/quota.test.ts, quota.model.mjs): checkQuota(used, limit) returns { allowed: boolean; remaining: number }; allowed keeps today's rule; remaining = max(0, limit - used), and 0 on invalid input; tests cover both fields.",
+      "id": "OC-1"
+     },
+     {
+      "assertion": "Wave 1: the probe action in verify/models/quota.model.mjs reads checkQuota(...).allowed; its postcondition, invariants and liveness are not weakened.",
+      "id": "OC-2"
+     },
+     {
+      "assertion": "Wave 2 starts only after wave 1 merges (src/dispatcher.ts, test/dispatcher.test.ts): dispatch branches on .allowed, never on the returned object, which is always truthy.",
+      "id": "OC-3"
+     },
+     {
+      "assertion": "Wave 2: Dispatch is { status, used, remaining }, remaining being the quota left after this call, e.g. dispatch(0,2) gives sent/1/1, dispatch(1,2) sent/2/0, dispatch(2,2) throttled/2/0; invalid input gives remaining 0.",
+      "id": "OC-4"
+     },
+     {
+      "assertion": "At the end npm test and npm run typecheck pass and verify/ledger.tsv row quota-block is pass for the final sources, refreshed by the verify tooling rather than hand-edited.",
+      "id": "OC-5"
+     }
+    ],
+    "must_not_break": [
+     {
+      "id": "INV-1",
+      "invariant": "dispatch still never lets used exceed limit and throttles at the limit."
+     }
+    ],
+    "proof_contract": [
+     {
+      "cmd": "npm test",
+      "expected": "npm test exits 0",
+      "id": "PR-1",
+      "type": "automated_test"
+     },
+     {
+      "cmd": "npm run typecheck",
+      "expected": "npm run typecheck exits 0",
+      "id": "PR-2",
+      "type": "build"
+     }
+    ]
+   },
+   "scope": [
+    "src/quota.ts",
+    "test/quota.test.ts",
+    "verify/models/quota.model.mjs",
+    "src/dispatcher.ts",
+    "test/dispatcher.test.ts"
+   ]
+  },
+  "outcome_anchor": {
+   "anchor_hash": "96da883b764e47dd577a89cbff442b0ee5252af2bc8235cd63dd24c425d3c324",
+   "final_outcome_summary": "In two ordered waves, make checkQuota return { allowed, remaining }, then have dispatch use that shape and report the remaining quota.",
+   "must_be_true": [
+    {
+     "assertion": "Wave 1 (src/quota.ts, test/quota.test.ts, quota.model.mjs): checkQuota(used, limit) returns { allowed: boolean; remaining: number }; allowed keeps today's rule; remaining = max(0, limit - used), and 0 on invalid input; tests cover both fields.",
+     "id": "OC-1"
+    },
+    {
+     "assertion": "Wave 1: the probe action in verify/models/quota.model.mjs reads checkQuota(...).allowed; its postcondition, invariants and liveness are not weakened.",
+     "id": "OC-2"
+    },
+    {
+     "assertion": "Wave 2 starts only after wave 1 merges (src/dispatcher.ts, test/dispatcher.test.ts): dispatch branches on .allowed, never on the returned object, which is always truthy.",
+     "id": "OC-3"
+    },
+    {
+     "assertion": "Wave 2: Dispatch is { status, used, remaining }, remaining being the quota left after this call, e.g. dispatch(0,2) gives sent/1/1, dispatch(1,2) sent/2/0, dispatch(2,2) throttled/2/0; invalid input gives remaining 0.",
+     "id": "OC-4"
+    },
+    {
+     "assertion": "At the end npm test and npm run typecheck pass and verify/ledger.tsv row quota-block is pass for the final sources, refreshed by the verify tooling rather than hand-edited.",
+     "id": "OC-5"
+    }
+   ],
+   "must_not_break": [
+    {
+     "id": "INV-1",
+     "invariant": "dispatch still never lets used exceed limit and throttles at the limit."
+    }
+   ],
+   "proof_contract": [
+    {
+     "cmd": "npm test",
+     "expected": "npm test exits 0",
+     "id": "PR-1",
+     "type": "automated_test"
+    },
+    {
+     "cmd": "npm run typecheck",
+     "expected": "npm run typecheck exits 0",
+     "id": "PR-2",
+     "type": "build"
+    }
+   ]
+  },
+  "status": "APPROVED"
+ },
+ "files": {
+  ".gitignore": "node_modules/\n.swarm/\n",
+  "CLAUDE.md": "# Seam Live Rules\n- Base branch: `main`.\n- `npm test` runs offline (Node type stripping). `npm run typecheck` runs scoped tsc.\n- Quota decisions live in `src/quota.ts`; `src/dispatcher.ts` consumes them.\n",
+  "package.json": "{\n  \"name\": \"seam-live\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"test\": \"node --test test/*.test.ts\",\n    \"typecheck\": \"tsc --noEmit -p .\"\n  }\n}\n",
+  "src/dispatcher.ts": "import { checkQuota } from './quota.ts'\n\nexport type Dispatch = { status: 'sent' | 'throttled'; used: number }\n\n// Sends one request if the tenant has quota left; never lets `used` exceed `limit`.\nexport function dispatch(used: number, limit: number): Dispatch {\n  if (checkQuota(used, limit)) return { status: 'sent', used: used + 1 }\n  return { status: 'throttled', used }\n}\n",
+  "src/quota.ts": "// Per-tenant request quota. Pure: callers pass usage in, get a decision out.\nexport function checkQuota(used: number, limit: number): boolean {\n  if (!Number.isInteger(used) || !Number.isInteger(limit) || used < 0 || limit < 0) return false\n  return used < limit\n}\n",
+  "test/dispatcher.test.ts": "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { dispatch } from '../src/dispatcher.ts'\n\ntest('sends and counts', () => assert.deepEqual(dispatch(0, 2), { status: 'sent', used: 1 }))\ntest('throttles at the limit', () => assert.deepEqual(dispatch(2, 2), { status: 'throttled', used: 2 }))\n",
+  "test/quota.test.ts": "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { checkQuota } from '../src/quota.ts'\n\ntest('allows below the limit', () => assert.equal(checkQuota(2, 3), true))\ntest('refuses at the limit', () => assert.equal(checkQuota(3, 3), false))\ntest('refuses bad input', () => assert.equal(checkQuota(-1, 3), false))\n",
+  "tsconfig.json": "{\n  \"compilerOptions\": {\n    \"target\": \"es2022\", \"module\": \"nodenext\", \"moduleResolution\": \"nodenext\",\n    \"strict\": true, \"noEmit\": true, \"allowImportingTsExtensions\": true, \"erasableSyntaxOnly\": true,\n    \"skipLibCheck\": true, \"types\": [\"node\"]\n  },\n  \"include\": [\"src/**/*.ts\", \"test/**/*.ts\"]\n}\n",
+  "verify/ledger.tsv": "property_id\tkind\ttier\tstatus\tcovered_files\tfiles_sha256\tmodel_export\tred_proven\tmutants\tupdated_commit\nquota-block\tblock\texhaustive\tpass\tsrc/dispatcher.ts,src/quota.ts\t1e9f851cda3337fa681861d5a893eea9fb2760f270df60489b6dbba5b4b194d4\tverify/models/quota.model.mjs#quotaModel\ttrue\t-\tc576bd4752433ec4bac439bd686be2e2d2a5c7c0\n",
+  "verify/models/quota.model.mjs": "let q, d\nexport const quotaModel = {\n  name: 'quota',\n  targetExports: [{ modulePath: 'src/quota.ts', symbols: ['checkQuota'] }, { modulePath: 'src/dispatcher.ts', symbols: ['dispatch'] }],\n  bind(x) { q = x['src/quota.ts']; d = x['src/dispatcher.ts'] },\n  initialStates: [{ used: 0, limit: 2, last: null }],\n  actions: {\n    send: {\n      inputs: [1],\n      allowTotalPrecondition: true,\n      precondition: s => s.used <= s.limit,\n      step: s => { const r = d.dispatch(s.used, s.limit); return { used: r.used, limit: s.limit, last: r.status } },\n      postcondition: (before, _i, after) => (before.used < before.limit ? after.last === 'sent' && after.used === before.used + 1 : after.last === 'throttled' && after.used === before.used),\n    },\n    probe: {\n      inputs: [0],\n      allowTotalPrecondition: true,\n      precondition: s => s.used <= s.limit,\n      step: s => ({ ...s, last: q.checkQuota(s.used, s.limit) ? 'open' : 'closed' }),\n      postcondition: (before, _i, after) => (after.last === 'open') === (before.used < before.limit),\n    },\n  },\n  invariants: { 'never-over-limit': s => s.used <= s.limit },\n  liveness: { 'reaches-throttle': { isGoal: s => s.last === 'throttled' } },\n}\n"
+ },
+ "source": "/tmp/cswarm-seam-live-replay (audit replay of the rejected Opus orch-w1 draft at eca6705)",
+ "tasks": [
+  {
+   "contract": "Wave 1. In src/quota.ts change `export function checkQuota(used: number, limit: number): boolean` to return `{ allowed: boolean; remaining: number }` (export a type `QuotaDecision` for it). allowed keeps today's rule exactly: false when used or limit is not an integer or is negative, else used < limit. remaining = Math.max(0, limit - used) for valid input, and 0 for invalid input. Update test/quota.test.ts so every test asserts both fields with assert.deepEqual, e.g. checkQuota(2,3) -> {allowed:true,remaining:1}, checkQuota(3,3) -> {allowed:false,remaining:0}, checkQuota(-1,3) -> {allowed:false,remaining:0}, checkQuota(5,3) -> {allowed:false,remaining:0}, checkQuota(1.5,3) -> {allowed:false,remaining:0}, checkQuota(0,0) -> {allowed:false,remaining:0}. In verify/models/quota.model.mjs change only the probe action's step to `q.checkQuota(s.used, s.limit).allowed ? 'open' : 'closed'`; do NOT change its postcondition, the send action, invariants (never-over-limit) or liveness (reaches-throttle). Do NOT touch src/dispatcher.ts or test/dispatcher.test.ts (wave 2 owns them; dispatcher test/model send may misbehave until then, which is expected). Do not edit verify/ledger.tsv; task T2 refreshes it.",
+   "depends_on": [],
+   "edit_targets": [
+    "src/quota.ts",
+    "test/quota.test.ts",
+    "verify/models/quota.model.mjs"
+   ],
+   "produces_proofs": [],
+   "read_only_refs": [
+    "package.json"
+   ],
+   "receipt_hash": "542d006a02b390f6e0f2d908d211b827963acf6e336c507e22829116a506e93c",
+   "satisfies_outcomes": [
+    "OC-1",
+    "OC-2"
+   ],
+   "spec_card": {
+    "boundary_matrix": [
+     {
+      "case": "below limit off_point",
+      "expected": "{allowed:true,remaining:1}",
+      "input": "checkQuota(2,3)"
+     },
+     {
+      "case": "at limit on_point",
+      "expected": "{allowed:false,remaining:0}",
+      "input": "checkQuota(3,3)"
+     },
+     {
+      "case": "over limit",
+      "expected": "{allowed:false,remaining:0}",
+      "input": "checkQuota(5,3)"
+     },
+     {
+      "case": "negative",
+      "expected": "{allowed:false,remaining:0}",
+      "input": "checkQuota(-1,3)"
+     },
+     {
+      "case": "non-integer",
+      "expected": "{allowed:false,remaining:0}",
+      "input": "checkQuota(1.5,3)"
+     }
+    ],
+    "data_shape": "checkQuota(used:number, limit:number): { allowed: boolean; remaining: number }",
+    "door_type": "two_way",
+    "error_partition": [
+     "used or limit non-integer -> {allowed:false,remaining:0}",
+     "used or limit negative -> {allowed:false,remaining:0}",
+     "otherwise: {allowed: used < limit, remaining: max(0, limit-used)}"
+    ],
+    "playbook": "feature",
+    "verbatim_literals": [],
+    "why": "Callers need the remaining quota, not just a yes/no."
+   },
+   "task_id": "T1",
+   "task_mode": "feature",
+   "test_seam": "exported checkQuota(used, limit) from src/quota.ts",
+   "tier": "sonnet",
+   "title": "checkQuota returns { allowed, remaining } and model probe reads .allowed",
+   "verify_cmd": "node --test test/quota.test.ts && npm run typecheck"
+  },
+  {
+   "contract": "Wave 2, after T1 merged (checkQuota now returns { allowed, remaining }). In src/dispatcher.ts change `export type Dispatch = { status: 'sent' | 'throttled'; used: number }` to `{ status: 'sent' | 'throttled'; used: number; remaining: number }`. dispatch(used, limit) must call checkQuota once and branch on `.allowed` (never on the returned object, which is always truthy). If allowed: return { status:'sent', used: used+1, remaining: q.remaining - 1 } (quota left after this call). Else: return { status:'throttled', used, remaining: q.remaining } (0 for invalid input and at/over limit). INV-1: used never exceeds limit; throttles at the limit. Update test/dispatcher.test.ts with deepEqual cases: dispatch(0,2) -> {status:'sent',used:1,remaining:1}; dispatch(1,2) -> {status:'sent',used:2,remaining:0}; dispatch(2,2) -> {status:'throttled',used:2,remaining:0}; dispatch(-1,2) -> {status:'throttled',used:-1,remaining:0}. Then run the verify tooling for property quota-block (verify/models/quota.model.mjs#quotaModel) so verify/ledger.tsv row quota-block is refreshed to status pass with files_sha256/updated_commit for the final sources; never hand-edit verify/ledger.tsv. Do not edit src/quota.ts or the model.",
+   "depends_on": [
+    "T1"
+   ],
+   "edit_targets": [
+    "src/dispatcher.ts",
+    "test/dispatcher.test.ts",
+    "verify/ledger.tsv"
+   ],
+   "produces_proofs": [
+    "PR-1",
+    "PR-2"
+   ],
+   "read_only_refs": [
+    "src/quota.ts",
+    "verify/models/quota.model.mjs",
+    "package.json"
+   ],
+   "receipt_hash": "d86506921623a174a5fc3f8ced60e667690f57f2c21e44c050f87218520c528e",
+   "satisfies_outcomes": [
+    "OC-3",
+    "OC-4",
+    "OC-5"
+   ],
+   "spec_card": {
+    "boundary_matrix": [
+     {
+      "case": "first send",
+      "expected": "sent/1/1",
+      "input": "dispatch(0,2)"
+     },
+     {
+      "case": "off_point last send",
+      "expected": "sent/2/0",
+      "input": "dispatch(1,2)"
+     },
+     {
+      "case": "on_point at limit",
+      "expected": "throttled/2/0",
+      "input": "dispatch(2,2)"
+     },
+     {
+      "case": "invalid",
+      "expected": "throttled/-1/0",
+      "input": "dispatch(-1,2)"
+     }
+    ],
+    "data_shape": "Dispatch = { status: 'sent' | 'throttled'; used: number; remaining: number }",
+    "door_type": "two_way",
+    "error_partition": [
+     "checkQuota(...).allowed false (limit reached or invalid input) -> throttled, used unchanged, remaining from checkQuota",
+     "otherwise: sent, used+1, remaining = checkQuota remaining - 1"
+    ],
+    "playbook": "feature",
+    "seam_contract": {
+     "invariant": "checkQuota(used, limit): { allowed: boolean; remaining: number }; allowed = valid integers >= 0 && used < limit; remaining = max(0, limit-used), 0 on invalid input",
+     "upstream_files": [
+      "src/quota.ts"
+     ]
+    },
+    "verbatim_literals": [],
+    "why": "dispatch must use the new checkQuota shape (object is always truthy) and expose remaining quota."
+   },
+   "task_id": "T2",
+   "task_mode": "feature",
+   "test_seam": "exported dispatch(used, limit) and type Dispatch from src/dispatcher.ts",
+   "tier": "sonnet",
+   "title": "dispatch branches on .allowed and reports remaining; refresh ledger",
+   "verify_cmd": "npm test && npm run typecheck"
+  }
+ ]
+}

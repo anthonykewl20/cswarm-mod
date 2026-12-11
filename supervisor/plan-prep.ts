@@ -30,8 +30,10 @@ const EXPORTS_PER_FILE_MAX = 12
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'vendor', 'build', 'coverage', '.swarm', '.next', 'target', '__pycache__', '.venv', 'venv', '.turbo', '.cache'])
 const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py)$/
-/** Test paths: spec/, test(s)/, __tests__/ directories, or *.test.* / *.spec.* files. */
-export const TEST_PATH = /(^|\/)(spec|tests?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/
+/** Test paths: spec/, test(s)/, __tests__/ directories, or *.test.* / *.spec.* / *_test.* files. */
+export const TEST_PATH = /(^|\/)(spec|tests?|__tests__)\/|\.(test|spec)\.[^/]+$|_test\.[^/]+$/
+/** v0.1.16 audit: verify/** and .swarm/** are harness artifacts (ledger, models, lint rules, plans), never product code. */
+export const ARTIFACT_PATH = /^(?:\.\/)?(?:verify|\.swarm)\//
 
 export type MissionLike = {
   mission_id?: unknown
@@ -150,25 +152,62 @@ function unwrapMission(mission: PlanScaffoldMission): Record<string, unknown> {
 // ---------------------------------------------------------------------------------------------
 // One-way door signals
 
-const MONEY = /\b(?:money|cents?|escrow|billing|payouts?|payments?|refunds?|invoices?|currency)\b/i
-const MONEY_PATH = /(?:money|cents|escrow|billing|payout|payment|refund|invoice|ledger|currency)/i
+// v0.1.16 audit: word-boundary domain matches plus content evidence. A path segment names money
+// (escrow/, payments.ts) or a code line does arithmetic on a money identifier (amountCents * feeBps);
+// "Escrow" in a header string, a package name or a ledger.tsv is not a money door.
+const MONEY_WORDS = new Set(['money', 'cents', 'escrow', 'escrows', 'billing', 'payout', 'payouts', 'payment', 'payments', 'refund', 'refunds', 'invoice', 'invoices', 'currency', 'currencies'])
+const MONEY_IDENT = new Set(['money', 'cent', 'cents', 'amount', 'amounts', 'fee', 'fees', 'price', 'prices', 'balance', 'balances', 'payout', 'payouts', 'refund', 'refunds', 'currency', 'tax', 'subtotal'])
+const CODE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$/
+const ARITHMETIC = /(?:[\w)\]]\s*(?:[*/%]|\+(?!\+)|-(?![->]))\s*[\w(]|Math\.(?:floor|round|ceil|trunc)\b)/
+const IDENT = /[A-Za-z_$][\w$]*/g
 const SCHEMA_PATH = /\.sql$|(?:^|\/)migrations?\//i
 const SCHEMA = /\b(?:CREATE|ALTER|DROP)\s+TABLE\b/i
+const DESTRUCTIVE_DB = /\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+(?:TABLE\s+)?[\w"`]/i
 const AUTH_PATH = /(?:^|[/_.-])(?:auth(?:n|z|entication|orization|orize)?|crypto|tokens?|permissions?|oauth|jwt|sessions?|passwords?|secrets?|acl|rbac)(?=$|[/_.-])/i
 const AUTH = /\b(?:jsonwebtoken|bcrypt|argon2|createHmac|createCipheriv|createSign|scrypt|passport|jwt\.sign|jwt\.verify)\b/i
 const DESTRUCTIVE = /\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bfs\.rm\(|\bfs\.unlink\(|\bunlinkSync\b|\brmSync\b|\brmdirSync\b/
 const WORKFLOW_PATH = /^\.github\/workflows\/[^/]+\.ya?ml$/
-const DEPLOY = /\b(?:deploy\w*|release\w*|publish\w*|production|prod)\b/i
+const DEPLOY_NAME = /^(?:deploy|release|publish|cd|prod|production)(?:[-_.][\w.-]*)?\.ya?ml$/i
+// Production deploy evidence in a workflow (comments stripped): a production environment, a
+// release/tag trigger, or a publish/push/apply step.
+const DEPLOY = [
+  /\benvironment\s*:\s*['"]?(?:prod|production)\b/i,
+  /\benvironment\s*:\s*\n\s+name\s*:\s*['"]?(?:prod|production)\b/i,
+  /^on\s*:.*\brelease\b/m,
+  /^\s+release\s*:\s*$/m,
+  /^\s+tags\s*:/m,
+  /\b(?:npm|pnpm|yarn)\s+publish\b|\bgh\s+release\s+create\b|\bdocker\s+push\b|\bkubectl\s+apply\b|\bhelm\s+(?:upgrade|install)\b|\bterraform\s+apply\b|\bdeploy\.sh\b|--prod\b/,
+]
+
+const wordsOf = (text: string): string[] => text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(word => word !== '')
+
+/** Code lines without comments and with string bodies blanked (best effort, one line at a time). */
+function codeLines(content: string): string[] {
+  return content.split('\n').map(line => line.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, "''").replace(/\/\*.*?\*\/|\/\/.*$|(?:^|\s)#.*$/g, '').trim()).filter(line => line !== '' && !line.startsWith('*'))
+}
+
+function moneyOf(path: string, content: string): boolean {
+  if (wordsOf(path).some(word => MONEY_WORDS.has(word))) return true
+  if (!CODE_FILE.test(path)) return false
+  return codeLines(content).some(line => ARITHMETIC.test(line) && (line.match(IDENT) ?? []).some(id => wordsOf(id).some(word => MONEY_IDENT.has(word))))
+}
+
+function prodDeployOf(path: string, content: string): boolean {
+  if (!WORKFLOW_PATH.test(path)) return false
+  if (DEPLOY_NAME.test(posix.basename(path))) return true
+  const text = content.split('\n').map(line => line.replace(/(^|\s)#.*$/, '$1')).join('\n')
+  return DEPLOY.some(pattern => pattern.test(text))
+}
 
 /**
  * Hard-to-reverse signals of one file, by path and (when given) content; empty means two-way.
- * Test files are always two-way.
+ * Tests, verify/** and .swarm/** artifacts and *.md are always two-way (v0.1.16 audit).
  */
 export function oneWaySignalsOf(path: string, content: string): string[] {
-  if (TEST_PATH.test(path)) return []
+  if (TEST_PATH.test(path) || ARTIFACT_PATH.test(path) || /\.(?:md|mdx|markdown)$/i.test(path)) return []
   const out: string[] = []
   const lower = path.toLowerCase()
-  if (MONEY_PATH.test(lower) || MONEY.test(content)) out.push('money')
+  if (moneyOf(path, content)) out.push('money')
   if (SCHEMA_PATH.test(lower) || SCHEMA.test(content)) out.push('schema')
   if (AUTH_PATH.test(lower) || AUTH.test(content)) out.push('auth')
   if (posix.basename(path) === 'package.json' && content !== '') {
@@ -181,7 +220,8 @@ export function oneWaySignalsOf(path: string, content: string): string[] {
     if (isRecord(manifest) && (manifest.exports !== undefined || manifest.main !== undefined)) out.push('public-exports')
   }
   if (DESTRUCTIVE.test(content)) out.push('destructive-fs')
-  if (WORKFLOW_PATH.test(path) && (DEPLOY.test(content) || DEPLOY.test(posix.basename(path)))) out.push('prod-deploy')
+  if (DESTRUCTIVE_DB.test(content)) out.push('destructive-db')
+  if (prodDeployOf(path, content)) out.push('prod-deploy')
   return out
 }
 
@@ -343,10 +383,65 @@ function scopeSeeds(walk: Walk, scope: string[]): string[] {
   return sources.filter(file => prefixes.some(prefix => prefix === '' || prefix === '.' || file === prefix || file.startsWith(`${prefix}/`)))
 }
 
-function buildTopology(repoRoot: string, walk: Walk, scope: string[], texts: Map<string, string>): PlanTopology {
+type ImportScan = { reader: WalkReader; config: ReturnType<typeof loadImportConfig>; subpathMaps: Map<string, SubpathMap | undefined> }
+
+function importScanOf(repoRoot: string, walk: Walk): ImportScan {
   const reader = new WalkReader(repoRoot, walk)
-  const config = loadImportConfig(reader)
-  const subpathMaps = new Map<string, SubpathMap | undefined>()
+  return { reader, config: loadImportConfig(reader), subpathMaps: new Map() }
+}
+
+/** 1-hop local imports of one file: relative, tsconfig/jsconfig paths, PSR-4, go.mod, Python, package.json `#subpath`. */
+function importsOfText(scan: ImportScan, file: string, text: string): string[] {
+  const { reader, config, subpathMaps } = scan
+  // JS/TS: only the lines that can carry a specifier are comment-stripped and scanned (a large
+  // file is mostly body); Python/Go/PHP import blocks span lines, so they are scanned whole.
+  const isJs = languageOf(file) === 'js'
+  const importText = isJs ? text.split('\n').filter(line => IMPORTISH.test(line)).join('\n') : text
+  let imports: string[] = []
+  try {
+    imports = scanLocalImports(reader, file, importText, config)
+  } catch {
+    imports = []
+  }
+  if (isJs && importText.includes('#')) {
+    const dir = nearestPackageDir(reader, file)
+    if (dir !== undefined) {
+      if (!subpathMaps.has(dir)) subpathMaps.set(dir, readSubpathMap(reader, dir))
+      const map = subpathMaps.get(dir)
+      if (map !== undefined && map.length > 0) {
+        const stripped = stripComments(importText, 'js')
+        for (const hit of stripped.matchAll(HASH_SPECIFIER)) {
+          const target = resolveSubpath(reader, map, hit[2] as string)
+          if (target !== undefined && target !== file) imports.push(target)
+        }
+      }
+    }
+  }
+  return [...new Set(imports)]
+}
+
+/**
+ * v0.1.16 audit: the repo's 1-hop import lookup plan-check follows for seams (P0-1a). Lazy: the
+ * walk runs on the first call; each file is read once (READ_MAX_BYTES) and cached. Test files are
+ * never import targets; an unknown or unreadable file imports nothing.
+ */
+export function repoImportsOf(repoRoot: string): (path: string) => string[] {
+  let scan: ImportScan | undefined
+  const cache = new Map<string, string[]>()
+  return (path: string) => {
+    const file = path.replace(/^\.\//, '').replace(/:\d+(?:-\d+)?$/, '')
+    const hit = cache.get(file)
+    if (hit !== undefined) return hit
+    scan ??= importScanOf(repoRoot, walkRepo(repoRoot))
+    const text = scan.reader.inspect(file) === 'file' ? readCapped(join(repoRoot, file), READ_MAX_BYTES) : undefined
+    const imports = text === undefined ? [] : importsOfText(scan, file, text).filter(target => !TEST_PATH.test(target))
+    cache.set(file, imports)
+    return imports
+  }
+}
+
+function buildTopology(repoRoot: string, walk: Walk, scope: string[], texts: Map<string, string>): PlanTopology {
+  const scan = importScanOf(repoRoot, walk)
   const importsOf = new Map<string, string[]>()
   const queue = scopeSeeds(walk, scope)
   const queued = new Set(queue)
@@ -354,31 +449,7 @@ function buildTopology(repoRoot: string, walk: Walk, scope: string[], texts: Map
     const file = queue.shift() as string
     const text = readCapped(join(repoRoot, file), READ_MAX_BYTES) ?? ''
     texts.set(file, text)
-    // JS/TS: only the lines that can carry a specifier are comment-stripped and scanned (a large
-    // file is mostly body); Python/Go/PHP import blocks span lines, so they are scanned whole.
-    const isJs = languageOf(file) === 'js'
-    const importText = isJs ? text.split('\n').filter(line => IMPORTISH.test(line)).join('\n') : text
-    let imports: string[] = []
-    try {
-      imports = scanLocalImports(reader, file, importText, config)
-    } catch {
-      imports = []
-    }
-    if (isJs && importText.includes('#')) {
-      const dir = nearestPackageDir(reader, file)
-      if (dir !== undefined) {
-        if (!subpathMaps.has(dir)) subpathMaps.set(dir, readSubpathMap(reader, dir))
-        const map = subpathMaps.get(dir)
-        if (map !== undefined && map.length > 0) {
-          const stripped = stripComments(importText, 'js')
-          for (const hit of stripped.matchAll(HASH_SPECIFIER)) {
-            const target = resolveSubpath(reader, map, hit[2] as string)
-            if (target !== undefined && target !== file) imports.push(target)
-          }
-        }
-      }
-    }
-    imports = [...new Set(imports)].filter(target => !TEST_PATH.test(target))
+    const imports = importsOfText(scan, file, text).filter(target => !TEST_PATH.test(target))
     importsOf.set(file, imports)
     for (const target of imports) {
       if (!queued.has(target) && SOURCE_FILE.test(target)) {

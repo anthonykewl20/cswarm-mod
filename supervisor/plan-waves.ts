@@ -40,12 +40,13 @@ import { isTestFilePath } from './anti-slack'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock } from './spec-card'
 import { planCheck } from './plan-check'
 import type { PlanCheckTask } from './plan-check'
-import { READ_MAX_BYTES, missionLiteralsOf, oneWaySignalsOf } from './plan-prep'
+import { READ_MAX_BYTES, missionLiteralsOf, oneWaySignalsOf, repoImportsOf } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, readTaskPackets, resolveBaseBranch, withBoardLock, writeBoardAtomic, writeTaskPackets } from './board-store'
 import {
   CswarmError,
   EXECUTION_PLAN_TEMPLATE_PATH,
   errorJson,
+  formatErrorDetails,
   hexDigestsEqual,
   hmacSha256Hex,
   loadPolicy,
@@ -113,9 +114,10 @@ const REQUIRED_TASK_FIELDS = [
   'receipt_hash',
 ] as const
 
+/** v0.1.16 audit: a refusal with more than one issue lists every one, `T1: CODE: message` per line. */
 function fail(issues: PlanIssue[]): never {
   const first = issues[0] as PlanIssue
-  const summary = issues.length === 1 ? first.message : `${first.message} (and ${issues.length - 1} more issue(s))`
+  const summary = issues.length === 1 ? first.message : `${first.message} (and ${issues.length - 1} more issue(s)):${formatErrorDetails(issues, '', Number.POSITIVE_INFINITY)}`
   throw new CswarmError(first.code, summary, issues)
 }
 
@@ -690,11 +692,22 @@ export function repoOneWaySignals(root: string): (path: string) => string[] {
   }
 }
 
+/** v0.1.16 audit: the packing plan_waves is about to write, or undefined when the graph cannot pack. */
+function packedOrUndefined(tasks: readonly Candidate[], maxPerWave: number, admitted: ReadonlyMap<string, number>): string[][] | undefined {
+  try {
+    return packWaves(tasks, maxPerWave, admitted)
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * The plan check over `tasks`. A replan passes the merged waves' packets as `merged`: they resolve
  * depends_on seams and count toward the mission literals, but only the new tasks are reported.
+ * `waves` (v0.1.16 audit) is the packing about to be written: merged tasks sit before its wave 1,
+ * and the seam check follows 1-hop imports into files an earlier wave edits.
  */
-function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks: readonly Candidate[], merged: readonly PlanCheckTask[] = []): PlanIssue[] {
+function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks: readonly Candidate[], merged: readonly PlanCheckTask[] = [], waves?: readonly (readonly string[])[]): PlanIssue[] {
   const checked: PlanCheckTask[] = tasks.map(task => ({
     task_id: task.task_id,
     contract: task.payload.contract,
@@ -705,7 +718,15 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
   }))
   if (!checked.some(task => task.spec_card !== undefined)) return []
   const ids = new Set(checked.map(task => task.task_id))
-  const found = planCheck({ tasks: [...merged, ...checked], missionLiterals: missionLiteralsOf(root, mission), oneWaySignals: repoOneWaySignals(root) })
+  const waveById = new Map<string, number>(merged.map(task => [task.task_id, 0]))
+  waves?.forEach((ids, index) => ids.forEach(id => waveById.set(id, index + 1)))
+  const found = planCheck({
+    tasks: [...merged, ...checked],
+    missionLiterals: missionLiteralsOf(root, mission),
+    oneWaySignals: repoOneWaySignals(root),
+    importsOf: repoImportsOf(root),
+    ...(waves === undefined ? {} : { waveOf: (id: string) => waveById.get(id) }),
+  })
   return found.filter(issue => issue.task_id === undefined || ids.has(issue.task_id)).map(issue => ({
     code: issue.code,
     message: `${issue.message}; fix the spec_card (or contract), re-measure and plan_waves again`,
@@ -817,11 +838,13 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   }
   // v0.1.16 Michelin: the $0 plan check (spec cards hold the mission's literals, boundaries, error
   // partitions, seams and door types). A plan with no spec_card passes unchanged.
-  issues.push(...michelinPlanIssues(root, draft.mission, tasks))
+  const admitted = new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial]))
+  const planned = graphOk ? packedOrUndefined(tasks, maxPerWave, admitted) : undefined
+  issues.push(...michelinPlanIssues(root, draft.mission, tasks, [], planned))
   if (issues.length > 0) fail(issues)
 
   // Pack, stamp and validate.
-  const waveIds = packWaves(tasks, maxPerWave, new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial])))
+  const waveIds = planned ?? packWaves(tasks, maxPerWave, admitted)
   const packets = new Map<string, TaskPacket>()
   const records: Record<string, TaskProgressRecord> = {}
   const waves: BoardWave[] = waveIds.map((ids, index) => {
@@ -1034,11 +1057,13 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     const { packets: oldPackets } = readTaskPackets(root)
     const keptPackets = oldPackets.filter(packet => keptIds.has(packet.task_id))
     // v0.1.16 Michelin: the same plan check as plan_waves, so a replanned card SpawnGate would refuse is refused here.
-    issues.push(...michelinPlanIssues(root, previous.mission, tasks, keptPackets))
+    const packable = tasks.map(task => ({ ...task, depends_on: deps.get(task.task_id) ?? [] }))
+    const admitted = new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial]))
+    const planned = graphOk ? packedOrUndefined(packable, maxPerWave, admitted) : undefined
+    issues.push(...michelinPlanIssues(root, previous.mission, tasks, keptPackets, planned))
     if (issues.length > 0) fail(issues)
 
-    const packable = tasks.map(task => ({ ...task, depends_on: deps.get(task.task_id) ?? [] }))
-    const waveIds = packWaves(packable, maxPerWave, new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial])))
+    const waveIds = planned ?? packWaves(packable, maxPerWave, admitted)
     const usedWorkers = new Set(keptPackets.map(packet => packet.worker_id))
     const packets: TaskPacket[] = []
     const records: Record<string, TaskProgressRecord> = Object.fromEntries([...keptIds].map(id => [id, previous.tasks[id] as TaskProgressRecord]))

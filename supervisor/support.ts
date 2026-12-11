@@ -13,12 +13,69 @@ import type { BudgetPolicy } from '../shared/schemas'
 /** How many field errors a message carries inline (the rest are counted). */
 const DETAIL_LINES_IN_MESSAGE = 3
 
-/** `a: x; b: y (+2 more)` from a validator's error list; '' when there is none. */
-export function formatErrorDetails(details: unknown): string {
-  const list = Array.isArray(details) ? details.filter(item => item !== undefined && item !== null).map(item => String(item).replace(/\s+/g, ' ').trim()).filter(item => item !== '') : []
-  if (list.length === 0) return ''
-  const shown = list.slice(0, DETAIL_LINES_IN_MESSAGE).join('; ')
-  return list.length > DETAIL_LINES_IN_MESSAGE ? `${shown} (+${list.length - DETAIL_LINES_IN_MESSAGE} more)` : shown
+/** How many lines a list of structured details (issues, objects) carries inline. */
+const DETAIL_BULLETS_IN_MESSAGE = 12
+const DETAIL_JSON_MAX_CHARS = 240
+
+const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim()
+const isIssue = (value: unknown): value is { code: string; message: string; task_id?: unknown } =>
+  typeof value === 'object' && value !== null && typeof (value as { code?: unknown }).code === 'string' && typeof (value as { message?: unknown }).message === 'string'
+
+function compactJson(value: unknown): string {
+  let text: string
+  try {
+    text = JSON.stringify(value) ?? String(value)
+  } catch {
+    text = Object.prototype.toString.call(value)
+  }
+  return text.length > DETAIL_JSON_MAX_CHARS ? `${text.slice(0, DETAIL_JSON_MAX_CHARS - 3)}...` : text
+}
+
+/**
+ * One detail, one line (v0.1.16 audit: never "[object Object]"): an issue {code, message, task_id?}
+ * as `T1: CODE: message`, a list as `a; b`, any other object as compact JSON.
+ */
+export function formatErrorDetail(item: unknown): string {
+  if (typeof item === 'string') return oneLine(item)
+  if (isIssue(item)) {
+    const task = typeof item.task_id === 'string' && item.task_id !== '' ? item.task_id : undefined
+    const message = oneLine(task !== undefined && item.message.startsWith(`${task}: `) ? item.message.slice(task.length + 2) : item.message)
+    return `${task === undefined ? '' : `${task}: `}${item.code}: ${message}`
+  }
+  if (Array.isArray(item)) return item.map(formatErrorDetail).filter(text => text !== '').join('; ')
+  if (typeof item === 'object' && item !== null) return compactJson(item)
+  return item === undefined || item === null ? '' : oneLine(String(item))
+}
+
+/**
+ * Details for a message; '' when there is none. A validator's string list stays `a: x; b: y (+2
+ * more)`; a list holding issues or objects becomes bulleted lines (`\n- T1: CODE: message`),
+ * leaving out an issue `headline` already carries; a lone object renders as one line.
+ */
+export function formatErrorDetails(details: unknown, headline = '', max = DETAIL_BULLETS_IN_MESSAGE): string {
+  if (details === undefined || details === null) return ''
+  if (!Array.isArray(details)) return typeof details === 'object' && !(isIssue(details) && headline.includes(details.message)) ? formatErrorDetail(details) : ''
+  const items = details.filter(item => item !== undefined && item !== null)
+  if (items.every(item => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')) {
+    const list = items.map(formatErrorDetail).filter(item => item !== '')
+    if (list.length === 0) return ''
+    const shown = list.slice(0, DETAIL_LINES_IN_MESSAGE).join('; ')
+    return list.length > DETAIL_LINES_IN_MESSAGE ? `${shown} (+${list.length - DETAIL_LINES_IN_MESSAGE} more)` : shown
+  }
+  const lines = items
+    .filter(item => !(isIssue(item) && headline.includes(oneLine(item.message))))
+    .map(formatErrorDetail)
+    .filter(line => line !== '' && !headline.includes(line))
+  if (lines.length === 0) return ''
+  const shown = lines.slice(0, max).map(line => `\n- ${line}`).join('')
+  return lines.length > max ? `${shown}\n- (+${lines.length - max} more)` : shown
+}
+
+/** `message: detail`, or `message:` + bulleted lines; the message alone when it already carries the details. */
+function withDetails(message: string, details: unknown): string {
+  const detail = formatErrorDetails(details, message)
+  if (detail === '' || message.includes(detail)) return message
+  return detail.startsWith('\n') ? `${message}:${detail}` : `${message}: ${detail}`
 }
 
 /**
@@ -33,8 +90,7 @@ export class CswarmError extends Error {
   readonly headline: string
 
   constructor(code: string, message: string, details?: unknown) {
-    const detail = formatErrorDetails(details)
-    super(detail === '' || message.includes(detail) ? message : `${message}: ${detail}`)
+    super(withDetails(message, details))
     this.name = 'CswarmError'
     this.code = code
     this.details = details
@@ -121,9 +177,7 @@ export function readJsonFile(path: string, code: string, what: string): unknown 
 /** An error's message; validator details an error carries are appended when its message lacks them. */
 export function messageOf(error: unknown): string {
   if (!(error instanceof Error)) return String(error)
-  const detail = formatErrorDetails((error as { details?: unknown }).details)
-  if (detail === '' || error.message.includes(detail)) return error.message
-  return `${error.message}: ${detail}`
+  return withDetails(error.message, (error as { details?: unknown }).details)
 }
 
 /** Subscription / API throttling in an SDK error or result text (429, rate_limit, 5-hour limit, overloaded). */

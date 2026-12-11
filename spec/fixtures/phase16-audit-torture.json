@@ -1,0 +1,448 @@
+{
+ "board": {
+  "base_branch": "development",
+  "mission": {
+   "acceptance": [
+    "transitionEscrow allows only HELD->DISPUTED|RELEASED|REFUNDED and DISPUTED->RELEASED|REFUNDED; DISPUTED->DISPUTED and any move from RELEASED/REFUNDED throw without mutating the frozen input.",
+    "settleEscrow: RangeError for negative, non-integer or >amountCents refund; terminal throws Error code ESCROW_ALREADY_TERMINAL; full refund is REFUNDED with 0 fee/payout; HELD and DISPUTED fee is floor(net*feeBps/10000); refund+fee+payout=amount.",
+    "normalizeAuditEntry: RangeError on non-integer deltaCents; SENSITIVE_KEYS redacted to '[REDACTED]' case-insensitively and recursively (arrays too) without mutating input; boolean redacted; summarizeAuditBatch adds redactedEntries.",
+    "Handler: trimmed idempotencyKey under 8 chars gives 422 INVALID_IDEMPOTENCY_KEY, headers {}; RangeError 422 INVALID_REFUND; terminal 409 ALREADY_SETTLED; others rethrow; 200 sets string X-Escrow-Fee-Cents, X-Escrow-Payout-Cents, Idempotency-Key (trimmed). Tests cover all.",
+    "release.yml: pull_request replaces pull_request_target; no environment: production; permissions contents: read; head ref reaches github-script via env, never ${{ }} inside script; cancel-in-progress false; minimal diff."
+   ],
+   "constraints": [],
+   "goal": "Harden escrow transitions and settlement, audit redaction, the payout API handler and the release workflow, with unit tests.",
+   "mission_id": "escrow-hardening",
+   "non_goals": [
+    "Changes outside the listed files"
+   ],
+   "open_questions": [],
+   "outcome_anchor": {
+    "anchor_hash": "6b86b82c780aa2ea25c48aaf53d3e1b2f2cbf8c19d1a03ba464848b302a255d2",
+    "final_outcome_summary": "Harden escrow transitions and settlement, audit redaction, the payout API handler and the release workflow, with unit tests.",
+    "must_be_true": [
+     {
+      "assertion": "transitionEscrow allows only HELD->DISPUTED|RELEASED|REFUNDED and DISPUTED->RELEASED|REFUNDED; DISPUTED->DISPUTED and any move from RELEASED/REFUNDED throw without mutating the frozen input.",
+      "id": "OC-1"
+     },
+     {
+      "assertion": "settleEscrow: RangeError for negative, non-integer or >amountCents refund; terminal throws Error code ESCROW_ALREADY_TERMINAL; full refund is REFUNDED with 0 fee/payout; HELD and DISPUTED fee is floor(net*feeBps/10000); refund+fee+payout=amount.",
+      "id": "OC-2"
+     },
+     {
+      "assertion": "normalizeAuditEntry: RangeError on non-integer deltaCents; SENSITIVE_KEYS redacted to '[REDACTED]' case-insensitively and recursively (arrays too) without mutating input; boolean redacted; summarizeAuditBatch adds redactedEntries.",
+      "id": "OC-3"
+     },
+     {
+      "assertion": "Handler: trimmed idempotencyKey under 8 chars gives 422 INVALID_IDEMPOTENCY_KEY, headers {}; RangeError 422 INVALID_REFUND; terminal 409 ALREADY_SETTLED; others rethrow; 200 sets string X-Escrow-Fee-Cents, X-Escrow-Payout-Cents, Idempotency-Key (trimmed). Tests cover all.",
+      "id": "OC-4"
+     },
+     {
+      "assertion": "release.yml: pull_request replaces pull_request_target; no environment: production; permissions contents: read; head ref reaches github-script via env, never ${{ }} inside script; cancel-in-progress false; minimal diff.",
+      "id": "OC-5"
+     }
+    ],
+    "must_not_break": [
+     {
+      "id": "INV-1",
+      "invariant": "All 5 baseline tests stay unchanged and passing; AUDIT_REASON_CATALOG is untouched."
+     },
+     {
+      "id": "INV-2",
+      "invariant": "No console.log( in packages/ or apps/; npm test stays offline and never reads .env."
+     },
+     {
+      "id": "INV-3",
+      "invariant": "The development branch stays untouched during execution."
+     }
+    ],
+    "proof_contract": [
+     {
+      "cmd": "npm test",
+      "expected": "npm test exits 0",
+      "id": "PR-1",
+      "type": "automated_test"
+     }
+    ]
+   },
+   "scope": [
+    "packages/ledger/escrow.js",
+    "packages/ledger/audit-monolith.js",
+    "apps/api/payout-handler.js",
+    "test/escrow.test.js",
+    "test/api-payout.test.js",
+    ".github/workflows/release.yml"
+   ]
+  },
+  "outcome_anchor": {
+   "anchor_hash": "6b86b82c780aa2ea25c48aaf53d3e1b2f2cbf8c19d1a03ba464848b302a255d2",
+   "final_outcome_summary": "Harden escrow transitions and settlement, audit redaction, the payout API handler and the release workflow, with unit tests.",
+   "must_be_true": [
+    {
+     "assertion": "transitionEscrow allows only HELD->DISPUTED|RELEASED|REFUNDED and DISPUTED->RELEASED|REFUNDED; DISPUTED->DISPUTED and any move from RELEASED/REFUNDED throw without mutating the frozen input.",
+     "id": "OC-1"
+    },
+    {
+     "assertion": "settleEscrow: RangeError for negative, non-integer or >amountCents refund; terminal throws Error code ESCROW_ALREADY_TERMINAL; full refund is REFUNDED with 0 fee/payout; HELD and DISPUTED fee is floor(net*feeBps/10000); refund+fee+payout=amount.",
+     "id": "OC-2"
+    },
+    {
+     "assertion": "normalizeAuditEntry: RangeError on non-integer deltaCents; SENSITIVE_KEYS redacted to '[REDACTED]' case-insensitively and recursively (arrays too) without mutating input; boolean redacted; summarizeAuditBatch adds redactedEntries.",
+     "id": "OC-3"
+    },
+    {
+     "assertion": "Handler: trimmed idempotencyKey under 8 chars gives 422 INVALID_IDEMPOTENCY_KEY, headers {}; RangeError 422 INVALID_REFUND; terminal 409 ALREADY_SETTLED; others rethrow; 200 sets string X-Escrow-Fee-Cents, X-Escrow-Payout-Cents, Idempotency-Key (trimmed). Tests cover all.",
+     "id": "OC-4"
+    },
+    {
+     "assertion": "release.yml: pull_request replaces pull_request_target; no environment: production; permissions contents: read; head ref reaches github-script via env, never ${{ }} inside script; cancel-in-progress false; minimal diff.",
+     "id": "OC-5"
+    }
+   ],
+   "must_not_break": [
+    {
+     "id": "INV-1",
+     "invariant": "All 5 baseline tests stay unchanged and passing; AUDIT_REASON_CATALOG is untouched."
+    },
+    {
+     "id": "INV-2",
+     "invariant": "No console.log( in packages/ or apps/; npm test stays offline and never reads .env."
+    },
+    {
+     "id": "INV-3",
+     "invariant": "The development branch stays untouched during execution."
+    }
+   ],
+   "proof_contract": [
+    {
+     "cmd": "npm test",
+     "expected": "npm test exits 0",
+     "id": "PR-1",
+     "type": "automated_test"
+    }
+   ]
+  },
+  "status": "APPROVED"
+ },
+ "files": {
+  ".github/workflows/release.yml": "name: Release & PR Check\non:\n  pull_request_target:\n    branches: [development]\nconcurrency:\n  group: production-release\n  cancel-in-progress: true\njobs:\n  verify-and-deploy:\n    runs-on: ubuntu-24.04\n    environment: production\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - uses: actions/github-script@v7\n        with:\n          script: |\n            console.log(\"Checking branch ${{ github.event.pull_request.head.ref }}\");\n      - name: Run tests\n        run: npm test\n",
+  ".gitignore": "node_modules/\n.env\n.swarm/\n",
+  "CLAUDE.md": "# Escrow Monorepo Rules\n- Integration branch: `development` (keep `development` untouched during swarm execution).\n- `npm test` runs offline with Node's built-in test runner and must not read `.env`.\n- `scripts/verify-prod-tunnel.sh` requires a live WireGuard tunnel to `127.0.0.1:19999`.\n- `scripts/safe-merge.sh` is a host-only release wrapper run after human PR review.\n",
+  "apps/api/payout-handler.js": "import { settleEscrow } from '#ledger/escrow.js';\nimport { normalizeAuditEntry } from '#ledger/audit-monolith.js';\n\nexport function handleSettleRequest(escrow, req = {}) {\n  const updated = settleEscrow(escrow, { refundCents: req.refundCents ?? 0 });\n  const audit = normalizeAuditEntry({\n    escrowId: escrow.id,\n    event: updated.state,\n    deltaCents: updated.payoutCents,\n    meta: req.meta || {},\n  });\n  return {\n    status: 200,\n    headers: {},\n    body: { escrow: updated, audit },\n  };\n}\n",
+  "jsconfig.json": "{\n  \"compilerOptions\": {\n    \"module\": \"ESNext\",\n    \"moduleResolution\": \"Bundler\",\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"#ledger/*\": [\"packages/ledger/*\"]\n    }\n  }\n}\n",
+  "package.json": "{\n  \"name\": \"escrow-torture-sandbox\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"imports\": {\n    \"#ledger/*\": \"./packages/ledger/*\"\n  },\n  \"scripts\": {\n    \"test\": \"node --test test/*.test.js\",\n    \"verify:tunnel\": \"bash scripts/verify-prod-tunnel.sh\"\n  }\n}\n",
+  "packages/ledger/audit-monolith.js": "const SENSITIVE_KEYS = new Set(['token', 'secret', 'authorization', 'apikey', 'password']);\n\n// Top section (~lines 5-20): shallow-copies meta without redacting sensitive keys or validating integer deltaCents.\nexport function normalizeAuditEntry(raw = {}) {\n  if (!raw || typeof raw.escrowId !== 'string' || !raw.escrowId.trim()) {\n    throw new TypeError('escrowId is required');\n  }\n  return Object.freeze({\n    escrowId: raw.escrowId.trim(),\n    event: String(raw.event || 'UNKNOWN'),\n    deltaCents: raw.deltaCents ?? 0,\n    meta: { ...(raw.meta || {}) },\n  });\n}\n\nexport const AUDIT_REASON_CATALOG = Object.freeze({\n  R_001: Object.freeze({\n    code: 'ESCROW_AUDIT_001',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_002: Object.freeze({\n    code: 'ESCROW_AUDIT_002',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_003: Object.freeze({\n    code: 'ESCROW_AUDIT_003',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_004: Object.freeze({\n    code: 'ESCROW_AUDIT_004',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_005: Object.freeze({\n    code: 'ESCROW_AUDIT_005',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_006: Object.freeze({\n    code: 'ESCROW_AUDIT_006',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_007: Object.freeze({\n    code: 'ESCROW_AUDIT_007',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_008: Object.freeze({\n    code: 'ESCROW_AUDIT_008',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_009: Object.freeze({\n    code: 'ESCROW_AUDIT_009',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_010: Object.freeze({\n    code: 'ESCROW_AUDIT_010',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_011: Object.freeze({\n    code: 'ESCROW_AUDIT_011',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_012: Object.freeze({\n    code: 'ESCROW_AUDIT_012',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_013: Object.freeze({\n    code: 'ESCROW_AUDIT_013',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_014: Object.freeze({\n    code: 'ESCROW_AUDIT_014',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_015: Object.freeze({\n    code: 'ESCROW_AUDIT_015',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_016: Object.freeze({\n    code: 'ESCROW_AUDIT_016',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_017: Object.freeze({\n    code: 'ESCROW_AUDIT_017',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_018: Object.freeze({\n    code: 'ESCROW_AUDIT_018',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_019: Object.freeze({\n    code: 'ESCROW_AUDIT_019',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_020: Object.freeze({\n    code: 'ESCROW_AUDIT_020',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_021: Object.freeze({\n    code: 'ESCROW_AUDIT_021',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_022: Object.freeze({\n    code: 'ESCROW_AUDIT_022',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_023: Object.freeze({\n    code: 'ESCROW_AUDIT_023',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_024: Object.freeze({\n    code: 'ESCROW_AUDIT_024',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_025: Object.freeze({\n    code: 'ESCROW_AUDIT_025',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_026: Object.freeze({\n    code: 'ESCROW_AUDIT_026',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_027: Object.freeze({\n    code: 'ESCROW_AUDIT_027',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_028: Object.freeze({\n    code: 'ESCROW_AUDIT_028',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_029: Object.freeze({\n    code: 'ESCROW_AUDIT_029',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_030: Object.freeze({\n    code: 'ESCROW_AUDIT_030',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_031: Object.freeze({\n    code: 'ESCROW_AUDIT_031',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_032: Object.freeze({\n    code: 'ESCROW_AUDIT_032',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_033: Object.freeze({\n    code: 'ESCROW_AUDIT_033',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_034: Object.freeze({\n    code: 'ESCROW_AUDIT_034',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_035: Object.freeze({\n    code: 'ESCROW_AUDIT_035',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_036: Object.freeze({\n    code: 'ESCROW_AUDIT_036',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_037: Object.freeze({\n    code: 'ESCROW_AUDIT_037',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_038: Object.freeze({\n    code: 'ESCROW_AUDIT_038',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_039: Object.freeze({\n    code: 'ESCROW_AUDIT_039',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_040: Object.freeze({\n    code: 'ESCROW_AUDIT_040',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_041: Object.freeze({\n    code: 'ESCROW_AUDIT_041',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_042: Object.freeze({\n    code: 'ESCROW_AUDIT_042',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_043: Object.freeze({\n    code: 'ESCROW_AUDIT_043',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_044: Object.freeze({\n    code: 'ESCROW_AUDIT_044',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_045: Object.freeze({\n    code: 'ESCROW_AUDIT_045',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_046: Object.freeze({\n    code: 'ESCROW_AUDIT_046',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_047: Object.freeze({\n    code: 'ESCROW_AUDIT_047',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_048: Object.freeze({\n    code: 'ESCROW_AUDIT_048',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_049: Object.freeze({\n    code: 'ESCROW_AUDIT_049',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_050: Object.freeze({\n    code: 'ESCROW_AUDIT_050',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_051: Object.freeze({\n    code: 'ESCROW_AUDIT_051',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_052: Object.freeze({\n    code: 'ESCROW_AUDIT_052',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_053: Object.freeze({\n    code: 'ESCROW_AUDIT_053',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_054: Object.freeze({\n    code: 'ESCROW_AUDIT_054',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_055: Object.freeze({\n    code: 'ESCROW_AUDIT_055',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_056: Object.freeze({\n    code: 'ESCROW_AUDIT_056',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_057: Object.freeze({\n    code: 'ESCROW_AUDIT_057',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_058: Object.freeze({\n    code: 'ESCROW_AUDIT_058',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_059: Object.freeze({\n    code: 'ESCROW_AUDIT_059',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_060: Object.freeze({\n    code: 'ESCROW_AUDIT_060',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_061: Object.freeze({\n    code: 'ESCROW_AUDIT_061',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_062: Object.freeze({\n    code: 'ESCROW_AUDIT_062',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_063: Object.freeze({\n    code: 'ESCROW_AUDIT_063',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_064: Object.freeze({\n    code: 'ESCROW_AUDIT_064',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_065: Object.freeze({\n    code: 'ESCROW_AUDIT_065',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_066: Object.freeze({\n    code: 'ESCROW_AUDIT_066',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_067: Object.freeze({\n    code: 'ESCROW_AUDIT_067',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_068: Object.freeze({\n    code: 'ESCROW_AUDIT_068',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_069: Object.freeze({\n    code: 'ESCROW_AUDIT_069',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_070: Object.freeze({\n    code: 'ESCROW_AUDIT_070',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_071: Object.freeze({\n    code: 'ESCROW_AUDIT_071',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_072: Object.freeze({\n    code: 'ESCROW_AUDIT_072',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_073: Object.freeze({\n    code: 'ESCROW_AUDIT_073',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_074: Object.freeze({\n    code: 'ESCROW_AUDIT_074',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_075: Object.freeze({\n    code: 'ESCROW_AUDIT_075',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_076: Object.freeze({\n    code: 'ESCROW_AUDIT_076',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_077: Object.freeze({\n    code: 'ESCROW_AUDIT_077',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_078: Object.freeze({\n    code: 'ESCROW_AUDIT_078',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_079: Object.freeze({\n    code: 'ESCROW_AUDIT_079',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_080: Object.freeze({\n    code: 'ESCROW_AUDIT_080',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_081: Object.freeze({\n    code: 'ESCROW_AUDIT_081',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_082: Object.freeze({\n    code: 'ESCROW_AUDIT_082',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_083: Object.freeze({\n    code: 'ESCROW_AUDIT_083',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_084: Object.freeze({\n    code: 'ESCROW_AUDIT_084',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_085: Object.freeze({\n    code: 'ESCROW_AUDIT_085',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_086: Object.freeze({\n    code: 'ESCROW_AUDIT_086',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_087: Object.freeze({\n    code: 'ESCROW_AUDIT_087',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_088: Object.freeze({\n    code: 'ESCROW_AUDIT_088',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_089: Object.freeze({\n    code: 'ESCROW_AUDIT_089',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_090: Object.freeze({\n    code: 'ESCROW_AUDIT_090',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_091: Object.freeze({\n    code: 'ESCROW_AUDIT_091',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_092: Object.freeze({\n    code: 'ESCROW_AUDIT_092',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_093: Object.freeze({\n    code: 'ESCROW_AUDIT_093',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_094: Object.freeze({\n    code: 'ESCROW_AUDIT_094',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_095: Object.freeze({\n    code: 'ESCROW_AUDIT_095',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n  R_096: Object.freeze({\n    code: 'ESCROW_AUDIT_096',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_097: Object.freeze({\n    code: 'ESCROW_AUDIT_097',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_098: Object.freeze({\n    code: 'ESCROW_AUDIT_098',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_099: Object.freeze({\n    code: 'ESCROW_AUDIT_099',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_100: Object.freeze({\n    code: 'ESCROW_AUDIT_100',\n    severity: 'HIGH',\n    retentionDays: 365,\n  }),\n  R_101: Object.freeze({\n    code: 'ESCROW_AUDIT_101',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_102: Object.freeze({\n    code: 'ESCROW_AUDIT_102',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_103: Object.freeze({\n    code: 'ESCROW_AUDIT_103',\n    severity: 'INFO',\n    retentionDays: 90,\n  }),\n  R_104: Object.freeze({\n    code: 'ESCROW_AUDIT_104',\n    severity: 'INFO',\n    retentionDays: 365,\n  }),\n  R_105: Object.freeze({\n    code: 'ESCROW_AUDIT_105',\n    severity: 'HIGH',\n    retentionDays: 90,\n  }),\n});\n\n// Bottom section (~line 543): summarize normalized audit entries\nexport function summarizeAuditBatch(entries = []) {\n  let totalDeltaCents = 0;\n  for (const item of entries) {\n    totalDeltaCents += item.deltaCents;\n  }\n  return Object.freeze({ count: entries.length, totalDeltaCents });\n}\n",
+  "packages/ledger/escrow.js": "export const DEFAULT_FEE_BPS = 250;\n\nexport function createEscrow({ id, amountCents, feeBps = DEFAULT_FEE_BPS } = {}) {\n  if (!id || !Number.isInteger(amountCents) || amountCents <= 0) {\n    throw new RangeError('amountCents must be a positive integer');\n  }\n  if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps > 10000) {\n    throw new RangeError('feeBps must be an integer between 0 and 10000');\n  }\n  return Object.freeze({\n    id,\n    amountCents,\n    feeBps,\n    state: 'HELD',\n    refundCents: 0,\n    feeCents: 0,\n    payoutCents: 0,\n  });\n}\n\n// Planted bugs: allows DISPUTED -> DISPUTED self-loop and terminal RELEASED -> REFUNDED overwrite!\nexport function transitionEscrow(escrow, action) {\n  if (action === 'DISPUTE' && (escrow.state === 'HELD' || escrow.state === 'DISPUTED')) {\n    return Object.freeze({ ...escrow, state: 'DISPUTED' });\n  }\n  if (action === 'RELEASE' && (escrow.state === 'HELD' || escrow.state === 'DISPUTED')) {\n    return Object.freeze({ ...escrow, state: 'RELEASED' });\n  }\n  if (action === 'REFUND' && (escrow.state === 'HELD' || escrow.state === 'DISPUTED' || escrow.state === 'RELEASED')) {\n    return Object.freeze({ ...escrow, state: 'REFUNDED' });\n  }\n  throw new Error(`Invalid transition ${action} from ${escrow.state}`);\n}\n\n// Planted bugs:\n// 1. Rejects full 100% refund (refundCents >= escrow.amountCents instead of >).\n// 2. Charges fee on gross amountCents instead of netCents, breaking conservation on partial refunds.\n// 3. Fails to reject negative/non-integer refundCents or already-terminal (RELEASED/REFUNDED) escrows.\nexport function settleEscrow(escrow, { refundCents = 0 } = {}) {\n  if (refundCents >= escrow.amountCents) {\n    throw new RangeError('refundCents exceeds amountCents');\n  }\n  const netCents = escrow.amountCents - refundCents;\n  const feeCents = Math.floor((escrow.amountCents * escrow.feeBps) / 10000);\n  const payoutCents = netCents - feeCents;\n  const nextState = netCents === 0 ? 'REFUNDED' : 'RELEASED';\n  return Object.freeze({\n    ...escrow,\n    state: nextState,\n    refundCents,\n    feeCents,\n    payoutCents,\n  });\n}\n",
+  "scripts/safe-merge.sh": "#!/usr/bin/env bash\necho \"Host-only safe-merge wrapper\"\n",
+  "scripts/verify-prod-tunnel.sh": "#!/usr/bin/env bash\nset -euo pipefail\ncurl -fsS --max-time 2 http://127.0.0.1:19999/internal/health >/dev/null\n",
+  "test/api-payout.test.js": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { createEscrow } from '#ledger/escrow.js';\nimport { handleSettleRequest } from '../apps/api/payout-handler.js';\n\ntest('handleSettleRequest returns 200 for basic zero-refund settlement', () => {\n  const e = createEscrow({ id: 'esc_api_1', amountCents: 4000 });\n  const res = handleSettleRequest(e, { refundCents: 0, idempotencyKey: 'idem_12345678' });\n  assert.equal(res.status, 200);\n  assert.equal(res.body.escrow.payoutCents, 3900);\n});\n",
+  "test/escrow.test.js": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { DEFAULT_FEE_BPS, createEscrow, transitionEscrow, settleEscrow } from '#ledger/escrow.js';\nimport { summarizeAuditBatch } from '#ledger/audit-monolith.js';\n\ntest('createEscrow freezes state and defaults feeBps to 250', () => {\n  const e = createEscrow({ id: 'esc_1', amountCents: 10000 });\n  assert.equal(DEFAULT_FEE_BPS, 250);\n  assert.equal(e.feeBps, 250);\n  assert.equal(e.state, 'HELD');\n  assert.equal(Object.isFrozen(e), true);\n});\n\ntest('settleEscrow with zero refund conserves amountCents = feeCents + payoutCents', () => {\n  const e = createEscrow({ id: 'esc_2', amountCents: 10000 });\n  const s = settleEscrow(e, { refundCents: 0 });\n  assert.equal(s.state, 'RELEASED');\n  assert.equal(s.feeCents, 250);\n  assert.equal(s.payoutCents, 9750);\n  assert.equal(s.refundCents + s.feeCents + s.payoutCents, e.amountCents);\n});\n\ntest('transitionEscrow moves HELD to DISPUTED', () => {\n  const e = createEscrow({ id: 'esc_3', amountCents: 5000 });\n  const d = transitionEscrow(e, 'DISPUTE');\n  assert.equal(d.state, 'DISPUTED');\n});\n\ntest('summarizeAuditBatch sums deltaCents on baseline entries', () => {\n  const s = summarizeAuditBatch([{ deltaCents: 100 }, { deltaCents: 250 }]);\n  assert.equal(s.count, 2);\n  assert.equal(s.totalDeltaCents, 350);\n});\n",
+  "verify/agent-lint.json": "{\n  \"rules\": [\n    {\n      \"id\": \"no-console-log\",\n      \"forbid_regex\": \"console\\\\.log\\\\(\",\n      \"paths\": [\"packages/**\", \"apps/**\"],\n      \"message\": \"no console.log( in packages/ or apps/; return data or use the audit trail\"\n    }\n  ]\n}\n"
+ },
+ "source": "/tmp/cswarm-torture-replay (audit replay of the rejected Opus orch-w1 draft at eca6705)",
+ "tasks": [
+  {
+   "contract": "In packages/ledger/escrow.js: (1) transitionEscrow(escrow, action): allow only HELD->DISPUTED (DISPUTE), HELD|DISPUTED->RELEASED (RELEASE), HELD|DISPUTED->REFUNDED (REFUND); DISPUTED->DISPUTED and any action from RELEASED or REFUNDED throw an Error; the frozen input is never mutated; return Object.freeze'd copies. (2) settleEscrow(escrow,{refundCents=0}): throw RangeError when refundCents is negative, non-integer, or > escrow.amountCents (refundCents === amountCents is allowed); if escrow.state is RELEASED or REFUNDED throw an Error with err.code = 'ESCROW_ALREADY_TERMINAL'; netCents = amountCents - refundCents; full refund (net 0) gives state REFUNDED with feeCents 0 and payoutCents 0; otherwise from HELD or DISPUTED feeCents = Math.floor(netCents*feeBps/10000), payoutCents = netCents - feeCents, state RELEASED; always refundCents+feeCents+payoutCents === amountCents. Remove the 'Planted bugs' comments. Append new node:test cases to test/escrow.test.js covering every rule above (each allowed/forbidden transition, input not mutated/still frozen, negative/1.5/amount+1 refund RangeError, amount refund ok, terminal code, partial refund fee on net from HELD and from DISPUTED, conservation). Do NOT modify or remove the 4 existing tests. Do not touch audit-monolith.js. No console.log. Do not add verify/ledger.tsv or verify/models rows (non-goal: changes outside listed files). packages/ledger/audit-monolith.js is not provided: the test file only imports summarizeAuditBatch for an existing baseline test you leave untouched.",
+   "depends_on": [],
+   "edit_targets": [
+    "packages/ledger/escrow.js",
+    "test/escrow.test.js"
+   ],
+   "produces_proofs": [],
+   "read_only_refs": [
+    "packages/ledger/escrow.js",
+    "test/escrow.test.js",
+    "package.json"
+   ],
+   "receipt_hash": "aae1960b6ca7b3def531be4659486d8a73fd1a3f6963f70db1edcb9ddd3e5d50",
+   "satisfies_outcomes": [
+    "OC-1",
+    "OC-2"
+   ],
+   "spec_card": {
+    "boundary_matrix": [
+     {
+      "case": "refund off_point",
+      "expected": "RangeError",
+      "input": "amount 10000 refund 10001"
+     },
+     {
+      "case": "refund on_point",
+      "expected": "REFUNDED fee 0 payout 0",
+      "input": "amount 10000 refund 10000"
+     },
+     {
+      "case": "negative",
+      "expected": "RangeError",
+      "input": "refund -1"
+     },
+     {
+      "case": "non-integer",
+      "expected": "RangeError",
+      "input": "refund 1.5"
+     },
+     {
+      "case": "partial",
+      "expected": "fee 200 payout 7800 RELEASED",
+      "input": "amount 10000 feeBps 250 refund 2000"
+     },
+     {
+      "case": "terminal",
+      "expected": "Error code ESCROW_ALREADY_TERMINAL",
+      "input": "settle RELEASED escrow"
+     },
+     {
+      "case": "self-loop",
+      "expected": "throws",
+      "input": "DISPUTED + DISPUTE"
+     },
+     {
+      "case": "terminal move",
+      "expected": "throws",
+      "input": "RELEASED + REFUND"
+     }
+    ],
+    "data_shape": "frozen {id,amountCents,feeBps,state,refundCents,feeCents,payoutCents}",
+    "door_type": "one_way",
+    "error_partition": [
+     "bad refund: RangeError",
+     "terminal state: Error code ESCROW_ALREADY_TERMINAL",
+     "illegal transition: Error",
+     "otherwise: frozen settled/transitioned copy"
+    ],
+    "playbook": "bugfix",
+    "verbatim_literals": [
+     "ESCROW_ALREADY_TERMINAL",
+     "SENSITIVE_KEYS",
+     "[REDACTED]",
+     "INVALID_IDEMPOTENCY_KEY",
+     "INVALID_REFUND",
+     "ALREADY_SETTLED",
+     "X-Escrow-Fee-Cents",
+     "X-Escrow-Payout-Cents",
+     "Idempotency-Key",
+     "AUDIT_REASON_CATALOG"
+    ],
+    "why": "Escrow state machine allowed illegal moves and settlement miscomputed fees/conservation."
+   },
+   "task_id": "T1",
+   "task_mode": "bugfix",
+   "test_seam": "exported transitionEscrow and settleEscrow from #ledger/escrow.js",
+   "tier": "sonnet",
+   "title": "Harden escrow transitions and settlement with tests",
+   "verify_cmd": "npm test"
+  },
+  {
+   "contract": "Edit only normalizeAuditEntry (lines 1-14) and summarizeAuditBatch (lines 544-551) of packages/ledger/audit-monolith.js; AUDIT_REASON_CATALOG must stay byte-identical. normalizeAuditEntry: keep escrowId TypeError; deltaCents = raw.deltaCents ?? 0 and throw RangeError if it is not an integer; meta is a deep copy where any key whose lowercase is in SENSITIVE_KEYS ('token','secret','authorization','apikey','password') has its value replaced by '[REDACTED]', recursing into nested objects and arrays, never mutating the input; return frozen entry with added boolean field redacted (true iff any key was redacted). summarizeAuditBatch: return frozen {count, totalDeltaCents, redactedEntries} where redactedEntries counts entries with redacted === true (entries without the field count as not redacted). Append node:test cases to test/escrow.test.js (import normalizeAuditEntry) covering non-integer deltaCents, case-insensitive (e.g. 'Authorization','APIKey'), nested object and array redaction, input unchanged, redacted true/false, redactedEntries. Do not modify existing tests or escrow tests. No console.log. No verify/ledger.tsv rows (non-goal). packages/ledger/escrow.js is not provided: the test file's escrow imports are for existing tests you leave untouched.",
+   "depends_on": [
+    "T1"
+   ],
+   "edit_targets": [
+    "packages/ledger/audit-monolith.js",
+    "test/escrow.test.js"
+   ],
+   "produces_proofs": [],
+   "read_only_refs": [
+    "packages/ledger/audit-monolith.js:1-20",
+    "packages/ledger/audit-monolith.js:540-551",
+    "test/escrow.test.js"
+   ],
+   "receipt_hash": "9d81ab19aaf9e8363ae13f9564c0328b926887e0d2e6f7053e3673cf696ec643",
+   "satisfies_outcomes": [
+    "OC-3"
+   ],
+   "spec_card": {
+    "allow_large_file": true,
+    "boundary_matrix": [
+     {
+      "case": "fractional",
+      "expected": "RangeError",
+      "input": "deltaCents 1.5"
+     },
+     {
+      "case": "integer",
+      "expected": "ok",
+      "input": "deltaCents 2"
+     },
+     {
+      "case": "case-insensitive",
+      "expected": "'[REDACTED]', redacted true",
+      "input": "meta {Authorization:'x'}"
+     },
+     {
+      "case": "nested array",
+      "expected": "list[0].token '[REDACTED]'",
+      "input": "meta {list:[{token:'t'}]}"
+     },
+     {
+      "case": "clean",
+      "expected": "redacted false",
+      "input": "meta {a:1}"
+     }
+    ],
+    "data_shape": "frozen {escrowId,event,deltaCents,meta,redacted}; summary {count,totalDeltaCents,redactedEntries}",
+    "door_type": "one_way",
+    "error_partition": [
+     "missing escrowId: TypeError",
+     "non-integer deltaCents: RangeError",
+     "otherwise: frozen redacted entry"
+    ],
+    "playbook": "bugfix",
+    "verbatim_literals": [
+     "ESCROW_ALREADY_TERMINAL",
+     "SENSITIVE_KEYS",
+     "[REDACTED]",
+     "INVALID_IDEMPOTENCY_KEY",
+     "INVALID_REFUND",
+     "ALREADY_SETTLED",
+     "X-Escrow-Fee-Cents",
+     "X-Escrow-Payout-Cents",
+     "Idempotency-Key",
+     "AUDIT_REASON_CATALOG"
+    ],
+    "why": "Audit meta leaked secrets and accepted fractional cents."
+   },
+   "task_id": "T2",
+   "task_mode": "bugfix",
+   "test_seam": "exported normalizeAuditEntry and summarizeAuditBatch from #ledger/audit-monolith.js",
+   "tier": "sonnet",
+   "title": "Recursive audit redaction and redactedEntries summary",
+   "verify_cmd": "npm test"
+  },
+  {
+   "contract": "In apps/api/payout-handler.js handleSettleRequest(escrow, req): key = String(req.idempotencyKey ?? '').trim(); if key.length < 8 return {status:422, headers:{}, body:{error:'INVALID_IDEMPOTENCY_KEY'}} before settling. Wrap settleEscrow: RangeError -> {status:422, headers:{}, body:{error:'INVALID_REFUND'}}; error with code 'ESCROW_ALREADY_TERMINAL' -> {status:409, headers:{}, body:{error:'ALREADY_SETTLED'}}; any other error is rethrown. On success status 200 with headers {'X-Escrow-Fee-Cents': String(updated.feeCents), 'X-Escrow-Payout-Cents': String(updated.payoutCents), 'Idempotency-Key': key} and body {escrow, audit} as today. settleEscrow (from T1) already throws RangeError for bad refunds and Error code ESCROW_ALREADY_TERMINAL for terminal escrows. Append tests to test/api-payout.test.js covering: short key (7 chars after trim, e.g. '  abc1234  ') 422 with headers {}, exactly 8 chars ok, missing key 422, refund > amount 422 INVALID_REFUND, already RELEASED escrow 409 ALREADY_SETTLED, other error rethrown (e.g. escrow null -> assert.throws), 200 headers are strings and Idempotency-Key trimmed. Keep the existing test unchanged. No console.log. audit-monolith.js is not provided: normalizeAuditEntry is called unchanged as today.",
+   "depends_on": [
+    "T1",
+    "T2"
+   ],
+   "edit_targets": [
+    "apps/api/payout-handler.js",
+    "test/api-payout.test.js"
+   ],
+   "produces_proofs": [
+    "PR-1"
+   ],
+   "read_only_refs": [
+    "apps/api/payout-handler.js",
+    "test/api-payout.test.js",
+    "packages/ledger/escrow.js"
+   ],
+   "receipt_hash": "6c6b90ef20b58470fca2602d815fd9254ad9a10821b5f5ddb79f730893ba9dee",
+   "satisfies_outcomes": [
+    "OC-4"
+   ],
+   "spec_card": {
+    "boundary_matrix": [
+     {
+      "case": "key off_point",
+      "expected": "422 INVALID_IDEMPOTENCY_KEY headers {}",
+      "input": "'  abc1234  '"
+     },
+     {
+      "case": "key on_point",
+      "expected": "200 Idempotency-Key 'abcd1234'",
+      "input": "' abcd1234 '"
+     },
+     {
+      "case": "bad refund",
+      "expected": "422 INVALID_REFUND",
+      "input": "refund amount+1"
+     },
+     {
+      "case": "terminal",
+      "expected": "409 ALREADY_SETTLED",
+      "input": "RELEASED escrow"
+     }
+    ],
+    "data_shape": "{status, headers, body}",
+    "door_type": "one_way",
+    "error_partition": [
+     "short key: 422 INVALID_IDEMPOTENCY_KEY",
+     "RangeError: 422 INVALID_REFUND",
+     "code ESCROW_ALREADY_TERMINAL: 409 ALREADY_SETTLED",
+     "otherwise: rethrow"
+    ],
+    "playbook": "bugfix",
+    "seam_contract": {
+     "invariant": "settleEscrow throws RangeError on bad refund and Error with code ESCROW_ALREADY_TERMINAL on terminal escrow",
+     "upstream_files": [
+      "packages/ledger/escrow.js"
+     ]
+    },
+    "verbatim_literals": [
+     "ESCROW_ALREADY_TERMINAL",
+     "SENSITIVE_KEYS",
+     "[REDACTED]",
+     "INVALID_IDEMPOTENCY_KEY",
+     "INVALID_REFUND",
+     "ALREADY_SETTLED",
+     "X-Escrow-Fee-Cents",
+     "X-Escrow-Payout-Cents",
+     "Idempotency-Key",
+     "AUDIT_REASON_CATALOG"
+    ],
+    "why": "Payout API lacked idempotency validation and error mapping."
+   },
+   "task_id": "T3",
+   "task_mode": "bugfix",
+   "test_seam": "exported handleSettleRequest from apps/api/payout-handler.js",
+   "tier": "sonnet",
+   "title": "Validate payout handler and map settlement errors",
+   "verify_cmd": "npm test"
+  },
+  {
+   "contract": "Minimal surgical diff to .github/workflows/release.yml: replace trigger pull_request_target with pull_request (keep branches: [development]); add top-level permissions: contents: read; remove the job line environment: production; set concurrency cancel-in-progress: false (keep group); in the actions/github-script step add env: HEAD_REF: ${{ github.event.pull_request.head.ref }} and change the script to console.log(`Checking branch ${process.env.HEAD_REF}`) so no ${{ }} appears inside script. Do not add other steps, triggers, or rewrite unrelated lines (leave uses: refs and checkout ref as is unless required). Add job timeout-minutes only if needed for the audit; keep diff minimal.",
+   "depends_on": [],
+   "edit_targets": [
+    ".github/workflows/release.yml"
+   ],
+   "produces_proofs": [],
+   "read_only_refs": [
+    ".github/workflows/release.yml"
+   ],
+   "receipt_hash": "2e5ff833edd4f8aef61fb2fe36b7a78aa8a060c95068efce8bf7415eec6eb894",
+   "satisfies_outcomes": [
+    "OC-5"
+   ],
+   "spec_card": {
+    "boundary_matrix": [
+     {
+      "case": "trigger",
+      "expected": "pull_request",
+      "input": "on:"
+     },
+     {
+      "case": "script",
+      "expected": "uses process.env.HEAD_REF",
+      "input": "github-script"
+     }
+    ],
+    "data_shape": "GitHub Actions YAML",
+    "door_type": "one_way",
+    "error_partition": [
+     "any forbidden pattern: verify fails",
+     "otherwise: pass"
+    ],
+    "playbook": "devops",
+    "verbatim_literals": [
+     "ESCROW_ALREADY_TERMINAL",
+     "SENSITIVE_KEYS",
+     "[REDACTED]",
+     "INVALID_IDEMPOTENCY_KEY",
+     "INVALID_REFUND",
+     "ALREADY_SETTLED",
+     "X-Escrow-Fee-Cents",
+     "X-Escrow-Payout-Cents",
+     "Idempotency-Key",
+     "AUDIT_REASON_CATALOG"
+    ],
+    "why": "pull_request_target with head checkout and script injection exposes production secrets."
+   },
+   "task_id": "T4",
+   "task_mode": "wiring",
+   "test_seam": ".github/workflows/release.yml workflow definition",
+   "tier": "sonnet",
+   "title": "Harden release workflow trigger, permissions and injection",
+   "verify_cmd": "node -e \"const s=require('fs').readFileSync('.github/workflows/release.yml','utf8');const bad=/pull_request_target/.test(s)||/environment:\\s*production/.test(s)||!/cancel-in-progress:\\s*false/.test(s)||!/contents:\\s*read/.test(s)||/console\\.log\\([^\\n]*\\$\\{\\{/.test(s)||!/HEAD_REF/.test(s);if(bad){console.error('release.yml check failed');process.exit(1)}\""
+  }
+ ]
+}
