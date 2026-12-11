@@ -711,10 +711,15 @@ describe('2 · SpecCard', () => {
 
     const oneTask = (door: SpecCard['door_type']) => async (req: AgentTransportRequest) => planVia(req, [{ ...cand('T1', { produces_proofs: ['PR-1'] }), spec_card: { ...CARD, door_type: door } } as never])
 
-    it('a one_way task that passes only on a waived gate fails ONE_WAY_DOOR_WAIVER_REFUSED', { timeout: SLOW }, async () => {
-      const run = await runMission(repoWith(), missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: oneTask('one_way') }))
+    // v0.1.16 P0-3 r3: the micro_mutation waiver is no longer counted; the file's own proof decides.
+    it('a one_way task whose changed JS line no test exercises (micro_mutation waived) fails ONE_WAY_DOOR_UNPROVEN', { timeout: SLOW }, async () => {
+      const worker = (req: AgentTransportRequest) => {
+        writeText(join(req.cwd, 'src/t1.ts'), 'export const ok = (n: number) => n > 1\n')
+        return doneWorker(req)
+      }
+      const run = await runMission(repoWith(), missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: oneTask('one_way'), worker }))
       expect(run.result.status).toBe('FAILED')
-      expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_WAIVER_REFUSED: T1: a one-way door task cannot pass on waived gates: micro_mutation \(non_test_verify_cmd\)/)
+      expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: src\/t1\.ts \(\.ts, 1 mutable changed-line site\(s\), 0 own mutants tested\)/)
       expect(run.board.tasks.T1?.status).toBe('FAILED')
     })
 
@@ -828,6 +833,29 @@ describe('3 · plan-check', () => {
       expect(codesOf(custom)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
     })
 
+    it('P0-3 r3b: PLAN_CHECK_ONE_WAY_NEEDS_CHECK: a one_way task with non-JS targets needs a test target or a PR-* it owns alone', () => {
+      const one = cardOf({ door_type: 'one_way' })
+      const bad = checkTask('t1', { edit_targets: ['package.json', 'deploy/app.yml:1-9'], spec_card: one })
+      const issues = planCheck({ tasks: [bad], missionLiterals: [] })
+      expect(issues).toEqual([{ code: 'PLAN_CHECK_ONE_WAY_NEEDS_CHECK', task_id: 't1', message: 't1: one_way edits non-JS package.json, deploy/app.yml with no check: add a test file that reads package.json, deploy/app.yml to edit_targets, or a PR-* this task owns' }])
+      expect(codesOf(planCheckTask(bad))).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
+      const mixed = checkTask('t1', { edit_targets: ['src/fee.js', 'db/drop.sql', 'docs/notes.md'], spec_card: one })
+      expect(planCheck({ tasks: [mixed], missionLiterals: [] })[0]?.message).toContain('edits non-JS db/drop.sql with no check')
+      // Accepted: a test path among the targets, or a PR-* no other task lists.
+      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['package.json', 'test/pkg.test.js'], spec_card: one })], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['package.json'], produces_proofs: ['PR-1'], spec_card: one })], missionLiterals: [] })).toEqual([])
+      // A PR-* another task also lists is shared (the wave gate runs it), never this task's check.
+      const shared = [checkTask('t1', { edit_targets: ['package.json'], produces_proofs: ['PR-1'], spec_card: one }), checkTask('t2', { produces_proofs: ['PR-1'], spec_card: cardOf() })]
+      expect(codesOf(planCheck({ tasks: shared, missionLiterals: [] }))).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
+      expect(codesOf(planCheckTask(shared[0] as PlanCheckTask, { tasks: shared }))).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
+      expect(planCheckTask(shared[0] as PlanCheckTask)).toEqual([])
+      // Unaffected: JS-only and neutral-only one_way tasks, a non-JS two_way task, a task with no card.
+      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['src/fee.js', 'src/fee.mjs', 'src/b.ts'], spec_card: one })], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['docs/x.md', 'verify/ledger.tsv'], spec_card: one })], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['assets/logo.svg'], spec_card: cardOf() })], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['package.json'] }), checkTask('t2', { spec_card: cardOf() })], missionLiterals: [] })).toEqual([])
+    })
+
     it('a legacy plan with no spec_cards yields zero issues', () => {
       const legacy = [checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], contract: 'Send X-Fee-Cents' }), checkTask('t2', { depends_on: ['t1'], read_only_refs: ['src/ledger/escrow.js'] })]
       expect(planCheck({ tasks: legacy, missionLiterals: ['X-Escrow-Fee-Cents', 'ESCROW_HOLD_EXPIRED'] })).toEqual([])
@@ -850,6 +878,16 @@ describe('3 · plan-check', () => {
 
       const fixed = await planWaves(await feePlanInputs(repo, [candidate('T1', TWO, 'Send the X-Escrow-Fee-Cents header on payouts')]))
       expect(fixed.total_waves).toBe(1)
+    })
+
+    it('P0-3 r3b: refuses a one_way package.json task with no test target or owned PR-*; the plan with a test target passes', async () => {
+      const repo = srcRepo()
+      const door = (targets: string[]) => ({ ...candidate('T2', ONE), edit_targets: targets })
+      const issues = await planIssues(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json'])]))
+      expect(issues.map(issue => [issue.code, issue.task_id])).toEqual([['PLAN_CHECK_ONE_WAY_NEEDS_CHECK', 'T2']])
+      expect(issues[0]?.message).toMatch(/^T2: one_way edits non-JS package\.json with no check: add a test file that reads package\.json to edit_targets, or a PR-\* this task owns; /)
+      const fixed = await planWaves(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json', 'test/pkg.test.js'])]))
+      expect(fixed.total_waves).toBeGreaterThanOrEqual(1)
     })
 
     it('a legacy plan with no spec_card skips the check, though the literal is in no task', async () => {

@@ -250,6 +250,7 @@ Seven upgrades make the plan carry the spec down to the worker, and make the che
   - The receipt gains `assumptions` and `friction_signals`, at most 6 lines each. The reviewer sees the assumptions.
   - A `two_way` card runs the worker at medium effort. A `one_way` card, a gatefix pass or a task with no card runs at high effort.
   - A `one_way` task is marked `[ONE-WAY DOOR]` in the Plan Preview and the wake-up.
+  - A `one_way` task merges only when each changed file is proven from its own type. A JS file needs a passing block/seam model row, its own changed-line mutants all detected, or (with no mutable changed line) a revert to base that fails verify_cmd or a task-owned PR-*. Other files need one shared revert mutant that is detected. Tests, docs, deletions and comment-only edits need nothing. Known limit: a `refactor` task with no mutable changed line whose revert survives passes as `behaviour-preserving refactor (unproven)`.
 - **Plan check.** `plan_waves`, a replan and the `SpawnGate` refuse a carded plan that breaks any of five rules:
   - `PLAN_CHECK_DROPPED_LITERAL` names a paraphrase, such as `'X-Fee-Cents'` for `'X-Escrow-Fee-Cents'`;
   - `PLAN_CHECK_MISSING_BOUNDARIES` fires on threshold logic with no `on_point`/`off_point` rows;

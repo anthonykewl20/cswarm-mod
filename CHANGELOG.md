@@ -66,6 +66,18 @@ The plan now carries the spec down to the worker, and the cheapest check catches
   - Receipts gain up to 6 `assumptions` and 6 `friction_signals`. The reviewer gets the assumptions.
   - `two_way` cards run the worker at medium effort; `one_way`, gatefix and uncarded tasks run at high effort.
   - One-way tasks read `[ONE-WAY DOOR]` in the Plan Preview and the wake-up.
+- **One-way door proof, per changed file.** Before a `one_way` task merges, each changed file is proven from its own type; there is no deny-list.
+  - Tests, docs, `verify/**`, `.swarm/**`, whole-file deletions and comment-only JS edits need no proof. A JS edit is comment-only only when its changed lines have 0 mutation sites; a lone `/` (division or a regex literal) keeps the rest of its line as code.
+  - A JS file (`.js .mjs .cjs .ts .mts .cts .jsx .tsx`) is proven by a passing block/seam model row that pins it, or by its own changed-line mutants (at least 1 tested, all killed or timed out; at least 1 real kill across the task), or, when none of its mutants was sampled (no mutable changed line, or, only when the mutation gate ran and stopped on the 12-mutant cap or the time budget with at least 1 real kill task-wide, a mutable one), by its revert mutant: restored to base, verify_cmd or a task-owned PR-* must fail. A timed-out check never counts as detecting a revert mutant.
+  - All other files are proven together by one revert mutant (restored to base, new files removed). They also need 0 strict-audit findings on touched `.github` files and a clean agent-lint.
+  - A task-owned PR-* must exit 0. It runs fenced: a write to an edit target or tracked file is restored and refused as a plan fault; untracked output is removed and noted.
+  - `ONE_WAY_DOOR_UNPROVEN` and `ONE_WAY_DOOR_WAIVER_REFUSED` (a `cswarm-waive:` line, flagged when it predates the task) get one gatefix pass. Plan faults get none.
+  - A JS file with mutable changed lines never rests on its revert mutant when the mutation gate did not run (a waived gate, a `grep` verify_cmd, 0 mutants tested): it stays `ONE_WAY_DOOR_UNPROVEN`. Its revert must also be detected by the test-runner verify_cmd, not by a PR-* alone.
+  - **Known limit:** a file past the 12-mutant cap or the time budget rests on its revert mutant, so a verify_cmd that is a test runner but also byte-compares that file (or never calls it yet asserts its bytes changed) vouches for it; the mutant standard holds only for sampled files.
+  - **Known limit:** in `.jsx` / `.tsx` files only whole-line comments are neutral; a trailing comment on a code line makes the file non-neutral (fail closed).
+  - **Known limit:** in `refactor` mode, a JS file with no mutable changed line whose revert mutant survives is accepted and labelled `behaviour-preserving refactor (unproven)` in the decisions log.
+  - **Known limit:** a task-owned PR-* of type `manual_check` is never run, so a one-way task whose only owned check is one passes plan time and fails honestly with `ONE_WAY_DOOR_UNPROVEN` after one gatefix pass.
+  - **Known limit:** the non-JS files of one task are proven together by one revert mutant, so a check that reads one of them vouches for its non-JS siblings.
 - **Plan check.** `plan_waves`, the seam replan and the `SpawnGate` (as `PLAN_CHECK_FAILED`) refuse a carded plan with any of five codes: `PLAN_CHECK_DROPPED_LITERAL` (it names the near-miss paraphrase), `PLAN_CHECK_MISSING_BOUNDARIES`, `PLAN_CHECK_INCOMPLETE_ERROR_PARTITION`, `PLAN_CHECK_MISSING_SEAM` and `PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR`. Plans with no card pass unchanged.
 - **In-loop agent lint.** `run_verify` fails on any of these findings, under 50 ms and with no shell:
   - `LINT_MISSING_SPEC_LITERAL`;

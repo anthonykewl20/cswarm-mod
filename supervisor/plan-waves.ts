@@ -715,6 +715,7 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
     edit_targets: task.payload.edit_targets,
     read_only_refs: task.payload.read_only_refs,
     depends_on: task.depends_on,
+    produces_proofs: task.produces_proofs,
     ...(task.raw.spec_card === undefined ? {} : { spec_card: task.raw.spec_card as SpecCard }),
   }))
   if (!checked.some(task => task.spec_card !== undefined)) return []

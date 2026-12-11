@@ -237,7 +237,12 @@ describe('P0-1a · MISSING_SEAM follows the import graph, never shared test file
   it('P0-1a: the torture replay (T2 shares only test/escrow.test.js with T1) plans with no MISSING_SEAM', { timeout: 60_000 }, async () => {
     const result = await planReplay(repoOf(TORTURE.files), TORTURE.tasks, TORTURE.board)
     expect(seamIssues(issuesOf(result))).toEqual([])
-    expect(result).toBe('PLANNED')
+    // INTEG-2: P0-3's plan rule holds the draft's T4 (a one_way release.yml with no check), only that.
+    expect(issuesOf(result).map(issue => `${issue.task_id}:${issue.code}`)).toEqual(['T4:PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
+    const checked = clone(TORTURE.tasks)
+    const t4 = checked.find(task => task.task_id === 'T4') as { edit_targets: string[] }
+    t4.edit_targets = [...t4.edit_targets, 'test/release.test.js']
+    expect(await planReplay(repoOf(TORTURE.files), checked, TORTURE.board)).toBe('PLANNED')
   })
 
   it('P0-1a: the torture variant whose T3 drops seam_contract and escrow.js is caught through the #ledger import edge', { timeout: 60_000 }, async () => {
@@ -1100,9 +1105,14 @@ describe('W1-A r2 · evidence replay: the two rejected Opus orch-w1 drafts', () 
   }
 
   it('both drafts pass plan-check (no false one_way or seam refusal); the real doors are still enforced', () => {
+    // INTEG-2: no false one_way or seam refusal; the torture draft's T4 (one_way release.yml, no test,
+    // no owned PR-*) is held only by P0-3's PLAN_CHECK_ONE_WAY_NEEDS_CHECK, and a test target clears it.
     for (const name of ['torture', 'seam-live']) {
       const { root, tasks } = replay(name)
-      expect(planCheck({ tasks, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }), name).toEqual([])
+      const found = planCheck({ tasks, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }).map(issue => `${issue.task_id}:${issue.code}`)
+      expect(found, name).toEqual(name === 'torture' ? ['T4:PLAN_CHECK_ONE_WAY_NEEDS_CHECK'] : [])
+      const checked = tasks.map(task => (task.task_id === 'T4' ? { ...task, edit_targets: [...task.edit_targets, 'test/release.test.js'] } : task))
+      expect(planCheck({ tasks: checked, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }), name).toEqual([])
     }
     const { root, tasks } = replay('torture')
     const signals = repoOneWaySignals(root)

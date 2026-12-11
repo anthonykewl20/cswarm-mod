@@ -6,6 +6,8 @@ import { normalizeRepoPath } from '../shared/canonical'
 import { boundarySideOf } from '../shared/schemas'
 import type { TaskPacket } from '../shared/schemas'
 import { literalCandidatesOf, nearMissOf } from './agent-lint'
+import { isTestFilePath } from './anti-slack'
+import { classifyOneWayPath } from './one-way-proof'
 import { ARTIFACT_PATH, CODE_FILE, TEST_PATH, extractLiterals } from './plan-prep'
 
 export const PLAN_CHECK_DROPPED_LITERAL = 'PLAN_CHECK_DROPPED_LITERAL'
@@ -13,6 +15,7 @@ export const PLAN_CHECK_MISSING_BOUNDARIES = 'PLAN_CHECK_MISSING_BOUNDARIES'
 export const PLAN_CHECK_INCOMPLETE_ERROR_PARTITION = 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION'
 export const PLAN_CHECK_MISSING_SEAM = 'PLAN_CHECK_MISSING_SEAM'
 export const PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR = 'PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'
+export const PLAN_CHECK_ONE_WAY_NEEDS_CHECK = 'PLAN_CHECK_ONE_WAY_NEEDS_CHECK'
 
 export type PlanCheckCode =
   | typeof PLAN_CHECK_DROPPED_LITERAL
@@ -20,8 +23,9 @@ export type PlanCheckCode =
   | typeof PLAN_CHECK_INCOMPLETE_ERROR_PARTITION
   | typeof PLAN_CHECK_MISSING_SEAM
   | typeof PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR
+  | typeof PLAN_CHECK_ONE_WAY_NEEDS_CHECK
 
-export type PlanCheckTask = Pick<TaskPacket, 'task_id' | 'contract' | 'edit_targets' | 'read_only_refs' | 'depends_on' | 'spec_card'>
+export type PlanCheckTask = Pick<TaskPacket, 'task_id' | 'contract' | 'edit_targets' | 'read_only_refs' | 'depends_on' | 'spec_card'> & { produces_proofs?: readonly string[] }
 export type PlanIssue = { code: PlanCheckCode; message: string; task_id?: string }
 export type PlanCheckContext = {
   /** The whole plan, so depends_on can be resolved; absent means no seam check. */
@@ -216,6 +220,19 @@ function cardIssues(task: PlanCheckTask, ctx: PlanCheckContext): PlanIssue[] {
         out.push({ code: PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, task_id: id, message: `${id}: edits ${target} (${signals.join('+')}) but its spec_card says two_way; mark it one_way` })
         break
       }
+    }
+  }
+
+  // v0.1.16 P0-3 r3b: a gatefix can only strengthen a test among the targets, so a one-way door
+  // with NON-JS targets gets its check here: a test path in edit_targets or a PR-* no other task lists.
+  if (card.door_type === 'one_way') {
+    const targets = list(task.edit_targets).map(filePathOf)
+    const nonJs = targets.filter(path => classifyOneWayPath(path) === 'non-js')
+    const others = (ctx.tasks ?? []).filter(item => item.task_id !== id).flatMap(item => list(item.produces_proofs))
+    const owned = list(task.produces_proofs).some(proof => /^PR-/.test(proof) && !others.includes(proof))
+    if (nonJs.length > 0 && !targets.some(isTestFilePath) && !owned) {
+      const files = `${nonJs.slice(0, 3).join(', ')}${nonJs.length > 3 ? ` (+${nonJs.length - 3})` : ''}`
+      out.push({ code: PLAN_CHECK_ONE_WAY_NEEDS_CHECK, task_id: id, message: `${id}: one_way edits non-JS ${files} with no check: add a test file that reads ${files} to edit_targets, or a PR-* this task owns` })
     }
   }
   return out
