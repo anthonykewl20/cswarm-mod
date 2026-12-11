@@ -155,7 +155,7 @@ import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
 import type { AuditReport } from './workflow-audit'
-import { TelemetryRecorder, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf, taskQualityOf } from './telemetry'
+import { TelemetryRecorder, appendMissionOutcome, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf, outcomesPath, readTelemetryOutcomes, summarizeFpy, taskQualityOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
 import { buildLedgerEntry, cleanTitle } from './transport'
 import {
@@ -414,6 +414,8 @@ export class SwarmEngine {
   private stagingOwned = false
   /** v0.1.16 Michelin: PLAN_CHECK_* codes a rejected plan_waves call named, by task id (FPY telemetry). */
   private readonly planCheckCodes = new Map<string, Set<string>>()
+  /** v0.1.16: plan_waves calls refused (plan-check or otherwise) this run, for the mission row. */
+  private planRefusals = 0
   /** v0.1.16 Michelin: what the engine saw per task for its FPY row (telemetry only, never a gate). */
   private readonly qualityFacts = new Map<string, QualityFacts>()
   /** v0.1.16 Michelin: fix task id -> the owner task ids whose files it fixes. */
@@ -519,15 +521,52 @@ export class SwarmEngine {
     try {
       await body()
       const board = readBoard(this.repoRoot)
+      await this.recordMissionOutcome(board.status, board.status === 'DONE' ? null : failureCodeOf(board.escalation?.reason ?? board.status))
       return { status: board.status, board }
     } catch (error) {
       const stop = this.controller.signal.aborted ? new Stop('ABORTED', 'ABORTED: the run was stopped') : error instanceof Stop ? error : new Stop('BLOCKED', `INTERNAL_ERROR: ${messageOf(error)}`)
-      return this.finishStopped(stop)
+      try {
+        return await this.finishStopped(stop)
+      } finally {
+        await this.recordMissionOutcome(stop.kind === 'ABORTED' ? 'ABORTED' : stop.kind === 'FAILED' ? 'FAILED' : stop.kind === 'NEEDS_USER' ? 'NEEDS_USER' : 'BLOCKED', failureCodeOf(stop.reason))
+      }
     } finally {
       for (const dispose of this.disposers) dispose()
       this.disposers = []
       this.releaseStaging()
     }
+  }
+
+  /**
+   * v0.1.16: exactly one mission-level terminal row per supervise() run (DONE, FAILED, BLOCKED,
+   * NEEDS_USER, ABORTED, incl. PLAN_NOT_WRITTEN): a mission stopped before dispatch writes no attempt
+   * row, so without this the FPY ratchet never sees it. Telemetry only: a failed write changes nothing.
+   */
+  private async recordMissionOutcome(status: string, failureCode: string | null): Promise<void> {
+    if (this.missionId === '' || !['DONE', 'FAILED', 'BLOCKED', 'NEEDS_USER', 'ABORTED'].includes(status)) return
+    await this.telemetrySafe(async () => {
+      let orchTokens = 0
+      try {
+        for (const entry of readBoard(this.repoRoot).agent_ledger) {
+          if (entry.role === 'orchestrator') orchTokens += entry.fresh_input_tokens + entry.cache_read_input_tokens + entry.cache_creation_input_tokens + entry.output_tokens
+        }
+      } catch {
+        // No readable board: the orchestrator share stays 0.
+      }
+      const mine = readTelemetryOutcomes(outcomesPath(this.repoRoot)).rows.filter(row => row.mission_id === this.missionId)
+      const fpy = summarizeFpy(mine)
+      await appendMissionOutcome(this.repoRoot, {
+        record_kind: 'mission',
+        mission_id: this.missionId,
+        recorded_at: this.now().toISOString(),
+        terminal_status: status as 'DONE',
+        failure_code: status === 'DONE' ? null : failureCode,
+        plan_check_rejections: this.planRefusals,
+        orch_tokens: orchTokens,
+        first_pass_yield: fpy.attempts === 0 ? null : fpy.fpy,
+        rework_tokens: Math.round(fpy.rework_tokens),
+      })
+    })
   }
 
   /**
@@ -1099,6 +1138,7 @@ export class SwarmEngine {
             try {
               out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
             } catch (error) {
+              this.planRefusals++
               this.notePlanCheckIssues(error)
               throw error
             }

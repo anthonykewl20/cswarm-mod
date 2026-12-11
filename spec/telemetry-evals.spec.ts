@@ -272,12 +272,15 @@ describe('zero-token telemetry recorder', () => {
     const file = join(repo.root, '.swarm', 'telemetry', 'outcomes.jsonl')
     expect(mode(join(repo.root, '.swarm', 'telemetry'))).toBe(0o700)
     expect(mode(file)).toBe(0o600)
-    const lines = readFileSync(file, 'utf8').trim().split('\n')
+    const allLines = readFileSync(file, 'utf8').trim().split('\n')
+    // v0.1.16 P1-9: one mission-level terminal row rides along with the attempt rows.
+    expect(allLines.filter(line => (JSON.parse(line) as { record_kind?: string }).record_kind === 'mission')).toHaveLength(1)
+    const lines = allLines.filter(line => (JSON.parse(line) as { record_kind?: string }).record_kind !== 'mission')
     // Each attempt is flushed when its worker ends and again, final, when its wave merges.
     expect(lines).toHaveLength(4)
     for (const line of lines) expect(validateTelemetryOutcome(JSON.parse(line)).ok).toBe(true)
     const read = readTelemetryOutcomes(file)
-    expect(read).toMatchObject({ raw_lines: 4, malformed_lines: 0, duplicates_dropped: 2 })
+    expect(read).toMatchObject({ raw_lines: 5, malformed_lines: 0, duplicates_dropped: 2 })
     const [worker, fix] = read.rows
     expect(worker).toMatchObject({
       record_id: telemetryRecordId(MISSION_ID, 1, 'T1', 0),

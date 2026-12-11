@@ -32,6 +32,7 @@ function telemetryRows(root: string): Record<string, unknown>[] {
   for (const line of readFileSync(path, 'utf8').split('\n')) {
     if (line.trim() === '') continue
     const row = JSON.parse(line) as Record<string, unknown>
+    if (row.record_kind === 'mission') continue // v0.1.16 P1-9: mission-level terminal rows are not attempts
     latest.set(String(row.record_id), row)
   }
   return [...latest.values()]

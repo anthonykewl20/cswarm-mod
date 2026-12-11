@@ -10,7 +10,8 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
-import { TELEMETRY_MAX_FILE_EXTENSIONS, stripLineRange, telemetryArtifactDir, telemetryRecordId, validateTelemetryOutcome } from '../shared/schemas'
+import { TELEMETRY_MAX_FILE_EXTENSIONS, stripLineRange, telemetryArtifactDir, telemetryRecordId, isMissionOutcomeLine, validateMissionOutcome, validateTelemetryOutcome } from '../shared/schemas'
+import type { MissionOutcome } from '../shared/schemas'
 import type { ReviewPacket, TelemetryEstimateMode, TelemetryFailureCategory, TelemetryFaultAttribution, TelemetryNeedContextCategory, TelemetryOutcome, TelemetryReviewVerdict, TelemetryTaskStatus } from '../shared/schemas'
 import { CswarmError, PLUGIN_ROOT, ensureSwarmRoot, errnoOf, messageOf, writeFileAtomic } from './support'
 
@@ -111,6 +112,25 @@ export async function withAppendLock<T>(lockPath: string, fn: () => T, timeoutMs
       // Already gone.
     }
   }
+}
+
+/** v0.1.16: appends one mission-level terminal row (validated, same lock as the attempt rows). */
+export async function appendMissionOutcome(repoRoot: string, row: MissionOutcome): Promise<void> {
+  const check = validateMissionOutcome(row)
+  if (!check.ok) throw new CswarmError('INVALID_TELEMETRY', `refusing to write an invalid mission row ${row.mission_id}`, check.errors)
+  ensureTelemetryDir(repoRoot)
+  const path = outcomesPath(repoRoot)
+  const data = `${canonicalJson(row)}\n`
+  await withAppendLock(`${path}.lock`, () => {
+    const fd = openSync(path, 'a', 0o600)
+    try {
+      writeSync(fd, data)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600)
+  })
 }
 
 /**
@@ -528,6 +548,8 @@ export { telemetryRecordId }
 export type TelemetryReadResult = {
   /** Unique attempts, the last row of each record_id, in first-seen order. */
   rows: TelemetryOutcome[]
+  /** v0.1.16: mission-level terminal rows (`record_kind: 'mission'`), file order; never counted as malformed. */
+  missions: MissionOutcome[]
   /** Non-empty lines read. */
   raw_lines: number
   malformed_lines: number
@@ -547,11 +569,12 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
   try {
     text = readFileSync(path, 'utf8')
   } catch (error) {
-    if (errnoOf(error) === 'ENOENT') return { rows: [], raw_lines: 0, malformed_lines: 0, duplicates_dropped: 0, warnings: [], missing: true }
+    if (errnoOf(error) === 'ENOENT') return { rows: [], missions: [], raw_lines: 0, malformed_lines: 0, duplicates_dropped: 0, warnings: [], missing: true }
     throw new CswarmError('IO_ERROR', `cannot read ${path}: ${messageOf(error)}`)
   }
   const byId = new Map<string, TelemetryOutcome>()
   const warnings: string[] = []
+  const missions: MissionOutcome[] = []
   let raw = 0
   let malformed = 0
   let valid = 0
@@ -566,6 +589,15 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
       warnings.push(`line ${index + 1}: invalid JSON (${messageOf(error)})`)
       return
     }
+    if (isMissionOutcomeLine(parsed)) {
+      const mission = validateMissionOutcome(parsed)
+      if (mission.ok) missions.push(mission.value)
+      else {
+        malformed++
+        warnings.push(`line ${index + 1}: mission row fails validation: ${mission.errors.slice(0, 3).join('; ')}`)
+      }
+      return
+    }
     const check = validateTelemetryOutcome(parsed)
     if (!check.ok) {
       malformed++
@@ -576,5 +608,5 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
     // Map.set keeps the first position and the last content of a re-flushed attempt.
     byId.set(check.value.record_id, check.value)
   })
-  return { rows: [...byId.values()], raw_lines: raw, malformed_lines: malformed, duplicates_dropped: valid - byId.size, warnings, missing: false }
+  return { rows: [...byId.values()], missions, raw_lines: raw, malformed_lines: malformed, duplicates_dropped: valid - byId.size, warnings, missing: false }
 }

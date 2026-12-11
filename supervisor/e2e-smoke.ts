@@ -824,6 +824,11 @@ async function expectRejected(promise: Promise<unknown>, code: string, what: str
   return ''
 }
 
+/** v0.1.16: per-attempt rows only; mission-level terminal rows (`record_kind: 'mission'`) are skipped. */
+function readAttemptRows(path: string): TelemetryOutcome[] {
+  return (readJsonl(path) as { record_kind?: unknown }[]).filter(row => row.record_kind !== 'mission') as unknown as TelemetryOutcome[]
+}
+
 function readJsonl(path: string): unknown[] {
   return readFileSync(path, 'utf8')
     .split('\n')
@@ -1160,7 +1165,7 @@ export async function dryRun(root: string): Promise<void> {
     const outcomes = join(root, '.swarm', 'telemetry', 'outcomes.jsonl')
     expect(existsSync(outcomes) && !outcomes.startsWith(join(PLUGIN_ROOT, 'skills')), 'outcomes.jsonl lives in the sandbox, not in skills/')
     const rows = new Map<string, TelemetryOutcome>()
-    for (const row of readJsonl(outcomes) as TelemetryOutcome[]) rows.set(row.record_id, row)
+    for (const row of readAttemptRows(outcomes)) rows.set(row.record_id, row)
     const byTask = new Map([...rows.values()].map(row => [row.task_id, row] as const))
     expectEqual([...byTask.keys()].sort(), ['T-01', 'T-02', 'T-03', 'T-04', 'fix-w1-c1-1'], 'telemetry rows')
     for (const id of ['T-01', 'T-02', 'T-03', 'fix-w1-c1-1']) expectEqual(byTask.get(id)?.review.fix_cycles, 1, `${id} fix_cycles`)
@@ -1258,7 +1263,7 @@ export async function dryRun(root: string): Promise<void> {
 
   await stage(`Mission 2 (${SECOND_MISSION_ID}) on the same repo after /swarm-reset: measure, plan-waves, SwarmEngine, telemetry appended`, async note => {
     const outcomes = join(root, '.swarm', 'telemetry', 'outcomes.jsonl')
-    const rowsBefore = new Set((readJsonl(outcomes) as TelemetryOutcome[]).map(row => row.record_id))
+    const rowsBefore = new Set((readAttemptRows(outcomes)).map(row => row.record_id))
     const trunkHead = git(root, 'rev-parse', 'refs/heads/trunk')
     const cand = missionTwoCandidate()
     const measured = measureCli(root, cand.task_id, cand)
@@ -1289,7 +1294,7 @@ export async function dryRun(root: string): Promise<void> {
     expect(transport2.verdicts.get('reviewer-w1')?.verdict === 'PASS', 'the mission 2 reviewer passes OC-1 and INV-1')
     const staged = git(root, 'show', `refs/heads/swarm/${SECOND_MISSION_ID}:src/service.ts`)
     expect(staged.includes("suffix = '%'"), 'swarm/service-labels holds the suffix change')
-    const rows = new Map((readJsonl(outcomes) as TelemetryOutcome[]).map(row => [row.record_id, row] as const))
+    const rows = new Map((readAttemptRows(outcomes)).map(row => [row.record_id, row] as const))
     const added = [...rows.keys()].filter(id => !rowsBefore.has(id))
     expectEqual(added, [`${SECOND_MISSION_ID}:w1:T-05:a0`], 'telemetry rows mission 2 appended')
     const t05 = rows.get(`${SECOND_MISSION_ID}:w1:T-05:a0`) as TelemetryOutcome
@@ -1511,7 +1516,7 @@ export async function harvestStage(root: string): Promise<void> {
   await stage('Multi-repo $0 harvest: 2 temp repos, idempotent 2nd pass, lessons export, secret/path leak quarantine, 0600/0700 staging', note => {
     const other = makeTempDir('cswarm-e2e-repo-b-')
     const out = join(makeTempDir('cswarm-e2e-staging-'), '.eval-staging')
-    const sandboxRows = readJsonl(join(root, '.swarm', 'telemetry', 'outcomes.jsonl')) as TelemetryOutcome[]
+    const sandboxRows = readAttemptRows(join(root, '.swarm', 'telemetry', 'outcomes.jsonl'))
     const template = sandboxRows.find(row => row.task_id === 'T-02') as TelemetryOutcome
     const probeMission = 'harvest-probe'
     // Repo B: two failed attempts. One carries secrets and paths the scrubber knows; one a token it cannot recognize.

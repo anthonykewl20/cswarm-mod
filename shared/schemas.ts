@@ -3027,6 +3027,45 @@ export function validateTelemetryOutcome(value: unknown): ValidationResult<Telem
   return result(value, errors)
 }
 
+/** v0.1.16: one mission-level terminal row of outcomes.jsonl (distinct from the per-attempt rows). */
+export const MISSION_OUTCOME_STATUSES = ['DONE', 'FAILED', 'BLOCKED', 'NEEDS_USER', 'ABORTED'] as const
+export type MissionOutcome = {
+  record_kind: 'mission'
+  mission_id: string
+  recorded_at: string
+  terminal_status: (typeof MISSION_OUTCOME_STATUSES)[number]
+  /** The code prefix of the stop reason (e.g. PLAN_NOT_WRITTEN); null on DONE. */
+  failure_code: string | null
+  plan_check_rejections: number
+  orch_tokens: number
+  /** First-pass yield over the mission's task rows; null when no task ran. */
+  first_pass_yield: number | null
+  rework_tokens: number
+}
+
+/** True for a parsed line that claims to be a mission row (the attempt validator never sees it). */
+export function isMissionOutcomeLine(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && (value as { record_kind?: unknown }).record_kind === 'mission'
+}
+
+export function validateMissionOutcome(value: unknown): ValidationResult<MissionOutcome> {
+  const errors: Errors = []
+  const row = readObject(value, '$', errors, ['record_kind', 'mission_id', 'recorded_at', 'terminal_status', 'failure_code', 'plan_check_rejections', 'orch_tokens', 'first_pass_yield', 'rework_tokens'])
+  if (row !== undefined) {
+    if (row.record_kind !== 'mission') errors.push('$.record_kind: must be "mission"')
+    readString(row.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug' })
+    readString(row.recorded_at, '$.recorded_at', errors, { nonEmpty: true, maxLength: 40 })
+    readEnum(row.terminal_status, '$.terminal_status', errors, MISSION_OUTCOME_STATUSES)
+    if (row.failure_code !== null && row.failure_code !== undefined) readString(row.failure_code, '$.failure_code', errors, { pattern: FAILURE_CODE, patternName: 'failure code' })
+    readInt(row.plan_check_rejections, '$.plan_check_rejections', errors, { min: 0 })
+    readInt(row.orch_tokens, '$.orch_tokens', errors, { min: 0 })
+    readInt(row.rework_tokens, '$.rework_tokens', errors, { min: 0 })
+    const fpy = row.first_pass_yield
+    if (fpy !== null && fpy !== undefined && (typeof fpy !== 'number' || !Number.isFinite(fpy) || fpy < 0 || fpy > 1)) errors.push('$.first_pass_yield: a number in [0, 1] or null')
+  }
+  return result(value, errors)
+}
+
 // ---------------------------------------------------------------------------------------------
 // EvalSuite (`skills/*/evals/evals.json`, skill-creator compatible)
 
