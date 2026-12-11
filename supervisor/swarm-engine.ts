@@ -1247,6 +1247,7 @@ export class SwarmEngine {
       this.throwIfAborted()
       const packet = packets.find(item => item.task_id === id)
       if (packet === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${id} has no packet`)
+      await this.verifyBeforeRemeasure(packet)
       // Earlier waves may have moved the lines a `:start-end` ref names: carry each range from the
       // receipt's commit to this head before measuring, so the worker never gets shifted lines. A
       // slice whose lines were all deleted is dropped (reported `-> dropped (deleted)`).
@@ -1601,9 +1602,20 @@ export class SwarmEngine {
     return outcome
   }
 
+  /** v0.1.16 audit P0-2 F1: a packet that no longer matches its signed receipt is never re-measured (re-signed); the mission stops. */
+  private async verifyBeforeRemeasure(packet: TaskPacket): Promise<void> {
+    try {
+      await this.gate.verifyPacketBeforeRemeasure(packet)
+    } catch (error) {
+      const code = error instanceof CswarmError ? error.code : 'SPAWN_REFUSED'
+      throw new Stop('BLOCKED', `${code}: ${packet.task_id}: ${oneLine(messageOf(error), 300)}; no worker was started for it`, packet.task_id)
+    }
+  }
+
   /** Adds the files a worker asked for to its refs and re-measures at the staging head. */
   private async remeasureWithMissing(taskId: string, missing: readonly string[]): Promise<Stop | undefined> {
     const packet = this.packetOf(taskId)
+    await this.verifyBeforeRemeasure(packet)
     const head = this.stagingHead()
     const refs = new Set(packet.read_only_refs)
     const usable = missing.filter(spec => {

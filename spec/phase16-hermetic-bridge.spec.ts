@@ -251,7 +251,7 @@ describe('3. plan-waves and the SpawnGate refuse packets workers cannot carry ou
     expect(run.result.status).toBe('BLOCKED')
   })
 
-  it('a packet edited after planning to send the worker to gh is refused by the SpawnGate before any worker runs', { timeout: SLOW }, async () => {
+  it('a packet edited after planning to send the worker to gh is refused before any worker runs (P0-2 F1: the engine\'s boundary verifies the receipt first, so MANIFEST_RECEIPT_MISMATCH now fires before the sandbox audit)', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const orchestrator: Handler = async request => {
       const tools = request.orchestrator as NonNullable<AgentTransportRequest['orchestrator']>
@@ -266,7 +266,7 @@ describe('3. plan-waves and the SpawnGate refuse packets workers cannot carry ou
     }
     const transport = new ScriptedTransport({ orchestrator })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
-    expect(run.result.reason).toMatch(/^SPAWN_REFUSED: TASK_PACKET_OUT_OF_SANDBOX/)
+    expect(run.result.reason).toMatch(/^MANIFEST_RECEIPT_MISMATCH: T1/)
     expect(transport.calls.filter(call => call.role === 'sonnet_coder')).toEqual([])
   })
 })

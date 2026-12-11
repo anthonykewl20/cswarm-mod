@@ -17,7 +17,7 @@ Never order waves by hand. A deterministic script checks the plan and packs it.
 
 ## What it refuses
 
-- **Receipts.** Each task needs a valid `ADMIT` receipt in `.swarm/receipts/`. Its HMAC must verify, and its policy, base commit and manifest must all match. Codes: `MISSING_RECEIPT`, `RECEIPT_NOT_ADMITTED`, `INVALID_RECEIPT_SIGNATURE`, `STALE_POLICY_HASH`, `STALE_GIT_HEAD`, `MANIFEST_RECEIPT_MISMATCH`. Re-measure with task-budgeting.
+- **Receipts.** Each task needs a valid `ADMIT` receipt in `.swarm/receipts/`. Its HMAC must verify, and its policy, base commit and manifest must all match. Codes: `MISSING_RECEIPT`, `RECEIPT_NOT_ADMITTED`, `INVALID_RECEIPT_SIGNATURE`, `STALE_POLICY_HASH`, `STALE_GIT_HEAD`, `MANIFEST_RECEIPT_MISMATCH`, `RECEIPT_SPEC_CARD_TAMPERED` (card edited after measuring; pre-0.1.16 receipts are `INVALID_RECEIPT`). Re-measure with task-budgeting.
 - **Anchor.** `anchor_hash` must be the SHA-256 of the canonical anchor (`INVALID_ANCHOR_HASH`).
 - **Coverage.** Every `OC-*` must be satisfied by at least one task. Every `PR-*` must be produced by a task, or listed in the board's `wave_proof_gates`. Unknown ids are refused (`UNCOVERED_OUTCOMES`, `UNCOVERED_PROOFS`, `UNKNOWN_OUTCOME_OR_PROOF_ID`).
 - **Graph.** `depends_on` ids must exist (`UNKNOWN_DEPENDENCY_ID`) and form no cycle (`DEPENDENCY_CYCLE` gives the exact path). Every `assumed_upstream_creations` file must be an edit target of a transitive dependency (`UNPRODUCED_UPSTREAM_CREATION`).

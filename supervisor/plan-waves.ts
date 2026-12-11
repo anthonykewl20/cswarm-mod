@@ -37,7 +37,7 @@ import type {
   WaveProofGate,
 } from '../shared/schemas'
 import { isTestFilePath } from './anti-slack'
-import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock } from './spec-card'
+import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { planCheck } from './plan-check'
 import type { PlanCheckTask } from './plan-check'
 import { READ_MAX_BYTES, missionLiteralsOf, oneWaySignalsOf } from './plan-prep'
@@ -447,12 +447,6 @@ function verifyReceipt(
   const verdict = validateBudgetReceipt(receipt, policy)
   if (!verdict.ok) {
     return { issue: { code: 'INVALID_RECEIPT', message: `task ${id}: receipt is malformed: ${verdict.errors.join('; ')}`, task_id: id } }
-  }
-  // v0.1.16 Michelin: the worker sees the card's <SPEC_CARD> block, so its measured bytes must be the planned card's.
-  const card = task.raw.spec_card === undefined ? 0 : Buffer.byteLength(renderSpecCardBlock(task.raw.spec_card as SpecCard), 'utf8')
-  const measured = verdict.value.largest_first_breakdown.find(piece => piece.kind === 'spec_card')?.bytes ?? 0
-  if (card !== measured) {
-    return { issue: { code: 'MANIFEST_RECEIPT_MISMATCH', message: `task ${id}: spec_card changed after measurement (${measured} measured bytes, ${card} planned); re-measure`, task_id: id } }
   }
   return { receipt: verdict.value }
 }

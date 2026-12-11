@@ -224,7 +224,17 @@ export class SpawnGate {
     return sha
   }
 
-  private async verifyReceipt(task: TaskPacket, policy: BudgetPolicy, policyHash: string, stagingHead: string): Promise<BudgetReceipt> {
+  /**
+   * v0.1.16 audit P0-2 F1: the engine's refresh (wave boundary, NEED_CONTEXT) re-measures and re-signs
+   * the packet on disk; it must first prove that packet still matches its existing receipt (HMAC,
+   * manifest, spec_card_sha256). Staleness (policy, head, budget) is what a re-measure fixes, so it is skipped.
+   */
+  async verifyPacketBeforeRemeasure(task: TaskPacket): Promise<void> {
+    const { policy, policyHash } = loadPolicy(this.policyPath)
+    await this.verifyReceipt(task, policy, policyHash, undefined)
+  }
+
+  private async verifyReceipt(task: TaskPacket, policy: BudgetPolicy, policyHash: string, stagingHead: string | undefined): Promise<BudgetReceipt> {
     const id = task.task_id
     const path = join(this.repoRoot, '.swarm', 'receipts', `${task.receipt_hash}.json`)
     let text: string
@@ -277,8 +287,8 @@ export class SpawnGate {
     const verdict = validateBudgetReceipt(receipt, policy)
     if (!verdict.ok) fail('INVALID_RECEIPT', `task ${id}: receipt is malformed`, verdict.errors)
     const valid = verdict.value
-    if (valid.policy_hash !== policyHash) fail('STALE_POLICY_HASH', `task ${id}: receipt was measured under policy ${valid.policy_hash}; the policy is now ${policyHash}`)
-    if (valid.git_head !== stagingHead) {
+    if (stagingHead !== undefined && valid.policy_hash !== policyHash) fail('STALE_POLICY_HASH', `task ${id}: receipt was measured under policy ${valid.policy_hash}; the policy is now ${policyHash}`)
+    if (stagingHead !== undefined && valid.git_head !== stagingHead) {
       fail('STALE_RECEIPT_COMMIT', `task ${id}: receipt was measured at ${valid.git_head}; the staging branch is at ${stagingHead}; re-measure`)
     }
     const payload = extractBudgetManifestPayload(task)
@@ -287,7 +297,7 @@ export class SpawnGate {
       fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: tier/read_only_refs/edit_targets/contract/verify_cmd differ from the measured manifest`)
     }
     if (valid.tier !== task.tier) fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: receipt tier ${valid.tier} differs from task tier ${task.tier}`)
-    if (valid.measured_initial > policy[task.tier].maxInitial) {
+    if (stagingHead !== undefined && valid.measured_initial > policy[task.tier].maxInitial) {
       fail('RECEIPT_OVER_BUDGET', `task ${id}: measured_initial ${valid.measured_initial} exceeds the ${task.tier} maxInitial ${policy[task.tier].maxInitial}`)
     }
     return valid

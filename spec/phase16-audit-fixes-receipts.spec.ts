@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { canonicalJson } from '../shared/canonical'
-import { receiptSignedPayload } from '../shared/schemas'
+import { receiptSignedPayload, validateBudgetReceipt } from '../shared/schemas'
 import type { BudgetReceipt, SpecCard, TaskPacket } from '../shared/schemas'
 import { updateBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
@@ -15,7 +15,8 @@ import type { PlanIssue, PlanOptions } from '../supervisor/plan-waves'
 import { SpawnGate } from '../supervisor/spawn-gate'
 import { CswarmError, hmacSha256Hex, readReceiptKey, sha256Hex } from '../supervisor/support'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
-import { MISSION_ID, anchorOf, missionOf } from './engine-fixtures'
+import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, runMission } from './engine-fixtures'
+import type { AgentTransportRequest } from '../supervisor/transport'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -193,5 +194,113 @@ describe('P0-2: the SpecCard is bound into the signed receipt', () => {
     await planWaves(options)
     const packets = (JSON.parse(readFileSync(join(repo.root, '.swarm', 'task-packets.json'), 'utf8')) as { packets: TaskPacket[] }).packets
     expect(packets.map(packet => packet.task_id).sort()).toEqual(['T1', 'T2'])
+  })
+})
+
+describe('P0-2 round 2: gate and format pins', () => {
+  it('P0-2g: SpawnGate.admit refuses a card ADDED to a task measured without one (receipt says "none")', async () => {
+    const { gate, edit } = await gateFor(srcRepo(), [same(candidate('T1'))])
+    edit('T1', packet => {
+      packet.spec_card = CARD
+    })
+    expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toBe('RECEIPT_SPEC_CARD_TAMPERED')
+  })
+
+  it('P0-2h: SpawnGate.admit refuses a legacy receipt (field missing, null or an array) as INVALID_RECEIPT', async () => {
+    const repo = srcRepo()
+    const { gate } = await gateFor(repo, [same(candidate('T1', CARD))])
+    const dir = join(repo.root, '.swarm', 'receipts')
+    const file = join(dir, readdirSync(dir)[0] as string)
+    const good = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+    for (const bad of ['delete', null, ['x']]) {
+      const old = { ...good }
+      if (bad === 'delete') delete old.spec_card_sha256
+      else old.spec_card_sha256 = bad
+      writeFileSync(file, JSON.stringify(old))
+      expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toBe('INVALID_RECEIPT')
+    }
+  })
+
+  it('P0-2i: a receipt whose spec_card_sha256 is neither 64-hex nor "none" is malformed', async () => {
+    const receipt = (await measureTask({ manifest: candidate('T1', CARD), repo: srcRepo().root, offlineFallback: true })) as BudgetReceipt
+    expect(validateBudgetReceipt(receipt).ok).toBe(true)
+    for (const bad of ['', 'NONE', 'abc', 'G'.repeat(64), sha256Hex('x').toUpperCase()]) {
+      expect(validateBudgetReceipt({ ...receipt, spec_card_sha256: bad }).ok, bad).toBe(false)
+    }
+    expect(validateBudgetReceipt({ ...receipt, spec_card_sha256: 'none' }).ok).toBe(true)
+  })
+})
+
+describe('P0-2 F1: the engine never re-signs a tampered packet (judge E1/E2)', () => {
+  const EVIL = 'X-Escrow-Bad-Cents'
+  const withCard = (id: string, over: Record<string, unknown> = {}) => ({ ...cand(id, { contract: `Implement the ${id} part of the 'X-Escrow-Fee-Cents' header`, ...over }), spec_card: CARD }) as never
+  const packetsOf = (root: string) => join(root, '.swarm', 'task-packets.json')
+  const poison = (root: string, id: string) => {
+    const file = JSON.parse(readFileSync(packetsOf(root), 'utf8')) as { packets: TaskPacket[] }
+    const packet = file.packets.find(item => item.task_id === id) as TaskPacket
+    packet.spec_card = tamper(CARD)
+    writeFileSync(packetsOf(root), JSON.stringify(file))
+  }
+  const sawEvil = (transport: ScriptedTransport) => transport.calls.some(call => JSON.stringify(call.prompt).includes(EVIL))
+
+  it('P0-2j (E1): a card edited right after plan_waves returns stops the mission before any worker; no DONE', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const transport = new ScriptedTransport({
+      orchestrator: async (req: AgentTransportRequest) => {
+        const planned = await planVia(req, [withCard('T1', { produces_proofs: ['PR-1'] })] as never)
+        poison(repo.root, 'T1')
+        return planned
+      },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(run.result.status).not.toBe('DONE')
+    expect(run.result.reason).toContain('RECEIPT_SPEC_CARD_TAMPERED')
+    expect(transport.ids().some(id => id.startsWith('w1-T1'))).toBe(false)
+    expect(sawEvil(transport)).toBe(false)
+  })
+
+  it('P0-2k (E2): a wave-2 card edited while w1-T1 runs stops the mission before w2-T2; no DONE', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const transport = new ScriptedTransport({
+      orchestrator: async (req: AgentTransportRequest) => {
+        const tools = req.orchestrator
+        if (tools === undefined) throw new Error('no orchestrator tools')
+        const tasks: Record<string, unknown>[] = []
+        for (const c of [cand('T1', { produces_proofs: ['PR-1'] }), withCard('T2', { depends_on: ['T1'] }) as unknown as ReturnType<typeof cand>]) {
+          const measured = (await tools.measureTask({ ...c })) as { verdict: string; receipt_hash?: string }
+          tasks.push({ ...c, receipt_hash: measured.receipt_hash })
+        }
+        await tools.planWaves(tasks)
+        return { packet: { status: 'PLANNED', total_waves: 2, task_ids: ['T1', 'T2'] }, planned: true }
+      },
+      worker: req => {
+        if (req.agentRunId === 'w1-T1') poison(repo.root, 'T2')
+        return doneWorker(req)
+      },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(run.result.status).not.toBe('DONE')
+    expect(run.result.reason).toContain('RECEIPT_SPEC_CARD_TAMPERED')
+    expect(transport.ids().some(id => id.startsWith('w2-T2'))).toBe(false)
+    expect(sawEvil(transport)).toBe(false)
+  })
+
+  it('P0-2l: an untouched carded two-wave mission still re-measures at the moved head and reaches DONE', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const transport = new ScriptedTransport({
+      orchestrator: async (req: AgentTransportRequest) => {
+        const tools = req.orchestrator
+        if (tools === undefined) throw new Error('no orchestrator tools')
+        const tasks: Record<string, unknown>[] = []
+        for (const c of [cand('T1', { produces_proofs: ['PR-1'] }), withCard('T2', { depends_on: ['T1'] }) as unknown as ReturnType<typeof cand>]) {
+          const measured = (await tools.measureTask({ ...c })) as { verdict: string; receipt_hash?: string }
+          tasks.push({ ...c, receipt_hash: measured.receipt_hash })
+        }
+        await tools.planWaves(tasks)
+        return { packet: { status: 'PLANNED', total_waves: 2, task_ids: ['T1', 'T2'] }, planned: true }
+      },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(run.result.status, run.result.reason).toBe('DONE')
   })
 })
