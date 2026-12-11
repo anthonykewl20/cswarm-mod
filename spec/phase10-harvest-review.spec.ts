@@ -13,6 +13,7 @@ import type { TelemetryOutcome } from '../shared/schemas'
 import { LEDGER_REPORT_MAX_COLUMNS, wrapMarkdown } from '../shared/ui-state'
 import { FALLBACK_OVERCONSERVATIVE_RATIO, analyzeTelemetry, computeEstimator, inflationRatioOf } from '../supervisor/analyze-telemetry'
 import { scanCurrentAction, scanCurrentActionSinks, scanModSource, scanPackaging, scanSkillMd, specifiersOf, staticAudit, validatorCounts } from '../supervisor/code-review-check'
+import { checkDist, DIST_BUNDLES } from '../supervisor/doctor'
 import { installFetchTripwire, parseE2eArgs, sanitizeDryRunEnv, scenarioDigest } from '../supervisor/e2e-smoke'
 import { candidateIdOf, discoverSources, harvest, outcomeIdOf, parseHarvestArgs, repoTagOf } from '../supervisor/harvest-telemetry'
 import type { HarvestOptions, HarvestReport } from '../supervisor/harvest-telemetry'
@@ -484,10 +485,17 @@ describe('packaging', () => {
     const pkg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'package.json'), 'utf8')) as { files: string[]; scripts: Record<string, string>; version: string; private: boolean; engines: { node: string } }
     expect(readFileSync(join(PLUGIN_ROOT, '.gitignore'), 'utf8').split('\n')).toContain('.eval-staging/')
     expect(pkg.files.some(entry => entry.includes('.eval-staging') || entry.startsWith('.claude/'))).toBe(false)
-    expect(pkg.files).toEqual(expect.arrayContaining(['dist/harvest-telemetry.mjs', 'scripts/harvest-telemetry.mjs']))
+    expect(pkg.files).toEqual(expect.arrayContaining(['dist/harvest-telemetry.mjs', 'scripts/harvest-telemetry.mjs', 'dist/verify-row-runner.mjs']))
     expect(pkg.files).not.toContain('dist/code-review-check.mjs')
     expect(pkg.scripts).toMatchObject({ 'telemetry:harvest': 'node scripts/harvest-telemetry.mjs', 'review:check': 'node scripts/code-review-check.mjs', 'test:e2e:idempotent': 'node scripts/e2e-smoke.mjs --dry-run --repeat 2 --compact' })
     expect([pkg.private, pkg.engines.node]).toEqual([true, '>=24'])
     expect(existsSync(join(PLUGIN_ROOT, '.claude', 'commands', 'code-review.md'))).toBe(true)
+  })
+
+  it('K15: an installed plugin missing dist/verify-row-runner.mjs fails the doctor (it is a shipped bundle)', () => {
+    const root = tempDir()
+    mkdirSync(join(root, 'dist'))
+    for (const name of DIST_BUNDLES) if (name !== 'verify-row-runner') writeFileSync(join(root, 'dist', `${name}.mjs`), '')
+    expect(checkDist(root)).toMatchObject({ status: 'FAIL', detail: expect.stringContaining('dist/verify-row-runner.mjs missing') })
   })
 })

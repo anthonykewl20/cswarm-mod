@@ -569,6 +569,7 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
     if (run === undefined) continue
     if (run.aborted) break
     report.tested += 1
+    // A timeout is never a kill here (verify-ledger counts one only beside a real assertion kill): a verify command's exit code cannot tell an assertion from a crash.
     const killed = run.exitCode !== 0 && !run.timedOut && (input.isKill?.(input.logPathOf(n + 1)) ?? true)
     report.mutants.push({ site: siteLabel(site), operator: site.operator, exitCode: run.exitCode, timedOut: run.timedOut, killed, durationMs: run.durationMs })
     if (run.timedOut) {

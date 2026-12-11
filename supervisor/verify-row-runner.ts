@@ -4,15 +4,37 @@
 // specifiers) fresh from disk, a mutant that never returns is killed by the parent's timeout, and
 // the parent's memory never holds a mutant's module graph.
 //
-// argv[2]: the PropertyCheckOptions as JSON. stdout: the model's own output, then one line
+// argv[2]: the PropertyCheckOptions as JSON. argv[3] (W1-B r4, set by runModelProcess, which spawns
+// it as its own process-group leader): a watchdog deadline in ms; past it the runner SIGKILLs its
+// own group even if its parent is gone, and at exit it kills its group (grandchildren). stdout: the model's own output, then one line
 // `<RUNNER_RESULT_MARK>{"result": PropertyCheckResult}` or `<RUNNER_RESULT_MARK>{"error": {code, message}}`.
+import { Worker } from 'node:worker_threads'
+
 import { checkPropertyModel } from './property-checker'
 import type { PropertyCheckOptions } from './property-checker'
 import { CswarmError, isEntryPoint, messageOf } from './support'
 
 export const RUNNER_RESULT_MARK = '\u0000cswarm-verify-result\u0000'
 
+/** A worker thread's timer fires even while a looping mutant blocks this thread's event loop. */
+const WATCHDOG = `const { workerData } = require('node:worker_threads')
+setTimeout(() => {
+  try { process.kill(-workerData.pid, 'SIGKILL') } catch {}
+  try { process.kill(workerData.pid, 'SIGKILL') } catch {}
+}, workerData.ms)`
+
 async function main(): Promise<void> {
+  const deadline = Number(process.argv[3])
+  if (Number.isFinite(deadline) && deadline > 0) {
+    new Worker(WATCHDOG, { eval: true, workerData: { pid: process.pid, ms: deadline } }).unref()
+    process.on('exit', () => {
+      try {
+        process.kill(-process.pid, 'SIGKILL')
+      } catch {
+        // No group of our own.
+      }
+    })
+  }
   let payload: unknown
   try {
     const options = JSON.parse(process.argv[2] ?? '') as PropertyCheckOptions

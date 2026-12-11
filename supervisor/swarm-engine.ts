@@ -2159,9 +2159,9 @@ export class SwarmEngine {
       return stop('PROPERTY_VIOLATED', `model ${violated.id} failed on the changed code: ${violated.line}.${cx} ${advice} until \`verify run ${violated.id}\` passes`)
     }
     if (failed.length > 0) return stop('WORKFLOW_AUDIT_FAILED', failed.map(line => line.line).join('; '))
-    // A passing model whose red was never proven (a bounded BFS: `verify run` plants mutants only
-    // for an exhaustive one) gets the full stratified tally now, so a model that really pins the
-    // code earns red_proven here instead of stopping the task VERIFY_LEDGER_RED_UNPROVEN.
+    // A passing model whose red was never proven (NEVER_FAILED: `verify run` above already mutated it
+    // and nothing died) is logged with `verify mutate`'s view of it. mutate never raises a row, so it
+    // prints NEVER_FAILED and the task stops VERIFY_LEDGER_RED_UNPROVEN; only `verify run` earns red_proven.
     const unproven = (readVerifyLedger(worktree)?.rows ?? []).filter(row => ids.includes(row.property_id) && (row.kind === 'block' || row.kind === 'seam') && row.status === 'pass' && !row.red_proven).map(row => row.property_id)
     if (unproven.length > 0) {
       const mutate = await verifyMutate(worktree, unproven).catch((error: unknown) => ({ ok: false, lines: [`verify mutate could not run: ${messageOf(error)}`], errors: [] }))

@@ -482,9 +482,9 @@ describe('verify mutate and the adaptive cap', () => {
   })
 
   it('zero planted mutants is never a pass', async () => {
-    const plain = row({ property_id: 'escrow-conserves', covered_files: ['src/plain.mjs'], status: 'pass', tier: 'bounded' })
+    const plain = row({ property_id: 'escrow-conserves', covered_files: ['src/plain.mjs'], status: 'pass', tier: 'bounded', red_proven: true })
     const repo = escrowRepo({ 'src/plain.mjs': 'export const plain = 1\n' }, [plain])
-    // W1-B r3 F5: mutate judges only a row that passes now, so the row is hand-pinned pass (NEVER_FAILED: red never proven).
+    // W1-B r3 F5 / r4 F4: mutate judges only a row that passes now (NEVER_FAILED included out), so the row is hand-pinned pass with a red.
     writeFileSync(join(repo.root, 'verify/ledger.tsv'), serializeVerifyLedger([{ ...plain, files_sha256: filesSha256(repo.root, pinnedFiles(plain)) }]))
     const mutate = await verifyMutate(repo.root)
     expect(mutate.ok).toBe(false)

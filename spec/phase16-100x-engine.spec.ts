@@ -378,7 +378,7 @@ describe('fix 3: the verify-ledger models run in the gates', () => {
     const repo = repoWith({ 'src/counter.mjs': COUNTER, 'verify/models/counter.model.mjs': BLIND_COUNTER_MODEL, 'verify/ledger.tsv': serializeVerifyLedger([COUNTER_ROW]) })
     const first = await verifyRun(repo.root)
     expect(first.ok).toBe(false)
-    expect(first.lines.map(line => line.line)).toEqual(['FAIL counter. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0/1 planted mutants made the model fail (1/1 sites); survived: src/counter.mjs:3 >=->>; the model never checks what the code returns'])
+    expect(first.lines.map(line => line.line)).toEqual(['FAIL counter. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0/1 planted mutants made the model fail an assertion (1/1 sites); survived: src/counter.mjs:3 >=->>; the model never checks what the code returns'])
     repo.commit('verify run')
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [escrowTask('T1', ['src/counter.mjs']) as never]),
@@ -415,7 +415,7 @@ describe('fix 3: the verify-ledger models run in the gates', () => {
     })
     const run = await runMission(repo, escrowMission(), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_MUTATE T1'))).toBe('VERIFY_MUTATE T1: FAIL counter. no mutant could be planted (0 site(s) in the covered files)')
+    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_MUTATE T1'))).toMatch(/^VERIFY_MUTATE T1: NEVER_FAILED counter\. /)
   })
 
   it('a bounded model that really pins the code earns red_proven from the gate\'s mutant tally and the task merges', { timeout: SLOW }, async () => {
@@ -580,7 +580,8 @@ export const gateModel = {
     })
     const run = await runMission(repo, escrowMission(), transport)
     expect(run.result.status, run.result.reason).toBe('DONE')
-    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_RUN T1'))).toMatch(/^VERIFY_RUN T1: pass gate\. block, exhaustive \(3 states\)/)
-    expect(stagingRows(repo)[0]).toMatchObject({ property_id: 'gate', status: 'pass', tier: 'exhaustive', red_proven: true })
+    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_RUN T1'))).toMatch(/^VERIFY_RUN T1: pass gate\. block, bounded \(not a proof\) \(3 states, 5\/5 mutants killed; 1 timed out \(counted killed\)\)/)
+    // W1-B r4 F3: a timed-out mutant counts beside real kills, but keeps the row bounded.
+    expect(stagingRows(repo)[0]).toMatchObject({ property_id: 'gate', status: 'pass', tier: 'bounded', red_proven: true })
   })
 })

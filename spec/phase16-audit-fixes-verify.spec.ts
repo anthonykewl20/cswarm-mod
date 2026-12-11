@@ -2,8 +2,10 @@
 // planted mutants of the code it covers, exhaustive only on a full kill (re-mutated after STALE),
 // constant checks and shadow models refused, a missing covered file BROKEN, and `verify cover`
 // COVERED only for a row that passes now.
-import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -659,11 +661,11 @@ describe('W1-B r3 F1: a mutant that never returns is detected within the timeout
     const repo = hangRepo()
     const out = spawnSync(process.execPath, [CLI_BIN, 'verify', 'run', '--repo', repo.root], { encoding: 'utf8', timeout: 120_000, killSignal: 'SIGKILL' })
     expect(out.error?.message, 'verify run did not finish within 120 s').toBeUndefined()
-    expect(out.stdout).toBe('pass gate. block, exhaustive (3 states)\n')
+    expect(out.stdout).toMatch(/^pass gate\. block, bounded \(not a proof\) \(3 states, .*1 timed out \(counted killed\)\)\n$/)
     expect(out.stdout).not.toContain(HANG_SITE)
     expect(out.status).toBe(0)
     expect(repo.git('status', '--porcelain', '--', 'src')).toBe('')
-    expect(existsSync(join(repo.root, BACKUP))).toBe(false)
+    expect(readdirSync(repo.root).filter(name => name.startsWith(BACKUP))).toEqual([])
   })
 
   it('F1: in-process verifyRun (the engine gate path) keeps the event loop alive while the looping mutant runs', { timeout: 150_000 }, async () => {
@@ -671,7 +673,7 @@ describe('W1-B r3 F1: a mutant that never returns is detected within the timeout
     let ticks = 0
     const timer = setInterval(() => (ticks += 1), 50)
     const report = await verifyRun(repo.root, [], { write: true }).finally(() => clearInterval(timer))
-    expect(report.lines.map(line => line.line)).toEqual(['pass gate. block, exhaustive (3 states)'])
+    expect(report.lines.map(line => line.line)).toEqual([expect.stringMatching(/^pass gate\. block, bounded \(not a proof\) \(3 states, .*1 timed out \(counted killed\)/)])
     expect(ticks).toBeGreaterThan(10)
     expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(HANG_DISP)
     const hangRow = ledgerRow(repo) as VerifyRow
@@ -697,22 +699,11 @@ describe('W1-B r3 F1: a mutant that never returns is detected within the timeout
     expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified' })
   })
 
-  it('F1: a mutant left on disk by a killed run is restored from its backup before the next run', async () => {
-    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA })
-    writeFileSync(join(repo.root, BACKUP), JSON.stringify({ file: 'src/dispatcher.mjs', bytes: Buffer.from(DISP).toString('base64') }))
-    repo.write('src/dispatcher.mjs', DISP.replace('used >= 0', 'used > 0'))
-    const { code, out } = await cli(repo, 'run')
-    expect(out).toBe('restored src/dispatcher.mjs from an interrupted mutant run\npass gate. block, exhaustive (3 states)')
-    expect(code).toBe(0)
-    expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(DISP)
-    expect(existsSync(join(repo.root, BACKUP))).toBe(false)
-  })
-
   it('F1: a backup naming a path outside the repo is refused, never written (exit 1)', async () => {
     const repo = gateRepo()
-    writeFileSync(join(repo.root, BACKUP), JSON.stringify({ file: '../escape.mjs', bytes: Buffer.from('x').toString('base64') }))
+    writeFileSync(join(repo.root, `${BACKUP}.${deadPid()}`), JSON.stringify({ file: '../escape.mjs', bytes: Buffer.from('x').toString('base64'), mutant_sha256: '0'.repeat(64) }))
     const { code, out } = await cli(repo, 'run')
-    expect(out).toMatch(/^BROKEN \.cswarm-mutant-backup: /)
+    expect(out).toMatch(/^BROKEN \.cswarm-mutant-backup\.\d+: /)
     expect(code).toBe(1)
     expect(existsSync(join(repo.root, '..', 'escape.mjs'))).toBe(false)
   })
@@ -878,5 +869,256 @@ describe('W1-B r3 F9: spec gaps J3, J4, J5, J6, J10', () => {
     const tally = await mutateRow(repo.root, row, await runRowModel(repo.root, row), 1, 1)
     expect(tally.survivors.filter(label => label.startsWith('src/h.mjs:'))).toHaveLength(MUTANTS_PER_FILE_BEFORE_UNDETECTED)
     expect(tally).toMatchObject({ cap: 3, retries: 2, tested: 5, undetected: ['src/h.mjs'] })
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Judge round 4 (W1-B-fix4): sha-checked restore, signal cleanup, runner watchdog, real-kill rule
+
+const shaOf = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex')
+const backupsIn = (root: string): string[] => readdirSync(root).filter(name => name.startsWith(BACKUP)).sort()
+const deadPid = (): number => spawnSync(process.execPath, ['-e', '']).pid as number
+const HANG_MUTANT = HANG_DISP.replace('n < limit && !full', 'n < limit || !full')
+/** A backup as a run killed mid-mutant leaves it: original bytes plus both sha256s, named by the run's pid. */
+function plantBackup(repo: TempRepo, file: string, original: string, mutant: string, pid = deadPid()): string {
+  const name = `${BACKUP}.${pid}`
+  writeFileSync(join(repo.root, name), JSON.stringify({ file, bytes: Buffer.from(original).toString('base64'), original_sha256: shaOf(original), mutant_sha256: shaOf(mutant), pid }))
+  repo.write(file, mutant)
+  return name
+}
+/** A pid is gone once /proc has no entry or only a zombie. */
+function alive(pid: number): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    return stat.slice(stat.lastIndexOf(')') + 2)[0] !== 'Z'
+  } catch {
+    return false
+  }
+}
+/** The verify-row-runner processes working in `root`, with the deadline each was given (argv[3]). */
+function runners(root: string): { pid: number; deadline: number }[] {
+  const found: { pid: number; deadline: number }[] = []
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue
+    try {
+      const argv = readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0')
+      if (argv.some(arg => arg.endsWith('verify-row-runner.mjs')) && argv.some(arg => arg.includes(root)) && alive(Number(entry))) found.push({ pid: Number(entry), deadline: Number(argv[3] ?? NaN) })
+    } catch {
+      // Raced away.
+    }
+  }
+  return found
+}
+async function until(check: () => boolean, ms: number): Promise<boolean> {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    if (check()) return true
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  return check()
+}
+function spawnVerify(repo: TempRepo, ...argv: string[]): { child: ChildProcess; done: Promise<{ code: number | null; signal: NodeJS.Signals | null }>; out: () => string } {
+  const child = spawn(process.execPath, [CLI_BIN, 'verify', ...argv, '--repo', repo.root], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = ''
+  child.stdout?.setEncoding('utf8').on('data', (chunk: string) => (out += chunk))
+  const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.on('close', (code, signal) => resolve({ code, signal })))
+  return { child, done, out: () => out }
+}
+/** Kills only the runner groups this test started (cleanup when an assertion fails first). */
+function killRunners(root: string): void {
+  for (const { pid } of runners(root)) {
+    try {
+      process.kill(-pid, 'SIGKILL')
+    } catch {
+      // Gone.
+    }
+  }
+}
+
+describe('W1-B r4 F1: the restore sweep never clobbers a user edit; Ctrl-C restores the file', () => {
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+    it(`F1: ${signal} of verify run mid-mutant kills the runner group, restores the file, exit ${code}`, { timeout: 150_000 }, async () => {
+      const repo = hangRepo()
+      const run = spawnVerify(repo, 'run')
+      try {
+        expect(await until(() => readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8') === HANG_MUTANT && runners(repo.root).length > 0, 90_000), 'the looping mutant never ran').toBe(true)
+        const pids = runners(repo.root).map(item => item.pid)
+        run.child.kill(signal)
+        expect(await run.done).toEqual({ code, signal: null })
+        expect(await until(() => pids.every(pid => !alive(pid)), 2_000)).toBe(true)
+        expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(HANG_DISP)
+        expect(backupsIn(repo.root)).toEqual([])
+      } finally {
+        run.child.kill('SIGKILL')
+        killRunners(repo.root)
+      }
+    })
+  }
+
+  it('F1/F2: SIGKILL of verify run mid-mutant: the runner dies by its own watchdog; a later user edit survives the next run', { timeout: 150_000 }, async () => {
+    const repo = hangRepo()
+    const run = spawnVerify(repo, 'run')
+    try {
+      expect(await until(() => readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8') === HANG_MUTANT && runners(repo.root).length > 0, 90_000), 'the looping mutant never ran').toBe(true)
+      const live = runners(repo.root)
+      expect(live.every(item => Number.isInteger(item.deadline) && item.deadline > 0 && item.deadline <= 31_000), JSON.stringify(live)).toBe(true)
+      run.child.kill('SIGKILL')
+      await run.done
+      const bound = Math.max(...live.map(item => item.deadline)) + 2_000
+      expect(await until(() => live.every(item => !alive(item.pid)), bound), `runner outlived its ${bound} ms deadline`).toBe(true)
+      expect(backupsIn(repo.root)).toHaveLength(1)
+      const edit = `${HANG_DISP}// the user's own edit\n`
+      repo.write('src/dispatcher.mjs', edit)
+      const { out } = await cli(repo, 'run')
+      expect(out.split('\n')[0]).toMatch(/^warning \.cswarm-mutant-backup\.\d+: src\/dispatcher\.mjs changed since the interrupted mutant run; left as is/)
+      expect(out).not.toContain('restored src/dispatcher.mjs')
+      expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(edit)
+      expect(backupsIn(repo.root).filter(name => !name.endsWith('.stale'))).toEqual([])
+    } finally {
+      run.child.kill('SIGKILL')
+      killRunners(repo.root)
+    }
+  })
+
+  it('F1: a backup whose mutant is still on disk is restored (sha match); one without the mutant sha is never applied', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA })
+    plantBackup(repo, 'src/dispatcher.mjs', DISP, DISP.replace('used >= 0', 'used > 0'))
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toBe('restored src/dispatcher.mjs from an interrupted mutant run\npass gate. block, exhaustive (3 states)')
+    expect(code).toBe(0)
+    expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(DISP)
+    expect(backupsIn(repo.root)).toEqual([])
+    const edited = `${DISP}// edited\n`
+    repo.write('src/dispatcher.mjs', edited)
+    writeFileSync(join(repo.root, BACKUP), JSON.stringify({ file: 'src/dispatcher.mjs', bytes: Buffer.from(DISP).toString('base64') }))
+    expect((await cli(repo, 'status')).code).toBe(1)
+    await cli(repo, 'run')
+    expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(edited)
+  })
+
+  it('F1/K6: verify mutate sweeps an interrupted mutant before it runs', async () => {
+    const repo = gateRepo()
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]))
+    plantBackup(repo, 'src/gate.mjs', GATE, GATE.replace('used < limit', 'used <= limit'))
+    const { out } = await cli(repo, 'mutate')
+    expect(out.split('\n')[0]).toBe('restored src/gate.mjs from an interrupted mutant run')
+    expect(readFileSync(join(repo.root, 'src/gate.mjs'), 'utf8')).toBe(GATE)
+    expect(backupsIn(repo.root)).toEqual([])
+  })
+
+  it('F1: a live run\'s backup (its pid is alive) is never swept by another run', async () => {
+    const repo = gateRepo()
+    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' })
+    try {
+      const name = plantBackup(repo, 'src/gate.mjs', GATE, GATE, other.pid as number)
+      const { out } = await cli(repo, 'run')
+      expect(out).not.toContain('restored')
+      expect(backupsIn(repo.root)).toEqual([name])
+    } finally {
+      other.kill('SIGKILL')
+    }
+  })
+
+  it('F1: the backup is git-ignored in the repo it is written to, and in this repo', async () => {
+    const repo = gateRepo()
+    await cli(repo, 'run')
+    expect(repo.git('check-ignore', `${BACKUP}.12345`)).toBe(`${BACKUP}.12345`)
+    expect(readFileSync(join(PLUGIN_ROOT, '.gitignore'), 'utf8').split('\n')).toContain(`/${BACKUP}*`)
+  })
+})
+
+const BLIND_DISP_MODEL = `let d
+export const gateModel = {
+  targetExports: [${T_DISP}],
+  bind(e) { d = e['src/dispatcher.mjs'] },
+  initialStates: [{ used: 0 }],
+  actions: { take: { inputs: [1], precondition: s => s.used < 2,
+      step: (s, n) => { d.dispatch(s.used, 2); return s.used < 2 ? { used: s.used + n } : { refused: true } },
+      postcondition: (b, n, a) => a.used === b.used + n } },
+  invariants: { 'never-over': s => s.used <= 2 },
+  liveness: { full: { isGoal: s => s.used === 2 } },
+}
+`
+// `!==` -> `===` on line 2 throws at import; the dispatch sites are invisible to a blind model.
+const THROW_DISP = "const LIMIT = 2\nif (LIMIT !== 2) throw new Error('bad import')\nexport function dispatch(used, limit) {\n  return used >= 0 && used < limit ? used + 1 : -1\n}\n"
+
+describe('W1-B r4 F3: a timeout or a crash counts only on top of a real assertion kill', () => {
+  it('F3: a blind model whose only "kill" is a looping mutant is PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS, exit 1', { timeout: 150_000 }, async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': HANG_DISP }, BLIND_DISP_MODEL)
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^FAIL gate\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0\/\d+ planted mutants made the model fail an assertion/)
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified', red_proven: false })
+  })
+
+  it('F3: a blind model whose only "kill" is a mutant that throws at import is INSENSITIVE, exit 1', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': THROW_DISP }, BLIND_DISP_MODEL)
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^FAIL gate\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: /)
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)?.red_proven).toBe(false)
+  })
+
+  it('F3: a real model with one timed-out mutant passes bounded (never exhaustive) and says so on the run line', { timeout: 150_000 }, async () => {
+    const repo = hangRepo()
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^pass gate\. block, bounded \(not a proof\) \(3 states, .*1 timed out \(counted killed\)/)
+    expect(code).toBe(0)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'pass', tier: 'bounded', red_proven: true, mutants: '5/5/5' })
+  })
+
+  it('F3: mutantVerdict: timeouts/crashes alone are insensitive; any of them keeps a full kill bounded', () => {
+    const result = { ok: true, assurance_level: 'exhaustive' as const, truncated: false, states_visited: 3, liveness_verdict: 'proved' as const }
+    const base = { tested: 3, total_sites: 3, survivors: [], baseline_ms: 1, cap: 12, undetected: [] }
+    expect(mutantVerdict(gateRow(), result, { ...base, killed: 3, timed_out: 2, crashed: 1 }).code).toBe('PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS')
+    expect(mutantVerdict(gateRow(), result, { ...base, killed: 3, timed_out: 0, crashed: 1 })).toMatchObject({ ok: true, tier: 'bounded' })
+    expect(mutantVerdict(gateRow(), result, { ...base, killed: 3, timed_out: 0, crashed: 0 })).toMatchObject({ ok: true, tier: 'exhaustive' })
+  })
+})
+
+describe('W1-B r4 F4/K10: verify mutate on a NEVER_FAILED row', () => {
+  it('F4/K10: prints NEVER_FAILED (never pass), exit 1, and never upgrades red_proven', async () => {
+    const repo = gateRepo()
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo, { red_proven: false, mutants: '-' })]))
+    const { code, out } = await cli(repo, 'mutate')
+    expect(out).toMatch(/^NEVER_FAILED gate\. /)
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'pass', red_proven: false, mutants: '-' })
+  })
+})
+
+describe('W1-B r4 F5: grandchildren, open handles (K2, K13, K14)', () => {
+  const KID = "import { spawn } from 'node:child_process'\nimport { appendFileSync } from 'node:fs'\nconst kid = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })\nappendFileSync('kids.txt', kid.pid + '\\n')\n"
+  const kids = (repo: TempRepo): number[] => readFileSync(join(repo.root, 'kids.txt'), 'utf8').trim().split('\n').map(Number)
+
+  it('K14: a grandchild the model spawns is killed with the runner group when the run ends', async () => {
+    const repo = gateRepo([gateRow()], KID + gateModel())
+    try {
+      const report = await verifyRun(repo.root)
+      expect(report.lines.map(line => line.line)).toEqual(['pass gate. block, exhaustive (3 states)'])
+      expect(kids(repo).length).toBeGreaterThan(1)
+      expect(await until(() => kids(repo).every(pid => !alive(pid)), 2_000), `alive: ${kids(repo).filter(alive).join(',')}`).toBe(true)
+    } finally {
+      for (const pid of kids(repo)) if (alive(pid)) process.kill(pid, 'SIGKILL')
+    }
+  })
+
+  it('K2: a grandchild of a timed-out mutant run is killed with its group', { timeout: 150_000 }, async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': HANG_DISP }, KID + dispatchModel())
+    try {
+      const report = await verifyRun(repo.root)
+      expect(report.lines[0]?.line).toMatch(/1 timed out \(counted killed\)/)
+      expect(await until(() => kids(repo).every(pid => !alive(pid)), 2_000), `alive: ${kids(repo).filter(alive).join(',')}`).toBe(true)
+    } finally {
+      for (const pid of kids(repo)) if (alive(pid)) process.kill(pid, 'SIGKILL')
+    }
+  })
+
+  it('K13: a model that leaves a timer open still finishes long before the timeout', async () => {
+    const repo = gateRepo([gateRow()], `setInterval(() => {}, 60_000)\n${gateModel()}`)
+    const started = Date.now()
+    const report = await verifyRun(repo.root, [], { modelTimeoutMs: 20_000 })
+    expect(report.lines.map(line => line.line)).toEqual(['pass gate. block, exhaustive (3 states)'])
+    expect(Date.now() - started).toBeLessThan(15_000)
   })
 })
