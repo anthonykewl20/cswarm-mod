@@ -355,13 +355,18 @@ describe('fix 3: the verify-ledger models run in the gates', () => {
     expect(decisionsOf(run).filter(text => text.startsWith('VERIFY_RUN T1'))).toHaveLength(2)
     // The row was re-run on the repaired bytes and committed with the task.
     const [row] = stagingRows(repo)
-    expect(row).toMatchObject({ property_id: 'escrow-conserves', status: 'pass', tier: 'exhaustive', red_proven: true })
+    // v0.1.16 P1-4: was tier 'exhaustive'; the escrow's unbound exports leave surviving mutants, so bounded.
+    expect(row).toMatchObject({ property_id: 'escrow-conserves', status: 'pass', tier: 'bounded', red_proven: true })
     expect(row?.files_sha256).not.toBe(before?.files_sha256)
   })
 
-  it('VERIFY_LEDGER_RED_UNPROVEN: a touched model no planted mutant can fail stops the task (and is a verify failure)', { timeout: SLOW }, async () => {
+  // v0.1.16 P1-5: `verify run` used to pass this blind model (bounded, red unproven) and only the gate's
+  // later mutate refused it; now verify run itself fails PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS.
+  it('PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: a touched model no planted mutant can fail stops the task (and is a verify failure)', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/counter.mjs': COUNTER, 'verify/models/counter.model.mjs': BLIND_COUNTER_MODEL, 'verify/ledger.tsv': serializeVerifyLedger([COUNTER_ROW]) })
-    expect((await verifyRun(repo.root)).ok).toBe(true)
+    const first = await verifyRun(repo.root)
+    expect(first.ok).toBe(false)
+    expect(first.lines.map(line => line.line)).toEqual(['FAIL counter. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0/1 planted mutants made the model fail (1/1 sites); survived: src/counter.mjs:3 >=->>; the model never checks what the code returns'])
     repo.commit('verify run')
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [escrowTask('T1', ['src/counter.mjs']) as never]),
@@ -369,13 +374,13 @@ describe('fix 3: the verify-ledger models run in the gates', () => {
     })
     const run = await runMission(repo, escrowMission(), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^VERIFY_LEDGER_RED_UNPROVEN: T1: NEVER_FAILED counter \(no planted mutant or base run ever made it fail\)/)
-    // A repair pass was offered, and the full mutant tally was tried before refusing.
+    expect(run.result.reason).toMatch(/^PROPERTY_VIOLATED: T1: model counter failed on the changed code: FAIL counter\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0\/1 planted mutants made the model fail .*survived: src\/counter\.mjs:4 >=->>/)
+    // A repair pass was offered before refusing.
     expect(transport.ids()).toContain('w1-T1-gatefix')
     // Telemetry files the stop as a verify failure, not a transport error.
     const rows = readTelemetryOutcomes(outcomesPath(repo.root)).rows.filter(row => row.task_id === 'T1')
     expect(rows.at(-1)?.review.failure_category).toBe('VERIFY_FAIL')
-    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_MUTATE T1'))).toBe('VERIFY_MUTATE T1: FAIL counter. mutants 0/1 killed (1/1 sites, cap 12); survived: src/counter.mjs:4 >=->>')
+    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_RUN T1'))).toMatch(/^VERIFY_RUN T1: FAIL counter\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: /)
   })
 
   it('a bounded model that really pins the code earns red_proven from the gate\'s mutant tally and the task merges', { timeout: SLOW }, async () => {

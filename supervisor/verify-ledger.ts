@@ -310,7 +310,8 @@ export function verifyStatus(root: string, now: () => number = () => performance
 // ---------------------------------------------------------------------------------------------
 // cover
 
-export type CoverVerdict = { file: string; verdict: 'COVERED' | 'WAIVED' | 'NO RULE'; detail: string }
+/** v0.1.16: STALE (a covering row's bytes drifted) and BROKEN (FAIL, BROKEN, NEVER_RUN or NEVER_FAILED) are not COVERED. */
+export type CoverVerdict = { file: string; verdict: 'COVERED' | 'STALE' | 'BROKEN' | 'WAIVED' | 'NO RULE'; detail: string }
 
 /** Code files git shows as changed against HEAD (staged, unstaged, untracked), test and verify files left out. */
 export function changedCodeFiles(root: string): string[] {
@@ -330,7 +331,11 @@ export function changedCodeFiles(root: string): string[] {
   }
 }
 
-/** `verify cover`: for each file, the rows covering it (COVERED), a waiver (WAIVED) or NO RULE. */
+/**
+ * `verify cover`: for each file, COVERED only when every live row covering it passes now (status
+ * pass, bytes match files_sha256, red proven); else STALE or BROKEN naming those rows. A waiver is
+ * WAIVED, an uncovered file NO RULE. ok: every file COVERED or WAIVED (v0.1.16).
+ */
 export function verifyCover(root: string, files?: readonly string[]): { ok: boolean; verdicts: CoverVerdict[]; lines: string[] } {
   const rows = readVerifyLedger(root)?.rows ?? []
   const asked = files === undefined || files.length === 0 ? changedCodeFiles(root) : [...files]
@@ -343,7 +348,14 @@ export function verifyCover(root: string, files?: readonly string[]): { ok: bool
     const file = raw.replace(/^\.\//, '')
     const covering = rows.filter(row => row.covered_files.includes(file))
     const live = covering.filter(row => row.tier !== 'waived')
-    if (live.length > 0) return { file, verdict: 'COVERED', detail: live.map(row => row.property_id).join(', ') }
+    if (live.length > 0) {
+      const states = live.map(row => rowStatus(root, row, view))
+      const broken = states.filter(state => state.verdict !== 'pass' && state.verdict !== 'STALE')
+      if (broken.length > 0) return { file, verdict: 'BROKEN', detail: broken.map(state => state.id).join(', ') }
+      const stale = states.filter(state => state.verdict === 'STALE')
+      if (stale.length > 0) return { file, verdict: 'STALE', detail: stale.map(state => state.id).join(', ') }
+      return { file, verdict: 'COVERED', detail: live.map(row => row.property_id).join(', ') }
+    }
     const waived = covering.find(row => row.tier === 'waived')
     if (waived !== undefined) return { file, verdict: 'WAIVED', detail: waived.status.slice('waived:'.length) }
     if (isTestFilePath(file)) return { file, verdict: 'WAIVED', detail: 'test file' }
@@ -352,13 +364,14 @@ export function verifyCover(root: string, files?: readonly string[]): { ok: bool
   })
   const lines = verdicts.map(item => (item.verdict === 'NO RULE' ? `NO RULE (${item.file})` : `${item.verdict} (${item.detail}) ${item.file}`))
   if (verdicts.length === 0) lines.push('verify cover: no changed code file')
-  return { ok: verdicts.every(item => item.verdict !== 'NO RULE'), verdicts, lines }
+  return { ok: verdicts.every(item => item.verdict === 'COVERED' || item.verdict === 'WAIVED'), verdicts, lines }
 }
 
 // ---------------------------------------------------------------------------------------------
 // run and mutate
 
-export type ModelRunOptions = { importNonce?: string; maxStates?: number; maxDepth?: number }
+/** requireCoveredCall (v0.1.16, `verify run`): a model that never calls an export of the row's covered files is SHADOW_MODEL_NO_TARGET_CALL. */
+export type ModelRunOptions = { importNonce?: string; maxStates?: number; maxDepth?: number; requireCoveredCall?: boolean }
 
 /** Runs one block / seam row's model in `root` (block models must answer all six questions). */
 export async function runRowModel(root: string, row: VerifyRow, options: ModelRunOptions = {}): Promise<PropertyCheckResult> {
@@ -371,6 +384,7 @@ export async function runRowModel(root: string, row: VerifyRow, options: ModelRu
     repo: root,
     exportName: row.model_export.slice(hash + 1),
     requireSixQuestions: row.kind === 'block',
+    ...(options.requireCoveredCall === true ? { coveredFiles: row.covered_files } : {}),
     ...(options.importNonce === undefined ? {} : { importNonce: options.importNonce }),
     ...(options.maxStates === undefined ? {} : { maxStates: options.maxStates }),
     ...(options.maxDepth === undefined ? {} : { maxDepth: options.maxDepth }),
@@ -420,6 +434,34 @@ export function modelTier(result: Pick<PropertyCheckResult, 'ok' | 'assurance_le
   return 'bounded'
 }
 
+export type MutantVerdict = { ok: boolean; status: 'pass' | 'fail'; tier: VerifyTier; red_proven: boolean; code?: 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS' | 'SURVIVING_MODEL_MUTANT'; note: string }
+
+/**
+ * v0.1.16 the verdict a passing BFS earns after its mutants ran (`verify run` re-mutates every time).
+ * Mutable sites but 0 killed: PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS (fail). Some survived: a row
+ * whose ledger tier claims exhaustive fails SURVIVING_MODEL_MUTANT (naming the survivors; tier kept,
+ * so it holds until the model is strengthened or the tier is lowered in a reviewable diff), any other
+ * row passes as bounded. exhaustive only for a complete BFS with killed === tested > 0, or 0
+ * mutable sites (pure constant tables) on a row already red-proven.
+ */
+export function mutantVerdict(row: Pick<VerifyRow, 'tier' | 'red_proven'>, result: Pick<PropertyCheckResult, 'ok' | 'assurance_level' | 'truncated' | 'states_visited' | 'liveness_verdict'>, tally: MutantTally): MutantVerdict {
+  const complete = result.ok && result.assurance_level === 'exhaustive' && !result.truncated && result.states_visited >= 2
+  const notes: string[] = result.truncated ? [`liveness ${result.liveness_verdict}`] : []
+  const survived = `survived: ${tally.survivors.slice(0, 3).join(', ')}`
+  const pass = (tier: VerifyTier, red: boolean, note?: string): MutantVerdict => ({ ok: true, status: 'pass', tier, red_proven: red, note: [...notes, ...(note === undefined ? [] : [note])].join(', ') })
+  if (tally.skipped !== undefined) return pass('bounded', row.red_proven, `mutants skipped (${tally.skipped})`)
+  if (tally.tested === 0) {
+    if (tally.total_sites === 0 && complete && row.red_proven) return pass('exhaustive', true)
+    return pass('bounded', row.red_proven, notes.length > 0 ? undefined : 'no planted mutant failed it')
+  }
+  if (tally.killed === 0) return { ok: false, status: 'fail', tier: 'unverified', red_proven: false, code: 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', note: `0/${tally.tested} planted mutants made the model fail (${tally.tested}/${tally.total_sites} sites); ${survived}; the model never checks what the code returns` }
+  if (tally.killed < tally.tested) {
+    if (row.tier === 'exhaustive') return { ok: false, status: 'fail', tier: 'exhaustive', red_proven: true, code: 'SURVIVING_MODEL_MUTANT', note: `${tally.killed}/${tally.tested} mutants killed; ${survived}; strengthen the model or set the row's tier to bounded` }
+    return pass('bounded', true, `${tally.killed}/${tally.tested} mutants killed; ${survived}`)
+  }
+  return complete ? pass('exhaustive', true) : pass('bounded', true, notes.length > 0 ? undefined : 'no planted mutant failed it')
+}
+
 /** A typo'd id must not pass as "nothing to run". */
 function unknownIds(rows: readonly VerifyRow[], ids: readonly string[]): string[] {
   const known = new Set(rows.map(row => row.property_id))
@@ -430,8 +472,10 @@ export type RunLine = { id: string; ok: boolean; line: string; counterexample?: 
 
 /**
  * `verify run`: re-runs every block / seam model (or the ids given), audits static rows, and syncs
- * each row's files_sha256, status, tier and updated_commit. A model passes as exhaustive only after
- * a planted mutant fails it (up to 3 tried here; `verify mutate` takes the full stratified tally).
+ * each row's files_sha256, status, tier and updated_commit. v0.1.16: a row whose covered file is
+ * missing (or a symlink out of the repo, or a directory) is BROKEN before anything runs; each
+ * passing model is re-mutated every run (adaptive cap; mutantVerdict), so a STALE row never gets
+ * exhaustive back without its mutants being killed again.
  * test:anchor rows are run by the swarm's verify gate, never from the ledger (zero RCE).
  */
 export async function verifyRun(root: string, ids: readonly string[] = [], options: { write?: boolean } = {}): Promise<{ ok: boolean; lines: RunLine[]; errors: string[] }> {
@@ -443,8 +487,15 @@ export async function verifyRun(root: string, ids: readonly string[] = [], optio
   const commit = headCommit(root)
   const out: RunLine[] = []
   const rows = ledger.rows.map(row => ({ ...row }))
+  const view = fileView(root)
   for (const row of rows) {
     if (ids.length > 0 && !ids.includes(row.property_id)) continue
+    const missing = row.covered_files.find(path => view.real(path) === undefined)
+    if (missing !== undefined) {
+      if (row.tier !== 'waived') Object.assign(row, { status: 'fail', tier: 'unverified', updated_commit: commit })
+      out.push({ id: row.property_id, ok: false, line: `BROKEN (missing covered file: ${missing}) ${row.property_id}` })
+      continue
+    }
     if (row.kind === 'test') {
       out.push({ id: row.property_id, ok: true, line: `skip ${row.property_id}. test:anchor rows run in the swarm verify gate` })
       continue
@@ -459,7 +510,7 @@ export async function verifyRun(root: string, ids: readonly string[] = [], optio
     const started = performance.now()
     let result: PropertyCheckResult
     try {
-      result = await runRowModel(root, row, { importNonce: nextNonce() })
+      result = await runRowModel(root, row, { importNonce: nextNonce(), requireCoveredCall: true })
     } catch (error) {
       Object.assign(row, { status: 'fail', tier: 'unverified', updated_commit: commit })
       out.push({ id: row.property_id, ok: false, line: `FAIL ${row.property_id}. ${error instanceof Error ? error.message : String(error)}` })
@@ -472,18 +523,32 @@ export async function verifyRun(root: string, ids: readonly string[] = [], optio
       out.push({ id: row.property_id, ok: false, line: `FAIL ${row.property_id}. ${result.code}: ${cx.replace(/^FAIL /, '')}`, counterexample: cx })
       continue
     }
-    let red = row.red_proven
-    if (!red && result.assurance_level === 'exhaustive') red = (await mutateRow(root, row, result, elapsed, 3)).killed > 0
-    const tier = modelTier(result, red)
-    Object.assign(row, { status: 'pass', tier, red_proven: red, files_sha256: filesSha256(root, pinnedFiles(row)), updated_commit: commit })
-    const note = tier === 'bounded' ? (result.truncated ? `, liveness ${result.liveness_verdict}` : ', no planted mutant failed it') : ''
-    out.push({ id: row.property_id, ok: true, line: `pass ${row.property_id}. ${row.kind}, ${tierLabel(tier)} (${result.states_visited} states${note})` })
+    const tally = await mutateRow(root, row, result, elapsed)
+    const verdict = mutantVerdict(row, result, tally)
+    Object.assign(row, {
+      status: verdict.status,
+      tier: verdict.tier,
+      red_proven: verdict.red_proven,
+      ...(tally.skipped === undefined ? { mutants: `${tally.killed}/${tally.tested}/${tally.total_sites}` } : {}),
+      files_sha256: filesSha256(root, pinnedFiles(row)),
+      updated_commit: commit,
+    })
+    const note = verdict.note === '' ? '' : `, ${verdict.note}`
+    out.push(
+      verdict.ok
+        ? { id: row.property_id, ok: true, line: `pass ${row.property_id}. ${row.kind}, ${tierLabel(verdict.tier)} (${result.states_visited} states${note})` }
+        : { id: row.property_id, ok: false, line: `FAIL ${row.property_id}. ${verdict.code}: ${verdict.note}` },
+    )
   }
   if (options.write !== false) writeVerifyLedger(root, rows)
   return { ok: out.every(line => line.ok), lines: out, errors: [] }
 }
 
-/** `verify mutate`: the full stratified tally per model row; updates red_proven and mutants=<killed>/<tested>/<total_sites>. */
+/**
+ * `verify mutate`: the full stratified tally per model row; sets red_proven (killed > 0) and
+ * mutants=<killed>/<tested>/<total_sites>. v0.1.16: a pass row none of whose mutants failed it, or an
+ * exhaustive one with a survivor, is set to fail.
+ */
 export async function verifyMutate(root: string, ids: readonly string[] = []): Promise<{ ok: boolean; lines: string[]; errors: string[] }> {
   const ledger = readVerifyLedger(root)
   if (ledger === undefined) return { ok: true, lines: [], errors: [] }
@@ -507,8 +572,11 @@ export async function verifyMutate(root: string, ids: readonly string[] = []): P
       lines.push(`skip ${row.property_id}. ${tally.skipped} (baseline ${tally.baseline_ms}ms > 5000ms)`)
       continue
     }
-    row.red_proven = row.red_proven || tally.killed > 0
+    // v0.1.16: the tally replaces the old proof, and a passing row it refutes is no longer pass.
+    if (tally.tested > 0) row.red_proven = tally.killed > 0
     row.mutants = `${tally.killed}/${tally.tested}/${tally.total_sites}`
+    if (row.status === 'pass' && tally.tested > 0 && tally.killed === 0) Object.assign(row, { status: 'fail', tier: 'unverified' })
+    else if (row.status === 'pass' && row.tier === 'exhaustive' && tally.killed < tally.tested) row.status = 'fail'
     if (row.tier === 'exhaustive' && !row.red_proven) row.tier = 'bounded'
     if (tally.tested === 0) {
       // Zero mutants run is no evidence: the model binds none of the row's covered files, or they hold no mutable token.
