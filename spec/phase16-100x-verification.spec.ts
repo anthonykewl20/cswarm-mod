@@ -430,15 +430,16 @@ describe('property checker v0.1.16 options', () => {
     expect(missing.message).toBe('the model file has no export named nope')
   })
 
-  it('importNonce loads a fresh module instance, so a file mutated on disk is seen', async () => {
+  it('each model run is its own process (W1-B r3), so a file mutated on disk is seen, and so is its restore', async () => {
     const repo = escrowRepo()
-    const opts = { modelPath: join(repo.root, MODEL_PATH), repo: repo.root, exportName: 'escrowModel' }
-    expect((await checkPropertyModel({ ...opts, importNonce: 'n1' })).ok).toBe(true)
+    const r = row({ property_id: 'escrow-conserves' })
+    expect((await runRowModel(repo.root, r)).ok).toBe(true)
     writeFileSync(join(repo.root, 'src/escrow.mjs'), BUGGY_ESCROW)
-    const fresh = await checkPropertyModel({ ...opts, importNonce: 'n2' })
+    const fresh = await runRowModel(repo.root, r)
     expect(fresh.code).toBe('INVARIANT_VIOLATED')
-    // The same nonce reuses the cached (correct) instance: the nonce is what makes it fresh.
-    expect((await checkPropertyModel({ ...opts, importNonce: 'n1' })).ok).toBe(true)
+    // No module cache survives between runs: the restored bytes pass again.
+    writeFileSync(join(repo.root, 'src/escrow.mjs'), ESCROW)
+    expect((await runRowModel(repo.root, r)).ok).toBe(true)
   })
 
   it('a shadow model that never calls the target is SHADOW_MODEL_NO_TARGET_CALL', async () => {
@@ -466,6 +467,8 @@ describe('verify mutate and the adaptive cap', () => {
     const repo = escrowRepo()
     const sites = wholeFileSites(repo.root, ['src/escrow.mjs']).length
     expect(sites).toBe(15)
+    // W1-B r3 F5: mutate never upgrades, so the row is synced (pass, red proven) by `verify run` first.
+    await verifyRun(repo.root)
     const mutate = await verifyMutate(repo.root)
     expect(mutate.errors).toEqual([])
     const r = ledgerRow(repo, 'escrow-conserves')
@@ -479,7 +482,10 @@ describe('verify mutate and the adaptive cap', () => {
   })
 
   it('zero planted mutants is never a pass', async () => {
-    const repo = escrowRepo({ 'src/plain.mjs': 'export const plain = 1\n' }, [row({ property_id: 'escrow-conserves', covered_files: ['src/plain.mjs'] })])
+    const plain = row({ property_id: 'escrow-conserves', covered_files: ['src/plain.mjs'], status: 'pass', tier: 'bounded' })
+    const repo = escrowRepo({ 'src/plain.mjs': 'export const plain = 1\n' }, [plain])
+    // W1-B r3 F5: mutate judges only a row that passes now, so the row is hand-pinned pass (NEVER_FAILED: red never proven).
+    writeFileSync(join(repo.root, 'verify/ledger.tsv'), serializeVerifyLedger([{ ...plain, files_sha256: filesSha256(repo.root, pinnedFiles(plain)) }]))
     const mutate = await verifyMutate(repo.root)
     expect(mutate.ok).toBe(false)
     expect(mutate.lines).toEqual(['FAIL escrow-conserves. no mutant could be planted (0 site(s) in the covered files)'])

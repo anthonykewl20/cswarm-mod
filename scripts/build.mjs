@@ -11,6 +11,7 @@ const entries = {
   'harvest-telemetry': 'supervisor/harvest-telemetry.ts',
   'code-review-check': 'supervisor/code-review-check.ts',
   'property-check': 'supervisor/property-checker.ts',
+  'verify-row-runner': 'supervisor/verify-row-runner.ts',
   'enterprise-soak': 'supervisor/enterprise-soak.ts',
 }
 

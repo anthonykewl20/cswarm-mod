@@ -102,7 +102,7 @@ import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, changedEditTargets, findMutationSites, opaqueLinesOf, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, testFilesOf } from './mutation-gate'
 import { breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
 import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
-import type { RowStatus, VerifyRow } from './verify-ledger'
+import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH } from '../shared/verify-paths'
 import { DIRECT_PLANNER_DECISION, directPlanTask } from './direct-planner'
 import {
@@ -3115,19 +3115,26 @@ export class SwarmEngine {
       const reconciled = reconcileMergedVerifyLedger(mergedText)
       const verifyLedger = parseVerifyLedger(reconciled)
       if (reconciled !== mergedText) writeFileAtomic(ledgerFile, reconciled, 0o644)
-      const models = await verifyRun(staging, [], { write: true }).catch((error: unknown) => ({ ok: false, lines: [], errors: [messageOf(error)] }))
+      const models = await verifyRun(staging, [], { write: true }).catch((error: unknown) => ({ ok: false, lines: [] as RunLine[], errors: [messageOf(error)], unsettled: [] as RowStatus[] }))
       this.throwIfAborted()
-      this.settleStagingVerifyLedger(wave, mergedText, reconciled, models.ok && models.errors.length === 0, runnable.length > 0 && failed.length === 0 ? waveChanged : [])
-      const bad = models.lines.filter(line => !line.ok)
+      // v0.1.16: the wave gate fails only on rows that fail, are BROKEN or STALE on the merged tree,
+      // never on a merely unsettled one (NEVER_FAILED, NEVER_RUN, a skipped test row); `verify run`'s
+      // exit 1 on those stays a CLI rule.
+      const bad: { id: string; code: string; line: string; counterexample?: string }[] = [
+        ...models.lines.filter(line => !line.ok).map(line => ({ id: line.id, code: line.code ?? 'FAIL', line: line.line, ...(line.counterexample === undefined ? {} : { counterexample: line.counterexample }) })),
+        ...(models.unsettled ?? []).filter(state => state.verdict === 'FAIL' || state.verdict === 'BROKEN' || state.verdict === 'STALE').map(state => ({ id: state.id, code: state.verdict, line: `${state.verdict} ${state.id}. ${state.detail}` })),
+      ]
+      const held = models.errors.length === 0 && bad.length === 0
+      this.settleStagingVerifyLedger(wave, mergedText, reconciled, held, runnable.length > 0 && failed.length === 0 ? waveChanged : [])
       const ran = models.lines.filter(line => !line.line.startsWith('skip '))
-      record('PROPERTY_MODELS', models.ok ? 'PASS' : 'FAIL', models.errors.length > 0 ? `${VERIFY_LEDGER_PATH}: ${models.errors.slice(0, 2).join('; ')}` : bad.length === 0 ? `${ran.length} model / static row(s) hold on the merged tree` : bad.map(line => line.line).join(' | '))
-      if (!models.ok) {
+      record('PROPERTY_MODELS', held ? 'PASS' : 'FAIL', models.errors.length > 0 ? `${VERIFY_LEDGER_PATH}: ${models.errors.slice(0, 2).join('; ')}` : bad.length === 0 ? `${ran.length} model / static row(s) hold on the merged tree` : bad.map(line => line.line).join(' | '))
+      if (!held) {
         const covered = (id: string): string[] => verifyLedger.rows.find(row => row.property_id === id)?.covered_files ?? []
         const files = models.errors.length > 0 ? [...owned].filter(file => file === VERIFY_LEDGER_PATH) : bad.flatMap(line => covered(line.id))
         const first = bad[0]
         failures.push({
           gate: 'PROPERTY_MODELS',
-          summary: models.errors.length > 0 ? `${VERIFY_LEDGER_PATH} does not parse on the merged tree` : `${bad.length} verify-ledger row(s) fail on the merged tree (${bad.map(line => line.id).join(', ')})`,
+          summary: models.errors.length > 0 ? `${VERIFY_LEDGER_PATH} does not parse on the merged tree` : `${bad.length} verify-ledger row(s) fail on the merged tree (${bad.map(line => `${line.id}: ${line.code}`).join(', ')})`,
           fixes: fixesFor('PROPERTY_MODELS', files.length > 0 ? files : waveSources, first === undefined ? `${VERIFY_LEDGER_PATH}: ${models.errors.slice(0, 2).join('; ')}` : `${first.line}${first.counterexample === undefined ? '' : ` Counterexample: ${first.counterexample}`}`, 'make every touched model hold on the merged code; never weaken a model or delete its row'),
         })
       }

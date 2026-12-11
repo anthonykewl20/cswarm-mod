@@ -42,7 +42,6 @@
 // assurance_level is 'exhaustive' only when the whole reachable space was explored (no cap hit, no
 // early stop) and non-vacuity held; otherwise 'bounded'. ok:false never upgrades it.
 import { realpathSync, statSync } from 'node:fs'
-import { registerHooks } from 'node:module'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -157,8 +156,6 @@ export type PropertyCheckOptions = {
   requireLiveness?: boolean
   /** v0.1.16 verify ledger: the model's named export (`verify/models/<block>.model.mjs#<export>`); default: `default`, then `model`. */
   exportName?: string
-  /** v0.1.16 verify ledger: a fresh module graph (the model, its targets and every file module they import, node_modules aside), so a planted mutant is re-read, never cached. */
-  importNonce?: string
   /** v0.1.16 block models: refuse a model that leaves one of the six questions unanswered (sixQuestionGaps). */
   requireSixQuestions?: boolean
   /** v0.1.16 verify ledger: the row's covered files; a model that never calls an export of one is SHADOW_MODEL_NO_TARGET_CALL. */
@@ -558,27 +555,6 @@ export async function checkPropertyModel(options: PropertyCheckOptions): Promise
   return result
 }
 
-const MUTANT_QUERY = /[?&]cswarm-mutant=[^&#]*/
-let freshGraphHook = false
-/**
- * v0.1.16 a fresh module graph per mutant run: once registered, a resolve hook gives every file:
- * module imported by a `?cswarm-mutant=<nonce>` module the same query, so a helper the target
- * imports (not only the model and targetExports) is re-read from disk for each mutant instead of
- * served from Node's module cache. Packages under node_modules keep their single instance.
- */
-function ensureFreshGraphHook(): void {
-  if (freshGraphHook) return
-  freshGraphHook = true
-  registerHooks({
-    resolve(specifier, context, next) {
-      const resolved = next(specifier, context)
-      const tag = context.parentURL === undefined ? null : MUTANT_QUERY.exec(context.parentURL)
-      if (tag === null || !resolved.url.startsWith('file:') || resolved.url.includes('?') || resolved.url.includes('/node_modules/')) return resolved
-      return { ...resolved, url: `${resolved.url}?${tag[0].slice(1)}` }
-    },
-  })
-}
-
 async function explore(
   modelAbs: string,
   repoReal: string,
@@ -587,11 +563,9 @@ async function explore(
   requireLiveness: boolean,
   result: PropertyCheckResult,
   fail: (code: PropertyFailureCode, message: string, counterexample?: Counterexample) => void,
-  options: Pick<PropertyCheckOptions, 'exportName' | 'importNonce' | 'requireSixQuestions' | 'coveredFiles'> = {},
+  options: Pick<PropertyCheckOptions, 'exportName' | 'requireSixQuestions' | 'coveredFiles'> = {},
 ): Promise<boolean> {
-  if (options.importNonce !== undefined) ensureFreshGraphHook()
-  const fresh = (href: string): string => (options.importNonce === undefined ? href : `${href}?cswarm-mutant=${encodeURIComponent(options.importNonce)}`)
-  const mod = (await import(fresh(pathToFileURL(modelAbs).href))) as Record<string, unknown>
+  const mod = (await import(pathToFileURL(modelAbs).href)) as Record<string, unknown>
   if (options.exportName !== undefined && !Object.hasOwn(mod, options.exportName)) throw new CheckFailure('MODEL_INVALID', `the model file has no export named ${clip(options.exportName, 80)}`)
   const raw = options.exportName === undefined ? (mod.default ?? mod.model) : mod[options.exportName]
   let model = validateModel(raw)
@@ -605,7 +579,7 @@ async function explore(
   for (const target of model.targetExports) {
     const { abs, rel } = resolveTarget(repoReal, target.modulePath)
     files.add(rel)
-    const real = (await import(fresh(pathToFileURL(abs).href))) as Record<string, unknown>
+    const real = (await import(pathToFileURL(abs).href)) as Record<string, unknown>
     const bucket = (wrapped[target.modulePath] ??= {})
     for (const symbol of target.symbols) {
       const fn = real[symbol]

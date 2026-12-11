@@ -34,6 +34,7 @@
     "dist/e2e-smoke.mjs",
     "dist/harvest-telemetry.mjs",
     "dist/property-check.mjs",
+    "dist/verify-row-runner.mjs",
     "scripts/e2e-smoke.mjs",
     "scripts/harvest-telemetry.mjs",
     "scripts/property-check.mjs",

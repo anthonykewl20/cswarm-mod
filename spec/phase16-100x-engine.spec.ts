@@ -518,10 +518,69 @@ describe('fix 3: the merged verify ledger', () => {
     ])
     expect(checks[0]?.detail).toMatch(/^FAIL escrow-big\. INVARIANT_VIOLATED: /)
     const fixer = transport.calls.find(call => (call.task as TaskPacket | undefined)?.task_id.startsWith('fix-'))
+    // W1-B r3 F2: the wave failure names each failing row with its code.
+    expect(decisionsOf(run).find(text => text.startsWith('INTEGRATION_MERGE_VERIFY_FAILED'))).toContain('1 verify-ledger row(s) fail on the merged tree (escrow-big: INVARIANT_VIOLATED)')
     expect(fixer?.prompt.userMessage).toMatch(/PROPERTY_MODELS[\s\S]*Counterexample: FAIL inv:conserves-cents/)
     expect(stagingRows(repo).map(row => [row.property_id, row.status, row.red_proven])).toEqual([
       ['escrow-big', 'pass', true],
       ['escrow-conserves', 'pass', true],
     ])
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// W1-B r3: the wave gate fails only on fail / BROKEN / STALE rows; a looping mutant cannot hang a mission
+
+describe('W1-B r3: verify-ledger gates in a mission', () => {
+  it('F2: an untouched 0-site row whose red was never proven (NEVER_FAILED) does not block the wave: the mission is DONE', { timeout: SLOW }, async () => {
+    const FLAT = 'export function bump(n, by) {\n  return { next: Math.hypot(n, by) }\n}\n'
+    const flatModel = counterModel({ initial: '0', step: 'c.bump(s, by).next', postcondition: '(b, by, a) => a >= b', invariant: 's => s >= 0' }).replaceAll('src/counter.mjs', 'src/flat.mjs')
+    const FLAT_ROW = vrow({ property_id: 'flat', covered_files: ['src/flat.mjs'], model_export: 'verify/models/flat.model.mjs#counterModel' })
+    const repo = repoWith({
+      'src/counter.mjs': COUNTER,
+      'src/flat.mjs': FLAT,
+      'verify/models/counter.model.mjs': PINNED_COUNTER_MODEL,
+      'verify/models/flat.model.mjs': flatModel,
+      'verify/ledger.tsv': serializeVerifyLedger([COUNTER_ROW, FLAT_ROW]),
+    })
+    const first = await verifyRun(repo.root)
+    expect(first.lines.map(line => line.ok)).toEqual([true, true])
+    expect(first.unsettled?.map(state => `${state.id} ${state.verdict}`)).toEqual(['flat NEVER_FAILED'])
+    repo.commit('verify run')
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [escrowTask('T1', ['src/counter.mjs']) as never]),
+      worker: req => done(req, { 'src/counter.mjs': '// Steps up by a positive amount.\n' + COUNTER }),
+    })
+    const run = await runMission(repo, escrowMission(), transport)
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect(transport.ids().filter(id => id.includes('fix-'))).toEqual([])
+    const checks = (ledgerOf(repo.root).integration_checks ?? []).filter(check => check.gate === 'PROPERTY_MODELS')
+    expect(checks.map(check => check.status)).toEqual(['PASS'])
+  })
+
+  it('F1: a task whose covered file has a looping mutant finishes the gates (timeout = killed) and the mission is DONE', { timeout: 150_000 }, async () => {
+    const HANG = 'export function dispatch(used, limit) {\n  let n = 0\n  let full = false\n  while (n < limit && !full) {\n    n += 1\n  }\n  return used >= 0 && used < n ? used + 1 : -1\n}\n'
+    const MODEL = `let d
+export const gateModel = {
+  targetExports: [{ modulePath: 'src/dispatcher.mjs', symbols: ['dispatch'] }],
+  bind(e) { d = e['src/dispatcher.mjs'] },
+  initialStates: [{ used: 0 }],
+  actions: { take: { inputs: [1], precondition: s => s.used < 2,
+      step: (s, n) => { const r = d.dispatch(s.used, 2); return r === -1 ? { refused: true } : { used: r } },
+      postcondition: (b, n, a) => a.used === b.used + n } },
+  invariants: { 'never-over': s => s.used <= 2 },
+  liveness: { full: { isGoal: s => s.used === 2 } },
+}
+`
+    const ROW = vrow({ property_id: 'gate', covered_files: ['src/dispatcher.mjs'], model_export: 'verify/models/gate.model.mjs#gateModel' })
+    const repo = repoWith({ 'src/dispatcher.mjs': HANG, 'verify/models/gate.model.mjs': MODEL, 'verify/ledger.tsv': serializeVerifyLedger([ROW]) })
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [escrowTask('T1', ['src/dispatcher.mjs']) as never]),
+      worker: req => done(req, { 'src/dispatcher.mjs': '// Hands out the next slot.\n' + HANG }),
+    })
+    const run = await runMission(repo, escrowMission(), transport)
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_RUN T1'))).toMatch(/^VERIFY_RUN T1: pass gate\. block, exhaustive \(3 states\)/)
+    expect(stagingRows(repo)[0]).toMatchObject({ property_id: 'gate', status: 'pass', tier: 'exhaustive', red_proven: true })
   })
 })

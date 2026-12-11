@@ -2,15 +2,17 @@
 // planted mutants of the code it covers, exhaustive only on a full kill (re-mutated after STALE),
 // constant checks and shadow models refused, a missing covered file BROKEN, and `verify cover`
 // COVERED only for a row that passes now.
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { checkPropertyModel, isConstantTrueCheck, PROPERTY_FAILURE_CODES } from '../supervisor/property-checker'
-import { filesSha256, mutantVerdict, mutateRow, pinnedFiles, readVerifyLedger, runRowModel, serializeVerifyLedger, verifyCover, verifyMain, verifyMutate, verifyRun, verifyStatus } from '../supervisor/verify-ledger'
+import { filesSha256, MUTANTS_PER_FILE_BEFORE_UNDETECTED, mutantVerdict, mutateRow, pinnedFiles, readVerifyLedger, runRowModel, serializeVerifyLedger, verifyCover, verifyMain, verifyMutate, verifyRun, verifyStatus } from '../supervisor/verify-ledger'
 import type { VerifyRow } from '../supervisor/verify-ledger'
 import { wholeFileSites } from '../supervisor/mutation-gate'
+import { PLUGIN_ROOT } from '../supervisor/support'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -327,8 +329,11 @@ describe('F1: every covered file with mutable sites must be bound by the model',
   })
 
   it('F1: verify mutate also fails a row whose covered file the model does not bind', async () => {
-    const repo = gateRepo([gateRow({ covered_files: ['src/gate.mjs', 'src/label.mjs'] })])
+    const passing = gateRow({ covered_files: ['src/gate.mjs', 'src/label.mjs'], status: 'pass', tier: 'bounded', red_proven: true, mutants: '1/1/1' })
+    const repo = gateRepo([passing])
     repo.write('src/label.mjs', LABEL)
+    // W1-B r3 F5: mutate re-judges only a row that passes now (a hand-pinned pass here); a fail / never-run row prints its status.
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...passing, files_sha256: filesSha256(repo.root, pinnedFiles(passing)) }]))
     const { code, out } = await cli(repo, 'mutate')
     expect(code).toBe(1)
     expect(out).toMatch(/src\/label\.mjs/)
@@ -505,6 +510,9 @@ describe('W1-B r2 F1: every covered file is mutated on a fresh module graph and 
     expect(run.out).toMatch(/^FAIL gate\. SURVIVING_MODEL_MUTANT: no mutant of src\/h1[1-3]\.mjs/)
     expect(run.code).toBe(1)
     // 15 covered files with sites outnumber the adaptive cap of 12: the cap rises to 15, one mutant each.
+    // W1-B r3 F5: mutate re-judges only a passing row, so the row is hand-pinned pass first.
+    const passing = { ...(ledgerRow(repo) as VerifyRow), status: 'pass', tier: 'bounded' as const, red_proven: true }
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...passing, files_sha256: filesSha256(repo.root, pinnedFiles(passing)) }]))
     expect((await cli(repo, 'mutate')).out).toMatch(/^FAIL gate\. mutants \d+\/\d+ killed \(\d+\/\d+ sites, cap 15\)/)
     const cover = await cli(repo, 'cover', 'src/h12.mjs', 'src/h13.mjs')
     expect(cover.code).toBe(1)
@@ -629,5 +637,246 @@ describe('W1-B r2 F6: spec gaps P1, P10, P11, P18', () => {
     const json = await cli(repo, 'cover', 'src/gate.mjs', '--json')
     expect(json.code).toBe(1)
     expect((JSON.parse(json.out) as { verdicts: { verdict: string }[] }).verdicts.map(item => item.verdict)).toEqual(['BROKEN'])
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Judge round 3 (W1-B-fix3): every model run and every mutant in its own process, with a hard timeout
+
+const CLI_BIN = join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs')
+const BACKUP = '.cswarm-mutant-backup'
+// `&&` -> `||` on line 4 never returns; the other four sites finish.
+const HANG_DISP = 'export function dispatch(used, limit) {\n  let n = 0\n  let full = false\n  while (n < limit && !full) {\n    n += 1\n  }\n  return used >= 0 && used < n ? used + 1 : -1\n}\n'
+const HANG_SITE = 'src/dispatcher.mjs:4 &&->||'
+const hangRepo = (): TempRepo => {
+  const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': HANG_DISP })
+  repo.commit('fixture')
+  return repo
+}
+
+describe('W1-B r3 F1: a mutant that never returns is detected within the timeout and its file restored', () => {
+  it('F1: the bundled `verify run` finishes; the looping mutant counts as killed and the tree is clean', { timeout: 150_000 }, () => {
+    const repo = hangRepo()
+    const out = spawnSync(process.execPath, [CLI_BIN, 'verify', 'run', '--repo', repo.root], { encoding: 'utf8', timeout: 120_000, killSignal: 'SIGKILL' })
+    expect(out.error?.message, 'verify run did not finish within 120 s').toBeUndefined()
+    expect(out.stdout).toBe('pass gate. block, exhaustive (3 states)\n')
+    expect(out.stdout).not.toContain(HANG_SITE)
+    expect(out.status).toBe(0)
+    expect(repo.git('status', '--porcelain', '--', 'src')).toBe('')
+    expect(existsSync(join(repo.root, BACKUP))).toBe(false)
+  })
+
+  it('F1: in-process verifyRun (the engine gate path) keeps the event loop alive while the looping mutant runs', { timeout: 150_000 }, async () => {
+    const repo = hangRepo()
+    let ticks = 0
+    const timer = setInterval(() => (ticks += 1), 50)
+    const report = await verifyRun(repo.root, [], { write: true }).finally(() => clearInterval(timer))
+    expect(report.lines.map(line => line.line)).toEqual(['pass gate. block, exhaustive (3 states)'])
+    expect(ticks).toBeGreaterThan(10)
+    expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(HANG_DISP)
+    const hangRow = ledgerRow(repo) as VerifyRow
+    const tally = await mutateRow(repo.root, hangRow, await runRowModel(repo.root, hangRow), 1, 50)
+    expect(tally).toMatchObject({ tested: 5, total_sites: 5 })
+    expect(tally.survivors).not.toContain(HANG_SITE)
+    expect(tally.timed_out).toBe(1)
+  })
+
+  it('F1: verify mutate also finishes and restores the file', { timeout: 150_000 }, async () => {
+    const repo = hangRepo()
+    expect((await cli(repo, 'run')).code).toBe(0)
+    const mutate = await cli(repo, 'mutate')
+    expect(mutate.out).toMatch(/^pass gate\. mutants \d\/5 killed \(5\/5 sites, cap \d+\); 1 timed out \(counted killed\)/)
+    expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(HANG_DISP)
+  })
+
+  it('F1: a model that loops on the unmutated code fails VERIFY_MODEL_TIMEOUT, exit 1, never hangs', { timeout: 60_000 }, async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': HANG_DISP.replace('n < limit && !full', 'n < limit || !full') })
+    const report = await verifyRun(repo.root, [], { modelTimeoutMs: 1_500 })
+    expect(report.lines.map(line => line.line)).toEqual([expect.stringMatching(/^FAIL gate\. VERIFY_MODEL_TIMEOUT: the model did not finish within 1500 ms/)])
+    expect(report.lines[0]?.code).toBe('VERIFY_MODEL_TIMEOUT')
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified' })
+  })
+
+  it('F1: a mutant left on disk by a killed run is restored from its backup before the next run', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA })
+    writeFileSync(join(repo.root, BACKUP), JSON.stringify({ file: 'src/dispatcher.mjs', bytes: Buffer.from(DISP).toString('base64') }))
+    repo.write('src/dispatcher.mjs', DISP.replace('used >= 0', 'used > 0'))
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toBe('restored src/dispatcher.mjs from an interrupted mutant run\npass gate. block, exhaustive (3 states)')
+    expect(code).toBe(0)
+    expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(DISP)
+    expect(existsSync(join(repo.root, BACKUP))).toBe(false)
+  })
+
+  it('F1: a backup naming a path outside the repo is refused, never written (exit 1)', async () => {
+    const repo = gateRepo()
+    writeFileSync(join(repo.root, BACKUP), JSON.stringify({ file: '../escape.mjs', bytes: Buffer.from('x').toString('base64') }))
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^BROKEN \.cswarm-mutant-backup: /)
+    expect(code).toBe(1)
+    expect(existsSync(join(repo.root, '..', 'escape.mjs'))).toBe(false)
+  })
+})
+
+describe('W1-B r3 F3/F6: CommonJS and query-string helpers are fresh in every mutant process', () => {
+  const GATE_CJS = 'function open(used, limit) {\n  return used < limit\n}\nmodule.exports = { open }\n'
+  const QUOTA_CJS = 'function hasQuota(used, limit) {\n  return used < limit\n}\nmodule.exports = { hasQuota }\n'
+
+  it('F3/G7: a single covered .cjs file with a correct model is exhaustive and COVERED', async () => {
+    const repo = gateRepo([gateRow({ covered_files: ['src/gate.cjs'] })], gateModel({ module: 'src/gate.cjs' }))
+    repo.write('src/gate.cjs', GATE_CJS)
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toBe('pass gate. block, exhaustive (3 states)')
+    expect(code).toBe(0)
+    expect(await cli(repo, 'cover', 'src/gate.cjs')).toEqual({ code: 0, out: 'COVERED (gate) src/gate.cjs' })
+  })
+
+  it('F3/G6: an ESM dispatcher importing a covered .cjs helper kills its mutants: exhaustive 3/3/3', async () => {
+    const disp = DISP.replace("import { hasQuota } from './quota.mjs'", "import quota from './quota.cjs'\nconst { hasQuota } = quota")
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.cjs'], { 'src/dispatcher.mjs': disp, 'src/quota.cjs': QUOTA_CJS })
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toBe('pass gate. block, exhaustive (3 states)')
+    expect(code).toBe(0)
+    expect(ledgerRow(repo)?.mutants).toBe('3/3/3')
+  })
+
+  it('F3/T8-CJS: a CommonJS helper broken on disk after a clean run in the same process is seen by the next run', async () => {
+    const disp = DISP.replace("import { hasQuota } from './quota.mjs'", "import { createRequire } from 'node:module'\nconst { hasQuota } = createRequire(import.meta.url)('./quota.cjs')")
+    const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': disp, 'src/quota.cjs': QUOTA_CJS })
+    expect((await cli(repo, 'run')).code).toBe(0)
+    repo.write('src/quota.cjs', QUOTA_CJS.replace('used < limit', 'used <= limit'))
+    const again = await cli(repo, 'run')
+    expect(again.out).toMatch(/^FAIL gate\. /)
+    expect(again.code).toBe(1)
+  })
+
+  it('F6: a helper imported with a query string (./quota.mjs?v=1) is re-read per mutant: exhaustive 3/3/3', async () => {
+    const disp = DISP.replace("'./quota.mjs'", "'./quota.mjs?v=1'")
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs'], { 'src/dispatcher.mjs': disp, 'src/quota.mjs': QUOTA })
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toBe('pass gate. block, exhaustive (3 states)')
+    expect(code).toBe(0)
+    expect(ledgerRow(repo)?.mutants).toBe('3/3/3')
+  })
+})
+
+describe('W1-B r3 F4: mutants do not accumulate in the parent process', () => {
+  it('F4: 50 mutants over a 200-module graph keep the parent heap growth under 100 MB', { timeout: 240_000 }, async () => {
+    const files: Record<string, string> = {}
+    const pad = `// ${'x'.repeat(20_000)}\n`
+    for (let i = 0; i < 200; i++) files[`src/lib/m${i}.mjs`] = `${pad}export const v${i} = ${i}\n`
+    files['src/lib/hub.mjs'] = `${Array.from({ length: 200 }, (_, i) => `import { v${i} } from './m${i}.mjs'`).join('\n')}\nexport const total = ${Array.from({ length: 200 }, (_, i) => `v${i}`).join(' + ')}\n`
+    files['src/gate.mjs'] = `import { total } from './lib/hub.mjs'\nexport function open(used, limit) {\n  return used < limit && total >= 0\n}\n${Array.from({ length: 60 }, (_, i) => `export function f${i}(x) {\n  return x < ${i}\n}\n`).join('')}`
+    const repo = tempRepo()
+    for (const [path, text] of Object.entries(files)) repo.write(path, text)
+    repo.write(MODEL, gateModel())
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([gateRow()]))
+    const baseline = await runRowModel(repo.root, gateRow())
+    const gc = (globalThis as { gc?: () => void }).gc
+    gc?.()
+    const before = process.memoryUsage().heapUsed
+    const tally = await mutateRow(repo.root, gateRow(), baseline, 1, 50)
+    gc?.()
+    const growth = (process.memoryUsage().heapUsed - before) / 1024 / 1024
+    expect(tally.tested).toBe(50)
+    expect(growth, `${growth.toFixed(1)} MB`).toBeLessThan(100)
+  })
+})
+
+describe('W1-B r3 F5: verify mutate never upgrades a row', () => {
+  const draft = (repo: TempRepo, p: Partial<VerifyRow>): void => repo.write('verify/ledger.tsv', serializeVerifyLedger([p.files_sha256 === undefined ? { ...gateRow(p), files_sha256: filesSha256(repo.root, pinnedFiles(gateRow(p))) } : gateRow(p)]))
+
+  it('F5/R1: a never_run row: mutate prints NEVER_RUN, exit 1, and writes no tier', async () => {
+    const repo = gateRepo()
+    const { code, out } = await cli(repo, 'mutate')
+    expect(out).toBe('NEVER_RUN gate. never synced; run `verify run`')
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'never_run', tier: 'unverified', red_proven: false, mutants: '-' })
+  })
+
+  it('F5/R2: a fail row whose code was since fixed: mutate prints FAIL, exit 1, row stays fail', async () => {
+    const repo = gateRepo()
+    draft(repo, { status: 'fail', tier: 'unverified', red_proven: true, mutants: '1/1/1' })
+    const { code, out } = await cli(repo, 'mutate')
+    expect(out).toBe('FAIL gate. the last run failed; run `verify run` first')
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified' })
+  })
+
+  it('F5/R3: a STALE row: mutate prints STALE, exit 1, the row keeps its old pin', async () => {
+    const repo = gateRepo()
+    draft(repo, { status: 'pass', tier: 'bounded', red_proven: true, mutants: '1/1/1' })
+    const pin = ledgerRow(repo)?.files_sha256
+    repo.write('src/gate.mjs', `// edited\n${GATE}`)
+    const { code, out } = await cli(repo, 'mutate')
+    expect(out).toBe('STALE gate. the covered code changed after the last sync; run `verify run` first')
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'pass', tier: 'bounded', files_sha256: pin })
+  })
+
+  it('F5: a passing bounded row whose mutants now all die is not raised to exhaustive by mutate', async () => {
+    const repo = gateRepo()
+    draft(repo, { status: 'pass', tier: 'bounded', red_proven: true, mutants: '1/1/1' })
+    const { code, out } = await cli(repo, 'mutate')
+    expect(out).toMatch(/^pass gate\. mutants 1\/1 killed/)
+    expect(code).toBe(0)
+    expect(ledgerRow(repo)?.tier).toBe('bounded')
+  })
+})
+
+describe('W1-B r3 F9: spec gaps J3, J4, J5, J6, J10', () => {
+  it('J3: a row failing SURVIVING_MODEL_MUTANT on an undetected file has red_proven false', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/label.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA, 'src/label.mjs': LABEL }, dispatchModel(`${T_DISP}, ${target('src/label.mjs', 'label')}`), { red_proven: true, status: 'pass', tier: 'bounded' })
+    const run = await verifyRun(repo.root)
+    expect(run.lines[0]?.line).toMatch(/^FAIL gate\. SURVIVING_MODEL_MUTANT: /)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified', red_proven: false })
+  })
+
+  it('J4: verify mutate on a slow suite (skip) lowers a claimed exhaustive tier to bounded', async () => {
+    const repo = gateRepo()
+    const draftRow = gateRow({ status: 'pass', tier: 'exhaustive', red_proven: true, mutants: '1/1/1' })
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...draftRow, files_sha256: filesSha256(repo.root, pinnedFiles(draftRow)) }]))
+    let clock = 0
+    vi.spyOn(performance, 'now').mockImplementation(() => (clock += 6_000))
+    const { code, out } = await cli(repo, 'mutate')
+    vi.restoreAllMocks()
+    expect(out).toMatch(/^skip gate\. slow_verify_suite \(baseline \d+ms > 5000ms\)/)
+    expect(code).toBe(0)
+    expect(ledgerRow(repo)?.tier).toBe('bounded')
+  })
+
+  it('J5: verify mutate on a model that fails unmutated sets the row fail', async () => {
+    const repo = gateRepo()
+    const draftRow = gateRow({ status: 'pass', tier: 'bounded', red_proven: true, mutants: '1/1/1' })
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...draftRow, files_sha256: filesSha256(repo.root, pinnedFiles(draftRow)) }]))
+    // The model now fails on the code, but its pinned bytes still match (a ledger hand-edit or a flaky model).
+    repo.write(MODEL, gateModel({ invariant: 's => s.used <= 1' }))
+    const pinned = { ...draftRow, files_sha256: filesSha256(repo.root, pinnedFiles(draftRow)) }
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([pinned]))
+    const { code, out } = await cli(repo, 'mutate')
+    expect(out).toBe('FAIL gate. the model fails unmutated; run `verify run` first')
+    expect(code).toBe(1)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified' })
+  })
+
+  it('J6: a ledger path under a regular file (ENOTDIR) is BROKEN, never "nothing is tracked"', async () => {
+    const repo = tempRepo()
+    repo.write('verify', 'not a directory\n')
+    const status = await cli(repo, 'status')
+    expect(status.out).toMatch(/^BROKEN verify\/ledger\.tsv: /)
+    expect(status.code).toBe(1)
+    expect(readVerifyLedger(repo.root)?.errors.length).toBeGreaterThan(0)
+  })
+
+  it('J10/F8: a file whose mutants all survive gets exactly 3 tries (cap + retries reported), never 4', async () => {
+    // Five boundary sites in src/h.mjs, none of which the model can see (it only checks h(100) > 0).
+    const H = 'export function h(x) {\n  const a = x > 1\n  const b = x > 2\n  const c = x > 3\n  const d = x > 4\n  const e = x > 5\n  return a || b || c || d || e ? 1 : 0\n}\n'
+    const step = "if (all['src/h.mjs'].h(100) !== 1) return { used: 99 };"
+    const covered = ['src/dispatcher.mjs', 'src/quota.mjs', 'src/h.mjs']
+    const repo = dispatchRepo(covered, { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA, 'src/h.mjs': H }, dispatchModel(`${T_DISP}, ${target('src/h.mjs', 'h')}`, step))
+    const row = gateRow({ covered_files: covered })
+    const tally = await mutateRow(repo.root, row, await runRowModel(repo.root, row), 1, 1)
+    expect(tally.survivors.filter(label => label.startsWith('src/h.mjs:'))).toHaveLength(MUTANTS_PER_FILE_BEFORE_UNDETECTED)
+    expect(tally).toMatchObject({ cap: 3, retries: 2, tested: 5, undetected: ['src/h.mjs'] })
   })
 })

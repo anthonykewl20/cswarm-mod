@@ -797,7 +797,7 @@ describe('swarm-doctor', () => {
     writeFileSync(join(root, 'supervisor', 'cli.ts'), '')
     expect(checkDist(root)).toMatchObject({ status: 'FAIL' })
     expect(checkDist(root).detail).toContain(`Run npm run build in ${root}`)
-    for (const name of ['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'property-check']) writeFileSync(join(root, 'dist', `${name}.mjs`), '')
+    for (const name of ['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'property-check', 'verify-row-runner']) writeFileSync(join(root, 'dist', `${name}.mjs`), '')
     const old = new Date('2020-01-01T00:00:00Z')
     for (const name of readdirSync(join(root, 'dist'))) utimesSync(join(root, 'dist', name), old, old)
     expect(checkDist(root)).toMatchObject({ status: 'WARN', detail: expect.stringContaining('Run npm run build in') })
