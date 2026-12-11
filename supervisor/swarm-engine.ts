@@ -62,6 +62,7 @@ import type {
 import { formatTokenLedgerReport, initialUiState } from '../shared/ui-state'
 import {
   assertBoardTransition,
+  assertBoardValid,
   boardExists,
   archiveIfTerminal,
   checkAnchorIntegrity,
@@ -69,13 +70,11 @@ import {
   initBoard,
   isPidAlive,
   readBoard,
-  readTaskPackets,
   recordZeroTokenStep,
   updateBoard,
   upsertLedgerEntry,
   withBoardLock,
   writeBoardAtomic,
-  writeTaskPackets,
 } from './board-store'
 import {
   ANTI_SLACK_CODES,
@@ -129,6 +128,8 @@ import {
   uncoveredFiles,
 } from './proof-ledger'
 import type { IntegrationCheck, ProofGate, ProofLedger, RunAssurance } from './proof-ledger'
+import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
+import type { VerifiedPackets } from './packet-store'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
 import { reanchorRefs } from './slice-drift'
 import {
@@ -493,7 +494,7 @@ export class SwarmEngine {
       if (board.wave_number > 0 && board.waves[board.wave_number - 1]?.phase !== 'MERGED') {
         throw new CswarmError('BOARD_NOT_RESUMABLE', `wave ${board.wave_number} has not merged`)
       }
-      readTaskPackets(this.repoRoot)
+      loadVerifiedPackets(this.repoRoot, board)
       ensureSwarmDir(this.repoRoot)
       rmSync(abortSignalPath(this.repoRoot), { force: true })
       initStagingWorktree(this.repoRoot, this.missionId, board.base_commit, { reuseExisting: true })
@@ -690,7 +691,7 @@ export class SwarmEngine {
   // Board transactions
 
   /**
-   * Read-modify-write of the board (and, with `packets`, task-packets.json) under the board lock.
+   * Read-modify-write of the board (and, with `packets`, the verified packets, re-bound on write) under the board lock.
    * A board another process marked ABORTING stays ABORTING until the engine itself ends it.
    */
   private async transact(
@@ -700,7 +701,7 @@ export class SwarmEngine {
     return withBoardLock(this.repoRoot, () => {
       const previous = readBoard(this.repoRoot)
       const board = structuredClone(previous)
-      const file = options.packets === true ? readTaskPackets(this.repoRoot) : undefined
+      const file = options.packets === true ? this.verifiedPackets(previous) : undefined
       const packets = file === undefined ? [] : structuredClone(file.packets)
       mutate(board, packets)
       if (previous.status === 'ABORTING' && board.status !== 'ABORTED' && options.allowFromAborting !== true) board.status = 'ABORTING'
@@ -708,7 +709,10 @@ export class SwarmEngine {
       const now = this.now().toISOString()
       board.updated_at = Date.parse(now) < Date.parse(previous.updated_at) ? previous.updated_at : now
       checkAnchorIntegrity(board)
-      if (file !== undefined) writeTaskPackets(this.repoRoot, { base_commit: file.base_commit, packets })
+      // v0.1.16 audit P0-2: the one writer re-binds every packet to this mission and the next plan generation.
+      // Validate before the writer bumps the generation, so a schema failure cannot leave the binding ahead of the board.
+      assertBoardValid(board)
+      if (file !== undefined) writeBoundPackets(this.repoRoot, { base_commit: file.base_commit, packets }, board)
       writeBoardAtomic(this.repoRoot, board)
       return board
     })
@@ -920,7 +924,7 @@ export class SwarmEngine {
     try {
       const board = readBoard(this.repoRoot)
       const ids = new Set(board.waves[wave - 1]?.task_ids ?? [])
-      extensions = lessonExtensionsOf(readTaskPackets(this.repoRoot).packets.filter(packet => ids.has(packet.task_id)).flatMap(packet => packet.edit_targets))
+      extensions = lessonExtensionsOf(this.verifiedPackets().packets.filter(packet => ids.has(packet.task_id)).flatMap(packet => packet.edit_targets))
     } catch {
       extensions = []
     }
@@ -1028,7 +1032,7 @@ export class SwarmEngine {
   }
 
   private packetOf(taskId: string): TaskPacket {
-    const packet = readTaskPackets(this.repoRoot).packets.find(item => item.task_id === taskId)
+    const packet = this.verifiedPackets().packets.find(item => item.task_id === taskId)
     if (packet === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${taskId} has no packet`)
     return packet
   }
@@ -1239,8 +1243,9 @@ export class SwarmEngine {
     const head = this.stagingHead()
     const entry = board.waves[wave - 1]
     if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
-    const packets = readTaskPackets(this.repoRoot).packets
-    const refreshed = new Map<string, { receipt_hash: string; measured: number; read_only_refs?: string[] }>()
+    const packets = this.verifiedPackets().packets
+    // Every packet of this wave and later ones is verified before it is re-measured or handed to a re-plan.
+    const refreshed = new Map<string, { packet: TaskPacket; receipt_hash: string; measured: number }>()
     const oversized: { task_id: string; measured_initial: number; max_initial_allowed: number; over_by: number; largest: { spec: string; tokens: number }[] }[] = []
     const drifted: string[] = []
     for (const id of entry.task_ids) {
@@ -1259,11 +1264,7 @@ export class SwarmEngine {
       const result = await this.measure(manifestOf(packet), head)
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })
       if (result.verdict === 'ADMIT' && 'receipt_hash' in result) {
-        refreshed.set(id, {
-          receipt_hash: (result as { receipt_hash: string }).receipt_hash,
-          measured: result.measured_initial,
-          ...(anchored.drift.length > 0 ? { read_only_refs: anchored.refs } : {}),
-        })
+        refreshed.set(id, { packet, receipt_hash: (result as { receipt_hash: string }).receipt_hash, measured: result.measured_initial })
       } else {
         this.splits.set(id, (this.splits.get(id) ?? 0) + 1)
         oversized.push({
@@ -1281,12 +1282,10 @@ export class SwarmEngine {
     if (oversized.length === 0) {
       await this.transact(
         (draft, list) => {
+          // The verified packet is written back whole: an edit on disk since the check is overwritten, never bound.
           for (const [id, fresh] of refreshed) {
-            const packet = list.find(item => item.task_id === id)
-            if (packet !== undefined) {
-              packet.receipt_hash = fresh.receipt_hash
-              if (fresh.read_only_refs !== undefined) packet.read_only_refs = fresh.read_only_refs
-            }
+            const index = list.findIndex(item => item.task_id === id)
+            if (index >= 0) list[index] = { ...fresh.packet, receipt_hash: fresh.receipt_hash }
             const task = draft.tasks[id]
             if (task !== undefined) task.measured_initial_tokens = fresh.measured
           }
@@ -1387,7 +1386,8 @@ export class SwarmEngine {
   private async seamCheck(wave: number, board: BoardState): Promise<void> {
     const next = board.waves[wave]
     if (next === undefined) return
-    const packets = readTaskPackets(this.repoRoot).packets
+    const packets = this.verifiedPackets().packets
+    // The seam check reads wave N+1's cards and a drift re-plan hands every later packet to the orchestrator.
     const nextTasks = next.task_ids.flatMap(id => packets.filter(packet => packet.task_id === id))
     const mergedResults = (board.waves[wave - 1]?.task_ids ?? []).flatMap(id => {
       const signals = this.taskSignals.get(id)
@@ -1601,6 +1601,21 @@ export class SwarmEngine {
     return outcome
   }
 
+  /**
+   * v0.1.16 audit P0-2: the engine's only packet read; every packet is verified on every read. A failure
+   * stops the mission with the recovery that works (a BLOCKED board is never resumed).
+   */
+  private verifiedPackets(board?: BoardState): VerifiedPackets {
+    try {
+      return loadVerifiedPackets(this.repoRoot, board)
+    } catch (error) {
+      if (!(error instanceof CswarmError)) throw error
+      const id = /^task ([^\s:,]+)/.exec(error.message)?.[1]
+      const why = oneLine(messageOf(error), 300).replace(/;? ?re-measure$/, '')
+      throw new Stop('BLOCKED', `${error.code}: ${id ?? 'packets'}: ${why}; no worker was started for it; run /swarm-reset and re-plan`, id)
+    }
+  }
+
   /** Adds the files a worker asked for to its refs and re-measures at the staging head. */
   private async remeasureWithMissing(taskId: string, missing: readonly string[]): Promise<Stop | undefined> {
     const packet = this.packetOf(taskId)
@@ -1622,11 +1637,8 @@ export class SwarmEngine {
     const receiptHash = (result as { receipt_hash: string }).receipt_hash
     await this.transact(
       (draft, list) => {
-        const item = list.find(entry => entry.task_id === taskId)
-        if (item !== undefined) {
-          item.read_only_refs = result.manifest.read_only_refs
-          item.receipt_hash = receiptHash
-        }
+        const index = list.findIndex(entry => entry.task_id === taskId)
+        if (index >= 0) list[index] = { ...packet, read_only_refs: result.manifest.read_only_refs, receipt_hash: receiptHash }
         const task = draft.tasks[taskId]
         if (task !== undefined) task.measured_initial_tokens = result.measured_initial
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: `NEED_CONTEXT ${taskId}: re-measured with ${usable.join(', ')} (${result.measured_initial} tokens)` })
@@ -1648,7 +1660,7 @@ export class SwarmEngine {
       lease = await this.gate.admit({ taskId, waveNumber: wave })
     } catch (error) {
       const code = error instanceof CswarmError ? error.code : 'SPAWN_REFUSED'
-      return { kind: 'STOP', stop: new Stop('BLOCKED', `SPAWN_REFUSED: ${code}: ${oneLine(messageOf(error), 300)}`, taskId) }
+      return { kind: 'STOP', stop: new Stop('BLOCKED', spawnRefusedText(code, messageOf(error)), taskId) }
     }
     let keepWorktree = false
     if (slot !== undefined) slot.lease = lease
@@ -2872,7 +2884,7 @@ export class SwarmEngine {
     const ledger = this.ledger()
     const waivedTasks = new Set(ledger.waivers.filter(waiver => waiver.gate === 'micro_mutation').map(waiver => waiver.scope_id))
     for (const result of ledger.mutant_results ?? []) if (result.tested > 0) waivedTasks.delete(result.scope_id)
-    const unmutated = new Set(readTaskPackets(this.repoRoot).packets.filter(packet => waivedTasks.has(packet.task_id)).flatMap(packet => packet.edit_targets))
+    const unmutated = new Set(this.verifiedPackets().packets.filter(packet => waivedTasks.has(packet.task_id)).flatMap(packet => packet.edit_targets))
     const rows = readVerifyLedger(staging)?.rows ?? []
     const excused = (problem: RowStatus): boolean => {
       const row = rows.find(item => item.property_id === problem.id)
@@ -3011,7 +3023,7 @@ export class SwarmEngine {
     const board = readBoard(this.repoRoot)
     const staging = stagingWorktreePath(this.repoRoot)
     const ledger = this.ledger()
-    const packets = readTaskPackets(this.repoRoot).packets
+    const packets = this.verifiedPackets().packets
     const owned = new Set<string>()
     for (const item of board.waves.slice(0, wave)) {
       for (const id of item.task_ids) {
@@ -3154,7 +3166,7 @@ export class SwarmEngine {
     if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
     const scope = this.reviewScope(board, wave)
     const required = scope.required
-    const packets = readTaskPackets(this.repoRoot).packets
+    const packets = this.verifiedPackets().packets
     const diff = (range: string): string => {
       const out = git(this.repoRoot, ['diff', '--no-color', '--no-ext-diff', range, '--', '.', ':(exclude).swarm'])
       if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git diff ${range} failed: ${out.stderr}`)
@@ -3344,7 +3356,7 @@ export class SwarmEngine {
     await this.setWavePhase(wave, 'FIXING', 'RUNNING')
     this.emitWave(wave, 'FIXING', `wave ${wave}: fix cycle ${cycle} (${fixes.length} fix(es))`, { review_cycle: cycle })
     const board = readBoard(this.repoRoot)
-    const packets = readTaskPackets(this.repoRoot).packets
+    const packets = this.verifiedPackets().packets
     const owners = new Map<string, TaskPacket>()
     for (const item of board.waves.slice(0, wave)) {
       for (const id of item.task_ids) {
@@ -3530,7 +3542,7 @@ export class SwarmEngine {
     })
     const ui = { ...initialUiState(false), missionId: this.missionId, phase: 'DONE' as const, agentLedger: done.agent_ledger, deterministicSteps: done.deterministic_zero_token_steps }
     // v0.1.16 Michelin: hard-to-reverse tasks are named in the wake-up, for a deliberate merge.
-    const oneWay = readTaskPackets(this.repoRoot)
+    const oneWay = this.verifiedPackets()
       .packets.filter(packet => isOneWayDoor(packet))
       .map(packet => `${ONE_WAY_DOOR_CALLOUT} ${packet.task_id}: ${oneLine(packet.spec_card?.why ?? packet.title, 140)}`)
     const summary = [
@@ -3562,6 +3574,14 @@ export class SwarmEngine {
 /** `1 wave`, `2 waves`: never `wave(s)`. */
 export function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`
+}
+
+const RESET_ADVICE_CODES = /^(MANIFEST_RECEIPT_MISMATCH|RECEIPT_SPEC_CARD_TAMPERED|INVALID_RECEIPT|INVALID_RECEIPT_SIGNATURE|MISSING_RECEIPT)$/
+
+/** The one-line BLOCKED reason when the spawn gate refuses; a receipt/tamper refusal says how to recover. */
+export function spawnRefusedText(code: string, message: string): string {
+  const text = `SPAWN_REFUSED: ${code}: ${oneLine(message, 300)}`
+  return RESET_ADVICE_CODES.test(code) && !text.includes('/swarm-reset') ? `${text}; run /swarm-reset and re-plan` : text
 }
 
 const STAGED_SUBJECT = /^cswarm\([^)]*\): (?:merge )?([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s|$)/

@@ -129,6 +129,11 @@ export const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 export const POLICY_PATH = join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'config', 'budget-policy.json')
 export const EXECUTION_PLAN_TEMPLATE_PATH = join(PLUGIN_ROOT, 'skills', 'board-orchestration', 'templates', 'execution-plan.md')
 
+/** v0.1.16: the receipt's spec_card_sha256: sha256 hex of canonicalJson(card), or "none" when the task has no card. */
+export function specCardSha256(card: unknown): string {
+  return card === undefined ? 'none' : sha256Hex(canonicalJson(card))
+}
+
 export function sha256Hex(data: string | Uint8Array): string {
   return createHash('sha256').update(data).digest('hex')
 }

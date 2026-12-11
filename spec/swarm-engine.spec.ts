@@ -8,7 +8,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { anchorHashPreimage, validateSwarmEvent } from '../shared/schemas'
 import type { BoardState, MissionPacket, OutcomeAnchor, ProofContract, ReviewPacket, SwarmEvent, TaskPacket } from '../shared/schemas'
-import { readBoard, readTaskPackets, updateBoard } from '../supervisor/board-store'
+import { readBoard, updateBoard } from '../supervisor/board-store'
+import { loadVerifiedPackets } from '../supervisor/packet-store'
 import { CircuitBreaker, SOFT_CAP_WRAP_UP_MESSAGE, capResultPacket, stepContextOf } from '../supervisor/circuit-breaker'
 import {
   ORCHESTRATOR_SYSTEM_PROMPT,
@@ -648,13 +649,13 @@ describe('swarm engine', () => {
     const transport = new ScriptedTransport({
       orchestrator: async req => {
         const out = await planVia(req, cands)
-        planned = Object.fromEntries(readTaskPackets(repo.root).packets.map(packet => [packet.task_id, packet.receipt_hash]))
+        planned = Object.fromEntries(loadVerifiedPackets(repo.root).packets.map(packet => [packet.task_id, packet.receipt_hash]))
         return out
       },
     })
     const { result, board } = await runMission(repo, mission, transport)
     expect(result.status).toBe('DONE')
-    const t2 = readTaskPackets(repo.root).packets.find(packet => packet.task_id === 'T2') as TaskPacket
+    const t2 = loadVerifiedPackets(repo.root).packets.find(packet => packet.task_id === 'T2') as TaskPacket
     expect(t2.receipt_hash).not.toBe(planned.T2)
     const receipt = JSON.parse(readFileSync(join(repo.root, '.swarm', 'receipts', `${t2.receipt_hash}.json`), 'utf8')) as { git_head: string }
     expect(receipt.git_head).toBe(board.waves[0]?.merged_commit)

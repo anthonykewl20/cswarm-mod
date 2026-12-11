@@ -37,11 +37,12 @@ import type {
   WaveProofGate,
 } from '../shared/schemas'
 import { isTestFilePath } from './anti-slack'
-import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock } from './spec-card'
+import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
+import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { planCheck } from './plan-check'
 import type { PlanCheckTask } from './plan-check'
 import { missionLiteralsOf, repoImportsOf, repoOneWaySignals } from './plan-prep'
-import { assertBoardTransition, boardPath as boardFilePath, readBoard, readTaskPackets, resolveBaseBranch, withBoardLock, writeBoardAtomic, writeTaskPackets } from './board-store'
+import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
   CswarmError,
   EXECUTION_PLAN_TEMPLATE_PATH,
@@ -57,6 +58,7 @@ import {
   resolveCommit,
   resolveRepoRoot,
   sha256Hex,
+  specCardSha256,
   isEntryPoint,
   writeFileAtomic,
 } from './support'
@@ -258,6 +260,8 @@ const BOARD_FIELDS = new Set([
   'review_cycles',
   'escalation',
   'wave_proof_gates',
+  // v0.1.16 audit P0-2: a re-plan of the written board carries its generation forward.
+  'plan_generation',
 ])
 
 type Draft = Record<string, unknown> & { mission: BoardState['mission']; outcome_anchor: OutcomeAnchor }
@@ -409,6 +413,10 @@ function verifyReceipt(
   if (receipt.verdict !== 'ADMIT') {
     return { issue: { code: 'RECEIPT_NOT_ADMITTED', message: `task ${id}: receipt verdict is ${JSON.stringify(receipt.verdict)}, not "ADMIT"; split the task and re-measure`, task_id: id } }
   }
+  // v0.1.16: a receipt signed before spec_card_sha256 existed cannot vouch for the card; refuse it rather than trust it.
+  if (typeof receipt.spec_card_sha256 !== 'string') {
+    return { issue: { code: 'INVALID_RECEIPT', message: `task ${id}: receipt ${task.receipt_hash} predates spec_card_sha256 (v0.1.16); re-measure`, task_id: id } }
+  }
   let expected: string | undefined
   try {
     expected = hmacSha256Hex(
@@ -420,6 +428,7 @@ function verifyReceipt(
         measured_initial: receipt.measured_initial as number,
         verdict: 'ADMIT',
         assumed_upstream_creations: Array.isArray(receipt.assumed_upstream_creations) ? (receipt.assumed_upstream_creations as string[]) : [],
+        spec_card_sha256: receipt.spec_card_sha256 as string,
       }),
     )
   } catch {
@@ -442,15 +451,12 @@ function verifyReceipt(
   if (canonicalJson(receipt.manifest) !== canonicalJson(task.payload)) {
     return { issue: { code: 'MANIFEST_RECEIPT_MISMATCH', message: `task ${id}: tier/read_only_refs/edit_targets/contract/verify_cmd changed after measurement; re-measure`, task_id: id } }
   }
+  if (receipt.spec_card_sha256 !== specCardSha256(task.raw.spec_card)) {
+    return { issue: { code: 'RECEIPT_SPEC_CARD_TAMPERED', message: `task ${id}: spec_card differs from the card the signed receipt measured (edited, added or removed after measurement); re-measure`, task_id: id } }
+  }
   const verdict = validateBudgetReceipt(receipt, policy)
   if (!verdict.ok) {
     return { issue: { code: 'INVALID_RECEIPT', message: `task ${id}: receipt is malformed: ${verdict.errors.join('; ')}`, task_id: id } }
-  }
-  // v0.1.16 Michelin: the worker sees the card's <SPEC_CARD> block, so its measured bytes must be the planned card's.
-  const card = task.raw.spec_card === undefined ? 0 : Buffer.byteLength(renderSpecCardBlock(task.raw.spec_card as SpecCard), 'utf8')
-  const measured = verdict.value.largest_first_breakdown.find(piece => piece.kind === 'spec_card')?.bytes ?? 0
-  if (card !== measured) {
-    return { issue: { code: 'MANIFEST_RECEIPT_MISMATCH', message: `task ${id}: spec_card changed after measurement (${measured} measured bytes, ${card} planned); re-measure`, task_id: id } }
   }
   return { receipt: verdict.value }
 }
@@ -914,6 +920,9 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   }
   const boardCheck = validateBoardState(board)
   if (!boardCheck.ok) fail([{ code: 'INVALID_BOARD_STATE', message: `the planned board is invalid: ${boardCheck.errors.join('; ')}` }])
+  // v0.1.16 audit P0-2: a re-plan of an unstarted board keeps counting, so its old binding never verifies again.
+  // (Carried forward BEFORE the transition check: that check refuses a lower or absent generation.)
+  if (existing?.plan_generation !== undefined) board.plan_generation = existing.plan_generation
   // Same contract as updateBoard: fixed fields, the anchor and the append-only ledger hold.
   if (existing !== undefined) assertBoardTransition(existing, board)
 
@@ -921,14 +930,13 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   const plan = renderPlan(template, board, packets, byId, policy, policyHash, maxPerWave)
 
   // Write the plan and packets first; the board is the commit point.
-  const swarmDir = join(root, '.swarm')
   const planPath = resolve(options.outPath)
-  const packetsPath = join(swarmDir, 'task-packets.json')
   const boardPath = boardFilePath(root)
   mkdirSync(dirname(planPath), { recursive: true })
   writeFileAtomic(planPath, plan.endsWith('\n') ? plan : `${plan}\n`, 0o644)
   const orderedPackets = waveIds.flat().map(id => packets.get(id) as TaskPacket)
-  writeTaskPackets(root, { base_commit: baseCommit, packets: orderedPackets })
+  // v0.1.16 audit P0-2: the one writer binds the packets to this mission + plan generation before the board commits.
+  const packetsPath = writeBoundPackets(root, { base_commit: baseCommit, packets: orderedPackets }, board)
   writeBoardAtomic(root, board)
 
   return {
@@ -1049,7 +1057,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
         }
       }
     }
-    const { packets: oldPackets } = readTaskPackets(root)
+    const { packets: oldPackets } = loadVerifiedPackets(root, previous)
     const keptPackets = oldPackets.filter(packet => keptIds.has(packet.task_id))
     // v0.1.16 Michelin: the same plan check as plan_waves, so a replanned card SpawnGate would refuse is refused here.
     const packable = tasks.map(task => ({ ...task, depends_on: deps.get(task.task_id) ?? [] }))
@@ -1107,7 +1115,8 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     const check = validateBoardState(next)
     if (!check.ok) fail([{ code: 'INVALID_BOARD_STATE', message: `the re-planned board is invalid: ${check.errors.join('; ')}` }])
     assertBoardTransition(previous, next)
-    writeTaskPackets(root, { base_commit: previous.base_commit, packets: [...keptPackets, ...packets] })
+    // v0.1.16 audit P0-2: the binding names exactly these packets (stale ids pruned) under a new generation.
+    writeBoundPackets(root, { base_commit: previous.base_commit, packets: [...keptPackets, ...packets] }, next)
     writeBoardAtomic(root, next)
     return {
       total_waves: totalWaves,

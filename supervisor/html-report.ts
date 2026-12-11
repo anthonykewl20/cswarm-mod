@@ -9,7 +9,8 @@ import { join } from 'node:path'
 import type { AgentTokenLedgerEntry, BoardState, TaskPacket, TelemetryOutcome } from '../shared/schemas'
 import { taskModeOf, transitiveDependents } from '../shared/schemas'
 import { computeRunTokenSummary, formatMutantsPhrase, formatPercent, formatTokensK } from '../shared/ui-state'
-import { readBoard, readTaskPackets } from './board-store'
+import { readBoard } from './board-store'
+import { loadVerifiedPackets } from './packet-store'
 import { readProofLedgerFile } from './proof-ledger'
 import type { MutationSummary, ProofLedger } from './proof-ledger'
 import { writeFileAtomic } from './support'
@@ -236,7 +237,8 @@ export function writeRunReport(repoRoot: string): { path: string; bytes: number 
   const board = readBoard(repoRoot)
   let packets: TaskPacket[] = []
   try {
-    packets = readTaskPackets(repoRoot).packets
+    // v0.1.16 audit P0-2: a report never shows a packet the plan binding does not vouch for.
+    packets = loadVerifiedPackets(repoRoot, board).packets
   } catch {
     packets = []
   }

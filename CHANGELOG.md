@@ -39,7 +39,15 @@ The plan now carries the spec down to the worker, and the cheapest check catches
   The orchestrator gets the digest as `<PLAN_SCAFFOLD>` on turn 1, in the dynamic tail.
 - **`spec_card`.** Every Sonnet candidate carries `{why, playbook, door_type, data_shape, verbatim_literals, boundary_matrix, error_partition, seam_contract?}`.
   - The worker gets it as a `<SPEC_CARD>` block, which holds the Spec-Matrix-First order and the Laziness Protocol.
-  - `measure_task` counts it as a `spec_card` piece, and a card changed after measurement is `MANIFEST_RECEIPT_MISMATCH`.
+  - `measure_task` counts it as a `spec_card` piece, and a card edited, added or removed after measurement is `RECEIPT_SPEC_CARD_TAMPERED` (the receipt's HMAC covers `spec_card_sha256`; `plan_waves`, the spawn gate and the engine's wave-boundary and NEED_CONTEXT re-measure all verify it, and a receipt without the field is `INVALID_RECEIPT`: re-measure).
+  - `plan_waves` also signs a plan binding, `.swarm/plan-binding.json`. It holds one HMAC per task over the packet, the card, the receipt hash, the mission id and a `plan_generation` that the board stores and that only counts up.
+    - Packets have one reader, `loadVerifiedPackets`, which checks every packet's receipt, binding, card and manifest on every read. The spawn gate, wave boundary, seam check, NEED_CONTEXT, fix cycle, review and report all use it.
+    - Packets have one writer, `writeBoundPackets`. Every plan, re-plan and engine re-measure re-signs the binding under the next generation, and the binding names exactly the packets written.
+    - A swapped receipt, an edited `title`, `depends_on` or `satisfies_outcomes`, a packet replayed from another mission or from before a re-plan, or a missing or extra binding entry is `MANIFEST_RECEIPT_MISMATCH`.
+    - A tamper stops the run with `run /swarm-reset and re-plan`, because a BLOCKED board is never resumed.
+    - A policy change between waves is no longer refused at the boundary. The boundary re-measures under the new policy, and admit still refuses a receipt measured under the old one.
+    - **Known limit:** rolling back the whole `.swarm/` (board, packets and binding together) is not detected.
+  - **Upgrade note:** a board planned on v0.1.15 or earlier, or with an older plan binding (no `plan_generation`), cannot be continued. Run `/swarm-reset` and plan it again.
   - Receipts gain up to 6 `assumptions` and 6 `friction_signals`. The reviewer gets the assumptions.
   - `two_way` cards run the worker at medium effort; `one_way`, gatefix and uncarded tasks run at high effort.
   - One-way tasks read `[ONE-WAY DOOR]` in the Plan Preview and the wake-up.

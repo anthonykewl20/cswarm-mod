@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { EVAL_FIELD_CHECK_TYPES, gradeFieldCheck, parseEvalTarget, resolveEvalTarget, validateEvalSuite } from '../shared/schemas'
 import type { EvalMachineCheck, EvalSuite, TaskPacket } from '../shared/schemas'
-import { readTaskPackets } from '../supervisor/board-store'
+import { loadVerifiedPackets } from '../supervisor/packet-store'
 import { MAX_TASKS_PER_WAVE, packWaves } from '../supervisor/plan-waves'
 import { NOISE_EXCLUDE_GLOB, isNoisePath, noiseKindOf, partitionNoise, prefixIsNoise } from '../supervisor/repo-noise'
 import { parseHunks, reanchorRange, reanchorRefs } from '../supervisor/slice-drift'
@@ -127,7 +127,7 @@ describe('the wave boundary re-anchors straddled slices and drops deleted ones',
     })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
     expect(run.result.status).toBe('DONE')
-    const t2 = readTaskPackets(repo.root).packets.find(packet => packet.task_id === 'T2') as TaskPacket
+    const t2 = loadVerifiedPackets(repo.root).packets.find(packet => packet.task_id === 'T2') as TaskPacket
     // 10-20: old 18..30 became 3 lines -> 10-20; 45-55 deleted -> dropped; 100-110: 13->3 and 21 deleted = -31 -> 69-79.
     expect(t2.read_only_refs).toEqual(['src/Mono.ts:10-20', 'src/Mono.ts:69-79'])
     const drift = ofType(run.events, 'PROGRESS').map(event => event.message).find(message => message.startsWith('slice drift before wave 2'))

@@ -43,6 +43,7 @@ import {
   resolveCommit,
   resolveRepoRoot,
   sha256Hex,
+  specCardSha256,
   isEntryPoint,
   writeFileAtomic,
 } from './support'
@@ -503,6 +504,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
 
   const measurement: BudgetMeasurement = {
     receipt_version: 1,
+    spec_card_sha256: specCardSha256(specCard),
     verdict,
     tier: manifest.tier,
     model: tierPolicy.model,

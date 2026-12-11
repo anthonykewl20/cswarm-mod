@@ -12,6 +12,7 @@ import { validateSpecCard } from '../shared/schemas'
 import type { BudgetReceipt, OutcomeAnchor, SpecCard, TaskPacket } from '../shared/schemas'
 import { updateBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
+import { writeBoundPackets } from '../supervisor/packet-store'
 import { planCheck, planCheckTask, THRESHOLD_LOGIC } from '../supervisor/plan-check'
 import { runDeterministicCommand } from '../supervisor/deterministic-runner'
 import type { PlanCheckTask } from '../supervisor/plan-check'
@@ -37,6 +38,27 @@ type Replay = {
   files: Record<string, string>
   tasks: Record<string, unknown>[]
   board: { mission: Record<string, unknown>; outcome_anchor: OutcomeAnchor; base_branch: string; status: string }
+}
+// Integration (P0-2 x W1-A): an unsigned packet edit now stops at the one packet loader with
+// RECEIPT_SPEC_CARD_TAMPERED. These gate tests first pin that, then play the key holder: re-measure
+// the edited packet and re-bind it, so SpawnGate's own plan check is what refuses it.
+async function admitEdited(root: string, file: { packets: TaskPacket[] }, taskId: string, waveNumber: number): Promise<CswarmError | undefined> {
+  const attempt = async (): Promise<CswarmError | undefined> => {
+    try {
+      ;(await new SpawnGate({ repoRoot: root }).admit({ taskId, waveNumber })).release()
+      return undefined
+    } catch (error) {
+      return error as CswarmError
+    }
+  }
+  writeFileSync(join(root, '.swarm', 'task-packets.json'), JSON.stringify(file))
+  expect((await attempt())?.code).toBe('RECEIPT_SPEC_CARD_TAMPERED')
+  const packet = file.packets.find(candidate => candidate.task_id === taskId) as TaskPacket
+  const { receipt_hash: _old, worker_id: _worker, worktree: _worktree, ...manifest } = packet
+  const receipt = (await measureTask({ manifest: manifest as never, repo: root, offlineFallback: true })) as BudgetReceipt
+  packet.receipt_hash = receipt.receipt_hash
+  await updateBoard(root, draft => void writeBoundPackets(root, file as never, draft))
+  return attempt()
 }
 const replay = (name: string): Replay => JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', `phase16-audit-${name}.json`), 'utf8')) as Replay
 const TORTURE = replay('torture')
@@ -255,13 +277,7 @@ describe('P0-1a · MISSING_SEAM follows the import graph, never shared test file
     const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
     const t2 = file.packets.find(packet => packet.task_id === 'T2') as TaskPacket
     delete t2.spec_card?.seam_contract
-    writeFileSync(packetsPath, JSON.stringify(file))
-    let refused: CswarmError | undefined
-    try {
-      ;(await new SpawnGate({ repoRoot: repo.root }).admit({ taskId: 'T2', waveNumber: 2 })).release()
-    } catch (error) {
-      refused = error as CswarmError
-    }
+    const refused = await admitEdited(repo.root, file, 'T2', 2)
     expect(refused?.code).toBe('PLAN_CHECK_FAILED')
     expect(refused?.message).toContain('PLAN_CHECK_MISSING_SEAM: T2: apps/api/payout-handler.js imports packages/ledger/escrow.js')
   })
@@ -1053,13 +1069,7 @@ describe('F21 · plant survivors of round 2 are now caught', () => {
     const packetsPath = join(repo.root, '.swarm', 'task-packets.json')
     const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
     delete (file.packets.find(packet => packet.task_id === 'T2') as TaskPacket).spec_card?.seam_contract
-    writeFileSync(packetsPath, JSON.stringify(file))
-    let refused: CswarmError | undefined
-    try {
-      ;(await new SpawnGate({ repoRoot: repo.root }).admit({ taskId: 'T2', waveNumber: 2 })).release()
-    } catch (error) {
-      refused = error as CswarmError
-    }
+    const refused = await admitEdited(repo.root, file, 'T2', 2)
     expect(refused?.message).toContain('PLAN_CHECK_MISSING_SEAM: T2: apps/api/payout-handler.js imports packages/ledger/escrow.js')
   })
 
@@ -1135,13 +1145,7 @@ describe('F23 · SpawnGate refuses a two_way task that edits a money file', () =
     const packetsPath = join(repo.root, '.swarm', 'task-packets.json')
     const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
     ;((file.packets.find(packet => packet.task_id === 'T1') as TaskPacket).spec_card as { door_type: string }).door_type = 'two_way'
-    writeFileSync(packetsPath, JSON.stringify(file))
-    let refused: CswarmError | undefined
-    try {
-      ;(await new SpawnGate({ repoRoot: repo.root }).admit({ taskId: 'T1', waveNumber: 1 })).release()
-    } catch (error) {
-      refused = error as CswarmError
-    }
+    const refused = await admitEdited(repo.root, file, 'T1', 1)
     expect(refused?.code, refused?.message).toBe('PLAN_CHECK_FAILED')
     expect(refused?.message).toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
   })

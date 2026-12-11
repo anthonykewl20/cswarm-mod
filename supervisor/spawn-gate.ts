@@ -3,17 +3,14 @@
 // still hold, and the model, effort and tools the policy pins for its tier. Nothing here asks a
 // model anything.
 import { auditTaskPacket } from '../shared/task-audit'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
-
-import { canonicalJson } from '../shared/canonical'
-import { extractBudgetManifestPayload, receiptSignedPayload, validateBudgetReceipt } from '../shared/schemas'
-import type { BudgetManifestPayload, BudgetPolicy, BudgetReceipt, TaskPacket, WorkerTier } from '../shared/schemas'
-import { readBoard, readTaskPackets } from './board-store'
+import { validateBudgetReceipt } from '../shared/schemas'
+import type { BudgetPolicy, BudgetReceipt, TaskPacket, WorkerTier } from '../shared/schemas'
+import { readBoard } from './board-store'
+import { loadVerifiedPackets } from './packet-store'
 import { workerEffortOf } from './spec-card'
 import { planCheckTask } from './plan-check'
 import { repoImportsOf, repoOneWaySignals } from './plan-prep'
-import { CswarmError, errnoOf, git, hexDigestsEqual, hmacSha256Hex, loadPolicy, messageOf, readReceiptKey, resolveRepoRoot } from './support'
+import { CswarmError, git, loadPolicy, resolveRepoRoot } from './support'
 
 export const DEFAULT_MAX_CONCURRENT_WORKERS = 3
 
@@ -126,7 +123,8 @@ export class SpawnGate {
     const { taskId } = request
     const { policy, policyHash } = loadPolicy(this.policyPath)
     const board = readBoard(this.repoRoot)
-    const { packets } = readTaskPackets(this.repoRoot)
+    // v0.1.16 audit P0-2: every packet is verified (receipt, signed plan binding, card, manifest) on load.
+    const { packets, receipts } = loadVerifiedPackets(this.repoRoot, board)
     const packet = packets.find(item => item.task_id === taskId)
     const record = board.tasks[taskId]
     if (packet === undefined || record === undefined) fail('UNKNOWN_TASK', `task ${taskId} is not on the board`)
@@ -189,7 +187,9 @@ export class SpawnGate {
     if (planIssues.length > 0) fail('PLAN_CHECK_FAILED', planIssues.map(issue => `${issue.code}: ${issue.message}`).join('; '))
 
     const stagingHead = this.stagingHead(board.staging_branch)
-    const receipt = await this.verifyReceipt(task, policy, policyHash, stagingHead)
+    // Yield once, where admit used to await its receipt read: a sibling of another tier is not starved behind it.
+    await new Promise(resolve => setImmediate(resolve))
+    const receipt = this.checkStaleness(task, receipts.get(taskId) as BudgetReceipt, { policy, policyHash, stagingHead })
 
     let released = false
     const lease: SpawnLease = {
@@ -228,65 +228,19 @@ export class SpawnGate {
     return sha
   }
 
-  private async verifyReceipt(task: TaskPacket, policy: BudgetPolicy, policyHash: string, stagingHead: string): Promise<BudgetReceipt> {
+  /** What a re-measure fixes, checked only at admit: the caps, the policy hash and the staging head. */
+  private checkStaleness(task: TaskPacket, receipt: BudgetReceipt, stale: { policy: BudgetPolicy; policyHash: string; stagingHead: string }): BudgetReceipt {
     const id = task.task_id
-    const path = join(this.repoRoot, '.swarm', 'receipts', `${task.receipt_hash}.json`)
-    let text: string
-    try {
-      text = await readFile(path, 'utf8')
-    } catch (error) {
-      return fail(errnoOf(error) === 'ENOENT' ? 'MISSING_RECEIPT' : 'INVALID_RECEIPT', `task ${id}: cannot read receipt ${path}: ${messageOf(error)}`)
-    }
-    let receipt: Record<string, unknown>
-    try {
-      const parsed = JSON.parse(text) as unknown
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not a JSON object')
-      receipt = parsed as Record<string, unknown>
-    } catch (error) {
-      return fail('INVALID_RECEIPT', `task ${id}: receipt is not valid JSON: ${messageOf(error)}`)
-    }
-    if (receipt.verdict !== 'ADMIT') fail('RECEIPT_NOT_ADMITTED', `task ${id}: receipt verdict is ${JSON.stringify(receipt.verdict)}, not "ADMIT"`)
-
-    const keyHex = readReceiptKey(this.repoRoot)
-    let expected: string | undefined
-    try {
-      expected = hmacSha256Hex(
-        keyHex,
-        receiptSignedPayload({
-          git_head: receipt.git_head as string,
-          policy_hash: receipt.policy_hash as string,
-          manifest: receipt.manifest as BudgetManifestPayload,
-          measured_initial: receipt.measured_initial as number,
-          verdict: 'ADMIT',
-          assumed_upstream_creations: Array.isArray(receipt.assumed_upstream_creations) ? (receipt.assumed_upstream_creations as string[]) : [],
-        }),
-      )
-    } catch {
-      expected = undefined
-    }
-    // Constant-time (timingSafeEqual): the recomputed MAC against the hash the packet names, and the file's own claim.
-    const signatureOk =
-      expected !== undefined &&
-      hexDigestsEqual(expected, task.receipt_hash) &&
-      typeof receipt.receipt_hash === 'string' &&
-      hexDigestsEqual(receipt.receipt_hash, task.receipt_hash)
-    if (!signatureOk) fail('INVALID_RECEIPT_SIGNATURE', `task ${id}: receipt ${task.receipt_hash} fails HMAC-SHA256 verification against .swarm/receipt.key`)
-
-    const verdict = validateBudgetReceipt(receipt, policy)
-    if (!verdict.ok) fail('INVALID_RECEIPT', `task ${id}: receipt is malformed`, verdict.errors)
+    const verdict = validateBudgetReceipt(receipt, stale.policy)
+    if (!verdict.ok) fail('INVALID_RECEIPT', `task ${id}: receipt is malformed: ${verdict.errors.join('; ')}`, verdict.errors)
     const valid = verdict.value
-    if (valid.policy_hash !== policyHash) fail('STALE_POLICY_HASH', `task ${id}: receipt was measured under policy ${valid.policy_hash}; the policy is now ${policyHash}`)
-    if (valid.git_head !== stagingHead) {
-      fail('STALE_RECEIPT_COMMIT', `task ${id}: receipt was measured at ${valid.git_head}; the staging branch is at ${stagingHead}; re-measure`)
+    if (valid.policy_hash !== stale.policyHash) fail('STALE_POLICY_HASH', `task ${id}: receipt was measured under policy ${valid.policy_hash}; the policy is now ${stale.policyHash}`)
+    if (valid.git_head !== stale.stagingHead) {
+      fail('STALE_RECEIPT_COMMIT', `task ${id}: receipt was measured at ${valid.git_head}; the staging branch is at ${stale.stagingHead}; re-measure`)
     }
-    const payload = extractBudgetManifestPayload(task)
-    if (!payload.ok) fail('INVALID_TASK_PACKET', `task ${id}: its budget fields are invalid`, payload.errors)
-    if (canonicalJson(valid.manifest) !== canonicalJson(payload.value)) {
-      fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: tier/read_only_refs/edit_targets/contract/verify_cmd differ from the measured manifest`)
-    }
-    if (valid.tier !== task.tier) fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: receipt tier ${valid.tier} differs from task tier ${task.tier}`)
-    if (valid.measured_initial > policy[task.tier].maxInitial) {
-      fail('RECEIPT_OVER_BUDGET', `task ${id}: measured_initial ${valid.measured_initial} exceeds the ${task.tier} maxInitial ${policy[task.tier].maxInitial}`)
+    // The receipt's tier is its signed manifest's tier (schema) and that manifest is the packet's: no separate tier compare.
+    if (valid.measured_initial > stale.policy[task.tier].maxInitial) {
+      fail('RECEIPT_OVER_BUDGET', `task ${id}: measured_initial ${valid.measured_initial} exceeds the ${task.tier} maxInitial ${stale.policy[task.tier].maxInitial}`)
     }
     return valid
   }

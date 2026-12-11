@@ -17,7 +17,7 @@ import {
   isUnverifiedFinalEdit,
   scanStubMarkers,
 } from '../supervisor/anti-slack'
-import { readTaskPackets } from '../supervisor/board-store'
+import { loadVerifiedPackets } from '../supervisor/packet-store'
 import { scanSkillMd } from '../supervisor/code-review-check'
 import { parseCandidate } from '../supervisor/measure-task'
 import { ORCHESTRATOR_SYSTEM_PROMPT, REVIEWER_SYSTEM_PROMPT, buildHaikuGruntPrompt, buildSonnetCoderPrompt, loadInjectedFiles } from '../supervisor/prompts'
@@ -357,7 +357,7 @@ describe('post-worker gate', () => {
     const repo2 = repoWith({ 'src/a.ts': 'export const a = 0\n', ...VACUOUS_VITEST })
     const wiring = await runMission(repo2, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: plan({ verify_cmd: VACUOUS_CMD, task_mode: 'wiring', test_seam: 'sh bin/vitest run' }) }))
     expect(wiring.result.status).toBe('DONE')
-    expect(readTaskPackets(repo2.root).packets[0]).toMatchObject({ task_mode: 'wiring', test_seam: 'sh bin/vitest run' })
+    expect(loadVerifiedPackets(repo2.root).packets[0]).toMatchObject({ task_mode: 'wiring', test_seam: 'sh bin/vitest run' })
   })
 
   it('UNFINISHED_STUB_MARKER: a TODO in an added line fails the gate unless the anchor allows placeholders', { timeout: SLOW }, async () => {

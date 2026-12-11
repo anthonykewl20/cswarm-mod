@@ -1718,6 +1718,8 @@ export type BoardState = {
    * stops, so a fresh session hydrating a finished board shows `INV 2/2`, not `INV 0/2`.
    */
   anchor_progress?: AnchorProgress
+  /** v0.1.16 audit P0-2: bumped by every packet write; the plan binding's HMAC names it. */
+  plan_generation?: number
 }
 
 export const BOARD_STATUSES: readonly BoardStatus[] = [
@@ -1797,9 +1799,10 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
       'decisions',
       'review_cycles',
     ],
-    ['supervisor_pid', 'escalation', 'wave_proof_gates', 'anchor_progress'],
+    ['supervisor_pid', 'escalation', 'wave_proof_gates', 'anchor_progress', 'plan_generation'],
   )
   if (board === undefined) return result(value, errors)
+  readInt(board.plan_generation, '$.plan_generation', errors, { min: 1 })
 
   if (board.schema_version !== undefined && board.schema_version !== 1) {
     errors.push(`$.schema_version: expected 1, got ${JSON.stringify(board.schema_version) ?? describe(board.schema_version)}`)
@@ -2332,6 +2335,8 @@ export type UnlistedImport = { path: string; bytes: number; imported_by: string[
 
 export type BudgetMeasurement = {
   receipt_version: 1
+  /** v0.1.16: sha256 hex of canonicalJson(spec_card), or "none" for a task without a card; HMAC-signed. */
+  spec_card_sha256: string
   verdict: BudgetVerdict
   tier: WorkerTier
   model: string
@@ -2374,6 +2379,7 @@ export function receiptSignedPayload(fields: {
   measured_initial: number
   verdict: BudgetVerdict
   assumed_upstream_creations: readonly string[]
+  spec_card_sha256: string
 }): string {
   return canonicalJson({
     git_head: fields.git_head,
@@ -2382,6 +2388,7 @@ export function receiptSignedPayload(fields: {
     measured_initial: fields.measured_initial,
     verdict: fields.verdict,
     assumed_upstream_creations: [...fields.assumed_upstream_creations],
+    spec_card_sha256: fields.spec_card_sha256,
   })
 }
 
@@ -2401,6 +2408,7 @@ const PIECE_KINDS: readonly MeasuredPieceKind[] = [
 ]
 const MEASUREMENT_FIELDS = [
   'receipt_version',
+  'spec_card_sha256',
   'verdict',
   'tier',
   'model',
@@ -2430,6 +2438,7 @@ function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy |
   if (m.receipt_version !== undefined && m.receipt_version !== 1) {
     errors.push(`$.receipt_version: expected 1, got ${JSON.stringify(m.receipt_version) ?? describe(m.receipt_version)}`)
   }
+  if (m.spec_card_sha256 !== 'none') readString(m.spec_card_sha256, '$.spec_card_sha256', errors, { pattern: HEX64, patternName: '64-char lowercase hex hash or "none"' })
   const verdict = readEnum(m.verdict, '$.verdict', errors, BUDGET_VERDICTS)
   if (signed && verdict !== undefined && verdict !== 'ADMIT') errors.push(`$.verdict: a receipt must be "ADMIT", got ${JSON.stringify(verdict)}`)
   const tier = readEnum(m.tier, '$.tier', errors, WORKER_TIERS)

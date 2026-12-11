@@ -62,7 +62,8 @@ import {
 } from '../shared/ui-state'
 import type { SwarmUiState } from '../shared/ui-state'
 import type { HarvestReport } from './harvest-telemetry'
-import { boardPath, readBoard, readTaskPackets, taskPacketsPath } from './board-store'
+import { boardPath, readBoard } from './board-store'
+import { loadVerifiedPackets, taskPacketsPath } from './packet-store'
 import { measureTask } from './measure-task'
 import { buildHaikuGruntPrompt, loadInjectedFiles, preInjectedSpecs } from './prompts'
 import type { MissionContext } from './prompts'
@@ -1035,7 +1036,7 @@ export async function dryRun(root: string): Promise<void> {
     expect(fixRun?.contract?.includes('[OC-1]') === true, 'the fix contract carries the reviewer fix for OC-1')
     const fixTask = board.tasks['fix-w1-c1-1']
     expectEqual([fixTask?.tier, fixTask?.status, fixTask?.wave], ['sonnet', 'DONE', 1], 'the fix task on the board')
-    const fixPacket = readTaskPackets(root).packets.find(item => item.task_id === 'fix-w1-c1-1') as TaskPacket
+    const fixPacket = loadVerifiedPackets(root).packets.find(item => item.task_id === 'fix-w1-c1-1') as TaskPacket
     const fixReceipt = JSON.parse(readFileSync(join(root, '.swarm', 'receipts', `${fixPacket.receipt_hash}.json`), 'utf8')) as BudgetReceipt
     expectEqual([fixReceipt.verdict, fixReceipt.tier, fixPacket.edit_targets], ['ADMIT', 'sonnet', ['src/math-core.ts']], 'the fix task was measured and admitted before it spawned')
     expect(transport.verdicts.get('reviewer-w1-c2')?.verdict === 'PASS', 'the fresh reviewer-w1-c2 passes')
@@ -1053,7 +1054,7 @@ export async function dryRun(root: string): Promise<void> {
     expectEqual(trunkAfterWave1.stagingHead, wave1.merged_commit, 'swarm/<mission_id> holds wave 1')
 
     // Wave 2: T-04's receipt refreshed at the advanced staging head.
-    const t04 = readTaskPackets(root).packets.find(item => item.task_id === 'T-04') as TaskPacket
+    const t04 = loadVerifiedPackets(root).packets.find(item => item.task_id === 'T-04') as TaskPacket
     expect(t04.receipt_hash !== originalT04Hash, 'T-04 has a fresh receipt for wave 2')
     const oldReceipt = JSON.parse(readFileSync(join(root, '.swarm', 'receipts', `${originalT04Hash}.json`), 'utf8')) as BudgetReceipt
     const newReceipt = JSON.parse(readFileSync(join(root, '.swarm', 'receipts', `${t04.receipt_hash}.json`), 'utf8')) as BudgetReceipt
