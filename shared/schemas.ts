@@ -3058,7 +3058,8 @@ export function validateMissionOutcome(value: unknown): ValidationResult<Mission
   if (row !== undefined) {
     if (row.record_kind !== 'mission') errors.push('$.record_kind: must be "mission"')
     readString(row.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug' })
-    readString(row.recorded_at, '$.recorded_at', errors, { nonEmpty: true, maxLength: 40 })
+    const at = readString(row.recorded_at, '$.recorded_at', errors, { nonEmpty: true, maxLength: 40 })
+    if (at !== undefined && !UTC_TIME.test(at)) errors.push('$.recorded_at: must be a UTC ISO-8601 time')
     readInt(row.run_seq, '$.run_seq', errors, { min: 1 })
     readEnum(row.terminal_status, '$.terminal_status', errors, MISSION_OUTCOME_STATUSES)
     if (row.failure_code !== null && row.failure_code !== undefined) readString(row.failure_code, '$.failure_code', errors, { pattern: FAILURE_CODE, patternName: 'failure code' })
@@ -3067,6 +3068,11 @@ export function validateMissionOutcome(value: unknown): ValidationResult<Mission
     readInt(row.rework_tokens, '$.rework_tokens', errors, { min: 0 })
     const fpy = row.first_pass_yield
     if (fpy !== null && fpy !== undefined && (typeof fpy !== 'number' || !Number.isFinite(fpy) || fpy < 0 || fpy > 1)) errors.push('$.first_pass_yield: a number in [0, 1] or null')
+    // v0.1.16: cross-field rules: only a DONE run has no failure code; no task ran => no rework to report.
+    const hasCode = row.failure_code !== null && row.failure_code !== undefined
+    if (row.terminal_status === 'DONE' && hasCode) errors.push('$.failure_code: must be null when terminal_status is DONE')
+    if (typeof row.terminal_status === 'string' && row.terminal_status !== 'DONE' && (MISSION_OUTCOME_STATUSES as readonly string[]).includes(row.terminal_status) && !hasCode) errors.push('$.failure_code: required unless terminal_status is DONE')
+    if ((fpy === null || fpy === undefined) && typeof row.rework_tokens === 'number' && row.rework_tokens > 0) errors.push('$.rework_tokens: must be 0 when first_pass_yield is null (no task ran)')
   }
   return result(value, errors)
 }

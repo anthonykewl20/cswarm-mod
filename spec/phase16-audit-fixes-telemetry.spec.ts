@@ -1,8 +1,8 @@
 // v0.1.16 audit block P1-9 (+ P1-9-fix): every terminal mission outcome reaches outcomes.jsonl as one
 // mission-level row per run, the fields measure what their names say, and readers surface the rows.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
@@ -12,12 +12,12 @@ import { analyzeTelemetry, renderMarkdown } from '../supervisor/analyze-telemetr
 import { readBoard } from '../supervisor/board-store'
 import { renderRunReport } from '../supervisor/html-report'
 import { mineLintProposals } from '../supervisor/mine-lints'
-import { failureCodeOf } from '../supervisor/swarm-engine'
-import { outcomesPath, readTelemetryOutcomes, summarizeFpy } from '../supervisor/telemetry'
+import { SwarmEngine, failureCodeOf, requestAbort } from '../supervisor/swarm-engine'
+import { appendMissionOutcome, outcomesPath, readTelemetryOutcomes, summarizeFpy } from '../supervisor/telemetry'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
-import { cleanupTemp, forbidNetwork } from './helpers'
+import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -289,7 +289,7 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
     const rows = missionRows(repo.root)
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ terminal_status: 'NEEDS_USER', run_seq: 1 })
-    expect(rows[0]?.failure_code).toBe(failureCodeOf(run.result.reason ?? ''))
+    expect(rows[0]?.failure_code).toBe('MANUAL_CHECKS')
   })
 })
 
@@ -364,3 +364,215 @@ describe('P1-9-fix F1/F7: readers surface mission rows', () => {
     expect(html).toContain('plan-check rejections')
   })
 })
+
+// ---- P1-9 fix2: row before report, abort row, all-run FPY, real stop code, validator cross-checks, torn line
+
+const reportOf = (root: string): string => readFileSync(join(root, '.swarm', 'report.html'), 'utf8')
+const freshRun = (repo: TempRepo, id = 'csv-export'): void => {
+  // The first run leaves its staging branch; a re-run of the same mission id needs it gone.
+  repo.git('branch', '-D', `swarm/${id}`)
+}
+const MANUAL = async (): Promise<{ repo: TempRepo; run: Awaited<ReturnType<typeof runMission>> }> => {
+  const repo = repoWith({ 'src/vote.mjs': 'export function canVote(age) {\n  return true\n}\n' })
+  const t1 = { ...cand('T1', { edit_targets: ['src/vote.mjs'], verify_cmd: 'true', produces_proofs: ['PR-1', 'PR-2'] }), task_mode: 'refactor' }
+  const anchor = anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }, { id: 'PR-2', cmd: 'git diff src/vote.mjs', type: 'manual_check' }])
+  const mission = missionOf(anchor, { goal: 'Add a comment to canVote, no verification', verification_mode: 'disabled' })
+  const worker = (req: AgentTransportRequest): Partial_ => {
+    writeText(join(req.cwd, 'src/vote.mjs'), '// Everyone may vote.\nexport function canVote(age) {\n  return true\n}\n')
+    const task = req.task as TaskPacket
+    return { packet: { status: 'DONE', files_changed: ['src/vote.mjs'], verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+  }
+  const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: req => planVia(req, [t1] as never), worker }))
+  return { repo, run }
+}
+const goodRow = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ record_kind: 'mission', mission_id: 'csv-export', recorded_at: '2026-12-12T10:00:00.000Z', run_seq: 1, terminal_status: 'BLOCKED', failure_code: 'PLAN_NOT_WRITTEN', plan_check_rejections: 0, orch_tokens: 0, first_pass_yield: null, rework_tokens: 0, ...over })
+
+describe('P1-9 fix2 F1: the mission row is written before report.html', () => {
+  it('P1-9n: report.html of a BLOCKED run shows its mission row; of a DONE re-run shows the DONE run 2, not the stale BLOCKED one', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const first = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
+    expect(first.result.status).toBe('BLOCKED')
+    expect(reportOf(repo.root)).toContain('Mission outcome: <b>BLOCKED</b> (<code>PLAN_NOT_WRITTEN</code>) · run 1 · 2 plan-check rejections')
+    freshRun(repo)
+    const second = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
+    expect(second.result.status, second.result.reason).toBe('DONE')
+    const html = reportOf(repo.root)
+    expect(html).toContain('Mission outcome: <b>DONE</b> · run 2 · 2 plan-check rejections')
+    expect(html).not.toContain('<b>BLOCKED</b>')
+  })
+
+  it('P1-9n2: a DONE run and a NEEDS_USER run show their own mission line in the file; another mission\'s row never appears', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    await appendMissionOutcome(repo.root, goodRow({ mission_id: 'other-mission', failure_code: 'OTHER_MISSION_CODE' }) as unknown as MissionOutcome)
+    const run = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    const html = reportOf(repo.root)
+    expect(html).toContain('Mission outcome: <b>DONE</b> · run 1 · 0 plan-check rejections · orchestrator 5.8k · mission FPY 100.0%')
+    expect(html).toContain('First-pass yield')
+    expect(html).not.toContain('OTHER_MISSION_CODE')
+    const manual = await MANUAL()
+    expect(manual.run.result.status).toBe('NEEDS_USER')
+    expect(reportOf(manual.repo.root)).toContain('Mission outcome: <b>NEEDS_USER</b> (<code>MANUAL_CHECKS</code>) · run 1')
+  })
+})
+
+describe('P1-9 fix2 F2: an abort outside supervise() writes one ABORTED row', () => {
+  it('P1-9o: NEEDS_USER then requestAbort => one more row: ABORTED, run_seq 2, failure_code ABORTED, tokens not double counted', { timeout: SLOW }, async () => {
+    const { repo, run } = await MANUAL()
+    expect(run.result.status).toBe('NEEDS_USER')
+    expect(allMissionLines(repo.root)).toHaveLength(1)
+    const before = allMissionLines(repo.root)[0] as MissionOutcome
+    const report = await requestAbort(repo.root)
+    expect(report.status).toBe('ABORTED')
+    const lines = allMissionLines(repo.root)
+    expect(lines).toHaveLength(2)
+    expect(lines[1]).toMatchObject({ terminal_status: 'ABORTED', failure_code: 'ABORTED', run_seq: 2, plan_check_rejections: before.plan_check_rejections, orch_tokens: before.orch_tokens })
+    expect(missionRows(repo.root)[0]?.terminal_status).toBe('ABORTED')
+    expect(reportOf(repo.root)).toContain('Mission outcome: <b>ABORTED</b>')
+    // a finished run's abort changes nothing: still two rows
+    await requestAbort(repo.root)
+    expect(allMissionLines(repo.root)).toHaveLength(2)
+  })
+
+  it('P1-9o2: an orphaned ACTIVE board (no row yet) aborted from outside writes its first ABORTED row with the board\'s orchestrator tokens added', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const transport = new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) })
+    const engine = engineFor(repo, transport, [])
+    ;(engine as unknown as { runWaves: () => Promise<void> }).runWaves = async () => undefined
+    await engine.runMission(limiterMission())
+    expect(readBoard(repo.root).status).toBe('APPROVED')
+    expect(existsSync(outcomesPath(repo.root))).toBe(false)
+    await requestAbort(repo.root)
+    const lines = allMissionLines(repo.root)
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatchObject({ terminal_status: 'ABORTED', failure_code: 'ABORTED', run_seq: 1, orch_tokens: 5_800 })
+  })
+})
+
+describe('P1-9 fix2 F3: FPY and rework span every run of the mission', () => {
+  it('P1-9p: a gatefix run then a clean re-run: run 2 reports FPY 1/2 and the run-1 rework, like tokens and rejections', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const first = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], false) }))
+    expect(first.result.status, first.result.reason).toBe('DONE')
+    freshRun(repo)
+    const second = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
+    expect(second.result.status, second.result.reason).toBe('DONE')
+    const lines = allMissionLines(repo.root)
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toMatchObject({ run_seq: 1, first_pass_yield: 0, rework_tokens: 5_800, orch_tokens: 5_800 })
+    expect(lines[1]).toMatchObject({ run_seq: 2, first_pass_yield: 0.5, rework_tokens: 5_800, orch_tokens: 11_600 })
+    // the reader's per-run attempts keep both runs' task rows apart (the same record id is reused by a re-run)
+    const read = readTelemetryOutcomes(outcomesPath(repo.root))
+    expect(read.rows).toHaveLength(1)
+  })
+})
+
+describe('P1-9 fix2 F4/F5/F6: stop code, validator cross-checks, torn line', () => {
+  it('P1-9q: a NEEDS_USER run on manual checks records failure_code MANUAL_CHECKS, never BLOCKED', { timeout: SLOW }, async () => {
+    const { repo, run } = await MANUAL()
+    expect(run.result.status).toBe('NEEDS_USER')
+    expect(missionRows(repo.root)[0]).toMatchObject({ terminal_status: 'NEEDS_USER', failure_code: 'MANUAL_CHECKS' })
+    const report = analyzeTelemetry({ repo: repo.root })
+    expect(report.missions?.by_failure_code).toEqual({ MANUAL_CHECKS: 1 })
+  })
+
+  it('P1-9r: validateMissionOutcome cross-checks fields: DONE needs a null code, any other status a code, FPY only with a task, run_seq >= 1, ISO recorded_at', () => {
+    const ok = (over: Record<string, unknown>) => validateMissionOutcome(goodRow(over)).ok
+    expect(ok({})).toBe(true)
+    expect(ok({ terminal_status: 'DONE', failure_code: null, first_pass_yield: 1 })).toBe(true)
+    expect(ok({ terminal_status: 'DONE', failure_code: 'PLAN_NOT_WRITTEN' })).toBe(false)
+    for (const status of ['FAILED', 'BLOCKED', 'NEEDS_USER', 'ABORTED']) expect(ok({ terminal_status: status, failure_code: null }), status).toBe(false)
+    expect(ok({ failure_code: 'bad code' })).toBe(false)
+    for (const seq of [0, -1, -5, 1.5, '1']) expect(ok({ run_seq: seq }), String(seq)).toBe(false)
+    expect(ok({ run_seq: 1 })).toBe(true)
+    expect(ok({ recorded_at: 'yesterday' })).toBe(false)
+    expect(ok({ orch_tokens: -1 })).toBe(false)
+    expect(ok({ rework_tokens: 0.5 })).toBe(false)
+    expect(ok({ plan_check_rejections: -1 })).toBe(false)
+    expect(ok({ first_pass_yield: 1.5 })).toBe(false)
+    expect(ok({ first_pass_yield: null, rework_tokens: 10 })).toBe(false)
+  })
+
+  it('P1-9s: a torn last line never swallows the next mission row: 1 malformed line, the row survives', async () => {
+    const repo = tempRepoForRows()
+    const path = outcomesPath(repo)
+    await appendMissionOutcome(repo, goodRow({ mission_id: 'first-one' }) as unknown as MissionOutcome)
+    appendFileSync(path, '{"record_kind":"mission","mission_id":"to')
+    await appendMissionOutcome(repo, goodRow({ mission_id: 'second-one' }) as unknown as MissionOutcome)
+    const read = readTelemetryOutcomes(path)
+    expect(read.malformed_lines).toBe(1)
+    expect(read.missions.map(row => row.mission_id)).toEqual(['first-one', 'second-one'])
+    expect(readFileSync(path, 'utf8').endsWith('\n')).toBe(true)
+    // a clean file gets no blank line
+    await appendMissionOutcome(repo, goodRow({ mission_id: 'third-one' }) as unknown as MissionOutcome)
+    expect(readFileSync(path, 'utf8').split('\n').filter(line => line === '')).toHaveLength(1)
+  })
+})
+
+describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accounting', () => {
+  it('P1-9t: runFromBoard resumes a planned board: run_seq 2 after a prior row, orch_tokens not double counted, DONE row written', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const transport = new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) })
+    const first = engineFor(repo, transport, [])
+    ;(first as unknown as { runWaves: () => Promise<void> }).runWaves = async () => undefined
+    await first.runMission(limiterMission())
+    expect(readBoard(repo.root).status).toBe('APPROVED')
+    // an earlier run of this mission recorded a BLOCKED row that covered this board's 5,800 orchestrator tokens
+    await appendMissionOutcome(repo.root, goodRow({ orch_tokens: 5_800, plan_check_rejections: 3 }) as unknown as MissionOutcome)
+    const events: never[] = []
+    const result = await engineFor(repo, transport, events).runFromBoard()
+    expect(result.status, result.reason).toBe('DONE')
+    const lines = allMissionLines(repo.root)
+    expect(lines).toHaveLength(2)
+    expect(lines[1]).toMatchObject({ run_seq: 2, terminal_status: 'DONE', failure_code: null, plan_check_rejections: 3, orch_tokens: 5_800, first_pass_yield: 1, rework_tokens: 0 })
+  })
+
+  it('P1-9u: BOARD_NOT_PLANNED and BOARD_NOT_RESUMABLE write no mission row', { timeout: SLOW }, async () => {
+    const { repo, mission } = setup()
+    repo.write('.swarm/wt', 'a file where the worktree dir should be\n')
+    await expect(runMission(repo, mission, new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'BLOCKED', reason: 'x' } }) }))).rejects.toBeDefined()
+    const before = allMissionLines(repo.root).length
+    expect(before).toBe(1)
+    // the left-behind board has no waves
+    await expect(new SwarmEngine({ repoRoot: repo.root, transport: new ScriptedTransport({}) }).runFromBoard()).rejects.toMatchObject({ code: 'BOARD_NOT_PLANNED' })
+    expect(allMissionLines(repo.root)).toHaveLength(before)
+    const done = limiterRepo()
+    const ran = await runMission(done, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
+    expect(ran.result.status).toBe('DONE')
+    const rows = allMissionLines(done.root).length
+    await expect(new SwarmEngine({ repoRoot: done.root, transport: new ScriptedTransport({}) }).runFromBoard()).rejects.toMatchObject({ code: 'BOARD_NOT_RESUMABLE' })
+    expect(allMissionLines(done.root)).toHaveLength(rows)
+  })
+
+  it('P1-9v: analyze-telemetry sums orch_tokens and rework_tokens over the latest run of each mission; mission_rows counts every run', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    await runMission(repo, limiterMission('m-gatefix'), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], false) }))
+    await runMission(repo, limiterMission('m-clean'), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
+    freshRun(repo, 'm-clean')
+    await runMission(repo, limiterMission('m-clean'), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
+    const report = analyzeTelemetry({ repo: repo.root })
+    expect(report.mission_rows).toBe(3)
+    expect(report.missions).toMatchObject({ total: 2, orch_tokens: 5_800 + 11_600, rework_tokens: 5_800, plan_check_rejections: 0, first_pass_yield: 0.5 })
+    expect(report.raw_lines).toBe(report.total_records + (report.duplicates_dropped ?? 0) + (report.mission_rows ?? 0) + report.malformed_lines)
+    expect(renderMarkdown(report)).toContain('Orchestrator tokens: 17400. Rework tokens: 5800.')
+  })
+
+  it('P1-9w: an unreadable run_seq order and a tie: the reader keeps the highest run_seq, a tie goes to the later line', () => {
+    const repo = tempRepoForRows()
+    const path = outcomesPath(repo)
+    const lines = [goodRow({ run_seq: 3, failure_code: 'THREE_CODE' }), goodRow({ run_seq: 1, failure_code: 'ONE_CODE' }), goodRow({ run_seq: 3, failure_code: 'LATER_THREE' })]
+    mkdirSyncFor(path)
+    writeFileSync(path, `${lines.map(line => JSON.stringify(line)).join('\n')}\n`)
+    const read = readTelemetryOutcomes(path)
+    expect(read.missions).toHaveLength(1)
+    expect(read.missions[0]).toMatchObject({ run_seq: 3, failure_code: 'LATER_THREE' })
+    expect(read.mission_runs).toHaveLength(3)
+  })
+})
+
+function tempRepoForRows(): string {
+  return tempRepo({ commit: false }).root
+}
+function mkdirSyncFor(path: string): void {
+  mkdirSync(dirname(path), { recursive: true })
+}

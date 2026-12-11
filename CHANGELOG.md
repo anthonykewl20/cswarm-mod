@@ -4,7 +4,7 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
-- **Mission rows in `outcomes.jsonl`.** Each mission run that ends writes one `record_kind: "mission"` row (run_seq, terminal status, failure code, plan-check rejections, orchestrator tokens, first-pass yield, rework), including blocked plans and setup stops after the board exists. `analyze-telemetry` and the HTML report read them. Readers older than this release count the new rows as malformed (`analyze-telemetry --strict` throws `MALFORMED_TELEMETRY` on a file written by this version), so downgrade or merge a mixed-version harvest only after removing `"record_kind":"mission"` lines.
+- **Mission rows in `outcomes.jsonl`.** Each mission run that ends writes one `record_kind: "mission"` row (run_seq, terminal status, failure code, plan-check rejections, orchestrator tokens, first-pass yield, rework), including blocked plans, setup stops after the board exists and an `abort` from outside the supervisor (ABORTED). The row is written before `report.html`, so the report shows this run's outcome. First-pass yield, rework, rejections and orchestrator tokens span every run of the mission; a NEEDS_USER run on manual checks records `MANUAL_CHECKS`; the validator rejects a DONE row with a failure code, any other status without one, and a bad `recorded_at`. `analyze-telemetry` and the HTML report read them. Readers older than this release count the new rows as malformed (`analyze-telemetry --strict` throws `MALFORMED_TELEMETRY` on a file written by this version), so downgrade or merge a mixed-version harvest only after removing `"record_kind":"mission"` lines.
 
 ## [0.1.16] - 2026-12-11
 

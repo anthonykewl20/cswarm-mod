@@ -6,8 +6,15 @@
 // Rows are appended under an exclusive lockfile with one write(2) per flush, so concurrent
 // supervisors never interleave lines. One attempt may be flushed more than once (when the worker
 // finishes, then again with its wave's review): readers keep the LAST row per `record_id`.
+//
+// Mission rows (v0.1.16): one per run, written BEFORE `.swarm/report.html` is rendered (DONE, NEEDS_USER,
+// stops) and by `requestAbort` when the abort ends a board outside a supervisor (ABORTED). `run_seq`
+// counts the mission's runs; plan_check_rejections, orch_tokens, first_pass_yield and rework_tokens all
+// span EVERY run of the mission (a re-run reuses record ids, so readers keep each run's attempt rows apart
+// in `attempt_runs`). Readers keep the highest run_seq per mission (a tie goes to the later line).
+// A torn last line (no trailing newline) gets one before the next mission row is appended.
 import { randomBytes } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
@@ -115,14 +122,34 @@ export async function withAppendLock<T>(lockPath: string, fn: () => T, timeoutMs
   }
 }
 
+/** True when the file exists, is not empty and its last byte is not a newline. */
+function endsMidLine(path: string): boolean {
+  let fd: number
+  try {
+    fd = openSync(path, 'r')
+  } catch {
+    return false
+  }
+  try {
+    const size = fstatSync(fd).size
+    if (size === 0) return false
+    const last = Buffer.alloc(1)
+    readSync(fd, last, 0, 1, size - 1)
+    return last[0] !== 0x0a
+  } finally {
+    closeSync(fd)
+  }
+}
+
 /** v0.1.16: appends one mission-level terminal row (validated, same lock as the attempt rows). */
 export async function appendMissionOutcome(repoRoot: string, row: MissionOutcome): Promise<void> {
   const check = validateMissionOutcome(row)
   if (!check.ok) throw new CswarmError('INVALID_TELEMETRY', `refusing to write an invalid mission row ${row.mission_id}`, check.errors)
   ensureTelemetryDir(repoRoot)
   const path = outcomesPath(repoRoot)
-  const data = `${canonicalJson(row)}\n`
   await withAppendLock(`${path}.lock`, () => {
+    // v0.1.16: a torn last line (a killed writer) gets its newline first, so it never swallows this row.
+    const data = `${endsMidLine(path) ? '\n' : ''}${canonicalJson(row)}\n`
     const fd = openSync(path, 'a', 0o600)
     try {
       writeSync(fd, data)
@@ -345,6 +372,29 @@ export type FpySummary = {
 }
 
 /**
+ * v0.1.16: FPY over every run of one mission: each run's tasks count once (the last row of a task in
+ * that run), so a re-run adds attempts instead of replacing the earlier run's.
+ */
+export function summarizeMissionFpy(attemptRuns: readonly { run: number; row: TelemetryOutcome }[], missionId: string): FpySummary {
+  const runs = new Map<number, TelemetryOutcome[]>()
+  for (const item of attemptRuns) if (item.row.mission_id === missionId) runs.set(item.run, [...(runs.get(item.run) ?? []), item.row])
+  const by_fault: Record<TelemetryFaultAttribution, number> = { NONE: 0, PLAN_OMISSION: 0, MODEL_DRIFT: 0, LINT_CAUGHT_IN_LOOP: 0 }
+  let attempts = 0
+  let firstPass = 0
+  let rework = 0
+  let weighted = 0
+  for (const rows of runs.values()) {
+    const part = summarizeFpy(rows)
+    attempts += part.attempts
+    firstPass += part.first_pass
+    rework += part.rework_tokens
+    weighted += part.rework_ratio > 0 ? part.rework_tokens / part.rework_ratio : 0
+    for (const key of Object.keys(by_fault) as TelemetryFaultAttribution[]) by_fault[key] += part.by_fault[key]
+  }
+  return { attempts, first_pass: firstPass, fpy: attempts === 0 ? 0 : firstPass / attempts, rework_tokens: rework, rework_ratio: weighted > 0 ? Math.min(1, rework / weighted) : 0, by_fault }
+}
+
+/**
  * FPY over outcomes rows. Legacy rows (no first_pass_yield) are skipped; a task seen twice keeps its
  * last row. A task's total is rework_tokens / rework_ratio when both are > 0, else the row's
  * total_billed_tokens.
@@ -553,6 +603,11 @@ export type TelemetryReadResult = {
   missions: MissionOutcome[]
   /** v0.1.16: every valid mission line (one per run), file order. */
   mission_runs: MissionOutcome[]
+  /**
+   * v0.1.16: the attempt rows by run: `run` counts the mission's rows written before the attempt, so a
+   * re-run (which reuses record ids) keeps its own rows; re-flushes within one run still collapse.
+   */
+  attempt_runs: { run: number; row: TelemetryOutcome }[]
   /** Non-empty lines read. */
   raw_lines: number
   malformed_lines: number
@@ -572,10 +627,12 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
   try {
     text = readFileSync(path, 'utf8')
   } catch (error) {
-    if (errnoOf(error) === 'ENOENT') return { rows: [], missions: [], mission_runs: [], raw_lines: 0, malformed_lines: 0, duplicates_dropped: 0, warnings: [], missing: true }
+    if (errnoOf(error) === 'ENOENT') return { rows: [], missions: [], mission_runs: [], attempt_runs: [], raw_lines: 0, malformed_lines: 0, duplicates_dropped: 0, warnings: [], missing: true }
     throw new CswarmError('IO_ERROR', `cannot read ${path}: ${messageOf(error)}`)
   }
   const byId = new Map<string, TelemetryOutcome>()
+  const byRun = new Map<string, { run: number; row: TelemetryOutcome }>()
+  const runCount = new Map<string, number>()
   const warnings: string[] = []
   const runs: MissionOutcome[] = []
   let raw = 0
@@ -594,8 +651,10 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
     }
     if (isMissionOutcomeLine(parsed)) {
       const mission = validateMissionOutcome(parsed)
-      if (mission.ok) runs.push(mission.value)
-      else {
+      if (mission.ok) {
+        runs.push(mission.value)
+        runCount.set(mission.value.mission_id, (runCount.get(mission.value.mission_id) ?? 0) + 1)
+      } else {
         malformed++
         warnings.push(`line ${index + 1}: mission row fails validation: ${mission.errors.slice(0, 3).join('; ')}`)
       }
@@ -610,11 +669,13 @@ export function readTelemetryOutcomes(path: string): TelemetryReadResult {
     valid++
     // Map.set keeps the first position and the last content of a re-flushed attempt.
     byId.set(check.value.record_id, check.value)
+    const run = runCount.get(check.value.mission_id) ?? 0
+    byRun.set(`${run}\u0000${check.value.record_id}`, { run, row: check.value })
   })
   const latest = new Map<string, MissionOutcome>()
   for (const run of runs) {
     const kept = latest.get(run.mission_id)
     if (kept === undefined || run.run_seq >= kept.run_seq) latest.set(run.mission_id, run)
   }
-  return { rows: [...byId.values()], missions: [...latest.values()], mission_runs: runs, raw_lines: raw, malformed_lines: malformed, duplicates_dropped: valid - byId.size, warnings, missing: false }
+  return { rows: [...byId.values()], missions: [...latest.values()], mission_runs: runs, attempt_runs: [...byRun.values()], raw_lines: raw, malformed_lines: malformed, duplicates_dropped: valid - byId.size, warnings, missing: false }
 }
