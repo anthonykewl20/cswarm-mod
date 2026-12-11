@@ -339,6 +339,18 @@ const PINNED_COUNTER_MODEL = counterModel({
 })
 const COUNTER_ROW = vrow({ property_id: 'counter', covered_files: ['src/counter.mjs'], model_export: 'verify/models/counter.model.mjs#counterModel' })
 
+describe('W1-B r2 P9: a weak model gets "strengthen the model" advice for every model-weakness code', () => {
+  it('P9: SURVIVING_MODEL_MUTANT, VACUOUS_CONSTANT_CHECK and PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS say strengthen the model; a real violation says fix the code', async () => {
+    const { modelRepairAdvice } = await import('../supervisor/swarm-engine')
+    for (const code of ['SURVIVING_MODEL_MUTANT', 'VACUOUS_CONSTANT_CHECK', 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS']) {
+      const advice = modelRepairAdvice(`FAIL gate. ${code}: no mutant of src/quota.mjs was detected by the model`)
+      expect(advice, code).toMatch(/^Strengthen the model, not the code: /)
+      expect(advice, code).not.toContain('Fix the code')
+    }
+    expect(modelRepairAdvice('FAIL gate. INVARIANT_VIOLATED: never-over')).toBe('Fix the code (never weaken the model)')
+  })
+})
+
 describe('fix 3: the verify-ledger models run in the gates', () => {
   it('PROPERTY_VIOLATED: a task that breaks a touched model gets the counterexample in its repair pass, fixes the code, and the row is synced', { timeout: SLOW }, async () => {
     const repo = await escrowRepo()
@@ -376,7 +388,7 @@ describe('fix 3: the verify-ledger models run in the gates', () => {
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason).toMatch(/^PROPERTY_VIOLATED: T1: model counter failed on the changed code: FAIL counter\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0\/1 planted mutants made the model fail .*survived: src\/counter\.mjs:4 >=->>/)
     // F9: the model is the defect here, so the repair prompt says strengthen the model, not "fix the code".
-    expect(run.result.reason).toContain('Strengthen the model, not the code: bind every covered file')
+    expect(run.result.reason).toContain('Strengthen the model, not the code: make it fail when any covered file returns a wrong answer')
     expect(run.result.reason).not.toContain('Fix the code (never weaken the model)')
     // A repair pass was offered before refusing.
     expect(transport.ids()).toContain('w1-T1-gatefix')
@@ -392,7 +404,10 @@ describe('fix 3: the verify-ledger models run in the gates', () => {
     const model = counterModel({ initial: '0', step: 'c.bump(s, by).next', postcondition: '(b, by, a) => a >= b', invariant: 's => s >= 0' })
     const repo = repoWith({ 'src/counter.mjs': flat, 'verify/models/counter.model.mjs': model, 'verify/ledger.tsv': serializeVerifyLedger([COUNTER_ROW]) })
     const first = await verifyRun(repo.root)
-    expect(first.ok, JSON.stringify(first.lines)).toBe(true)
+    // W1-B r2 F4: the row passes its model but no red is proven (NEVER_FAILED), so run's exit is 1 like status; was ok true.
+    expect(first.lines.map(line => line.ok), JSON.stringify(first.lines)).toEqual([true])
+    expect(first.ok).toBe(false)
+    expect(first.unsettled?.map(state => state.verdict)).toEqual(['NEVER_FAILED'])
     repo.commit('verify run')
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [escrowTask('T1', ['src/counter.mjs']) as never]),
@@ -400,7 +415,7 @@ describe('fix 3: the verify-ledger models run in the gates', () => {
     })
     const run = await runMission(repo, escrowMission(), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_MUTATE T1'))).toBe('VERIFY_MUTATE T1: FAIL counter. no mutant could be planted (0 site(s) in the covered files the model binds)')
+    expect(decisionsOf(run).find(text => text.startsWith('VERIFY_MUTATE T1'))).toBe('VERIFY_MUTATE T1: FAIL counter. no mutant could be planted (0 site(s) in the covered files)')
   })
 
   it('a bounded model that really pins the code earns red_proven from the gate\'s mutant tally and the task merges', { timeout: SLOW }, async () => {

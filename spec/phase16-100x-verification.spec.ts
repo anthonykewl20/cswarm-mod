@@ -471,8 +471,10 @@ describe('verify mutate and the adaptive cap', () => {
     const r = ledgerRow(repo, 'escrow-conserves')
     expect(r?.mutants).toBe('3/12/15')
     expect(r?.red_proven).toBe(true)
-    expect(mutate.lines[0]).toBe('FAIL escrow-conserves. mutants 3/12 killed (12/15 sites, cap 12); survived: src/escrow.mjs:6 <=-><, src/escrow.mjs:11 <-><=, src/escrow.mjs:16 >->>=')
-    expect(mutate.ok).toBe(false)
+    // W1-B r2 F3: was FAIL + ok false while the row stayed pass; a bounded partial kill with a kill in every covered file is a pass now, as in `verify run`.
+    expect(mutate.lines[0]).toBe('pass escrow-conserves. mutants 3/12 killed (12/15 sites, cap 12); survived: src/escrow.mjs:6 <=-><, src/escrow.mjs:11 <-><=, src/escrow.mjs:16 >->>=')
+    expect(mutate.ok).toBe(true)
+    expect(r?.tier).not.toBe('exhaustive')
     expect(readFileSync(join(repo.root, 'src/escrow.mjs'), 'utf8')).toBe(ESCROW)
   })
 
@@ -480,7 +482,8 @@ describe('verify mutate and the adaptive cap', () => {
     const repo = escrowRepo({ 'src/plain.mjs': 'export const plain = 1\n' }, [row({ property_id: 'escrow-conserves', covered_files: ['src/plain.mjs'] })])
     const mutate = await verifyMutate(repo.root)
     expect(mutate.ok).toBe(false)
-    expect(mutate.lines).toEqual(['FAIL escrow-conserves. no mutant could be planted (0 site(s) in the covered files the model binds)'])
+    expect(mutate.lines).toEqual(['FAIL escrow-conserves. no mutant could be planted (0 site(s) in the covered files)'])
+    expect(ledgerRow(repo, 'escrow-conserves')?.status).toBe('fail')
     expect(ledgerRow(repo, 'escrow-conserves')?.mutants).toBe('0/0/0')
   })
 

@@ -2,7 +2,7 @@
 // planted mutants of the code it covers, exhaustive only on a full kill (re-mutated after STALE),
 // constant checks and shadow models refused, a missing covered file BROKEN, and `verify cover`
 // COVERED only for a row that passes now.
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { checkPropertyModel, isConstantTrueCheck, PROPERTY_FAILURE_CODES } from '../supervisor/property-checker'
 import { filesSha256, mutantVerdict, mutateRow, pinnedFiles, readVerifyLedger, runRowModel, serializeVerifyLedger, verifyCover, verifyMain, verifyMutate, verifyRun, verifyStatus } from '../supervisor/verify-ledger'
 import type { VerifyRow } from '../supervisor/verify-ledger'
+import { wholeFileSites } from '../supervisor/mutation-gate'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -412,5 +413,221 @@ describe('F8: guards the planted defects D8, D14, D16 used to slip past', () => 
 
   it('F8/D16: slow-suite skip downgrades a claimed exhaustive row to bounded', () => {
     expect(mutantVerdict({ tier: 'exhaustive', red_proven: true }, FULL, tallyOf({ skipped: 'slow_verify_suite' })).tier).toBe('bounded')
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Judge round 2 (W1-B-fix2): per-file mutant accounting on a fresh module graph
+
+const QUOTA = 'export function hasQuota(used, limit) {\n  return used < limit\n}\n'
+const DISP = "import { hasQuota } from './quota.mjs'\nexport function dispatch(used, limit) {\n  if (used >= 0 && hasQuota(used, limit)) return used + 1\n  return -1\n}\n"
+const DISP_LIMITS = "import { LIMITS } from './limits.mjs'\nexport function dispatch(used, limit) {\n  if (LIMITS.on && used >= 0 && used < LIMITS.max) return used + 1\n  return -1\n}\n"
+// No function export, one mutable site (=== -> !==) that turns dispatching off.
+const LIMITS = "const MODE = 'on'\nexport const LIMITS = { max: 2, on: MODE === 'on' }\n"
+const target = (path: string, symbol: string): string => `{ modulePath: '${path}', symbols: ['${symbol}'] }`
+const T_DISP = target('src/dispatcher.mjs', 'dispatch')
+/** Calls dispatch only: helpers it imports are reached through dispatcher.mjs, never bound. */
+function dispatchModel(targets = T_DISP, extraStep = ''): string {
+  return `let d, all
+export const gateModel = {
+  targetExports: [${targets}],
+  bind(e) { d = e['src/dispatcher.mjs']; all = e },
+  initialStates: [{ used: 0 }],
+  actions: { take: { inputs: [1], precondition: s => s.used < 2,
+      step: (s, n) => { ${extraStep} const r = d.dispatch(s.used, 2); return r === -1 ? { refused: true } : { used: r } },
+      postcondition: (b, n, a) => a.used === b.used + n } },
+  invariants: { 'never-over': s => s.used <= 2 },
+  liveness: { full: { isGoal: s => s.used === 2 } },
+}
+`
+}
+function dispatchRepo(covered: string[], files: Record<string, string>, model = dispatchModel(), p: Partial<VerifyRow> = {}): TempRepo {
+  const repo = tempRepo()
+  for (const [path, text] of Object.entries(files)) repo.write(path, text)
+  repo.write(MODEL, model)
+  repo.write('verify/ledger.tsv', serializeVerifyLedger([gateRow({ covered_files: covered, ...p })]))
+  return repo
+}
+
+describe('W1-B r2 F1: every covered file is mutated on a fresh module graph and counted per file', () => {
+  it('F1a: a dispatcher model kills the mutants of the helper it imports: exhaustive, mutants 3/3/3', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA })
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toBe('pass gate. block, exhaustive (3 states)')
+    expect(code).toBe(0)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'pass', tier: 'exhaustive', red_proven: true, mutants: '3/3/3' })
+    expect(await cli(repo, 'cover', 'src/quota.mjs')).toEqual({ code: 0, out: 'COVERED (gate) src/quota.mjs' })
+  })
+
+  it('F1d: a constants-only helper (no function export) in covered_files is mutated and killed through the dispatcher', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/limits.mjs'], { 'src/dispatcher.mjs': DISP_LIMITS, 'src/limits.mjs': LIMITS })
+    expect(wholeFileSites(repo.root, ['src/limits.mjs']).length).toBeGreaterThan(0)
+    const { code, out } = await cli(repo, 'run')
+    expect(out).toMatch(/^pass gate\. block, /)
+    expect(code).toBe(0)
+    const [killed, tested] = (ledgerRow(repo)?.mutants ?? '-').split('/').map(Number)
+    expect(killed).toBe(tested)
+    expect((await cli(repo, 'cover', 'src/limits.mjs')).code).toBe(0)
+  })
+
+  it('F1a/T8: a helper broken on disk after a clean run in the same process is seen by the next run (no stale module cache)', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA })
+    expect((await cli(repo, 'run')).code).toBe(0)
+    repo.write('src/quota.mjs', QUOTA.replace('used < limit', 'used <= limit'))
+    const again = await cli(repo, 'run')
+    expect(again.out).toMatch(/^FAIL gate\. /)
+    expect(again.code).toBe(1)
+  })
+
+  it('F1c/F2: a covered file declared in targetExports but never called fails SURVIVING_MODEL_MUTANT naming it, exit 1, not COVERED', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/label.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA, 'src/label.mjs': LABEL }, dispatchModel(`${T_DISP}, ${target('src/label.mjs', 'label')}`))
+    const run = await cli(repo, 'run')
+    expect(run.out).toMatch(/^FAIL gate\. SURVIVING_MODEL_MUTANT: no mutant of src\/label\.mjs was detected by the model/)
+    expect(run.out).not.toContain('never calls')
+    expect(run.code).toBe(1)
+    expect(ledgerRow(repo)?.status).toBe('fail')
+    const cover = await cli(repo, 'cover', 'src/label.mjs')
+    expect(cover.code).toBe(1)
+    expect(cover.out).not.toContain('COVERED')
+  })
+
+  it('F1b/F2: a capped many-file row samples every covered file, so uncalled files h11..h13 fail the row', async () => {
+    const files: Record<string, string> = { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA }
+    const names: string[] = []
+    for (let i = 0; i < 14; i++) {
+      const name = `src/h${String(i).padStart(2, '0')}.mjs`
+      files[name] = `export function h(x) {\n  return x < ${i + 1}\n}\n`
+      names.push(name)
+    }
+    const step = "for (let i = 0; i < 11; i++) { if (all['src/h' + String(i).padStart(2, '0') + '.mjs'].h(i + 1) !== false) return { used: 99 } }"
+    const repo = dispatchRepo(['src/dispatcher.mjs', ...names], files, dispatchModel([T_DISP, ...names.map(name => target(name, 'h'))].join(', '), step))
+    const run = await cli(repo, 'run')
+    expect(run.out).toMatch(/^FAIL gate\. SURVIVING_MODEL_MUTANT: no mutant of src\/h1[1-3]\.mjs/)
+    expect(run.code).toBe(1)
+    // 15 covered files with sites outnumber the adaptive cap of 12: the cap rises to 15, one mutant each.
+    expect((await cli(repo, 'mutate')).out).toMatch(/^FAIL gate\. mutants \d+\/\d+ killed \(\d+\/\d+ sites, cap 15\)/)
+    const cover = await cli(repo, 'cover', 'src/h12.mjs', 'src/h13.mjs')
+    expect(cover.code).toBe(1)
+    expect(cover.out).not.toContain('COVERED')
+  })
+
+  it('F1c: a file whose first sampled mutant is equivalent gets another try before it is called undetected', async () => {
+    // Boundary first: >= -> > at x = 0 still returns 0 (equivalent); the equality flip is caught.
+    const H = 'export function h(x) {\n  if (x === 7) return 0\n  return x >= 0 ? x : 0\n}\n'
+    const step = "if (all['src/h.mjs'].h(3) !== 3 || all['src/h.mjs'].h(7) !== 0) return { used: 99 };"
+    const covered = ['src/dispatcher.mjs', 'src/quota.mjs', 'src/h.mjs']
+    const repo = dispatchRepo(covered, { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA, 'src/h.mjs': H }, dispatchModel(`${T_DISP}, ${target('src/h.mjs', 'h')}`, step))
+    const row = gateRow({ covered_files: covered })
+    const baseline = await runRowModel(repo.root, row)
+    const tally = await mutateRow(repo.root, row, baseline, 1, 1)
+    expect(baseline.ok).toBe(true)
+    expect(tally).toMatchObject({ cap: 3, tested: 4, killed: 3, undetected: [] })
+    expect(tally.survivors).toEqual([expect.stringContaining('src/h.mjs')])
+  })
+})
+
+describe('W1-B r2 F3: mutate, status and cover agree', () => {
+  it('F3: mutate FAIL on a declared-but-uncalled file sets the row fail; status and cover follow (exit 1)', async () => {
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/label.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA, 'src/label.mjs': LABEL }, dispatchModel(`${T_DISP}, ${target('src/label.mjs', 'label')}`))
+    const draft = gateRow({ covered_files: ['src/dispatcher.mjs', 'src/label.mjs'], status: 'pass', tier: 'bounded', red_proven: true, mutants: '2/3/3' })
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...draft, files_sha256: filesSha256(repo.root, pinnedFiles(draft)) }]))
+    const mutate = await cli(repo, 'mutate')
+    expect(mutate.out).toMatch(/^FAIL gate\. .*SURVIVING_MODEL_MUTANT: no mutant of src\/label\.mjs was detected/)
+    expect(mutate.code).toBe(1)
+    expect(ledgerRow(repo)?.status).toBe('fail')
+    expect((await cli(repo, 'status')).code).toBe(1)
+    expect((await cli(repo, 'cover', 'src/label.mjs')).code).toBe(1)
+  })
+
+  it('F3: a bounded partial kill where every file has a kill is pass bounded with survivors listed (exit 0)', async () => {
+    const repo = tempRepo()
+    repo.write('src/gate.mjs', GATE + LABEL)
+    repo.write(MODEL, gateModel())
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]))
+    const mutate = await cli(repo, 'mutate')
+    expect(mutate.out).toMatch(/^pass gate\. mutants \d+\/\d+ killed .*; survived: src\/gate\.mjs:5 /)
+    expect(mutate.code).toBe(0)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'pass', tier: 'bounded', red_proven: true })
+    expect((await cli(repo, 'status')).code).toBe(0)
+  })
+})
+
+describe('W1-B r2 F4: verify run exits 1 when a row it synced is not pass for status', () => {
+  it('F4: a 0-site row with no red proven: run exit 1 (NEVER_FAILED), like status', async () => {
+    const table = 'export function open(used, limit) {\n  return [true, true, false][used]\n}\n'
+    const repo = gateRepo([gateRow()], gateModel(), table)
+    const run = await cli(repo, 'run')
+    expect(run.out).toContain('NEVER_FAILED gate.')
+    expect(run.code).toBe(1)
+    expect((await cli(repo, 'status')).code).toBe(1)
+  })
+})
+
+describe('W1-B r2 F5: a ledger path that is not a regular file is BROKEN, never "no ledger"', () => {
+  it('F5: ledger.tsv is a directory: status, cover, run and mutate are BROKEN, exit 1', async () => {
+    const repo = gateRepo()
+    rmSync(join(repo.root, 'verify/ledger.tsv'))
+    mkdirSync(join(repo.root, 'verify/ledger.tsv'))
+    for (const argv of [['status'], ['cover', 'src/gate.mjs'], ['run'], ['mutate']]) {
+      const { code, out } = await cli(repo, ...argv)
+      expect(out, argv.join(' ')).toMatch(/^BROKEN verify\/ledger\.tsv: /)
+      expect(code, argv.join(' ')).toBe(1)
+    }
+  })
+
+  it('F5: ledger.tsv is a symlink to a file elsewhere in the repo: BROKEN, exit 1', async () => {
+    const repo = gateRepo()
+    repo.write('docs/ledger.tsv', serializeVerifyLedger([synced(repo)]))
+    rmSync(join(repo.root, 'verify/ledger.tsv'))
+    symlinkSync(join(repo.root, 'docs/ledger.tsv'), join(repo.root, 'verify/ledger.tsv'))
+    const status = await cli(repo, 'status')
+    expect(status.out).toMatch(/^BROKEN verify\/ledger\.tsv: /)
+    expect(status.code).toBe(1)
+    expect((await cli(repo, 'cover', 'src/gate.mjs')).code).toBe(1)
+  })
+
+  it('F5: a missing ledger is still "nothing is tracked" (exit 0)', async () => {
+    const repo = gateRepo()
+    rmSync(join(repo.root, 'verify/ledger.tsv'))
+    expect(await cli(repo, 'status')).toEqual({ code: 0, out: 'no verify/ledger.tsv: nothing is tracked' })
+  })
+})
+
+describe('W1-B r2 F6: spec gaps P1, P10, P11, P18', () => {
+  it('P1: a covered path through a symlinked directory component is BROKEN, cover exit 1', async () => {
+    const repo = gateRepo([gateRow({ covered_files: ['src/link/gate.mjs'] })], gateModel({ module: 'src/real/gate.mjs' }))
+    repo.write('src/real/gate.mjs', GATE)
+    symlinkSync(join(repo.root, 'src/real'), join(repo.root, 'src/link'))
+    const run = await cli(repo, 'run')
+    expect(run).toEqual({ code: 1, out: 'BROKEN (missing covered file: src/link/gate.mjs) gate' })
+    expect((await cli(repo, 'cover', 'src/link/gate.mjs')).code).toBe(1)
+  })
+
+  it('P10: verify mutate lowers a sampled full kill claimed exhaustive to bounded', async () => {
+    const many = Array.from({ length: 13 }, (_, i) => `export function f${i}(x) {\n  return x < ${i + 1}\n}\n`).join('')
+    const step = 'for (let i = 0; i < 13; i++) { if (all[\'src/many.mjs\'][\'f\' + i](i + 1) !== false || all[\'src/many.mjs\'][\'f\' + i](i) !== true) return { used: 99 } }'
+    const targets = `${T_DISP}, { modulePath: 'src/many.mjs', symbols: [${Array.from({ length: 13 }, (_, i) => `'f${i}'`).join(', ')}] }`
+    const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs', 'src/many.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA, 'src/many.mjs': many }, dispatchModel(targets, step))
+    const draft = gateRow({ covered_files: ['src/dispatcher.mjs', 'src/many.mjs', 'src/quota.mjs'], status: 'pass', tier: 'exhaustive', red_proven: true, mutants: '3/3/3' })
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...draft, files_sha256: filesSha256(repo.root, pinnedFiles(draft)) }]))
+    const mutate = await cli(repo, 'mutate')
+    expect(mutate.out).toMatch(/^pass gate\. mutants 12\/12 killed \(12\/16 sites, cap 12\)/)
+    expect(mutate.code).toBe(0)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'pass', tier: 'bounded', mutants: '12/12/16' })
+  })
+
+  it('P11/P18: cover on an unparsable ledger, with or without a file, is BROKEN (verdicts[].verdict), exit 1', async () => {
+    const repo = gateRepo()
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]) + 'garbage\tline\n')
+    const bare = await cli(repo, 'cover')
+    expect(bare.out).toMatch(/^BROKEN verify\/ledger\.tsv: /)
+    expect(bare.code).toBe(1)
+    repo.commit('clean tree: no changed file to ask about')
+    expect(verifyCover(repo.root).verdicts).toEqual([])
+    expect((await cli(repo, 'cover')).code).toBe(1)
+    expect(verifyCover(repo.root, ['src/gate.mjs']).verdicts).toEqual([{ file: 'src/gate.mjs', verdict: 'BROKEN', detail: 'verify/ledger.tsv' }])
+    const json = await cli(repo, 'cover', 'src/gate.mjs', '--json')
+    expect(json.code).toBe(1)
+    expect((JSON.parse(json.out) as { verdicts: { verdict: string }[] }).verdicts.map(item => item.verdict)).toEqual(['BROKEN'])
   })
 })

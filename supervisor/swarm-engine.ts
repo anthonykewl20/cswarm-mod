@@ -193,6 +193,16 @@ const CONTRACT_MAX_CHARS = 4_000
 /** At most this many lessons are recorded from one failed review. */
 const REVIEW_LESSONS_MAX = 6
 /** v0.1.13 zero-trust proof-gate stops (red-on-base and the micro-mutator). */
+/**
+ * v0.1.16 the repair advice for a failed `verify run` line: a model the mutants slip past (or one
+ * that checks nothing) is the defect, not the code, so the worker strengthens the model.
+ */
+export function modelRepairAdvice(line: string): string {
+  return /\b(PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|SURVIVING_MODEL_MUTANT|VACUOUS_CONSTANT_CHECK)\b/.test(line)
+    ? 'Strengthen the model, not the code: make it fail when any covered file returns a wrong answer, asserting the real postconditions and invariants of what it returns'
+    : 'Fix the code (never weaken the model)'
+}
+
 export const PROOF_GATE_CODES = ['BUGFIX_MISSING_REGRESSION_TEST', 'BUGFIX_TEST_PASSED_ON_BASE', 'BUGFIX_RED_CHECK_INCONCLUSIVE', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS'] as const
 /**
  * v0.1.16: post-turn gate stops that earn one bounded in-worktree repair pass (`<workerId>-gatefix`)
@@ -2145,9 +2155,7 @@ export class SwarmEngine {
     const violated = failed.find(line => parsed.rows.find(row => row.property_id === line.id)?.kind !== 'static')
     if (violated !== undefined) {
       const cx = violated.counterexample === undefined ? '' : ` Counterexample: ${violated.counterexample}`
-      // v0.1.16: a model the mutants slip past is the defect, not the code: tell the worker to strengthen the model.
-      const modelWeak = /\b(PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|SURVIVING_MODEL_MUTANT|VACUOUS_CONSTANT_CHECK)\b/.test(violated.line)
-      const advice = modelWeak ? `Strengthen the model, not the code: bind every covered file and assert the real postconditions and invariants of what it returns` : 'Fix the code (never weaken the model)'
+      const advice = modelRepairAdvice(violated.line)
       return stop('PROPERTY_VIOLATED', `model ${violated.id} failed on the changed code: ${violated.line}.${cx} ${advice} until \`verify run ${violated.id}\` passes`)
     }
     if (failed.length > 0) return stop('WORKFLOW_AUDIT_FAILED', failed.map(line => line.line).join('; '))
