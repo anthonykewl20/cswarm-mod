@@ -20,9 +20,12 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
   - **One safe serializer everywhere.** The last `error instanceof Error ? error.message : String(error)` sites (CLI health checks, agent lint, workflow audit, verify ledger, worktree manager, NDJSON, deterministic runner, gh formatting) use `thrownText`, so a thrown plain object never prints `[object Object]`. `formatErrorDetail(s)`, `CswarmError`, `messageOf` and `errorJson` survive a revoked Proxy. Threshold logic no longer fires on `Promise<number> 3`.
   - **Known gaps** (README › Plan check): Python/Go auth, deploys outside the known CI files, lowercase SQL strings.
 
-### Known limits
-
-- An orchestrator that stops by itself without writing a plan ends `FAILED` on the board but `DONE` in the `/swarm-status` ledger, because the engine no longer emits a correcting `AGENT_USAGE` event. True turn exhaustion (`error_max_turns`, a thrown turn limit) shows `FAILED` in both, and the wake-up reason names the last refusal either way.
+- **Integration of the six audit blocks.**
+  - A packet-load stop names `/swarm-reset` once, not twice.
+  - `describeRefusal` uses the shared serializer.
+  - A review lesson carries the task that owns its files.
+  - The Bash advisory strips control characters from the board's mission id and cuts it to 64.
+  - The `spawnSync('rm', [` argv read is bounded, so the scan is linear: a 900 KB line took 25 s.
 
 ### Changed
 - **Bash is advised, not blocked** (W1-C r2). The Bash deny arm and its write-target parser are gone. While a blocked board exists in auto or strict, a command that names a scope path, a parent of one, or the `swarm/<id>` branch gets a never-deny advisory of at most 300 characters. The Edit/Write guard compares paths case-insensitively.
@@ -31,7 +34,6 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ### Added
 - **Mission rows in `outcomes.jsonl`.** Each mission run that ends writes one `record_kind: "mission"` row (run_seq, terminal status, failure code, plan-check rejections, orchestrator tokens, first-pass yield, rework), including blocked plans, setup stops after the board exists and an `abort` from outside the supervisor (ABORTED). The row is written before `report.html`, so the report shows this run's outcome. First-pass yield, rework, rejections and orchestrator tokens span every run of the mission; a NEEDS_USER run on manual checks records `MANUAL_CHECKS`; the validator rejects a DONE row with a failure code, any other status without one, and a bad `recorded_at`. `analyze-telemetry` and the HTML report read them. Readers older than this release count the new rows as malformed (`analyze-telemetry --strict` throws `MALFORMED_TELEMETRY` on a file written by this version), so downgrade or merge a mixed-version harvest only after removing `"record_kind":"mission"` lines.
-- **Mission rows, known limits.** (1) The DONE row is written before the rest of `finish()` (report, proof summary, final event); an error after it ends the run BLOCKED/INTERNAL_ERROR but the file keeps the DONE row for that run. (2) An orphaned run ended by `/swarm-reset` (not `/swarm-abort`) writes no mission row. (3) Readers keep only the latest run of a mission, so once a blocked mission is aborted its earlier failure code (e.g. `PLAN_NOT_WRITTEN`) is no longer listed under `Failure codes`; `mission_runs` still holds it. The mission FPY line is labelled "all runs", the per-task FPY section "latest run".
 
 ## [0.1.16] - 2026-12-11
 
@@ -257,6 +259,47 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and it
 
 - **README:** a scannable front page: a quickstart that avoids the `dist/` build trap (clone and build, or the pre-built release tarball with `npm install --omit=dev`), a vanilla-vs-cswarm comparison table, a 90-second scratch-repo demo, the 9 commands and the proof tiers, research sources with calibrated claims, the $0 release-gate and live telemetry figures, and security boundaries. The per-release feature reference moved into `<details>` blocks.
 - **`docs/assets/`:** `hero-split-tui.svg` (Main Chat and the Plan Preview), `pane-tabs-and-doctor.svg` (Progress, Usage and the slash-command replies) and `wakeup-and-proof-report.svg`, rendered by the real pane renderer and formatters from the live `strings-slugify` run's figures, with real `/swarm-doctor` output and the run's real `report.html` summary (each under 45 kB, text contrast of at least 4.5:1).
+
+### Known limits
+
+Every item the v0.1.16 audit blocks left as a known limit or deferred, in one place.
+
+- **Plan check (W1-A).**
+  - Seams are 1-hop only, read from the edited file. Workspace packages, a package's own name and non-JS languages are not followed.
+  - A string literal can make a false import edge, and a re-plan does not use the staging-head import graph.
+  - One-way doors are found by a high-precision heuristic, not by analysis. Gaps: Python/Ruby file removal, Python/Go auth, deploys outside the known CI files, lowercase SQL strings, and an empty new migration (two-way).
+  - Recall traded for precision: `this.balance = this.balance + amount` outside a money path is two-way, and `generateToken(user)`/`createToken(user)` are not auth (a qualifier such as `Access` or `Session` is needed).
+  - The generic-type guard on `>` is loose both ways (`Record<string, Array<number>> 3` still reads as a threshold).
+- **Packets and binding (P0-2).**
+  - Rolling back the whole `.swarm/` (board, packets and binding together) is not detected.
+  - A board planned on v0.1.15 or earlier, or with a schema-1 binding (no `plan_generation`), needs `/swarm-reset` and a new plan.
+  - The static grep spec that keeps every packet read and write in `packet-store.ts` is a tripwire, not a proof: it catches the known spellings of a packet read, not every possible one.
+  - `RECEIPT_NOT_ADMITTED` carries no `/swarm-reset` advice.
+- **Plan-not-written stop (P2-15).**
+  - An orchestrator that stops by itself without writing a plan ends `FAILED` on the board but `DONE` in the `/swarm-status` ledger. True turn exhaustion shows `FAILED` in both, and the wake-up names the last refusal either way.
+  - The `MUST_SPLIT` code list can reach 518 characters.
+  - A value shared twice in one refusal prints `[Circular]` the second time.
+  - Five plant survivors in the refusal text are untested; none is a defect in the shipped code.
+- **Lessons, lint ratchet and Main Chat guard (W1-C).**
+  - Bash is advised, never blocked, and the advisory is lexical. It is silent on whole-tree commands (`rm -rf .`, `git reset --hard`, `git stash`), globs, `$PWD` paths and `find -delete`. It speaks on reads and plain mentions, and it matches a branch name by substring.
+  - A review lesson whose files span tasks of one wave counts once per mission.
+  - A legacy lesson line and a new line of the same mission count as two sightings.
+  - "seen 20x" is a floor once a lesson passes 20 distinct pairs.
+  - Dedupe checks only a proposal's `forbid_regex`.
+  - `assert.notEqual(a, a)` is reported as a tautology (it always fails).
+  - A board that is not valid JSON switches the Edit guard and the advisory off.
+- **Mission rows (P1-9).**
+  - Readers older than v0.1.16 count mission rows as malformed. Remove `"record_kind":"mission"` lines before a downgrade or a mixed-version harvest.
+  - `mine-lints` and the harvest do not read mission rows.
+  - The DONE row is written before the rest of `finish()` (report, proof summary, final event). An error after it ends the run BLOCKED but leaves the DONE row in the file.
+  - An orphaned run ended by `/swarm-reset` (not `/swarm-abort`) writes no row.
+  - Readers keep only a mission's latest run, so an aborted mission's earlier failure code leaves `Failure codes` (`mission_runs` keeps it).
+  - Orchestrator tokens can be counted twice in three cases:
+    - a killed resumed run after a setup stop;
+    - a board write between a stop row and an abort (a scout run on a stopped board);
+    - a clock stepped back between the last board write and the row.
+  - A prior row dated ahead of the board drops that board's tokens.
+- **Pane size (P2-16).** The pane registers 72x22 and the README says so, but the audit saw a 72x44 frame in a tall terminal. This stays open until a live run captures the real geometry.
 
 ## [0.1.15] - 2026-12-10
 
