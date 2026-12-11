@@ -89,10 +89,16 @@ export function classifyOneWayFile(file: { path: string; deleted: boolean; befor
   return cls === 'js' && file.sites === 0 && jsCodeOf(file.before) === jsCodeOf(file.after) && jsxLinesHold(file) ? 'neutral' : cls
 }
 
-/** F33: JSX text may hold an apostrophe that flips `jsCodeOf`'s string state: for `.jsx` / `.tsx` the raw lines that are not whole-line comments must also be equal. */
-function jsxLinesHold(file: { path: string; before: string; after: string }): boolean {
-  if (!/\.[jt]sx$/.test(file.path)) return true
-  const raw = (text: string): string => text.split('\n').map(line => line.trim()).filter(line => line !== '' && !/^(\/\/|\/\*|\*)/.test(line)).join('\n')
+/**
+ * F33: JSX text may hold an apostrophe that flips `jsCodeOf`'s string state, so in any JS file with a
+ * closing tag `</` (JSX text needs one; INTEG-2 F35: `.js` / `.ts` hold JSX too, not only `.jsx` /
+ * `.tsx`) the raw lines that are not whole-line comments must also be equal. A line is a whole-line
+ * comment only when no code follows a closing `*\/` on it.
+ */
+function jsxLinesHold(file: { before: string; after: string }): boolean {
+  if (!(file.before + file.after).includes('</')) return true
+  const comment = (line: string): boolean => line.startsWith('//') || (/^(\/\*|\*)/.test(line) && !/\*\/\s*\S/.test(line))
+  const raw = (text: string): string => text.split('\n').map(line => line.trim()).filter(line => line !== '' && !comment(line)).join('\n')
   return raw(file.before) === raw(file.after)
 }
 
@@ -149,13 +155,21 @@ function jsProof(file: OneWayFile, models: readonly OneWayModel[]): string | 're
   return m.killed + m.timedOut === m.tested ? undefined : oneWayMutantGuidance(m, [file.path])
 }
 
-/** P0-3 r3 (F24): a JS file whose revert mutant survived; `testRunner`: the mutation gate ran but did not sample it. */
-function jsRevertSurvived(file: OneWayFile, testRunner: boolean): string {
+/**
+ * P0-3 r3 (F24): why a JS file resting on its revert mutant is unproven. `gate`: 'none' = verify_cmd is
+ * no test runner; 'idle' = it is one, but the mutation gate tested none of its mutants (INTEG-2 F34);
+ * 'unsampled' = the gate ran and did not sample it. `caughtBy`: a PR-* alone detected the revert (F36).
+ */
+function jsRevertSurvived(file: OneWayFile, gate: 'none' | 'idle' | 'unsampled', caughtBy?: string): string {
   const restored = `restoring ${file.path} (${kindOf(file.path)}`
   const passing = "to base leaves verify_cmd and the task's PR-* passing"
   if (file.sites === 0) return `one-way door: ${restored}, no mutable changed line) ${passing}; add a test that fails on its old bytes`
-  if (testRunner) return `one-way door: ${restored}, ${file.sites} mutable changed-line site(s) not sampled by the mutation gate) ${passing}; add a test that fails on its old bytes, or a passing block/seam verify model row pinning it`
-  return `one-way door: ${file.path} (${kindOf(file.path)}, ${file.sites} mutable changed-line site(s), 0 own mutants tested): make verify_cmd a test runner that kills its changed-line mutants, or add a passing block/seam verify model row pinning it`
+  const untested = `one-way door: ${file.path} (${kindOf(file.path)}, ${file.sites} mutable changed-line site(s), 0 own mutants tested)`
+  if (gate === 'none') return `${untested}: make verify_cmd a test runner that kills its changed-line mutants, or add a passing block/seam verify model row pinning it`
+  if (gate === 'idle') return `${untested}: the test-runner verify_cmd tested none of its mutants (time budget, slow suite or a waiver); add a faster test that kills one, or a passing block/seam verify model row pinning it`
+  const sampled = `${restored}, ${file.sites} mutable changed-line site(s) not sampled by the mutation gate)`
+  if (caughtBy !== undefined) return `one-way door: ${sampled} to base fails only ${caughtBy}, not the test-runner verify_cmd; add that assertion to a verify_cmd test, or a passing block/seam verify model row pinning it`
+  return `one-way door: ${sampled} ${passing}; add a test that fails on its old bytes, or a passing block/seam verify model row pinning it`
 }
 
 /** P0-3 r3 (J8): a revert mutant is detected only by a check that failed; a timed-out run proves nothing. */
@@ -236,12 +250,12 @@ export async function judgeOneWayDoor(input: {
   // mutation gate ran and stopped on the cap or the time budget (>= 1 real kill task-wide).
   const gateRan = input.testRunner === true && js.reduce((sum, file) => sum + file.mutants.killed, 0) >= 1
   for (const file of revertJs) {
-    if (file.sites > 0 && !gateRan) return unproven(jsRevertSurvived(file, false))
+    if (file.sites > 0 && !gateRan) return unproven(jsRevertSurvived(file, input.testRunner === true ? 'idle' : 'none'))
     const revert = await input.revert([file.path])
     // F31: the detecting check must be the test-runner verify_cmd that made the real kill, not a PR-* alone.
     if (revert.detected && (file.sites === 0 || revert.by === 'verify_cmd')) continue
     if (input.mode === 'refactor' && file.sites === 0) notes.push(`behaviour-preserving refactor (unproven): ${file.path}`)
-    else return unproven(jsRevertSurvived(file, input.testRunner === true))
+    else return unproven(jsRevertSurvived(file, 'unsampled', revert.detected ? revert.by : undefined))
   }
   if (other.length > 0 && !(await input.revert(other)).detected) {
     const list = listOf(other)
