@@ -2145,7 +2145,10 @@ export class SwarmEngine {
     const violated = failed.find(line => parsed.rows.find(row => row.property_id === line.id)?.kind !== 'static')
     if (violated !== undefined) {
       const cx = violated.counterexample === undefined ? '' : ` Counterexample: ${violated.counterexample}`
-      return stop('PROPERTY_VIOLATED', `model ${violated.id} failed on the changed code: ${violated.line}.${cx} Fix the code (never weaken the model) until \`verify run ${violated.id}\` passes`)
+      // v0.1.16: a model the mutants slip past is the defect, not the code: tell the worker to strengthen the model.
+      const modelWeak = /\b(PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|SURVIVING_MODEL_MUTANT|VACUOUS_CONSTANT_CHECK)\b/.test(violated.line)
+      const advice = modelWeak ? `Strengthen the model, not the code: bind every covered file and assert the real postconditions and invariants of what it returns` : 'Fix the code (never weaken the model)'
+      return stop('PROPERTY_VIOLATED', `model ${violated.id} failed on the changed code: ${violated.line}.${cx} ${advice} until \`verify run ${violated.id}\` passes`)
     }
     if (failed.length > 0) return stop('WORKFLOW_AUDIT_FAILED', failed.map(line => line.line).join('; '))
     // A passing model whose red was never proven (a bounded BFS: `verify run` plants mutants only

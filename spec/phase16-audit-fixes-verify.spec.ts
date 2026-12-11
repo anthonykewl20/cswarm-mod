@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { checkPropertyModel, isConstantTrueCheck, PROPERTY_FAILURE_CODES } from '../supervisor/property-checker'
-import { filesSha256, pinnedFiles, readVerifyLedger, serializeVerifyLedger, verifyCover, verifyMain, verifyMutate, verifyRun, verifyStatus } from '../supervisor/verify-ledger'
+import { filesSha256, mutantVerdict, mutateRow, pinnedFiles, readVerifyLedger, runRowModel, serializeVerifyLedger, verifyCover, verifyMain, verifyMutate, verifyRun, verifyStatus } from '../supervisor/verify-ledger'
 import type { VerifyRow } from '../supervisor/verify-ledger'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
@@ -302,5 +302,115 @@ describe('P1-8: verify cover is COVERED only for a row that passes now', () => {
     const repo = gateRepo()
     repo.write('src/free.mjs', 'export const free = 1\n')
     expect(await cli(repo, 'cover', 'src/free.mjs')).toEqual({ code: 1, out: 'NO RULE (src/free.mjs)' })
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Judge round 1 (W1-B-fix): F1 F2 F3 F4 F7 F8
+
+const FULL = { ok: true, assurance_level: 'exhaustive', truncated: false, states_visited: 5, liveness_verdict: 'holds' } as never
+const tallyOf = (p: Partial<Parameters<typeof mutantVerdict>[2]>): Parameters<typeof mutantVerdict>[2] => ({ killed: 0, tested: 0, total_sites: 0, survivors: [], baseline_ms: 1, cap: 12, ...p })
+
+describe('F1: every covered file with mutable sites must be bound by the model', () => {
+  it('F1: a covered file the model never calls keeps the row from exhaustive, and cover is not COVERED', async () => {
+    const repo = gateRepo([gateRow({ covered_files: ['src/gate.mjs', 'src/label.mjs'] })])
+    repo.write('src/label.mjs', LABEL)
+    const run = await cli(repo, 'run')
+    expect(run.code).toBe(1)
+    expect(run.out).toMatch(/^FAIL gate\. SURVIVING_MODEL_MUTANT: .*src\/label\.mjs/)
+    expect(ledgerRow(repo)).toMatchObject({ status: 'fail' })
+    expect(ledgerRow(repo)?.tier).not.toBe('exhaustive')
+    const cover = await cli(repo, 'cover', 'src/label.mjs')
+    expect(cover.code).toBe(1)
+    expect(cover.out).not.toContain('COVERED')
+  })
+
+  it('F1: verify mutate also fails a row whose covered file the model does not bind', async () => {
+    const repo = gateRepo([gateRow({ covered_files: ['src/gate.mjs', 'src/label.mjs'] })])
+    repo.write('src/label.mjs', LABEL)
+    const { code, out } = await cli(repo, 'mutate')
+    expect(code).toBe(1)
+    expect(out).toMatch(/src\/label\.mjs/)
+    expect(ledgerRow(repo)?.status).toBe('fail')
+  })
+})
+
+describe('F2: a covered path that is a symlink is BROKEN, in-repo or not', () => {
+  it('F2: a symlink to another repo file, or into .git, is BROKEN (missing covered file), cover exit 1', async () => {
+    const repo = gateRepo([gateRow({ covered_files: ['src/gate.mjs', 'src/link.mjs'] }), gateRow({ property_id: 'gate-git', covered_files: ['src/gate.mjs', 'src/cfg'] })])
+    symlinkSync(join(repo.root, 'src/gate.mjs'), join(repo.root, 'src/link.mjs'))
+    symlinkSync(join(repo.root, '.git/HEAD'), join(repo.root, 'src/cfg'))
+    const report = await verifyRun(repo.root)
+    expect(report.ok).toBe(false)
+    expect(report.lines.map(line => line.line)).toEqual(['BROKEN (missing covered file: src/link.mjs) gate', 'BROKEN (missing covered file: src/cfg) gate-git'])
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo, { covered_files: ['src/gate.mjs', 'src/link.mjs'] })]))
+    const cover = await cli(repo, 'cover', 'src/link.mjs')
+    expect(cover.code).toBe(1)
+    expect(cover.out).not.toContain('COVERED')
+  })
+})
+
+describe('F3: a row with 0 mutable sites never earns exhaustive from a ledger flag', () => {
+  it('F3: a hand-written red_proven on a never-run 0-site row ends bounded', async () => {
+    const table = 'export function open(used, limit) {\n  return [true, true, false][used]\n}\n'
+    const repo = gateRepo([gateRow({ red_proven: true })], gateModel(), table)
+    const report = await verifyRun(repo.root)
+    expect(report.ok).toBe(true)
+    expect(ledgerRow(repo)?.tier).toBe('bounded')
+    expect(mutantVerdict({ tier: 'unverified', red_proven: true }, FULL, tallyOf({}))).toMatchObject({ ok: true, tier: 'bounded' })
+  })
+})
+
+describe('F4: exhaustive needs hit_bound false and killed === tested === total_sites > 0', () => {
+  it('F4: a capped full kill of a sample is bounded (hit bound), a full kill of all sites is exhaustive', async () => {
+    expect(mutantVerdict({ tier: 'unverified', red_proven: false }, FULL, tallyOf({ killed: 12, tested: 12, total_sites: 40 }))).toMatchObject({ ok: true, tier: 'bounded' })
+    expect(mutantVerdict({ tier: 'exhaustive', red_proven: true }, FULL, tallyOf({ killed: 12, tested: 12, total_sites: 40 }))).toMatchObject({ tier: 'bounded' })
+    expect(mutantVerdict({ tier: 'unverified', red_proven: false }, FULL, tallyOf({ killed: 3, tested: 3, total_sites: 3 }))).toMatchObject({ ok: true, tier: 'exhaustive' })
+    const repo = gateRepo([gateRow()], gateModel(), GATE + LABEL)
+    const row = gateRow()
+    const baseline = await runRowModel(repo.root, row)
+    const capped = await mutateRow(repo.root, row, baseline, 1, 1)
+    expect(capped).toMatchObject({ tested: 1, killed: 1 })
+    expect(capped.total_sites).toBeGreaterThan(1)
+    expect(mutantVerdict(row, baseline, capped).tier).toBe('bounded')
+  })
+
+  it('F4: a skipped (slow suite) tally keeps no exhaustive claim', async () => {
+    const claimed = { tier: 'exhaustive', red_proven: true } as const
+    expect(mutantVerdict(claimed, FULL, tallyOf({ skipped: 'slow_verify_suite', total_sites: 3 }))).toMatchObject({ ok: true, tier: 'bounded' })
+    const repo = gateRepo()
+    const row = gateRow()
+    const baseline = await runRowModel(repo.root, row)
+    expect(await mutateRow(repo.root, row, baseline, 6000)).toMatchObject({ skipped: 'slow_verify_suite', tested: 0 })
+  })
+})
+
+describe('F7: verify cover fails when the ledger does not parse', () => {
+  it('F7: a garbage ledger line makes cover BROKEN, exit 1', async () => {
+    const repo = gateRepo()
+    repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]) + 'garbage\tline\n')
+    expect((await cli(repo, 'status')).code).toBe(1)
+    const cover = await cli(repo, 'cover', 'src/gate.mjs')
+    expect(cover.code).toBe(1)
+    expect(cover.out).toMatch(/^BROKEN verify\/ledger\.tsv/)
+    expect(cover.out).not.toContain('COVERED')
+  })
+})
+
+describe('F8: guards the planted defects D8, D14, D16 used to slip past', () => {
+  it('F8/D8: 0 sites + complete BFS + red_proven flag is bounded, never exhaustive', () => {
+    expect(mutantVerdict({ tier: 'exhaustive', red_proven: true }, FULL, tallyOf({ tested: 0, total_sites: 0 }))).toMatchObject({ ok: true, tier: 'bounded' })
+  })
+
+  it('F8/D14: a model with no invariant, postcondition or goal checks nothing: VACUOUS_CONSTANT_CHECK', async () => {
+    const model = gateModel().replace(/  invariants: .*\n/, '  invariants: {},\n').replace(/  liveness: .*\n/, '').replace(/      postcondition: .*\n/, '')
+    const repo = gateRepo([gateRow()], model)
+    const result = await checkPropertyModel({ modelPath: join(repo.root, MODEL), repo: repo.root, exportName: 'gateModel' })
+    expect(result).toMatchObject({ ok: false, code: 'VACUOUS_CONSTANT_CHECK' })
+    expect(result.message).toContain('checks nothing')
+  })
+
+  it('F8/D16: slow-suite skip downgrades a claimed exhaustive row to bounded', () => {
+    expect(mutantVerdict({ tier: 'exhaustive', red_proven: true }, FULL, tallyOf({ skipped: 'slow_verify_suite' })).tier).toBe('bounded')
   })
 })

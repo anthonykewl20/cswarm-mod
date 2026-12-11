@@ -16,7 +16,7 @@
 // `files_sha256` pins each row to the bytes of its covered files and (block / seam) its model file:
 // an edit to either after the last sync makes the row STALE until `verify run` re-checks it.
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, sep } from 'node:path'
 
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH, VERIFY_MODEL_FILE } from '../shared/verify-paths'
@@ -197,11 +197,13 @@ function realRoot(root: string): string {
   }
 }
 
-/** A path under `rootReal` (already realpath'd) that really is a regular file inside it (no symlink escape), or undefined. */
+/** A path under `rootReal` (already realpath'd) that really is a regular file inside it: the path itself is no symlink (in-repo or not) and no component of it is (v0.1.16), or undefined. */
 function realFileUnder(rootReal: string, path: string): string | undefined {
   try {
-    const real = realpathSync(join(rootReal, ...path.split('/')))
-    return real.startsWith(rootReal + sep) && statSync(real).isFile() ? real : undefined
+    const abs = join(rootReal, ...path.split('/'))
+    if (lstatSync(abs).isSymbolicLink()) return undefined
+    const real = realpathSync(abs)
+    return real === abs && real.startsWith(rootReal + sep) && statSync(real).isFile() ? real : undefined
   } catch {
     return undefined
   }
@@ -337,8 +339,14 @@ export function changedCodeFiles(root: string): string[] {
  * WAIVED, an uncovered file NO RULE. ok: every file COVERED or WAIVED (v0.1.16).
  */
 export function verifyCover(root: string, files?: readonly string[]): { ok: boolean; verdicts: CoverVerdict[]; lines: string[] } {
-  const rows = readVerifyLedger(root)?.rows ?? []
+  const ledger = readVerifyLedger(root)
+  const rows = ledger?.rows ?? []
   const asked = files === undefined || files.length === 0 ? changedCodeFiles(root) : [...files]
+  if (ledger !== undefined && ledger.errors.length > 0) {
+    const detail = ledger.errors.slice(0, 2).join('; ')
+    const verdicts: CoverVerdict[] = asked.map(raw => ({ file: raw.replace(/^\.\//, ''), verdict: 'BROKEN', detail: VERIFY_LEDGER_PATH }))
+    return { ok: false, verdicts, lines: [`BROKEN ${VERIFY_LEDGER_PATH}: ${detail}`, ...verdicts.map(item => `BROKEN (${item.detail}) ${item.file}`)] }
+  }
   const view = fileView(root)
   const read = (path: string): string | undefined => {
     const real = view.real(path)
@@ -394,19 +402,20 @@ export async function runRowModel(root: string, row: VerifyRow, options: ModelRu
 let nonceCounter = 0
 const nextNonce = (): string => `${process.pid}-${Date.now()}-${++nonceCounter}`
 
-export type MutantTally = { killed: number; tested: number; total_sites: number; survivors: string[]; baseline_ms: number; cap: number; skipped?: 'slow_verify_suite' }
+export type MutantTally = { killed: number; tested: number; total_sites: number; survivors: string[]; baseline_ms: number; cap: number; skipped?: 'slow_verify_suite'; unbound?: string[] }
 
 /**
- * Planted production mutants against one model row: stratified single-token mutants of the files
- * the model really binds (its target_files ∩ covered_files), each re-imported fresh, run through
+ * Planted production mutants against one model row: stratified single-token mutants of EVERY
+ * covered file (v0.1.16; `unbound` lists those with mutable sites the model never calls), each re-imported fresh, run through
  * the same BFS. A mutant the model rejects (ok:false) is killed. The cap adapts to the baseline
  * BFS time (adaptiveMutantCap); a model slower than 5 s skips with `slow_verify_suite`.
  */
 export async function mutateRow(root: string, row: VerifyRow, baseline: PropertyCheckResult, baselineMs: number, max?: number): Promise<MutantTally> {
-  const files = baseline.target_files.filter(file => row.covered_files.includes(file))
-  const sites: MutationSite[] = wholeFileSites(root, files)
+  const sites: MutationSite[] = wholeFileSites(root, row.covered_files)
+  const bound = new Set(baseline.target_files)
+  const unbound = [...new Set(sites.map(site => site.file))].filter(file => !bound.has(file)).sort()
   const cap = max ?? adaptiveMutantCap(baselineMs)
-  if (cap === 0) return { killed: 0, tested: 0, total_sites: sites.length, survivors: [], baseline_ms: baselineMs, cap, skipped: 'slow_verify_suite' }
+  if (cap === 0) return { killed: 0, tested: 0, total_sites: sites.length, survivors: [], baseline_ms: baselineMs, cap, skipped: 'slow_verify_suite', unbound }
   const chosen = selectStratifiedMutants(sites, [], cap)
   let killed = 0
   let tested = 0
@@ -424,7 +433,7 @@ export async function mutateRow(root: string, row: VerifyRow, baseline: Property
     if (outcome === false) killed += 1
     else survivors.push(siteLabel(site))
   }
-  return { killed, tested, total_sites: sites.length, survivors, baseline_ms: baselineMs, cap }
+  return { killed, tested, total_sites: sites.length, survivors, baseline_ms: baselineMs, cap, unbound }
 }
 
 /** The strict tier a passing BFS earns: exhaustive only when complete and a planted mutant was killed. */
@@ -441,8 +450,10 @@ export type MutantVerdict = { ok: boolean; status: 'pass' | 'fail'; tier: Verify
  * Mutable sites but 0 killed: PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS (fail). Some survived: a row
  * whose ledger tier claims exhaustive fails SURVIVING_MODEL_MUTANT (naming the survivors; tier kept,
  * so it holds until the model is strengthened or the tier is lowered in a reviewable diff), any other
- * row passes as bounded. exhaustive only for a complete BFS with killed === tested > 0, or 0
- * mutable sites (pure constant tables) on a row already red-proven.
+ * row passes as bounded. A covered file with mutable sites the model never calls fails
+ * SURVIVING_MODEL_MUTANT. exhaustive only for a complete BFS that killed every one of its mutable
+ * sites (killed === tested === total_sites > 0, so no hit bound); 0 sites, a sample or a skipped
+ * suite is bounded whatever the ledger's red_proven flag says.
  */
 export function mutantVerdict(row: Pick<VerifyRow, 'tier' | 'red_proven'>, result: Pick<PropertyCheckResult, 'ok' | 'assurance_level' | 'truncated' | 'states_visited' | 'liveness_verdict'>, tally: MutantTally): MutantVerdict {
   const complete = result.ok && result.assurance_level === 'exhaustive' && !result.truncated && result.states_visited >= 2
@@ -450,8 +461,9 @@ export function mutantVerdict(row: Pick<VerifyRow, 'tier' | 'red_proven'>, resul
   const survived = `survived: ${tally.survivors.slice(0, 3).join(', ')}`
   const pass = (tier: VerifyTier, red: boolean, note?: string): MutantVerdict => ({ ok: true, status: 'pass', tier, red_proven: red, note: [...notes, ...(note === undefined ? [] : [note])].join(', ') })
   if (tally.skipped !== undefined) return pass('bounded', row.red_proven, `mutants skipped (${tally.skipped})`)
+  const unbound = tally.unbound ?? []
+  if (unbound.length > 0) return { ok: false, status: 'fail', tier: 'unverified', red_proven: false, code: 'SURVIVING_MODEL_MUTANT', note: `covered file ${unbound.slice(0, 3).join(', ')} has mutable sites the model never calls; bind every covered file or drop it from covered_files` }
   if (tally.tested === 0) {
-    if (tally.total_sites === 0 && complete && row.red_proven) return pass('exhaustive', true)
     return pass('bounded', row.red_proven, notes.length > 0 ? undefined : 'no planted mutant failed it')
   }
   if (tally.killed === 0) return { ok: false, status: 'fail', tier: 'unverified', red_proven: false, code: 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', note: `0/${tally.tested} planted mutants made the model fail (${tally.tested}/${tally.total_sites} sites); ${survived}; the model never checks what the code returns` }
@@ -459,7 +471,8 @@ export function mutantVerdict(row: Pick<VerifyRow, 'tier' | 'red_proven'>, resul
     if (row.tier === 'exhaustive') return { ok: false, status: 'fail', tier: 'exhaustive', red_proven: true, code: 'SURVIVING_MODEL_MUTANT', note: `${tally.killed}/${tally.tested} mutants killed; ${survived}; strengthen the model or set the row's tier to bounded` }
     return pass('bounded', true, `${tally.killed}/${tally.tested} mutants killed; ${survived}`)
   }
-  return complete ? pass('exhaustive', true) : pass('bounded', true, notes.length > 0 ? undefined : 'no planted mutant failed it')
+  if (complete && tally.tested === tally.total_sites) return pass('exhaustive', true)
+  return pass('bounded', true, notes.length > 0 ? undefined : complete ? `${tally.killed}/${tally.tested} mutants killed, sampled from ${tally.total_sites} sites` : 'no planted mutant failed it')
 }
 
 /** A typo'd id must not pass as "nothing to run". */
@@ -575,13 +588,20 @@ export async function verifyMutate(root: string, ids: readonly string[] = []): P
     // v0.1.16: the tally replaces the old proof, and a passing row it refutes is no longer pass.
     if (tally.tested > 0) row.red_proven = tally.killed > 0
     row.mutants = `${tally.killed}/${tally.tested}/${tally.total_sites}`
-    if (row.status === 'pass' && tally.tested > 0 && tally.killed === 0) Object.assign(row, { status: 'fail', tier: 'unverified' })
+    if ((tally.unbound ?? []).length > 0) Object.assign(row, { status: 'fail', tier: 'unverified', red_proven: false })
+    else if (row.status === 'pass' && tally.tested > 0 && tally.killed === 0) Object.assign(row, { status: 'fail', tier: 'unverified' })
     else if (row.status === 'pass' && row.tier === 'exhaustive' && tally.killed < tally.tested) row.status = 'fail'
-    if (row.tier === 'exhaustive' && !row.red_proven) row.tier = 'bounded'
+    if (row.tier === 'exhaustive' && (!row.red_proven || tally.tested < tally.total_sites)) row.tier = 'bounded'
     if (tally.tested === 0) {
       // Zero mutants run is no evidence: the model binds none of the row's covered files, or they hold no mutable token.
       ok = false
       lines.push(`FAIL ${row.property_id}. no mutant could be planted (${tally.total_sites} site(s) in the covered files the model binds)`)
+      continue
+    }
+    const unbound = tally.unbound ?? []
+    if (unbound.length > 0) {
+      ok = false
+      lines.push(`FAIL ${row.property_id}. SURVIVING_MODEL_MUTANT: covered file ${unbound.slice(0, 3).join(', ')} has mutable sites the model never calls`)
       continue
     }
     const survived = tally.tested - tally.killed
