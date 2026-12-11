@@ -151,6 +151,9 @@ import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
 import type { SeamDrift } from './seam-check'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
+import { isLogicModulePath, judgeOneWayDoor, oneWayMutantGuidance } from './one-way-proof'
+import type { OneWayModel, OneWayProofRun } from './one-way-proof'
+import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
@@ -2034,7 +2037,7 @@ export class SwarmEngine {
       const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel, mode }) : undefined
       if (stopped !== undefined) return stopped
       // v0.1.16 Michelin: a one-way door takes no waiver, bar micro_mutation under a passing verify model.
-      const refused = await this.oneWayWaiverGate(taskId, packet, worktree, lease.stagingHead, logRel)
+      const refused = await this.oneWayWaiverGate(taskId, packet, worktree, lease.stagingHead, logRel, facts, board)
       if (refused !== undefined) return refused
       // v0.1.16 (100x): sync the touched test:anchor rows to this passing verify, then every touched row must hold.
       const rows = await this.verifyRowsGate(taskId, packet, worktree, lease.stagingHead, facts, logRel)
@@ -2051,22 +2054,88 @@ export class SwarmEngine {
   }
 
   /**
-   * v0.1.16 Michelin: a one-way door task fails ONE_WAY_DOOR_WAIVER_REFUSED when any gate was waived
-   * for it, unless the only waived gate is micro_mutation and a passing block / seam row of the
-   * worktree's verify/ledger.tsv pins one of its changed non-test edit targets. Two-way: unchanged.
+   * v0.1.16 Michelin, P0-3: a one-way door is proven by the file types it changed (one-way-proof.ts).
+   * Logic modules: 0 waivers and a passing block / seam row pinning a changed file (exhaustive, or
+   * bounded with every sampled mutant killed; micro_mutation tolerated here only), or its runnable
+   * PR-* suites exit 0 with >= 1 changed-line mutant tested, all killed. Config-only (package.json,
+   * *.sql, yml, *.sh, …): the micro_mutation waiver is inherent (no mutable operator), so it does not
+   * count; the workflow audit (above), agent-lint and its PR-* commands prove it. Two-way: unchanged.
    */
-  private async oneWayWaiverGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
+  private async oneWayWaiverGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined, facts: GateFacts, board: BoardState): Promise<WorkerOutcome | undefined> {
     if (!isOneWayDoor(packet)) return undefined
-    const waived = this.ledger().waivers.filter(waiver => waiver.scope_id === taskId)
-    if (waived.length === 0) return undefined
-    const changed = new Set(changedEditTargets(worktree, base, packet.edit_targets).map(item => item.path).filter(path => !isTestFilePath(path)))
-    const modeled = (readVerifyLedger(worktree)?.rows ?? []).some(row => (row.kind === 'block' || row.kind === 'seam') && row.status === 'pass' && pinnedFiles(row).some(file => changed.has(file)))
-    const refused = waived.filter(waiver => !(waiver.gate === 'micro_mutation' && modeled))
-    if (refused.length === 0) return undefined
-    const list = refused.map(waiver => `${waiver.gate} (${waiver.reason})`).join(', ')
-    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ONE_WAY_DOOR_WAIVER_REFUSED`)
+    const changed = changedEditTargets(worktree, base, packet.edit_targets).map(item => item.path).filter(path => !isTestFilePath(path))
+    const verdict = await judgeOneWayDoor({
+      changed,
+      waivers: this.ledger().waivers.filter(waiver => waiver.scope_id === taskId),
+      model: this.oneWayModel(worktree, changed),
+      mutants: { killed: facts.killed, tested: facts.tested },
+      proofs: () => this.oneWayProofRuns(taskId, packet, worktree, board),
+      lint: () => this.oneWayLint(packet, worktree, base, changed),
+    })
+    if (verdict.ok) return undefined
+    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${verdict.code}`)
     this.saveLedger()
-    return { kind: 'STOP', stop: new Stop('FAILED', `ONE_WAY_DOOR_WAIVER_REFUSED: ${taskId}: ${oneLine(`a one-way door task cannot pass on waived gates: ${list}; prove it with a test verify_cmd${modeled ? '' : ' or a passing verify model row'}`, 400)}`, taskId, logRel) }
+    return { kind: 'STOP', stop: new Stop('FAILED', `${verdict.code}: ${taskId}: ${oneLine(verdict.detail, 400)}`, taskId, logRel) }
+  }
+
+  /** P0-3: the best passing block / seam row of the worktree's verify/ledger.tsv pinning a changed file (exhaustive first). */
+  private oneWayModel(worktree: string, changed: readonly string[]): OneWayModel | undefined {
+    const set = new Set(changed)
+    const rows = (readVerifyLedger(worktree)?.rows ?? []).filter(row => (row.kind === 'block' || row.kind === 'seam') && row.status === 'pass' && pinnedFiles(row).some(file => set.has(file)))
+    const row = rows.find(item => item.tier === 'exhaustive') ?? rows.find(item => item.tier === 'bounded') ?? rows[0]
+    if (row === undefined) return undefined
+    const tally = /^(\d+)\/(\d+)\/\d+$/.exec(row.mutants)
+    return { id: row.property_id, tier: row.tier, mutants: tally === null ? undefined : { killed: Number(tally[1]), tested: Number(tally[2]) } }
+  }
+
+  /** P0-3: the task's runnable PR-* commands on its worktree bytes (one identical to its passing verify_cmd is not re-run). */
+  private async oneWayProofRuns(taskId: string, packet: TaskPacket, worktree: string, board: BoardState): Promise<OneWayProofRun[]> {
+    const ids = new Set(packet.produces_proofs)
+    const out: OneWayProofRun[] = []
+    for (const proof of board.outcome_anchor.proof_contract) {
+      if (!ids.has(proof.id) || proof.type === 'manual_check' || proof.cmd.trim() === '') continue
+      if (proof.cmd.trim() === packet.verify_cmd.trim()) {
+        out.push({ id: proof.id, cmd: proof.cmd, exitCode: 0 })
+        continue
+      }
+      await this.setTask(taskId, { status: 'VERIFYING', current_action: `one-way door: ${proof.id}` }, `${taskId}: one-way ${proof.id}`)
+      const run = await runDeterministicCommand({
+        cmd: proof.cmd,
+        cwd: worktree,
+        logPath: join(this.repoRoot, '.swarm', 'logs', `${taskId}-oneway-${proof.id}.log`),
+        signal: this.controller.signal,
+        prependPath: toolchainBinDirs(worktree, this.repoRoot),
+        onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+      })
+      this.throwIfAborted()
+      out.push({ id: proof.id, cmd: proof.cmd, exitCode: run.exitCode })
+    }
+    return out
+  }
+
+  /** P0-3: agent-lint on the task's final changed bytes (the in-loop rules; spec literals from its card). */
+  private oneWayLint(packet: TaskPacket, worktree: string, base: string, changed: readonly string[]): { code: string; file: string; line?: number }[] {
+    const read = (path: string): string => {
+      try {
+        return readFileSync(join(worktree, ...path.split('/')), 'utf8')
+      } catch {
+        return ''
+      }
+    }
+    const before = (path: string): string => {
+      const out = git(worktree, ['show', `${base}:${path}`])
+      return out.status === 0 ? out.stdout.toString('utf8') : ''
+    }
+    const files = changed.map(path => ({ path, before: before(path), after: read(path) }))
+    const touched = new Set(files.filter(file => file.before !== file.after).map(file => file.path))
+    return runAgentLint({
+      repoRoot: this.repoRoot,
+      cwd: worktree,
+      changedFiles: files,
+      specLiterals: packet.spec_card?.verbatim_literals ?? [],
+      allowLargeFile: packet.spec_card === undefined || packet.spec_card.allow_large_file === true,
+      rules: loadAgentLintRules(this.repoRoot).rules,
+    }).filter(finding => finding.code === 'LINT_MISSING_SPEC_LITERAL' || touched.has(finding.file))
   }
 
   /** v0.1.16: the changed non-test files of a task whose edit targets are all devops/config paths (else undefined). */
@@ -2409,7 +2478,9 @@ export class SwarmEngine {
           }
           const survivor = report.mutants.find(item => !item.killed && !item.timedOut)
           if (survivor !== undefined) {
-            return fail('SURVIVING_MUTANT', `\`${packet.verify_cmd}\` still passed with ${report.survivors.length} of ${report.tested} mutant(s) applied: ${report.survivors.slice(0, 3).map(label => `${label}`).join(', ')} (operator ${survivor.operator}); add a test that fails on ${survivor.site}`, input.logRel, { operator: survivor.operator })
+            // P0-3: a one-way door's repair names the kill ratio it needs.
+            const ratio = isOneWayDoor(packet) ? `${oneWayMutantGuidance({ killed: input.facts.killed, tested: input.facts.tested }, sources.filter(isLogicModulePath))}; ` : ''
+            return fail('SURVIVING_MUTANT', `${ratio}\`${packet.verify_cmd}\` still passed with ${report.survivors.length} of ${report.tested} mutant(s) applied: ${report.survivors.slice(0, 3).map(label => `${label}`).join(', ')} (operator ${survivor.operator}); add a test that fails on ${survivor.site}`, input.logRel, { operator: survivor.operator })
           }
         }
       }
