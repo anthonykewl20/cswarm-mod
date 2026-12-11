@@ -183,8 +183,7 @@ describe('P0-3: JS logic one-way doors keep the strict proof', () => {
     const transport = new ScriptedTransport({ orchestrator: oneWay(['src/fee.js', 'test/fee.test.js']), worker: req => done(req, { 'src/fee.js': FEE, 'test/fee.test.js': FEE_TEST(false) }) })
     const run = await runMission(repo, mission(), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^SURVIVING_MUTANT: T1: /)
-    expect(run.result.reason).toContain('one-way door: 2/3 changed-line mutants killed; needs 3/3 or a passing block/seam verify model row pinning src/fee.js')
+        expect(run.result.reason).toMatch(/^SURVIVING_MUTANT: T1: one-way door: 2 killed \+ 0 timed out of 3 sampled changed-line mutant\(s\); needs every sampled mutant killed or timed out, or a passing block\/seam verify model row pinning src\/fee\.js/)
   })
 
   it('P0-3e: the same task whose test pins every operator is DONE (PR-* pass, 3/3 killed, 0 waivers)', { timeout: SLOW }, async () => {
@@ -214,6 +213,6 @@ describe('P0-3: JS logic one-way doors keep the strict proof', () => {
     })
     const run = await runMission(repo, mission('true'), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_WAIVER_REFUSED: T1: a one-way door task cannot pass on waived gates: micro_mutation \(non_test_verify_cmd\); JS logic src\/escrow\.mjs: add a passing block\/seam verify model row pinning it/)
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_WAIVER_REFUSED: T1: a one-way door task cannot pass on waived gates: micro_mutation \(non_test_verify_cmd\); \.mjs logic src\/escrow\.mjs: add a passing block\/seam verify model row pinning it/)
   })
 })
