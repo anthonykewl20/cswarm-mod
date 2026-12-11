@@ -135,6 +135,18 @@ function touches(file: string, entry: string): boolean {
   return file !== '' && (file === entry || file.startsWith(`${entry}/`) || entry.startsWith(`${file}/`))
 }
 
+/** Longest mission id the Bash advisory quotes (the engine writes slug ids of at most 64). */
+export const ADVISORY_MISSION_ID_MAX = 64
+
+/**
+ * v0.1.16 (W1-C r3 F4): the board's mission id as the advisory may quote it. The board is a file a
+ * hand edit can change: line breaks and other control characters go, and the id is cut to 64
+ * characters, so the id can never push out the /swarm-reset guidance or add a line of its own.
+ */
+export function advisoryMissionId(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, ADVISORY_MISSION_ID_MAX)
+}
+
 /** Longest advisory a Bash call to a blocked mission's files carries. */
 export const BASH_ADVICE_MAX = 300
 
@@ -151,7 +163,8 @@ export function bashAdvice(command: string, blocked: BlockedMission): string | u
     return file !== null && scope.some(entry => entry !== '' && touches(file, entry))
   })
   if (!mentions) return undefined
-  const label = blocked.missionId === '' ? 'The mission' : `Mission ${blocked.missionId}`
+  const id = advisoryMissionId(blocked.missionId)
+  const label = id === '' ? 'The mission' : `Mission ${id}`
   return `cswarm: ${label} is ${blocked.status}; its files take a verified re-dispatch, never hand edits. Run /swarm-reset (or the user: /swarm-mode off) first.`.slice(0, BASH_ADVICE_MAX)
 }
 
