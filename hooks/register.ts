@@ -9,6 +9,7 @@ import { checkGhReadRequest } from '../shared/gh-policy'
 import { WORKER_CAPABILITIES } from '../shared/task-audit'
 import { TOOL_TITLES, cswarmToolOf, toolRowSummary } from '../shared/tool-row'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
+import { thrownText } from '../shared/safe-json'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
 import {
@@ -135,7 +136,7 @@ type CliOutcome = {
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+const messageOf = thrownText
 const errorOf = (json: Record<string, unknown> | null): { code: string; message: string } => {
   const error = json?.error
   if (isRecord(error))

@@ -4,6 +4,15 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Plan check refuses only on evidence (W1-A r2).**
+  - **One-way signals come from content only.** A path alone no longer signals; `money` and `tax` are not money words; a role check is not auth. Tests, fixtures, mocks, e2e, stories and test-utils are excluded before `.sql` and `migrations/`. Docs are always two-way, and comments and strings are masked. New true positives: payment APIs, balance mutations, `DROP COLUMN`, `ALTER TABLE ... DROP`, `dropTable`/`deleteMany`, `prisma migrate reset`, `fs.promises.rm`, and `wrangler`/`gcloud`/`serverless`/`git push heroku` deploys. `SpawnGate` now runs the same content door check as `plan_waves`.
+  - **Import seams are read from the edited file only, whole up to 1 MB, with no repo walk.** The scan understands multi-line and dynamic imports, template specifiers, quoted aliases, tsconfig `extends` chains (up to 5) and `references`, and Vue/Svelte `<script>` blocks. A `.d.ts` file never makes a seam. A `seam_contract` silences a seam only when it names an upstream source file.
+  - **Boundary rows accept `on`/`off`, `on_point`, `on-point` or `on point` in any case**, in both the plan check and the validator. Threshold logic needs a comparison, or a bound word next to a number.
+  - **Error details use one safe serializer (`shared/safe-json.ts`).** It handles cycles, BigInt, Errors with non-string messages, a hostile `toJSON`, throwing getters (only that field is marked `[unreadable]`) and Map/Set, so error output never shows `[object Object]` and `errorJson` never throws.
+  - **Known gaps** (README › Plan check): seams are 1-hop only; workspace packages and a package's own name are not followed; Python/Ruby file removal is not detected; an empty new migration is two-way.
+
 ## [0.1.16] - 2026-12-11
 
 Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. Last, 100x verification: block and seam property models, a git-tracked `verify/ledger.tsv` with `/swarm-verify`, and strict assurance tiers in every wake-up. And the Michelin Kitchen orchestrator: a $0 plan scaffold, spec cards with a plan check, an in-loop agent lint, a post-wave seam check, first-pass-yield telemetry and a lint ratchet. `docs/assets/` is not in the npm package.

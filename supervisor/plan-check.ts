@@ -3,9 +3,10 @@
 // unchanged. planCheckTask is the per-task subset SpawnGate runs (everything but DROPPED_LITERAL,
 // which needs the whole plan).
 import { normalizeRepoPath } from '../shared/canonical'
+import { boundarySideOf } from '../shared/schemas'
 import type { TaskPacket } from '../shared/schemas'
 import { literalCandidatesOf, nearMissOf } from './agent-lint'
-import { ARTIFACT_PATH, CODE_FILE, TEST_PATH, extractLiterals, oneWaySignalsOf } from './plan-prep'
+import { ARTIFACT_PATH, CODE_FILE, TEST_PATH, extractLiterals } from './plan-prep'
 
 export const PLAN_CHECK_DROPPED_LITERAL = 'PLAN_CHECK_DROPPED_LITERAL'
 export const PLAN_CHECK_MISSING_BOUNDARIES = 'PLAN_CHECK_MISSING_BOUNDARIES'
@@ -25,7 +26,7 @@ export type PlanIssue = { code: PlanCheckCode; message: string; task_id?: string
 export type PlanCheckContext = {
   /** The whole plan, so depends_on can be resolved; absent means no seam check. */
   tasks?: readonly PlanCheckTask[]
-  /** One-way signals of a path; default: oneWaySignalsOf(path, '') (path only). */
+  /** One-way signals of an edited file (from its content); absent means no door check (W1-A F15: never from the path alone). */
   oneWaySignals?: (path: string) => string[]
   /** v0.1.16 audit: a file's 1-hop local imports (repoImportsOf); absent means no import-edge seam check. */
   importsOf?: (path: string) => readonly string[]
@@ -34,18 +35,23 @@ export type PlanCheckContext = {
 }
 export type PlanCheckInput = { tasks: PlanCheckTask[]; missionLiterals: string[] } & Omit<PlanCheckContext, 'tasks'>
 
-/** Threshold logic in prose or code: comparison operators and bound words. */
-export const THRESHOLD_LOGIC = />=|<=|≥|≤|\bat (?:least|most)\b|\b(?:more|less|fewer|greater|higher|lower) than\b|\bthresholds?\b|\blimit(?:s|ed)?\b|\bexceed(?:s|ed|ing)?\b|\bminimum\b|\bmaximum\b|\bup to\b/i
+/**
+ * Threshold logic in prose or code (v0.1.16 audit W1-A F18): a comparison operator or word, or a
+ * bound word (limit, minimum, maximum, threshold, up to) next to a number. "no limits here",
+ * "time-limited" and "minimum viable" are not thresholds; "Return up to 10 rows" is (a cap of 10).
+ */
+export const THRESHOLD_LOGIC =
+  />=|<=|≥|≤|[<>]\s*-?\d|\bat (?:least|most)\b|\b(?:more|less|fewer|greater|higher|lower|shorter|longer|smaller|larger|bigger) than\b|\bexceed(?:s|ed|ing)?\b|\b(?:limit(?:s|ed)?|minimum|maximum|thresholds?|up to)\b[\s:=(]*(?:(?:of|is|at|to|=)\s+)?[-$]?\d|\d+\s*(?:[a-z%/-]+\s+){0,2}(?:limit|minimum|maximum|threshold)\b/i
 
 const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
 
 /**
- * v0.1.16 audit: boundary rows mark their side with `kind` (any case) or an on/off point token
- * anywhere in the row; "on points" / "off points" prose is not a token.
+ * v0.1.16 audit (W1-A F6, F17): a row marks its side with `kind` (boundarySideOf), a field that is
+ * just on/off (point), an on_point/on-point token anywhere in case/input/expected, or a field that
+ * starts with "on point"/"off point". "spot on point", "turn it on" and "off points" are prose.
  */
-const ON_POINT = /(?<![A-Za-z0-9])on[ _-]?point(?![A-Za-z0-9])/i
-const OFF_POINT = /(?<![A-Za-z0-9])off[ _-]?point(?![A-Za-z0-9])/i
-const BOUNDARY_HINT = 'mark an on_point row and a different off_point row (kind: "on_point" | "off_point", or on_point/on-point/on point and off_point/off-point/off point anywhere in case/input/expected), or give >= 2 rows with different inputs and different expected outcomes (a passing and a rejected case)'
+const POINT_TOKEN = /(?<![A-Za-z0-9])(on|off)[_-]point(?![A-Za-z0-9])|^\s*(on|off) point(?![A-Za-z0-9])/gi
+const BOUNDARY_HINT = 'mark an on_point row and a different off_point row (kind: "on_point" | "off_point" | "on" | "off", or on_point/on-point and off_point/off-point anywhere in case/input/expected), or give >= 2 rows with different inputs and different expected outcomes (a passing and a rejected case)'
 
 type BoundaryRow = { case?: unknown; input?: unknown; expected?: unknown; kind?: unknown }
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
@@ -58,10 +64,15 @@ const norm = (value: unknown): string => text(value).toLowerCase().replace(/\s+/
 function boundaryCounts(rows: readonly BoundaryRow[]): { on: number; off: number; covered: boolean } {
   const unique = [...new Map(rows.map(row => [JSON.stringify([norm(row.case), norm(row.input), norm(row.expected), norm(row.kind)]), row])).values()]
   const sides = unique.map(row => {
-    const kind = norm(row.kind)
-    if (kind === 'on_point' || kind === 'off_point') return { on: kind === 'on_point', off: kind === 'off_point' }
-    const all = [text(row.case), text(row.input), text(row.expected)].join('\n')
-    return { on: ON_POINT.test(all), off: OFF_POINT.test(all) }
+    const kind = boundarySideOf(row.kind)
+    if (kind !== undefined) return { on: kind === 'on', off: kind === 'off' }
+    const marks = new Set<string>()
+    for (const field of [row.case, row.input, row.expected]) {
+      const whole = boundarySideOf(field)
+      if (whole !== undefined) marks.add(whole)
+      for (const match of text(field).matchAll(POINT_TOKEN)) marks.add((match[1] ?? match[2] ?? '').toLowerCase())
+    }
+    return { on: marks.has('on'), off: marks.has('off') }
   })
   const on = sides.filter(side => side.on).length
   const off = sides.filter(side => side.off).length
@@ -71,8 +82,11 @@ function boundaryCounts(rows: readonly BoundaryRow[]): { on: number; off: number
   return { on, off, covered: marked || pair }
 }
 
-/** W1-A triage F1: only source code (code extensions, not tests, not verify/** or .swarm/**) is ever a seam. */
-const isSource = (path: string): boolean => CODE_FILE.test(path) && !TEST_PATH.test(path) && !ARTIFACT_PATH.test(path)
+/**
+ * W1-A triage F1, F19: only production source (code extensions or a Vue/Svelte SFC; not tests, not
+ * `.d.ts` declarations, not verify/** or .swarm/**) is ever a seam.
+ */
+const isSource = (path: string): boolean => (CODE_FILE.test(path) || /\.(?:vue|svelte)$/.test(path)) && !/\.d\.[cm]?ts$/.test(path) && !TEST_PATH.test(path) && !ARTIFACT_PATH.test(path)
 
 /** The transitive depends_on closure of `task` (direct deps first). */
 function dependsOnClosure(task: PlanCheckTask, tasks: readonly PlanCheckTask[]): PlanCheckTask[] {
@@ -92,7 +106,10 @@ function dependsOnClosure(task: PlanCheckTask, tasks: readonly PlanCheckTask[]):
   return out
 }
 
-/** Tasks in an earlier wave of the actual packing, else the depends_on closure. */
+/**
+ * Tasks in an earlier wave of the actual packing, else the depends_on closure. A task whose wave is
+ * unknown (waveOf undefined) is never earlier (W1-A F19).
+ */
 function earlierWaves(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly PlanCheckTask[]): PlanCheckTask[] {
   const mine = ctx.waveOf?.(task.task_id)
   if (mine === undefined) return dependsOnClosure(task, tasks)
@@ -102,17 +119,30 @@ function earlierWaves(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonl
   })
 }
 
+/** Production source files a task's depends_on closure or an earlier wave edits (W1-A F19). */
+function upstreamSources(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly PlanCheckTask[]): Set<string> {
+  const out = new Set<string>()
+  for (const item of [...dependsOnClosure(task, tasks), ...earlierWaves(task, ctx, tasks)]) for (const path of list(item.edit_targets).map(filePathOf)) if (isSource(path)) out.add(path)
+  return out
+}
+
 /**
- * The first seam a task crosses without a seam_contract (source files only): (b) a depends_on
- * upstream edits a source file it edits or reads, then (a) a source file it edits 1-hop imports a
- * source file an earlier wave edits. Docs, manifests, lockfiles, json/yml never are.
+ * The first seam a task crosses (source files only): (b) a depends_on upstream edits a source file
+ * it edits or reads, then (a) a source file it edits imports, 1 hop only, a source file an earlier
+ * wave edits. Docs, manifests, lockfiles, json/yml and .d.ts never are. A seam_contract silences it
+ * only when its upstream_files name a real upstream production file (W1-A F19).
  */
 function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly PlanCheckTask[]): string | undefined {
   const id = task.task_id
+  const named = task.spec_card?.seam_contract
+  if (named !== undefined) {
+    const upstream = upstreamSources(task, ctx, tasks)
+    if (list(named.upstream_files).some(path => upstream.has(filePathOf(path)))) return undefined
+  }
   const touched = [...new Set([...list(task.edit_targets), ...list(task.read_only_refs)].map(filePathOf))].filter(isSource)
   for (const item of dependsOnClosure(task, tasks)) {
     const shared = list(item.edit_targets).map(filePathOf).filter(path => isSource(path) && touched.includes(path))
-    if (shared.length > 0) return `${id}: builds on ${item.task_id}'s ${shared.slice(0, 3).join(', ')} but its spec_card has no seam_contract (upstream_files + invariant)`
+    if (shared.length > 0) return `${id}: builds on ${item.task_id}'s ${shared.slice(0, 3).join(', ')} but its spec_card has no seam_contract naming an upstream file (upstream_files + invariant)`
   }
   if (ctx.importsOf === undefined) return undefined
   const editsOf = new Map<string, string>()
@@ -121,7 +151,7 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
   for (const file of list(task.edit_targets).map(filePathOf).filter(isSource)) {
     for (const imported of ctx.importsOf(file)) {
       const owner = editsOf.get(imported)
-      if (owner !== undefined) return `${id}: ${file} imports ${imported}, which ${owner} edits in an earlier wave, but its spec_card has no seam_contract (upstream_files + invariant)`
+      if (owner !== undefined) return `${id}: ${file} imports ${imported}, which ${owner} edits in an earlier wave, but its spec_card has no seam_contract naming an upstream file (upstream_files + invariant)`
     }
   }
   return undefined
@@ -171,15 +201,15 @@ function cardIssues(task: PlanCheckTask, ctx: PlanCheckContext): PlanIssue[] {
     out.push({ code: PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, task_id: id, message: `${id}: error_partition has no "otherwise:" rule for the errors it does not name` })
   }
 
-  // v0.1.16 audit (P0-1a, W1-A F1): only source code is a seam: a file a depends_on upstream edits,
-  // or a 1-hop import of a file an earlier wave edits, listed or not.
-  if (ctx.tasks !== undefined && card.seam_contract === undefined) {
+  // v0.1.16 audit (P0-1a, W1-A F1, F19): only source code is a seam: a file a depends_on upstream
+  // edits, or a 1-hop import of a file an earlier wave edits, listed or not.
+  if (ctx.tasks !== undefined) {
     const gap = seamGap(task, ctx, ctx.tasks)
     if (gap !== undefined) out.push({ code: PLAN_CHECK_MISSING_SEAM, task_id: id, message: gap })
   }
 
-  if (card.door_type === 'two_way') {
-    const signalsOf = ctx.oneWaySignals ?? ((path: string) => oneWaySignalsOf(path, ''))
+  if (card.door_type === 'two_way' && ctx.oneWaySignals !== undefined) {
+    const signalsOf = ctx.oneWaySignals
     for (const target of list(task.edit_targets)) {
       const signals = signalsOf(filePathOf(target))
       if (signals.length > 0) {

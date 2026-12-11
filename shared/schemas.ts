@@ -684,6 +684,16 @@ export type SpecCard = {
 export const SPEC_CARD_PLAYBOOKS: readonly SpecCardPlaybook[] = ['bugfix', 'feature', 'refactor', 'migration', 'devops']
 export const SPEC_CARD_DOOR_TYPES: readonly SpecCardDoorType[] = ['two_way', 'one_way']
 export const SPEC_CARD_BOUNDARY_KINDS: readonly SpecCardBoundaryKind[] = ['on_point', 'off_point']
+
+/**
+ * v0.1.16 audit (W1-A F17): the side a whole boundary value names: on_point, on-point, on point or
+ * bare on (and the off forms), trimmed, any case. planCheck and the validator share it.
+ */
+export function boundarySideOf(value: unknown): 'on' | 'off' | undefined {
+  if (typeof value !== 'string') return undefined
+  const side = /^(on|off)(?:[ _-]?point)?$/.exec(value.trim().replace(/\s+/g, ' ').toLowerCase())?.[1]
+  return side === 'on' || side === 'off' ? side : undefined
+}
 export const SPEC_CARD_WHY_MAX_CHARS = 140
 export const SPEC_CARD_DATA_SHAPE_MAX_CHARS = 280
 export const SPEC_CARD_ITEM_MAX_CHARS = 200
@@ -724,8 +734,11 @@ function checkSpecCard(value: unknown, path: string, errors: Errors): void {
     const entry = readObject(row, at, errors, ['case', 'input', 'expected'], ['kind'])
     if (entry === undefined) return
     for (const key of ['case', 'input', 'expected'] as const) readSpecLine(entry[key], `${at}.${key}`, errors, SPEC_CARD_ITEM_MAX_CHARS)
-    // v0.1.16 audit (W1-A F6): kind is case-insensitive (ON_POINT marks the on side too).
-    if (entry.kind !== undefined) readEnum(typeof entry.kind === 'string' ? entry.kind.toLowerCase() : entry.kind, `${at}.kind`, errors, SPEC_CARD_BOUNDARY_KINDS)
+    // v0.1.16 audit (W1-A F6, F17): kind is any spelling boundarySideOf reads (ON_POINT, on-point, off).
+    if (entry.kind !== undefined) {
+      const side = boundarySideOf(entry.kind)
+      readEnum(side === undefined ? entry.kind : `${side}_point`, `${at}.kind`, errors, SPEC_CARD_BOUNDARY_KINDS)
+    }
   })
   if (card.seam_contract !== undefined) {
     const at = child(path, 'seam_contract')

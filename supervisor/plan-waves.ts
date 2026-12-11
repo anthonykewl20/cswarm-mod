@@ -40,7 +40,7 @@ import { isTestFilePath } from './anti-slack'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock } from './spec-card'
 import { planCheck } from './plan-check'
 import type { PlanCheckTask } from './plan-check'
-import { READ_MAX_BYTES, missionLiteralsOf, oneWaySignalsOf, repoImportsOf } from './plan-prep'
+import { missionLiteralsOf, repoImportsOf, repoOneWaySignals } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, readTaskPackets, resolveBaseBranch, withBoardLock, writeBoardAtomic, writeTaskPackets } from './board-store'
 import {
   CswarmError,
@@ -684,18 +684,8 @@ function renderPlan(
 // ---------------------------------------------------------------------------------------------
 // Plan
 
-/** A repo file's hard-to-reverse signals by path and content (the first READ_MAX_BYTES), as plan-prep scans them. */
-export function repoOneWaySignals(root: string): (path: string) => string[] {
-  return path => {
-    let content = ''
-    try {
-      content = readFilePrefix(join(root, ...path.split('/')), READ_MAX_BYTES).toString('utf8')
-    } catch {
-      content = ''
-    }
-    return oneWaySignalsOf(path, content)
-  }
-}
+/** v0.1.16 audit (W1-A r2): moved to plan-prep so SpawnGate shares it; re-exported for callers. */
+export { repoOneWaySignals }
 
 /** v0.1.16 audit: the packing plan_waves is about to write, or undefined when the graph cannot pack. */
 function packedOrUndefined(tasks: readonly Candidate[], maxPerWave: number, admitted: ReadonlyMap<string, number>): string[][] | undefined {

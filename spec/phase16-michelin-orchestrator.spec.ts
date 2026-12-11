@@ -333,7 +333,9 @@ describe('1 · plan-prep', () => {
       expect(doors['src/ledger/escrow.js']).toContain('money')
       expect(doors['.github/workflows/release.yml']).toEqual(['prod-deploy'])
       expect(doors['src/api/handler.js']).toBeUndefined()
-      expect(oneWaySignalsOf('migrations/001_init.sql', '')).toEqual(['schema'])
+      expect(oneWaySignalsOf('migrations/001_init.sql', 'CREATE TABLE t (id int);\n')).toEqual(['schema'])
+      // W1-A r2 (F15): an empty migration no longer signals by path alone.
+      expect(oneWaySignalsOf('migrations/001_init.sql', '')).toEqual([])
       expect(oneWaySignalsOf('src/util.js', "fs.rmSync(dir, { recursive: true })")).toEqual(['destructive-fs'])
       expect(oneWaySignalsOf('spec/escrow.spec.ts', 'cents escrow rmSync')).toEqual([])
     })
@@ -811,12 +813,15 @@ describe('3 · plan-check', () => {
     })
 
     it('release proof (b): PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR fires when a money file is edited under a two_way card', () => {
+      // W1-A r2 (F15): no path-only default; the caller supplies content signals (as plan_waves / SpawnGate do).
+      const money = (path: string) => oneWaySignalsOf(path, 'export const settle = a => { a.balanceCents -= a.feeCents }\n')
       const bad = checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], spec_card: cardOf({ door_type: 'two_way' }) })
-      const issues = planCheck({ tasks: [bad], missionLiterals: [] })
+      expect(planCheck({ tasks: [bad], missionLiterals: [] })).toEqual([])
+      const issues = planCheck({ tasks: [bad], missionLiterals: [], oneWaySignals: money })
       expect(codesOf(issues)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
       expect(issues[0]?.message).toContain('src/ledger/escrow.js')
       const good = checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], spec_card: cardOf({ door_type: 'one_way' }) })
-      expect(planCheck({ tasks: [good], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [good], missionLiterals: [], oneWaySignals: money })).toEqual([])
       const custom = planCheck({ tasks: [checkTask('t2', { spec_card: cardOf() })], missionLiterals: [], oneWaySignals: path => (path === 'src/api/t2.js' ? ['custom'] : []) })
       expect(codesOf(custom)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
     })

@@ -7,6 +7,7 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { canonicalJson } from '../shared/canonical'
+import { plainCopy, safeStringify, thrownText } from '../shared/safe-json'
 import { validateBudgetPolicy } from '../shared/schemas'
 import type { BudgetPolicy } from '../shared/schemas'
 
@@ -21,31 +22,7 @@ const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim()
 const isIssue = (value: unknown): value is { code: string; message: string; task_id?: unknown } =>
   typeof value === 'object' && value !== null && typeof (value as { code?: unknown }).code === 'string' && typeof (value as { message?: unknown }).message === 'string'
 
-/**
- * A JSON-safe copy (v0.1.16 audit W1-A F5): a cycle becomes "[Circular]", a BigInt its digits, an
- * Error its message, a Map its entries, a Set its values.
- */
-function plainOf(value: unknown, ancestors: readonly object[]): unknown {
-  if (typeof value === 'bigint') return String(value)
-  if (typeof value !== 'object' || value === null) return value
-  if (ancestors.includes(value)) return '[Circular]'
-  if (value instanceof Error) return value.message === '' ? value.name : value.message
-  const next = [...ancestors, value]
-  if (value instanceof Map) return [...value.entries()].map(entry => plainOf(entry, next))
-  if (value instanceof Set || Array.isArray(value)) return [...value].map(item => plainOf(item, next))
-  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return plainOf((value as { toJSON: () => unknown }).toJSON(), next)
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plainOf(item, next)]))
-}
-
-function compactJson(value: unknown): string {
-  let text: string
-  try {
-    text = JSON.stringify(plainOf(value, [])) ?? String(value)
-  } catch {
-    text = '[unserializable]'
-  }
-  return text.length > DETAIL_JSON_MAX_CHARS ? `${text.slice(0, DETAIL_JSON_MAX_CHARS - 3)}...` : text
-}
+const compactJson = (value: unknown): string => safeStringify(value, DETAIL_JSON_MAX_CHARS)
 
 /**
  * One detail, one line (v0.1.16 audit: never "[object Object]"): an issue {code, message, task_id?}
@@ -59,9 +36,9 @@ export function formatErrorDetail(item: unknown): string {
     return `${task === undefined ? '' : `${task}: `}${item.code}: ${message}`
   }
   if (Array.isArray(item)) return item.map(formatErrorDetail).filter(text => text !== '').join('; ')
-  if (item instanceof Error) return oneLine(item.message === '' ? item.name : item.message)
+  if (item instanceof Error) return oneLine(thrownText(item))
   if (typeof item === 'object' && item !== null) return compactJson(item)
-  return item === undefined || item === null ? '' : oneLine(String(item))
+  return item === undefined || item === null ? '' : oneLine(thrownText(item))
 }
 
 /**
@@ -71,7 +48,7 @@ export function formatErrorDetail(item: unknown): string {
  */
 export function formatErrorDetails(details: unknown, headline = '', max = DETAIL_BULLETS_IN_MESSAGE): string {
   if (details === undefined || details === null) return ''
-  if (!Array.isArray(details)) return typeof details === 'object' && !(isIssue(details) && headline.includes(details.message)) ? formatErrorDetail(details) : ''
+  if (!Array.isArray(details)) return isIssue(details) && headline.includes(details.message) ? '' : formatErrorDetail(details)
   const items = details.filter(item => item !== undefined && item !== null)
   if (items.every(item => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')) {
     const list = items.map(formatErrorDetail).filter(item => item !== '')
@@ -117,10 +94,10 @@ export class CswarmError extends Error {
 
 export function errorJson(error: unknown): string {
   if (error instanceof CswarmError) {
-    return canonicalJson({ ok: false, error: { code: error.code, message: error.message, ...(error.details === undefined ? {} : { details: error.details }) } })
+    const details = plainCopy(error.details)
+    return canonicalJson({ ok: false, error: { code: error.code, message: thrownText(error), ...(details === undefined ? {} : { details }) } })
   }
-  const message = error instanceof Error ? error.message : String(error)
-  return canonicalJson({ ok: false, error: { code: 'INTERNAL_ERROR', message } })
+  return canonicalJson({ ok: false, error: { code: 'INTERNAL_ERROR', message: thrownText(error) } })
 }
 
 /** Resolved against this file (dist/ or supervisor/), never the cwd. */
@@ -193,8 +170,8 @@ export function readJsonFile(path: string, code: string, what: string): unknown 
 
 /** An error's message; validator details an error carries are appended when its message lacks them. */
 export function messageOf(error: unknown): string {
-  if (!(error instanceof Error)) return String(error)
-  return withDetails(error.message, (error as { details?: unknown }).details)
+  if (!(error instanceof Error)) return thrownText(error)
+  return withDetails(thrownText(error), (error as { details?: unknown }).details)
 }
 
 /** Subscription / API throttling in an SDK error or result text (429, rate_limit, 5-hour limit, overloaded). */

@@ -10,10 +10,11 @@
 // - oneWayDoors: files with hard-to-reverse signals (money, schema, auth, public exports,
 //   destructive fs, production deploys).
 // - narrowingTools: the repo's own fast static checks.
-import { readdirSync } from 'node:fs'
+import { readdirSync, realpathSync } from 'node:fs'
 import { join, posix } from 'node:path'
 
 import { jsCandidates, loadImportConfig, parseJsonc, scanLocalImports, stripComments, languageOf } from './import-scan'
+import { WorkingTreeReader } from './repo-reader'
 import type { EntryKind, RepoReader } from './repo-reader'
 import { loadAgentLintRules } from './agent-lint'
 import { readFilePrefix } from './support'
@@ -22,6 +23,8 @@ import type { MissionPacket } from '../shared/schemas'
 export const WALK_MAX_ENTRIES = 5_000
 export const SCAN_MAX_FILES = 400
 export const READ_MAX_BYTES = 64 * 1024
+/** v0.1.16 audit (W1-A F16): an edited file is read whole for its imports up to 1 MB. */
+export const IMPORT_READ_MAX_BYTES = 1024 * 1024
 export const CONTEXT_MAX_BYTES = 24 * 1024
 export const LITERALS_MAX = 40
 export const LITERAL_MAX_CHARS = 80
@@ -33,11 +36,14 @@ const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py)$/
 /** Source code by extension (tests included; TEST_PATH tells them apart). */
 export const CODE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$/
 /**
- * Test paths: spec/, test(s)/, __tests__/ directories, *.test.* / *.spec.* code files, *_test.go /
- * *_test.py. v0.1.16 audit: *.sql and anything under migrations/ are never tests (a destructive
- * migration named 003_create_ab_test.sql is still a one-way door).
+ * Test paths, checked before anything else (v0.1.16 audit W1-A F14: a test fixture's .sql or a
+ * test/migrations/ file is a test): test(s)/, __tests__/, __mocks__/, __fixtures__/, fixtures/,
+ * testdata/, test-utils/ at any depth; spec/, e2e/, cypress/ at the root only (src/spec/ is code);
+ * *.test.* / *.spec.* / *.cy.* / *.stories.* code files, test_*.py, *_test.go|py|rb. A
+ * 003_create_ab_test.sql migration is not a test.
  */
-export const TEST_PATH = /^(?!.*\.sql$)(?!(?:.*\/)?migrations?\/)(?:(?:.*\/)?(?:spec|tests?|__tests__)\/|.*\.(?:test|spec)\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$|.*_test\.(?:go|py)$)/
+export const TEST_PATH =
+  /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|fixtures|testdata|test-utils|tests?)\/|^(?:\.\/)?(?:spec|e2e|cypress)\/|\.(?:test|spec|cy|stories)\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$|(?:^|\/)test_[^/]*\.py$|_test\.(?:go|py|rb)$/
 /** v0.1.16 audit: verify/** and .swarm/** are harness artifacts (ledger, models, lint rules, plans), never product code. */
 export const ARTIFACT_PATH = /^(?:\.\/)?(?:verify|\.swarm)\//
 
@@ -157,124 +163,278 @@ function unwrapMission(mission: PlanScaffoldMission): Record<string, unknown> {
 
 // ---------------------------------------------------------------------------------------------
 // One-way door signals
+//
+// v0.1.16 audit (W1-A F14, F15, F22): precision first. Tests, harness artifacts and docs are
+// excluded before anything else; no signal ever comes from a path alone (path words only scope
+// which content checks run); every content check reads code with comments and string bodies
+// blanked by a per-family lexer (JS/TS-like `//` `/* */` quotes and templates, sh/yml/py/rb `#`,
+// SQL `--` `/* */`). SQL and shell text inside a string literal counts only when the string starts
+// with an SQL verb or an rm/git command. Deferred (documented): Python/Ruby file removal, ORM
+// calls beyond knex/prisma, deploy tools beyond the listed CLIs, and a new empty migration.
 
-// v0.1.16 audit: word-boundary domain matches plus content evidence. A path segment names money
-// (escrow/, payments.ts), a code line does arithmetic or a compound assignment on a money
-// identifier (amountCents * feeBps, balanceCents -= n), a ledger-like file moves a total
-// (from.total -= n), or a payment API is called; "Escrow" in a header string, a package name, a
-// scroll amount or a load balancer is not a money door.
-const MONEY_WORDS = new Set(['money', 'cents', 'escrow', 'escrows', 'billing', 'payout', 'payouts', 'payment', 'payments', 'refund', 'refunds', 'invoice', 'invoices', 'currency', 'currencies'])
-/** Identifier words that mean money on their own (feeCents, refundAmount, price). */
-const MONEY_IDENT = new Set(['money', 'cent', 'cents', 'fee', 'fees', 'price', 'prices', 'payout', 'payouts', 'refund', 'refunds', 'currency', 'tax', 'subtotal', 'escrow', 'payment', 'payments'])
-/** Words that mean money only in a money file (amount, balance, total): never alone. */
+const MONEY_WORDS = new Set(['cents', 'escrow', 'escrows', 'billing', 'payout', 'payouts', 'payment', 'payments', 'refund', 'refunds', 'invoice', 'invoices', 'currency', 'currencies'])
+/** Identifier words that mean money inside a compound identifier (feeCents, refundAmount, amount_cents). */
+const MONEY_IDENT = new Set(['cent', 'cents', 'fee', 'fees', 'price', 'prices', 'payout', 'payouts', 'refund', 'refunds', 'currency', 'subtotal', 'escrow', 'payment', 'payments'])
+/** Words that mean money only in a money-scoped path (amount, balance, total). */
 const MONEY_WEAK = new Set(['amount', 'amounts', 'balance', 'balances', 'total', 'totals'])
 const MONEY_CONTEXT_PATH = new Set(['ledger', 'ledgers', 'wallet', 'wallets', 'account', 'accounts', 'accounting', 'checkout', 'pricing', 'transaction', 'transactions', 'bank', 'banking'])
 const ARITHMETIC = /(?:[\w)\]]\s*(?:[*/%]|\+(?![+=])|-(?![->=]))\s*[\w(]|[\w)\]]\s*[-+*/%]=\s*[\w(]|Math\.(?:floor|round|ceil|trunc)\b)/
-const PAYMENT_API = /\b(?:stripe|braintree|paypal|adyen|square)\s*\.\s*\w+|\b(?:paymentIntents|charges|refunds|transfers|payouts|checkout\.sessions)\s*\.\s*(?:create|capture|confirm|update)\s*\(/i
+const PAYMENT_API = /\bstripe\s*\.\s*(?:charges|paymentIntents|refunds|transfers|payouts|invoices|subscriptions|checkout)\b|\b(?:paypal|braintree|adyen)\s*\.\s*\w+|\b(?:paymentIntents|charges|refunds|transfers|payouts|checkout\.sessions)\s*\.\s*(?:create|capture|confirm|update)\s*\(/i
+/** A balance mutation: `x.balance = ...`, `x.balance -= n`, `balanceCents += n`. */
+const BALANCE_MUTATION = /\.\s*balance(?:Cents|_cents|s)?\s*[-+]?=(?![=>])|\bbalance(?:Cents|_cents)?\s*[-+]=/i
 const IDENT = /[A-Za-z_$][\w$]*/g
-const SCHEMA_PATH = /\.sql$|(?:^|\/)migrations?\//i
-/** SQL statement form (comments are stripped first): DROP TABLE|DATABASE|SCHEMA, TRUNCATE [TABLE] name. */
-const DESTRUCTIVE_DB = /\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+TABLE\b|\bTRUNCATE\s+[\w"`.]+\s*(?:;|$|\bCASCADE\b|\bRESTART\b|['"`])/im
-/** Whole path words that name auth code; token(s) and session(s) alone never do (token-bucket, session-replay). */
-const AUTH_PATH = /(?:^|[/_.-])(?:auth(?:n|z|entication|orization|orize)?|oauth2?|jwt|permissions?|passwords?|secrets?|crypto|acl|rbac|login|credentials?)(?=$|[/_.-])/i
-/** Auth content evidence: jwt, password hashing, passport strategies, session cookies, role/permission checks, crypto sign/verify. */
-const AUTH = /\bjsonwebtoken\b|\bjwt\.(?:sign|verify|decode)\b|\b(?:bcrypt|argon2|scrypt)\b|\bpassport\.(?:authenticate|use)\b|\bpassport-[\w-]+|\b(?:express|cookie)-session\b|\bcookie\s*\(\s*['"](?:session|sid|token|auth)\w*['"]|\bset-cookie\b[^\n]*\b(?:session|sid)\b|\b(?:has|check|require|assert)(?:Permission|Role|Scope)s?\s*\(|\broles?\s*(?:===?|!==?|\.includes\s*\()|\bisAdmin\b|\bcreate(?:Hmac|Sign|Verify|Cipheriv|Decipheriv)\b|\bcrypto\.(?:sign|verify)\b|\btimingSafeEqual\b/i
-const DESTRUCTIVE_FS = /\bfs\.(?:rm|unlink|rmdir)(?:Sync)?\s*\(|\b(?:unlinkSync|rmSync|rmdirSync)\b/
-/** `rm -rf <targets>` (either flag order) up to the end of the command. */
-const RM_RF = /\brm\s+(?:-[a-zA-Z]*(?:r[a-zA-Z]*f|f[a-zA-Z]*r)[a-zA-Z]*|-[rR]\s+-f|-f\s+-[rR])\s+([^\n;&|"'`)]*(?:["'][^"'\n]*["'][^\n;&|)]*)*)/g
-/** Rebuildable build output: removing it is two-way. */
-const BUILD_ARTIFACT = /^(?:\.\/)?(?:dist|build|out|coverage|node_modules|\.cache|\.turbo|\.next|tmp|\.tmp|target)(?:\/.*)?$/
-const WORKFLOW_PATH = /^\.github\/workflows\/[^/]+\.ya?ml$/
-/** Path-only (content unknown): a workflow named exactly deploy/release/publish/cd/prod/production. */
-const DEPLOY_NAME = /^(?:deploy|release|publish|cd|prod|production)\.ya?ml$/i
-// Production deploy evidence in a workflow (comments stripped): a production environment, a
-// release trigger, or a real deploy/publish step. Not `npm ci --prod`, `push: false`, a bare `on: push`.
-const DEPLOY = [
-  /\benvironment\s*:\s*['"]?(?:prod|production|live)\b/i,
-  /\benvironment\s*:\s*\n\s+name\s*:\s*['"]?(?:prod|production|live)\b/i,
+/** SQL that is hard to undo: DROP TABLE|DATABASE|SCHEMA|COLUMN, ALTER TABLE .. DROP, TRUNCATE, DELETE FROM. */
+const DESTRUCTIVE_SQL = /\bDROP\s+(?:TABLE|DATABASE|SCHEMA|COLUMN)\b|\bALTER\s+TABLE\b[^;]*?\bDROP\b|\bTRUNCATE\s+TABLE\b|\bTRUNCATE\s+[\w"`.]+\s*(?:;|$|\bCASCADE\b|\bRESTART\b)|\bDELETE\s+FROM\s+[\w."`]+\s*(?:;|$|\bWHERE\b|\bUSING\b|\bRETURNING\b)/im
+const SQL_BALANCE = /\bUPDATE\s+[\w."`]+\s+SET\b[^;]*?\bbalance\w*\s*=/i
+const SQL_STATEMENT = /^\s*(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|WITH|MERGE|REPLACE|RENAME|GRANT|REVOKE|COMMENT\s+ON)\b/im
+const SQL_STRING = /^\s*(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|WITH|MERGE|REPLACE)\b/i
+const SHELL_STRING = /^\s*(?:sudo\s+)?(?:rm|git)\s/
+/** ORM / query-builder drops: knex dropTable/dropColumn, prisma deleteMany, prisma migrate reset / --force-reset. */
+const DESTRUCTIVE_ORM = /\.\s*drop(?:Table(?:IfExists)?|Column|Schema(?:IfExists)?)\s*\(|\.\s*deleteMany\s*\(/
+const DESTRUCTIVE_CLI = /\bprisma\s+migrate\s+reset\b|\bprisma\s+db\s+push\b[^\n]*--force-reset\b/
+/** Auth code (W1-A F15): token signing, password hashing, HMAC/cipher, session issuance, permission checks. Never a role compare. */
+const AUTH = new RegExp(
+  [
+    /\bjwt\s*\.\s*(?:sign|verify)\s*\(/,
+    /\b(?:bcrypt(?:js)?|argon2|scrypt)\s*\.\s*(?:hash\w*|compare\w*|verify|gensalt)\s*\(/,
+    /\bcrypto\s*\.\s*(?:scrypt(?:Sync)?|randomBytes|sign|verify|timingSafeEqual|pbkdf2(?:Sync)?)\s*\(/,
+    /\bcreate(?:Hmac|Sign|Verify|Cipheriv|Decipheriv)\s*\(/,
+    /\btimingSafeEqual\s*\(/,
+    /\bpassport\s*\.\s*(?:authenticate|use)\s*\(/,
+    /\b(?:issue|sign|mint|generate|create)(?:Access|Refresh|Session|Auth|Jwt|Api)?Token\s*\(|\bcreateSession\s*\(/,
+    /\b(?:has|check|require|assert|ensure)(?:Permission|Scope)s?\s*\(|\bauthori[sz]e\w*\s*\(/,
+    /\b(?:hash|verify|compare|check)_?[Pp]assword\w*\s*\(|\bpassword_(?:hash|verify)\s*\(/,
+  ]
+    .map(pattern => pattern.source)
+    .join('|'),
+)
+/** A `.cookie(` call whose name (read from the original text) is a session or token cookie. */
+const COOKIE_CALL = /\.\s*cookie\s*\(\s*(?=['"`])/g
+const SESSION_COOKIE = /^['"`](?:session|sid|token|auth|jwt|access|refresh)/i
+/** fs removal calls (the first argument is read from the original text for the build-output exemption). */
+const FS_REMOVE = /\b(?:fs(?:\s*\.\s*promises)?|fsp|fsPromises)\s*\.\s*(?:rm|rmdir|unlink)(?:Sync)?\s*\(|\b(?:rmSync|rmdirSync|unlinkSync)\s*\(|\brimraf(?:\s*\.\s*sync|Sync)?\s*\(/g
+/** `rm` with flags; the recursive + force pair is checked on the flags, targets read without comments. */
+const RM_COMMAND = /\brm\s+((?:-{1,2}[A-Za-z][\w-]*\s+)+)([^\n;&|)]*)/g
+const GIT_CLEAN = /\bgit\s+clean\b[^\n;&|]*?\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b/
+/** Rebuildable build output: removing it is two-way, unless `..` climbs out. */
+const BUILD_ARTIFACT = /^(?:\.\/)?(?:dist|build|out|coverage|node_modules|\.cache|\.turbo|\.next|tmp|\.tmp|target)(?:\/.*)?$|(?:^|\/)\*?[\w.-]*\.tsbuildinfo$/
+/** Files whose content is read for production deploys: GitHub workflows, .gitlab-ci.yml, scripts/deploy*.sh. */
+const DEPLOY_SCOPE = /^\.github\/workflows\/[^/]+\.ya?ml$|^\.gitlab-ci\.ya?ml$|(?:^|\/)scripts\/deploy[^/]*\.sh$/
+/** Production environment, release trigger, image push (read with comments blanked, strings kept). */
+const DEPLOY_SETTING = [
+  /^\s*environment\s*:\s*(['"]?)(?:prod|production|live)\1\s*$/im,
+  /^\s*environment\s*:\s*\n\s+name\s*:\s*(['"]?)(?:prod|production|live)\1\s*$/im,
   /^on\s*:.*\brelease\b/m,
   /^\s+release\s*:\s*$/m,
-  /\b(?:npm|pnpm|yarn)\s+publish\b|\bgh\s+release\s+create\b|\bdocker\s+push\b|^\s+push\s*:\s*true\b|\bkubectl\s+(?:apply|rollout)\b|\bhelm\s+(?:upgrade|install)\b|\bterraform\s+apply\b|\b(?:flyctl|fly)\s+deploy\b|\bgh-action-pypi-publish\b|\btwine\s+upload\b|\bcargo\s+publish\b|\baws\s+s3\s+(?:sync|cp)\b[^\n]*\bs3:\/\/[\w.-]*prod|\b(?:vercel|netlify\s+deploy)\b[^\n]*--prod\b|\bdeploy\.sh\b/m,
+  /^\s+push\s*:\s*true\b/m,
 ]
+/** A deploy or publish command (read with comments and strings blanked, `--dry-run` lines dropped). */
+const DEPLOY_COMMAND =
+  /\b(?:npm|pnpm|yarn)\s+publish\b|\bgh\s+release\s+create\b|\bdocker\s+push\b|\bkubectl\s+(?:apply|rollout)\b|\bhelm\s+(?:upgrade|install)\b|\bterraform\s+apply\b|\b(?:flyctl|fly)\s+deploy\b|\bgh-action-pypi-publish\b|\btwine\s+upload\b|\bcargo\s+publish\b|\baws\s+s3\s+(?:sync|cp)\b[^\n]*\bs3:\/\/[\w.-]*prod|\b(?:vercel|netlify\s+deploy)\b[^\n]*--prod\b|\bdeploy\.sh\b|\bwrangler\s+(?:deploy|publish)\b|\bgcloud\b[^\n]*\bdeploy\b|\b(?:serverless|sls)\s+deploy\b|\bgit\s+push\s+heroku\b/
+const SCHEMA_SCOPE = /(?:^|\/)migrations?\/|(?:^|\/)prisma\/(?:schema\/)?[^/]+\.prisma$|(?:^|\/)db\/migrate\/[^/]+\.rb$|(?:^|\/)alembic\/versions\/[^/]+\.py$/i
+const SHELL_FILE = /\.(?:sh|bash|zsh|ksh|ya?ml|mk)$|(?:^|\/)(?:Makefile|GNUmakefile|Dockerfile[^/]*|Containerfile|justfile|Procfile)$/i
+/** Docs: never a door (extensionless README/CHANGELOG/LICENSE/NOTICE too). */
+const DOC_PATH = /\.(?:md|mdx|markdown|txt|rst|adoc)$|(?:^|\/)(?:README|CHANGELOG|LICENSE|LICENCE|NOTICE|COPYING|AUTHORS)$/i
+const C_FAMILY = /\.(?:[cm]?[jt]sx?|java|kts?|cs|rs|swift|scala|go|php|prisma|vue|svelte|c|cc|cpp|h|hpp|dart|groovy|gradle)$/i
+const HASH_FAMILY = /\.(?:sh|bash|zsh|ksh|ya?ml|py|rb|toml|pl|mk|tf|cfg|conf|ini|env)$|(?:^|\/)(?:Makefile|GNUmakefile|Dockerfile[^/]*|Containerfile|justfile|Procfile|Gemfile|Rakefile)$|(?:^|\/)[^/.]+$/i
 
+const jsonOf = (text: string): unknown => {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
 const wordsOf = (text: string): string[] => text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(word => word !== '')
 
+type Lexed = {
+  /** Comments and string bodies blanked (quote marks and newlines kept: offsets match the original). */
+  code: string
+  /** Comments blanked, strings kept. */
+  bare: string
+  /** [start, end) of every string body. */
+  strings: [number, number][]
+}
+
 /**
- * Code lines without comments, with quoted string bodies blanked; a template literal keeps only
- * its `${...}` code (best effort, one line at a time).
+ * v0.1.16 audit (W1-A F15a): a length-preserving lexer per family. `c`: `//`, `/* *\/`, quotes
+ * (to end of line) and templates (whose `${}` stays code). `hash`: `#` at a word start, quotes
+ * opening after a non-word char (Python prefixes and triple quotes too). `sql`: `--`, `/* *\/`, '…'.
  */
-function codeLines(content: string): string[] {
-  return content
-    .split('\n')
-    .map(line =>
-      line
-        .replace(/`(?:\\.|[^`\\])*`/g, tpl => ` ${[...tpl.matchAll(/\$\{([^}]*)\}/g)].map(hit => hit[1]).join(' ')} `)
-        .replace(/(['"])(?:\\.|(?!\1).)*\1/g, "''")
-        .replace(/\/\*.*?\*\/|\/\/.*$|(?:^|\s)#.*$/g, '')
-        .trim(),
-    )
-    .filter(line => line !== '' && !line.startsWith('*'))
+function lex(path: string, content: string): Lexed {
+  const family = /\.sql$/i.test(path) ? 'sql' : C_FAMILY.test(path) ? 'c' : HASH_FAMILY.test(path) ? 'hash' : 'none'
+  if (family === 'none') return { code: content, bare: content, strings: [] }
+  const code = content.split('')
+  const bare = content.split('')
+  const strings: [number, number][] = []
+  const n = content.length
+  const blank = (out: string[], from: number, to: number) => {
+    for (let k = from; k < to; k++) if (out[k] !== '\n') out[k] = ' '
+  }
+  const comment = (from: number, to: number) => {
+    blank(code, from, to)
+    blank(bare, from, to)
+  }
+  const body = (from: number, to: number) => {
+    if (to > from) strings.push([from, to])
+    blank(code, from, to)
+  }
+  const lineEnd = (from: number) => {
+    const at = content.indexOf('\n', from)
+    return at === -1 ? n : at
+  }
+  // Templates: a stack of `${` brace depths; a `}` at depth 0 returns to the template body.
+  const braces: number[] = []
+  let i = 0
+  const template = (start: number): number => {
+    let k = start
+    while (k < n) {
+      const ch = content[k]
+      if (ch === '\\') k += 2
+      else if (ch === '`') {
+        body(start, k)
+        return k + 1
+      } else if (ch === '$' && content[k + 1] === '{') {
+        body(start, k)
+        braces.push(0)
+        return k + 2
+      } else k++
+    }
+    body(start, n)
+    return n
+  }
+  while (i < n) {
+    const ch = content[i] as string
+    const next = content[i + 1]
+    if (family !== 'hash' && ch === '/' && next === '*') {
+      const end = content.indexOf('*/', i + 2)
+      const stop = end === -1 ? n : end + 2
+      comment(i, stop)
+      i = stop
+    } else if ((family === 'c' && ch === '/' && next === '/') || (family === 'sql' && ch === '-' && next === '-')) {
+      const stop = lineEnd(i)
+      comment(i, stop)
+      i = stop
+    } else if (family === 'hash' && ch === '#' && (i === 0 || /\s/.test(content[i - 1] as string))) {
+      const stop = lineEnd(i)
+      comment(i, stop)
+      i = stop
+    } else if (family === 'c' && ch === '`') {
+      i = template(i + 1)
+    } else if (family === 'c' && braces.length > 0 && (ch === '{' || ch === '}')) {
+      const depth = braces.length - 1
+      if (ch === '{') braces[depth] = (braces[depth] as number) + 1
+      else if (braces[depth] === 0) {
+        braces.pop()
+        i = template(i + 1)
+        continue
+      } else braces[depth] = (braces[depth] as number) - 1
+      i++
+    } else if ((ch === "'" || ch === '"') && (family !== 'sql' || ch === "'") && (family !== 'hash' || i === 0 || !/[\w$]/.test(content[i - 1] as string) || /(?:^|[^\w$])[rRbBfFuU]{1,2}$/.test(content.slice(Math.max(0, i - 3), i)))) {
+      const triple = family === 'hash' && content.startsWith(ch.repeat(3), i)
+      const open = triple ? 3 : 1
+      let k = i + open
+      const limit = triple || family === 'sql' ? n : lineEnd(i)
+      while (k < limit) {
+        if (content[k] === '\\' && family !== 'sql') k += 2
+        else if (triple ? content.startsWith(ch.repeat(3), k) : content[k] === ch) break
+        else k++
+      }
+      const end = Math.min(k, limit)
+      body(i + open, end)
+      i = end < limit ? end + open : limit
+    } else i++
+  }
+  return { code: code.join(''), bare: bare.join(''), strings }
 }
 
-/** Content without line comments (`//`, `#`, `--`) or one-line block comments: for SQL statement checks. */
-const uncommented = (content: string): string => content.split('\n').map(line => line.replace(/\/\*.*?\*\/|(?:^|\s)(?:\/\/|#|--).*$/g, '')).join('\n')
-
-function moneyOf(path: string, content: string): boolean {
-  const pathWords = wordsOf(path)
-  if (pathWords.some(word => MONEY_WORDS.has(word))) return true
-  if (!CODE_FILE.test(path) || content === '') return false
-  const context = pathWords.some(word => MONEY_CONTEXT_PATH.has(word))
-  if (PAYMENT_API.test(codeLines(content).join('\n'))) return true
-  return codeLines(content).some(line => {
-    if (!ARITHMETIC.test(line)) return false
-    const words = (line.match(IDENT) ?? []).flatMap(wordsOf)
-    return words.some(word => MONEY_IDENT.has(word)) || (context && words.some(word => MONEY_WEAK.has(word)))
-  })
+/** A removal target is rebuildable build output (and does not climb out with `..`). */
+const isBuildOutput = (target: string): boolean => {
+  const clean = target.replace(/^["'`]|["'`]$/g, '').replace(/\/+$/, '')
+  return clean !== '' && !clean.split('/').includes('..') && BUILD_ARTIFACT.test(clean)
 }
 
-/** `rm -rf` of anything but rebuildable build output, or an fs removal call. */
-function destructiveFsOf(content: string): boolean {
-  if (DESTRUCTIVE_FS.test(content)) return true
-  for (const hit of content.matchAll(RM_RF)) {
-    const targets = (hit[1] ?? '').trim().split(/\s+/).map(target => target.replace(/^["']|["']$/g, '').replace(/\/+$/, '')).filter(target => target !== '')
-    if (targets.length === 0 || targets.some(target => !BUILD_ARTIFACT.test(target))) return true
+/** Shell text: `rm` with recursive + force flags on anything but build output, or `git clean -f`. */
+function shellRemoves(code: string, bare: string): boolean {
+  if (GIT_CLEAN.test(code)) return true
+  for (const hit of code.matchAll(RM_COMMAND)) {
+    const flags = hit[1] ?? ''
+    if (!/(?:^|\s)-[a-zA-Z]*[rR]|--recursive\b/.test(flags) || !/(?:^|\s)-[a-zA-Z]*f|--force\b/.test(flags)) continue
+    const from = (hit.index ?? 0) + hit[0].length - (hit[2] ?? '').length
+    const targets = bare.slice(from, (hit.index ?? 0) + hit[0].length).trim().split(/\s+/).filter(target => target !== '')
+    if (targets.length === 0 || targets.some(target => !isBuildOutput(target))) return true
   }
   return false
 }
 
-function prodDeployOf(path: string, content: string): boolean {
-  if (!WORKFLOW_PATH.test(path)) return false
-  if (content === '') return DEPLOY_NAME.test(posix.basename(path))
-  const text = content.split('\n').map(line => line.replace(/(^|\s)#.*$/, '$1')).join('\n')
-  return DEPLOY.some(pattern => pattern.test(text))
+/** An fs removal call whose first argument is not a build-output string literal. */
+function codeRemoves(lexed: Lexed, content: string): boolean {
+  for (const hit of lexed.code.matchAll(FS_REMOVE)) {
+    const literal = /^\s*(['"`])([^'"`$\n]*)\1/.exec(content.slice((hit.index ?? 0) + hit[0].length))
+    if (literal === null || !isBuildOutput(literal[2] as string)) return true
+  }
+  return false
+}
+
+function moneyLine(line: string, scoped: boolean): boolean {
+  if (!ARITHMETIC.test(line)) return false
+  return (line.match(IDENT) ?? []).some(ident => {
+    const words = wordsOf(ident)
+    if (scoped) return words.some(word => MONEY_IDENT.has(word) || MONEY_WEAK.has(word))
+    return words.length > 1 && words.some(word => MONEY_IDENT.has(word))
+  })
 }
 
 /**
- * Hard-to-reverse signals of one file, by path and (when given) content; empty means two-way.
- * Tests, verify/** and .swarm/** artifacts and *.md are always two-way. v0.1.16 audit: auth needs a
- * whole auth path word or auth code; destructive-fs ignores build output; prod-deploy needs a real
- * deploy step when the content is known.
+ * v0.1.16 audit (W1-A r2): a repo file's hard-to-reverse signals from its content (the first
+ * IMPORT_READ_MAX_BYTES), as oneWaySignalsOf scans them; an unreadable file has none. Used by
+ * plan_waves and SpawnGate alike, so the door check judges the same text in both.
+ */
+export function repoOneWaySignals(root: string): (path: string) => string[] {
+  return path => {
+    let content = ''
+    try {
+      content = readFilePrefix(join(root, ...path.split('/')), IMPORT_READ_MAX_BYTES).toString('utf8')
+    } catch {
+      content = ''
+    }
+    return oneWaySignalsOf(path, content)
+  }
+}
+
+/**
+ * Hard-to-reverse signals of one file from its content; empty means two-way. v0.1.16 audit (W1-A
+ * F14, F15, F22): tests, verify/** and .swarm/**
+ * artifacts and docs are always two-way; a path never
+ * signals alone (an empty file has no signal); content checks see code only.
  */
 export function oneWaySignalsOf(path: string, content: string): string[] {
-  if (TEST_PATH.test(path) || ARTIFACT_PATH.test(path) || /\.(?:md|mdx|markdown)$/i.test(path)) return []
+  if (TEST_PATH.test(path) || ARTIFACT_PATH.test(path) || DOC_PATH.test(path)) return []
+  const lexed = lex(path, content)
+  const { code, bare } = lexed
+  if (code.trim() === '') return []
+  const isCode = CODE_FILE.test(path) || /\.(?:vue|svelte)$/i.test(path)
+  const isSql = /\.sql$/i.test(path)
+  const quoted = lexed.strings.map(([from, to]) => content.slice(from, to))
+  const sqlText = [...(isSql ? [code] : []), ...(isCode ? quoted.filter(text => SQL_STRING.test(text)) : [])].join('\n;\n')
+  const shellCode = SHELL_FILE.test(path) ? [{ code, bare }] : []
+  if (isCode) for (const text of quoted.filter(text => SHELL_STRING.test(text))) shellCode.push({ code: text, bare: text })
+  const manifest = posix.basename(path) === 'package.json' ? jsonOf(content) : undefined
+  if (isRecord(manifest) && isRecord(manifest.scripts)) for (const script of Object.values(manifest.scripts)) if (typeof script === 'string') shellCode.push({ code: script, bare: script })
+
   const out: string[] = []
-  const lower = path.toLowerCase()
-  if (moneyOf(path, content)) out.push('money')
-  // v0.1.16 audit: schema is a .sql / migrations/ file; SQL text in other code is not (a help string).
-  if (SCHEMA_PATH.test(lower)) out.push('schema')
-  if (AUTH_PATH.test(lower) || AUTH.test(content)) out.push('auth')
-  if (posix.basename(path) === 'package.json' && content !== '') {
-    let manifest: unknown
-    try {
-      manifest = JSON.parse(content)
-    } catch {
-      manifest = undefined
-    }
-    if (isRecord(manifest) && (manifest.exports !== undefined || manifest.main !== undefined)) out.push('public-exports')
+  const pathWords = wordsOf(path)
+  const scoped = pathWords.some(word => MONEY_WORDS.has(word) || MONEY_CONTEXT_PATH.has(word))
+  if (SQL_BALANCE.test(sqlText) || (isCode && (PAYMENT_API.test(code) || BALANCE_MUTATION.test(code) || code.split('\n').some(line => moneyLine(line, scoped))))) out.push('money')
+  if ((isSql && SQL_STATEMENT.test(code)) || SCHEMA_SCOPE.test(path)) out.push('schema')
+  if (isCode && (AUTH.test(code) || [...code.matchAll(COOKIE_CALL)].some(hit => SESSION_COOKIE.test(content.slice((hit.index ?? 0) + hit[0].length))))) out.push('auth')
+  if (isRecord(manifest) && (manifest.exports !== undefined || manifest.main !== undefined)) out.push('public-exports')
+  if ((isCode && codeRemoves(lexed, content)) || shellCode.some(shell => shellRemoves(shell.code, shell.bare))) out.push('destructive-fs')
+  if (DESTRUCTIVE_SQL.test(sqlText) || (isCode && DESTRUCTIVE_ORM.test(code)) || shellCode.some(shell => DESTRUCTIVE_CLI.test(shell.code))) out.push('destructive-db')
+  if (DEPLOY_SCOPE.test(path)) {
+    const commands = code.split('\n').filter(line => !/--dry-run\b/.test(line)).join('\n')
+    if (DEPLOY_SETTING.some(pattern => pattern.test(bare)) || DEPLOY_COMMAND.test(commands)) out.push('prod-deploy')
   }
-  if (destructiveFsOf(content)) out.push('destructive-fs')
-  if (DESTRUCTIVE_DB.test(uncommented(content))) out.push('destructive-db')
-  if (prodDeployOf(path, content)) out.push('prod-deploy')
   return out
 }
 
@@ -331,6 +491,31 @@ class WalkReader implements RepoReader {
   }
 }
 
+/**
+ * v0.1.16 audit (W1-A F16): the seam check's reader. No walk: every probe asks the disk through
+ * WorkingTreeReader (realpath containment, never .swarm/ or .git/), reads are capped at
+ * IMPORT_READ_MAX_BYTES.
+ */
+class DiskReader implements RepoReader {
+  readonly source = 'working_tree' as const
+  private readonly tree: WorkingTreeReader
+  constructor(private readonly root: string) {
+    this.tree = new WorkingTreeReader(root)
+  }
+  inspect(path: string): EntryKind {
+    return this.tree.inspect(path)
+  }
+  probe(path: string): EntryKind | 'unsafe' {
+    return this.tree.probe(path)
+  }
+  read(path: string): Buffer {
+    return readFilePrefix(join(this.root, path), IMPORT_READ_MAX_BYTES)
+  }
+  listFiles(dir: string): string[] {
+    return this.tree.listFiles(dir)
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // package.json `imports` (#subpath maps)
 
@@ -348,7 +533,7 @@ function subpathTarget(value: unknown): string | undefined {
   return undefined
 }
 
-function readSubpathMap(reader: WalkReader, dir: string): SubpathMap | undefined {
+function readSubpathMap(reader: RepoReader, dir: string): SubpathMap | undefined {
   const name = dir === '' ? 'package.json' : `${dir}/package.json`
   if (reader.probe(name) !== 'file') return undefined
   let manifest: unknown
@@ -366,7 +551,7 @@ function readSubpathMap(reader: WalkReader, dir: string): SubpathMap | undefined
   return out
 }
 
-function resolveSubpath(reader: WalkReader, map: SubpathMap, spec: string): string | undefined {
+function resolveSubpath(reader: RepoReader, map: SubpathMap, spec: string): string | undefined {
   for (const { pattern, target } of map) {
     let base: string | undefined
     const star = pattern.indexOf('*')
@@ -385,26 +570,9 @@ function resolveSubpath(reader: WalkReader, map: SubpathMap, spec: string): stri
   return undefined
 }
 
-const IMPORTISH = /\b(?:import|require|from|export)\b/
-
-/**
- * The lines of a JS/TS file that can carry an import specifier. v0.1.16 audit (F8): a statement
- * split before its specifier (`import {x}` / `from` / `'./a'`) keeps up to 3 following lines.
- */
-function importishLines(text: string): string {
-  const out: string[] = []
-  let carry = 0
-  for (const line of text.split('\n')) {
-    const hit = IMPORTISH.test(line)
-    if (!hit && carry === 0) continue
-    out.push(line)
-    carry = /['"`]/.test(line) ? 0 : hit ? 3 : carry - 1
-  }
-  return out.join('\n')
-}
 const HASH_SPECIFIER = /\b(?:from\s*|import\s*\(\s*|import\s*|require\s*\(\s*)(['"])(#[^'"\r\n]+)\1/g
 
-function nearestPackageDir(reader: WalkReader, file: string): string | undefined {
+function nearestPackageDir(reader: RepoReader, file: string): string | undefined {
   let dir = posix.dirname(file) === '.' ? '' : posix.dirname(file)
   for (;;) {
     if (reader.probe(dir === '' ? 'package.json' : `${dir}/package.json`) === 'file') return dir
@@ -452,23 +620,35 @@ function scopeSeeds(walk: Walk, scope: string[]): string[] {
   return sources.filter(file => prefixes.some(prefix => prefix === '' || prefix === '.' || file === prefix || file.startsWith(`${prefix}/`)))
 }
 
-type ImportScan = { reader: WalkReader; config: ReturnType<typeof loadImportConfig>; subpathMaps: Map<string, SubpathMap | undefined> }
+type ImportScan = { reader: RepoReader; config: ReturnType<typeof loadImportConfig>; subpathMaps: Map<string, SubpathMap | undefined> }
 
-function importScanOf(repoRoot: string, walk: Walk): ImportScan {
-  const reader = new WalkReader(repoRoot, walk)
+function importScanOf(reader: RepoReader): ImportScan {
   return { reader, config: loadImportConfig(reader), subpathMaps: new Map() }
+}
+
+const SFC_SCRIPT = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi
+
+/**
+ * A Vue / Svelte SFC's `<script>` blocks as one JS/TS text and the pseudo importer that scans it
+ * (same directory, `.ts` when a block says lang="ts"), so specifiers resolve as from the SFC.
+ */
+function sfcScriptOf(file: string, text: string): { importer: string; text: string } {
+  const blocks = [...text.matchAll(SFC_SCRIPT)]
+  const ts = blocks.some(block => /\blang\s*=\s*['"]?ts/i.test(block[1] ?? ''))
+  return { importer: `${file}${ts ? '.ts' : '.js'}`, text: blocks.map(block => block[2] ?? '').join('\n;\n') }
 }
 
 /** 1-hop local imports of one file: relative, tsconfig/jsconfig paths, PSR-4, go.mod, Python, package.json `#subpath`. */
 function importsOfText(scan: ImportScan, file: string, text: string): string[] {
   const { reader, config, subpathMaps } = scan
-  // JS/TS: only the lines that can carry a specifier are comment-stripped and scanned (a large
-  // file is mostly body); Python/Go/PHP import blocks span lines, so they are scanned whole.
-  const isJs = languageOf(file) === 'js'
-  const importText = isJs ? importishLines(text) : text
+  // v0.1.16 audit (W1-A F16): the whole file is scanned (a statement split over lines is whole).
+  const sfc = /\.(?:vue|svelte)$/i.test(file) ? sfcScriptOf(file, text) : undefined
+  const importer = sfc?.importer ?? file
+  const importText = sfc?.text ?? text
+  const isJs = languageOf(importer) === 'js'
   let imports: string[] = []
   try {
-    imports = scanLocalImports(reader, file, importText, config)
+    imports = scanLocalImports(reader, importer, importText, config).filter(target => target !== file)
   } catch {
     imports = []
   }
@@ -490,27 +670,39 @@ function importsOfText(scan: ImportScan, file: string, text: string): string[] {
 }
 
 /**
- * v0.1.16 audit: the repo's 1-hop import lookup plan-check follows for seams (P0-1a). Lazy: the
- * walk runs on the first call; each file is read once (READ_MAX_BYTES) and cached. Test files are
+ * v0.1.16 audit: the 1-hop import lookup plan-check follows for seams (P0-1a). W1-A F16: no repo
+ * walk; only the asked (edited) file is read, whole up to IMPORT_READ_MAX_BYTES, and each specifier
+ * is resolved by probing the disk: relative, package.json `#subpath`, tsconfig/jsconfig paths
+ * (extends chain, references), PSR-4, go.mod, Python, and Vue/Svelte `<script>` blocks. Not
+ * followed (documented): workspace packages, a package's own name, other languages. Test files are
  * never import targets; an unknown or unreadable file imports nothing.
  */
 export function repoImportsOf(repoRoot: string): (path: string) => string[] {
-  let scan: ImportScan | undefined
+  let scan: ImportScan | null | undefined
   const cache = new Map<string, string[]>()
   return (path: string) => {
     const file = path.replace(/^\.\//, '').replace(/:\d+(?:-\d+)?$/, '')
     const hit = cache.get(file)
     if (hit !== undefined) return hit
-    scan ??= importScanOf(repoRoot, walkRepo(repoRoot))
-    const text = scan.reader.inspect(file) === 'file' ? readCapped(join(repoRoot, file), READ_MAX_BYTES) : undefined
-    const imports = text === undefined ? [] : importsOfText(scan, file, text).filter(target => !TEST_PATH.test(target))
+    if (scan === undefined) {
+      try {
+        scan = importScanOf(new DiskReader(realpathSync(repoRoot)))
+      } catch {
+        scan = null
+      }
+    }
+    let imports: string[] = []
+    if (scan !== null && scan.reader.probe(file) === 'file') {
+      const text = readCapped(join(repoRoot, file), IMPORT_READ_MAX_BYTES)
+      if (text !== undefined) imports = importsOfText(scan, file, text).filter(target => !TEST_PATH.test(target))
+    }
     cache.set(file, imports)
     return imports
   }
 }
 
 function buildTopology(repoRoot: string, walk: Walk, scope: string[], texts: Map<string, string>): PlanTopology {
-  const scan = importScanOf(repoRoot, walk)
+  const scan = importScanOf(new WalkReader(repoRoot, walk))
   const importsOf = new Map<string, string[]>()
   const queue = scopeSeeds(walk, scope)
   const queued = new Set(queue)
@@ -596,7 +788,7 @@ export function preparePlanScaffold(repoRoot: string, mission: PlanScaffoldMissi
   const candidates = new Set<string>(topology.files.map(file => file.path))
   for (const file of walk.files) {
     if (candidates.size >= SCAN_MAX_FILES + ONE_WAY_MAX) break
-    if (WORKFLOW_PATH.test(file) || file === 'package.json' || SCHEMA_PATH.test(file)) candidates.add(file)
+    if (DEPLOY_SCOPE.test(file) || file === 'package.json' || SCHEMA_SCOPE.test(file) || /\.sql$/i.test(file)) candidates.add(file)
   }
   const prefixes = scope.map(item => item.replace(/^\.\//, '').replace(/\/+$/, ''))
   for (const file of walk.files) {

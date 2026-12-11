@@ -113,7 +113,8 @@ const HARNESS_CARD = {
 
 function harnessRepo(): TempRepo {
   return repoOf({
-    'packages/ledger/escrow.js': 'export function settle(a) { return a }\n',
+    // W1-A r2 (F15): a path never signals alone, so the fixture carries real money code.
+    'packages/ledger/escrow.js': 'export function settle(a) { a.balanceCents -= a.feeCents; return a }\n',
     'apps/api/payout-handler.js': "import { settle } from '../../packages/ledger/escrow.js'\nexport const h = r => settle(r)\n",
     'apps/api/status.js': 'export const ok = 1\n',
     '.github/workflows/release.yml': 'name: rel\non: push\njobs:\n  d:\n    runs-on: ubuntu-24.04\n    environment: production\n    steps:\n      - run: npm test\n',
@@ -371,8 +372,10 @@ describe('P0-1c · one-way door signals skip artifacts and tests and need real d
     expect(oneWaySignalsOf('.github/workflows/ci.yml', 'on:\n  release:\n    types: [published]\njobs: {}\n')).toEqual(['prod-deploy'])
     expect(oneWaySignalsOf('.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    steps:\n      - run: npm publish\n')).toEqual(['prod-deploy'])
     expect(oneWaySignalsOf('db/migrations/002_drop.sql', 'DROP TABLE escrow;\n')).toEqual(['schema', 'destructive-db'])
-    expect(oneWaySignalsOf('src/ledger/escrow.js', '')).toEqual(['money'])
-    expect(oneWaySignalsOf('src/payments/refund.ts', 'export const x = 1\n')).toEqual(['money'])
+    // W1-A r2 (F15): these two encoded the bug (a money path signalled with no money code).
+    expect(oneWaySignalsOf('src/ledger/escrow.js', '')).toEqual([])
+    expect(oneWaySignalsOf('src/payments/refund.ts', 'export const x = 1\n')).toEqual([])
+    expect(oneWaySignalsOf('src/payments/refund.ts', 'export const refund = acct => { acct.balanceCents += acct.refundCents }\n')).toEqual(['money'])
   })
 
   it('P0-1c: the torture repo keeps its true positives: packages/ledger/escrow.js money, release.yml prod-deploy', () => {
@@ -528,8 +531,9 @@ describe('F3 · TEST_PATH: SQL and migrations are never tests; _test only for go
   it('F3: migrations and *.test.sql keep their schema and destructive-db signals', () => {
     expect(oneWaySignalsOf('migrations/003_create_ab_test.sql', 'DROP TABLE users;\nCREATE TABLE ab_test (id int);\n')).toEqual(['schema', 'destructive-db'])
     expect(oneWaySignalsOf('db/schema.test.sql', 'DROP TABLE users;\n')).toEqual(['schema', 'destructive-db'])
-    expect(oneWaySignalsOf('test/migrations/001.sql', 'DROP TABLE users;\n')).toEqual(['schema', 'destructive-db'])
-    expect(oneWaySignalsOf('tests/fixtures/seed.sql', 'DROP TABLE users;\n')).toEqual(['schema', 'destructive-db'])
+    // W1-A r2 (F14): test dirs are excluded first; the round-1 rows for test/ and tests/ SQL encoded the bug.
+    expect(oneWaySignalsOf('test/migrations/001.sql', 'DROP TABLE users;\n')).toEqual([])
+    expect(oneWaySignalsOf('tests/fixtures/seed.sql', 'DROP TABLE users;\n')).toEqual([])
     // Real tests stay two-way.
     for (const path of ['pkg/escrow_test.go', 'app/escrow_test.py', 'src/escrow.test.ts', 'src/escrow.spec.rb']) expect(oneWaySignalsOf(path, 'DROP TABLE users;\n'), path).toEqual([])
   })
@@ -571,9 +575,7 @@ describe('F4 · auth, schema, destructive and prod-deploy need content evidence'
       ['src/login.ts', 'export const ok = (pw, hash) => bcrypt.compare(pw, hash)\n', 'auth'],
       ['src/app.ts', "app.post('/login', passport.authenticate('local'))\n", 'auth'],
       ['src/app.ts', "res.cookie('session', id, { httpOnly: true })\n", 'auth'],
-      ['src/guard.ts', "export const guard = user => { if (!user.roles.includes('admin')) throw new Forbidden() }\n", 'auth'],
       ['src/sign.ts', "export const mac = b => crypto.createHmac('sha256', key).update(b).digest('hex')\n", 'auth'],
-      ['src/auth/login.ts', '', 'auth'],
       ['src/purge.ts', 'export const purge = dir => fs.rmSync(dir, { recursive: true })\n', 'destructive-fs'],
       ['scripts/wipe.sh', 'rm -rf "$DATA_DIR" /var/lib/app\n', 'destructive-fs'],
       ['scripts/clean.sh', 'rm -rf dist build /srv/uploads\n', 'destructive-fs'],
@@ -588,10 +590,10 @@ describe('F4 · auth, schema, destructive and prod-deploy need content evidence'
       ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: terraform apply -auto-approve\n', 'prod-deploy'],
       ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: npm publish\n', 'prod-deploy'],
       ['.github/workflows/ci.yml', 'on: push\njobs:\n  b:\n    steps:\n      - uses: docker/build-push-action@v6\n        with:\n          push: true\n          tags: app:latest\n', 'prod-deploy'],
-      ['.github/workflows/deploy.yml', '', 'prod-deploy'],
-      ['migrations/001.sql', '', 'schema'],
     ]
     for (const [path, content, signal] of rows) expect(oneWaySignalsOf(path, content), `${path}: ${content}`).toContain(signal)
+    // W1-A r2 (F15): the round-1 path-only rows and the roles check encoded the bug; they are two-way now.
+    for (const [path, content] of <[string, string][]>[['src/auth/login.ts', ''], ['.github/workflows/deploy.yml', ''], ['migrations/001.sql', ''], ['src/guard.ts', "export const guard = user => { if (!user.roles.includes('admin')) throw new Forbidden() }\n"]]) expect(oneWaySignalsOf(path, content), path).toEqual([])
   })
 })
 
@@ -610,7 +612,8 @@ describe('F5 · a safe serializer: never [object Object]', () => {
     expect(formatErrorDetails([{ a: shared, b: shared }])).toBe('\n- {"a":{"x":1},"b":{"x":1}}')
     // M24: the last-resort fallback is a marker, never Object.prototype.toString.
     const hostile = { get x(): never { throw new Error('getter') } }
-    expect(formatErrorDetails([hostile])).toBe('\n- [unserializable]')
+    // W1-A r2 (F13): a throwing getter now loses only its own field, not the whole object.
+    expect(formatErrorDetails([hostile])).toBe('\n- {"x":"[unreadable]"}')
     for (const value of [circ, { n: 1n }, new Map(), hostile]) expect(new CswarmError('X', 'm', [value]).message).not.toContain('[object Object]')
   })
 })
@@ -629,7 +632,7 @@ describe('F6 · on and off markers sit on distinct rows; prose is not a marker; 
   })
 
   it('F6 (M2/M22): markers alone carry a matrix whose rows share input and outcome, in any case and position', () => {
-    const spellings: [string, string][] = [['ON_POINT', 'OFF-POINT'], ['On point: 8', 'Off_Point: 7'], ['at limit on_point', 'below limit off_point'], ['x on-point', 'y off point']]
+    const spellings: [string, string][] = [['ON_POINT', 'OFF-POINT'], ['On point: 8', 'Off_Point: 7'], ['at limit on_point', 'below limit off_point'], ['x on-point', 'off point y']]
     for (const [on, off] of spellings) expect(THRESHOLD_TASK([{ case: on, input: 'len', expected: 'checked' }, { case: off, input: 'len', expected: 'checked' }]), `${on} / ${off}`).toEqual([])
   })
 
@@ -750,5 +753,363 @@ describe('F12 · the wave packing reaches the plan check in plan_waves (M12) and
     }
     expect(refused?.code, refused?.message).toBe('PLAN_CHECK_MISSING_SEAM')
     expect(refused?.message).toContain('T3: apps/api/payout-handler.js imports packages/ledger/escrow.js')
+  })
+})
+
+// =============================================================================================
+// W1-A judge findings (round 2): F13..F19, the accepted F22 subset, F21 plant survivors.
+// Each judge repro is one table row; the Expected column is the assertion.
+
+/** Writes `files` under a fresh plain directory (no git: repoImportsOf reads the disk). */
+function dirOf(files: Record<string, string>): string {
+  const root = tempDir()
+  for (const [path, content] of Object.entries(files)) {
+    const abs = join(root, path)
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, content)
+  }
+  return root
+}
+
+describe('F13 · one safeStringify: never [object Object], never throws', () => {
+  it('F13: the judge repros render readably and do not throw', async () => {
+    const { safeStringify } = await import('../shared/safe-json')
+    const undef = { toJSON: () => undefined }
+    const throwing = { toJSON: () => { throw new Error('nope') } }
+    const weird = Object.assign(new Error('x'), { message: { a: 1 } })
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, { a: 1 })
+    for (const value of [undef, throwing, weird, nullProto, { s: Symbol('k') }, { f() {} }, /x/g, new Date(0), new Map([[{ k: 1 }, new Set([1n])]])]) {
+      const out = safeStringify(value)
+      expect(out, String(typeof value)).not.toContain('[object Object]')
+      expect(out.length).toBeGreaterThan(0)
+    }
+    expect(safeStringify(nullProto)).toBe('{"a":1}')
+    expect(safeStringify({ s: Symbol('k') })).toBe('{"s":"Symbol(k)"}')
+    expect(safeStringify(/x/g)).toBe('"/x/g"')
+    expect(safeStringify(new Date(0))).toBe('"1970-01-01T00:00:00.000Z"')
+    expect(safeStringify('x'.repeat(50), 10)).toBe('"xxxxxx...')
+    expect(safeStringify(undefined)).toBe('undefined')
+    expect(() => formatErrorDetails([weird])).not.toThrow()
+    for (const details of [[undef], [weird], [throwing]]) {
+      expect(formatErrorDetails(details)).not.toContain('[object Object]')
+      expect(new CswarmError('X', 'msg', details).message).not.toContain('[object Object]')
+    }
+    expect(messageOf({ a: 1 })).toBe('{"a":1}')
+    expect(messageOf(new Error({ a: 1 } as never))).not.toContain('[object Object]')
+    expect(formatErrorDetails(42)).toBe('42')
+  })
+
+  it('F13: errorJson never throws and never prints [object Object]', async () => {
+    const { errorJson } = await import('../supervisor/support')
+    const circ: Record<string, unknown> = { a: 1 }
+    circ.self = circ
+    class Box { v = 1 }
+    expect(JSON.parse(errorJson({ a: 1 })).error.message).toBe('{"a":1}')
+    for (const details of [circ, { n: 1n }, new Error('e'), new Map([['k', 1]]), new Set([1]), new Date(0), new Box(), [{ toJSON: () => undefined }]]) {
+      let out = ''
+      expect(() => { out = errorJson(new CswarmError('X', 'msg', details)) }).not.toThrow()
+      expect(JSON.parse(out).error.code).toBe('X')
+      expect(out).not.toContain('[object Object]')
+    }
+  })
+})
+
+describe('F14 · test paths are excluded first, before .sql / migrations', () => {
+  it('F14: test fixtures, mocks, e2e, stories and test-utils are never doors; a nested src/spec/ is not a test dir', () => {
+    const drop = 'DROP TABLE users;\nCREATE TABLE t (id int);\n'
+    const rows: [string, string][] = [
+      ['tests/fixtures/seed.sql', drop],
+      ['spec/fixtures/schema.sql', drop],
+      ['test/migrations/001.sql', drop],
+      ['src/migrations/__tests__/up.test.ts', "await db.exec('DROP TABLE users')\n"],
+      ['testdata/x.sql', drop],
+      ['fixtures/x.sql', drop],
+      ['src/__fixtures__/x.sql', drop],
+      ['src/test_foo.py', 'ok = bcrypt.hashpw(pw, salt)\n'],
+      ['e2e/login.cy.ts', 'const t = jwt.sign(p, key)\n'],
+      ['cypress/support/login.ts', 'const t = jwt.sign(p, key)\n'],
+      ['src/__mocks__/stripe.ts', 'export const c = () => stripe.charges.create({ amount })\n'],
+      ['src/test-utils/auth.ts', 'export const t = jwt.sign(p, key)\n'],
+      ['src/Button.stories.tsx', 'export const t = jwt.sign(p, key)\n'],
+      ['pkg/ledger_test.go', 'x.balance -= 1\n'],
+    ]
+    for (const [path, content] of rows) expect(oneWaySignalsOf(path, content), path).toEqual([])
+    expect(oneWaySignalsOf('src/spec/openapi.ts', 'export const t = jwt.sign(p, key)\n')).toEqual(['auth'])
+  })
+})
+
+describe('F15 · no door from comments, strings, ARIA roles or path words alone', () => {
+  it('F15: the judge repros are two-way', () => {
+    const rows: [string, string][] = [
+      // auth
+      ['src/Button.tsx', "export const B = props => props.role === 'button' ? 1 : 0\n"],
+      ['src/a11y.ts', 'export const has = (roles, el) => roles.includes(el.role)\n'],
+      ['src/hash.ts', '// bcrypt is too slow\nexport const h = 1\n'],
+      ['src/help.ts', 'export const help = "install passport-photo-kit"\n'],
+      ['src/secrets-of-cooking.ts', 'export const salt = 1\n'],
+      ['src/crypto/prices.ts', 'export const p = 1\n'],
+      ['src/password-strength-meter.tsx', 'export const Meter = () => null\n'],
+      ['src/auth/login.ts', ''],
+      // destructive-db
+      ['src/sql.ts', 'export const help = "use DROP TABLE to remove a table"\n'],
+      ['src/cli.ts', '/**\n * Long lines truncate output\n */\nexport const w = 80\n'],
+      ['src/warn.ts', '/*\n * DROP TABLE is dangerous\n */\nexport const x = 1\n'],
+      // destructive-fs
+      ['src/clean.ts', '// fs.rmSync(dataDir) was removed\nexport const c = 1\n'],
+      ['src/rules.ts', "export const rule = 'never call unlinkSync here'\n"],
+      ['scripts/clean.mjs', "fs.rmSync('dist', { recursive: true, force: true })\n"],
+      ['scripts/clean.mjs', "await rimraf('coverage')\n"],
+      ['Makefile', 'clean:\n\trm -rf dist *.tsbuildinfo\n'],
+      ['scripts/clean.sh', 'rm -rf "dist"\n'],
+      // money
+      ['src/test-ids.ts', 'export const moneyFormatTest = a * b\n'],
+      ['src/audio.ts', 'export const cents = pitch * 100\n'],
+      ['src/tags.ts', 'export const tax = taxonomy.length - 1\n'],
+      ['src/geo.ts', 'export const a = square.area(w)\n'],
+      ['src/chart.ts', 'export const t = (price - min) / (max - min)\n'],
+      ['src/notes.ts', '// stripe.charges.create({ amount })\nexport const n = 1\n'],
+      ['src/notes.ts', "export const doc = 'call stripe.refunds.create(x) later'\n"],
+      ['assets/invoice-icon.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>\n'],
+      ['src/components/PaymentIcon.tsx', 'export const PaymentIcon = () => null\n'],
+      ['src/i18n/currency-names.json', '{"usd":"US dollar"}\n'],
+      ['src/ledger/escrow.js', ''],
+      // prod-deploy
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    steps:\n      - run: npm publish --dry-run\n'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    steps:\n      - run: echo "docker push is done elsewhere"\n'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    steps:\n      - run: kubectl apply --dry-run=client -f k8s/\n'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    environment: production-preview\n    steps:\n      - run: npm test\n'],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    steps:\n      # - run: npm publish\n      - run: npm test\n'],
+      ['.github/workflows/deploy.yml', ''],
+      // docs
+      ['docs/notes.txt', 'rm -rf /data\nDROP TABLE users;\n'],
+      ['docs/guide.rst', 'rm -rf /data\nDROP TABLE users;\n'],
+      ['docs/guide.adoc', 'rm -rf /data\n'],
+      ['CHANGELOG', 'rm -rf /data\nDROP TABLE users;\n'],
+      ['LICENSE', 'rm -rf /data\n'],
+      ['docs/a.MD', 'rm -rf /data\n'],
+      ['docs/a.mdx', 'rm -rf /data\n'],
+      ['docs/a.markdown', 'rm -rf /data\n'],
+    ]
+    for (const [path, content] of rows) expect(oneWaySignalsOf(path, content), `${path}: ${content}`).toEqual([])
+  })
+
+  it('F15: round-1 true positives still fire on content', () => {
+    const rows: [string, string, string[]][] = [
+      ['src/verify-token.ts', "import jwt from 'jsonwebtoken'\nexport const check = t => jwt.verify(t, key)\n", ['auth']],
+      ['src/login.ts', 'export const ok = (pw, hash) => bcrypt.compare(pw, hash)\n', ['auth']],
+      ['src/app.ts', "app.post('/login', passport.authenticate('local'))\n", ['auth']],
+      ['src/app.ts', "res.cookie('session', id, { httpOnly: true })\n", ['auth']],
+      ['src/sign.ts', "export const mac = b => crypto.createHmac('sha256', key).update(b).digest('hex')\n", ['auth']],
+      ['src/guard.ts', "export const guard = user => { if (!hasPermission(user, 'admin')) throw new Forbidden() }\n", ['auth']],
+      ['src/checkout.ts', "await stripe.paymentIntents.create({ amount, currency: 'usd' })\n", ['money']],
+      ['src/ledger.ts', 'export function move(from, to, n) {\n  from.total -= n; to.total += n\n}\n', ['money']],
+      ['src/tpl.ts', 'export const line = (amountCents: number) => `${amountCents * 2}`\n', ['money']],
+      ['packages/core/fees.js', 'export function fee(amountCents, feeBps) {\n  return Math.floor((amountCents * feeBps) / 10000);\n}\n', ['money']],
+      ['src/purge.ts', 'export const purge = dir => fs.rmSync(dir, { recursive: true })\n', ['destructive-fs']],
+      ['scripts/wipe.sh', 'rm -rf "$DATA_DIR" /var/lib/app\n', ['destructive-fs']],
+      ['scripts/clean.sh', 'rm -rf dist build /srv/uploads\n', ['destructive-fs']],
+      ['src/db.ts', "await db.exec('DROP TABLE users')\n", ['destructive-db']],
+      ['db/migrations/002_drop.sql', 'DROP TABLE escrow;\n', ['schema', 'destructive-db']],
+      ['migrations/003_create_ab_test.sql', 'DROP TABLE users;\nCREATE TABLE ab_test (id int);\n', ['schema', 'destructive-db']],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    runs-on: ubuntu-24.04\n    environment: production\n    steps:\n      - run: npm test\n', ['prod-deploy']],
+      ['.github/workflows/ci.yml', "on: push\njobs:\n  d:\n    environment: 'prod'\n    steps:\n      - run: npm test\n", ['prod-deploy']],
+      ['.github/workflows/ci.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: npm publish\n', ['prod-deploy']],
+    ]
+    for (const [path, content, expected] of rows) expect(oneWaySignalsOf(path, content), `${path}: ${content}`).toEqual(expected)
+  })
+})
+
+describe('F22 · the accepted high-precision subset fires', () => {
+  it('F22: money, destructive-fs, destructive-db, schema and prod-deploy additions', () => {
+    const rows: [string, string, string][] = [
+      ['src/user.ts', 'export const pay = (user, x) => { user.balance -= x }\n', 'money'],
+      ['src/bank.ts', 'export const w = (account, withdrawal) => { account.balance = account.balance - withdrawal }\n', 'money'],
+      ['src/repo.ts', "await db.query('UPDATE accounts SET balance = balance - $1 WHERE id = $2', [n, id])\n", 'money'],
+      ['scripts/wipe.sh', 'rm --recursive --force /var/lib/app\n', 'destructive-fs'],
+      ['scripts/clean.sh', 'rm -rf dist/../src\n', 'destructive-fs'],
+      ['scripts/clean.sh', 'git clean -fdx\n', 'destructive-fs'],
+      ['src/purge.ts', 'await fs.promises.rm(dir, { recursive: true })\n', 'destructive-fs'],
+      ['src/purge.ts', 'rimraf.sync(dir)\n', 'destructive-fs'],
+      ['src/purge.ts', 'await rimraf(dataDir)\n', 'destructive-fs'],
+      ['src/repo.ts', "await db.query('DELETE FROM users')\n", 'destructive-db'],
+      ['src/repo.ts', "await knex.schema.dropTable('users')\n", 'destructive-db'],
+      ['src/repo.ts', 'await prisma.user.deleteMany()\n', 'destructive-db'],
+      ['src/repo.ts', "await db.exec('ALTER TABLE users DROP COLUMN email')\n", 'destructive-db'],
+      ['prisma/schema.prisma', 'model User {\n  id Int @id\n}\n', 'schema'],
+      ['db/migrate/20240101000000_create_users.rb', 'class CreateUsers < ActiveRecord::Migration[7.1]\n  def change\n    create_table :users\n  end\nend\n', 'schema'],
+      ['alembic/versions/abc123_add_col.py', "def upgrade():\n    op.add_column('users', sa.Column('x', sa.Integer()))\n", 'schema'],
+      ['.github/workflows/cd.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: npx wrangler deploy\n', 'prod-deploy'],
+      ['.github/workflows/cd.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: gcloud run deploy api --region us-central1\n', 'prod-deploy'],
+      ['.github/workflows/cd.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: serverless deploy --stage prod\n', 'prod-deploy'],
+      ['.github/workflows/cd.yml', 'on: push\njobs:\n  d:\n    steps:\n      - run: git push heroku main\n', 'prod-deploy'],
+      ['.gitlab-ci.yml', 'deploy:\n  script:\n    - kubectl apply -f k8s/\n', 'prod-deploy'],
+      ['scripts/deploy.sh', '#!/bin/sh\nkubectl apply -f k8s/\n', 'prod-deploy'],
+      ['scripts/deploy-prod.sh', '#!/bin/sh\nflyctl deploy\n', 'prod-deploy'],
+    ]
+    for (const [path, content, signal] of rows) expect(oneWaySignalsOf(path, content), `${path}: ${content}`).toContain(signal)
+  })
+})
+
+describe('F16 · the import graph is built from the edited file, never from a capped repo walk', () => {
+  it('F16: b -> a resolves in a 5,200-file repo, through deep tsconfig extends, Vite references, past 64 KB, dynamic and template imports, quoted aliases and Vue SFCs', () => {
+    const big: Record<string, string> = { 'src/a.ts': 'export const x = 1\n', 'zz/b.ts': "import { x } from '../src/a'\nexport const y = x\n" }
+    for (let i = 0; i < 5_200; i++) big[`aa/filler-${String(i).padStart(4, '0')}.txt`] = ''
+    expect(repoImportsOf(dirOf(big))('zz/b.ts')).toEqual(['src/a.ts'])
+    const a = { 'src/a.ts': 'export const x = 1\n' }
+    const cases: [string, Record<string, string>, string, string[]][] = [
+      ['extends x2', { ...a, 'tsconfig.json': '{ "extends": "./configs/base.json" }', 'configs/base.json': '{ "extends": "./paths.json" }', 'configs/paths.json': '{ "compilerOptions": { "baseUrl": "..", "paths": { "@/*": ["src/*"] } } }', 'src/b.ts': "import { x } from '@/a'\n" }, 'src/b.ts', ['src/a.ts']],
+      ['extends x5', { ...a, 'tsconfig.json': '{ "extends": "./c1.json" }', 'c1.json': '{ "extends": "./c2.json" }', 'c2.json': '{ "extends": "./c3.json" }', 'c3.json': '{ "extends": "./c4.json" }', 'c4.json': '{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }', 'src/b.ts': "import { x } from '@/a'\n" }, 'src/b.ts', ['src/a.ts']],
+      ['references', { ...a, 'tsconfig.json': '{ "files": [], "references": [{ "path": "./tsconfig.node.json" }, { "path": "./tsconfig.app.json" }] }', 'tsconfig.node.json': '{ "include": ["vite.config.ts"] }', 'tsconfig.app.json': '{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }', 'src/b.ts': "import { x } from '@/a'\n" }, 'src/b.ts', ['src/a.ts']],
+      ['past 64 KB', { ...a, 'src/b.ts': `${'// filler line\n'.repeat(6_000)}import { x } from './a'\n` }, 'src/b.ts', ['src/a.ts']],
+      ['multi-line dynamic', { ...a, 'src/b.ts': "export const load = () => import(\n  './a'\n)\n" }, 'src/b.ts', ['src/a.ts']],
+      ['template dynamic', { ...a, 'src/b.ts': 'export const load = () => import(`./a`)\n' }, 'src/b.ts', ['src/a.ts']],
+      ['quoted alias', { ...a, 'src/b.ts': "import {\n  x as y,\n  'quoted-name' as z,\n} from './a'\n" }, 'src/b.ts', ['src/a.ts']],
+      ['vue sfc', { ...a, 'src/App.vue': '<template><div/></template>\n<script setup lang="ts">\nimport { x } from \'./a\'\n</script>\n' }, 'src/App.vue', ['src/a.ts']],
+    ]
+    for (const [name, files, importer, expected] of cases) expect(repoImportsOf(dirOf(files))(importer), name).toEqual(expected)
+    // A template with ${} is not a static specifier.
+    expect(repoImportsOf(dirOf({ ...a, 'src/b.ts': 'export const load = n => import(`./${n}`)\n' }))('src/b.ts')).toEqual([])
+  })
+
+  it('F16: a Vue SFC importer in a later wave needs a seam', () => {
+    const t1 = checkTask('T1', { edit_targets: ['src/a.ts'] })
+    const t2 = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/App.vue'] })
+    expect(codesOf(planCheck({ tasks: [t1, t2], missionLiterals: [], importsOf: path => (path === 'src/App.vue' ? ['src/a.ts'] : []) }))).toEqual(['PLAN_CHECK_MISSING_SEAM'])
+  })
+})
+
+describe('F17 · bare on/off tokens count as a whole field; prose does not', () => {
+  it('F17: case/kind on|off in any case pass planCheck and the validator alike', () => {
+    const sets: SpecCard['boundary_matrix'][] = [
+      [row('8', 'ok', { case: 'on' }), row('8', 'ok', { case: 'off' })],
+      [row('8', 'ok', { case: 'ON' }), row('8', 'ok', { case: 'OFF' })],
+      [row('8', 'ok', { kind: 'on' as never }), row('8', 'ok', { case: 'x', kind: 'off' as never })],
+      [row('8', 'ok', { kind: ' on_point ' as never }), row('8', 'ok', { case: 'x', kind: 'off_point' as never })],
+      [row('8', 'ok', { kind: 'on-point' as never }), row('8', 'ok', { case: 'x', kind: 'Off-Point' as never })],
+    ]
+    for (const rows of sets) {
+      expect(validateSpecCard({ ...cardOf(), boundary_matrix: rows }).ok, JSON.stringify(rows)).toBe(true)
+      expect(planCheckTask(checkTask('T1', { contract: THRESHOLD, spec_card: { ...cardOf(), boundary_matrix: rows } })), JSON.stringify(rows)).toEqual([])
+    }
+    expect(codesOf(THRESHOLD_TASK([row('8', 'ok', { case: 'spot on point' }), row('8', 'ok', { case: 'way off point' })]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+    expect(codesOf(THRESHOLD_TASK([row('8', 'ok', { case: 'turn it on' }), row('8', 'ok', { case: 'turn it off' })]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+    expect(validateSpecCard({ ...cardOf(), boundary_matrix: [row('8', 'ok', { kind: 'middle' as never })] }).ok).toBe(false)
+  })
+})
+
+describe('F18 · the threshold trigger needs a comparison, not a word', () => {
+  it('F18: no-threshold prose demands no boundaries; real bounds still do', () => {
+    const empty = cardOf({ boundary_matrix: [] })
+    for (const contract of ['no limits here', 'Write the time-limited offer copy', 'Fix the typo in the minimum viable README', 'Raise the limit on our ambitions', 'Document the maximum effort we put in']) {
+      expect(planCheckTask(checkTask('T1', { contract, spec_card: empty })), contract).toEqual([])
+    }
+    for (const contract of ['Return up to 10 rows', 'Reject passwords shorter than 8 chars', 'at least 8 chars', 'retries >= 3 fail', 'a limit of 5 requests per minute', 'maximum 3 retries', 'n < 10 is refused', 'exceeds 100 items', 'rate limit: 60/min']) {
+      expect(codesOf(planCheckTask(checkTask('T1', { contract, spec_card: empty }))), contract).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+    }
+  })
+})
+
+describe('F19 · seam residue: .d.ts is not a seam; a seam_contract must name a real upstream file', () => {
+  it('F19: shared .d.ts needs no seam; a README-only seam_contract does not silence a real seam', () => {
+    const t1 = checkTask('T1', { edit_targets: ['src/gen/types.d.ts', 'src/store.ts'] })
+    const t2 = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/gen/types.d.ts', 'src/api.ts'] })
+    expect(planCheck({ tasks: [t1, t2], missionLiterals: [] })).toEqual([])
+    const shared = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/api.ts'], read_only_refs: ['src/store.ts'] })
+    const readme = { ...shared, spec_card: cardOf({ seam_contract: { upstream_files: ['README.md'], invariant: 'x' } }) }
+    expect(codesOf(planCheck({ tasks: [t1, readme], missionLiterals: [] }))).toEqual(['PLAN_CHECK_MISSING_SEAM'])
+    const real = { ...shared, spec_card: cardOf({ seam_contract: { upstream_files: ['src/store.ts'], invariant: 'put returns the row' } }) }
+    expect(planCheck({ tasks: [t1, real], missionLiterals: [] })).toEqual([])
+    const importsOf = (path: string) => (path === 'src/api.ts' ? ['src/store.ts'] : [])
+    const viaImport = { ...checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/api.ts'] }), spec_card: cardOf({ seam_contract: { upstream_files: ['README.md'], invariant: 'x' } }) }
+    expect(codesOf(planCheck({ tasks: [t1, viaImport], missionLiterals: [], importsOf }))).toEqual(['PLAN_CHECK_MISSING_SEAM'])
+  })
+})
+
+describe('F21 · plant survivors of round 2 are now caught', () => {
+  it('P5/P7: an empty expected never pairs; whitespace runs collapse before comparing inputs', () => {
+    const raw = (rows: unknown[]) => planCheckTask({ ...checkTask('T1', { contract: THRESHOLD }), spec_card: { ...cardOf(), boundary_matrix: rows as never } })
+    expect(codesOf(raw([{ case: 'a', input: '8', expected: '' }, { case: 'b', input: '9', expected: 'rejected' }]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+    expect(codesOf(raw([{ case: 'a', input: 'len  8', expected: 'ok' }, { case: 'b', input: 'len 8', expected: 'rejected' }]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
+  })
+
+  it('P9: a task with no known wave is never "earlier"', () => {
+    const up = checkTask('T1', { edit_targets: ['packages/core/store.js'] })
+    const down = checkTask('T3', { edit_targets: ['apps/api/handler.js'] })
+    const waves = new Map([['T3', 2]])
+    expect(planCheck({ tasks: [up, down], missionLiterals: [], importsOf: () => ['packages/core/store.js'], waveOf: id => waves.get(id) })).toEqual([])
+  })
+
+  it('P33: SpawnGate checks the wave-only import seam (no depends_on)', { timeout: 60_000 }, async () => {
+    const repo = changelogRepo()
+    const t1 = harnessTask('T1', ['packages/ledger/escrow.js', 'CHANGELOG.md'], { read_only_refs: ['docs/settlement.txt'] })
+    const t2 = harnessTask('T2', ['apps/api/payout-handler.js', 'CHANGELOG.md'], { spec_card: { ...HARNESS_CARD, seam_contract: { upstream_files: ['packages/ledger/escrow.js'], invariant: 'settle(a) returns the escrow' } } })
+    expect(await planReplay(repo, [t1, t2], harnessBoard())).toBe('PLANNED')
+    await updateBoard(repo.root, draft => {
+      draft.wave_number = 2
+      ;Object.assign(draft.waves[0] as object, { phase: 'MERGED', review_verdict: 'PASS', verify_passed: true, merged_commit: repo.git('rev-parse', 'HEAD') })
+      ;(draft.tasks.T1 as { status: string }).status = 'DONE'
+    })
+    const packetsPath = join(repo.root, '.swarm', 'task-packets.json')
+    const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
+    delete (file.packets.find(packet => packet.task_id === 'T2') as TaskPacket).spec_card?.seam_contract
+    writeFileSync(packetsPath, JSON.stringify(file))
+    let refused: CswarmError | undefined
+    try {
+      ;(await new SpawnGate({ repoRoot: repo.root }).admit({ taskId: 'T2', waveNumber: 2 })).release()
+    } catch (error) {
+      refused = error as CswarmError
+    }
+    expect(refused?.message).toContain('PLAN_CHECK_MISSING_SEAM: T2: apps/api/payout-handler.js imports packages/ledger/escrow.js')
+  })
+
+  it('P32: a replan counts merged tasks as an earlier wave (no depends_on)', { timeout: 60_000 }, async () => {
+    const repo = changelogRepo()
+    expect(await planReplay(repo, [harnessTask('T1', ['packages/ledger/escrow.js'])], harnessBoard())).toBe('PLANNED')
+    await updateBoard(repo.root, draft => {
+      draft.wave_number = 1
+      ;Object.assign(draft.waves[0] as object, { phase: 'MERGED', review_verdict: 'PASS', verify_passed: true, merged_commit: repo.git('rev-parse', 'HEAD') })
+      ;(draft.tasks.T1 as { status: string }).status = 'DONE'
+    })
+    const task = harnessTask('T2', ['apps/api/payout-handler.js'], { produces_proofs: [] })
+    const receipt = (await measureTask({ manifest: task, repo: repo.root, offlineFallback: true })) as BudgetReceipt
+    let refused: CswarmError | undefined
+    try {
+      await replanRemainingWaves({ repoRoot: repo.root, tasks: [{ ...task, receipt_hash: receipt.receipt_hash }], fromWave: 2, stagingHead: repo.git('rev-parse', 'HEAD') })
+    } catch (error) {
+      refused = error as CswarmError
+    }
+    expect(refused?.code, refused?.message).toBe('PLAN_CHECK_MISSING_SEAM')
+  })
+})
+
+describe('W1-A r2 · evidence replay: the two rejected Opus orch-w1 drafts', () => {
+  const replay = (name: string): { root: string; tasks: PlanCheckTask[] } => {
+    const fixture = JSON.parse(readFileSync(join(__dirname, 'fixtures', `phase16-audit-${name}.json`), 'utf8')) as { files: Record<string, string>; tasks: PlanCheckTask[] }
+    return { root: dirOf(fixture.files), tasks: fixture.tasks }
+  }
+
+  it('both drafts pass plan-check (no false one_way or seam refusal); the real doors are still enforced', () => {
+    for (const name of ['torture', 'seam-live']) {
+      const { root, tasks } = replay(name)
+      expect(planCheck({ tasks, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }), name).toEqual([])
+    }
+    const { root, tasks } = replay('torture')
+    const signals = repoOneWaySignals(root)
+    expect(signals('packages/ledger/escrow.js')).toEqual(['money'])
+    expect(signals('.github/workflows/release.yml')).toEqual(['prod-deploy'])
+    const downgraded = tasks.map(task => (task.task_id === 'T4' ? { ...task, spec_card: { ...(task.spec_card as Record<string, unknown>), door_type: 'two_way' } } : task)) as PlanCheckTask[]
+    expect(codesOf(planCheck({ tasks: downgraded, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: signals }))).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
+  })
+})
+
+describe('W1-A r2 · plants P21 / P38', () => {
+  it('P21: author-ish calls are not auth; authorize() still is', () => {
+    expect(oneWaySignalsOf('src/author.ts', 'export const byline = post => authorName(post) + authorship(post)\n')).toEqual([])
+    expect(oneWaySignalsOf('src/routes.ts', 'export const guard = req => authorize(req.user, "orders:write")\n')).toEqual(['auth'])
+  })
+
+  it('P38: docs (.md, .mdx, .markdown, any case) are two-way even under migrations/', () => {
+    for (const path of ['migrations/README.md', 'migrations/notes.mdx', 'migrations/notes.markdown', 'migrations/GUIDE.MD', 'migrations/Guide.Mdx']) expect(oneWaySignalsOf(path, 'DROP TABLE users;\n'), path).toEqual([])
+    expect(oneWaySignalsOf('migrations/004_drop.sql', 'DROP TABLE users;\n')).toEqual(['schema', 'destructive-db'])
   })
 })

@@ -568,7 +568,7 @@ export async function measureBatch(options: Omit<MeasureOptions, 'manifestPath' 
     try {
       out.push({ ok: true, result: await measureTask({ ...rest, manifest }) })
     } catch (error) {
-      out.push({ ok: false, error: { code: error instanceof CswarmError ? error.code : 'INTERNAL_ERROR', message: error instanceof Error ? error.message : String(error) } })
+      out.push({ ok: false, error: { code: error instanceof CswarmError ? error.code : 'INTERNAL_ERROR', message: messageOf(error) } })
     }
   }
   return out
