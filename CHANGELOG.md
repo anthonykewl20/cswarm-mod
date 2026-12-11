@@ -4,37 +4,6 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
-### Fixed
-
-- **Plan check refuses only on evidence (W1-A r2).**
-  - **One-way signals come from content only.** A path alone no longer signals; `money` and `tax` are not money words; a role check is not auth. Tests, fixtures, mocks, e2e, stories and test-utils are excluded before `.sql` and `migrations/`. Docs are always two-way, and comments and strings are masked. New true positives: payment APIs, balance mutations, `DROP COLUMN`, `ALTER TABLE ... DROP`, `dropTable`/`deleteMany`, `prisma migrate reset`, `fs.promises.rm`, and `wrangler`/`gcloud`/`serverless`/`git push heroku` deploys. `SpawnGate` now runs the same content door check as `plan_waves`.
-  - **Import seams are read from the edited file only, whole up to 1 MB, with no repo walk.** The scan understands multi-line and dynamic imports, template specifiers, quoted aliases, tsconfig `extends` chains (up to 5) and `references`, and Vue/Svelte `<script>` blocks. A `.d.ts` file never makes a seam. A `seam_contract` silences a seam only when it names an upstream source file.
-  - **Boundary rows accept `on`/`off`, `on_point`, `on-point` or `on point` in any case**, in both the plan check and the validator. Threshold logic needs a comparison, or a bound word next to a number.
-  - **Error details use one safe serializer (`shared/safe-json.ts`).** It handles cycles, BigInt, Errors with non-string messages, a hostile `toJSON`, throwing getters (only that field is marked `[unreadable]`) and Map/Set, so error output never shows `[object Object]` and `errorJson` never throws.
-  - **Known gaps** (README › Plan check): seams are 1-hop only; workspace packages and a package's own name are not followed; Python/Ruby file removal is not detected; an empty new migration is two-way.
-
-- **Plan check, round 3 (W1-A r3): door precision and recall, linear scans, one safe serializer.**
-  - **Precision.** The product's own `proof-ledger.ts`, `mission-validate.ts` and `plan-prep.ts` are no longer one-way doors: `Scope` left the permission pattern, `ledger`/`accounts` paths no longer arm `total`/`balance` on counter arithmetic (`+= 1`, `Math.ceil(total / n)`), a plain `balance` assignment needs a money path, `createToken(` needs a qualifier, and regex literals are masked. A path alone never makes a file schema (`migration(s)/` needs SQL or migration-API content; a `.sql` file needs a real DDL/DML statement). UI text such as `'Delete from cart'` is not `destructive-db`; an aliased `DELETE FROM`, and `TRUNCATE a, b;` in `.sql`, are. `e2e/`, `cypress/`, `playwright/`, `__tests__/`, `testing/` and `mocks/` are test dirs at any depth, plus `*.e2e.ts`, `conftest.py`, `setupTests.ts`, `jest.setup.ts`, `*_spec.rb` and `*Test.java`.
-  - **Recall restored.** Auth: named imports of `jsonwebtoken`, `jose`, `bcrypt`, `argon2`, `passport` and `next-auth`, `SignJWT`/`jwtVerify`, `verifyToken(`, `crypto.subtle.sign`, `.permissions.includes(`, `chargeCard(`. Destructive: named `rm`/`rmdir`/`unlink` imports from `fs`, fs-extra `remove`/`emptyDir`, `spawnSync('rm', ['-rf', ...])`, `sync({ force: true })`.
-  - **Linear scans.** The import regex no longer crosses a newline outside a brace list, and `SQL_BALANCE`/`ALTER ... DROP` are capped: a 30,000-line generated file scans in well under a second (it took 41 s).
-  - **One safe serializer everywhere.** The last `error instanceof Error ? error.message : String(error)` sites (CLI health checks, agent lint, workflow audit, verify ledger, worktree manager, NDJSON, deterministic runner, gh formatting) use `thrownText`, so a thrown plain object never prints `[object Object]`. `formatErrorDetail(s)`, `CswarmError`, `messageOf` and `errorJson` survive a revoked Proxy. Threshold logic no longer fires on `Promise<number> 3`.
-  - **Known gaps** (README › Plan check): Python/Go auth, deploys outside the known CI files, lowercase SQL strings.
-
-- **Integration of the six audit blocks.**
-  - A packet-load stop names `/swarm-reset` once, not twice.
-  - `describeRefusal` uses the shared serializer.
-  - A review lesson carries the task that owns its files.
-  - The Bash advisory strips control characters from the board's mission id and cuts it to 64.
-  - The `spawnSync('rm', [` argv read is bounded, so the scan is linear: a 900 KB line took 25 s.
-
-### Changed
-- **Bash is advised, not blocked** (W1-C r2). The Bash deny arm and its write-target parser are gone. While a blocked board exists in auto or strict, a command that names a scope path, a parent of one, or the `swarm/<id>` branch gets a never-deny advisory of at most 300 characters. The Edit/Write guard compares paths case-insensitively.
-- **One tautology rule.** `mine-lints` proposes a single `no-tautological-assertion` rule (key, "seen Nx") carrying two patterns of at most 80 columns; `verify/agent-lint.json` rules may add `forbid_regex_also`.
-- **Distinct-pair recurrence.** Lessons keep a bounded `seen` list (at most 20) of distinct `mission/task` pairs. A retry of the same pair adds nothing; legacy lines without `seen` count once.
-
-### Added
-- **Mission rows in `outcomes.jsonl`.** Each mission run that ends writes one `record_kind: "mission"` row (run_seq, terminal status, failure code, plan-check rejections, orchestrator tokens, first-pass yield, rework), including blocked plans, setup stops after the board exists and an `abort` from outside the supervisor (ABORTED). The row is written before `report.html`, so the report shows this run's outcome. First-pass yield, rework, rejections and orchestrator tokens span every run of the mission; a NEEDS_USER run on manual checks records `MANUAL_CHECKS`; the validator rejects a DONE row with a failure code, any other status without one, and a bad `recorded_at`. `analyze-telemetry` and the HTML report read them. Readers older than this release count the new rows as malformed (`analyze-telemetry --strict` throws `MALFORMED_TELEMETRY` on a file written by this version), so downgrade or merge a mixed-version harvest only after removing `"record_kind":"mission"` lines.
-
 ## [0.1.16] - 2026-12-11
 
 Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. Last, 100x verification: block and seam property models, a git-tracked `verify/ledger.tsv` with `/swarm-verify`, and strict assurance tiers in every wake-up. And the Michelin Kitchen orchestrator: a $0 plan scaffold, spec cards with a plan check, an in-loop agent lint, a post-wave seam check, first-pass-yield telemetry and a lint ratchet. `docs/assets/` is not in the npm package.
@@ -73,11 +42,6 @@ The plan now carries the spec down to the worker, and the cheapest check catches
   - A task-owned PR-* must exit 0. It runs fenced: a write to an edit target or tracked file is restored and refused as a plan fault; untracked output is removed and noted.
   - `ONE_WAY_DOOR_UNPROVEN` and `ONE_WAY_DOOR_WAIVER_REFUSED` (a `cswarm-waive:` line, flagged when it predates the task) get one gatefix pass. Plan faults get none.
   - A JS file with mutable changed lines never rests on its revert mutant when the mutation gate did not run (a waived gate, a `grep` verify_cmd, 0 mutants tested): it stays `ONE_WAY_DOOR_UNPROVEN`. Its revert must also be detected by the test-runner verify_cmd, not by a PR-* alone.
-  - **Known limit:** a file past the 12-mutant cap or the time budget rests on its revert mutant, so a verify_cmd that is a test runner but also byte-compares that file (or never calls it yet asserts its bytes changed) vouches for it; the mutant standard holds only for sampled files.
-  - **Known limit:** in `.jsx` / `.tsx` files only whole-line comments are neutral; a trailing comment on a code line makes the file non-neutral (fail closed).
-  - **Known limit:** in `refactor` mode, a JS file with no mutable changed line whose revert mutant survives is accepted and labelled `behaviour-preserving refactor (unproven)` in the decisions log.
-  - **Known limit:** a task-owned PR-* of type `manual_check` is never run, so a one-way task whose only owned check is one passes plan time and fails honestly with `ONE_WAY_DOOR_UNPROVEN` after one gatefix pass.
-  - **Known limit:** the non-JS files of one task are proven together by one revert mutant, so a check that reads one of them vouches for its non-JS siblings.
 - **Plan check.** `plan_waves`, the seam replan and the `SpawnGate` (as `PLAN_CHECK_FAILED`) refuse a carded plan with any of five codes: `PLAN_CHECK_DROPPED_LITERAL` (it names the near-miss paraphrase), `PLAN_CHECK_MISSING_BOUNDARIES`, `PLAN_CHECK_INCOMPLETE_ERROR_PARTITION`, `PLAN_CHECK_MISSING_SEAM` and `PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR`. Plans with no card pass unchanged.
 - **In-loop agent lint.** `run_verify` fails on any of these findings, under 50 ms and with no shell:
   - `LINT_MISSING_SPEC_LITERAL`;
@@ -272,6 +236,42 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and it
 - **README:** a scannable front page: a quickstart that avoids the `dist/` build trap (clone and build, or the pre-built release tarball with `npm install --omit=dev`), a vanilla-vs-cswarm comparison table, a 90-second scratch-repo demo, the 9 commands and the proof tiers, research sources with calibrated claims, the $0 release-gate and live telemetry figures, and security boundaries. The per-release feature reference moved into `<details>` blocks.
 - **`docs/assets/`:** `hero-split-tui.svg` (Main Chat and the Plan Preview), `pane-tabs-and-doctor.svg` (Progress, Usage and the slash-command replies) and `wakeup-and-proof-report.svg`, rendered by the real pane renderer and formatters from the live `strings-slugify` run's figures, with real `/swarm-doctor` output and the run's real `report.html` summary (each under 45 kB, text contrast of at least 4.5:1).
 
+### Audit fixes
+
+Fixes from the v0.1.16 audit blocks (W1-A r2/r3, W1-C r2, P1-9) and their integration.
+
+#### Fixed
+
+- **Plan check refuses only on evidence (W1-A r2).**
+  - **One-way signals come from content only.** A path alone no longer signals; `money` and `tax` are not money words; a role check is not auth. Tests, fixtures, mocks, e2e, stories and test-utils are excluded before `.sql` and `migrations/`. Docs are always two-way, and comments and strings are masked. New true positives: payment APIs, balance mutations, `DROP COLUMN`, `ALTER TABLE ... DROP`, `dropTable`/`deleteMany`, `prisma migrate reset`, `fs.promises.rm`, and `wrangler`/`gcloud`/`serverless`/`git push heroku` deploys. `SpawnGate` now runs the same content door check as `plan_waves`.
+  - **Import seams are read from the edited file only, whole up to 1 MB, with no repo walk.** The scan understands multi-line and dynamic imports, template specifiers, quoted aliases, tsconfig `extends` chains (up to 5) and `references`, and Vue/Svelte `<script>` blocks. A `.d.ts` file never makes a seam. A `seam_contract` silences a seam only when it names an upstream source file.
+  - **Boundary rows accept `on`/`off`, `on_point`, `on-point` or `on point` in any case**, in both the plan check and the validator. Threshold logic needs a comparison, or a bound word next to a number.
+  - **Error details use one safe serializer (`shared/safe-json.ts`).** It handles cycles, BigInt, Errors with non-string messages, a hostile `toJSON`, throwing getters (only that field is marked `[unreadable]`) and Map/Set, so error output never shows `[object Object]` and `errorJson` never throws.
+
+- **Plan check, round 3 (W1-A r3): door precision and recall, linear scans, one safe serializer.**
+  - **Precision.** The product's own `proof-ledger.ts`, `mission-validate.ts` and `plan-prep.ts` are no longer one-way doors: `Scope` left the permission pattern, `ledger`/`accounts` paths no longer arm `total`/`balance` on counter arithmetic (`+= 1`, `Math.ceil(total / n)`), a plain `balance` assignment needs a money path, `createToken(` needs a qualifier, and regex literals are masked. A path alone never makes a file schema (`migration(s)/` needs SQL or migration-API content; a `.sql` file needs a real DDL/DML statement). UI text such as `'Delete from cart'` is not `destructive-db`; an aliased `DELETE FROM`, and `TRUNCATE a, b;` in `.sql`, are. `e2e/`, `cypress/`, `playwright/`, `__tests__/`, `testing/` and `mocks/` are test dirs at any depth, plus `*.e2e.ts`, `conftest.py`, `setupTests.ts`, `jest.setup.ts`, `*_spec.rb` and `*Test.java`.
+  - **Recall restored.** Auth: named imports of `jsonwebtoken`, `jose`, `bcrypt`, `argon2`, `passport` and `next-auth`, `SignJWT`/`jwtVerify`, `verifyToken(`, `crypto.subtle.sign`, `.permissions.includes(`, `chargeCard(`. Destructive: named `rm`/`rmdir`/`unlink` imports from `fs`, fs-extra `remove`/`emptyDir`, `spawnSync('rm', ['-rf', ...])`, `sync({ force: true })`.
+  - **Linear scans.** The import regex no longer crosses a newline outside a brace list, and `SQL_BALANCE`/`ALTER ... DROP` are capped: a 30,000-line generated file scans in well under a second (it took 41 s).
+  - **One safe serializer everywhere.** The last `error instanceof Error ? error.message : String(error)` sites (CLI health checks, agent lint, workflow audit, verify ledger, worktree manager, NDJSON, deterministic runner, gh formatting) use `thrownText`, so a thrown plain object never prints `[object Object]`. `formatErrorDetail(s)`, `CswarmError`, `messageOf` and `errorJson` survive a revoked Proxy. Threshold logic no longer fires on `Promise<number> 3`.
+
+- **Integration of the audit blocks (INTEG-1, INTEG-2).**
+  - A packet-load stop names `/swarm-reset` once, not twice.
+  - `describeRefusal` uses the shared serializer.
+  - A review lesson carries the task that owns its files.
+  - The Bash advisory strips control characters from the board's mission id and cuts it to 64.
+  - The `spawnSync('rm', [` argv read is bounded, so the scan is linear: a 900 KB line took 25 s.
+  - The one-way classifier (W1-A) and the one-way proof gate (P0-3) compose: a one_way task whose non-JS targets have no test target and no owned PR-* is refused at plan time with `PLAN_CHECK_ONE_WAY_NEEDS_CHECK`.
+  - One-way refusals are exact: a test-runner verify_cmd that tested none of a file's mutants is told so instead of being told to become a test runner; a revert caught only by a PR-* names that PR-* as the check that failed; a JS file that contains JSX (`</`) is neutral only when its non-comment lines are unchanged, whatever its extension.
+  - The dead `re-measure` strip on packet-load stops is gone; the stop names `/swarm-reset` exactly once.
+
+#### Changed
+- **Bash is advised, not blocked** (W1-C r2). The Bash deny arm and its write-target parser are gone. While a blocked board exists in auto or strict, a command that names a scope path, a parent of one, or the `swarm/<id>` branch gets a never-deny advisory of at most 300 characters. The Edit/Write guard compares paths case-insensitively.
+- **One tautology rule.** `mine-lints` proposes a single `no-tautological-assertion` rule (key, "seen Nx") carrying two patterns of at most 80 columns; `verify/agent-lint.json` rules may add `forbid_regex_also`.
+- **Distinct-pair recurrence.** Lessons keep a bounded `seen` list (at most 20) of distinct `mission/task` pairs. A retry of the same pair adds nothing; legacy lines without `seen` count once.
+
+#### Added
+- **Mission rows in `outcomes.jsonl`.** Each mission run that ends writes one `record_kind: "mission"` row (run_seq, terminal status, failure code, plan-check rejections, orchestrator tokens, first-pass yield, rework), including blocked plans, setup stops after the board exists and an `abort` from outside the supervisor (ABORTED). The row is written before `report.html`, so the report shows this run's outcome. First-pass yield, rework, rejections and orchestrator tokens span every run of the mission; a NEEDS_USER run on manual checks records `MANUAL_CHECKS`; the validator rejects a DONE row with a failure code, any other status without one, and a bad `recorded_at`. `analyze-telemetry` and the HTML report read them. Readers older than this release count the new rows as malformed (`analyze-telemetry --strict` throws `MALFORMED_TELEMETRY` on a file written by this version), so downgrade or merge a mixed-version harvest only after removing `"record_kind":"mission"` lines.
+
 ### Known limits
 
 Every item the v0.1.16 audit blocks left as a known limit or deferred, in one place.
@@ -311,6 +311,16 @@ Every item the v0.1.16 audit blocks left as a known limit or deferred, in one pl
     - a board write between a stop row and an abort (a scout run on a stopped board);
     - a clock stepped back between the last board write and the row.
   - A prior row dated ahead of the board drops that board's tokens.
+- **One-way door proof (P0-3).**
+  - A file past the 12-mutant cap or the time budget rests on its revert mutant, so a verify_cmd that is a test runner but also byte-compares that file (or never calls it yet asserts its bytes changed) vouches for it; the mutant standard holds only for sampled files.
+  - In a JS file whose text contains `</` (JSX, any extension) only whole-line comments are neutral; a trailing comment on a code line makes the file non-neutral (fail closed). A code line that starts with `*` (a wrapped multiplication) in such a file is read as a comment line.
+  - In `refactor` mode, a JS file with no mutable changed line whose revert mutant survives is accepted and labelled `behaviour-preserving refactor (unproven)` in the decisions log.
+  - A task-owned PR-* of type `manual_check` is never run, so a one-way task whose only owned check is one passes plan time and fails honestly with `ONE_WAY_DOOR_UNPROVEN` after one gatefix pass.
+  - The non-JS files of one task are proven together by one revert mutant, so a check that reads one of them vouches for its non-JS siblings.
+- **Integration (INTEG-1, INTEG-2).**
+  - The `spawnSync('rm', [...])` argv read stops at 2,000 characters and allows at most 64 spaces around the comma, so an `rm` argv past that is not seen as destructive.
+  - The Edit/Write guard and the Bash advisory read `.swarm/board.json` and `.swarm/task-packets.json` without the receipt and binding checks of `loadVerifiedPackets`. They only advise or guard scope; they never admit work.
+  - Two static specs are tripwires, not proofs: one forbids `String(error)` in supervisor, shared and hook sources (F1), the other pins `restoreStaging` to `thrownText` (Q12). Both catch the known spellings only.
 - **Pane size (P2-16).** The pane registers 72x22 and the README says so, but the audit saw a 72x44 frame in a tall terminal. This stays open until a live run captures the real geometry.
 
 ## [0.1.15] - 2026-12-10
