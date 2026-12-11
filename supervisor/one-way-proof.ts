@@ -107,9 +107,18 @@ export function countedOneWayWaivers(waivers: readonly OneWayWaiver[]): OneWayWa
   return waivers.filter(waiver => !REPLACED_GATES.has(waiver.gate))
 }
 
+/**
+ * The one real-kill rule, shared by the one-way proof (P0-3 F28) and verify run/mutate (W1-B r4/r5):
+ * of the detected mutants, a timeout or a crash is detected but never a real kill; a real kill is a
+ * check that failed an assertion. A detected-only tally proves nothing without >= 1 real kill.
+ */
+export function realKills(m: { detected: number; timedOut: number; crashed?: number }): number {
+  return m.detected - m.timedOut - (m.crashed ?? 0)
+}
+
 /** >= 1 mutant tested, every one killed or timed out, and >= 1 real kill (applied to the task-wide tally). */
 export function mutantsHold(m: OneWayMutants): boolean {
-  return m.tested >= 1 && m.killed >= 1 && m.killed + m.timedOut === m.tested
+  return m.tested >= 1 && realKills({ detected: m.killed + m.timedOut, timedOut: m.timedOut }) >= 1 && m.killed + m.timedOut === m.tested
 }
 
 /** Does a passing model row prove its pinned files (exhaustive, or bounded with all its own sampled mutants killed)? */

@@ -11,3 +11,13 @@ export const VERIFY_MODEL_FILE = /^verify\/models\/[a-z0-9][a-z0-9._-]{0,63}\.mo
 export function isVerifyOutputPath(path: string): boolean {
   return path === VERIFY_LEDGER_PATH || (VERIFY_MODEL_FILE.test(path) && !path.split('/').some(part => part === '..' || part === '.'))
 }
+
+/** W1-B: the per-tree verify lock and the interrupted-mutant backups `verify run`/`mutate` keep in the repo root. */
+export const VERIFY_LOCK_FILE = '.cswarm-verify.lock'
+export const MUTANT_BACKUP_FILE = '.cswarm-mutant-backup'
+const VERIFY_SCRATCH = /^(?:\.cswarm-verify\.lock|\.cswarm-mutant-backup(?:\.\d+)?)$/
+
+/** Is `path` (repo-relative) the verify lock or a mutant backup? Never code: agent-lint, verify cover and git all skip it. */
+export function isVerifyScratchPath(path: string): boolean {
+  return VERIFY_SCRATCH.test(path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, ''))
+}

@@ -15,6 +15,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { thrownText } from '../shared/safe-json'
+import { isVerifyScratchPath } from '../shared/verify-paths'
 
 export const AGENT_LINT_FILE = 'verify/agent-lint.json'
 export const AGENT_LINT_MAX_RULES = 64
@@ -56,7 +57,7 @@ export type AgentLintInput = {
   ruleErrors?: readonly string[]
 }
 
-/** v0.1.16 audit: the lint's own config and the swarm's run state are never scanned (no self-lint). */
+/** v0.1.16 audit: the lint's own config, the swarm's run state and the verify lock / mutant backups are never scanned (no self-lint). */
 export function isLintExcluded(path: string): boolean {
   const parts: string[] = []
   for (const part of path.replace(/\\/g, '/').split('/')) {
@@ -64,7 +65,7 @@ export function isLintExcluded(path: string): boolean {
     if (part === '..') parts.pop()
     else parts.push(part)
   }
-  return parts.join('/') === AGENT_LINT_FILE || parts.includes('.swarm')
+  return parts.join('/') === AGENT_LINT_FILE || parts.includes('.swarm') || isVerifyScratchPath(parts.join('/'))
 }
 
 /** The most LINT_CONFIG_INVALID findings one run reports (the rest fold into the last one). */

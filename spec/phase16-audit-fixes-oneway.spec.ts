@@ -163,10 +163,18 @@ export const escrowModel = {
       postcondition: (before, cents, after) => after.escrow.held === cents,
     },
     settleEscrow: {
-      inputs: [{ refund: 2500 }, { refund: 99999 }],
-      precondition: (s, i) => s.escrow !== null && !s.escrow.settled && i.refund <= s.escrow.held,
-      step: (s, i) => (s.escrow === null ? { refused: true } : { escrow: api.settleEscrow(s.escrow, i.refund), deposited: s.deposited }),
-      postcondition: (before, i, after) => after.escrow.settled === true && after.escrow.refunded === i.refund,
+      // W1-B real-kill rule: every refund bound is asserted, so each mutant of the bounds check fails an assertion.
+      inputs: [{ refund: 2500 }, { refund: 0 }, { refund: 10000 }, { refund: -1 }, { refund: 10001 }],
+      precondition: (s, i) => s.escrow !== null && !s.escrow.settled,
+      step: (s, i) => {
+        if (s.escrow === null || s.escrow.settled) return { refused: true }
+        try {
+          return { escrow: api.settleEscrow(s.escrow, i.refund), deposited: s.deposited }
+        } catch {
+          return { escrow: s.escrow, deposited: s.deposited, rejected: i.refund }
+        }
+      },
+      postcondition: (before, i, after) => (i.refund >= 0 && i.refund <= before.escrow.held ? after.escrow.settled === true && after.escrow.refunded === i.refund : after.rejected === i.refund && after.escrow.settled === false),
     },
   },
   invariants: {
