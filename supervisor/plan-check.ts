@@ -41,7 +41,7 @@ export type PlanCheckInput = { tasks: PlanCheckTask[]; missionLiterals: string[]
  * "time-limited" and "minimum viable" are not thresholds; "Return up to 10 rows" is (a cap of 10).
  */
 export const THRESHOLD_LOGIC =
-  />=|<=|≥|≤|[<>]\s*-?\d|\bat (?:least|most)\b|\b(?:more|less|fewer|greater|higher|lower|shorter|longer|smaller|larger|bigger) than\b|\bexceed(?:s|ed|ing)?\b|\b(?:limit(?:s|ed)?|minimum|maximum|thresholds?|up to)\b[\s:=(]*(?:(?:of|is|at|to|=)\s+)?[-$]?\d|\d+\s*(?:[a-z%/-]+\s+){0,2}(?:limit|minimum|maximum|threshold)\b/i
+  />=|<=|≥|≤|<\s*-?\d|(?<!\b[A-Z][\w$.]*<[\w\s,.|\[\]'\"?&]*)>\s*-?\d|\bat (?:least|most)\b|\b(?:more|less|fewer|greater|higher|lower|shorter|longer|smaller|larger|bigger) than\b|\bexceed(?:s|ed|ing)?\b|\b(?:limit(?:s|ed)?|minimum|maximum|thresholds?|up to)\b[\s:=(]*(?:(?:of|is|at|to|=)\s+)?[-$]?\d|\d+\s*(?:[a-z%/-]+\s+){0,2}(?:limit|minimum|maximum|threshold)\b/i
 
 const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
 

@@ -29,6 +29,14 @@ const compactJson = (value: unknown): string => safeStringify(value, DETAIL_JSON
  * as `T1: CODE: message`, a list as `a; b`, any other object as compact JSON.
  */
 export function formatErrorDetail(item: unknown): string {
+  try {
+    return formatDetail(item)
+  } catch {
+    return '[unserializable]'
+  }
+}
+
+function formatDetail(item: unknown): string {
   if (typeof item === 'string') return oneLine(item)
   if (isIssue(item)) {
     const task = typeof item.task_id === 'string' && item.task_id !== '' ? item.task_id : undefined
@@ -47,6 +55,14 @@ export function formatErrorDetail(item: unknown): string {
  * leaving out an issue `headline` already carries; a lone object renders as one line.
  */
 export function formatErrorDetails(details: unknown, headline = '', max = DETAIL_BULLETS_IN_MESSAGE): string {
+  try {
+    return formatDetailList(details, headline, max)
+  } catch {
+    return '[unserializable]'
+  }
+}
+
+function formatDetailList(details: unknown, headline: string, max: number): string {
   if (details === undefined || details === null) return ''
   if (!Array.isArray(details)) return isIssue(details) && headline.includes(details.message) ? '' : formatErrorDetail(details)
   const items = details.filter(item => item !== undefined && item !== null)
@@ -93,6 +109,14 @@ export class CswarmError extends Error {
 }
 
 export function errorJson(error: unknown): string {
+  try {
+    return errorJsonOf(error)
+  } catch {
+    return canonicalJson({ ok: false, error: { code: 'INTERNAL_ERROR', message: '[unserializable]' } })
+  }
+}
+
+function errorJsonOf(error: unknown): string {
   if (error instanceof CswarmError) {
     const details = plainCopy(error.details)
     return canonicalJson({ ok: false, error: { code: error.code, message: thrownText(error), ...(details === undefined ? {} : { details }) } })
@@ -170,6 +194,14 @@ export function readJsonFile(path: string, code: string, what: string): unknown 
 
 /** An error's message; validator details an error carries are appended when its message lacks them. */
 export function messageOf(error: unknown): string {
+  try {
+    return messageText(error)
+  } catch {
+    return '[unserializable]'
+  }
+}
+
+function messageText(error: unknown): string {
   if (!(error instanceof Error)) return thrownText(error)
   return withDetails(thrownText(error), (error as { details?: unknown }).details)
 }

@@ -12,6 +12,7 @@
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { thrownText } from '../shared/safe-json'
 
 export const AGENT_LINT_FILE = 'verify/agent-lint.json'
 export const AGENT_LINT_MAX_RULES = 64
@@ -214,7 +215,7 @@ function checkRegex(value: unknown, at: string, errors: string[]): string | unde
   try {
     new RegExp(value)
   } catch (error) {
-    errors.push(`${at}: invalid regex: ${clip(error instanceof Error ? error.message : String(error), 120)}`)
+    errors.push(`${at}: invalid regex: ${clip(thrownText(error), 120)}`)
     return undefined
   }
   const shape = backtrackingShapeOf(value)
@@ -291,7 +292,7 @@ export function loadAgentLintRules(repoRoot: string): { rules: AgentLintRule[]; 
   try {
     parsed = JSON.parse(text)
   } catch (error) {
-    return { rules: [], errors: [`${AGENT_LINT_FILE}: invalid JSON: ${clip(error instanceof Error ? error.message : String(error), 120)}`] }
+    return { rules: [], errors: [`${AGENT_LINT_FILE}: invalid JSON: ${clip(thrownText(error), 120)}`] }
   }
   return parseAgentLintRules(parsed)
 }

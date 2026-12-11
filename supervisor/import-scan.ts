@@ -98,10 +98,12 @@ export function stripComments(text: string, language: ImportLanguage): string {
   return out
 }
 
+// W1-A r3 F25: the scan never crosses a newline outside a brace list (a statement is one line or a `{}` list), and a brace
+// list is capped, so a 600 KB generated file of `export const K = 1` lines scans in linear time.
 // v0.1.16 audit (W1-A F16): a brace list may hold quoted names (`'a-b' as c`); a dynamic import may
 // span lines, use a static template (no `${}`) or carry import attributes.
 const JS_PATTERNS = [
-  /\b(?:import|export)\s(?:[^;'"`{}]|\{[^}]*\})*?\bfrom\s*(['"])([^'"\r\n]+)\1/g,
+  /\b(?:import|export)\s(?:[^;'"`{}\n]|\{[^}]{0,4096}\})*?(?:\n\s*)?\bfrom\s*(['"])([^'"\r\n]+)\1/g,
   /\bimport\s*(['"])([^'"\r\n]+)\1/g,
   /\bimport\s*\(\s*(['"])([^'"\r\n]+)\1\s*[,)]/g,
   /\bimport\s*\(\s*(`)([^`$\r\n]+)\1\s*[,)]/g,

@@ -12,7 +12,8 @@ import { validateSpecCard } from '../shared/schemas'
 import type { BudgetReceipt, OutcomeAnchor, SpecCard, TaskPacket } from '../shared/schemas'
 import { updateBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
-import { planCheck, planCheckTask } from '../supervisor/plan-check'
+import { planCheck, planCheckTask, THRESHOLD_LOGIC } from '../supervisor/plan-check'
+import { runDeterministicCommand } from '../supervisor/deterministic-runner'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { oneWaySignalsOf, preparePlanScaffold, repoImportsOf } from '../supervisor/plan-prep'
 import { planWaves, replanRemainingWaves, repoOneWaySignals } from '../supervisor/plan-waves'
@@ -20,7 +21,7 @@ import type { PlanIssue } from '../supervisor/plan-waves'
 import { ORCHESTRATOR_SYSTEM_PROMPT } from '../supervisor/prompts'
 import { SpawnGate } from '../supervisor/spawn-gate'
 import { renderSpecCardBlock } from '../supervisor/spec-card'
-import { CswarmError, formatErrorDetails, messageOf } from '../supervisor/support'
+import { CswarmError, errorJson, formatErrorDetail, formatErrorDetails, messageOf } from '../supervisor/support'
 import { buildSessionTools } from '../supervisor/transport'
 import { anchorOf, missionOf } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
@@ -1111,5 +1112,233 @@ describe('W1-A r2 · plants P21 / P38', () => {
   it('P38: docs (.md, .mdx, .markdown, any case) are two-way even under migrations/', () => {
     for (const path of ['migrations/README.md', 'migrations/notes.mdx', 'migrations/notes.markdown', 'migrations/GUIDE.MD', 'migrations/Guide.Mdx']) expect(oneWaySignalsOf(path, 'DROP TABLE users;\n'), path).toEqual([])
     expect(oneWaySignalsOf('migrations/004_drop.sql', 'DROP TABLE users;\n')).toEqual(['schema', 'destructive-db'])
+  })
+})
+
+// =============================================================================================
+// W1-A judge findings (round 3): F23..F30 and the five plant survivors.
+
+const READ = (path: string): string => readFileSync(join(import.meta.dirname, '..', path), 'utf8')
+const timed = <T>(run: () => T): { value: T; ms: number } => {
+  const started = performance.now()
+  const value = run()
+  return { value, ms: performance.now() - started }
+}
+
+describe('F23 · SpawnGate refuses a two_way task that edits a money file', () => {
+  it('F23: a task relabelled two_way over a.balanceCents -= fee is refused with DOWNGRADED_ONE_WAY_DOOR', { timeout: 60_000 }, async () => {
+    const repo = harnessRepo()
+    expect(await planReplay(repo, [harnessTask('T1', ['packages/ledger/escrow.js'])], harnessBoard())).toBe('PLANNED')
+    await updateBoard(repo.root, draft => {
+      draft.wave_number = 1
+    })
+    const packetsPath = join(repo.root, '.swarm', 'task-packets.json')
+    const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
+    ;((file.packets.find(packet => packet.task_id === 'T1') as TaskPacket).spec_card as { door_type: string }).door_type = 'two_way'
+    writeFileSync(packetsPath, JSON.stringify(file))
+    let refused: CswarmError | undefined
+    try {
+      ;(await new SpawnGate({ repoRoot: repo.root }).admit({ taskId: 'T1', waveNumber: 1 })).release()
+    } catch (error) {
+      refused = error as CswarmError
+    }
+    expect(refused?.code, refused?.message).toBe('PLAN_CHECK_FAILED')
+    expect(refused?.message).toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
+  })
+})
+
+describe('F24 · door precision: the product\'s own files and plain counters are not doors', () => {
+  it('F24: supervisor/proof-ledger.ts, mission-validate.ts and plan-prep.ts are not doors', () => {
+    for (const path of ['supervisor/proof-ledger.ts', 'supervisor/mission-validate.ts', 'supervisor/plan-prep.ts', 'shared/ui-state.ts']) expect(oneWaySignalsOf(path, READ(path)), path).toEqual([])
+  })
+
+  it('F24: counter arithmetic, lexers and scope helpers are not doors; real money files still are', () => {
+    expect(oneWaySignalsOf('src/accounts/list.ts', 'export const pages = (total, pageSize) => Math.ceil(total / pageSize)\n')).toEqual([])
+    expect(oneWaySignalsOf('src/ledger/tally.ts', 'export function count(tally) { tally.total += 1; return total + pick(tally) }\n')).toEqual([])
+    expect(oneWaySignalsOf('src/lb/round-robin.ts', 'export function next(node) { node.balance += 1; return node }\n')).toEqual([])
+    expect(oneWaySignalsOf('src/ui/gauge.tsx', 'export class Gauge { reset() { this.balance = 0 } }\n')).toEqual([])
+    expect(oneWaySignalsOf('src/lexer.ts', 'export const tok = (type, text) => createToken(type, text)\n')).toEqual([])
+    expect(oneWaySignalsOf('src/walk.ts', 'export const go = node => ensureScope(node)\n')).toEqual([])
+    expect(oneWaySignalsOf('src/rx.ts', 'export const PAY = /\\bstripe\\s*\\.\\s*charges\\b|createHmac\\(|fs\\.rmSync\\(/\nexport const half = (a) => a / 2\n')).toEqual([])
+    expect(oneWaySignalsOf('src/ledger/post.ts', 'export function post(a, fee) {\n  a.balanceCents -= fee\n}\n')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/accounts/debit.ts', 'export function debit(a, n) {\n  a.total -= n\n}\n')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/pay.ts', 'export const go = (card, n) => stripe.charges.create({ card, amount: n })\n')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/pay.ts', 'export const go = (card, n) => chargeCard(card, n)\n')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/auth.ts', 'export const ok = (u, p) => hasPermission(u, p)\n')).toEqual(['auth'])
+  })
+
+  it('F24/P6: `balance ===` is not a mutation, even in a money path', () => {
+    expect(oneWaySignalsOf('src/wallet/check.ts', 'export const empty = a => a.balance === 0\nexport const big = a => a.balance !== 5\n')).toEqual([])
+    expect(oneWaySignalsOf('src/wallet/check.ts', 'export const reset = a => { a.balance = 0 }\n')).toEqual(['money'])
+  })
+
+  it('F24/P14: `area` is not a money word, even in a money-scoped path', () => {
+    expect(oneWaySignalsOf('src/accounts/layout.ts', 'export function grow(box, pad) { box.area += pad }\n')).toEqual([])
+    expect(oneWaySignalsOf('src/checkout/layout.ts', 'export const half = box => box.area * 2\n')).toEqual([])
+  })
+})
+
+describe('F25 · scans are linear on huge generated files', () => {
+  it('F25: a 30k-line `export const Ki = i` file scans in under 1 s (imports and door signals)', () => {
+    const big = Array.from({ length: 30_000 }, (_, i) => `export const K${i} = ${i}`).join('\n') + '\n'
+    const root = dirOf({ 'src/gen.ts': big, 'src/real.ts': "import { a } from './a'\n" })
+    const imports = timed(() => repoImportsOf(root)('src/gen.ts'))
+    expect(imports.value).toEqual([])
+    expect(imports.ms).toBeLessThan(1000)
+    const doors = timed(() => oneWaySignalsOf('src/gen.ts', big))
+    expect(doors.value).toEqual([])
+    expect(doors.ms).toBeLessThan(1000)
+  })
+
+  it('F25: 30k `export type` lines and an 850 KB single SQL-ish string stay under 1 s', () => {
+    const types = Array.from({ length: 30_000 }, (_, i) => `export type T${i} = number`).join('\n') + '\n'
+    expect(timed(() => oneWaySignalsOf('src/types.ts', types)).ms).toBeLessThan(1000)
+    const sql = `export const s = "${'UPDATE t SET a=1 '.repeat(55_000)}"\n`
+    const found = timed(() => oneWaySignalsOf('src/sql.ts', sql))
+    expect(found.ms).toBeLessThan(1000)
+    expect(found.value).toEqual([])
+  })
+
+  it('F25: multi-line named imports still resolve', () => {
+    const root = dirOf({ 'src/a.ts': 'export const a = 1\n', 'src/b.ts': "import {\n  a,\n  b,\n} from './a'\nexport {\n  a,\n}\n  from './a'\n" })
+    expect(repoImportsOf(root)('src/b.ts')).toEqual(['src/a.ts'])
+  })
+})
+
+describe('F26 · a path alone never makes a file schema', () => {
+  it('F26: migration-ish paths need SQL/DDL or migration-API content', () => {
+    expect(oneWaySignalsOf('src/migration/progress-bar.tsx', 'export const Bar = () => <div className="bar" />\n')).toEqual([])
+    expect(oneWaySignalsOf('src/migrations/index.ts', 'export const all = [first, second]\n')).toEqual([])
+    expect(oneWaySignalsOf('db/migrations/README.sql', '-- notes only\n')).toEqual([])
+    expect(oneWaySignalsOf('db/migrations/2024_add_users.ts', "export const up = k => k.schema.createTable('users', t => t.increments())\n")).toEqual(['schema'])
+    expect(oneWaySignalsOf('db/migrate/20240101_add_col.rb', 'class A < ActiveRecord::Migration[7.0]\n  def change\n    add_column :users, :age, :integer\n  end\nend\n')).toEqual(['schema'])
+    expect(oneWaySignalsOf('alembic/versions/abc_add.py', "def upgrade():\n    op.add_column('users', sa.Column('age', sa.Integer()))\n")).toEqual(['schema'])
+    expect(oneWaySignalsOf('db/migrations/001.ts', "export const up = db => db.exec('CREATE TABLE t (id int)')\n")).toEqual(['schema'])
+    expect(oneWaySignalsOf('prisma/schema.prisma', 'model User {\n  id Int @id\n}\n')).toEqual(['schema'])
+  })
+
+  it('F26/P5: a .sql file is schema only with a real DDL/DML statement', () => {
+    expect(oneWaySignalsOf('db/seed/notes.sql', '\\connect app\nBEGIN;\nCOMMIT;\n')).toEqual([])
+    expect(oneWaySignalsOf('reports/monthly.sql', 'SELECT id, total FROM orders;\n')).toEqual([])
+    expect(oneWaySignalsOf('db/001.sql', 'CREATE TABLE t (id int);\n')).toEqual(['schema'])
+  })
+})
+
+describe('F27 · destructive-db wants SQL, not UI text', () => {
+  it('F27: UI text in code is not destructive-db; uppercase SQL strings still are', () => {
+    expect(oneWaySignalsOf('src/ui/cart.ts', "export const label = 'Delete from cart'\nexport const t2 = 'Truncate table of contents'\n")).toEqual([])
+    expect(oneWaySignalsOf('src/db.ts', "export const wipe = db => db.exec('DELETE FROM sessions;')\n")).toEqual(['destructive-db'])
+  })
+
+  it('F27: aliased DELETE and multi-table TRUNCATE in .sql are destructive-db', () => {
+    expect(oneWaySignalsOf('ops/prune.sql', "DELETE FROM audit_log a WHERE a.at < now() - interval '1 year';\n")).toContain('destructive-db')
+    expect(oneWaySignalsOf('ops/wipe.sql', 'TRUNCATE users, orders;\n')).toContain('destructive-db')
+    expect(oneWaySignalsOf('ops/wipe.sql', 'truncate table users;\n')).toContain('destructive-db')
+  })
+})
+
+describe('F28 · test paths at any depth', () => {
+  it('F28: nested e2e, cypress, playwright, __tests__, testing, mocks and the usual test files are tests', () => {
+    const rm = "import { rmSync } from 'node:fs'\nrmSync(dir, { recursive: true })\n"
+    for (const path of ['packages/api/e2e/a.ts', 'apps/web/cypress/support.ts', 'apps/web/playwright/a.ts', 'src/__tests__/a.ts', 'src/testing/helpers.ts', 'src/mocks/db.ts', 'src/a.e2e.ts', 'pkg/conftest.py', 'src/setupTests.ts', 'jest.setup.ts', 'packages/api/spec/a_spec.rb', 'app/tests.py', 'src/main/FooTest.java', 'e2e/root.ts']) expect(oneWaySignalsOf(path, rm), path).toEqual([])
+    expect(oneWaySignalsOf('src/spec/openapi.ts', rm)).toEqual(['destructive-fs'])
+    expect(oneWaySignalsOf('src/contest.ts', rm)).toEqual(['destructive-fs'])
+  })
+})
+
+describe('F29 · auth and destructive recall restored', () => {
+  const auth = (path: string, text: string) => oneWaySignalsOf(path, text)
+  it('F29: auth libraries, JWT helpers, verifyToken, subtle.sign and permission lists signal auth', () => {
+    expect(auth('src/a.ts', "import { sign, verify } from 'jsonwebtoken'\nexport const t = u => sign(u, k)\n")).toEqual(['auth'])
+    expect(auth('src/a.ts', "import { SignJWT } from 'jose'\nexport const t = u => new SignJWT(u)\n")).toEqual(['auth'])
+    expect(auth('src/a.ts', "const bcrypt = require('bcrypt')\nexport const h = p => bcrypt.hashSync(p)\n")).toEqual(['auth'])
+    expect(auth('src/a.ts', "import { hash } from 'argon2'\nexport const h = hash\n")).toEqual(['auth'])
+    expect(auth('src/a.ts', "import passport from 'passport'\nexport default passport\n")).toEqual(['auth'])
+    expect(auth('src/a.ts', "import NextAuth from 'next-auth'\nexport default NextAuth\n")).toEqual(['auth'])
+    expect(auth('src/a.ts', 'export const ok = async (t, k) => (await jwtVerify(t, k)).payload\n')).toEqual(['auth'])
+    expect(auth('src/middleware/auth.ts', 'export const guard = (req, next) => { const u = verifyToken(req.token); return next(u) }\n')).toEqual(['auth'])
+    expect(auth('src/a.ts', "export const s = (k, d) => crypto.subtle.sign('HMAC', k, d)\n")).toEqual(['auth'])
+    expect(auth('src/a.ts', "export const can = u => u.permissions.includes('orders:write')\n")).toEqual(['auth'])
+  })
+
+  it('F29: a type-only import, a plain string and a comment mentioning the libraries are not auth', () => {
+    expect(auth('src/a.ts', "import type { JWTPayload } from 'jose'\nexport type P = JWTPayload\n")).toEqual([])
+    expect(auth('src/a.ts', "// import { sign } from 'jsonwebtoken'\nexport const note = \"use jsonwebtoken\"\n")).toEqual([])
+    expect(auth('src/a.ts', "import { sign } from './jsonwebtoken-shim'\nexport const s = sign\n")).toEqual([])
+  })
+
+  it('F29: named fs imports, fs-extra, spawnSync rm -rf and sequelize sync force are destructive', () => {
+    expect(auth('src/a.ts', "import { rm } from 'node:fs/promises'\nexport const wipe = d => rm(d, { recursive: true })\n")).toEqual(['destructive-fs'])
+    expect(auth('src/a.ts', "import { unlink as del } from 'fs'\nexport const wipe = f => del(f, () => {})\n")).toEqual(['destructive-fs'])
+    expect(auth('src/a.ts', "const { rmdir } = require('fs/promises')\nexport const wipe = f => rmdir(f)\n")).toEqual(['destructive-fs'])
+    expect(auth('src/a.ts', "import { remove, emptyDirSync } from 'fs-extra'\nexport const wipe = d => { emptyDirSync(d); return remove(d) }\n")).toEqual(['destructive-fs'])
+    expect(auth('src/a.ts', "import fse from 'fs-extra'\nexport const wipe = d => fse.remove(d)\n")).toEqual(['destructive-fs'])
+    expect(auth('src/a.ts', "import { spawnSync } from 'node:child_process'\nexport const wipe = d => spawnSync('rm', ['-rf', d])\n")).toEqual(['destructive-fs'])
+    expect(auth('src/a.ts', "import { sequelize } from './db'\nexport const reset = () => sequelize.sync({ force: true })\n")).toEqual(['destructive-db'])
+  })
+
+  it('F29: build-output removals, a local rm, a method rm and a plain sync stay two-way', () => {
+    expect(auth('src/a.ts', "import { rm } from 'node:fs/promises'\nexport const clean = () => rm('dist', { recursive: true })\n")).toEqual([])
+    expect(auth('src/a.ts', "import { spawnSync } from 'node:child_process'\nexport const clean = () => spawnSync('rm', ['-rf', 'dist'])\n")).toEqual([])
+    expect(auth('src/a.ts', 'const rm = (x) => x\nexport const y = rm(1)\nexport const z = db.rm(2)\n')).toEqual([])
+    expect(auth('src/a.ts', 'export const s = () => sequelize.sync()\nexport const t = () => sequelize.sync({ force: false })\n')).toEqual([])
+    expect(auth('src/a.ts', "import { remove } from './list'\nexport const w = i => remove(i)\n")).toEqual([])
+  })
+})
+
+describe('F30 · one safe serializer, a revoked Proxy and a generic then a digit', () => {
+  const revoked = (): object => {
+    const { proxy, revoke } = Proxy.revocable({}, {})
+    revoke()
+    return proxy
+  }
+
+  it('F30: formatErrorDetail(s), CswarmError, messageOf and errorJson never throw on a revoked Proxy', () => {
+    expect(() => formatErrorDetail(revoked())).not.toThrow()
+    expect(() => formatErrorDetails([revoked()])).not.toThrow()
+    expect(() => formatErrorDetails(revoked())).not.toThrow()
+    expect(() => new CswarmError('X', 'refused', revoked())).not.toThrow()
+    expect(() => new CswarmError('X', 'refused', [revoked(), 'ok'])).not.toThrow()
+    expect(() => messageOf(revoked())).not.toThrow()
+    expect(() => errorJson(revoked())).not.toThrow()
+    expect(JSON.parse(errorJson(revoked())).error.code).toBe('INTERNAL_ERROR')
+    expect(errorJson(new CswarmError('X', 'refused', revoked()))).not.toContain('[object Object]')
+  })
+
+  it('F30: THRESHOLD_LOGIC does not fire on `Promise<number> 3`, still fires on real thresholds', () => {
+    expect(THRESHOLD_LOGIC.test('Return a Promise<number> 3 times')).toBe(false)
+    expect(THRESHOLD_LOGIC.test('Map<string, number> 3 entries')).toBe(false)
+    expect(THRESHOLD_LOGIC.test('reject when len > 8')).toBe(true)
+    expect(THRESHOLD_LOGIC.test('accept x<5')).toBe(true)
+    expect(THRESHOLD_LOGIC.test('Promise<number> and then x > 3')).toBe(true)
+  })
+
+  it('F30: a thrown plain object through the deterministic runner prints its fields, never [object Object]', async () => {
+    const repo = tempRepo()
+    const result = await runDeterministicCommand({ cmd: 'node -e 0', cwd: repo.root, logPath: join(repo.root, '.swarm', 'logs', 'x.log'), onZeroTokenStep: () => Promise.reject({ code: 'EPLAIN', hint: 'disk' }) })
+    expect(result.zeroTokenStepError).toBe('{"code":"EPLAIN","hint":"disk"}')
+  })
+
+  it('F30: the remaining String(error) sites are gone', () => {
+    for (const path of ['supervisor/agent-lint.ts', 'supervisor/workflow-audit.ts', 'supervisor/verify-ledger.ts', 'supervisor/worktree-manager.ts', 'shared/ndjson.ts', 'supervisor/cli.ts', 'supervisor/deterministic-runner.ts', 'shared/gh-format.ts']) {
+      expect(READ(path), path).not.toMatch(/instanceof Error \? [\w.]+\.message(?:\.split\([^)]*\)\[0\])? : String\(/)
+    }
+  })
+
+  it('F30: shared/ keeps 0 Node/npm imports', () => {
+    for (const path of ['shared/ndjson.ts', 'shared/gh-format.ts', 'shared/safe-json.ts']) expect(READ(path), path).not.toMatch(/from ['"](?:node:|[a-z@])/)
+  })
+})
+
+describe('W1-A r3 · plant survivor P1: tsconfig extends depth', () => {
+  it('P1: five extends hops resolve a paths alias, six do not', () => {
+    const chain = (hops: number): Record<string, string> => {
+      const files: Record<string, string> = { 'src/a.ts': 'export const a = 1\n', 'src/b.ts': "import { a } from '@/a'\n", 'tsconfig.json': '{ "extends": "./c1.json" }' }
+      for (let k = 1; k < hops; k++) files[`c${k}.json`] = `{ "extends": "./c${k + 1}.json" }`
+      files[`c${hops}.json`] = '{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }'
+      return files
+    }
+    expect(repoImportsOf(dirOf(chain(5)))('src/b.ts')).toEqual(['src/a.ts'])
+    expect(repoImportsOf(dirOf(chain(6)))('src/b.ts')).toEqual([])
   })
 })

@@ -10,6 +10,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'no
 import { constants as osConstants } from 'node:os'
 
 import { CswarmError } from './support'
+import { thrownText } from '../shared/safe-json'
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60_000
 export const DEFAULT_MAX_LOG_BYTES = 32 * 1024 * 1024
@@ -511,7 +512,7 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
     try {
       await options.onZeroTokenStep()
     } catch (error) {
-      result.zeroTokenStepError = error instanceof Error ? error.message : String(error)
+      result.zeroTokenStepError = thrownText(error)
     }
   }
   return result

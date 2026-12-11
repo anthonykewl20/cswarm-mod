@@ -40,6 +40,7 @@ import type { PlanScaffoldMission } from './plan-prep'
 import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { ChangedFile } from './agent-lint'
 import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support'
+import { thrownText } from '../shared/safe-json'
 import { checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
 import { SdkAgentTransport } from './transport'
@@ -83,7 +84,7 @@ function checkPolicy(): Check {
       ? { ok: true, detail: `valid: ${POLICY_PATH}` }
       : { ok: false, detail: verdict.errors.join('; ') }
   } catch (error) {
-    return { ok: false, detail: `unreadable ${POLICY_PATH}: ${error instanceof Error ? error.message : String(error)}` }
+    return { ok: false, detail: `unreadable ${POLICY_PATH}: ${thrownText(error)}` }
   }
 }
 
@@ -102,7 +103,7 @@ function checkSdk(): Check {
     const pkg = JSON.parse(readFileSync(join(dirname(entry), 'package.json'), 'utf8')) as { version?: string }
     return { ok: pkg.version === '0.3.339', detail: `@anthropic-ai/claude-agent-sdk ${pkg.version ?? '?'} (pinned 0.3.339), not loaded` }
   } catch (error) {
-    return { ok: false, detail: `SDK not resolvable: ${error instanceof Error ? error.message : String(error)}` }
+    return { ok: false, detail: `SDK not resolvable: ${thrownText(error)}` }
   }
 }
 

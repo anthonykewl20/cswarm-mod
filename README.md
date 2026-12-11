@@ -268,8 +268,11 @@ Seven upgrades make the plan carry the spec down to the worker, and make the che
     - no import is followed more than 1 hop;
     - workspace packages, a package's own name and non-JS module systems beyond those listed above are not followed;
     - Python/Ruby file removal, ORMs other than knex/Prisma/TypeORM-style `dropTable`/`deleteMany`, and deploy CLIs not on the list do not signal;
-    - an empty new migration is two-way until it has SQL;
-    - run commands in quoted YAML strings are masked.
+    - an empty new migration is two-way until it has SQL, and a file under `migration(s)/` needs SQL or a migration-API call (knex, Sequelize `queryInterface`, Rails, alembic `op.*`) to count as schema;
+    - run commands in quoted YAML strings are masked;
+    - auth is detected for JS/TS only (the `jsonwebtoken`, `jose`, `bcrypt(js)`, `argon2`, `passport` and `next-auth` imports, `SignJWT`/`jwtVerify`, `verifyToken(`, `crypto.subtle.sign`, `.permissions.includes(`); Python and Go auth (`@login_required`, Go jwt/bcrypt), `isAdmin`/403 guards and OAuth token exchanges do not signal;
+    - deploys are read only in `.github/workflows/*.yml`, `.gitlab-ci.yml` and `scripts/deploy*.sh`; a Makefile deploy target, a `package.json` `wrangler deploy`, CircleCI and `deploy-prod.sh` do not signal;
+    - SQL inside a code string counts only when it starts with an UPPERCASE keyword; `'DELETE FROM ' + table`, lowercase SQL strings and Django `.all().delete()` do not signal.
 - **In-loop agent lint** (`supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]`, under 50 ms, no shell). `run_verify` runs it after the verify command, and any finding fails that run with one `LINT_*` line per finding:
   - `LINT_MISSING_SPEC_LITERAL`: `found "X-Fee-Cents"; the spec says "X-Escrow-Fee-Cents" (verbatim)`;
   - `LINT_TAUTOLOGICAL_TEST`: `assert.equal(x, x)`, an `it()` with no assertion, or a typeof-only check;
