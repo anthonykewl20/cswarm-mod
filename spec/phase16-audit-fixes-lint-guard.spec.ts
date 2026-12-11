@@ -1,6 +1,6 @@
 // v0.1.16 audit fixes (lint guard): agent-lint fails closed on a bad verify/agent-lint.json (P1-6),
 // never lints its own config or .swarm/** (P2-14), and mine-lints counts distinct tasks with one
-// unified tautology proposal (P2-13). The Main Chat blocked-scope guard (P1-10) is in tests/mod-shell.test.ts.
+// tautology proposal (P2-13), counted from the production lessons writer (W1-C r2). The Main Chat blocked-scope guard (P1-10) is in tests/mod-shell.test.ts.
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -12,6 +12,7 @@ import { ROUTING_HINT_MAX_TOKENS, formatRoutingHint, initialUiState } from '../s
 import type { SpecCard, TaskPacket, TelemetryOutcome } from '../shared/schemas'
 import { AGENT_LINT_FILE, loadAgentLintRules, runAgentLint } from '../supervisor/agent-lint'
 import type { AgentLintRule, ChangedFile } from '../supervisor/agent-lint'
+import { lessonRecordErrors, readLessons, recordLesson } from '../supervisor/lessons-store'
 import { mineLintProposals } from '../supervisor/mine-lints'
 import { buildSonnetCoderPrompt, loadInjectedFiles } from '../supervisor/prompts'
 import { loadPolicy } from '../supervisor/support'
@@ -212,30 +213,96 @@ describe('P2-13 · mine-lints support counts distinct tasks', () => {
     expect(seenOf(lines, 'no-call-eval')).toBeUndefined()
   })
 
-  it('P2-13b: every tautological-test lesson variant proposes the expect and assert rules; a lesson counts once across attempts', () => {
-    const lessons = [AUDIT_LESSONS[1], { rule: 'Standards (tautology) on .js edits: compute expected values independently of the code under test.', trigger_code: 'STD', occurrences: 1, file_extensions: ['.js', '.ts'] }]
-    const rows = [outcome('T1', 'MODEL_DRIFT'), outcome('T1', 'MODEL_DRIFT', { file_extensions: ['.js', '.ts'] }, 'mine-probe', 1), outcome('T2', 'MODEL_DRIFT', { file_extensions: ['.ts'] })]
-    const { proposals, lines } = mineLintProposals(minedRepo(lessons, rows).root)
-    expect(proposals.map(item => item.id).filter(id => id.includes('tautolog'))).toEqual(['no-tautological-assert', 'no-tautological-expect'])
-    // 2 distinct lesson sightings; the fault tasks and T1's retry add none.
-    expect(seenOf(lines, 'no-tautological-expect')).toBe('2')
-    const re = anyOf(proposals.filter(item => item.id.includes('tautolog')).map(item => item.forbid_regex ?? '(?!)'))
+  it('P2-13b: every tautological-test lesson variant is ONE proposal with one key; two missions are "seen 2x"', () => {
+    const lessons = [taut({ last_mission_id: 'm1' }), { rule: 'Standards (tautology) on .js edits: compute expected values independently of the code under test.', trigger_code: 'STD', occurrences: 1, file_extensions: ['.js', '.ts'], last_mission_id: 'm2' }]
+    const { proposals, lines } = mineLintProposals(minedRepo(lessons, [outcome('T1', 'MODEL_DRIFT'), outcome('T2', 'MODEL_DRIFT')]).root)
+    expect(proposals.map(item => item.id)).toEqual(['no-tautological-assertion'])
+    expect(seenOf(lines, 'no-tautological-assertion')).toBe('2')
+    const re = tautRegexOf(proposals)
     for (const hit of ['expect(total.cents).toBe(total.cents)', 'expect(x).toEqual(x)', 'assert.strictEqual(fee, fee)', 'assert.equal(v,v)']) expect(re.test(hit), hit).toBe(true)
     for (const miss of ['expect(total.cents).toBe(500)', 'assert.equal(fee, 5)']) expect(re.test(miss), miss).toBe(false)
   })
 
-  it('P2-13b: both tautology rules load clean in agent-lint, and a legacy rule already in the config dedupes only its own half', () => {
-    const lessons = [AUDIT_LESSONS[1], { rule: 'Standards (tautology) on .js edits: compute expected values independently.', occurrences: 1, file_extensions: ['.js'] }]
-    const repo = minedRepo(lessons, AUDIT_ROWS)
-    const rules = mineLintProposals(repo.root).proposals
-    expect(rules.map(item => item.id)).toEqual(['no-tautological-assert', 'no-tautological-expect'])
+  it('P2-13b: the one tautology rule loads clean in agent-lint (both lines <= 80 cols), flags both styles, and a config holding its id dedupes it', () => {
+    const repo = minedRepo([taut({ last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' })], [])
+    const { proposals, lines } = mineLintProposals(repo.root)
+    expect(proposals.map(item => item.id)).toEqual(['no-tautological-assertion'])
+    for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(80)
     const adopted = tempDir()
-    writeTree(adopted, { [AGENT_LINT_FILE]: JSON.stringify({ rules }) })
-    expect(loadAgentLintRules(adopted).errors).toEqual([])
-    repo.write(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-tautological-assert', forbid_regex: 'assert', message: 'm' }] }))
+    writeTree(adopted, { [AGENT_LINT_FILE]: JSON.stringify({ rules: proposals }) })
+    const loaded = loadAgentLintRules(adopted)
+    expect(loaded.errors).toEqual([])
+    const find = (after: string) => runAgentLint({ cwd: adopted, specLiterals: [], rules: loaded.rules, changedFiles: [added('src/a.test.js', after)] }).map(item => item.code)
+    expect(find('expect(a).toBe(a)\n')).toContain('LINT_RULE_NO_TAUTOLOGICAL_ASSERTION')
+    expect(find('assert.equal(a, a)\n')).toContain('LINT_RULE_NO_TAUTOLOGICAL_ASSERTION')
+    expect(find('expect(a).toBe(b)\n')).toEqual([])
+    repo.write(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-tautological-assertion', forbid_regex: 'x', message: 'm' }] }))
     const again = mineLintProposals(repo.root)
-    expect(again.proposals.map(item => item.id)).toEqual(['no-tautological-expect'])
+    expect(again.proposals).toEqual([])
     expect(again.lines).toContain('1 already in verify/agent-lint.json')
+  })
+})
+
+// =============================================================================================
+// W1-C r2 F1 · recurrence counted from the production writer (recordLesson), distinct mission/task pairs
+
+const NOW = new Date('2026-12-11T10:00:00.000Z')
+async function record(repo: TempRepo, mission_id: string, task_id: string, template: 'std_tautology' = 'std_tautology') {
+  return recordLesson(repo.root, { category: 'standards_review', trigger_code: 'STD', edit_targets: ['src/a.js'], template, params: {}, mission_id, task_id } as never, { now: NOW })
+}
+
+describe('W1-C r2 F1 · mine-lints counts distinct mission/task pairs written by recordLesson', () => {
+  it('2 and 5 missions give "seen 2x" and "seen 5x" from one real lessons line', async () => {
+    for (const count of [2, 5]) {
+      const repo = tempRepo()
+      for (let n = 1; n <= count; n++) await record(repo, `m${n}`, 'T1')
+      expect(readLessons(repo.root).lessons).toHaveLength(1)
+      const { proposals, lines } = mineLintProposals(repo.root)
+      expect(proposals.map(item => item.id)).toEqual(['no-tautological-assertion'])
+      expect(seenOf(lines, 'no-tautological-assertion')).toBe(String(count))
+    }
+  })
+
+  it('the same mission and task retried 3x counts once (no proposal); a second task of that mission counts', async () => {
+    const repo = tempRepo()
+    for (let n = 0; n < 3; n++) await record(repo, 'm1', 'T1')
+    expect(readLessons(repo.root).lessons[0]?.occurrences).toBe(3)
+    expect((readLessons(repo.root).lessons[0] as unknown as { seen: string[] }).seen).toEqual(['m1/T1'])
+    expect(mineLintProposals(repo.root).proposals).toEqual([])
+    await record(repo, 'm1', 'T2')
+    expect(seenOf(mineLintProposals(repo.root).lines, 'no-tautological-assertion')).toBe('2')
+  })
+
+  it('the seen list is bounded at 20 distinct pairs, keeps the newest, and a line with an invalid seen fails validation', async () => {
+    const repo = tempRepo()
+    for (let n = 1; n <= 25; n++) await record(repo, `m${n}`, 'T1')
+    const lesson = readLessons(repo.root).lessons[0] as unknown as { seen: string[]; occurrences: number }
+    expect(lesson.occurrences).toBe(25)
+    expect(lesson.seen).toHaveLength(20)
+    expect(lesson.seen[19]).toBe('m25/T1')
+    expect(lesson.seen).not.toContain('m1/T1')
+    expect(lessonRecordErrors({ ...lesson, seen: 'm1/T1' } as never).length).toBeGreaterThan(0)
+    expect(lessonRecordErrors({ ...lesson, seen: Array.from({ length: 21 }, (_, i) => `m/${i}`) } as never).length).toBeGreaterThan(0)
+  })
+
+  it('legacy lessons without a seen list count one each, per mission', () => {
+    expect(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1', occurrences: 9 })], []).root).proposals).toEqual([])
+    expect(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' })], []).root).proposals).toHaveLength(1)
+  })
+
+  it('legacy lines of one mission count once even when their rule texts differ; a hand-written seen list is read at most 20 deep', () => {
+    const variants = [taut({ last_mission_id: 'm1' }), taut({ rule: 'Tautology in tests', last_mission_id: 'm1' })]
+    expect(mineLintProposals(minedRepo(variants, []).root).proposals).toEqual([])
+    const seen = Array.from({ length: 30 }, (_, i) => `m${i}/T1`)
+    expect(seenOf(mineLintProposals(minedRepo([taut({ seen })], []).root).lines, 'no-tautological-assertion')).toBe('20')
+  })
+
+  it('mixed expect-style and assert-style lessons give exactly one tautology proposal', () => {
+    const lessons = [taut({ rule: 'Tests were tautological: assert.equal(a, a) proves nothing', last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' }), taut({ rule: 'Standards (tautology) on .js edits: compute expected values independently.', last_mission_id: 'm3' })]
+    const { proposals, lines } = mineLintProposals(minedRepo(lessons, []).root)
+    expect(proposals.filter(item => item.id.includes('tautolog')).map(item => item.id)).toEqual(['no-tautological-assertion'])
+    expect(lines.filter(line => line.includes('tautolog') && line.includes('seen'))).toHaveLength(1)
+    expect(seenOf(lines, 'no-tautological-assertion')).toBe('3')
   })
 })
 
@@ -245,13 +312,14 @@ describe('P2-13 · mine-lints support counts distinct tasks', () => {
 const taut = (lessonExtra: Record<string, unknown> = {}) => ({ rule: 'Tests were tautological: expect(x).toBe(x) proves nothing', occurrences: 1, file_extensions: ['.js'], last_mission_id: 'mine-probe', ...lessonExtra })
 /** Each proposed regex on its own (their capture groups are numbered separately). */
 const anyOf = (sources: readonly string[]) => ({ test: (text: string) => sources.some(source => new RegExp(source).test(text)) })
-const tautRegex = () => anyOf(mineLintProposals(minedRepo([taut(), taut({ rule: 'Tautology in tests', last_mission_id: 'm2' })], []).root).proposals.map(item => item.forbid_regex ?? '(?!)'))
+const tautRegexOf = (proposals: readonly AgentLintRule[]) => anyOf(proposals.flatMap(item => [item.forbid_regex ?? '(?!)', item.forbid_regex_also ?? '(?!)']))
+const tautRegex = () => tautRegexOf(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ rule: 'Tautology in tests', last_mission_id: 'm2' })], []).root).proposals)
 
 describe('W1-C fix · F3/F4 mine-lints counts distinct tasks, never one task alone', () => {
   it('F3: one lesson plus the telemetry row of the same task is one sighting (no proposal)', () => {
     const { proposals, lines } = mineLintProposals(minedRepo([taut()], [outcome('T1', 'MODEL_DRIFT')]).root)
     expect(proposals).toEqual([])
-    expect(seenOf(lines, 'no-tautological-expect')).toBeUndefined()
+    expect(seenOf(lines, 'no-tautological-assertion')).toBeUndefined()
   })
 
   it('F3: lesson occurrences (retries) never add sightings; the same lesson line twice is one sighting per mission', () => {
@@ -262,14 +330,14 @@ describe('W1-C fix · F3/F4 mine-lints counts distinct tasks, never one task alo
   it('F3/M8: two missions with the same task id stay two sightings', () => {
     const rows = [outcome('T1', 'MODEL_DRIFT', {}, 'm1'), outcome('T1', 'MODEL_DRIFT', {}, 'm2')]
     const { proposals, lines } = mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ rule: 'Standards (tautology) on .js edits: compute expected values independently.', last_mission_id: 'm2' })], rows).root)
-    expect(proposals.map(item => item.id)).toEqual(['no-tautological-assert', 'no-tautological-expect'])
-    expect(seenOf(lines, 'no-tautological-expect')).toBe('2')
+    expect(proposals.map(item => item.id)).toEqual(['no-tautological-assertion'])
+    expect(seenOf(lines, 'no-tautological-assertion')).toBe('2')
   })
 
   it('F3/M8: the same lesson text in two missions is two sightings; a lesson merges only with its own mission', () => {
-    expect(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' })], []).root).proposals.map(item => item.id)).toContain('no-tautological-expect')
+    expect(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' })], []).root).proposals.map(item => item.id)).toContain('no-tautological-assertion')
     const rows = [outcome('T1', 'MODEL_DRIFT', {}, 'm1')]
-    expect(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' })], rows).root).proposals.map(item => item.id)).toContain('no-tautological-expect')
+    expect(mineLintProposals(minedRepo([taut({ last_mission_id: 'm1' }), taut({ last_mission_id: 'm2' })], rows).root).proposals.map(item => item.id)).toContain('no-tautological-assertion')
   })
 
   it('F4: unrelated drift tasks on a shared extension add nothing to a pattern rule', () => {
@@ -306,7 +374,7 @@ describe('W1-C fix · F6 mutant killers (M7 M14)', () => {
   })
 })
 
-describe('W1-C fix · F9 the unified tautology regex', () => {
+describe('W1-C fix · F9 the tautology regexes', () => {
   const rule = tautRegex
   it('F9: catches spaced and assert-style tautologies', () => {
     const re = rule()
@@ -314,7 +382,20 @@ describe('W1-C fix · F9 the unified tautology regex', () => {
   })
   it('F9: no false positives on look-alikes', () => {
     const re = rule()
-    for (const miss of ['expect(fn).toHaveBeenCalledWith(fn)', 'expect(list).toContain(list)', 'expect(x).toBeGreaterThanOrEqual(x)', 'setEqual(key, key)', 'isEqual(a, a)', 'expect(a).toEqual(b)', 'assert.equal(a, a.length)', 'expect(a).toBe(a.b)', 'expect(1).toBe(10)', 'deepEqual(obj.a, obj.ab)']) expect(re.test(miss), miss).toBe(false)
+    for (const miss of ['expect(fn).toHaveBeenCalledWith(fn)', 'expect(list).toContain(list)', 'expect(x).toBeGreaterThanOrEqual(x)', 'setEqual(key, key)', 'isEqual(a, a)', 'expect(a).toEqual(b)', 'assert.equal(a, a.length)', 'expect(x).toBe(x + 1)', 'expect(n).toEqual(n * 2)', 'assert.equal(a, a + 1)', 'assert.equal(total, total - fee)', 'expect(a).toBe(a.b)', 'expect(1).toBe(10)', 'deepEqual(obj.a, obj.ab)']) expect(re.test(miss), miss).toBe(false)
+  })
+})
+
+describe('W1-C r2 · the blocked hint never replaces an APPROVED / running / staged hint (plain flag)', () => {
+  it('keeps the pending-approval and running hints and adds nothing', () => {
+    const blocked = { missionId: 'm1', status: 'BLOCKED' }
+    const approved = formatRoutingHint({ ...initialUiState(), pendingApproval: { missionId: 'p1', missionHash: 'h'.repeat(64), status: 'APPROVED' } } as never, 'auto', blocked)
+    expect(approved).toContain('dispatch_swarm')
+    expect(approved).not.toContain('never edit its files')
+    const staged = formatRoutingHint({ ...initialUiState(), pendingApproval: { missionId: 'p1', missionHash: 'h'.repeat(64), status: 'PENDING_APPROVAL' } } as never, 'auto', blocked)
+    expect(staged).toContain('staged for /approve')
+    expect(staged).not.toContain('never edit its files')
+    expect(formatRoutingHint(initialUiState(), 'auto', blocked)).toContain('never edit its files')
   })
 })
 

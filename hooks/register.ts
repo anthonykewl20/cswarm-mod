@@ -94,17 +94,17 @@ export const GH_LOCKDOWN_MESSAGE = 'Strict mode: use gh_read for GitHub queries,
 export const WORKER_TOOL_MESSAGE = 'Swarm worker tools run only inside the swarm.'
 /** v0.1.16: Main Chat may not work inside `.swarm/` or commit onto `swarm/` after a failed run. */
 export const SWARM_DIR_MESSAGE = 'Failed swarm: inspect from repo root (git diff swarm/<id>) or run /swarm-reset.'
-/** v0.1.16 audit: Main Chat may not hand-edit (Edit/Write or a Bash write) a FAILED / BLOCKED mission's files (auto and strict). */
+/** v0.1.16 audit: Main Chat may not hand-edit (Edit/Write/NotebookEdit) a FAILED / BLOCKED mission's files (auto and strict); Bash is advised only. */
 export const BLOCKED_SCOPE_MESSAGE = 'Blocked mission file: run /swarm-reset, then re-dispatch; or /swarm-mode off to edit.'
 
-/** `path` resolved lexically to absolute segments: `\` is `/`, `//` and `.` vanish, `..` pops (clamped at the root). */
+/** `path` resolved lexically to lowercase absolute segments (case-insensitive file systems): `\` is `/`, `//` and `.` vanish, `..` pops (clamped at the root). */
 function absoluteParts(cwd: string, path: string): string[] {
   const flat = path.replace(/\\/g, '/')
   const parts: string[] = []
   for (const part of (flat.startsWith('/') ? flat : `${cwd.replace(/\\/g, '/')}/${flat}`).split('/')) {
     if (part === '' || part === '.') continue
     if (part === '..') parts.pop()
-    else parts.push(part)
+    else parts.push(part.toLowerCase())
   }
   return parts
 }
@@ -129,43 +129,29 @@ export function inMissionScope(file: string, scope: readonly string[]): boolean 
   })
 }
 
-/** Commands whose every path argument is written, removed or created. */
-const WRITE_ANY = new Set(['rm', 'rmdir', 'mv', 'tee', 'truncate', 'shred', 'unlink', 'patch', 'touch', 'dd'])
-/** Commands that write only their last argument. */
-const WRITE_LAST = new Set(['cp', 'install', 'ln', 'rsync'])
-const GIT_WRITE = new Set(['checkout', 'restore', 'apply', 'reset', 'rm', 'mv', 'clean', 'switch', 'cherry-pick', 'am', 'merge', 'rebase', 'revert'])
-const WRAPPERS = new Set(['sudo', 'env', 'command', 'time', 'nice', 'nohup', 'exec'])
+/** True when the repo path `file` is `entry` or lies under it, or is a parent directory of it (not the root itself). */
+function touches(file: string, entry: string): boolean {
+  return file !== '' && (file === entry || file.startsWith(`${entry}/`) || entry.startsWith(`${file}/`))
+}
+
+/** Longest advisory a Bash call to a blocked mission's files carries. */
+export const BASH_ADVICE_MAX = 300
 
 /**
- * v0.1.16 audit: the path words a shell command writes, lexically (redirect targets, `sed -i` /
- * `perl -i` files, rm/mv/tee/touch args, the last arg of cp, git checkout|restore|apply paths).
- * Read-only commands yield none. Conservative and incomplete by design: no quoting, `cd`, glob,
- * variable or interpreter (`python -c`) analysis.
+ * v0.1.16 audit: Bash is advised, not blocked (a lexical deny-list cannot be honest). When the
+ * command text names a scope path, a parent directory of one, or the mission's `swarm/<id>`
+ * branch, the one-line reminder to add; otherwise undefined. Pure string work, never a deny.
  */
-export function bashWriteTargets(command: string): string[] {
-  const out: string[] = []
-  const unquote = (word: string) => word.replace(/^["']+|["']+$/g, '').replace(/^[a-z]+=/, '')
-  const flat = command.replace(/&>>?/g, '>').replace(/\d*>&\d*-?/g, ' ')
-  for (const segment of flat.split(/\|\||&&|[;&|\n]/)) {
-    const redirects = segment.matchAll(/\d*>>?\s*("[^"]*"|'[^']*'|[^\s<>]+)/g)
-    for (const match of redirects) out.push(unquote(match[1] as string))
-    const words = segment.replace(/\d*>>?\s*("[^"]*"|'[^']*'|[^\s<>]+)/g, ' ').split(/\s+/).filter(word => word !== '' && !word.startsWith('<'))
-    let at = 0
-    while (at < words.length && (/^[A-Za-z_]\w*=/.test(words[at] as string) || WRAPPERS.has(words[at] as string))) at++
-    const cmd = (words[at] ?? '').replace(/^.*\//, '')
-    const args = words.slice(at + 1).map(unquote)
-    const paths = args.filter(arg => !arg.startsWith('-'))
-    if (WRITE_ANY.has(cmd)) out.push(...paths)
-    else if (WRITE_LAST.has(cmd)) out.push(...paths.slice(-1))
-    else if ((cmd === 'sed' || cmd === 'perl' || cmd === 'ruby') && args.some(arg => /^-[A-Za-z]*i[^\s]*$/.test(arg) || arg === '--in-place')) out.push(...paths)
-    else if (cmd === 'git') {
-      let sub = 0
-      while (sub < args.length && args[sub]?.startsWith('-')) sub += args[sub] === '-C' || args[sub] === '-c' ? 2 : 1
-      const verb = args[sub]
-      if (verb !== undefined && (GIT_WRITE.has(verb) || (verb === 'stash' && /^(pop|apply)$/.test(args[sub + 1] ?? '')))) out.push(...args.slice(sub + 1).filter(arg => !arg.startsWith('-')))
-    }
-  }
-  return out
+export function bashAdvice(command: string, blocked: BlockedMission): string | undefined {
+  const scope = blocked.scope.map(entry => repoPathOf('/r', entry)).filter((entry): entry is string => entry !== null)
+  const named = blocked.missionId !== '' && command.includes(`swarm/${blocked.missionId}`)
+  const mentions = named || command.split(/[\s"'`;|&<>=,()]+/).some(word => {
+    const file = word === '' ? null : repoPathOf(blocked.cwd, word)
+    return file !== null && scope.some(entry => entry !== '' && touches(file, entry))
+  })
+  if (!mentions) return undefined
+  const label = blocked.missionId === '' ? 'The mission' : `Mission ${blocked.missionId}`
+  return `cswarm: ${label} is ${blocked.status}; its files take a verified re-dispatch, never hand edits. Run /swarm-reset (or the user: /swarm-mode off) first.`.slice(0, BASH_ADVICE_MAX)
 }
 
 /**
@@ -284,16 +270,10 @@ async function blockedMissionOf($: Dollar): Promise<BlockedMission | null> {
   return { cwd, missionId: String(board.mission?.mission_id ?? ''), status: board.status, scope }
 }
 
-/**
- * True when a host edit tool (either path field) or a Bash write form (v0.1.16 audit, lexical)
- * targets a file of the unarchived FAILED / BLOCKED mission.
- */
+/** True when a host edit tool (either path field) targets a file of the unarchived FAILED / BLOCKED mission. */
 async function editsBlockedScope($: Dollar, tool: string, input: Record<string, unknown>): Promise<boolean> {
-  const targets = HOST_EDIT_TOOLS.has(tool)
-    ? [input.file_path, input.notebook_path].filter((item): item is string => typeof item === 'string' && item !== '')
-    : tool === 'Bash' && typeof input.command === 'string'
-      ? bashWriteTargets(input.command)
-      : []
+  if (!HOST_EDIT_TOOLS.has(tool)) return false
+  const targets = [input.file_path, input.notebook_path].filter((item): item is string => typeof item === 'string' && item !== '')
   if (targets.length === 0) return false
   const blocked = await blockedMissionOf($)
   if (blocked === null) return false
@@ -953,11 +933,18 @@ export const register: Register = on => {
     if (tool.startsWith(WORKER_TOOL_PREFIX)) return { deny: WORKER_TOOL_MESSAGE }
     // v0.1.16 audit: a FAILED / BLOCKED mission's files take a verified re-dispatch, never a hand edit.
     const blockedEdit = mode !== 'off' && (await editsBlockedScope($, tool, input))
+    // Bash is advised, not blocked: a command naming the blocked scope runs with a reminder (v0.1.16 audit).
+    const runWithAdvice = async () => {
+      const ran = await next(e)
+      const blocked = tool === 'Bash' && mode !== 'off' && typeof input.command === 'string' && ran.deny === undefined ? await blockedMissionOf($) : null
+      const advice = blocked === null ? undefined : bashAdvice(String(input.command), blocked)
+      return advice === undefined || ran.deny !== undefined ? ran : { ...ran, context: [...(ran.context ?? []), advice] }
+    }
     if (e.agentId !== undefined) {
       if (blockedEdit) return { deny: BLOCKED_SCOPE_MESSAGE }
       if (mode === 'strict') return { deny: LOCKDOWN_MESSAGE }
       if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
-      return next(e)
+      return runWithAdvice()
     }
     if (tool.startsWith(TOOL_PREFIX)) return next(e)
     // A third-party MCP server the person installed (ai-memory, playwright, linear, sentry, ...).
@@ -975,7 +962,7 @@ export const register: Register = on => {
     if (mode === 'strict' && !MAIN_CHAT_TOOLS.has(tool)) return { deny: lockdownReason(tool, input) }
     if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
     if (tool === 'Bash' && isSwarmBypassCommand(String(input.command ?? '')) && (await hasStoppedBoard($))) return { deny: SWARM_DIR_MESSAGE }
-    return next(e)
+    return runWithAdvice()
   }).catch(($, e, next) => {
     if (next.called) return next(e)
     // Our own tools answer strings, even here; any other tool is refused.

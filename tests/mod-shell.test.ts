@@ -1691,60 +1691,60 @@ describe('v0.1.16 audit fix W1-C: blocked-scope guard hardening (F1 F2 F7 F8)', 
     expect((await call($, { tool: 'Edit', file_path: `${CWD}/README.md`, agentId: 'a1' })).result).toBe('reached the engine')
   })
 
-  test('F2: Bash write forms on a blocked-scope path are denied (main chat and subagent, auto and strict)', async ($, on) => {
+  const ADVICE = (r: Record<string, unknown>) => ((r.context as string[] | undefined) ?? []).join(' ')
+
+  test('F2: Bash is never denied; a command that mentions blocked scope or its swarm branch gets an advisory (main chat and subagent)', async ($, on) => {
     stopped(on)
     harness(on)
     reached(on)
     await start($)
-    const writes = [
+    const mentions = [
+      'git checkout swarm/csv-export -- .',
+      'git merge swarm/csv-export',
+      'rm -rf src',
+      'rm -rf ./src/../lib',
       "sed -i 's/a/b/' src/report.ts",
-      "sed -i.bak 's/a/b/' ./src/../src/report.ts",
-      "perl -pi -e 's/a/b/' lib/x.ts",
       "cat > src/report.ts <<'X'\nhi\nX",
-      'echo hi >> /repo/src/report.ts',
-      'printf x | tee src/report.ts',
-      'tee -a lib/x.ts < /tmp/in',
-      'git checkout swarm/csv-export -- src/report.ts',
-      'git restore --source=swarm/csv-export lib/a.ts',
-      'cp /tmp/x src/report.ts',
-      'mv /tmp/x lib/a.ts',
-      'mv src/report.ts /tmp/x',
-      'rm -f src/report.ts',
-      'truncate -s 0 src/report.ts',
-      'cd /repo && git apply fix.patch lib/a.ts',
-      'ls; rm -rf lib',
+      'echo hi >| /repo/lib/a.ts',
+      'cp /tmp/x lib/a.ts',
+      'cat src/report.ts',
     ]
-    for (const command of writes) {
-      expect((await call($, { tool: 'Bash', command })).deny, command).toBe(DENY)
-      expect((await call($, { tool: 'Bash', command, agentId: 'a1' })).deny, `subagent ${command}`).toBe(DENY)
+    for (const command of mentions) {
+      for (const agentId of [undefined, 'a1']) {
+        const out = await call($, { tool: 'Bash', command, ...(agentId === undefined ? {} : { agentId }) })
+        expect(out.deny, command).toBeUndefined()
+        expect(out.result, command).toBe('reached the engine')
+        expect(ADVICE(out), command).toContain('/swarm-reset')
+        expect(ADVICE(out).length, command).toBeLessThanOrEqual(300)
+      }
     }
-    await slash($, 'swarm-mode', 'strict')
-    expect((await call($, { tool: 'Bash', command: "sed -i 's/a/b/' src/report.ts" })).deny).toBeDefined()
   })
 
-  test('F2: read-only commands, writes elsewhere and mode off pass', async ($, on) => {
+  test('F2: unrelated Bash commands and mode off carry no advisory', async ($, on) => {
     stopped(on)
     harness(on)
     reached(on)
     await start($)
-    const reads = [
-      'cat src/report.ts',
-      'grep -n foo src/report.ts lib/a.ts',
-      'git diff swarm/csv-export -- src/report.ts',
-      'git log -p -- lib/a.ts',
-      'git show swarm/csv-export:src/report.ts',
-      'cat src/report.ts > /tmp/copy.ts',
-      'cp src/report.ts /tmp/backup.ts',
-      'sed -n 1,5p src/report.ts',
-      "sed -i 's/a/b/' README.md",
-      'echo hi > notes.txt',
-      'rm -f /tmp/x',
-      'wc -l lib/a.ts 2>&1',
-      'git status --short',
-    ]
-    for (const command of reads) expect((await call($, { tool: 'Bash', command })).result, command).toBe('reached the engine')
+    for (const command of ['ls -la', 'git status --short', 'npm test', 'echo hi > notes.txt', 'git checkout main', 'cat src/report.tsx', 'rm -rf library', 'sed -i s/a/b/ README.md']) {
+      const out = await call($, { tool: 'Bash', command })
+      expect(out.result, command).toBe('reached the engine')
+      expect(out.context, command).toBeUndefined()
+    }
     await slash($, 'swarm-mode', 'off')
-    expect((await call($, { tool: 'Bash', command: "sed -i 's/a/b/' src/report.ts" })).result).toBe('reached the engine')
+    const off = await call($, { tool: 'Bash', command: 'rm -rf src' })
+    expect(off.result).toBe('reached the engine')
+    expect(off.context).toBeUndefined()
+  })
+
+  test('F5: case variants of an in-scope path are denied on Edit', async ($, on) => {
+    stopped(on)
+    harness(on)
+    reached(on)
+    await start($)
+    for (const path of ['/repo/SRC/report.ts', '/repo/src/Report.ts', '/REPO/src/report.ts', 'LIB/x.ts', './Lib/A/b.ts']) {
+      expect((await call($, { tool: 'Edit', file_path: path })).deny, path).toBe(DENY)
+    }
+    expect((await call($, { tool: 'Edit', file_path: '/repo/README.md' })).result).toBe('reached the engine')
   })
 
   test('F7: NotebookEdit checks both file_path and notebook_path', async ($, on) => {

@@ -32,6 +32,8 @@ export type AgentLintRule = {
   id: string
   message: string
   forbid_regex?: string
+  /** v0.1.16: a second pattern of the same rule; either one fires it. */
+  forbid_regex_also?: string
   require_regex_when?: { when: string; require: string }
   max_file_lines?: number
   /** Glob-ish path prefixes (`src/`, `src/**`, `*.ts`); absent means every changed file. */
@@ -254,7 +256,7 @@ function checkRegex(value: unknown, at: string, errors: string[]): string | unde
   return value
 }
 
-const RULE_KEYS = new Set(['id', 'message', 'forbid_regex', 'require_regex_when', 'max_file_lines', 'paths'])
+const RULE_KEYS = new Set(['id', 'message', 'forbid_regex', 'forbid_regex_also', 'require_regex_when', 'max_file_lines', 'paths'])
 
 /** Validates the parsed `verify/agent-lint.json` body: valid rules kept, every problem an error string (never thrown). */
 export function parseAgentLintRules(value: unknown): { rules: AgentLintRule[]; errors: string[] } {
@@ -279,6 +281,11 @@ export function parseAgentLintRules(value: unknown): { rules: AgentLintRule[]; e
     if (raw.forbid_regex !== undefined) {
       const regex = checkRegex(raw.forbid_regex, `${at}.forbid_regex`, errors)
       if (regex !== undefined) rule.forbid_regex = regex
+    }
+    if (raw.forbid_regex_also !== undefined) {
+      const regex = checkRegex(raw.forbid_regex_also, `${at}.forbid_regex_also`, errors)
+      if (regex !== undefined) rule.forbid_regex_also = regex
+      if (raw.forbid_regex === undefined) errors.push(`${at}.forbid_regex_also: needs forbid_regex`)
     }
     if (raw.require_regex_when !== undefined) {
       const pair = raw.require_regex_when
@@ -369,9 +376,9 @@ function applyRule(rule: AgentLintRule, file: ChangedFile, text: string, added: 
   // One line at a time, each cut to RULE_LINE_MAX_CHARS: even an accepted regex only sees short input.
   const lines = rule.forbid_regex === undefined && rule.require_regex_when === undefined ? [] : text.split('\n').map(line => line.slice(0, RULE_LINE_MAX_CHARS))
   if (rule.forbid_regex !== undefined) {
-    const regex = new RegExp(rule.forbid_regex)
+    const regexes = [rule.forbid_regex, ...(rule.forbid_regex_also === undefined ? [] : [rule.forbid_regex_also])].map(source => new RegExp(source))
     for (const line of [...added].sort((a, b) => a - b)) {
-      if (regex.test(lines[line - 1] ?? '')) {
+      if (regexes.some(regex => regex.test(lines[line - 1] ?? ''))) {
         out.push({ code, file: file.path, line, message: clip(rule.message) })
         break
       }

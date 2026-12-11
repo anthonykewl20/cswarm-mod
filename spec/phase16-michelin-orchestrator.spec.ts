@@ -1750,11 +1750,12 @@ describe('6 · FPY and mine-lints', () => {
       expect(mineLintProposals(minedRepo([LESSON_TAUTOLOGY], [drift]).root).proposals).toEqual([])
       const second = { ...LESSON_TAUTOLOGY, rule: 'Tests were tautological: expect(x).toBe(x) proves nothing', last_mission_id: 'other-mission' }
       const backed = mineLintProposals(minedRepo([LESSON_TAUTOLOGY, second]).root)
-      const expectRule = backed.proposals.find(item => item.id === 'no-tautological-expect')
-      expect(new RegExp(expectRule?.forbid_regex ?? '(?!)').test('expect(total.cents).toBe(total.cents)')).toBe(true)
-      expect(new RegExp(expectRule?.forbid_regex ?? '$^').test('expect(total.cents).toBe(500)')).toBe(false)
-      const assertRule = backed.proposals.find(item => item.id === 'no-tautological-assert')
-      expect(new RegExp(assertRule?.forbid_regex ?? '(?!)').test('assert.strictEqual(fee, fee)')).toBe(true)
+      // One tautology rule, one id, both patterns (W1-C r2).
+      const rule = backed.proposals.find(item => item.id === 'no-tautological-assertion')
+      expect(backed.proposals.filter(item => item.id.includes('tautolog'))).toHaveLength(1)
+      expect(new RegExp(rule?.forbid_regex ?? '(?!)').test('expect(total.cents).toBe(total.cents)')).toBe(true)
+      expect(new RegExp(rule?.forbid_regex ?? '$^').test('expect(total.cents).toBe(500)')).toBe(false)
+      expect(new RegExp(rule?.forbid_regex_also ?? '(?!)').test('assert.strictEqual(fee, fee)')).toBe(true)
     })
 
     it('drops a proposal verify/agent-lint.json already has', () => {

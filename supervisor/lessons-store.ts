@@ -44,7 +44,12 @@ export type LessonRecord = {
   first_seen_at: string
   last_seen_at: string
   last_mission_id: string
+  /** v0.1.16: the newest <= 20 distinct `mission_id/task_id` pairs that hit this lesson (a retry adds none); legacy lines have none. */
+  seen?: string[]
 }
+
+/** The most `seen` pairs a lesson keeps. */
+export const LESSON_SEEN_MAX = 20
 
 export function lessonsPath(repoRoot: string): string {
   return join(repoRoot, '.swarm', LESSONS_FILE)
@@ -53,7 +58,7 @@ export function lessonsPath(repoRoot: string): string {
 // ---------------------------------------------------------------------------------------------
 // Validation
 
-const LESSON_FIELDS = ['lesson_id', 'signature', 'category', 'trigger_code', 'file_extensions', 'rule', 'occurrences', 'first_seen_at', 'last_seen_at', 'last_mission_id'] as const
+const LESSON_FIELDS = ['lesson_id', 'signature', 'category', 'trigger_code', 'file_extensions', 'rule', 'occurrences', 'first_seen_at', 'last_seen_at', 'last_mission_id', 'seen'] as const
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/
 
 /** Every reason `value` is not a LessonRecord ([] when it is). */
@@ -83,6 +88,8 @@ export function lessonRecordErrors(value: unknown): string[] {
   // v0.1.13: a rule must be one of the closed template sentences for its category and trigger.
   else if (rule !== undefined && trigger !== undefined && !isTemplateRule(String(record.category), trigger, rule)) errors.push('rule: not a closed lesson template')
   text('last_mission_id', 64)
+  const seen = record.seen
+  if (seen !== undefined && (!Array.isArray(seen) || seen.length > LESSON_SEEN_MAX || seen.some(pair => typeof pair !== 'string' || pair.length > 130 || !/^[A-Za-z0-9._\/-]+$/.test(pair)))) errors.push(`seen: at most ${LESSON_SEEN_MAX} mission/task pairs`)
   const exts = record.file_extensions
   if (!Array.isArray(exts) || exts.length > LESSON_MAX_EXTENSIONS || exts.some(ext => typeof ext !== 'string' || !/^\.[a-z0-9]{1,16}$/.test(ext))) {
     errors.push(`file_extensions: at most ${LESSON_MAX_EXTENSIONS} lowercase extensions`)
@@ -270,6 +277,8 @@ export type LessonInput = {
   template: LessonTemplateKey
   params: Readonly<Record<string, string>>
   mission_id: string
+  /** v0.1.16: the task the lesson came from; with mission_id it is one distinct sighting. */
+  task_id?: string
 }
 
 /** The `{ext}` slot: the edit targets' extensions joined by `/`, or `mixed` when they do not fit. */
@@ -377,16 +386,19 @@ export function mergeLesson(
   lesson: Pick<LessonRecord, 'lesson_id' | 'signature' | 'category' | 'trigger_code' | 'file_extensions' | 'rule'>,
   at: string,
   missionId: string,
+  taskId = '',
 ): LessonRecord[] {
   const out = lessons.map(item => ({ ...item, file_extensions: [...item.file_extensions] }))
+  const pair = `${missionId}/${taskId}`
   const known = out.find(item => item.signature === lesson.signature)
   if (known !== undefined) {
     known.occurrences += 1
     if (at > known.last_seen_at) known.last_seen_at = at
     known.last_mission_id = missionId
+    if (pair.length <= 130 && !(known.seen ?? []).includes(pair)) known.seen = [...(known.seen ?? []), pair].slice(-LESSON_SEEN_MAX)
     return out
   }
-  out.push({ ...lesson, file_extensions: [...lesson.file_extensions], occurrences: 1, first_seen_at: at, last_seen_at: at, last_mission_id: missionId })
+  out.push({ ...lesson, file_extensions: [...lesson.file_extensions], occurrences: 1, first_seen_at: at, last_seen_at: at, last_mission_id: missionId, ...(pair.length <= 130 ? { seen: [pair] } : {}) })
   return out
 }
 
@@ -405,7 +417,7 @@ export async function recordLesson(repoRoot: string, input: LessonInput, options
     ensureSwarmRoot(repoRoot)
     const path = lessonsPath(repoRoot)
     return await withAppendLock(`${path}.lock`, () => {
-      const merged = mergeLesson(readLessons(repoRoot).lessons, lesson, at, missionId)
+      const merged = mergeLesson(readLessons(repoRoot).lessons, lesson, at, missionId, /^[A-Za-z0-9._-]{1,64}$/.test(input.task_id ?? '') ? input.task_id : undefined)
       writeFileAtomic(path, renderLessonsFile(merged), 0o600)
       if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600)
       return merged.find(item => item.signature === lesson.signature)

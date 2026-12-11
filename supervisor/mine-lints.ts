@@ -18,6 +18,8 @@ import { outcomesPath, readTelemetryOutcomes, summarizeFpy } from './telemetry'
 export type LintRuleProposal = {
   id: string
   forbid_regex?: string
+  /** A second pattern of the same rule (either one fires it); keeps each snippet line <= 80 columns. */
+  forbid_regex_also?: string
   require_regex_when?: { when: string; require: string }
   max_file_lines?: number
   paths?: string[]
@@ -57,7 +59,8 @@ function compiles(source: string): boolean {
   }
 }
 
-type Lesson = { rule: string; trigger: string; occurrences: number; extensions: string[]; missionId: string }
+/** `seen`: the distinct `mission/task` pairs the writer recorded; a legacy line has none and counts as its last mission alone. */
+type Lesson = { rule: string; trigger: string; extensions: string[]; pairs: string[] }
 
 /** Every JSON line of `.swarm/lessons.jsonl` with a string `rule` (or `text`); the rest is counted as skipped. */
 function readLessonTexts(repoRoot: string): { lessons: Lesson[]; skipped: number } {
@@ -84,10 +87,10 @@ function readLessonTexts(repoRoot: string): { lessons: Lesson[]; skipped: number
       skipped++
       continue
     }
-    const occurrences = Number.isSafeInteger(record.occurrences) && (record.occurrences as number) >= 1 ? (record.occurrences as number) : 1
     const extensions = Array.isArray(record.file_extensions) ? record.file_extensions.filter((ext): ext is string => typeof ext === 'string') : []
     const missionId = typeof record.last_mission_id === 'string' ? record.last_mission_id : ''
-    lessons.push({ rule: oneLine(rule).slice(0, 400), trigger: typeof record.trigger_code === 'string' ? record.trigger_code : '', occurrences, extensions, missionId })
+    const seen = Array.isArray(record.seen) ? record.seen.filter((pair): pair is string => typeof pair === 'string').slice(-20) : []
+    lessons.push({ rule: oneLine(rule).slice(0, 400), trigger: typeof record.trigger_code === 'string' ? record.trigger_code : '', extensions, pairs: seen.length > 0 ? seen : [`${missionId}/`] })
   }
   return { lessons, skipped }
 }
@@ -109,24 +112,19 @@ const CALL_PATH = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*/
 const STUB_MARKERS: Readonly<Record<string, string>> = { TODO: '\\bTODO\\b', FIXME: '\\bFIXME\\b', XXX: '\\bXXX\\b', 'not-implemented': '[Nn]ot[- ][Ii]mplemented' }
 
 /**
- * A candidate rule. `hits` holds one key per distinct sighting, `mission\0task\0rule` (v0.1.16
- * audit): a lesson line is one sighting however many occurrences (retries) it records, and it
- * merges with the fault task of its own mission that shares one of its extensions.
+ * A candidate rule. `hits` holds one key per distinct `mission/task` pair (v0.1.16 audit), so a
+ * retry of one task, or two lessons for one task, count once.
  */
-type Candidate = { rule: LintRuleProposal; min: number; hits: Set<string>; check?: { matches: string; misses: string } }
+type Candidate = { rule: LintRuleProposal; min: number; hits: Set<string>; check?: { matches: string; misses: string; also?: { matches: string; misses: string } } }
 
 /**
- * v0.1.16 audit: the tautology rules (identical operands in an expect or assert). Two rules, because
- * one regex for both cannot fit the 80-column snippet; a config holding either one dedupes it alone.
+ * v0.1.16 audit: ONE tautology rule (identical operands in an expect or an assert): one id, one
+ * "seen Nx". Two patterns, each on its own <= 80-column snippet line (`forbid_regex_also`).
  */
-const TAUTOLOGY_EXPECT: LintRuleProposal = {
-  id: 'no-tautological-expect',
-  forbid_regex: 'expect[(] *(.+?) *[)].to(Be|(Strict)?Equal)[(] *\\1[ )]',
-  message: 'Tautology: compute the expected value independently.',
-}
-const TAUTOLOGY_ASSERT: LintRuleProposal = {
-  id: 'no-tautological-assert',
-  forbid_regex: '(assert[.]\\w*qual|Equals)[(] *(.+?) *, *\\2[ ,)]',
+const TAUTOLOGY_RULE: LintRuleProposal = {
+  id: 'no-tautological-assertion',
+  forbid_regex: 'expect[(] *(.+?) *[)].to(Be|(S\\w+)?Equal)[(] *\\1 *[)]',
+  forbid_regex_also: '(assert[.]\\w*qual|Equals)[(] *(.+?) *, *\\2 *[,)]',
   message: 'Tautology: compute the expected value independently.',
 }
 
@@ -152,10 +150,7 @@ function candidatesOf(lesson: Lesson): Candidate[] {
     break
   }
   if (/tautolog/i.test(lesson.rule)) {
-    out.push(
-      { rule: TAUTOLOGY_EXPECT, min: PATTERN_MIN_SUPPORT, hits: new Set(), check: { matches: 'expect(x).toBe(x)', misses: 'expect(x).toBe(1)' } },
-      { rule: TAUTOLOGY_ASSERT, min: PATTERN_MIN_SUPPORT, hits: new Set(), check: { matches: 'assert.equal(x, x)', misses: 'assert.equal(x, 1)' } },
-    )
+    out.push({ rule: TAUTOLOGY_RULE, min: PATTERN_MIN_SUPPORT, hits: new Set(), check: { matches: 'expect(x).toBe(x)', misses: 'expect(x).toBe(x + 1)', also: { matches: 'assert.equal(x, x)', misses: 'assert.equal(x, x + 1)' } } })
   }
   for (const match of lesson.rule.matchAll(FORBIDDEN_CALL)) {
     const path = CALL_PATH.exec((match[1] as string).trim())?.[0]
@@ -173,11 +168,17 @@ function candidatesOf(lesson: Lesson): Candidate[] {
 function sound(candidate: Candidate): boolean {
   const rule = candidate.rule
   if (!RULE_ID.test(rule.id) || rule.message.trim() === '') return false
-  const sources = [rule.forbid_regex, rule.require_regex_when?.when, rule.require_regex_when?.require].filter((item): item is string => item !== undefined)
+  const sources = [rule.forbid_regex, rule.forbid_regex_also, rule.require_regex_when?.when, rule.require_regex_when?.require].filter((item): item is string => item !== undefined)
   if (sources.length === 0 || !sources.every(compiles)) return false
-  if (candidate.check !== undefined && rule.forbid_regex !== undefined) {
+  const { check } = candidate
+  if (check !== undefined && rule.forbid_regex !== undefined) {
     const re = new RegExp(rule.forbid_regex)
-    if (!re.test(candidate.check.matches) || re.test(candidate.check.misses)) return false
+    if (!re.test(check.matches) || re.test(check.misses)) return false
+    if (check.also !== undefined) {
+      if (rule.forbid_regex_also === undefined || !compiles(rule.forbid_regex_also)) return false
+      const also = new RegExp(rule.forbid_regex_also)
+      if (!also.test(check.also.matches) || also.test(check.also.misses)) return false
+    }
   }
   return true
 }
@@ -199,6 +200,7 @@ function existingRules(repoRoot: string): { ids: Set<string>; regexes: Set<strin
       const item = rule as Record<string, unknown>
       if (typeof item.id === 'string') ids.add(item.id.toLowerCase())
       if (typeof item.forbid_regex === 'string') regexes.add(item.forbid_regex)
+      if (typeof item.forbid_regex_also === 'string') regexes.add(item.forbid_regex_also)
       const when = item.require_regex_when as Record<string, unknown> | undefined
       if (typeof when?.when === 'string' && typeof when.require === 'string') regexes.add(`${when.when}\u0000${when.require}`)
     }
@@ -206,18 +208,6 @@ function existingRules(repoRoot: string): { ids: Set<string>; regexes: Set<strin
   } catch {
     return { ids, regexes, note: `${AGENT_LINT_CONFIG} is not valid JSON: deduped by nothing` }
   }
-}
-
-/** The `mission\0task` keys of tasks whose final row blames MODEL_DRIFT or PLAN_OMISSION, by file extension. */
-function faultTasksByExtension(rows: readonly TelemetryOutcome[]): Map<string, Set<string>> {
-  const last = new Map<string, TelemetryOutcome>()
-  for (const row of rows) if (row.fault_attribution !== undefined) last.set(`${row.mission_id}\u0000${row.task_id}`, row)
-  const out = new Map<string, Set<string>>()
-  for (const [task, row] of last) {
-    if (row.fault_attribution !== 'MODEL_DRIFT' && row.fault_attribution !== 'PLAN_OMISSION') continue
-    for (const ext of row.file_extensions ?? []) out.set(ext, (out.get(ext) ?? new Set()).add(task))
-  }
-  return out
 }
 
 /** The snippet lines of one rule inside `{"rules": [ ... ]}` (6-space keys). */
@@ -237,24 +227,20 @@ function variants(candidate: Candidate): LintRuleProposal[] {
 /**
  * Proposed `verify/agent-lint.json` rules for the repo's recurring faults, plus human-readable lines
  * (each <= 80 columns) ending in a ready-to-paste JSON snippet. Reads only; writes nothing.
- * A rule's support ("seen Nx") counts distinct (mission, task, rule) hits (v0.1.16 audit): one per
- * lesson line, merged with the MODEL_DRIFT / PLAN_OMISSION task of the same mission that shares
- * its file extension; retries and unrelated drift tasks add nothing. A proposal already in agent-lint.json (same id or regex) is dropped.
+ * A rule's support ("seen Nx") counts distinct `mission/task` pairs (v0.1.16 audit) from the lessons'
+ * `seen` lists, which recordLesson keeps (a retry of one pair adds nothing); a legacy line counts one.
+ * A proposal already in agent-lint.json (same id or regex) is dropped.
  */
 export function mineLintProposals(repoRoot: string): MineLintsResult {
   const outcomes = readTelemetryOutcomes(outcomesPath(repoRoot))
   const { lessons, skipped } = readLessonTexts(repoRoot)
-  const faultExts = faultTasksByExtension(outcomes.rows)
   const existing = existingRules(repoRoot)
   const byId = new Map<string, Candidate>()
   for (const lesson of lessons) {
     for (const made of candidatesOf(lesson)) {
-      const key = made.rule.id
-      const candidate = byId.get(key) ?? made
-      byId.set(key, candidate)
-      // A lesson line carries no task ids: it is one sighting, merged with its mission's fault task on a shared extension.
-      const task = lesson.extensions.flatMap(ext => [...(faultExts.get(ext) ?? [])]).filter(key => key.startsWith(`${lesson.missionId}\u0000`)).sort()[0]
-      candidate.hits.add(`${task ?? `${lesson.missionId}\u0000lesson:${lesson.rule}`}\u0000${key}`)
+      const candidate = byId.get(made.rule.id) ?? made
+      byId.set(made.rule.id, candidate)
+      for (const pair of lesson.pairs) candidate.hits.add(pair)
     }
   }
   const proposals: LintRuleProposal[] = []
