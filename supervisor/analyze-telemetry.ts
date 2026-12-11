@@ -631,7 +631,7 @@ export function renderMarkdown(report: AnalyzeReport): string {
   if (report.missions !== undefined) {
     const m = report.missions
     const counts = (record: Record<string, number>): string => Object.entries(record).map(([key, n]) => `${key} ${n}`).join(', ') || 'none'
-    lines.push('', '## Mission outcomes', '', `Missions: ${m.total} (latest run of each). Status: ${counts(m.by_status)}. Failure codes: ${counts(m.by_failure_code)}.`, `Plan-check rejections: ${m.plan_check_rejections}. Orchestrator tokens: ${m.orch_tokens}. Rework tokens: ${m.rework_tokens}. Mission first-pass yield: ${m.first_pass_yield === null ? 'n/a (no task ran)' : pct(m.first_pass_yield)}.`)
+    lines.push('', '## Mission outcomes', '', `Missions: ${m.total} (latest run of each). Status: ${counts(m.by_status)}. Failure codes: ${counts(m.by_failure_code)}.`, `Plan-check rejections: ${m.plan_check_rejections}. Orchestrator tokens: ${m.orch_tokens}. Rework tokens: ${m.rework_tokens}. Mission first-pass yield (all runs): ${m.first_pass_yield === null ? 'n/a (no task ran)' : pct(m.first_pass_yield)}.`)
   }
   lines.push('', ...renderEstimatorMarkdown(report.estimator))
   lines.push('', '## Proposals (not applied: review, then edit by hand)', '')

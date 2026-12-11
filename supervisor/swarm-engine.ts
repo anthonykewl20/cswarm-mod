@@ -342,10 +342,10 @@ async function writeMissionRow(repoRoot: string, missionId: string, base: { seq:
 }
 
 /** v0.1.16: the base a new run of `missionId` starts from: the last row's run_seq + 1 and its cumulative counts. */
-function missionRunBase(repoRoot: string, missionId: string): { seq: number; rejections: number; orchTokens: number } {
+function missionRunBase(repoRoot: string, missionId: string): { seq: number; rejections: number; orchTokens: number; priorAt?: string } {
   const runs = readTelemetryOutcomes(outcomesPath(repoRoot)).mission_runs.filter(row => row.mission_id === missionId)
   const prior = runs.reduce<MissionOutcome | undefined>((best, row) => (best === undefined || row.run_seq >= best.run_seq ? row : best), undefined)
-  return prior === undefined ? { seq: 1, rejections: 0, orchTokens: 0 } : { seq: prior.run_seq + 1, rejections: prior.plan_check_rejections, orchTokens: prior.orch_tokens }
+  return prior === undefined ? { seq: 1, rejections: 0, orchTokens: 0 } : { seq: prior.run_seq + 1, rejections: prior.plan_check_rejections, orchTokens: prior.orch_tokens, priorAt: prior.recorded_at }
 }
 
 export { finalizeActiveLedger } from './board-store'
@@ -4135,10 +4135,12 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
   )
   rmSync(abortSignalPath(repoRoot), { force: true })
   // v0.1.16: an abort from outside the supervisor ends the mission here, so it writes the mission's ABORTED row.
-  // A board that already ended with a row (NEEDS_USER) counted its tokens; one a killed supervisor left did not.
+  // The mission's last row already counted this board's tokens iff it was written after the board's last
+  // update (a stop writes its row after the final board write; a resume updates the board afterwards, so a
+  // killed resumed run is not covered). That is NEEDS_USER, BLOCKED and a setup stop; no row means not covered.
   try {
     const base = missionRunBase(repoRoot, missionId)
-    const covered = board.status === 'NEEDS_USER'
+    const covered = base.priorAt !== undefined && Date.parse(board.updated_at) <= Date.parse(base.priorAt)
     await writeMissionRow(repoRoot, missionId, { ...base, orchTokens: covered ? Math.max(0, base.orchTokens - orchestratorTokens(board)) : base.orchTokens }, orchestratorTokens(next), 'ABORTED', 'ABORTED', options.now ?? new Date())
   } catch {
     // Telemetry never decides anything.

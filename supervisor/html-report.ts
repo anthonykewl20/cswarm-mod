@@ -73,7 +73,7 @@ export function renderFpySection(rows: readonly TelemetryOutcome[], maxTasks: nu
   const faultRows = (['NONE', 'PLAN_OMISSION', 'MODEL_DRIFT', 'LINT_CAUGHT_IN_LOOP'] as const).map(fault => [esc(fault), esc(fpy.by_fault[fault])])
   return [
     '<h2>First-pass yield</h2>',
-    `<p>FPY <b>${esc(formatPercent(fpy.fpy * 100))}</b> (${esc(fpy.first_pass)} of ${esc(fpy.attempts)} task(s) done with no gatefix, no fix cycle and a first-cycle review PASS) · rework <b>${esc(formatTokensK(fpy.rework_tokens))}</b> · rework ratio <b>${esc(formatPercent(fpy.rework_ratio * 100))}</b></p>`,
+    `<p>FPY <b>${esc(formatPercent(fpy.fpy * 100))}</b> (${esc(fpy.first_pass)} of ${esc(fpy.attempts)} task(s) done with no gatefix, no fix cycle and a first-cycle review PASS; latest run) · rework <b>${esc(formatTokensK(fpy.rework_tokens))}</b> · rework ratio <b>${esc(formatPercent(fpy.rework_ratio * 100))}</b></p>`,
     table(['Fault attribution', 'Tasks'], faultRows, 'No fault attribution was recorded.'),
     table(['Missed first pass', 'Fault', 'Rework', 'Rework ratio'], missRows, 'Every task passed first time.'),
     missed.length > maxTasks ? `<p class="muted">${esc(missed.length - maxTasks)} more not shown.</p>` : '',
@@ -95,7 +95,7 @@ function missionLines(missions: readonly MissionOutcome[]): string[] {
       esc(m.plan_check_rejections),
       ' plan-check rejections · orchestrator ',
       esc(formatTokensK(m.orch_tokens)),
-      m.first_pass_yield === null ? ' · no task ran' : ` · mission FPY ${esc(formatPercent(m.first_pass_yield * 100))}`,
+      m.first_pass_yield === null ? ' · no task ran' : ` · mission FPY (all runs) ${esc(formatPercent(m.first_pass_yield * 100))}`,
       '</p>',
     ].join(''),
   )

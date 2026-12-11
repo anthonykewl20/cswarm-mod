@@ -1,7 +1,7 @@
 // v0.1.16 audit block P1-9 (+ P1-9-fix): every terminal mission outcome reaches outcomes.jsonl as one
 // mission-level row per run, the fields measure what their names say, and readers surface the rows.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -407,7 +407,7 @@ describe('P1-9 fix2 F1: the mission row is written before report.html', () => {
     const run = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
     expect(run.result.status, run.result.reason).toBe('DONE')
     const html = reportOf(repo.root)
-    expect(html).toContain('Mission outcome: <b>DONE</b> · run 1 · 0 plan-check rejections · orchestrator 5.8k · mission FPY 100.0%')
+    expect(html).toContain('Mission outcome: <b>DONE</b> · run 1 · 0 plan-check rejections · orchestrator 5.8k · mission FPY (all runs) 100.0%')
     expect(html).toContain('First-pass yield')
     expect(html).not.toContain('OTHER_MISSION_CODE')
     const manual = await MANUAL()
@@ -555,6 +555,7 @@ describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accountin
     expect(report.missions).toMatchObject({ total: 2, orch_tokens: 5_800 + 11_600, rework_tokens: 5_800, plan_check_rejections: 0, first_pass_yield: 0.5 })
     expect(report.raw_lines).toBe(report.total_records + (report.duplicates_dropped ?? 0) + (report.mission_rows ?? 0) + report.malformed_lines)
     expect(renderMarkdown(report)).toContain('Orchestrator tokens: 17400. Rework tokens: 5800.')
+    expect(renderMarkdown(report)).toContain('Mission first-pass yield (all runs): 50%')
   })
 
   it('P1-9w: an unreadable run_seq order and a tie: the reader keeps the highest run_seq, a tie goes to the later line', () => {
@@ -567,6 +568,64 @@ describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accountin
     expect(read.missions).toHaveLength(1)
     expect(read.missions[0]).toMatchObject({ run_seq: 3, failure_code: 'LATER_THREE' })
     expect(read.mission_runs).toHaveLength(3)
+  })
+})
+
+describe('P1-9 fix3: abort token coverage, three runs, FPY labels', () => {
+  it('P1-9x: BLOCKED (PLAN_NOT_WRITTEN, 5,800 tokens) then requestAbort => the ABORTED row keeps 5,800, not 11,600', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const run = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
+    expect(run.result.status).toBe('BLOCKED')
+    const before = allMissionLines(repo.root)[0] as MissionOutcome
+    expect(before.orch_tokens).toBeGreaterThan(0)
+    await requestAbort(repo.root)
+    const lines = allMissionLines(repo.root)
+    expect(lines).toHaveLength(2)
+    expect(lines[1]).toMatchObject({ terminal_status: 'ABORTED', run_seq: 2, orch_tokens: before.orch_tokens, plan_check_rejections: before.plan_check_rejections })
+    expect(missionRows(repo.root)[0]?.orch_tokens).toBe(before.orch_tokens)
+  })
+
+  it('P1-9y: a planned APPROVED board whose runFromBoard fails in setup (BLOCKED row, 5,800) then requestAbort => no double count', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const transport = new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) })
+    const first = engineFor(repo, transport, [])
+    ;(first as unknown as { runWaves: () => Promise<void> }).runWaves = async () => undefined
+    await first.runMission(limiterMission())
+    rmSync(join(repo.root, '.swarm', 'wt'), { recursive: true, force: true })
+    repo.write('.swarm/wt', 'a file where the worktree dir should be\n')
+    await expect(engineFor(repo, transport, []).runFromBoard()).rejects.toBeDefined()
+    const lines = allMissionLines(repo.root)
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatchObject({ terminal_status: 'BLOCKED', orch_tokens: 5_800 })
+    rmSync(join(repo.root, '.swarm', 'wt'), { force: true })
+    await requestAbort(repo.root)
+    const after = allMissionLines(repo.root)
+    expect(after).toHaveLength(2)
+    expect(after[1]).toMatchObject({ terminal_status: 'ABORTED', run_seq: 2, orch_tokens: 5_800 })
+  })
+
+  it('P1-9z: three runs of one mission: run_seq 1, 2, 3 (the base is the highest prior run_seq)', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
+    freshRun(repo)
+    const second = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], false) }))
+    expect(second.result.status, second.result.reason).toBe('DONE')
+    freshRun(repo)
+    const third = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
+    expect(third.result.status, third.result.reason).toBe('DONE')
+    const lines = allMissionLines(repo.root)
+    expect(lines.map(line => line.run_seq)).toEqual([1, 2, 3])
+    expect(reportOf(repo.root)).toContain('· run 3 ·')
+  })
+
+  it('P1-9aa: report.html labels the mission FPY "all runs" and the per-task FPY "latest run"', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], false) }))
+    freshRun(repo)
+    await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
+    const html = reportOf(repo.root)
+    expect(html).toContain('mission FPY (all runs) 50.0%')
+    expect(html).toContain('FPY <b>100.0%</b> (1 of 1 task(s) done with no gatefix, no fix cycle and a first-cycle review PASS; latest run)')
   })
 })
 
