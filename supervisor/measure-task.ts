@@ -8,6 +8,7 @@ import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import {
   BUDGET_MANIFEST_FIELDS,
   CANDIDATE_EXTRA_FIELDS,
+  SPEC_CARD_SEAM_SHAPE,
   UPSTREAM_CREATION_RESERVE_BYTES,
   compareCodeUnits,
   extractBudgetManifestPayload,
@@ -127,7 +128,14 @@ export function parseCandidate(value: unknown): Candidate {
   if (record.spec_card !== undefined) {
     const card = validateSpecCard(record.spec_card)
     if (card.ok) specCard = card.value
-    else errors.push(...card.errors.map(error => `$.spec_card${error.slice(1)}`))
+    else {
+      // FIX-LIVE-2b: the seam_contract shape hint leads the whole refusal, ahead of candidate-level
+      // errors, so the tool result's clip to the first few details never drops it.
+      const lines = card.errors.map(error => `$.spec_card${error.slice(1)}`)
+      const hint = `$.spec_card.seam_contract: expected ${SPEC_CARD_SEAM_SHAPE}`
+      if (lines.includes(hint)) errors.unshift(hint)
+      errors.push(...lines.filter(line => line !== hint))
+    }
   }
   if (errors.length > 0 || !payload.ok) throw new CswarmError('INVALID_MANIFEST', 'the candidate manifest is invalid', errors)
   return { payload: payload.value, upstreamCreations: upstream.sort(compareCodeUnits), ...(specCard === undefined ? {} : { specCard }) }

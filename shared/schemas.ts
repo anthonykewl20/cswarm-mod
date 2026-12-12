@@ -662,7 +662,9 @@ export type SpecCardSeam = { upstream_files: string[]; invariant: string }
  * FIX-LIVE-2: the seam_contract shape, word for word in the orchestrator prompt (rule 2c), the
  * PLAN_CHECK_MISSING_SEAM message and the one hint line a wrong seam_contract is refused with.
  */
-export const SPEC_CARD_SEAM_SHAPE = '{"upstream_files":["<repo path>"],"invariant":"<one line>"}'
+export const SPEC_CARD_SEAM_FILE_PLACEHOLDER = '<repo path>'
+export const SPEC_CARD_SEAM_INVARIANT_PLACEHOLDER = '<one line>'
+export const SPEC_CARD_SEAM_SHAPE = JSON.stringify({ upstream_files: [SPEC_CARD_SEAM_FILE_PLACEHOLDER], invariant: SPEC_CARD_SEAM_INVARIANT_PLACEHOLDER })
 export type SpecCard = {
   /** Why the task exists, <= 140 chars. */
   why: string
@@ -700,6 +702,13 @@ export function boundarySideOf(value: unknown): 'on' | 'off' | undefined {
   return side === 'on' || side === 'off' ? side : undefined
 }
 export const SPEC_CARD_WHY_MAX_CHARS = 140
+/** The playbooks a spec_card must carry a data_shape on. */
+export const SPEC_CARD_DATA_SHAPE_PLAYBOOKS: readonly SpecCardPlaybook[] = ['feature', 'migration']
+/**
+ * FIX-LIVE-2b: the spec_card field rules otherwise learned only by refusal (playbook enum, why cap,
+ * where data_shape is required), built from the constants checkSpecCard enforces, quoted in rule 2c.
+ */
+export const SPEC_CARD_PROMPT_FIELDS = `why (<= ${SPEC_CARD_WHY_MAX_CHARS} chars), playbook (${SPEC_CARD_PLAYBOOKS.join('|')}), door_type, data_shape (required for ${SPEC_CARD_DATA_SHAPE_PLAYBOOKS.join(' and ')})`
 export const SPEC_CARD_DATA_SHAPE_MAX_CHARS = 280
 export const SPEC_CARD_ITEM_MAX_CHARS = 200
 export const SPEC_CARD_MAX_ITEMS = 16
@@ -730,7 +739,7 @@ function checkSpecCard(value: unknown, path: string, errors: Errors): void {
   const playbook = readEnum(card.playbook, child(path, 'playbook'), errors, SPEC_CARD_PLAYBOOKS)
   readEnum(card.door_type, child(path, 'door_type'), errors, SPEC_CARD_DOOR_TYPES)
   if (card.data_shape !== undefined) readSpecLine(card.data_shape, child(path, 'data_shape'), errors, SPEC_CARD_DATA_SHAPE_MAX_CHARS)
-  else if (playbook === 'feature' || playbook === 'migration') errors.push(`${child(path, 'data_shape')}: required on a ${playbook} playbook`)
+  else if (playbook !== undefined && SPEC_CARD_DATA_SHAPE_PLAYBOOKS.includes(playbook)) errors.push(`${child(path, 'data_shape')}: required on a ${playbook} playbook`)
   readSpecList(card.verbatim_literals, child(path, 'verbatim_literals'), errors)
   readSpecList(card.error_partition, child(path, 'error_partition'), errors)
   const rows = readArray(card.boundary_matrix, child(path, 'boundary_matrix'), errors)
@@ -753,7 +762,12 @@ function checkSpecCard(value: unknown, path: string, errors: Errors): void {
     if (seam !== undefined) {
       const files = readRepoPaths(seam.upstream_files, `${at}.upstream_files`, errors, { allowLineRange: false, allowGlobs: false }, { nonEmpty: true })
       if (files !== undefined && files.length > 8) errors.push(`${at}.upstream_files: at most 8 files, got ${files.length}`)
-      readSpecLine(seam.invariant, `${at}.invariant`, errors, SPEC_CARD_DATA_SHAPE_MAX_CHARS)
+      // FIX-LIVE-2b: the shape's own placeholders, copied literally, are refused here, not a turn later at plan_waves.
+      if (Array.isArray(seam.upstream_files)) seam.upstream_files.forEach((file: unknown, index) => {
+        if (typeof file === 'string' && file.includes(SPEC_CARD_SEAM_FILE_PLACEHOLDER)) errors.push(`${at}.upstream_files[${index}]: "${SPEC_CARD_SEAM_FILE_PLACEHOLDER}" is the shape's placeholder: name the upstream task's source file this task relies on`)
+      })
+      const invariant = readSpecLine(seam.invariant, `${at}.invariant`, errors, SPEC_CARD_DATA_SHAPE_MAX_CHARS)
+      if (invariant?.includes(SPEC_CARD_SEAM_INVARIANT_PLACEHOLDER)) errors.push(`${at}.invariant: "${SPEC_CARD_SEAM_INVARIANT_PLACEHOLDER}" is the shape's placeholder: state the upstream contract this task relies on`)
     }
     // FIX-LIVE-2: one hint line with the expected shape, first among the card's errors, so it
     // survives the tool result's clip to the first few details; the per-field errors stay.

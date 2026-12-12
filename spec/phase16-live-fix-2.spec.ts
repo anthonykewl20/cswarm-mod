@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 
-import { SPEC_CARD_SEAM_SHAPE } from '../shared/schemas'
+import { SPEC_CARD_DATA_SHAPE_PLAYBOOKS, SPEC_CARD_PLAYBOOKS, SPEC_CARD_PROMPT_FIELDS, SPEC_CARD_SEAM_SHAPE, SPEC_CARD_WHY_MAX_CHARS } from '../shared/schemas'
 import { parseCandidate } from '../supervisor/measure-task'
 import { PLAN_CHECK_MISSING_SEAM, planCheck } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
@@ -123,5 +123,79 @@ describe('FIX-LIVE-2 · the orchestrator is told the seam_contract shape, and a 
       expect(seams).toHaveLength(1)
       expect(seams[0]?.message).toContain(`seam_contract ${SHAPE}`)
     }
+  })
+})
+
+// FIX-LIVE-2b (judge minors on 315b3a7): each of these cost a planning turn out of 6.
+describe('FIX-LIVE-2b · rule 2c states the spec_card enums and caps; a wrong-file seam is named; placeholders refused at measure', () => {
+  const repo = () => repoWith({ 'src/quota.ts': QUOTA, 'src/quota.test.ts': "import { checkQuota } from './quota'\n", 'src/dispatcher.ts': DISPATCHER })
+
+  it('M1. rule 2c lists the playbook enum from the schema constant, the data_shape rule and the why cap; prompt + tools < 6,000 tokens', () => {
+    expect(SPEC_CARD_PLAYBOOKS).toEqual(['bugfix', 'feature', 'refactor', 'migration', 'devops'])
+    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain(SPEC_CARD_PROMPT_FIELDS)
+    expect(SPEC_CARD_PROMPT_FIELDS).toContain(`playbook (${SPEC_CARD_PLAYBOOKS.join('|')})`)
+    expect(SPEC_CARD_PROMPT_FIELDS).toContain(`why (<= ${SPEC_CARD_WHY_MAX_CHARS} chars)`)
+    expect(SPEC_CARD_PROMPT_FIELDS).toContain(`data_shape (required for ${SPEC_CARD_DATA_SHAPE_PLAYBOOKS.join(' and ')})`)
+    expect(SPEC_CARD_DATA_SHAPE_PLAYBOOKS).toEqual(['feature', 'migration'])
+    // The stated rules are the enforced rules: each listed playbook parses, wiring does not, and data_shape is enforced on exactly the listed ones.
+    const seam = { upstream_files: ['src/quota.ts'], invariant: 'checkQuota returns QuotaResult' }
+    for (const playbook of SPEC_CARD_PLAYBOOKS) {
+      const card = { ...dispatcherCandidate(seam), spec_card: { ...CARD, playbook, seam_contract: seam } }
+      if (SPEC_CARD_DATA_SHAPE_PLAYBOOKS.includes(playbook)) expect(refusalOf(card).details).toContain(`$.spec_card.data_shape: required on a ${playbook} playbook`)
+      else expect(() => parseCandidate(card)).not.toThrow()
+    }
+    expect(() => parseCandidate({ ...dispatcherCandidate(seam), spec_card: { ...CARD, playbook: 'wiring', seam_contract: seam } })).toThrow()
+    expect(refusalOf({ ...dispatcherCandidate(seam), spec_card: { ...CARD, why: 'x'.repeat(SPEC_CARD_WHY_MAX_CHARS + 1), seam_contract: seam } }).code).toBe('INVALID_MANIFEST')
+    const tools = buildSessionTools({ request: { role: 'opus_orchestrator' } } as never)
+    const schemas = tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: z.toJSONSchema(z.object(tool.inputSchema as never)) }))
+    const tokens = Math.ceil((Buffer.byteLength(ORCHESTRATOR_SYSTEM_PROMPT) + Buffer.byteLength(JSON.stringify(schemas))) / 3)
+    expect(tokens).toBeLessThan(6_000)
+  })
+
+  it('M2. a seam_contract naming the wrong file is told which upstream file its seam is (depends_on edge and import edge), not "has no seam_contract"', () => {
+    const r = repo()
+    const upstream = { ...cand('T1-quota', { edit_targets: ['src/quota.ts', 'src/quota.test.ts'] }), spec_card: CARD } as unknown as PlanCheckTask
+    const wrong = (files: string[], over: Partial<PlanCheckTask> = {}) =>
+      ({ ...dispatcherCandidate({ upstream_files: files, invariant: 'checkQuota returns QuotaResult' }), ...over }) as unknown as PlanCheckTask
+    const ctx = { missionLiterals: [], importsOf: repoImportsOf(r.root), waveOf: (id: string) => (id === 'T1-quota' ? 1 : 2) }
+    for (const task of [wrong(['src/dispatcher.ts']), wrong(['src/quota.test.ts']), wrong(['src/dispatcher.ts'], { read_only_refs: [], depends_on: [] })]) {
+      const seams = planCheck({ ...ctx, tasks: [upstream, task] }).filter(issue => issue.code === PLAN_CHECK_MISSING_SEAM)
+      expect(seams).toHaveLength(1)
+      const message = seams[0]!.message
+      const named = (task.spec_card!.seam_contract!.upstream_files)[0]!
+      expect(message).toContain(`seam_contract.upstream_files names ${named}, but this task's seam with T1-quota is src/quota.ts`)
+      expect(message).not.toContain('has no seam_contract')
+      expect(message).toContain(SHAPE)
+    }
+    // With no seam_contract at all, the old message stays.
+    const { seam_contract: _none, ...bare } = dispatcherCandidate(undefined).spec_card as Record<string, unknown>
+    const none = planCheck({ ...ctx, tasks: [upstream, { ...dispatcherCandidate(undefined), spec_card: bare } as unknown as PlanCheckTask] })
+    expect(none.map(issue => issue.message).join('\n')).toContain('has no seam_contract')
+  })
+
+  it('M3. the shape\'s placeholders are refused at measure_task; an invariant mentioning Promise<Result> is accepted', () => {
+    const literal = refusalOf(dispatcherCandidate(JSON.parse(SHAPE)))
+    expect(literal.code).toBe('INVALID_MANIFEST')
+    expect(literal.details).toEqual(expect.arrayContaining([
+      HINT,
+      '$.spec_card.seam_contract.upstream_files[0]: "<repo path>" is the shape\'s placeholder: name the upstream task\'s source file this task relies on',
+      '$.spec_card.seam_contract.invariant: "<one line>" is the shape\'s placeholder: state the upstream contract this task relies on',
+    ]))
+    expect(messageOf(literal)).toContain('placeholder')
+    // Each alone is refused too.
+    expect(refusalOf(dispatcherCandidate({ upstream_files: ['src/quota.ts'], invariant: '<one line>' })).details).toContain('$.spec_card.seam_contract.invariant: "<one line>" is the shape\'s placeholder: state the upstream contract this task relies on')
+    expect(refusalOf(dispatcherCandidate({ upstream_files: ['<repo path>'], invariant: 'checkQuota returns QuotaResult' })).code).toBe('INVALID_MANIFEST')
+    // Generics and other angle brackets are fine.
+    for (const invariant of ['checkQuota returns Promise<Result>', 'load() resolves Map<string, QuotaResult>', 'a <b> c']) {
+      expect(parseCandidate(dispatcherCandidate({ upstream_files: ['src/quota.ts'], invariant })).specCard?.seam_contract?.invariant).toBe(invariant)
+    }
+  })
+})
+
+describe('FIX-LIVE-2b · nit 4: the seam hint leads even when candidate-level errors come first', () => {
+  it('three unknown top-level fields do not push the hint out of the clipped tool result', () => {
+    const error = refusalOf({ ...dispatcherCandidate({ from_task: 'T1-quota' }), extra_a: 1, extra_b: 2, extra_c: 3 })
+    expect((error.details as string[])[0]).toBe(HINT)
+    expect(messageOf(error)).toContain(HINT)
   })
 })

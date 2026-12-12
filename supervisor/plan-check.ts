@@ -146,10 +146,15 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
     const upstream = upstreamSources(task, ctx, tasks)
     if (list(named.upstream_files).some(path => upstream.has(filePathOf(path)))) return undefined
   }
+  // FIX-LIVE-2b: a seam_contract that names the wrong file is told which file its seam is, not that it has none.
+  const gap = (lead: string, owner: string, files: readonly string[]): string =>
+    named === undefined
+      ? `${id}: ${lead} but its spec_card has no seam_contract naming an upstream file: add seam_contract ${SPEC_CARD_SEAM_SHAPE}`
+      : `${id}: seam_contract.upstream_files names ${list(named.upstream_files).join(', ') || 'nothing'}, but this task's seam with ${owner} is ${files.join(', ')}: put it in upstream_files, shape ${SPEC_CARD_SEAM_SHAPE}`
   const touched = [...new Set([...list(task.edit_targets), ...list(task.read_only_refs)].map(filePathOf))].filter(isSource)
   for (const item of dependsOnClosure(task, tasks)) {
     const shared = list(item.edit_targets).map(filePathOf).filter(path => isSource(path) && touched.includes(path))
-    if (shared.length > 0) return `${id}: builds on ${item.task_id}'s ${shared.slice(0, 3).join(', ')} but its spec_card has no seam_contract naming an upstream file: add seam_contract ${SPEC_CARD_SEAM_SHAPE}`
+    if (shared.length > 0) return gap(`builds on ${item.task_id}'s ${shared.slice(0, 3).join(', ')}`, item.task_id, shared.slice(0, 3))
   }
   if (ctx.importsOf === undefined) return undefined
   const editsOf = new Map<string, string>()
@@ -158,7 +163,7 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
   for (const file of list(task.edit_targets).map(filePathOf).filter(isSource)) {
     for (const imported of ctx.importsOf(file)) {
       const owner = editsOf.get(imported)
-      if (owner !== undefined) return `${id}: ${file} imports ${imported}, which ${owner} edits in an earlier wave, but its spec_card has no seam_contract naming an upstream file: add seam_contract ${SPEC_CARD_SEAM_SHAPE}`
+      if (owner !== undefined) return gap(`${file} imports ${imported}, which ${owner} edits in an earlier wave,`, owner, [imported])
     }
   }
   return undefined
