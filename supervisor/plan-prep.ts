@@ -990,7 +990,10 @@ export function preparePlanScaffold(repoRoot: string, mission: PlanScaffoldMissi
       content = readCapped(join(repoRoot, path), READ_MAX_BYTES) ?? ''
       texts.set(path, content)
     }
-    const signals = oneWaySignalsOf(path, content)
+    // v0.1.16 live Suite 2: money that is only price arithmetic (no charge, escrow or balance)
+    // reads `money-math`, so a refactor of it is not escalated to a one-way door.
+    const detail = oneWaySignalDetail(path, content)
+    const signals = detail.signals.map(signal => (signal === 'money' && !detail.settlement ? 'money-math' : signal))
     if (signals.length > 0) oneWayDoors.push({ path, signals })
   }
 

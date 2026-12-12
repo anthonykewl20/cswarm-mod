@@ -18,7 +18,7 @@ import { blockerReceipt } from '../supervisor/circuit-breaker'
 import { verifyCmdEnvOf } from '../supervisor/dependency-roots'
 import { LESSON_TEMPLATES, renderLessonTemplate, workerBlockerLesson } from '../supervisor/lessons-store'
 import { planCheckTask } from '../supervisor/plan-check'
-import { oneWaySignalsOf, refactorDoorSignalsOf } from '../supervisor/plan-prep'
+import { formatPlanScaffoldDigest, oneWaySignalsOf, preparePlanScaffold, refactorDoorSignalsOf } from '../supervisor/plan-prep'
 import { planWaves } from '../supervisor/plan-waves'
 import { ORCHESTRATOR_SYSTEM_PROMPT, ORCHESTRATOR_VERIFY_CMD_TURN_ONE, SCOPE_INLINE_MAX_BYTES, buildOrchestratorPrompt, scopeFilesInline } from '../supervisor/prompts'
 import { isOffMissionVerify } from '../supervisor/swarm-engine'
@@ -402,7 +402,18 @@ describe('P2-5 · orchestrator turns: refactor door, inlined scope, mission.veri
     expect(codes('src/pricing.ts', 'refactor')).not.toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
     expect(codes('src/pricing.ts', 'feature')).toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
     expect(codes('src/settle.ts', 'refactor')).toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
-    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('a behavior-preserving refactor playbook proven offline stays two_way unless it touches settlement money')
+    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('a mission asking for a refactor (same results, new shape across callers) is playbook and task_mode refactor, two_way unless it touches settlement money (charges, escrow, balances; a [money-math] door is not)')
+  })
+
+  it('live Suite 2: the turn-1 scaffold labels price arithmetic money-math and settlement money money', () => {
+    const repo = tempRepo()
+    repo.write('package.json', '{"type":"module"}')
+    repo.write('src/pricing.ts', pricing)
+    repo.write('src/settle.ts', escrow)
+    repo.commit('base')
+    const scaffold = preparePlanScaffold(repo.root, { goal: 'refactor calculateDiscount', scope: ['src'], verify: [] } as never)
+    expect(scaffold.oneWayDoors).toEqual([{ path: 'src/pricing.ts', signals: ['money-math'] }, { path: 'src/settle.ts', signals: ['money'] }])
+    expect(formatPlanScaffoldDigest(scaffold)).toContain('one-way doors: src/pricing.ts [money-math], src/settle.ts [money]')
   })
 
   it('a small scope is inlined in turn 1 with the mission.verify rule; a large one is not', () => {
