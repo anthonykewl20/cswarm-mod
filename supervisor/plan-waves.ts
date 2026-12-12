@@ -4,6 +4,7 @@
 import { auditTaskPacket } from '../shared/task-audit'
 import type { VerifyCmdEnv } from '../shared/task-audit'
 import { verifyCmdEnvOf } from './dependency-roots'
+import { readVerifyLedger } from './verify-ledger'
 import { probeVerifyCommands } from './verify-probe'
 import type { VerifyProbeOptions } from './verify-probe'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
@@ -711,6 +712,17 @@ function renderPlan(
 /** v0.1.16 audit (W1-A r2): moved to plan-prep so SpawnGate shares it; re-exported for callers. */
 export { repoOneWaySignals }
 
+/** Live Suite 2: the files a verify/ledger.tsv block / seam row covers (a one_way JS door it may prove). */
+function repoModelPinned(root: string): (path: string) => boolean {
+  let pinned: Set<string>
+  try {
+    pinned = new Set((readVerifyLedger(root)?.rows ?? []).filter(row => row.kind === 'block' || row.kind === 'seam').flatMap(row => row.covered_files))
+  } catch {
+    pinned = new Set()
+  }
+  return path => pinned.has(path)
+}
+
 /** v0.1.16 audit: the packing plan_waves is about to write, or undefined when the graph cannot pack. */
 function packedOrUndefined(tasks: readonly Candidate[], maxPerWave: number, admitted: ReadonlyMap<string, number>): string[][] | undefined {
   try {
@@ -756,6 +768,7 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
     missionLiterals: missionLiteralsOf(root, mission),
     oneWaySignals: repoOneWaySignals(root),
     refactorDoorSignals: repoRefactorDoorSignals(root),
+    modelPinned: repoModelPinned(root),
     importsOf: repoImportsOf(root),
     ...(waves === undefined ? {} : { waveOf: (id: string) => waveById.get(id) }),
   })

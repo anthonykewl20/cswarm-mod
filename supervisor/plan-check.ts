@@ -37,6 +37,8 @@ export type PlanCheckContext = {
   oneWaySignals?: (path: string) => string[]
   /** v0.1.16 P2-5: the signals that keep a `refactor` playbook card one_way (settlement money, schema, auth, destructive-db, prod-deploy). */
   refactorDoorSignals?: (path: string) => string[]
+  /** Live Suite 2: a verify/ledger.tsv block / seam row covers the file (it may prove a one_way JS door); absent means none does. */
+  modelPinned?: (path: string) => boolean
   /** v0.1.16 audit: a file's 1-hop local imports (repoImportsOf); absent means no import-edge seam check. */
   importsOf?: (path: string) => readonly string[]
   /** v0.1.16 audit: a task's wave from the actual packing; absent (or unknown) means the transitive depends_on closure. */
@@ -238,15 +240,20 @@ function cardIssues(task: PlanCheckTask, ctx: PlanCheckContext): PlanIssue[] {
   // logic needs one for the JS files only (F7: its non-JS files are proven by those same four gates,
   // their revert advisory): a check that can kill the JS file's mutants, i.e. a test target, a
   // test-runner verify_cmd, or a PR-* no other task lists (the run-time proof still demands the kills).
+  // Live Suite 2 (v0.1.16): a JS-only task too, unless a verify/ledger.tsv block / seam row pins every
+  // JS file (a seam_contract alone defers nothing): jsProof refuses a JS file with mutable sites and
+  // no kill, so that plan could only ever block.
   if (card.door_type === 'one_way') {
     const targets = list(task.edit_targets).map(filePathOf)
     const js = targets.filter(path => classifyOneWayPath(path) === 'js')
-    const nonJs = targets.filter(path => classifyOneWayPath(path) === 'non-js')
     const others = (ctx.tasks ?? []).filter(item => item.task_id !== id).flatMap(item => list(item.produces_proofs))
     const owned = list(task.produces_proofs).some(proof => /^PR-/.test(proof) && !others.includes(proof))
     const runner = typeof task.verify_cmd === 'string' && isTestRunnerCommand(task.verify_cmd)
-    if (js.length > 0 && nonJs.length > 0 && !targets.some(isTestFilePath) && !owned && !runner) {
-      out.push({ code: PLAN_CHECK_ONE_WAY_NEEDS_CHECK, task_id: id, message: needsCheckMessage(id, js) })
+    if (js.length > 0 && !js.every(path => ctx.modelPinned?.(path) === true) && !targets.some(isTestFilePath) && !owned && !runner) {
+      // Price arithmetic alone (no refactor door signal) also has the refactor route, never settlement code.
+      const { oneWaySignals, refactorDoorSignals } = ctx
+      const mathOnly = card.playbook !== 'refactor' && oneWaySignals !== undefined && refactorDoorSignals !== undefined && js.every(path => oneWaySignals(path).includes('money') && refactorDoorSignals(path).length === 0)
+      out.push({ code: PLAN_CHECK_ONE_WAY_NEEDS_CHECK, task_id: id, message: `${needsCheckMessage(id, js)}${mathOnly ? `; or, if ${js.join(', ')} keeps its results (price arithmetic only), playbook refactor two_way` : ''}` })
     }
   }
   return out

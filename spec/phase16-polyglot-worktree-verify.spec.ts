@@ -407,6 +407,27 @@ describe('P2-5 · orchestrator turns: refactor door, inlined scope, mission.veri
     expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('a mission asking for a refactor (same results, new shape across callers) is playbook and task_mode refactor, two_way unless it touches settlement money (charges, escrow, balances; a [money-math] door is not)')
   })
 
+  it('live Suite 2: a JS-only one_way card with no check that can kill its mutants is refused at plan time (the runtime proof always would be)', () => {
+    const card = (playbook: string) => ({ why: 'w', playbook, door_type: 'one_way', verbatim_literals: [], boundary_matrix: [], error_partition: ['otherwise: throw'] })
+    const files: Record<string, string> = { 'src/pricing.ts': pricing, 'src/settle.ts': escrow }
+    const ctx = { oneWaySignals: (path: string) => oneWaySignalsOf(path, files[path] ?? ''), refactorDoorSignals: (path: string) => refactorDoorSignalsOf(path, files[path] ?? '') }
+    const nodeE = `node --input-type=module -e "const m=await import('./src/pricing.ts');if(m.calculateDiscount([]).netCents!==0)process.exit(1)"`
+    const task = (targets: string[], verify_cmd: string, extra: object = {}) => ({ task_id: 'T1', contract: 'c', edit_targets: targets, verify_cmd, spec_card: card('feature'), ...extra })
+    const issues = planCheckTask(task(['src/pricing.ts'], nodeE) as never, ctx)
+    expect(issues.map(issue => issue.code)).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
+    // Price arithmetic alone: the message also names the refactor route (two_way); settlement code never gets it.
+    expect(issues[0]?.message).toContain('or, if src/pricing.ts keeps its results (price arithmetic only), playbook refactor two_way')
+    expect(planCheckTask(task(['src/settle.ts'], 'node -e "1"') as never, ctx)[0]?.message).not.toContain('playbook refactor')
+    // A test-runner verify_cmd, a test target or an owned PR-* is a check that can kill mutants.
+    expect(planCheckTask(task(['src/pricing.ts'], 'node --test test/pricing.test.mjs') as never, ctx)).toEqual([])
+    expect(planCheckTask(task(['src/pricing.ts', 'test/pricing.test.mjs'], nodeE) as never, ctx)).toEqual([])
+    expect(planCheckTask(task(['src/pricing.ts'], nodeE, { produces_proofs: ['PR-1'] }) as never, ctx)).toEqual([])
+    // A later task's seam_contract defers nothing at run time; only a ledger block / seam row pinning the file does.
+    const seam = { task_id: 'T2', contract: 'c', edit_targets: ['src/checkout.ts'], depends_on: ['T1'], spec_card: { ...card('feature'), seam_contract: { upstream_files: ['src/pricing.ts'], invariant: 'i' } } }
+    expect(planCheckTask(task(['src/pricing.ts'], nodeE) as never, { ...ctx, tasks: [seam] as never }).map(issue => issue.code)).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
+    expect(planCheckTask(task(['src/pricing.ts'], nodeE) as never, { ...ctx, modelPinned: (path: string) => path === 'src/pricing.ts' })).toEqual([])
+  })
+
   it('live Suite 2: the turn-1 scaffold labels price arithmetic money-math and settlement money money', () => {
     const repo = tempRepo()
     repo.write('package.json', '{"type":"module"}')

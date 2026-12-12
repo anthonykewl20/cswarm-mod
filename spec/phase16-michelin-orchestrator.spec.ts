@@ -827,13 +827,13 @@ describe('3 · plan-check', () => {
       const issues = planCheck({ tasks: [bad], missionLiterals: [], oneWaySignals: money })
       expect(codesOf(issues)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
       expect(issues[0]?.message).toContain('src/ledger/escrow.js')
-      const good = checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], spec_card: cardOf({ door_type: 'one_way' }) })
+      const good = checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], verify_cmd: 'node --test', spec_card: cardOf({ door_type: 'one_way' }) })
       expect(planCheck({ tasks: [good], missionLiterals: [], oneWaySignals: money })).toEqual([])
       const custom = planCheck({ tasks: [checkTask('t2', { spec_card: cardOf() })], missionLiterals: [], oneWaySignals: path => (path === 'src/api/t2.js' ? ['custom'] : []) })
       expect(codesOf(custom)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
     })
 
-    it('FIX-FINAL: PLAN_CHECK_ONE_WAY_NEEDS_CHECK: only a one_way task editing JS and non-JS files with no test target, test-runner verify_cmd or PR-* it owns alone', () => {
+    it('FIX-FINAL: PLAN_CHECK_ONE_WAY_NEEDS_CHECK: only a one_way task editing JS files with no test target, test-runner verify_cmd or PR-* it owns alone', () => {
       const one = cardOf({ door_type: 'one_way' })
       const grep = 'grep -q fee src/fee.js'
       const bad = checkTask('t1', { edit_targets: ['src/fee.js', 'db/drop.sql:1-9', 'docs/notes.md'], verify_cmd: grep, spec_card: one })
@@ -853,8 +853,8 @@ describe('3 · plan-check', () => {
       for (const targets of [['package.json'], ['db/drop.sql'], ['.github/workflows/release.yml', 'scripts/deploy.sh'], ['Dockerfile', 'deploy/app.yml:1-9']]) {
         expect(planCheck({ tasks: [checkTask('t1', { edit_targets: targets, verify_cmd: grep, spec_card: one })], missionLiterals: [] }), targets.join()).toEqual([])
       }
-      // Unaffected: JS-only (the runtime gate judges it) and neutral-only one_way tasks, a two_way task, a task with no card.
-      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['src/fee.js', 'src/fee.mjs', 'src/b.ts'], verify_cmd: grep, spec_card: one })], missionLiterals: [] })).toEqual([])
+      // Live Suite 2: a JS-only one is refused too (jsProof always refuses it at run time); neutral-only one_way tasks, a two_way task, a task with no card are unaffected.
+      expect(codesOf(planCheck({ tasks: [checkTask('t1', { edit_targets: ['src/fee.js', 'src/fee.mjs', 'src/b.ts'], verify_cmd: grep, spec_card: one })], missionLiterals: [] }))).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
       expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['docs/x.md', 'verify/ledger.tsv'], spec_card: one })], missionLiterals: [] })).toEqual([])
       expect(planCheck({ tasks: [{ ...bad, spec_card: cardOf() }], missionLiterals: [] })).toEqual([])
       expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['src/fee.js', 'package.json'] }), checkTask('t2', { spec_card: cardOf() })], missionLiterals: [] })).toEqual([])
