@@ -107,8 +107,17 @@ export const EXCUSED_FILES_MAX = 50
  */
 export type IntegrationGate = 'PR_COMMANDS' | 'TEST_TAMPER_FOCUS_OR_SKIP' | 'BASE_REGRESSION_BROKEN' | 'DEVOPS_AUDIT' | 'PROPERTY_MODELS'
 export const INTEGRATION_GATES: readonly IntegrationGate[] = ['PR_COMMANDS', 'TEST_TAMPER_FOCUS_OR_SKIP', 'BASE_REGRESSION_BROKEN', 'DEVOPS_AUDIT', 'PROPERTY_MODELS']
-export type IntegrationCheck = { wave: number; cycle: number; gate: IntegrationGate; status: 'PASS' | 'FAIL' | 'SKIPPED'; detail: string }
+/** FIX-LIVE-4: DEFERRED: the check waits for a declared seam's consumer wave (seam_deferrals says where). */
+export type IntegrationCheck = { wave: number; cycle: number; gate: IntegrationGate; status: 'PASS' | 'FAIL' | 'SKIPPED' | 'DEFERRED'; detail: string }
 export const INTEGRATION_CHECKS_MAX = 200
+
+/**
+ * FIX-LIVE-4: a check a declared seam deferred, and its resolution. `scope_id` is the task (or
+ * `wave-<n>`) that deferred or ran it; `check` is `model:<row>`, `proof:<PR-id>` or `replay:<gate>`;
+ * `deferred_to` the consumer task (or `wave-<n>`), `-` on a PASS / FAIL row. One row per (scope_id, check).
+ */
+export type SeamDeferral = { wave: number; scope_id: string; check: string; status: 'DEFERRED' | 'PASS' | 'FAIL'; deferred_to: string; detail: string }
+export const SEAM_DEFERRALS_MAX = 200
 
 /** `total_mutable_sites` (v0.1.16): mutable sites in the covered files, of which `mutants_tested` ran. */
 export type MutationSummary = { tasks_checked: number; mutants_tested: number; mutants_killed: number; red_on_base_verified: number; total_mutable_sites?: number }
@@ -140,6 +149,8 @@ export type ProofLedger = {
   mutant_results?: MutantResult[]
   /** v0.1.16 (100x): worker gate failures a bounded gate repair (gatefix) turned green. */
   gate_repairs_succeeded?: number
+  /** FIX-LIVE-4: checks a declared seam deferred to the consumer's wave, and how each resolved. */
+  seam_deferrals?: SeamDeferral[]
 }
 
 export const WAIVERS_MAX = 200
@@ -269,10 +280,28 @@ export function proofLedgerErrors(value: unknown): string[] {
           !isInt(item.wave, 1) ||
           !isInt(item.cycle, 1) ||
           !INTEGRATION_GATES.includes(item.gate as IntegrationGate) ||
-          !['PASS', 'FAIL', 'SKIPPED'].includes(item.status as string) ||
+          !['PASS', 'FAIL', 'SKIPPED', 'DEFERRED'].includes(item.status as string) ||
           !oneLine(item.detail, 300)
         ) {
           errors.push(`integration_checks[${index}]: { wave, cycle, gate, status, detail }`)
+        }
+      })
+  }
+  if (value.seam_deferrals !== undefined) {
+    if (!Array.isArray(value.seam_deferrals) || value.seam_deferrals.length > SEAM_DEFERRALS_MAX) errors.push(`seam_deferrals: an array of at most ${SEAM_DEFERRALS_MAX}`)
+    else
+      value.seam_deferrals.forEach((item, index) => {
+        if (
+          !isObject(item) ||
+          !isInt(item.wave, 1) ||
+          typeof item.scope_id !== 'string' ||
+          !SCOPE_ID.test(item.scope_id) ||
+          !oneLine(item.check, 80) ||
+          !['DEFERRED', 'PASS', 'FAIL'].includes(item.status as string) ||
+          !oneLine(item.deferred_to, 64) ||
+          !oneLine(item.detail, 300)
+        ) {
+          errors.push(`seam_deferrals[${index}]: { wave, scope_id, check, status, deferred_to, detail }`)
         }
       })
   }
@@ -639,6 +668,36 @@ export function recordIntegrationCheck(ledger: ProofLedger, check: IntegrationCh
   const index = list.findIndex(item => item.wave === check.wave && item.cycle === check.cycle && item.gate === check.gate)
   if (index >= 0) list[index] = row
   else if (list.length < INTEGRATION_CHECKS_MAX) list.push(row)
+}
+
+/** FIX-LIVE-4: records one seam-deferral row, replacing the row of the same (scope_id, check). */
+export function recordSeamDeferral(ledger: ProofLedger, row: SeamDeferral): void {
+  const list = ledger.seam_deferrals ?? (ledger.seam_deferrals = [])
+  const clean = (text: string, max: number): string => text.replace(/[\x00-\x1f\x7f<>]/g, ' ').slice(0, max)
+  const item: SeamDeferral = { ...row, check: clean(row.check, 80), deferred_to: clean(row.deferred_to, 64), detail: clean(row.detail, 300) }
+  const index = list.findIndex(entry => entry.scope_id === row.scope_id && entry.check === row.check)
+  if (index >= 0) list[index] = item
+  else if (list.length < SEAM_DEFERRALS_MAX) list.push(item)
+}
+
+/**
+ * FIX-LIVE-4: the DEFERRED rows no later PASS resolved: a check is resolved only by a PASS row of a
+ * later wave than its last deferral, with no FAIL row at or after that PASS's wave. A consumer that
+ * never ran, or failed, leaves its deferred checks here, and the run cannot reach DONE.
+ */
+export function unresolvedSeamDeferrals(ledger: ProofLedger): SeamDeferral[] {
+  const rows = ledger.seam_deferrals ?? []
+  const out: SeamDeferral[] = []
+  for (const check of [...new Set(rows.map(row => row.check))]) {
+    const deferred = rows.filter(row => row.check === check && row.status === 'DEFERRED')
+    if (deferred.length === 0) continue
+    const after = Math.max(...deferred.map(row => row.wave))
+    const passed = rows.filter(row => row.check === check && row.status === 'PASS' && row.wave > after).map(row => row.wave)
+    const failed = rows.filter(row => row.check === check && row.status === 'FAIL' && row.wave > after).map(row => row.wave)
+    const resolved = passed.length > 0 && (failed.length === 0 || Math.max(...passed) > Math.max(...failed))
+    if (!resolved) out.push(deferred[deferred.length - 1] as SeamDeferral)
+  }
+  return out
 }
 
 /** Waiver reasons as short tags for the one-line wake-up summary. */

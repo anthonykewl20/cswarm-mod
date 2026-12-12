@@ -85,7 +85,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
   '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations" and "exclusive_resources". task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
   '2b. Give every sonnet candidate "task_mode" (feature | bugfix | refactor | wiring; default feature) and "test_seam": one line of at most 160 chars naming the public interface the tests cross (exported API, CLI command, endpoint or package boundary), agreed before coding. wiring tasks prove themselves with build or typecheck; their verify_cmd runs no unit test.',
-  `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds, error_partition ending "otherwise: ...", seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on), allow_large_file to grow a big file}. verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way.`,
+  `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds, error_partition ending "otherwise: ...", seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one), allow_large_file to grow a big file}. verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way.`,
   '3. Tiers: haiku is read-only (edit_targets must be [], verify_cmd may be ""); sonnet edits and needs a verify_cmd. Paths are repo-relative; ":start-end" ranges only on read_only_refs.',
   '4. On MUST_SPLIT shrink by over_by, largest piece first: narrow whole-file refs to ":start-end" slices; scope the contract to one symbol; or split into sequential subtasks, where a later task lists a file an earlier one creates in upstream_creations and the creator in depends_on.',
   '5. For each unlisted_imports entry, add the slice the worker needs to read_only_refs and re-measure, or say in the contract why it is not needed.',
@@ -506,6 +506,8 @@ export type ReviewWaveScope = {
    */
   active_wave_outcomes?: readonly string[]
   deferred_future_outcomes?: readonly string[]
+  /** FIX-LIVE-4: a declared seam's consumer comes at `wave`: checks over `files` wait for it. */
+  seam_deferred?: { wave: number; files: readonly string[] }
 }
 
 export type ReviewerPromptInput = {
@@ -673,6 +675,7 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
     `WAVE_SCOPE: ${scope}`,
     ...michelin,
     ...(deferred.length === 0 ? [] : [`DEFERRED_OUTCOMES: ${deferred.join(', ')} are delivered by later waves and are not judged in this wave; give them no row (a DEFERRED or PENDING row is ignored). Judge every required id.`]),
+    ...(input.wave.seam_deferred === undefined ? [] : [`SEAM_DEFERRED: a declared seam's consumer (${input.wave.seam_deferred.files.join(', ')}) is updated in wave ${input.wave.seam_deferred.wave}; until then it may not match this wave's change. Do not fail this wave for that mismatch; judge the rest.`]),
     `PROOF_LOGS:\n${proofs === '' ? '(no automated proof is due in this wave)' : proofs}`,
     ...(input.workflow_audit === undefined || input.workflow_audit === '' ? [] : [`${input.workflow_audit}\n(the supervisor fails the wave on BLOCK lines itself; weigh warn lines on the standards axis)`]),
     `CURRENT_WAVE_DIFF (git diff ${input.wave_base_head}...${input.staging_branch}):\n${bounded.current === '' ? '(empty)\n' : bounded.current}`,

@@ -123,6 +123,7 @@ import {
   recordIntegrationCheck,
   recordMutantResult,
   recordProofRun,
+  recordSeamDeferral,
   stampVerifiedCommit,
   reusableEntry,
   isLayoutOrCopyFile,
@@ -132,8 +133,11 @@ import {
   summarizeProofLedger,
   taskAssurance,
   uncoveredFiles,
+  unresolvedSeamDeferrals,
 } from './proof-ledger'
-import type { IntegrationCheck, ProofGate, ProofLedger, RunAssurance } from './proof-ledger'
+import type { IntegrationCheck, ProofGate, ProofLedger, RunAssurance, SeamDeferral } from './proof-ledger'
+import { rowSeamDeferral, waveSeamTargets } from './seam-deferral'
+import type { SeamPlanTask } from './seam-deferral'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
@@ -958,6 +962,7 @@ export class SwarmEngine {
             gateFailed: facts.gateFailed,
             reviewFailed: facts.reviewFailed,
             missingSpecEscalation: facts.missingSpecEscalation,
+            fixOutsideTargets: facts.fixOutsideTargets === true,
             status,
             gatefix: facts.gatefix,
             fixCycles: facts.fixCycles,
@@ -2238,7 +2243,7 @@ export class SwarmEngine {
       const replay = await this.baseReplayGate({ lease, runId, worktree, board, logRel })
       if (replay !== undefined) return replay
       // v0.1.16 (100x): the touched block / seam / static rows of verify/ledger.tsv run now.
-      const models = await this.verifyModelsGate(taskId, packet, worktree, lease.stagingHead, logRel)
+      const models = await this.verifyModelsGate(wave, taskId, packet, worktree, lease.stagingHead, logRel)
       if (models !== undefined) return models
       // v0.1.16: a devops/config-only task is proven by the static audit above, not by waivers.
       const devopsOnly = this.devopsOnlyFiles(worktree, lease.stagingHead, packet)
@@ -2259,7 +2264,7 @@ export class SwarmEngine {
       const refused = await this.oneWayWaiverGate(taskId, packet, worktree, lease.stagingHead, logRel, facts, board, mode)
       if (refused !== undefined) return refused
       // v0.1.16 (100x): sync the touched test:anchor rows to this passing verify, then every touched row must hold.
-      const rows = await this.verifyRowsGate(taskId, packet, worktree, lease.stagingHead, facts, logRel)
+      const rows = await this.verifyRowsGate(wave, taskId, packet, worktree, lease.stagingHead, facts, logRel)
       if (rows !== undefined) return rows
     }
     if (unverified) {
@@ -2480,13 +2485,64 @@ export class SwarmEngine {
     return rows.filter(row => pinnedFiles(row).some(file => set.has(file)) || !same(row))
   }
 
+  /** FIX-LIVE-4: the plan as seam deferral sees it: every planned packet at its wave (fix tasks are not planned). */
+  private seamPlan(board: BoardState): SeamPlanTask[] {
+    const waveOf = new Map<string, number>()
+    for (const entry of board.waves) for (const id of entry.task_ids) waveOf.set(id, entry.wave_number)
+    return this.verifiedPackets(board).packets.flatMap(packet => {
+      const wave = waveOf.get(packet.task_id)
+      return wave === undefined ? [] : [{ task_id: packet.task_id, wave, edit_targets: packet.edit_targets, spec_card: packet.spec_card }]
+    })
+  }
+
+  /** FIX-LIVE-4: the ledger check name of a verify-ledger row. */
+  private static seamCheckOf(row: Pick<VerifyRow, 'kind' | 'property_id'>): string {
+    return `${row.kind === 'test' ? 'test' : 'model'}:${row.property_id}`
+  }
+
+  /**
+   * FIX-LIVE-4: which verify-ledger rows a task's gates leave to a later wave, and which deferred
+   * rows it inherits. `own`: rows over files of this task's declared seam consumer (deferred now);
+   * `pending`: rows an earlier task or wave deferred to a wave after this one (a fixer or a middle
+   * task never runs them early); `inherited`: rows deferred to this very task (run here, gating).
+   */
+  private seamRowsOf(wave: number, taskId: string, packet: TaskPacket, rows: readonly VerifyRow[]): { own: Map<string, { to: string; detail: string }>; pending: Set<string>; inherited: VerifyRow[] } {
+    const own = new Map<string, { to: string; detail: string }>()
+    const board = readBoard(this.repoRoot)
+    const plan = this.seamPlan(board)
+    const me = plan.find(task => task.task_id === taskId) ?? { task_id: taskId, wave, edit_targets: packet.edit_targets }
+    for (const row of rows) {
+      const to = rowSeamDeferral(plan, me, row.covered_files)
+      if (to !== undefined) own.set(row.property_id, { to: to.task_id, detail: `deferred to ${to.task_id} (seam on ${to.upstream.join(', ')})` })
+    }
+    const waveOfTarget = (target: string): number => (/^wave-\d+$/.test(target) ? Number(target.slice(5)) : (plan.find(task => task.task_id === target)?.wave ?? 0))
+    const deferred = (this.ledger().seam_deferrals ?? []).filter(item => item.status === 'DEFERRED')
+    const inheritedChecks = new Set(deferred.filter(item => item.deferred_to === taskId).map(item => item.check))
+    const laterChecks = new Set(deferred.filter(item => !inheritedChecks.has(item.check) && waveOfTarget(item.deferred_to) > wave).map(item => item.check))
+    const inherited = rows.filter(row => inheritedChecks.has(SwarmEngine.seamCheckOf(row)) && !own.has(row.property_id))
+    const pending = new Set(rows.filter(row => laterChecks.has(SwarmEngine.seamCheckOf(row)) && !own.has(row.property_id)).map(row => row.property_id))
+    return { own, pending, inherited }
+  }
+
+  /** FIX-LIVE-4: records seam-deferral rows (and a decision per new deferral) in one ledger save. */
+  private async noteSeamDeferrals(rows: readonly SeamDeferral[], decisions: readonly string[]): Promise<void> {
+    if (rows.length === 0 && decisions.length === 0) return
+    const ledger = this.ledger()
+    for (const row of rows) recordSeamDeferral(ledger, row)
+    this.saveLedger()
+    if (decisions.length === 0) return
+    await this.transact(draft => {
+      for (const decision of decisions) draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(decision, 600) })
+    })
+  }
+
   /**
    * v0.1.16 (100x): MODELS IN GATES. When the worktree has verify/ledger.tsv, every block / seam /
    * static row the task touched is re-run (`verify run <ids>`, synced in the worktree and committed
    * with the task). A failing model stops the task with PROPERTY_VIOLATED and its counterexample
    * (the gate repair gets the exact trace); an unreadable ledger is VERIFY_LEDGER_BROKEN.
    */
-  private async verifyModelsGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
+  private async verifyModelsGate(wave: number, taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
     const parsed = readVerifyLedger(worktree)
     if (parsed === undefined) return undefined
     const stop = async (code: string, detail: string): Promise<WorkerOutcome> => {
@@ -2495,9 +2551,18 @@ export class SwarmEngine {
     }
     if (parsed.errors.length > 0) return stop('VERIFY_LEDGER_BROKEN', `${VERIFY_LEDGER_PATH} does not parse: ${parsed.errors.slice(0, 2).join('; ')}`)
     const touched = this.touchedFiles(worktree, base, packet, parsed.rows)
-    const ids = this.touchedRows(worktree, base, parsed.rows, touched)
-      .filter(row => row.kind !== 'test')
-      .map(row => row.property_id)
+    // FIX-LIVE-4: a row over a declared seam consumer's files waits for the consumer (recorded
+    // DEFERRED); a row deferred to this task runs here, touched or not, and gates it.
+    const seam = this.seamRowsOf(wave, taskId, packet, parsed.rows)
+    const touchedModels = this.touchedRows(worktree, base, parsed.rows, touched).filter(row => row.kind !== 'test')
+    const deferredNow = touchedModels.filter(row => seam.own.has(row.property_id))
+    const inherited = new Set(seam.inherited.filter(row => row.kind !== 'test').map(row => row.property_id))
+    const ids = [...new Set([...touchedModels.map(row => row.property_id).filter(id => !seam.own.has(id) && !seam.pending.has(id)), ...inherited])]
+    const deferral = (row: VerifyRow): { to: string; detail: string } => seam.own.get(row.property_id) ?? { to: '-', detail: '' }
+    await this.noteSeamDeferrals(
+      deferredNow.map(row => ({ wave, scope_id: taskId, check: SwarmEngine.seamCheckOf(row), status: 'DEFERRED', deferred_to: deferral(row).to, detail: deferral(row).detail })),
+      deferredNow.map(row => `SEAM_DEFERRED ${taskId}: ${row.property_id} ${deferral(row).detail}`),
+    )
     if (ids.length === 0) return undefined
     await this.setTask(taskId, { status: 'VERIFYING', current_action: `verify run: ${ids.length} model / static row(s)` }, `${taskId}: verify run`)
     let run: Awaited<ReturnType<typeof verifyRun>>
@@ -2512,8 +2577,15 @@ export class SwarmEngine {
     await this.transact(draft => {
       draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`VERIFY_RUN ${taskId}: ${run.lines.map(line => line.line).join(' | ')}`, 600) })
     })
+    await this.noteSeamDeferrals(
+      run.lines.filter(line => inherited.has(line.id)).map(line => ({ wave, scope_id: taskId, check: `model:${line.id}`, status: line.ok ? 'PASS' : 'FAIL', deferred_to: '-', detail: line.line })),
+      [],
+    )
     const violated = failed.find(line => parsed.rows.find(row => row.property_id === line.id)?.kind !== 'static')
     if (violated !== undefined) {
+      // FIX-LIVE-4: a model over files this task may not edit is a plan fault, not the worker's.
+      const covered = parsed.rows.find(row => row.property_id === violated.id)?.covered_files ?? []
+      if (covered.some(file => !packet.edit_targets.some(target => target === file || target.startsWith(`${file}:`)))) this.qualityOf(taskId).fixOutsideTargets = true
       const cx = violated.counterexample === undefined ? '' : ` Counterexample: ${violated.counterexample}`
       const advice = modelRepairAdvice(violated.line)
       return stop('PROPERTY_VIOLATED', `model ${violated.id} failed on the changed code: ${violated.line}.${cx} ${advice} until \`verify run ${violated.id}\` passes`)
@@ -2541,12 +2613,23 @@ export class SwarmEngine {
    * VERIFY_LEDGER_BROKEN, a red never proven -> VERIFY_LEDGER_RED_UNPROVEN. A test row of a task
    * whose micro-mutation gate was waived (no mutant could run) is excused from the red check only.
    */
-  private async verifyRowsGate(taskId: string, packet: TaskPacket, worktree: string, base: string, facts: GateFacts, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
+  private async verifyRowsGate(wave: number, taskId: string, packet: TaskPacket, worktree: string, base: string, facts: GateFacts, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
     const parsed = readVerifyLedger(worktree)
     if (parsed === undefined) return undefined
-    const touched = parsed.errors.length > 0 ? [] : this.touchedFiles(worktree, base, packet, parsed.rows)
+    // FIX-LIVE-4: rows a declared seam defers are neither synced nor held here; rows deferred to
+    // this task are held here (their files join the touched set), and their result is recorded.
+    const seam = parsed.errors.length > 0 ? undefined : this.seamRowsOf(wave, taskId, packet, parsed.rows)
+    const waits = (id: string): boolean => seam !== undefined && (seam.own.has(id) || seam.pending.has(id))
+    const touched = parsed.errors.length > 0 ? [] : [...new Set([...this.touchedFiles(worktree, base, packet, parsed.rows), ...(seam?.inherited ?? []).flatMap(row => pinnedFiles(row))])]
     if (parsed.errors.length === 0) {
-      const tests = new Set(this.touchedRows(worktree, base, parsed.rows, touched).filter(row => row.kind === 'test' && row.tier !== 'waived').map(row => row.property_id))
+      const touchedTests = this.touchedRows(worktree, base, parsed.rows, touched).filter(row => row.kind === 'test')
+      const deferredNow = touchedTests.filter(row => seam?.own.has(row.property_id) === true)
+      const detail = (row: VerifyRow): { to: string; detail: string } => seam?.own.get(row.property_id) ?? { to: '-', detail: '' }
+      await this.noteSeamDeferrals(
+        deferredNow.map(row => ({ wave, scope_id: taskId, check: SwarmEngine.seamCheckOf(row), status: 'DEFERRED', deferred_to: detail(row).to, detail: detail(row).detail })),
+        deferredNow.map(row => `SEAM_DEFERRED ${taskId}: ${row.property_id} ${detail(row).detail}`),
+      )
+      const tests = new Set(touchedTests.filter(row => row.tier !== 'waived' && !waits(row.property_id)).map(row => row.property_id))
       if (tests.size > 0) {
         const red = facts.red || facts.killed > 0
         const rows = parsed.rows.map(row =>
@@ -2573,7 +2656,12 @@ export class SwarmEngine {
     const waivedMutation = facts.tested === 0 && this.ledger().waivers.some(waiver => waiver.scope_id === taskId && waiver.gate === 'micro_mutation')
     const kinds = new Map((readVerifyLedger(worktree)?.rows ?? []).map(row => [row.property_id, row.kind]))
     const problems = touchedRowProblems(worktree, parsed.errors.length > 0 ? [VERIFY_LEDGER_PATH] : touched).filter(
-      problem => !(problem.verdict === 'NEVER_FAILED' && waivedMutation && kinds.get(problem.id) === 'test'),
+      problem => !(problem.verdict === 'NEVER_FAILED' && waivedMutation && kinds.get(problem.id) === 'test') && !waits(problem.id),
+    )
+    const failedIds = new Set(problems.map(problem => problem.id))
+    await this.noteSeamDeferrals(
+      (seam?.inherited ?? []).map(row => ({ wave, scope_id: taskId, check: SwarmEngine.seamCheckOf(row), status: failedIds.has(row.property_id) ? 'FAIL' : 'PASS', deferred_to: '-', detail: failedIds.has(row.property_id) ? `${row.property_id} does not hold on ${taskId}` : `${row.property_id} holds on ${taskId}` })),
+      [],
     )
     if (problems.length === 0) return undefined
     const code = verifyLedgerCodeOf(problems)
@@ -3077,11 +3165,41 @@ export class SwarmEngine {
   // Closure gate: proofs, review, fixes
 
   private proofsDue(board: BoardState, wave: number): ProofContract[] {
+    // FIX-LIVE-4: a wave whose declared seam consumer comes later runs its PR-* there instead.
+    const due = this.seamProofWaves(board)
+    const ids = new Set<string>()
+    for (let from = 1; from <= board.total_waves; from += 1) if (due.runAt(from) === wave) for (const id of this.ownProofIds(board, from)) ids.add(id)
+    return board.outcome_anchor.proof_contract.filter(proof => ids.has(proof.id))
+  }
+
+  /** The PR-* ids wave `wave` itself produces or is gated on (before any seam deferral). */
+  private ownProofIds(board: BoardState, wave: number): Set<string> {
     const entry = board.waves[wave - 1]
     const ids = new Set(entry?.task_ids.flatMap(id => board.tasks[id]?.produces_proofs ?? []) ?? [])
     const last = wave === board.total_waves
     for (const gate of board.wave_proof_gates ?? []) if (gate.wave === wave || (gate.wave === 'FINAL' && last)) ids.add(gate.proof_id)
-    return board.outcome_anchor.proof_contract.filter(proof => ids.has(proof.id))
+    return ids
+  }
+
+  /**
+   * FIX-LIVE-4: the wave-level seam deferral: `target(w)` is the consumer wave wave w's checks
+   * wait for (undefined: none), `runAt(w)` the wave they finally run in (a chain of deferrals followed).
+   */
+  private seamProofWaves(board: BoardState): { target: (wave: number) => { wave: number; files: string[]; tasks: string[] } | undefined; runAt: (wave: number) => number } {
+    const plan = this.seamPlan(board)
+    const target = (wave: number) => waveSeamTargets(plan, wave)
+    const runAt = (wave: number): number => {
+      let at = wave
+      for (let next = target(at); next !== undefined && next.wave > at && next.wave <= board.total_waves; next = target(at)) at = next.wave
+      return at
+    }
+    return { target, runAt }
+  }
+
+  /** FIX-LIVE-4: a later wave's result for a check an earlier wave or task deferred (nothing when none did). */
+  private seamResolution(wave: number, check: string, status: 'PASS' | 'FAIL', detail: string): SeamDeferral[] {
+    const deferred = (this.ledger().seam_deferrals ?? []).some(item => item.check === check && item.status === 'DEFERRED' && item.wave < wave)
+    return deferred ? [{ wave, scope_id: `wave-${wave}`, check, status, deferred_to: '-', detail }] : []
   }
 
   /**
@@ -3100,6 +3218,16 @@ export class SwarmEngine {
     markStale(ledger, id => covered(id))
     const last = wave === board.total_waves
     this.lastProofFailures = new Map()
+    // FIX-LIVE-4: this wave's own PR-* wait for its declared seam consumer's wave: recorded, never dropped.
+    const seamWaves = this.seamProofWaves(board)
+    const runAt = seamWaves.runAt(wave)
+    const waiting = runAt === wave ? [] : board.outcome_anchor.proof_contract.filter(proof => proof.type !== 'manual_check' && this.ownProofIds(board, wave).has(proof.id))
+    const seamTarget = seamWaves.target(wave)
+    await this.noteSeamDeferrals(
+      waiting.map(proof => ({ wave, scope_id: `wave-${wave}`, check: `proof:${proof.id}`, status: 'DEFERRED', deferred_to: `wave-${runAt}`, detail: `deferred to wave ${runAt}: ${seamTarget?.tasks.join(', ') ?? ''} has a declared seam consumer (${seamTarget?.files.slice(0, 4).join(', ') ?? ''})` })),
+      waiting.length === 0 ? [] : [`SEAM_DEFERRED wave ${wave}: ${waiting.map(proof => proof.id).join(', ')} run at wave ${runAt}, after the declared seam consumer (${seamTarget?.files.slice(0, 4).join(', ') ?? ''})`],
+    )
+    const resolved: SeamDeferral[] = []
     for (const proof of this.proofsDue(board, wave)) {
       this.throwIfAborted()
       const log = `.swarm/proofs/${this.missionId}/wave-${wave}/${proof.id}.log`
@@ -3112,12 +3240,15 @@ export class SwarmEngine {
       if (cached !== undefined) {
         ledger.cached_reuse_count += 1
         out.push({ id: proof.id, type: proof.type, cmd: proof.cmd, exit_code: 0, excerpt: `cached: VERIFIED in wave ${cached.last_verified_wave}; command and covered files (${hash.slice(0, 18)}…) unchanged, not re-run`, log: cached.log_path })
+        resolved.push(...this.seamResolution(wave, `proof:${proof.id}`, 'PASS', `${proof.id} VERIFIED (cached, unchanged)`))
         continue
       }
       const run = await this.runProofCommand(proof, log, wave, hash)
       if (run.exitCode !== 0) allPassed = false
+      resolved.push(...this.seamResolution(wave, `proof:${proof.id}`, run.exitCode === 0 ? 'PASS' : 'FAIL', `${proof.id} exited ${run.exitCode}`))
       out.push({ id: proof.id, type: proof.type, cmd: proof.cmd, exit_code: run.exitCode, excerpt: run.excerpt, log })
     }
+    for (const row of resolved) recordSeamDeferral(ledger, row)
     this.saveLedger()
     this.cleanStaging()
     await this.transact(draft => {
@@ -3273,6 +3404,17 @@ export class SwarmEngine {
   }
 
   /**
+   * FIX-LIVE-4: before DONE, every check a declared seam deferred must have run and passed after
+   * it was deferred (a consumer that never ran, or failed, leaves it unresolved): never skipped at the end.
+   */
+  private seamDeferralFinalGate(): void {
+    if (this.verificationDisabled()) return
+    const open = unresolvedSeamDeferrals(this.ledger())
+    if (open.length === 0) return
+    throw new Stop('BLOCKED', `SEAM_DEFERRED_UNVERIFIED: ${oneLine(open.map(item => `${item.check} (deferred by ${item.scope_id} to ${item.deferred_to})`).join(', '), 300)} never passed after the deferral; the consumer task did not run or did not pass`)
+  }
+
+  /**
    * v0.1.16 (100x): after the integration gate's `verify run` on _staging. When every model row
    * held, passing test:anchor rows over files this wave changed are re-pinned to the merged bytes
    * (only when `repin` is non-empty: every PR-* command exited 0 on this tree); when a row failed,
@@ -3412,6 +3554,12 @@ export class SwarmEngine {
     const waveSources = waveChanged.filter(path => owned.has(path) && !isTestFilePath(path) && devopsAuditKind(path) === undefined)
     const record = (gate: IntegrationCheck['gate'], status: IntegrationCheck['status'], detail: string): void => recordIntegrationCheck(ledger, { wave, cycle, gate, status, detail })
     const failures: { gate: string; summary: string; fixes: ReviewFix[] }[] = []
+    // FIX-LIVE-4: checks over a declared seam consumer's files wait for its wave (recorded DEFERRED).
+    const seamWave = this.seamProofWaves(board).target(wave)
+    const seamRows: SeamDeferral[] = []
+    const deferTo = (check: string, detail: string): void => {
+      if (seamWave !== undefined) seamRows.push({ wave, scope_id: `wave-${wave}`, check, status: 'DEFERRED', deferred_to: `wave-${seamWave.wave}`, detail: `deferred to wave ${seamWave.wave} (declared seam consumer of ${seamWave.tasks.join(', ')}): ${detail}` })
+    }
     const fixesFor = (outcome: string, files: readonly string[], issue: string, required: string): ReviewFix[] =>
       [...new Set(files.filter(file => owned.has(file)))].slice(0, 3).map(file => ({ outcome_id: outcome, file, issue: oneLine(issue, 400), required_fix: oneLine(required, 300) }))
     const mentioned = (text: string): string[] => [...owned].filter(file => text.includes(file)).sort()
@@ -3468,11 +3616,18 @@ export class SwarmEngine {
         })
         this.throwIfAborted()
         const logRel = relative(this.repoRoot, logPath)
+        const names = replay.failing.length > 0 ? replay.failing.join('; ') : replay.verdict === 'INCONCLUSIVE' ? 'the replay could not complete' : `exit ${replay.exitCode}`
         if (replay.verdict === 'PASS') {
           record('BASE_REGRESSION_BROKEN', 'PASS', `base versions of ${legacyTests.join(', ')} pass`)
+          seamRows.push(...this.seamResolution(wave, 'replay:BASE_REGRESSION_BROKEN', 'PASS', `base versions of ${legacyTests.join(', ')} pass`))
+        } else if (seamWave !== undefined) {
+          // The suite replay runs the consumer's tests too: on a wave whose consumer is still to come
+          // it waits for that wave (the task's own base replay already held its own tests).
+          record('BASE_REGRESSION_BROKEN', 'DEFERRED', `deferred to wave ${seamWave.wave} (declared seam): ${legacyTests.join(', ')}: ${names} (log ${logRel})`)
+          deferTo('replay:BASE_REGRESSION_BROKEN', `${names} (log ${logRel})`)
         } else {
-          const names = replay.failing.length > 0 ? replay.failing.join('; ') : replay.verdict === 'INCONCLUSIVE' ? 'the replay could not complete' : `exit ${replay.exitCode}`
           record('BASE_REGRESSION_BROKEN', 'FAIL', `${legacyTests.join(', ')}: ${names} (log ${logRel})`)
+          seamRows.push(...this.seamResolution(wave, 'replay:BASE_REGRESSION_BROKEN', 'FAIL', `${names} (log ${logRel})`))
           const files = sources.filter(file => owned.has(file))
           failures.push({
             gate: 'BASE_REGRESSION_BROKEN',
@@ -3493,8 +3648,17 @@ export class SwarmEngine {
       const reconciled = reconcileMergedVerifyLedger(mergedText)
       const verifyLedger = parseVerifyLedger(reconciled)
       if (reconciled !== mergedText) writeFileAtomic(ledgerFile, reconciled, 0o644)
-      const models = await verifyRun(staging, [], { write: true }).catch((error: unknown) => ({ ok: false, lines: [] as RunLine[], errors: [messageOf(error)], unsettled: [] as RowStatus[] }))
+      // FIX-LIVE-4: rows over the declared seam consumer's files wait for its wave; the rest run now.
+      const consumerFiles = new Set(seamWave?.files ?? [])
+      const waiting = verifyLedger.errors.length > 0 ? [] : verifyLedger.rows.filter(row => row.kind !== 'test' && row.covered_files.some(file => consumerFiles.has(file)))
+      for (const row of waiting) deferTo(SwarmEngine.seamCheckOf(row), `${row.property_id} covers ${row.covered_files.filter(file => consumerFiles.has(file)).join(', ')}`)
+      const runIds = verifyLedger.rows.filter(row => row.kind !== 'test' && !waiting.includes(row)).map(row => row.property_id)
+      const models =
+        waiting.length > 0 && runIds.length === 0
+          ? { ok: true, lines: [] as RunLine[], errors: [] as string[], unsettled: [] as RowStatus[] }
+          : await verifyRun(staging, waiting.length > 0 ? runIds : [], { write: true }).catch((error: unknown) => ({ ok: false, lines: [] as RunLine[], errors: [messageOf(error)], unsettled: [] as RowStatus[] }))
       this.throwIfAborted()
+      for (const line of models.lines) seamRows.push(...this.seamResolution(wave, `model:${line.id}`, line.ok ? 'PASS' : 'FAIL', line.line))
       // v0.1.16: the wave gate fails only on rows that fail, are BROKEN or STALE on the merged tree,
       // never on a merely unsettled one (NEVER_FAILED, NEVER_RUN, a skipped test row); `verify run`'s
       // exit 1 on those stays a CLI rule.
@@ -3505,7 +3669,8 @@ export class SwarmEngine {
       const held = models.errors.length === 0 && bad.length === 0
       this.settleStagingVerifyLedger(wave, mergedText, reconciled, held, runnable.length > 0 && failed.length === 0 ? waveChanged : [])
       const ran = models.lines.filter(line => !line.line.startsWith('skip '))
-      record('PROPERTY_MODELS', held ? 'PASS' : 'FAIL', models.errors.length > 0 ? `${VERIFY_LEDGER_PATH}: ${models.errors.slice(0, 2).join('; ')}` : bad.length === 0 ? `${ran.length} model / static row(s) hold on the merged tree` : bad.map(line => line.line).join(' | '))
+      const waitNote = waiting.length === 0 ? '' : `; ${waiting.length} deferred to wave ${seamWave?.wave ?? '?'} (declared seam): ${waiting.map(row => row.property_id).join(', ')}`
+      record('PROPERTY_MODELS', held ? 'PASS' : 'FAIL', models.errors.length > 0 ? `${VERIFY_LEDGER_PATH}: ${models.errors.slice(0, 2).join('; ')}` : bad.length === 0 ? `${ran.length} model / static row(s) hold on the merged tree${waitNote}` : `${bad.map(line => line.line).join(' | ')}${waitNote}`)
       if (!held) {
         const covered = (id: string): string[] => verifyLedger.rows.find(row => row.property_id === id)?.covered_files ?? []
         const files = models.errors.length > 0 ? [...owned].filter(file => file === VERIFY_LEDGER_PATH) : bad.flatMap(line => covered(line.id))
@@ -3531,7 +3696,13 @@ export class SwarmEngine {
         })
       }
     }
+    for (const row of seamRows) recordSeamDeferral(ledger, row)
     this.saveLedger()
+    if (seamRows.some(row => row.status === 'DEFERRED')) {
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`SEAM_DEFERRED wave ${wave}: ${seamRows.filter(row => row.status === 'DEFERRED').map(row => row.check).join(', ')} run at wave ${seamWave?.wave ?? '?'}, after the declared seam consumer`, 600) })
+      })
+    }
     if (failures.length === 0) return undefined
     const fixes = failures.flatMap(item => item.fixes)
     const summary = failures.map(item => item.summary).join('; ')
@@ -3558,6 +3729,7 @@ export class SwarmEngine {
     }
     // v0.1.16: the pre-review $0 workflow audit of every .github/ or CODEOWNERS file the wave changed.
     const waveAudit = this.auditWaveDevops(waveBase, board.staging_branch)
+    const seamWave = this.seamProofWaves(board).target(wave)
     const prompt = buildOpusReviewerPrompt({
       ...(waveAudit === undefined || waveAudit.findings.length === 0 ? {} : { workflow_audit: formatAuditDigest(waveAudit) }),
       mission: this.missionContext(board),
@@ -3568,6 +3740,7 @@ export class SwarmEngine {
         tasks: entry.task_ids.map(id => packets.find(packet => packet.task_id === id) as TaskPacket),
         required_ids: required,
         ...(scope.final ? {} : { active_wave_outcomes: scope.active, deferred_future_outcomes: scope.deferred }),
+        ...(seamWave === undefined ? {} : { seam_deferred: { wave: seamWave.wave, files: seamWave.files } }),
       },
       proofs,
       staging_branch: board.staging_branch,
@@ -3900,6 +4073,7 @@ export class SwarmEngine {
     await this.verifyFinalProofs()
     this.coverageGate()
     this.verifyLedgerFinalGate()
+    this.seamDeferralFinalGate()
     const board = readBoard(this.repoRoot)
     const manual = board.outcome_anchor.proof_contract.filter(proof => proof.type === 'manual_check')
     if (manual.length > 0) {
@@ -4103,7 +4277,7 @@ function readFileOrNull(path: string): Buffer | null {
 type GateFacts = { red: boolean; killed: number; tested: number; sites: number; timedOut: number; perFile: Record<string, OneWayMutants> }
 
 /** v0.1.16 Michelin: one task's FPY inputs, gathered as the run goes. */
-type QualityFacts = { gatefix: boolean; gateFailed: boolean; reviewFailed: boolean; fixCycles: number; lintCaughtInLoop: boolean; missingSpecEscalation: boolean; reworkTokens: number; totalTokens: number }
+type QualityFacts = { gatefix: boolean; gateFailed: boolean; reviewFailed: boolean; fixCycles: number; lintCaughtInLoop: boolean; missingSpecEscalation: boolean; reworkTokens: number; totalTokens: number; fixOutsideTargets?: boolean }
 
 /** Billed tokens of one ledger row: fresh input + cache read + cache creation + output. */
 function billedOf(entry: Pick<AgentTokenLedgerEntry, 'fresh_input_tokens' | 'cache_read_input_tokens' | 'cache_creation_input_tokens' | 'output_tokens'>): number {

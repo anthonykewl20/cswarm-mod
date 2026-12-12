@@ -218,7 +218,7 @@ const INVARIANT_GATE_CODES = /^BASE_REGRESSION_BROKEN$/
 /** The swarm engine's VERIFY_GATE_CODES (proof gates and verify-ledger stops) plus the post-merge verify. */
 const VERIFY_GATE_CODES = /^(?:INTEGRATION_MERGE_VERIFY_FAILED|BUGFIX_[A-Z_]+|WEAK_TESTS_SURVIVED_ALL_MUTANTS|PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|PROPERTY_VIOLATED|VERIFY_LEDGER_[A-Z_]+)$/
 /** The remaining code gates of shared/ui-state.ts CODE_GATE_FAILURE, and the one-way-door proofs. */
-const PROOF_GATE_CODES = /^(?:SURVIVING_MUTANT|WEAK_TESTS_[A-Z_]+|TEST_TAMPER_[A-Z_]+|DEVOPS-\d+|WORKFLOW_AUDIT_FAILED|UNCOVERED_CODE_NO_RULE|PROOF_LEDGER_UNVERIFIED|MODEL_SIX_QUESTIONS_INCOMPLETE|ONE_WAY_DOOR_[A-Z_]+)$/
+const PROOF_GATE_CODES = /^(?:SURVIVING_MUTANT|WEAK_TESTS_[A-Z_]+|TEST_TAMPER_[A-Z_]+|DEVOPS-\d+|WORKFLOW_AUDIT_FAILED|UNCOVERED_CODE_NO_RULE|PROOF_LEDGER_UNVERIFIED|SEAM_DEFERRED_UNVERIFIED|MODEL_SIX_QUESTIONS_INCOMPLETE|ONE_WAY_DOOR_[A-Z_]+)$/
 
 /** The telemetry category of a stop code (`VERIFY_FAILED` -> VERIFY_FAIL, ...). */
 export function failureCategoryOfCode(code: string): TelemetryFailureCategory {
@@ -316,16 +316,18 @@ export type FaultSignals = {
   reviewFailed?: boolean
   /** The attempt escalated because its contract (not a file) was missing something. */
   missingSpecEscalation?: boolean
+  /** FIX-LIVE-4: a gate failed on a check whose fix lies outside the task's edit_targets (the plan split it wrong). */
+  fixOutsideTargets?: boolean
 }
 
 /**
- * Where a task's fault entered, first match wins: PLAN_OMISSION (plan-check codes fired, or the
- * attempt escalated for a missing spec); LINT_CAUGHT_IN_LOOP (agent-lint caught it in the loop and
+ * Where a task's fault entered, first match wins: PLAN_OMISSION (plan-check codes fired, the
+ * attempt escalated for a missing spec, or a gate failed where only another task's files could fix it); LINT_CAUGHT_IN_LOOP (agent-lint caught it in the loop and
  * neither the gate nor the review failed afterwards); MODEL_DRIFT (the gate or the review failed
  * with no plan omission); NONE otherwise.
  */
 export function attributeFault(signals: FaultSignals): TelemetryFaultAttribution {
-  if ((signals.planCheckCodes ?? []).length > 0 || signals.missingSpecEscalation === true) return 'PLAN_OMISSION'
+  if ((signals.planCheckCodes ?? []).length > 0 || signals.missingSpecEscalation === true || signals.fixOutsideTargets === true) return 'PLAN_OMISSION'
   const failedLate = signals.gateFailed === true || signals.reviewFailed === true
   if (signals.lintCaughtInLoop === true && !failedLate) return 'LINT_CAUGHT_IN_LOOP'
   if (failedLate) return 'MODEL_DRIFT'
