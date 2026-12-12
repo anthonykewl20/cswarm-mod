@@ -14,7 +14,7 @@ import { loadAgentLintRules } from '../supervisor/agent-lint'
 import { updateBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
 import { writeBoundPackets } from '../supervisor/packet-store'
-import { planCheck, planCheckTask, THRESHOLD_LOGIC } from '../supervisor/plan-check'
+import { planCheck, planCheckTask, planCheckWarnings, THRESHOLD_LOGIC } from '../supervisor/plan-check'
 import { runDeterministicCommand } from '../supervisor/deterministic-runner'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { oneWaySignalsOf, preparePlanScaffold, repoImportsOf } from '../supervisor/plan-prep'
@@ -238,9 +238,9 @@ describe('P0-1a · MISSING_SEAM follows the import graph, never shared test file
   it('P0-1a: the torture replay (T2 shares only test/escrow.test.js with T1) plans with no MISSING_SEAM', { timeout: 60_000 }, async () => {
     const result = await planReplay(repoOf(TORTURE.files), TORTURE.tasks, TORTURE.board)
     expect(seamIssues(issuesOf(result))).toEqual([])
-    // FIX-FINAL: the YAML-only one_way T4 needs no test target (owner P0-3 contract); the draft is
-    // held only by its sprayed literals (all 10 in every card, F3), and plans once each is trimmed.
-    expect(issuesOf(result).map(issue => `${issue.task_id}:${issue.code}`)).toEqual(['undefined:PLAN_CHECK_DROPPED_LITERAL'])
+    // FIX-FINAL: the YAML-only one_way T4 needs no test target (owner P0-3 contract). FIX-FINAL-3
+    // (F8): its sprayed literals (all 10 in every card) only warn, so the draft plans as is.
+    expect(result).toBe('PLANNED')
     expect(await planReplay(repoOf(TORTURE.files), trimTortureLiterals(clone(TORTURE.tasks)), TORTURE.board)).toBe('PLANNED')
   })
 
@@ -1107,12 +1107,13 @@ describe('W1-A r2 · evidence replay: the two rejected Opus orch-w1 drafts', () 
   }
 
   it('both drafts pass plan-check (no false one_way or seam refusal); the real doors are still enforced', () => {
-    // FIX-FINAL: no false one_way, seam or NEEDS_CHECK refusal (T4 is a YAML-only one_way door); the
-    // torture draft is held only by its sprayed literals (F3), and trimming them clears it.
+    // FIX-FINAL: no false one_way, seam or NEEDS_CHECK refusal (T4 is a YAML-only one_way door).
+    // FIX-FINAL-3 (F8): the torture draft's sprayed literals are a warning, not an issue.
     for (const name of ['torture', 'seam-live']) {
       const { root, tasks } = replay(name)
       const found = planCheck({ tasks, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }).map(issue => `${issue.task_id}:${issue.code}`)
-      expect(found, name).toEqual(name === 'torture' ? ['undefined:PLAN_CHECK_DROPPED_LITERAL'] : [])
+      expect(found, name).toEqual([])
+      expect(planCheckWarnings({ tasks }).map(item => item.code), name).toEqual(name === 'torture' ? ['PLAN_CHECK_SPRAYED_LITERALS'] : [])
       expect(planCheck({ tasks: trimTortureLiterals(tasks), missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }), name).toEqual([])
     }
     const { root, tasks } = replay('torture')

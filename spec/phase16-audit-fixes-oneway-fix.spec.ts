@@ -155,10 +155,10 @@ describe('P0-3 r3: per-file proof for JS files (F15, F17)', () => {
     return run
   }
 
-  it('F15 A: fee.js fully killed does not vouch for a changed src/Pay.vue no check reads', { timeout: SLOW }, async () => {
+  it('F15 A (FIX-FINAL-3 F7): fee.js fully killed never vouches for src/Pay.vue: the NON-JS file rests on its four gates, its uncaught revert an advisory', { timeout: SLOW }, async () => {
     const run = await twoFiles('src/Pay.vue', '<script>\nexport default { methods: { pay(n) { return 0 } } }\n</script>\n', '<script>\nexport default { methods: { pay(n) { return n > 100 ? n * 2 : 0 } } }\n</script>\n')()
-    expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: .*restoring src\/Pay\.vue to base/)
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect(run.board.decisions.map(item => item.decision).join('\n')).toContain("ONE_WAY_DOOR T1: proven; advisory: restoring src/Pay.vue to base leaves verify_cmd and the task's PR-* passing")
   })
 
   it('F15 B: fee.js fully killed does not vouch for a string-only change to src/refund.js', { timeout: SLOW }, async () => {
@@ -534,14 +534,14 @@ describe('P0-3 r3b (FIX-FINAL): non-JS-only one-way doors plan and pass on the f
     expect(tool?.description).toContain('A one_way task editing JS and non-JS files needs a test file in its edit_targets, a test-runner verify_cmd or a PR-* only it produces.')
   })
 
-  it('FIX-FINAL: the non-JS revert is advisory alone, blocking beside JS; both name the test edit target', async () => {
+  it('FIX-FINAL-3 (F7): the non-JS revert is advisory alone and beside JS; both name the test edit target', async () => {
     const files = [nonjs('package.json'), nonjs('deploy/app.yml')]
     const named = await judge({ files, revert: missed, tests: ['test/pkg.test.js', 'test/app.test.js'] })
     expect(named).toEqual({ ok: true, notes: ["advisory: restoring package.json, deploy/app.yml to base leaves verify_cmd and the task's PR-* passing; test/pkg.test.js (an edit target) failing when package.json, deploy/app.yml are restored to base would pin it"] })
     const mixed = await judge({ files: [js(), ...files], revert: missed, tests: ['test/pkg.test.js'] })
-    expect(mixed).toEqual({ ok: false, code: 'ONE_WAY_DOOR_UNPROVEN', planFault: false, detail: "one-way door: non-JS restoring package.json, deploy/app.yml to base leaves verify_cmd and the task's PR-* passing; make test/pkg.test.js (an edit target) fail when package.json, deploy/app.yml are restored to base" })
+    expect(mixed).toEqual({ ok: true, notes: ["advisory: restoring package.json, deploy/app.yml to base leaves verify_cmd and the task's PR-* passing; test/pkg.test.js (an edit target) failing when package.json, deploy/app.yml are restored to base would pin it"] })
     const bare = await judge({ files: [js(), ...files], revert: missed })
-    expect(bare.ok ? '' : bare.detail).toBe("one-way door: non-JS restoring package.json, deploy/app.yml to base leaves verify_cmd and the task's PR-* passing; add a check (test or PR-*) that fails when package.json, deploy/app.yml are restored to base")
+    expect(bare).toEqual({ ok: true, notes: ["advisory: restoring package.json, deploy/app.yml to base leaves verify_cmd and the task's PR-* passing; a check (test or PR-*) that fails when package.json, deploy/app.yml are restored to base would pin it"] })
     expect(await judge({ files: [js(), ...files], revert: caught, tests: ['test/pkg.test.js'] })).toEqual({ ok: true, notes: [] })
   })
 })

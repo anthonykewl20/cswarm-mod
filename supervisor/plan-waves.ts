@@ -39,8 +39,8 @@ import type {
 import { isTestFilePath } from './anti-slack'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
-import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck } from './plan-check'
-import type { PlanCheckTask } from './plan-check'
+import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckWarnings } from './plan-check'
+import type { PlanCheckTask, PlanWarning } from './plan-check'
 import { missionLiteralsOf, repoImportsOf, repoOneWaySignals } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
@@ -86,6 +86,8 @@ export type PlanResult = {
   board_path: string
   packets_path: string
   plan_path: string
+  /** F8: non-blocking plan-check warnings (literal spray); absent when there are none. */
+  warnings?: PlanWarning[]
 }
 
 type Candidate = {
@@ -708,8 +710,8 @@ function packedOrUndefined(tasks: readonly Candidate[], maxPerWave: number, admi
  * `waves` (v0.1.16 audit) is the packing about to be written: merged tasks sit before its wave 1,
  * and the seam check follows 1-hop imports into files an earlier wave edits.
  */
-function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks: readonly Candidate[], merged: readonly PlanCheckTask[] = [], waves?: readonly (readonly string[])[]): PlanIssue[] {
-  const checked: PlanCheckTask[] = tasks.map(task => ({
+function checkedOf(tasks: readonly Candidate[]): PlanCheckTask[] {
+  return tasks.map(task => ({
     task_id: task.task_id,
     contract: task.payload.contract,
     edit_targets: task.payload.edit_targets,
@@ -719,6 +721,16 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
     verify_cmd: task.payload.verify_cmd,
     ...(task.raw.spec_card === undefined ? {} : { spec_card: task.raw.spec_card as SpecCard }),
   }))
+}
+
+/** F8: the plan's non-blocking warnings, each ending with what to do; `{}` when there are none. */
+function michelinPlanWarnings(tasks: readonly Candidate[]): { warnings?: PlanWarning[] } {
+  const warnings = planCheckWarnings({ tasks: checkedOf(tasks) }).map(item => ({ ...item, message: `${item.message}; the plan is written: to apply this, fix those spec_cards, re-measure and plan_waves again` }))
+  return warnings.length === 0 ? {} : { warnings }
+}
+
+function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks: readonly Candidate[], merged: readonly PlanCheckTask[] = [], waves?: readonly (readonly string[])[]): PlanIssue[] {
+  const checked = checkedOf(tasks)
   if (!checked.some(task => task.spec_card !== undefined)) return []
   const ids = new Set(checked.map(task => task.task_id))
   const waveById = new Map<string, number>(merged.map(task => [task.task_id, 0]))
@@ -954,6 +966,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
     board_path: boardPath,
     packets_path: packetsPath,
     plan_path: planPath,
+    ...michelinPlanWarnings(tasks),
   }
 }
 
@@ -976,6 +989,8 @@ export type ReplanResult = {
   total_waves: number
   waves: { wave_number: number; task_ids: string[]; worker_ids: string[]; reviewer_id: string }[]
   removed_task_ids: string[]
+  /** F8: non-blocking plan-check warnings (literal spray); absent when there are none. */
+  warnings?: PlanWarning[]
 }
 
 /**
@@ -1130,6 +1145,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
         reviewer_id: wave.reviewer_id,
       })),
       removed_task_ids: removed.filter(id => !byId.has(id)),
+      ...michelinPlanWarnings(tasks),
     }
   })
 }

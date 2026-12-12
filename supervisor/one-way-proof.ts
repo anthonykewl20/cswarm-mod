@@ -6,8 +6,8 @@
 // none of its mutants sampled, its revert mutant (the file restored to base) fails verify_cmd or a
 // task-owned PR-*. A refactor with no mutable changed line whose revert survives is labelled unproven.
 // NON-JS (everything else, owner P0-3 contract): exactly 0 counted waivers, the strict workflow audit
-// on touched .github files, agent-lint on the NON-JS files and every task-owned PR-* exiting 0. In a
-// NON-JS-only task their revert mutant is only an advisory note; beside JS files it must be caught.
+// on touched .github files, agent-lint on the NON-JS files and every task-owned PR-* exiting 0. Their
+// revert mutant is only an advisory note, in a NON-JS-only task and beside JS files alike (F7).
 // Both: 0 counted waivers, the strict workflow audit, every task-owned PR-* exits 0 and writes no
 // tracked file or edit target. A mutant that crashed or timed out is detected, never a real kill
 // (mutantOutcome, shared with verify run/mutate).
@@ -127,7 +127,7 @@ export function mutantOutcome(run: { failed: boolean; timedOut: boolean; crashed
 /**
  * A shell check's failing exit that is no assertion verdict: it was killed by a signal (the runner
  * reports 128 + n, so >= 128) or could not run (126 not executable, 127 not found). Every other
- * non-zero code, 1 to 125, is an assertion verdict and a real kill: mocha exits with its failure
+ * non-zero code, 1 to 125 but 124 (the `timeout` utility's timeout, see revertOutcome), is an assertion verdict and a real kill: mocha exits with its failure
  * count and a `set -e` script passes through the failing command's own code.
  */
 export function shellCheckCrashed(exitCode: number): boolean {
@@ -209,9 +209,12 @@ function jsRevertSurvived(file: OneWayFile, gate: 'none' | 'idle' | 'unsampled',
   return `one-way door: ${sampled} ${passing}; add a test that fails on its old bytes, or a passing block/seam verify model row pinning it`
 }
 
-/** P0-3 r3 (J8, F4): a revert mutant is detected only by a check that failed an assertion; a timed-out or crashed run proves nothing. */
+/** The `timeout` utility's exit code when the command it wraps hangs (F10): a timeout, not a verdict. */
+export const SHELL_TIMEOUT_EXIT = 124
+
+/** P0-3 r3 (J8, F4): a revert mutant is detected only by a check that failed an assertion; a timed-out (engine timeout or exit 124) or crashed run proves nothing. */
 export function revertOutcome(run: { exitCode: number; timedOut: boolean }): MutantOutcome {
-  return mutantOutcome({ failed: run.exitCode !== 0, timedOut: run.timedOut, crashed: shellCheckCrashed(run.exitCode) })
+  return mutantOutcome({ failed: run.exitCode !== 0, timedOut: run.timedOut || run.exitCode === SHELL_TIMEOUT_EXIT, crashed: shellCheckCrashed(run.exitCode) })
 }
 
 export function revertCaught(run: { exitCode: number; timedOut: boolean }): boolean {
@@ -313,9 +316,8 @@ export async function judgeOneWayDoor(input: {
     if (input.mode === 'refactor' && file.sites === 0) notes.push(`behaviour-preserving refactor (unproven): ${file.path}`)
     else return unproven(`${jsRevertSurvived(file, 'unsampled', held ? revert.by : undefined)}${deadChecks(revert)}`)
   }
-  // Owner P0-3 contract: a NON-JS-only door is proven by the gates above, so its surviving revert
-  // is advisory. In a task that also edits JS, the NON-JS files still need a check (plan-check's
-  // ONE_WAY_NEEDS_CHECK demands one at plan time).
+  // Owner P0-3 contract, per file type (F7): NON-JS files are proven by the gates above, so their
+  // surviving revert is advisory, alone or beside JS files (whose own proof ran above).
   if (other.length > 0) {
     const revert = await input.revert(other)
     if (!revertHeld(revert)) {
@@ -323,7 +325,6 @@ export async function judgeOneWayDoor(input: {
       const test = input.tests?.[0]
       const restored = `restoring ${list} to base leaves verify_cmd and the task's PR-* passing${deadChecks(revert)}`
       const when = `when ${list} ${other.length > 1 ? 'are' : 'is'} restored to base`
-      if (js.length > 0) return unproven(`one-way door: non-JS ${restored}; ${test === undefined ? 'add a check (test or PR-*) that fails' : `make ${test} (an edit target) fail`} ${when}`)
       notes.push(`advisory: ${restored}; ${test === undefined ? 'a check (test or PR-*) that fails' : `${test} (an edit target) failing`} ${when} would pin it`)
     }
   }

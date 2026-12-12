@@ -14,7 +14,7 @@ import { isVerifyScratchPath } from '../shared/verify-paths'
 import type { SpecCard, TaskPacket } from '../shared/schemas'
 import { judgeOneWayDoor } from '../supervisor/one-way-proof'
 import type { OneWayFile } from '../supervisor/one-way-proof'
-import { planCheck } from '../supervisor/plan-check'
+import { planCheck, planCheckWarnings } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { oneWaySignalsOf, repoImportsOf } from '../supervisor/plan-prep'
 import { repoOneWaySignals } from '../supervisor/plan-waves'
@@ -106,17 +106,17 @@ describe('FIX-FINAL Y2/F1 · a NON-JS-only one-way door is proven by the four ga
     expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: src\/fee\.js \(\.js, \d+ mutable changed-line site\(s\), 0 own mutants tested\): make verify_cmd a test runner/)
   })
 
-  it('a JS file beside a NON-JS one still needs the NON-JS revert caught (the plan-time NEEDS_CHECK case)', async () => {
+  it('FIX-FINAL-3 (F7): a JS file beside a NON-JS one: the NON-JS revert is advisory there too', async () => {
     const js: OneWayFile = { path: 'src/a.js', cls: 'js', sites: 3, mutants: { killed: 3, tested: 3, timedOut: 0 } }
     const nonjs: OneWayFile = { path: 'package.json', cls: 'non-js', sites: 0, mutants: { killed: 0, tested: 0, timedOut: 0 } }
     const base = { waivers: [], models: [], verifyCmd: 'node --test', mode: 'feature', audit: { warnings: [], waivers: [] }, proofs: async () => ({ runs: [], shared: [] }), lint: () => [], revert: async () => ({ detected: false, by: '' }) }
     expect((await judgeOneWayDoor({ ...base, files: [nonjs] })).ok).toBe(true)
-    expect(await judgeOneWayDoor({ ...base, files: [js, nonjs] })).toMatchObject({ ok: false, code: 'ONE_WAY_DOOR_UNPROVEN' })
+    expect(await judgeOneWayDoor({ ...base, files: [js, nonjs] })).toMatchObject({ ok: true, notes: [expect.stringMatching(/^advisory: restoring package\.json to base/)] })
   })
 })
 
 // =============================================================================================
-// F2 + F3 plan time: NEEDS_CHECK only for mixed tasks; the literal-spray refusal
+// F2 + F3 plan time: NEEDS_CHECK only for mixed tasks; the literal-spray check (a warning since FIX-FINAL-3 F8)
 
 const TORTURE = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'phase16-audit-torture.json'), 'utf8')) as { files: Record<string, string>; tasks: PlanCheckTask[] }
 const SEAM_LIVE = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'phase16-audit-seam-live.json'), 'utf8')) as { files: Record<string, string>; tasks: PlanCheckTask[] }
@@ -139,22 +139,28 @@ const task = (id: string, literals: string[], over: Partial<PlanCheckTask> = {})
   ...over,
 })
 
-describe('FIX-FINAL F1/F3 · the replayed drafts: T4 needs no test target, the sprayed literals are refused', () => {
-  it('torture: the YAML-only one_way T4 (no test target, no owned PR-*) raises no issue; the draft is held only by its sprayed literals', () => {
-    expect(checkOf(TORTURE)).toEqual(['-:PLAN_CHECK_DROPPED_LITERAL'])
+describe('FIX-FINAL F1/F3 · the replayed drafts: T4 needs no test target, the sprayed literals warn', () => {
+  it('torture: the YAML-only one_way T4 (no test target, no owned PR-*) raises no issue; the sprayed literals only warn', () => {
+    expect(checkOf(TORTURE)).toEqual([])
+    expect(planCheckWarnings({ tasks: TORTURE.tasks }).map(item => item.code)).toEqual(['PLAN_CHECK_SPRAYED_LITERALS'])
+    expect(planCheckWarnings({ tasks: trimTortureLiterals(TORTURE.tasks) })).toEqual([])
     const t4 = trimTortureLiterals(TORTURE.tasks).find(item => item.task_id === 'T4') as PlanCheckTask & { produces_proofs?: string[] }
     expect([t4.edit_targets, t4.produces_proofs, t4.spec_card?.door_type]).toEqual([['.github/workflows/release.yml'], [], 'one_way'])
     expect(checkOf(TORTURE, trimTortureLiterals(TORTURE.tasks))).toEqual([])
     expect(checkOf(SEAM_LIVE)).toEqual([])
   })
 
-  it('the spray refusal names the count, three literals and the fix', () => {
-    const issues = planCheck({ tasks: [task('a', ['A1', 'B2', 'C3', 'D4']), task('b', ['A1', 'B2', 'C3', 'D4']), task('c', ['A1', 'B2', 'C3', 'D4'])], missionLiterals: [] })
-    expect(issues).toEqual([{ code: 'PLAN_CHECK_DROPPED_LITERAL', message: '4 literals ("A1", "B2", "C3" (+1)) are in the spec_card.verbatim_literals of all 3 tasks; keep in each task only the mission literals its own edited files must contain (agent-lint fails every one they lack)' }])
+  it('the spray warning names the count, the literals, the tasks and the fix; it is never an issue', () => {
+    const tasks = [task('a', ['A1', 'B2', 'C3', 'D4']), task('b', ['A1', 'B2', 'C3', 'D4']), task('c', ['A1', 'B2', 'C3', 'D4'])]
+    expect(planCheck({ tasks, missionLiterals: [] })).toEqual([])
+    expect(planCheckWarnings({ tasks })).toEqual([{ code: 'PLAN_CHECK_SPRAYED_LITERALS', message: '4 literals ("A1", "B2", "C3", "D4") are each in the spec_card.verbatim_literals of 3 or more tasks (a, b, c); keep in each task\'s verbatim_literals only the literals its own edit_targets must contain (agent-lint fails a task whose files lack one)' }])
   })
 
-  it('legit plans are never refused: shared producer/consumer literals, two tasks, two shared literals, an uncarded task', () => {
-    const ok = (tasks: PlanCheckTask[]) => expect(planCheck({ tasks, missionLiterals: [] })).toEqual([])
+  it('no warning: shared producer/consumer literals, two tasks, two shared literals, an uncarded task', () => {
+    const ok = (tasks: PlanCheckTask[]) => {
+      expect(planCheck({ tasks, missionLiterals: [] })).toEqual([])
+      expect(planCheckWarnings({ tasks })).toEqual([])
+    }
     ok([task('a', ['X-Fee', 'X-Payout', 'E1']), task('b', ['X-Fee', 'X-Payout', 'E2'])])
     ok([task('a', ['X-Fee', 'X-Payout', 'E1']), task('b', ['X-Fee', 'X-Payout', 'E2']), task('c', ['X-Fee', 'X-Payout'])])
     ok([task('a', ['A1', 'B2', 'C3']), task('b', ['A1', 'B2', 'C3']), task('c', ['A1', 'B2'])])

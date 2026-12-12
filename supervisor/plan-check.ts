@@ -27,6 +27,9 @@ export type PlanCheckCode =
 
 export type PlanCheckTask = Pick<TaskPacket, 'task_id' | 'contract' | 'edit_targets' | 'read_only_refs' | 'depends_on' | 'spec_card'> & { produces_proofs?: readonly string[]; verify_cmd?: string }
 export type PlanIssue = { code: PlanCheckCode; message: string; task_id?: string }
+/** F8: a plan-wide finding that never blocks; plan_waves returns it beside the written plan. */
+export const PLAN_CHECK_SPRAYED_LITERALS = 'PLAN_CHECK_SPRAYED_LITERALS'
+export type PlanWarning = { code: typeof PLAN_CHECK_SPRAYED_LITERALS; message: string }
 export type PlanCheckContext = {
   /** The whole plan, so depends_on can be resolved; absent means no seam check. */
   tasks?: readonly PlanCheckTask[]
@@ -225,8 +228,9 @@ function cardIssues(task: PlanCheckTask, ctx: PlanCheckContext): PlanIssue[] {
 
   // v0.1.16 P0-3 (owner contract): a non-JS-only one_way task is proven by 0 waivers, the strict
   // audit, agent-lint and its PR-* at run time, so it needs no check here. A task that also edits JS
-  // logic needs one that can kill the JS file's mutants: a test target, a test-runner verify_cmd, or
-  // a PR-* no other task lists (the run-time proof still demands the kills).
+  // logic needs one for the JS files only (F7: its non-JS files are proven by those same four gates,
+  // their revert advisory): a check that can kill the JS file's mutants, i.e. a test target, a
+  // test-runner verify_cmd, or a PR-* no other task lists (the run-time proof still demands the kills).
   if (card.door_type === 'one_way') {
     const targets = list(task.edit_targets).map(filePathOf)
     const js = targets.filter(path => classifyOneWayPath(path) === 'js')
@@ -251,19 +255,26 @@ function needsCheckMessage(id: string, js: readonly string[]): string {
 }
 
 /**
- * F3: the same >= SPRAY_MIN literals in the spec_card of every one of >= SPRAY_MIN carded tasks is a
- * copied list, not per-task literals: agent-lint fails each one a task's own files never contain.
+ * F3 + F8: >= SPRAY_MIN literals each in the spec_card of >= SPRAY_MIN tasks looks like a copied list,
+ * not per-task literals (agent-lint fails each one a task's own files never contain). Tasks may
+ * genuinely share literals, so it is a warning, never a refusal.
  */
 const SPRAY_MIN = 3
 
-function sprayedLiterals(tasks: readonly PlanCheckTask[]): PlanIssue | undefined {
-  const carded = tasks.filter(task => task.spec_card !== undefined)
-  if (carded.length < SPRAY_MIN) return undefined
-  const [first, ...rest] = carded.map(task => new Set(list(task.spec_card?.verbatim_literals)))
-  const shared = [...(first ?? [])].filter(literal => rest.every(set => set.has(literal)))
+function sprayedLiterals(tasks: readonly PlanCheckTask[]): PlanWarning | undefined {
+  const cards = tasks.filter(task => task.spec_card !== undefined).map(task => ({ id: task.task_id, literals: new Set(list(task.spec_card?.verbatim_literals)) }))
+  const all = [...new Set(cards.flatMap(card => [...card.literals]))]
+  const shared = all.filter(literal => cards.filter(card => card.literals.has(literal)).length >= SPRAY_MIN)
   if (shared.length < SPRAY_MIN) return undefined
-  const named = `${shared.slice(0, 3).map(item => JSON.stringify(item)).join(', ')}${shared.length > 3 ? ` (+${shared.length - 3})` : ''}`
-  return { code: PLAN_CHECK_DROPPED_LITERAL, message: `${shared.length} literals (${named}) are in the spec_card.verbatim_literals of all ${carded.length} tasks; keep in each task only the mission literals its own edited files must contain (agent-lint fails every one they lack)` }
+  const ids = cards.filter(card => shared.some(literal => card.literals.has(literal))).map(card => card.id)
+  const named = `${shared.slice(0, 5).map(item => JSON.stringify(item)).join(', ')}${shared.length > 5 ? ` (+${shared.length - 5})` : ''}`
+  return { code: PLAN_CHECK_SPRAYED_LITERALS, message: `${shared.length} literals (${named}) are each in the spec_card.verbatim_literals of ${SPRAY_MIN} or more tasks (${ids.join(', ')}); keep in each task's verbatim_literals only the literals its own edit_targets must contain (agent-lint fails a task whose files lack one)` }
+}
+
+/** F8: the non-blocking plan-wide warnings (literal spray); none for a plan with no spec_card. */
+export function planCheckWarnings(input: Pick<PlanCheckInput, 'tasks'> & Partial<PlanCheckInput>): PlanWarning[] {
+  const sprayed = sprayedLiterals(input.tasks)
+  return sprayed === undefined ? [] : [sprayed]
 }
 
 /** The per-task card checks (all but DROPPED_LITERAL); a task without a spec_card has none. */
@@ -271,15 +282,13 @@ export function planCheckTask(task: PlanCheckTask, ctx: PlanCheckContext = {}): 
   return cardIssues(task, ctx)
 }
 
-/** Every plan issue: per-task card checks, then mission literals no task carries verbatim. */
+/** Every blocking plan issue: per-task card checks, then mission literals no task carries verbatim (warnings: planCheckWarnings). */
 export function planCheck(input: PlanCheckInput): PlanIssue[] {
   const carded = input.tasks.filter(task => task.spec_card !== undefined)
   if (carded.length === 0) return []
   const { missionLiterals: _literals, ...rest } = input
   const ctx: PlanCheckContext = { ...rest, tasks: input.tasks }
   const out: PlanIssue[] = input.tasks.flatMap(task => cardIssues(task, ctx))
-  const sprayed = sprayedLiterals(input.tasks)
-  if (sprayed !== undefined) out.push(sprayed)
 
   const carried = input.tasks.flatMap(task => [...list(task.spec_card?.verbatim_literals), typeof task.contract === 'string' ? task.contract : ''])
   let candidates: Set<string> | undefined

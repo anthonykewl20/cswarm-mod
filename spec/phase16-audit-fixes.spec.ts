@@ -61,7 +61,7 @@ function repoOf(files: Record<string, string>): TempRepo {
 /** The draft's tasks without their stale receipts (the engine re-measures them). */
 const manifestsOf = (tasks: readonly Record<string, unknown>[]) => tasks.map(({ receipt_hash: _old, ...manifest }) => manifest)
 
-type Planned = { issues: PlanIssue[]; error?: CswarmError }
+type Planned = { issues: PlanIssue[]; error?: CswarmError; warnings?: { code: string; message: string }[] }
 
 /** Re-measures every task offline at HEAD, writes tasks.json + the draft board and runs plan_waves. */
 async function planReplay(repo: TempRepo, tasks: readonly Record<string, unknown>[], board: Replay['board']): Promise<Planned> {
@@ -76,8 +76,8 @@ async function planReplay(repo: TempRepo, tasks: readonly Record<string, unknown
   writeFileSync(tasksPath, JSON.stringify({ tasks: admitted }))
   writeFileSync(boardPath, JSON.stringify(board))
   try {
-    await planWaves({ tasksPath, boardPath, outPath: join(repo.root, '.swarm', 'execution-plan.md'), repo: repo.root, now: NOW, maxPerWave: 3 })
-    return { issues: [] }
+    const result = await planWaves({ tasksPath, boardPath, outPath: join(repo.root, '.swarm', 'execution-plan.md'), repo: repo.root, now: NOW, maxPerWave: 3 })
+    return { issues: [], ...(result.warnings === undefined ? {} : { warnings: result.warnings }) }
   } catch (error) {
     if (!(error instanceof CswarmError)) throw error
     return { issues: (error.details as PlanIssue[] | undefined) ?? [{ code: error.code, message: error.message }], error }
@@ -102,8 +102,8 @@ function draftCheck(name: 'torture' | 'seam-live'): PlanIssue[] {
 
 const missionFromBoard = (board: Replay['board']) => ({ ...board.mission, outcome_anchor: board.outcome_anchor }) as unknown as ReturnType<typeof missionOf>
 
-/** An orchestrator that replays the draft byte for byte: measure each task, plan_waves, never fix it. */
-const replayOrchestrator = (tasks: readonly Record<string, unknown>[]) => async (req: AgentTransportRequest): Promise<Partial_> => {
+/** An orchestrator that replays the draft byte for byte: measure each task, plan_waves, never fix it; `answers` gets each plan_waves answer. */
+const replayOrchestrator = (tasks: readonly Record<string, unknown>[], answers: unknown[] = []) => async (req: AgentTransportRequest): Promise<Partial_> => {
   const tools = req.orchestrator
   if (tools === undefined) throw new Error('no orchestrator tools')
   const admitted: Record<string, unknown>[] = []
@@ -111,7 +111,7 @@ const replayOrchestrator = (tasks: readonly Record<string, unknown>[]) => async 
     const measured = (await tools.measureTask({ ...manifest })) as { verdict: string; receipt_hash?: string }
     admitted.push({ ...manifest, receipt_hash: measured.receipt_hash })
   }
-  await tools.planWaves(admitted).catch(() => undefined)
+  answers.push(await tools.planWaves(admitted).catch(() => undefined))
   return { packet: { status: 'PLANNING', note: 'the draft was refused' } }
 }
 
@@ -127,13 +127,16 @@ describe('P0-1 · the rejected Opus drafts plan: no false MISSING_SEAM, on_point
     expect((await planReplay(repoOf(SEAM_LIVE.files), SEAM_LIVE.tasks, SEAM_LIVE.board)).issues).toEqual([])
   })
 
-  it('P0-1: the torture draft (T2 shares only test/escrow.test.js with T1) is held only by its sprayed literals', { timeout: SLOW }, async () => {
-    // FIX-FINAL: T4 (YAML-only one_way, no test target) is no finding; the 10 literals copied into every card are (F3).
-    expect(tagged(draftCheck('torture'))).toEqual(['-:PLAN_CHECK_DROPPED_LITERAL'])
+  it('P0-1: the torture draft (T2 shares only test/escrow.test.js with T1) plans, with a literal-spray warning', { timeout: SLOW }, async () => {
+    // FIX-FINAL: T4 (YAML-only one_way, no test target) is no finding. FIX-FINAL-3 (F8): the 10
+    // literals copied into every card are a non-blocking warning, never a refusal.
+    expect(tagged(draftCheck('torture'))).toEqual([])
     const planned = await planReplay(repoOf(TORTURE.files), TORTURE.tasks, TORTURE.board)
-    expect(tagged(planned.issues)).toEqual(['-:PLAN_CHECK_DROPPED_LITERAL'])
-    // Each literal kept only in the task whose own file must contain it: nothing holds the draft.
-    expect((await planReplay(repoOf(TORTURE.files), trimTortureLiterals(TORTURE.tasks), TORTURE.board)).issues).toEqual([])
+    expect(planned.issues).toEqual([])
+    expect(planned.warnings?.map(item => item.code)).toEqual(['PLAN_CHECK_SPRAYED_LITERALS'])
+    expect(planned.warnings?.[0]?.message).toMatch(/^10 literals \("ESCROW_ALREADY_TERMINAL", "SENSITIVE_KEYS", "\[REDACTED\]", "INVALID_IDEMPOTENCY_KEY", "INVALID_REFUND" \(\+5\)\) are each in the spec_card\.verbatim_literals of 3 or more tasks \(T1, T2, T3, T4\); keep in each task's verbatim_literals only the literals its own edit_targets must contain/)
+    // Each literal kept only in the task whose own file must contain it: no warning either.
+    expect(await planReplay(repoOf(TORTURE.files), trimTortureLiterals(TORTURE.tasks), TORTURE.board)).toEqual({ issues: [] })
   })
 })
 
@@ -410,18 +413,26 @@ describe('P1-8 · verify cover is COVERED only for a row that passes now', () =>
 // =============================================================================================
 // P1-9 · a blocked run writes no outcomes.jsonl; P2-15 · opaque PLAN_NOT_WRITTEN
 
+/** FIX-FINAL-3: the torture draft with T1's "otherwise:" rule dropped, a real plan-check refusal (spray no longer refuses). */
+const TORTURE_BROKEN = (): Record<string, unknown>[] =>
+  TORTURE.tasks.map(task => {
+    if (task.task_id !== 'T1') return task
+    const card = task.spec_card as SpecCard
+    return { ...task, spec_card: { ...card, error_partition: card.error_partition.filter(item => !/^otherwise:/i.test(item.trim())) } }
+  })
+
 const TORTURE_RUN = (() => {
   let run: Promise<{ reason: string | undefined; status: string; ledger: string | undefined; root: string }> | undefined
   return () =>
     (run ??= (async () => {
       const repo = repoOf(TORTURE.files)
-      const out = await runMission(repo, missionFromBoard(TORTURE.board), new ScriptedTransport({ orchestrator: replayOrchestrator(TORTURE.tasks) }))
+      const out = await runMission(repo, missionFromBoard(TORTURE.board), new ScriptedTransport({ orchestrator: replayOrchestrator(TORTURE_BROKEN()) }))
       return { reason: out.result.reason, status: out.result.status, ledger: out.board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')?.lifecycle_status, root: repo.root }
     })())
 })()
 
 describe('P1-9 · a BLOCKED mission writes its outcome row', () => {
-  it('P1-9: the torture replay ends BLOCKED and outcomes.jsonl holds exactly 1 mission row naming PLAN_NOT_WRITTEN', { timeout: SLOW }, async () => {
+  it('P1-9: the broken torture replay ends BLOCKED and outcomes.jsonl holds exactly 1 mission row naming PLAN_NOT_WRITTEN', { timeout: SLOW }, async () => {
     const run = await TORTURE_RUN()
     expect(run.status).toBe('BLOCKED')
     const missions = readTelemetryOutcomes(outcomesPath(run.root)).missions
@@ -491,9 +502,9 @@ describe('P2-11 · error details never print [object Object]', () => {
     const error = new CswarmError('INTERNAL_ERROR', 'the plan was refused', [issue])
     expect(error.message).toBe('the plan was refused:\n- T2: PLAN_CHECK_MISSING_SEAM: builds on T1')
     expect(formatErrorDetails([issue, { foo: 1 }])).toBe('\n- T2: PLAN_CHECK_MISSING_SEAM: builds on T1\n- {"foo":1}')
-    const planned = await planReplay(repoOf(TORTURE.files), TORTURE.tasks, TORTURE.board)
-    expect(planned.error?.code).toBe('PLAN_CHECK_DROPPED_LITERAL')
-    expect(planned.error?.message).toMatch(/^10 literals \("ESCROW_ALREADY_TERMINAL", "SENSITIVE_KEYS", "\[REDACTED\]" \(\+7\)\) are in the spec_card\.verbatim_literals of all 4 tasks/)
+    const planned = await planReplay(repoOf(TORTURE.files), TORTURE_BROKEN(), TORTURE.board)
+    expect(planned.error?.code).toBe('PLAN_CHECK_INCOMPLETE_ERROR_PARTITION')
+    expect(planned.error?.message).toMatch(/^T1: error_partition has no "otherwise:" rule/)
     expect(planned.error?.message).not.toContain('[object Object]')
   })
 })
@@ -595,13 +606,26 @@ describe('P2-14 · agent-lint never lints its own config, .swarm/** or the verif
 // P2-15 · transparent PLAN_NOT_WRITTEN
 
 describe('P2-15 · PLAN_NOT_WRITTEN names the last refusal and the ledger says FAILED', () => {
-  it('P2-15: the replayed torture draft ends BLOCKED naming its PLAN_CHECK_DROPPED_LITERAL refusal; orch-w1 is FAILED', { timeout: SLOW }, async () => {
+  it('P2-15: the replayed broken torture draft ends BLOCKED naming its plan-check refusal; orch-w1 is FAILED', { timeout: SLOW }, async () => {
     const run = await TORTURE_RUN()
     expect(run.status).toBe('BLOCKED')
     expect(run.reason).toMatch(/^PLAN_NOT_WRITTEN: /)
-    expect(run.reason).toContain('last refusal (turn 1 of 6, orch-w1): PLAN_CHECK_DROPPED_LITERAL: 10 literals')
+    expect(run.reason).toContain('last refusal (turn 1 of 6, orch-w1): PLAN_CHECK_INCOMPLETE_ERROR_PARTITION: T1: error_partition has no "otherwise:" rule')
     expect(run.reason).not.toContain('[object Object]')
     expect(run.ledger).toBe('FAILED')
+  })
+})
+
+describe('FIX-FINAL-3 F8 · the torture draft plans and Opus sees the spray warning', () => {
+  it('F8: the replayed torture draft is never refused; the plan_waves answer carries the PLAN_CHECK_SPRAYED_LITERALS warning', { timeout: SLOW }, async () => {
+    const answers: unknown[] = []
+    const repo = repoOf(TORTURE.files)
+    await runMission(repo, missionFromBoard(TORTURE.board), new ScriptedTransport({ orchestrator: replayOrchestrator(TORTURE.tasks, answers) }))
+    const answer = answers[0] as { total_waves: number; warnings?: { code: string; message: string }[] } | undefined
+    expect(answer?.total_waves).toBeGreaterThanOrEqual(1)
+    expect(answer?.warnings?.map(item => item.code)).toEqual(['PLAN_CHECK_SPRAYED_LITERALS'])
+    expect(answer?.warnings?.[0]?.message).toContain("keep in each task's verbatim_literals only the literals its own edit_targets must contain")
+    expect(answer?.warnings?.[0]?.message).toContain('(T1, T2, T3, T4)')
   })
 })
 

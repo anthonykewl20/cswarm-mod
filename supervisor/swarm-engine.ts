@@ -1410,12 +1410,12 @@ export class SwarmEngine {
       now: this.now(),
       ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
     })
-    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })) }
+    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), ...(result.warnings === undefined ? {} : { warnings: result.warnings }) }
   }
 
   private async replan(fromWave: number, tasks: Record<string, unknown>[], stagingHead: string): Promise<unknown> {
     const result = await replanRemainingWaves({ repoRoot: this.repoRoot, tasks, fromWave, stagingHead, ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }) })
-    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), removed_task_ids: result.removed_task_ids }
+    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), removed_task_ids: result.removed_task_ids, ...(result.warnings === undefined ? {} : { warnings: result.warnings }) }
   }
 
   // -------------------------------------------------------------------------------------------
@@ -2766,10 +2766,12 @@ export class SwarmEngine {
             if (file === undefined) continue
             const tally = (input.facts.perFile[file] ??= { killed: 0, tested: 0, timedOut: 0 })
             tally.tested += 1
-            // F4: revertOutcome is verify's classifier: a kill whose check crashed is counted, never real.
-            if (mutant.killed) tally.killed += 1
-            else if (mutant.timedOut) tally.timedOut += 1
-            if (mutant.killed && revertOutcome(mutant) === 'crashed') tally.crashed = (tally.crashed ?? 0) + 1
+            // F4: revertOutcome is verify's classifier: a kill whose check crashed is counted, never real;
+            // F10: one that exited 124 (a wrapping `timeout`) is a timeout.
+            const outcome = mutant.killed ? revertOutcome(mutant) : mutant.timedOut ? 'timed_out' : 'survived'
+            if (outcome === 'killed' || outcome === 'crashed') tally.killed += 1
+            else if (outcome === 'timed_out') tally.timedOut += 1
+            if (outcome === 'crashed') tally.crashed = (tally.crashed ?? 0) + 1
           }
           this.recordTaskMutants(taskId, runId, input.facts)
           await this.transact(draft => {
