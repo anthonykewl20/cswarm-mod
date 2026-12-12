@@ -25,7 +25,7 @@ import { SpawnGate } from '../supervisor/spawn-gate'
 import { renderSpecCardBlock } from '../supervisor/spec-card'
 import { CswarmError, errorJson, formatErrorDetail, formatErrorDetails, messageOf } from '../supervisor/support'
 import { buildSessionTools } from '../supervisor/transport'
-import { anchorOf, missionOf } from './engine-fixtures'
+import { anchorOf, missionOf, trimTortureLiterals } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -238,12 +238,10 @@ describe('P0-1a · MISSING_SEAM follows the import graph, never shared test file
   it('P0-1a: the torture replay (T2 shares only test/escrow.test.js with T1) plans with no MISSING_SEAM', { timeout: 60_000 }, async () => {
     const result = await planReplay(repoOf(TORTURE.files), TORTURE.tasks, TORTURE.board)
     expect(seamIssues(issuesOf(result))).toEqual([])
-    // INTEG-2: P0-3's plan rule holds the draft's T4 (a one_way release.yml with no check), only that.
-    expect(issuesOf(result).map(issue => `${issue.task_id}:${issue.code}`)).toEqual(['T4:PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
-    const checked = clone(TORTURE.tasks)
-    const t4 = checked.find(task => task.task_id === 'T4') as { edit_targets: string[] }
-    t4.edit_targets = [...t4.edit_targets, 'test/release.test.js']
-    expect(await planReplay(repoOf(TORTURE.files), checked, TORTURE.board)).toBe('PLANNED')
+    // FIX-FINAL: the YAML-only one_way T4 needs no test target (owner P0-3 contract); the draft is
+    // held only by its sprayed literals (all 10 in every card, F3), and plans once each is trimmed.
+    expect(issuesOf(result).map(issue => `${issue.task_id}:${issue.code}`)).toEqual(['undefined:PLAN_CHECK_DROPPED_LITERAL'])
+    expect(await planReplay(repoOf(TORTURE.files), trimTortureLiterals(clone(TORTURE.tasks)), TORTURE.board)).toBe('PLANNED')
   })
 
   it('P0-1a: the torture variant whose T3 drops seam_contract and escrow.js is caught through the #ledger import edge', { timeout: 60_000 }, async () => {
@@ -395,9 +393,11 @@ describe('P0-1c · one-way door signals skip artifacts and tests and need real d
     expect(oneWaySignalsOf('.github/workflows/ci.yml', 'on:\n  release:\n    types: [published]\njobs: {}\n')).toEqual(['prod-deploy'])
     expect(oneWaySignalsOf('.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    steps:\n      - run: npm publish\n')).toEqual(['prod-deploy'])
     expect(oneWaySignalsOf('db/migrations/002_drop.sql', 'DROP TABLE escrow;\n')).toEqual(['schema', 'destructive-db'])
-    // W1-A r2 (F15): these two encoded the bug (a money path signalled with no money code).
-    expect(oneWaySignalsOf('src/ledger/escrow.js', '')).toEqual([])
-    expect(oneWaySignalsOf('src/payments/refund.ts', 'export const x = 1\n')).toEqual([])
+    // FIX-FINAL 5a (owner call): a strong money word (escrow, payments, refund) as a whole path word
+    // makes production code a money door alone; a weak one (ledger) still needs money code.
+    expect(oneWaySignalsOf('src/ledger/escrow.js', '')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/payments/refund.ts', 'export const x = 1\n')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/ledger/store.js', 'export const x = 1\n')).toEqual([])
     expect(oneWaySignalsOf('src/payments/refund.ts', 'export const refund = acct => { acct.balanceCents += acct.refundCents }\n')).toEqual(['money'])
   })
 
@@ -895,7 +895,8 @@ describe('F15 · no door from comments, strings, ARIA roles or path words alone'
       ['assets/invoice-icon.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>\n'],
       ['src/components/PaymentIcon.tsx', 'export const PaymentIcon = () => null\n'],
       ['src/i18n/currency-names.json', '{"usd":"US dollar"}\n'],
-      ['src/ledger/escrow.js', ''],
+      // FIX-FINAL 5a: `ledger` is a weak path word (needs money code); a strong one (escrow) is a door alone.
+      ['src/ledger/store.js', ''],
       // prod-deploy
       ['.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    steps:\n      - run: npm publish --dry-run\n'],
       ['.github/workflows/ci.yml', 'on: push\njobs:\n  p:\n    steps:\n      - run: echo "docker push is done elsewhere"\n'],
@@ -1106,20 +1107,19 @@ describe('W1-A r2 · evidence replay: the two rejected Opus orch-w1 drafts', () 
   }
 
   it('both drafts pass plan-check (no false one_way or seam refusal); the real doors are still enforced', () => {
-    // INTEG-2: no false one_way or seam refusal; the torture draft's T4 (one_way release.yml, no test,
-    // no owned PR-*) is held only by P0-3's PLAN_CHECK_ONE_WAY_NEEDS_CHECK, and a test target clears it.
+    // FIX-FINAL: no false one_way, seam or NEEDS_CHECK refusal (T4 is a YAML-only one_way door); the
+    // torture draft is held only by its sprayed literals (F3), and trimming them clears it.
     for (const name of ['torture', 'seam-live']) {
       const { root, tasks } = replay(name)
       const found = planCheck({ tasks, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }).map(issue => `${issue.task_id}:${issue.code}`)
-      expect(found, name).toEqual(name === 'torture' ? ['T4:PLAN_CHECK_ONE_WAY_NEEDS_CHECK'] : [])
-      const checked = tasks.map(task => (task.task_id === 'T4' ? { ...task, edit_targets: [...task.edit_targets, 'test/release.test.js'] } : task))
-      expect(planCheck({ tasks: checked, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }), name).toEqual([])
+      expect(found, name).toEqual(name === 'torture' ? ['undefined:PLAN_CHECK_DROPPED_LITERAL'] : [])
+      expect(planCheck({ tasks: trimTortureLiterals(tasks), missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: repoOneWaySignals(root) }), name).toEqual([])
     }
     const { root, tasks } = replay('torture')
     const signals = repoOneWaySignals(root)
     expect(signals('packages/ledger/escrow.js')).toEqual(['money'])
     expect(signals('.github/workflows/release.yml')).toEqual(['prod-deploy'])
-    const downgraded = tasks.map(task => (task.task_id === 'T4' ? { ...task, spec_card: { ...(task.spec_card as Record<string, unknown>), door_type: 'two_way' } } : task)) as PlanCheckTask[]
+    const downgraded = trimTortureLiterals(tasks).map(task => (task.task_id === 'T4' ? { ...task, spec_card: { ...(task.spec_card as Record<string, unknown>), door_type: 'two_way' } } : task)) as PlanCheckTask[]
     expect(codesOf(planCheck({ tasks: downgraded, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: signals }))).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
   })
 })
@@ -1182,9 +1182,11 @@ describe('F24 · door precision: the product\'s own files and plain counters are
     expect(oneWaySignalsOf('src/auth.ts', 'export const ok = (u, p) => hasPermission(u, p)\n')).toEqual(['auth'])
   })
 
-  it('F24/P6: `balance ===` is not a mutation, even in a money path', () => {
-    expect(oneWaySignalsOf('src/wallet/check.ts', 'export const empty = a => a.balance === 0\nexport const big = a => a.balance !== 5\n')).toEqual([])
-    expect(oneWaySignalsOf('src/wallet/check.ts', 'export const reset = a => { a.balance = 0 }\n')).toEqual(['money'])
+  it('F24/P6: `balance ===` is not a mutation, even in a money-scoped path', () => {
+    // FIX-FINAL 5a: `wallet` is now a strong path word (a door alone), so the weak `ledger` scope holds the row.
+    expect(oneWaySignalsOf('src/wallet/check.ts', 'export const empty = a => a.balance === 0\n')).toEqual(['money'])
+    expect(oneWaySignalsOf('src/ledger/check.ts', 'export const empty = a => a.balance === 0\nexport const big = a => a.balance !== 5\n')).toEqual([])
+    expect(oneWaySignalsOf('src/ledger/check.ts', 'export const reset = a => { a.balance = 0 }\n')).toEqual(['money'])
   })
 
   it('F24/P14: `area` is not a money word, even in a money-scoped path', () => {

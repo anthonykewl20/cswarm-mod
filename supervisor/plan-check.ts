@@ -6,7 +6,7 @@ import { normalizeRepoPath } from '../shared/canonical'
 import { boundarySideOf } from '../shared/schemas'
 import type { TaskPacket } from '../shared/schemas'
 import { literalCandidatesOf, nearMissOf } from './agent-lint'
-import { isTestFilePath } from './anti-slack'
+import { isTestFilePath, isTestRunnerCommand } from './anti-slack'
 import { classifyOneWayPath } from './one-way-proof'
 import { ARTIFACT_PATH, CODE_FILE, TEST_PATH, extractLiterals } from './plan-prep'
 
@@ -25,7 +25,7 @@ export type PlanCheckCode =
   | typeof PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR
   | typeof PLAN_CHECK_ONE_WAY_NEEDS_CHECK
 
-export type PlanCheckTask = Pick<TaskPacket, 'task_id' | 'contract' | 'edit_targets' | 'read_only_refs' | 'depends_on' | 'spec_card'> & { produces_proofs?: readonly string[] }
+export type PlanCheckTask = Pick<TaskPacket, 'task_id' | 'contract' | 'edit_targets' | 'read_only_refs' | 'depends_on' | 'spec_card'> & { produces_proofs?: readonly string[]; verify_cmd?: string }
 export type PlanIssue = { code: PlanCheckCode; message: string; task_id?: string }
 export type PlanCheckContext = {
   /** The whole plan, so depends_on can be resolved; absent means no seam check. */
@@ -223,19 +223,47 @@ function cardIssues(task: PlanCheckTask, ctx: PlanCheckContext): PlanIssue[] {
     }
   }
 
-  // v0.1.16 P0-3 r3b: a gatefix can only strengthen a test among the targets, so a one-way door
-  // with NON-JS targets gets its check here: a test path in edit_targets or a PR-* no other task lists.
+  // v0.1.16 P0-3 (owner contract): a non-JS-only one_way task is proven by 0 waivers, the strict
+  // audit, agent-lint and its PR-* at run time, so it needs no check here. A task that also edits JS
+  // logic needs one that can kill the JS file's mutants: a test target, a test-runner verify_cmd, or
+  // a PR-* no other task lists (the run-time proof still demands the kills).
   if (card.door_type === 'one_way') {
     const targets = list(task.edit_targets).map(filePathOf)
+    const js = targets.filter(path => classifyOneWayPath(path) === 'js')
     const nonJs = targets.filter(path => classifyOneWayPath(path) === 'non-js')
     const others = (ctx.tasks ?? []).filter(item => item.task_id !== id).flatMap(item => list(item.produces_proofs))
     const owned = list(task.produces_proofs).some(proof => /^PR-/.test(proof) && !others.includes(proof))
-    if (nonJs.length > 0 && !targets.some(isTestFilePath) && !owned) {
-      const files = `${nonJs.slice(0, 3).join(', ')}${nonJs.length > 3 ? ` (+${nonJs.length - 3})` : ''}`
-      out.push({ code: PLAN_CHECK_ONE_WAY_NEEDS_CHECK, task_id: id, message: `${id}: one_way edits non-JS ${files} with no check: add a test file that reads ${files} to edit_targets, or a PR-* this task owns` })
+    const runner = typeof task.verify_cmd === 'string' && isTestRunnerCommand(task.verify_cmd)
+    if (js.length > 0 && nonJs.length > 0 && !targets.some(isTestFilePath) && !owned && !runner) {
+      out.push({ code: PLAN_CHECK_ONE_WAY_NEEDS_CHECK, task_id: id, message: needsCheckMessage(id, js) })
     }
   }
   return out
+}
+
+/** F2: the exact fix, with an example test path beside the first JS file's name. */
+function needsCheckMessage(id: string, js: readonly string[]): string {
+  const files = `${js.slice(0, 3).join(', ')}${js.length > 3 ? ` (+${js.length - 3})` : ''}`
+  const first = (js[0] as string).split('/').pop() as string
+  const dot = first.lastIndexOf('.')
+  const example = `test/${first.slice(0, dot)}.test${first.slice(dot)}`
+  return `${id}: one_way edits JS ${files} with no check that can kill its mutants: add a test file to edit_targets (e.g. ${example}), make verify_cmd a test runner (e.g. node --test), or list in produces_proofs a PR-* no other task lists`
+}
+
+/**
+ * F3: the same >= SPRAY_MIN literals in the spec_card of every one of >= SPRAY_MIN carded tasks is a
+ * copied list, not per-task literals: agent-lint fails each one a task's own files never contain.
+ */
+const SPRAY_MIN = 3
+
+function sprayedLiterals(tasks: readonly PlanCheckTask[]): PlanIssue | undefined {
+  const carded = tasks.filter(task => task.spec_card !== undefined)
+  if (carded.length < SPRAY_MIN) return undefined
+  const [first, ...rest] = carded.map(task => new Set(list(task.spec_card?.verbatim_literals)))
+  const shared = [...(first ?? [])].filter(literal => rest.every(set => set.has(literal)))
+  if (shared.length < SPRAY_MIN) return undefined
+  const named = `${shared.slice(0, 3).map(item => JSON.stringify(item)).join(', ')}${shared.length > 3 ? ` (+${shared.length - 3})` : ''}`
+  return { code: PLAN_CHECK_DROPPED_LITERAL, message: `${shared.length} literals (${named}) are in the spec_card.verbatim_literals of all ${carded.length} tasks; keep in each task only the mission literals its own edited files must contain (agent-lint fails every one they lack)` }
 }
 
 /** The per-task card checks (all but DROPPED_LITERAL); a task without a spec_card has none. */
@@ -250,6 +278,8 @@ export function planCheck(input: PlanCheckInput): PlanIssue[] {
   const { missionLiterals: _literals, ...rest } = input
   const ctx: PlanCheckContext = { ...rest, tasks: input.tasks }
   const out: PlanIssue[] = input.tasks.flatMap(task => cardIssues(task, ctx))
+  const sprayed = sprayedLiterals(input.tasks)
+  if (sprayed !== undefined) out.push(sprayed)
 
   const carried = input.tasks.flatMap(task => [...list(task.spec_card?.verbatim_literals), typeof task.contract === 'string' ? task.contract : ''])
   let candidates: Set<string> | undefined

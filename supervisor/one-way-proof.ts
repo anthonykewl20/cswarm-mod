@@ -5,15 +5,19 @@
 // its OWN changed-line mutants was tested and every one detected (>= 1 real kill task-wide), or,
 // none of its mutants sampled, its revert mutant (the file restored to base) fails verify_cmd or a
 // task-owned PR-*. A refactor with no mutable changed line whose revert survives is labelled unproven.
-// NON-JS (everything else): the revert mutant of all of them together is detected the same way.
-// Both: 0 counted waivers, the strict workflow audit on touched .github files, agent-lint on the
-// NON-JS files, every task-owned PR-* exits 0 and writes no tracked file or edit target.
+// NON-JS (everything else, owner P0-3 contract): exactly 0 counted waivers, the strict workflow audit
+// on touched .github files, agent-lint on the NON-JS files and every task-owned PR-* exiting 0. In a
+// NON-JS-only task their revert mutant is only an advisory note; beside JS files it must be caught.
+// Both: 0 counted waivers, the strict workflow audit, every task-owned PR-* exits 0 and writes no
+// tracked file or edit target. A mutant that crashed or timed out is detected, never a real kill
+// (mutantOutcome, shared with verify run/mutate).
 // Pure: the engine gathers the facts and runs the revert mutants.
 
 import { isTestFilePath } from './anti-slack'
 
 export type OneWayClass = 'js' | 'non-js' | 'neutral'
-export type OneWayMutants = { killed: number; tested: number; timedOut: number }
+/** `crashed`: of `killed`, the mutants whose check died without an assertion verdict (counted killed, never a real kill). */
+export type OneWayMutants = { killed: number; tested: number; timedOut: number; crashed?: number }
 /** A changed file that needs a proof: its own changed-line mutable sites and mutant tally. */
 export type OneWayFile = { path: string; cls: 'js' | 'non-js'; sites: number; mutants: OneWayMutants }
 export type OneWayWaiver = { gate: string; reason: string; excused_files?: readonly string[] }
@@ -24,8 +28,8 @@ export type OneWayProofRun = { id: string; cmd: string; exitCode: number; timedO
 export type OneWayProofs = { runs: readonly OneWayProofRun[]; shared: readonly string[] }
 export type OneWayLint = { code: string; file: string; line?: number }
 export type OneWayAudit = { warnings: readonly { rule: string; file: string; line: number }[]; waivers: readonly { rule: string; file: string; line: number; preexisting: boolean }[] }
-/** A revert mutant's result: `by` = the command that failed on it (verify_cmd or a PR-* id). */
-export type OneWayRevert = { detected: boolean; by: string }
+/** A revert mutant's result: `by` = the command whose assertion failed on it (verify_cmd or a PR-* id); `crashed` / `timedOut` = checks that died or hung on it (no real kill). */
+export type OneWayRevert = { detected: boolean; by: string; crashed?: number; timedOut?: number }
 /** `planFault`: no worker edit can fix it (no gatefix pass). */
 export type OneWayVerdict = { ok: true; notes: string[] } | { ok: false; code: 'ONE_WAY_DOOR_WAIVER_REFUSED' | 'ONE_WAY_DOOR_UNPROVEN'; detail: string; planFault: boolean }
 
@@ -107,18 +111,37 @@ export function countedOneWayWaivers(waivers: readonly OneWayWaiver[]): OneWayWa
   return waivers.filter(waiver => !REPLACED_GATES.has(waiver.gate))
 }
 
+export type MutantOutcome = 'survived' | 'killed' | 'timed_out' | 'crashed'
+
 /**
- * The one real-kill rule, shared by the one-way proof (P0-3 F28) and verify run/mutate (W1-B r4/r5):
- * of the detected mutants, a timeout or a crash is detected but never a real kill; a real kill is a
- * check that failed an assertion. A detected-only tally proves nothing without >= 1 real kill.
+ * F4: the one mutant-run classifier, used by verify run/mutate (a model process: a crash is a throw,
+ * no result or a CRASH_CODES result) and by the one-way proof (a shell check: see shellCheckCrashed).
+ * A timeout or a crash is detected but never a real kill.
+ */
+export function mutantOutcome(run: { failed: boolean; timedOut: boolean; crashed: boolean }): MutantOutcome {
+  if (run.timedOut) return 'timed_out'
+  if (!run.failed) return 'survived'
+  return run.crashed ? 'crashed' : 'killed'
+}
+
+/** A shell check's failing exit that is no assertion verdict: a signal (128 + n), 126/127 (could not run) or any code but 1 and 2. */
+export function shellCheckCrashed(exitCode: number): boolean {
+  return exitCode !== 0 && exitCode !== 1 && exitCode !== 2
+}
+
+/**
+ * The one real-kill rule, shared by the one-way proof (P0-3 F28) and verify run/mutate (W1-B r4/r5),
+ * both classifying each mutant with mutantOutcome: of the detected mutants, a timeout or a crash is
+ * detected but never a real kill; a real kill is a check that failed an assertion. A detected-only
+ * tally proves nothing without >= 1 real kill. The one-way door applies it task-wide, verify per file.
  */
 export function realKills(m: { detected: number; timedOut: number; crashed?: number }): number {
   return m.detected - m.timedOut - (m.crashed ?? 0)
 }
 
-/** >= 1 mutant tested, every one killed or timed out, and >= 1 real kill (applied to the task-wide tally). */
+/** >= 1 mutant tested, every one killed or timed out, and >= 1 real kill: crashes and timeouts excluded (applied to the task-wide tally). */
 export function mutantsHold(m: OneWayMutants): boolean {
-  return m.tested >= 1 && realKills({ detected: m.killed + m.timedOut, timedOut: m.timedOut }) >= 1 && m.killed + m.timedOut === m.tested
+  return m.tested >= 1 && realKills({ detected: m.killed + m.timedOut, timedOut: m.timedOut, crashed: m.crashed ?? 0 }) >= 1 && m.killed + m.timedOut === m.tested
 }
 
 /** Does a passing model row prove its pinned files (exhaustive, or bounded with all its own sampled mutants killed)? */
@@ -181,9 +204,26 @@ function jsRevertSurvived(file: OneWayFile, gate: 'none' | 'idle' | 'unsampled',
   return `one-way door: ${sampled} ${passing}; add a test that fails on its old bytes, or a passing block/seam verify model row pinning it`
 }
 
-/** P0-3 r3 (J8): a revert mutant is detected only by a check that failed; a timed-out run proves nothing. */
+/** P0-3 r3 (J8, F4): a revert mutant is detected only by a check that failed an assertion; a timed-out or crashed run proves nothing. */
+export function revertOutcome(run: { exitCode: number; timedOut: boolean }): MutantOutcome {
+  return mutantOutcome({ failed: run.exitCode !== 0, timedOut: run.timedOut, crashed: shellCheckCrashed(run.exitCode) })
+}
+
 export function revertCaught(run: { exitCode: number; timedOut: boolean }): boolean {
-  return run.exitCode !== 0 && !run.timedOut
+  return revertOutcome(run) === 'killed'
+}
+
+/** F4: a revert mutant is caught only on >= 1 real kill (realKills, as verify counts it). */
+function revertHeld(revert: OneWayRevert): boolean {
+  const timedOut = revert.timedOut ?? 0
+  const crashed = revert.crashed ?? 0
+  return revert.detected && realKills({ detected: 1 + timedOut + crashed, timedOut, crashed }) >= 1
+}
+
+/** ` (2 check(s) crashed or timed out on it: no real kill)`, or ''. */
+function deadChecks(revert: OneWayRevert): string {
+  const dead = (revert.crashed ?? 0) + (revert.timedOut ?? 0)
+  return dead === 0 ? '' : ` (${dead} check(s) crashed or timed out on it: no real kill)`
 }
 
 /**
@@ -239,9 +279,10 @@ export async function judgeOneWayDoor(input: {
     else if (why !== 'model') return unproven(why)
   }
   // F28: timeouts count as detected, but >= 1 real kill task-wide among the files their mutants prove.
-  const tally = sampled.reduce((sum, file) => ({ killed: sum.killed + file.mutants.killed, tested: sum.tested + file.mutants.tested, timedOut: sum.timedOut + file.mutants.timedOut }), { killed: 0, tested: 0, timedOut: 0 })
+  const tally = sampled.reduce((sum, file) => ({ killed: sum.killed + file.mutants.killed, tested: sum.tested + file.mutants.tested, timedOut: sum.timedOut + file.mutants.timedOut, crashed: sum.crashed + (file.mutants.crashed ?? 0) }), { killed: 0, tested: 0, timedOut: 0, crashed: 0 })
   if (sampled.length > 0 && !mutantsHold(tally)) {
-    return unproven(`${oneWayRatio(tally)} of ${listOf(sampled.map(file => file.path))}; needs >= 1 real kill: add a test that fails fast on one of its mutants`)
+    const crashedNote = tally.crashed > 0 ? ` (${tally.crashed} of the killed crashed: not a real kill)` : ''
+    return unproven(`${oneWayRatio(tally)}${crashedNote} of ${listOf(sampled.map(file => file.path))}; needs >= 1 real kill: add a test that fails fast on one of its mutants`)
   }
   const proofs = await input.proofs()
   const wrote = proofs.runs.find(run => run.modified.length > 0)
@@ -257,20 +298,29 @@ export async function judgeOneWayDoor(input: {
   const notes = proofs.runs.filter(run => run.removed.length > 0).map(run => `${run.id} output removed: ${listOf(run.removed)}`)
   // F30: a file with mutable sites and 0 tested mutants may rest on its revert mutant only when the
   // mutation gate ran and stopped on the cap or the time budget (>= 1 real kill task-wide).
-  const gateRan = input.testRunner === true && js.reduce((sum, file) => sum + file.mutants.killed, 0) >= 1
+  const gateRan = input.testRunner === true && js.reduce((sum, file) => sum + file.mutants.killed - (file.mutants.crashed ?? 0), 0) >= 1
   for (const file of revertJs) {
     if (file.sites > 0 && !gateRan) return unproven(jsRevertSurvived(file, input.testRunner === true ? 'idle' : 'none'))
     const revert = await input.revert([file.path])
+    const held = revertHeld(revert)
     // F31: the detecting check must be the test-runner verify_cmd that made the real kill, not a PR-* alone.
-    if (revert.detected && (file.sites === 0 || revert.by === 'verify_cmd')) continue
+    if (held && (file.sites === 0 || revert.by === 'verify_cmd')) continue
     if (input.mode === 'refactor' && file.sites === 0) notes.push(`behaviour-preserving refactor (unproven): ${file.path}`)
-    else return unproven(jsRevertSurvived(file, 'unsampled', revert.detected ? revert.by : undefined))
+    else return unproven(`${jsRevertSurvived(file, 'unsampled', held ? revert.by : undefined)}${deadChecks(revert)}`)
   }
-  if (other.length > 0 && !(await input.revert(other)).detected) {
-    const list = listOf(other)
-    const test = input.tests?.[0]
-    const fix = test === undefined ? 'add a check (test or PR-*) that fails' : `make ${test} (an edit target) fail`
-    return unproven(`non-JS one-way door: restoring ${list} to base leaves verify_cmd and the task's PR-* passing; ${fix} when ${list} ${other.length > 1 ? 'are' : 'is'} restored to base`)
+  // Owner P0-3 contract: a NON-JS-only door is proven by the gates above, so its surviving revert
+  // is advisory. In a task that also edits JS, the NON-JS files still need a check (plan-check's
+  // ONE_WAY_NEEDS_CHECK demands one at plan time).
+  if (other.length > 0) {
+    const revert = await input.revert(other)
+    if (!revertHeld(revert)) {
+      const list = listOf(other)
+      const test = input.tests?.[0]
+      const restored = `restoring ${list} to base leaves verify_cmd and the task's PR-* passing${deadChecks(revert)}`
+      const when = `when ${list} ${other.length > 1 ? 'are' : 'is'} restored to base`
+      if (js.length > 0) return unproven(`one-way door: non-JS ${restored}; ${test === undefined ? 'add a check (test or PR-*) that fails' : `make ${test} (an edit target) fail`} ${when}`)
+      notes.push(`advisory: ${restored}; ${test === undefined ? 'a check (test or PR-*) that fails' : `${test} (an edit target) failing`} ${when} would pin it`)
+    }
   }
   if (input.files.length === 0) notes.push('neutral-only: no file needs a proof')
   return { ok: true, notes }

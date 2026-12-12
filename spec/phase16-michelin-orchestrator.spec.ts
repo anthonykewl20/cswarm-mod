@@ -833,27 +833,31 @@ describe('3 · plan-check', () => {
       expect(codesOf(custom)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
     })
 
-    it('P0-3 r3b: PLAN_CHECK_ONE_WAY_NEEDS_CHECK: a one_way task with non-JS targets needs a test target or a PR-* it owns alone', () => {
+    it('FIX-FINAL: PLAN_CHECK_ONE_WAY_NEEDS_CHECK: only a one_way task editing JS and non-JS files with no test target, test-runner verify_cmd or PR-* it owns alone', () => {
       const one = cardOf({ door_type: 'one_way' })
-      const bad = checkTask('t1', { edit_targets: ['package.json', 'deploy/app.yml:1-9'], spec_card: one })
+      const grep = 'grep -q fee src/fee.js'
+      const bad = checkTask('t1', { edit_targets: ['src/fee.js', 'db/drop.sql:1-9', 'docs/notes.md'], verify_cmd: grep, spec_card: one })
       const issues = planCheck({ tasks: [bad], missionLiterals: [] })
-      expect(issues).toEqual([{ code: 'PLAN_CHECK_ONE_WAY_NEEDS_CHECK', task_id: 't1', message: 't1: one_way edits non-JS package.json, deploy/app.yml with no check: add a test file that reads package.json, deploy/app.yml to edit_targets, or a PR-* this task owns' }])
+      expect(issues).toEqual([{ code: 'PLAN_CHECK_ONE_WAY_NEEDS_CHECK', task_id: 't1', message: 't1: one_way edits JS src/fee.js with no check that can kill its mutants: add a test file to edit_targets (e.g. test/fee.test.js), make verify_cmd a test runner (e.g. node --test), or list in produces_proofs a PR-* no other task lists' }])
       expect(codesOf(planCheckTask(bad))).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
-      const mixed = checkTask('t1', { edit_targets: ['src/fee.js', 'db/drop.sql', 'docs/notes.md'], spec_card: one })
-      expect(planCheck({ tasks: [mixed], missionLiterals: [] })[0]?.message).toContain('edits non-JS db/drop.sql with no check')
-      // Accepted: a test path among the targets, or a PR-* no other task lists.
-      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['package.json', 'test/pkg.test.js'], spec_card: one })], missionLiterals: [] })).toEqual([])
-      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['package.json'], produces_proofs: ['PR-1'], spec_card: one })], missionLiterals: [] })).toEqual([])
+      // Accepted: a test path among the targets, a test-runner verify_cmd, or a PR-* no other task lists.
+      expect(planCheck({ tasks: [{ ...bad, edit_targets: [...bad.edit_targets, 'test/fee.test.js'] }], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [{ ...bad, verify_cmd: 'node --test test/*.test.js' }], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [{ ...bad, produces_proofs: ['PR-1'] }], missionLiterals: [] })).toEqual([])
       // A PR-* another task also lists is shared (the wave gate runs it), never this task's check.
-      const shared = [checkTask('t1', { edit_targets: ['package.json'], produces_proofs: ['PR-1'], spec_card: one }), checkTask('t2', { produces_proofs: ['PR-1'], spec_card: cardOf() })]
+      const shared = [{ ...bad, produces_proofs: ['PR-1'] }, checkTask('t2', { produces_proofs: ['PR-1'], spec_card: cardOf() })]
       expect(codesOf(planCheck({ tasks: shared, missionLiterals: [] }))).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
       expect(codesOf(planCheckTask(shared[0] as PlanCheckTask, { tasks: shared }))).toEqual(['PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
       expect(planCheckTask(shared[0] as PlanCheckTask)).toEqual([])
-      // Unaffected: JS-only and neutral-only one_way tasks, a non-JS two_way task, a task with no card.
-      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['src/fee.js', 'src/fee.mjs', 'src/b.ts'], spec_card: one })], missionLiterals: [] })).toEqual([])
+      // Owner P0-3 contract: NON-JS-only one_way tasks never need a JS check (package.json, SQL, YAML + script, Dockerfile).
+      for (const targets of [['package.json'], ['db/drop.sql'], ['.github/workflows/release.yml', 'scripts/deploy.sh'], ['Dockerfile', 'deploy/app.yml:1-9']]) {
+        expect(planCheck({ tasks: [checkTask('t1', { edit_targets: targets, verify_cmd: grep, spec_card: one })], missionLiterals: [] }), targets.join()).toEqual([])
+      }
+      // Unaffected: JS-only (the runtime gate judges it) and neutral-only one_way tasks, a two_way task, a task with no card.
+      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['src/fee.js', 'src/fee.mjs', 'src/b.ts'], verify_cmd: grep, spec_card: one })], missionLiterals: [] })).toEqual([])
       expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['docs/x.md', 'verify/ledger.tsv'], spec_card: one })], missionLiterals: [] })).toEqual([])
-      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['assets/logo.svg'], spec_card: cardOf() })], missionLiterals: [] })).toEqual([])
-      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['package.json'] }), checkTask('t2', { spec_card: cardOf() })], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [{ ...bad, spec_card: cardOf() }], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [checkTask('t1', { edit_targets: ['src/fee.js', 'package.json'] }), checkTask('t2', { spec_card: cardOf() })], missionLiterals: [] })).toEqual([])
     })
 
     it('a legacy plan with no spec_cards yields zero issues', () => {
@@ -880,13 +884,16 @@ describe('3 · plan-check', () => {
       expect(fixed.total_waves).toBe(1)
     })
 
-    it('P0-3 r3b: refuses a one_way package.json task with no test target or owned PR-*; the plan with a test target passes', async () => {
+    it('FIX-FINAL: plans a one_way package.json-only task with no test target; refuses a mixed JS + package.json one with a grep verify, pointing at edit_targets/verify_cmd (F2)', async () => {
       const repo = srcRepo()
-      const door = (targets: string[]) => ({ ...candidate('T2', ONE), edit_targets: targets })
-      const issues = await planIssues(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json'])]))
+      const door = (targets: string[], verify = 'npm test') => ({ ...candidate('T2', ONE), edit_targets: targets, verify_cmd: verify })
+      const planned = await planWaves(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json'], 'grep -q 1 package.json')]))
+      expect(planned.total_waves).toBeGreaterThanOrEqual(1)
+      const issues = await planIssues(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json', 'src/t2.ts'], 'grep -q 1 package.json')]))
       expect(issues.map(issue => [issue.code, issue.task_id])).toEqual([['PLAN_CHECK_ONE_WAY_NEEDS_CHECK', 'T2']])
-      expect(issues[0]?.message).toMatch(/^T2: one_way edits non-JS package\.json with no check: add a test file that reads package\.json to edit_targets, or a PR-\* this task owns; /)
-      const fixed = await planWaves(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json', 'test/pkg.test.js'])]))
+      expect(issues[0]?.message).toBe('T2: one_way edits JS src/t2.ts with no check that can kill its mutants: add a test file to edit_targets (e.g. test/t2.test.ts), make verify_cmd a test runner (e.g. node --test), or list in produces_proofs a PR-* no other task lists; fix edit_targets, verify_cmd or produces_proofs, re-measure and plan_waves again')
+      expect(issues[0]?.message).not.toContain('fix the spec_card')
+      const fixed = await planWaves(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json', 'src/t2.ts'])]))
       expect(fixed.total_waves).toBeGreaterThanOrEqual(1)
     })
 

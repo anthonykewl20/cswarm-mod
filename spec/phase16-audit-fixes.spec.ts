@@ -17,7 +17,7 @@ import { AGENT_LINT_FILE, runAgentLint } from '../supervisor/agent-lint'
 import type { ChangedFile } from '../supervisor/agent-lint'
 import { measureTask } from '../supervisor/measure-task'
 import { mineLintProposals } from '../supervisor/mine-lints'
-import { mutantsHold, realKills } from '../supervisor/one-way-proof'
+import { mutantOutcome, mutantsHold, realKills, revertOutcome } from '../supervisor/one-way-proof'
 import { planCheck, planCheckTask } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { repoImportsOf } from '../supervisor/plan-prep'
@@ -28,7 +28,7 @@ import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { filesSha256, mutantVerdict, pinnedFiles, readVerifyLedger, serializeVerifyLedger, verifyCover, verifyMain, verifyRun } from '../supervisor/verify-ledger'
 import type { VerifyRow } from '../supervisor/verify-ledger'
-import { CLI, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import { CLI, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, trimTortureLiterals, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork, runCli, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
@@ -127,13 +127,13 @@ describe('P0-1 · the rejected Opus drafts plan: no false MISSING_SEAM, on_point
     expect((await planReplay(repoOf(SEAM_LIVE.files), SEAM_LIVE.tasks, SEAM_LIVE.board)).issues).toEqual([])
   })
 
-  it('P0-1: the torture draft (T2 shares only test/escrow.test.js with T1) is held only by its real T4 finding', { timeout: SLOW }, async () => {
-    expect(tagged(draftCheck('torture'))).toEqual(['T4:PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
+  it('P0-1: the torture draft (T2 shares only test/escrow.test.js with T1) is held only by its sprayed literals', { timeout: SLOW }, async () => {
+    // FIX-FINAL: T4 (YAML-only one_way, no test target) is no finding; the 10 literals copied into every card are (F3).
+    expect(tagged(draftCheck('torture'))).toEqual(['-:PLAN_CHECK_DROPPED_LITERAL'])
     const planned = await planReplay(repoOf(TORTURE.files), TORTURE.tasks, TORTURE.board)
-    expect(tagged(planned.issues)).toEqual(['T4:PLAN_CHECK_ONE_WAY_NEEDS_CHECK'])
-    // The one true finding clears with a check for the release workflow; nothing else holds the draft.
-    const fixed = TORTURE.tasks.map(task => (task.task_id === 'T4' ? { ...task, edit_targets: [...(task.edit_targets as string[]), 'test/release.test.js'] } : task))
-    expect((await planReplay(repoOf(TORTURE.files), fixed, TORTURE.board)).issues).toEqual([])
+    expect(tagged(planned.issues)).toEqual(['-:PLAN_CHECK_DROPPED_LITERAL'])
+    // Each literal kept only in the task whose own file must contain it: nothing holds the draft.
+    expect((await planReplay(repoOf(TORTURE.files), trimTortureLiterals(TORTURE.tasks), TORTURE.board)).issues).toEqual([])
   })
 })
 
@@ -180,6 +180,21 @@ describe('P0-2 · a SpecCard edited after measurement never reaches a worker', (
 // =============================================================================================
 // P0-3 · no ONE_WAY_DOOR waiver deadlock; one real-kill rule
 
+const revertOutcomeOf = (exitCode: number) => revertOutcome({ exitCode, timedOut: false })
+/** A model that calls dispatch but never checks what it returns: blind to every dispatch mutant. */
+const BLIND_MODEL = `let d
+export const gateModel = {
+  targetExports: [{ modulePath: 'src/dispatcher.mjs', symbols: ['dispatch'] }],
+  bind(e) { d = e['src/dispatcher.mjs'] },
+  initialStates: [{ used: 0 }],
+  actions: { take: { inputs: [1], precondition: s => s.used < 2,
+      step: (s, n) => { d.dispatch(s.used, 2); return s.used < 2 ? { used: s.used + n } : { refused: true } },
+      postcondition: (b, n, a) => a.used === b.used + n } },
+  invariants: { 'never-over': s => s.used <= 2 },
+  liveness: { full: { isGoal: s => s.used === 2 } },
+}
+`
+
 const ONE_WAY_CARD: SpecCard = {
   why: 'Releases must ship the pinned build exactly once.',
   playbook: 'refactor',
@@ -209,19 +224,53 @@ describe('P0-3 · a one-way door is provable: the Y7 package.json-only task is D
     expect(run.result.reason ?? '').not.toContain('WAIVER_REFUSED')
   })
 
-  it('P0-3 x W1-B: the one-way proof and verify mutate agree on a real kill (a timeout or crash is never one)', () => {
+  // FIX-FINAL F4: both real paths share one classifier (mutantOutcome): a `verify run`/`mutate` model
+  // that dies (exit 7) and an engine one-way mutant whose runner exits 7 are each counted killed, never
+  // a real kill, and the pure rules agree.
+  it('P0-3 x W1-B: the one-way proof and verify mutate agree on a real kill (a timeout or crash is never one)', { timeout: SLOW * 2 }, async () => {
     const tally = (killed: number, tested: number, timed_out: number, crashed = 0) => ({ killed, tested, timed_out, crashed, total_sites: tested, survivors: [], baseline_ms: 1, cap: 12 })
     const FULL = { ok: true, assurance_level: 'exhaustive', truncated: false, states_visited: 5, liveness_verdict: 'holds' } as never
     const row = { property_id: 'p', kind: 'block', tier: 'unverified', status: 'pass', covered_files: ['src/a.mjs'], files_sha256: '-', model_export: 'm#m', red_proven: true, mutants: '-', updated_commit: '-' } as VerifyRow
-    // Every mutant timed out: detected, but no real kill. Both refuse.
     expect(realKills({ detected: 3, timedOut: 3 })).toBe(0)
+    expect(realKills({ detected: 3, timedOut: 1, crashed: 2 })).toBe(0)
     expect(mutantsHold({ tested: 3, killed: 0, timedOut: 3 } as never)).toBe(false)
+    expect(mutantsHold({ tested: 3, killed: 3, timedOut: 0, crashed: 3 })).toBe(false)
     expect(mutantVerdict(row, FULL, tally(3, 3, 3) as never).ok).toBe(false)
     expect(mutantVerdict(row, FULL, tally(3, 3, 1, 2) as never).ok).toBe(false)
-    // One assertion failure is a real kill. Both accept.
     expect(realKills({ detected: 3, timedOut: 2 })).toBe(1)
     expect(mutantsHold({ tested: 3, killed: 1, timedOut: 2 } as never)).toBe(true)
     expect(mutantVerdict(row, FULL, tally(3, 3, 2) as never).ok).toBe(true)
+    expect([mutantOutcome({ failed: true, timedOut: false, crashed: false }), mutantOutcome({ failed: true, timedOut: true, crashed: false }), mutantOutcome({ failed: true, timedOut: false, crashed: true }), mutantOutcome({ failed: false, timedOut: false, crashed: false })]).toEqual(['killed', 'timed_out', 'crashed', 'survived'])
+    expect([1, 2, 7, 126, 127, 137].map(revertOutcomeOf)).toEqual(['killed', 'killed', 'crashed', 'crashed', 'crashed', 'crashed'])
+
+    // Real path 1: `verify run` (which re-mutates). The blind model's only "kill" is the mutant that makes the runner exit 7.
+    const verifyRepo = tempRepo()
+    verifyRepo.write('src/dispatcher.mjs', "const LIMIT = 2\nif (LIMIT !== 2) process.exit(7)\nexport function dispatch(used, limit) {\n  return used >= 0 && used < limit ? used + 1 : -1\n}\n")
+    verifyRepo.write('verify/models/gate.model.mjs', BLIND_MODEL)
+    verifyRepo.write('verify/ledger.tsv', serializeVerifyLedger([{ property_id: 'gate', kind: 'block', tier: 'unverified', status: 'never_run', covered_files: ['src/dispatcher.mjs'], files_sha256: '-', model_export: 'verify/models/gate.model.mjs#gateModel', red_proven: false, mutants: '-', updated_commit: '-' }]))
+    let out = ''
+    const code = await verifyMain(['run'], text => (out += text), verifyRepo.root)
+    expect(out).toMatch(/^FAIL gate\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0\/\d+ .*1 crashed not counted without a real kill/)
+    expect(code).toBe(1)
+
+    // Real path 2: an engine one-way mission. The runner shares the test process (--test-isolation=none), so the
+    // `!==` -> `===` mutant exits it 7: counted killed by the mutation gate, never a real kill for the one-way door.
+    const VERIFY = 'node --test --test-isolation=none test/*.test.js'
+    const LIM = "const LIMIT = 2\nif (LIMIT !== 2) process.exit(7)\nexport const lim = n => n\n"
+    const LIM_TEST = "import { test } from 'node:test'\nimport { lim } from '../src/lim.js'\ntest('loads', () => { lim(1) })\n"
+    const PKG = '{ "name": "shop", "private": true, "type": "module", "version": "1.0.0" }\n'
+    const engineRepo = repoWith({ 'package.json': PKG })
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: ['src/lim.js', 'test/lim.test.js'], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'lim', spec_card: ONE_WAY_CARD } as never]),
+      worker: req => {
+        writeText(join(req.cwd, 'src/lim.js'), LIM)
+        writeText(join(req.cwd, 'test/lim.test.js'), LIM_TEST)
+        return { packet: { status: 'DONE', files_changed: ['src/lim.js', 'test/lim.test.js'], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'added' } }
+      },
+    })
+    const run = await runMission(engineRepo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: .*\(1 of the killed crashed: not a real kill\)/)
   })
 })
 
@@ -443,8 +492,8 @@ describe('P2-11 · error details never print [object Object]', () => {
     expect(error.message).toBe('the plan was refused:\n- T2: PLAN_CHECK_MISSING_SEAM: builds on T1')
     expect(formatErrorDetails([issue, { foo: 1 }])).toBe('\n- T2: PLAN_CHECK_MISSING_SEAM: builds on T1\n- {"foo":1}')
     const planned = await planReplay(repoOf(TORTURE.files), TORTURE.tasks, TORTURE.board)
-    expect(planned.error?.code).toBe('PLAN_CHECK_ONE_WAY_NEEDS_CHECK')
-    expect(planned.error?.message).toMatch(/^T4: one_way edits non-JS \.github\/workflows\/release\.yml with no check/)
+    expect(planned.error?.code).toBe('PLAN_CHECK_DROPPED_LITERAL')
+    expect(planned.error?.message).toMatch(/^10 literals \("ESCROW_ALREADY_TERMINAL", "SENSITIVE_KEYS", "\[REDACTED\]" \(\+7\)\) are in the spec_card\.verbatim_literals of all 4 tasks/)
     expect(planned.error?.message).not.toContain('[object Object]')
   })
 })
@@ -546,11 +595,11 @@ describe('P2-14 · agent-lint never lints its own config, .swarm/** or the verif
 // P2-15 · transparent PLAN_NOT_WRITTEN
 
 describe('P2-15 · PLAN_NOT_WRITTEN names the last refusal and the ledger says FAILED', () => {
-  it('P2-15: the replayed torture draft ends BLOCKED naming its PLAN_CHECK_ONE_WAY_NEEDS_CHECK refusal; orch-w1 is FAILED', { timeout: SLOW }, async () => {
+  it('P2-15: the replayed torture draft ends BLOCKED naming its PLAN_CHECK_DROPPED_LITERAL refusal; orch-w1 is FAILED', { timeout: SLOW }, async () => {
     const run = await TORTURE_RUN()
     expect(run.status).toBe('BLOCKED')
     expect(run.reason).toMatch(/^PLAN_NOT_WRITTEN: /)
-    expect(run.reason).toContain('last refusal (turn 1 of 6, orch-w1): PLAN_CHECK_ONE_WAY_NEEDS_CHECK')
+    expect(run.reason).toContain('last refusal (turn 1 of 6, orch-w1): PLAN_CHECK_DROPPED_LITERAL: 10 literals')
     expect(run.reason).not.toContain('[object Object]')
     expect(run.ledger).toBe('FAILED')
   })

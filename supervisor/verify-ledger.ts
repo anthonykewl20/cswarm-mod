@@ -26,7 +26,8 @@ import type { MutantIo, MutationSite } from './mutation-gate'
 import { formatCounterexampleLine } from './property-checker'
 import type { PropertyCheckOptions, PropertyCheckResult } from './property-checker'
 import { isLayoutOrCopyFile } from './proof-ledger'
-import { realKills } from './one-way-proof'
+import { mutantOutcome, realKills } from './one-way-proof'
+import type { MutantOutcome } from './one-way-proof'
 import { CswarmError, messageOf, PLUGIN_ROOT, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { RUNNER_RESULT_MARK } from './verify-row-runner'
 import { auditDevopsFiles } from './workflow-audit'
@@ -494,8 +495,9 @@ export function mutantTimeoutMs(baselineMs: number): number {
  * the exact bytes are back. A run killed mid-mutant (SIGKILL, power loss) leaves it; the next `verify
  * run` / `verify mutate` restores from it before anything else, but only while the file still holds
  * that mutant (W1-B r4): a file changed since is left as is and the backup kept as `<name>.stale`.
- * A backup whose pid is alive belongs to a run in progress and is never touched. Git-ignored through
- * `.git/info/exclude`.
+ * A backup whose pid is alive belongs to a run in progress and is never touched. Its name pattern is
+ * added to `.git/info/exclude` before the first mutant is planted, and every changed-file scan also
+ * skips it by name (isVerifyScratchPath), so a backup left after that line is lost is never code.
  */
 export const MUTANT_BACKUP = MUTANT_BACKUP_FILE
 const BACKUP_NAME = /^\.cswarm-mutant-backup(?:\.(\d+))?$/
@@ -790,20 +792,20 @@ async function plantMutants(root: string, row: VerifyRow, _baseline: PropertyChe
         root,
         site,
         async () => {
+          // F4: mutantOutcome is the one-way proof's classifier too. A mutant that never finishes (or
+          // whose run crashes) is detected, but counts only beside a real kill.
+          let run: MutantOutcome
           try {
             const result = await runRowModel(root, row, { timeoutMs })
-            if (!result.ok && CRASH_CODES.has(result.code ?? '')) {
-              crashed += 1
-              counted = true
-            }
-            return result.ok
+            run = mutantOutcome({ failed: !result.ok, timedOut: false, crashed: CRASH_CODES.has(result.code ?? '') })
           } catch (error) {
-            // A mutant that never finishes (or whose run crashes) is detected, but counts only beside a real kill.
-            if (error instanceof CswarmError && error.code === 'VERIFY_MODEL_TIMEOUT') timedOut += 1
-            else crashed += 1
-            counted = true
-            return false
+            const hung = error instanceof CswarmError && error.code === 'VERIFY_MODEL_TIMEOUT'
+            run = mutantOutcome({ failed: true, timedOut: hung, crashed: !hung })
           }
+          if (run === 'timed_out') timedOut += 1
+          if (run === 'crashed') crashed += 1
+          counted = run === 'timed_out' || run === 'crashed'
+          return run === 'survived'
         },
         io,
       )

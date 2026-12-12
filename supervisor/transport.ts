@@ -1008,7 +1008,7 @@ const candidateShape = {
   receipt_hash: z.string().describe("The receipt_hash measure_task answered ADMIT with, unchanged.").optional(),
   task_mode: z.enum(TASK_MODES as [string, ...string[]]).describe('How the worker proves it: feature (default), bugfix, refactor or wiring.').optional(),
   test_seam: z.string().max(TEST_SEAM_MAX_CHARS).describe('The public interface the tests cross: API, CLI, endpoint or package boundary.').optional(),
-  spec_card: z.object({}).loose().describe('Rule 2c card; the worker gets it as <SPEC_CARD>. boundary_matrix rows {case,input,expected,kind?}: kind "on_point" | "off_point" (or on_point/on-point/on point anywhere in the row) marks a threshold side; else >= 2 rows with distinct input and expected.').optional(),
+  spec_card: z.object({}).loose().describe('Rule 2c card; the worker gets it as <SPEC_CARD>. verbatim_literals: only the mission literals this task\'s own edited files must contain. boundary_matrix rows {case,input,expected,kind?}: kind "on_point" | "off_point" (or on_point/on-point/on point anywhere in the row) marks a threshold side; else >= 2 rows with distinct input and expected.').optional(),
 }
 const candidateArg = z.object(candidateShape).loose()
 /** Candidates one batched measure_task call takes. */
@@ -1086,7 +1086,7 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
         async (args: { code: string; reason: string; missing_items?: string[] }) => guarded(session, 'report_plan_blocker', () => reportPlanBlocker(session, args)),
       ),
     plan_waves: () =>
-      defineTool('plan_waves', 'Verify receipts, coverage and dependencies of every admitted task, pack them into waves and write the board. A one_way task editing non-JS files needs a test file in its edit_targets or a PR-* only it produces.', { tasks: z.array(candidateArg).min(1).describe('Every admitted task, each with its receipt_hash.') }, async (args: { tasks: Record<string, unknown>[] }) => guarded(session, 'plan_waves', () => plan(session, args.tasks))),
+      defineTool('plan_waves', 'Verify receipts, coverage and dependencies of every admitted task, pack them into waves and write the board. A one_way task editing JS and non-JS files needs a test file in its edit_targets, a test-runner verify_cmd or a PR-* only it produces. Each spec_card.verbatim_literals holds only the literals the files of that task must contain.', { tasks: z.array(candidateArg).min(1).describe('Every admitted task, each with its receipt_hash.') }, async (args: { tasks: Record<string, unknown>[] }) => guarded(session, 'plan_waves', () => plan(session, args.tasks))),
   }
   return names.map(name => defs[name]())
 }

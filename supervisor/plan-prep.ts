@@ -178,6 +178,10 @@ const MONEY_WORDS = new Set(['cents', 'escrow', 'escrows', 'billing', 'payout', 
 const MONEY_IDENT = new Set(['cent', 'cents', 'fee', 'fees', 'price', 'prices', 'payout', 'payouts', 'refund', 'refunds', 'currency', 'subtotal', 'escrow', 'payment', 'payments'])
 /** Words that mean money only in a money-scoped path (amount, balance, total). */
 const MONEY_WEAK = new Set(['amount', 'amounts', 'balance', 'balances', 'total', 'totals'])
+/** v0.1.16 5a: a path word that makes a production code file a money door by path alone (ledger, account, balance still need content). */
+const MONEY_PATH_STRONG = new Set(['escrow', 'escrows', 'payment', 'payments', 'billing', 'payout', 'payouts', 'refund', 'refunds', 'wallet', 'wallets', 'invoice', 'invoices'])
+/** Words of a path split at regex word boundaries only (not camelCase): `PaymentIcon.tsx` has none of MONEY_PATH_STRONG. */
+const pathSegmentWords = (path: string): string[] => path.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
 const MONEY_CONTEXT_PATH = new Set(['ledger', 'ledgers', 'wallet', 'wallets', 'account', 'accounts', 'accounting', 'checkout', 'pricing', 'transaction', 'transactions', 'bank', 'banking'])
 const ARITHMETIC = /(?:[\w)\]]\s*(?:[*/%]|\+(?![+=])|-(?![->=]))\s*[\w(]|[\w)\]]\s*[-+*/%]=\s*[\w(]|Math\.(?:floor|round|ceil|trunc)\b)/
 const PAYMENT_API = /\b(?:chargeCard|chargeCustomer|chargePayment|refundPayment|capturePayment|createPaymentIntent)\s*\(|\bstripe\s*\.\s*(?:charges|paymentIntents|refunds|transfers|payouts|invoices|subscriptions|checkout)\b|\b(?:paypal|braintree|adyen)\s*\.\s*\w+|\b(?:paymentIntents|charges|refunds|transfers|payouts|checkout\.sessions)\s*\.\s*(?:create|capture|confirm|update)\s*\(/i
@@ -554,15 +558,17 @@ export function repoOneWaySignals(root: string): (path: string) => string[] {
 /**
  * Hard-to-reverse signals of one file from its content; empty means two-way. v0.1.16 audit (W1-A
  * F14, F15, F22): tests, verify/** and .swarm/**
- * artifacts and docs are always two-way; a path never
- * signals alone (an empty file has no signal); content checks see code only.
+ * artifacts and docs are always two-way; content checks see code only. The one path-alone signal
+ * (5a): a production code file (no .d.ts) with a strong money word (MONEY_PATH_STRONG) as a whole
+ * word of a path segment (split at non-alphanumerics, not camelCase) is `money`, even empty or new; weak words (ledger, account, balance) need content.
  */
 export function oneWaySignalsOf(path: string, content: string): string[] {
   if (TEST_PATH.test(path) || ARTIFACT_PATH.test(path) || DOC_PATH.test(path)) return []
   const lexed = lex(path, content)
   const { code, bare } = lexed
-  if (code.trim() === '') return []
   const isCode = CODE_FILE.test(path) || /\.(?:vue|svelte)$/i.test(path)
+  const pathMoney = isCode && !/\.d\.[cm]?ts$/i.test(path) && pathSegmentWords(path).some(word => MONEY_PATH_STRONG.has(word))
+  if (code.trim() === '') return pathMoney ? ['money'] : []
   const isSql = /\.sql$/i.test(path)
   const isJs = JS_FILE.test(path)
   const quoted = lexed.strings.map(([from, to]) => content.slice(from, to))
@@ -575,7 +581,7 @@ export function oneWaySignalsOf(path: string, content: string): string[] {
   const out: string[] = []
   const pathWords = wordsOf(path)
   const scope: 0 | 1 | 2 = pathWords.some(word => MONEY_WORDS.has(word)) ? 2 : pathWords.some(word => MONEY_CONTEXT_PATH.has(word)) ? 1 : 0
-  if (SQL_BALANCE.test(sqlText) || (isCode && (PAYMENT_API.test(code) || BALANCE_MUTATION.test(code) || (scope > 0 && BALANCE_MUTATION_SCOPED.test(code)) || code.split('\n').some(line => moneyLine(line, scope))))) out.push('money')
+  if (pathMoney || SQL_BALANCE.test(sqlText) || (isCode && (PAYMENT_API.test(code) || BALANCE_MUTATION.test(code) || (scope > 0 && BALANCE_MUTATION_SCOPED.test(code)) || code.split('\n').some(line => moneyLine(line, scope))))) out.push('money')
   if (schemaOf(path, content, lexed, quoted)) out.push('schema')
   if (isCode && (AUTH.test(code) || (isJs && authModuleImported(lexed, content)) || [...code.matchAll(COOKIE_CALL)].some(hit => SESSION_COOKIE.test(content.slice((hit.index ?? 0) + hit[0].length))))) out.push('auth')
   if (isRecord(manifest) && (manifest.exports !== undefined || manifest.main !== undefined)) out.push('public-exports')

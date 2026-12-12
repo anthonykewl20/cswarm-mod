@@ -154,7 +154,7 @@ import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
 import type { SeamDrift } from './seam-check'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
-import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, oneWayModelRows, oneWayMutantGuidance, revertCaught } from './one-way-proof'
+import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, oneWayModelRows, oneWayMutantGuidance, revertOutcome } from './one-way-proof'
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRun, OneWayProofs, OneWayRevert } from './one-way-proof'
 import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
@@ -2360,11 +2360,16 @@ export class SwarmEngine {
         writeFileSync(abs, old.stdout)
       }
       const checks = [{ id: 'verify_cmd', cmd: packet.verify_cmd }, ...own.filter(proof => proof.cmd.trim() !== packet.verify_cmd.trim())]
+      const dead = { crashed: 0, timedOut: 0 }
       for (const [n, check] of checks.entries()) {
         const run = await this.fencedRun(packet, worktree, check.cmd, `${taskId}-oneway-revert-${n + 1}`, this.revertTimeoutMs)
-        if (revertCaught(run)) return { detected: true, by: check.id }
+        // F4: verify's classifier: only an assertion failure is a real kill; a crash or a hang is not.
+        const outcome = revertOutcome(run)
+        if (outcome === 'killed') return { detected: true, by: check.id, ...dead }
+        if (outcome === 'crashed') dead.crashed += 1
+        if (outcome === 'timed_out') dead.timedOut += 1
       }
-      return { detected: false, by: '' }
+      return { detected: false, by: '', ...dead }
     } finally {
       restoreFiles(worktree, snapshot)
     }
@@ -2761,8 +2766,10 @@ export class SwarmEngine {
             if (file === undefined) continue
             const tally = (input.facts.perFile[file] ??= { killed: 0, tested: 0, timedOut: 0 })
             tally.tested += 1
+            // F4: revertOutcome is verify's classifier: a kill whose check crashed is counted, never real.
             if (mutant.killed) tally.killed += 1
             else if (mutant.timedOut) tally.timedOut += 1
+            if (mutant.killed && revertOutcome(mutant) === 'crashed') tally.crashed = (tally.crashed ?? 0) + 1
           }
           this.recordTaskMutants(taskId, runId, input.facts)
           await this.transact(draft => {

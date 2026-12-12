@@ -39,7 +39,7 @@ import type {
 import { isTestFilePath } from './anti-slack'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
-import { planCheck } from './plan-check'
+import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck } from './plan-check'
 import type { PlanCheckTask } from './plan-check'
 import { missionLiteralsOf, repoImportsOf, repoOneWaySignals } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
@@ -716,6 +716,7 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
     read_only_refs: task.payload.read_only_refs,
     depends_on: task.depends_on,
     produces_proofs: task.produces_proofs,
+    verify_cmd: task.payload.verify_cmd,
     ...(task.raw.spec_card === undefined ? {} : { spec_card: task.raw.spec_card as SpecCard }),
   }))
   if (!checked.some(task => task.spec_card !== undefined)) return []
@@ -731,7 +732,8 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
   })
   return found.filter(issue => issue.task_id === undefined || ids.has(issue.task_id)).map(issue => ({
     code: issue.code,
-    message: `${issue.message}; fix the spec_card (or contract), re-measure and plan_waves again`,
+    // F2: a missing one-way check is fixed in edit_targets, verify_cmd or produces_proofs, not the card.
+    message: `${issue.message}; ${issue.code === PLAN_CHECK_ONE_WAY_NEEDS_CHECK ? 'fix edit_targets, verify_cmd or produces_proofs' : 'fix the spec_card (or contract)'}, re-measure and plan_waves again`,
     ...(issue.task_id === undefined ? {} : { task_id: issue.task_id }),
   }))
 }

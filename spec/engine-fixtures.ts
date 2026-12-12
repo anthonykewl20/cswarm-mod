@@ -252,3 +252,24 @@ export async function runMission(repo: TempRepo, mission: MissionPacket, transpo
 }
 
 export const ofType = <T extends SwarmEvent['type']>(events: readonly SwarmEvent[], type: T) => events.filter((event): event is Extract<SwarmEvent, { type: T }> => event.type === type)
+
+/**
+ * FIX-FINAL (F3): the torture draft copies all 10 mission literals into every task's spec_card,
+ * which plan-check now refuses as literal spraying. Its fix keeps each literal only in the task whose
+ * own edited file must contain it (T4, the release workflow, needs none).
+ */
+export const TORTURE_OWN_LITERALS: Readonly<Record<string, readonly string[]>> = {
+  T1: ['ESCROW_ALREADY_TERMINAL', 'INVALID_REFUND', 'ALREADY_SETTLED'],
+  T2: ['SENSITIVE_KEYS', '[REDACTED]', 'AUDIT_REASON_CATALOG'],
+  T3: ['INVALID_IDEMPOTENCY_KEY', 'X-Escrow-Fee-Cents', 'X-Escrow-Payout-Cents', 'Idempotency-Key'],
+  T4: [],
+}
+
+/** The draft's tasks with each spec_card.verbatim_literals cut to TORTURE_OWN_LITERALS. */
+export function trimTortureLiterals<T extends object>(tasks: readonly T[]): T[] {
+  return tasks.map(task => {
+    const card = (task as { spec_card?: Record<string, unknown> }).spec_card
+    const own = TORTURE_OWN_LITERALS[String((task as { task_id?: unknown }).task_id)]
+    return card === undefined || own === undefined ? task : { ...task, spec_card: { ...card, verbatim_literals: [...own] } }
+  })
+}
