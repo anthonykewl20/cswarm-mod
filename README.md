@@ -48,7 +48,7 @@ cd /your/repo && claude --plugin-dir /path/to/cswarm-mod
 
 Then type `/swarm-doctor` in Claude Code. It checks the install and the repo offline and costs 0 tokens.
 
-**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.16.tgz` (1,194,942 bytes, packed) from the `v0.1.16` GitHub Release; it already contains `dist/`.
+**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.16.tgz` (1,357,112 bytes, packed) from the `v0.1.16` GitHub Release; it already contains `dist/`.
 
 ```bash
 mkdir cswarm-mod && tar -xzf cswarm-mod-0.1.16.tgz -C cswarm-mod --strip-components=1
@@ -164,8 +164,8 @@ The design choices map to published findings. Each study's figures come from its
 
 | Command | Latest result (v0.1.16 release gate) |
 |---|---|
-| `npm run review:check` | 20/20 checks · 936 unit tests · 99 Mod tests · strict plugin and marketplace validation 0 errors / 0 warnings / 0 advice · E2E 1,324 assertions, digest `ea3f6d51747e05c4` x2 · `npm pack` 52 files |
-| `node scripts/e2e-smoke.mjs --dry-run --repeat 5 --compact` | 5/5 equal digests `ea3f6d51747e05c4` · 3,310 assertions |
+| `npm run review:check` | 20/20 checks · 1,629 unit tests · 112 Mod tests · strict plugin and marketplace validation 0 errors / 0 warnings / 0 advice · E2E 1,324 assertions, digest `6899114fb2c9ea3f` x2 · `npm pack` 55 files |
+| `node scripts/e2e-smoke.mjs --dry-run --repeat 5 --compact` | 5/5 equal digests `6899114fb2c9ea3f` · 3,310 assertions |
 | `npm run test:soak` | 6,470 assertions over 2 runs · digest `37400facbf583970` x2 |
 
 **Measured in live sessions** (Claude Code 2.1.341, Opus 5.5 Main Chat, Claude Max, so `pessimistic_fallback` measurement):
