@@ -105,7 +105,7 @@ export const REVIEWER_SYSTEM_PROMPT = [
   'Judge two axes separately; never let one excuse the other.',
   'Axis 1, spec_verdict:',
   '1. Correctness: the diff does what each task\'s contract says, with no regressions, broken edge cases or dead code.',
-  '2. Scope: only the wave\'s edit targets changed, with no unrelated changes. Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.',
+  '2. Scope: only the wave\'s edit targets changed, with no unrelated changes (verify/ledger.tsv and verify/models/*.model.mjs are proof artifacts any worker may edit, never a scope violation; never ask to revert or weaken a model or hand-edit a ledger row). Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.',
   '3. Outcome audit: for every required id give PASS only with concrete evidence from the diff or a proof log; FAIL when it is violated; UNPROVEN when it cannot be shown from what you were given.',
   'spec_verdict is PASS only when every required OC-*, INV-* and PR-* id is PASS.',
   'Axis 2, standards_verdict, against the engineering-craft rules below and each task\'s task_mode and test_seam:',
@@ -529,6 +529,8 @@ export type ReviewerPromptInput = {
   lessons?: string
   /** Review cycle 2+: the previous fix cycle's `<FIX_DISPOSITIONS>` block ('' or absent for none). */
   fix_dispositions?: string
+  /** FIX-LIVE-8: the supervisor's own `verify run` of the merged tree and the ledger rows it left ('' or absent for none). */
+  verify_evidence?: string
   /** v0.1.16 Michelin: each wave task's worker `assumptions` from its capped ResultPacket (absent or [] for none). */
   worker_assumptions?: readonly WorkerAssumptions[]
 }
@@ -676,6 +678,7 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
     ...michelin,
     ...(deferred.length === 0 ? [] : [`DEFERRED_OUTCOMES: ${deferred.join(', ')} are delivered by later waves and are not judged in this wave; give them no row (a DEFERRED or PENDING row is ignored). Judge every required id.`]),
     ...(input.wave.seam_deferred === undefined ? [] : [`SEAM_DEFERRED: a declared seam's consumer (${input.wave.seam_deferred.files.join(', ')}) is updated in wave ${input.wave.seam_deferred.wave}; until then it may not match this wave's change. Do not fail this wave for that mismatch; judge the rest.`]),
+    ...(input.verify_evidence === undefined || input.verify_evidence === '' ? [] : [`SUPERVISOR_VERIFY: ${input.verify_evidence}`]),
     `PROOF_LOGS:\n${proofs === '' ? '(no automated proof is due in this wave)' : proofs}`,
     ...(input.workflow_audit === undefined || input.workflow_audit === '' ? [] : [`${input.workflow_audit}\n(the supervisor fails the wave on BLOCK lines itself; weigh warn lines on the standards axis)`]),
     `CURRENT_WAVE_DIFF (git diff ${input.wave_base_head}...${input.staging_branch}):\n${bounded.current === '' ? '(empty)\n' : bounded.current}`,

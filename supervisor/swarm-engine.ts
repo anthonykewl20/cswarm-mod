@@ -3884,6 +3884,23 @@ export class SwarmEngine {
     return { summary, fixes }
   }
 
+  /**
+   * FIX-LIVE-8 (live seam Run 2): the reviewer saw a gate repair's stronger model and its synced
+   * ledger row as a hand edit outside the edit targets and ordered the model reverted to its weaker
+   * wave-1 text, which let mutants survive. It now gets the supervisor's own `verify run` of the
+   * merged tree and the rows that run left, so a model or ledger edit is judged on that evidence.
+   */
+  private reviewVerifyEvidence(wave: number, cycle: number): { verify_evidence?: string } {
+    if (this.verificationDisabled()) return {}
+    const gate = (this.ledger().integration_checks ?? []).find(check => check.wave === wave && check.cycle === cycle && check.gate === 'PROPERTY_MODELS')
+    const text = readTextOrUndefined(join(stagingWorktreePath(this.repoRoot), ...VERIFY_LEDGER_PATH.split('/')))
+    const rows = text === undefined ? [] : parseVerifyLedger(text).rows.filter(row => row.kind !== 'test')
+    if (gate === undefined && rows.length === 0) return {}
+    const ran = gate === undefined ? 'no model row ran on the merged tree this cycle' : `verify run on the merged tree: ${gate.status} (${gate.detail})`
+    const listed = rows.slice(0, 12).map(row => `${row.property_id} ${row.kind} ${row.tier} ${row.status} mutants ${row.mutants} over ${row.covered_files.join(',')} at ${row.updated_commit.slice(0, 12)}`)
+    return { verify_evidence: oneLine(`${ran}. verify/ledger.tsv rows are written and re-synced by the supervisor (files_sha256 is recomputed on every run, never by hand): ${listed.length === 0 ? '(none)' : listed.join('; ')}. Use this as the evidence for any model or ledger row; a stronger model is not a scope violation.`, 1400) }
+  }
+
   private async review(wave: number, cycle: number, waveBase: string, proofs: ProofLogExcerpt[], fixDispositions?: string): Promise<boolean> {
     await this.setWavePhase(wave, 'REVIEWING', 'REVIEWING')
     this.emitWave(wave, 'REVIEWING', `wave ${wave}: Opus review, cycle ${cycle}`, { review_cycle: cycle })
@@ -3921,6 +3938,7 @@ export class SwarmEngine {
       cumulative_diff: diff(`${board.base_commit}...${board.staging_branch}`),
       lessons: this.lessonsForWave(wave),
       ...(fixDispositions === undefined || fixDispositions === '' ? {} : { fix_dispositions: fixDispositions }),
+      ...this.reviewVerifyEvidence(wave, cycle),
       // v0.1.16 Michelin: what each worker assumed, from its accepted result packet.
       worker_assumptions: entry.task_ids.flatMap(id => {
         const assumptions = this.taskSignals.get(id)?.assumptions ?? []
