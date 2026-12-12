@@ -391,6 +391,8 @@ describe('P2-5 · orchestrator turns: refactor door, inlined scope, mission.veri
     expect(refactorDoorSignalsOf('src/pricing.ts', pricing)).toEqual([])
     expect(refactorDoorSignalsOf('src/settle.ts', escrow)).toEqual(['money'])
     expect(refactorDoorSignalsOf('src/escrow/release.ts', 'export const x = 1\n')).toEqual(['money'])
+    // Escrow fee math names a strong money word: settlement, so a refactor of it stays one-way.
+    expect(refactorDoorSignalsOf('packages/core/fees.js', 'export function computeEscrowFee(amountCents, feeBps) {\n  return Math.floor((amountCents * feeBps) / 10000);\n}\n')).toEqual(['money'])
   })
 
   it('plan-check: a two_way refactor card on pricing.ts passes; a two_way feature card or a refactor on settlement code is downgraded', () => {

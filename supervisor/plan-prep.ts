@@ -622,7 +622,10 @@ function oneWaySignalDetail(path: string, content: string): { signals: string[];
     const commands = code.split('\n').filter(line => !/--dry-run\b/.test(line)).join('\n')
     if (DEPLOY_SETTING.some(pattern => pattern.test(bare)) || DEPLOY_COMMAND.test(commands)) out.push('prod-deploy')
   }
-  return { signals: out, settlement }
+  // A money door is settlement (stays one-way for a refactor) when it is a payment API, a balance
+  // mutation or UPDATE, a strong money path, or code naming a strong money word (computeEscrowFee);
+  // price arithmetic alone (calculateDiscount) is not.
+  return { signals: out, settlement: settlement || (out.includes('money') && isCode && wordsOf(code).some(word => MONEY_PATH_STRONG.has(word))) }
 }
 
 // ---------------------------------------------------------------------------------------------
