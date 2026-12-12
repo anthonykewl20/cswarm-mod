@@ -714,28 +714,55 @@ export function reviewRepairCause(facts: ReviewRepairFacts, max = 300): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`
 }
 
+/** FIX-LIVE-1b: one id line of the `<SCHEMA_REPAIR>` block is at most this many characters. */
+const REVIEW_REPAIR_LINE_MAX = 240
+
 /**
  * The reviewer's prompt for its one schema-repair turn (FEAT-24): the same system prompt and
  * user message (so the cached prefix is reused), then a `<SCHEMA_REPAIR>` block naming the exact
  * missing and malformed anchor ids. It asks only for rows for those ids (plus any field named as
- * broken); FIX-LIVE-1: a repair only fills gaps, so rows for any other id are ignored and the
- * first verdict stands.
+ * broken); FIX-LIVE-1: a repair only fills gaps, so rows for any other id are ignored. FIX-LIVE-1b:
+ * no id is dropped silently: the ids wrap across lines within REVIEW_REPAIR_MAX_BYTES, and ids that
+ * still do not fit are counted on an explicit last line (the merge accepts their rows all the same).
  */
 export function buildReviewRepairPrompt(prompt: BuiltPrompt, facts: ReviewRepairFacts): BuiltPrompt {
   const clean = (text: string) => text.replace(/[<>\x00-\x1f\x7f]/g, ' ')
   const head = [
     '<SCHEMA_REPAIR>',
     'Your review packet could not be validated. Reply with exactly one JSON object holding rows only for the ids listed as missing or malformed below, each in the table of its id prefix (outcome_matrix, invariant_matrix, proof_matrix) as {"id","status":"PASS|FAIL|UNPROVEN","evidence"}.',
-    'Your other verdicts stand: rows for any other id are ignored. Add any other field below only if it is listed as broken.',
+    'Rows for ids not listed are ignored. Add any other field below only if it is listed as broken; any other field is ignored.',
   ]
-  const lines = [`missing: ${facts.missing.join(', ') || 'none'}`, `malformed: ${facts.malformed.join(', ') || 'none'}`, ...facts.errors.slice(0, 6).map(error => `field: ${error}`)].map(clean)
-  let body = ''
-  for (const line of lines) {
-    const next = `${body}${line.length > 240 ? `${line.slice(0, 239)}…` : line}\n`
-    if (Buffer.byteLength(`${head.join('\n')}\n${next}</SCHEMA_REPAIR>\n`, 'utf8') > REVIEW_REPAIR_MAX_BYTES) break
-    body = next
+  const ids = [...facts.missing.map(id => ['missing', clean(id)] as const), ...facts.malformed.map(id => ['malformed', clean(id)] as const)]
+  const cut = (line: string) => (line.length > REVIEW_REPAIR_LINE_MAX ? `${line.slice(0, REVIEW_REPAIR_LINE_MAX - 1)}…` : line)
+  const idLines = (count: number): string[] => {
+    const lines: string[] = []
+    for (const label of ['missing', 'malformed'] as const) {
+      if (!ids.some(([kind]) => kind === label)) lines.push(`${label}: none`)
+      let line = ''
+      for (const [, id] of ids.slice(0, count).filter(([kind]) => kind === label)) {
+        const next = line === '' ? `${label}: ${id}` : `${line}, ${id}`
+        if (line === '' || next.length <= REVIEW_REPAIR_LINE_MAX) line = next
+        else {
+          lines.push(cut(line))
+          line = `${label} (cont.): ${id}`
+        }
+      }
+      if (line !== '') lines.push(cut(line))
+    }
+    if (count < ids.length) lines.push(`and ${ids.length - count} more: send a row for every required id your packet lacks`)
+    return lines
   }
-  return { ...prompt, userMessage: `${prompt.userMessage}\n${head.join('\n')}\n${body}</SCHEMA_REPAIR>\n` }
+  const fits = (lines: readonly string[]) =>
+    Buffer.byteLength(`${head.join('\n')}\n${lines.map(line => `${line}\n`).join('')}</SCHEMA_REPAIR>\n`, 'utf8') <= REVIEW_REPAIR_MAX_BYTES
+  let count = ids.length
+  while (count > 0 && !fits(idLines(count))) count--
+  const lines = idLines(count)
+  for (const error of facts.errors.slice(0, 6).map(clean)) {
+    const line = cut(`field: ${error}`)
+    if (!fits([...lines, line])) break
+    lines.push(line)
+  }
+  return { ...prompt, userMessage: `${prompt.userMessage}\n${head.join('\n')}\n${lines.map(line => `${line}\n`).join('')}</SCHEMA_REPAIR>\n` }
 }
 
 // ---------------------------------------------------------------------------------------------

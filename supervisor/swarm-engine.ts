@@ -23,7 +23,7 @@ import {
   computeEffectiveReviewVerdict,
   mergeReviewRepair,
   normalizeReviewPacket,
-  restatedRepairIds,
+  reviewRepairDiscards,
   STAGING_STAGED_MAX,
   requiredAnchorIds,
   reviewFailureReasons,
@@ -44,6 +44,7 @@ import type {
   BudgetMeasurement,
   LedgerRole,
   MatrixEntry,
+  RestatedRepairRow,
   MatrixStatus,
   MissionOutcome,
   MissionPacket,
@@ -3678,12 +3679,17 @@ export class SwarmEngine {
     const anchor = board.outcome_anchor
     const options = { requiredIds: required, knownIds: [...anchor.must_be_true, ...anchor.must_not_break, ...anchor.proof_contract].map(item => item.id), deferredIds: context.deferred ?? [] }
     const first = normalizeReviewPacket(raw, options)
-    const note = (norm: typeof first): string[] => [
-      ...(norm.rerouted.length > 0 ? [`rerouted ${norm.rerouted.join(', ')}`] : []),
-      ...(norm.unknown.length > 0 ? [`ignored unknown ${norm.unknown.join(', ')}`] : []),
-      ...(norm.conflicts.length > 0 ? [`conflicting duplicates forced FAIL: ${norm.conflicts.join(', ')}`] : []),
-      ...(norm.deferred.length > 0 ? [`deferred to later waves ${norm.deferred.join(', ')}`] : []),
-    ]
+    // FIX-LIVE-1b: the notes of every packet read (first and repaired), so a first-packet conflict or reroute stays named.
+    const note = (...norms: (typeof first)[]): string[] => {
+      const all = (key: 'rerouted' | 'unknown' | 'conflicts' | 'deferred') => [...new Set(norms.flatMap(norm => norm[key]))]
+      const [rerouted, unknown, conflicts, deferred] = [all('rerouted'), all('unknown'), all('conflicts'), all('deferred')]
+      return [
+        ...(rerouted.length > 0 ? [`rerouted ${rerouted.join(', ')}`] : []),
+        ...(unknown.length > 0 ? [`ignored unknown ${unknown.join(', ')}`] : []),
+        ...(conflicts.length > 0 ? [`conflicting duplicates forced FAIL: ${conflicts.join(', ')}`] : []),
+        ...(deferred.length > 0 ? [`deferred to later waves ${deferred.join(', ')}`] : []),
+      ]
+    }
     if (first.ok && first.packet !== undefined) {
       const notes = note(first)
       if (notes.length > 0) await this.decide(`REVIEW_ROUTED ${runId}: ${notes.join('; ')}`)
@@ -3691,6 +3697,9 @@ export class SwarmEngine {
     }
     let current = first
     let packet: unknown = raw
+    const seen = [first]
+    const restated = new Map<string, RestatedRepairRow>()
+    const ignoredFields = new Set<string>()
     for (let ask = 1; ask <= REVIEW_REPAIR_MAX_ASKS; ask++) {
       const cause = reviewRepairCause(current)
       await this.decide(`REVIEW_SCHEMA_REPAIR ${runId}: ${ask} ask (${cause})`)
@@ -3712,11 +3721,18 @@ export class SwarmEngine {
       this.throwIfAborted()
       if (repair.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${repairId} reached its hard cap; resume is blocked`)
       if (repair.outcome === 'FAILED' && isRateLimitText(repair.error)) throw new Stop('BLOCKED', rateLimitReason(repairId, repair.error))
-      const restated = restatedRepairIds(current, repair.packet)
+      const discards = reviewRepairDiscards(packet, current, repair.packet)
+      for (const row of discards.restated) if (!restated.has(row.id)) restated.set(row.id, row)
+      for (const field of discards.fields) ignoredFields.add(field)
       packet = mergeReviewRepair(packet, current, repair.packet)
       current = normalizeReviewPacket(packet, options)
+      seen.push(current)
       if (current.ok && current.packet !== undefined) {
-        const notes = [...(restated.length > 0 ? [`repair restated ${boundedIds(restated)} (ignored; first verdict stands)`] : []), ...note(current)]
+        const notes = [
+          ...(restated.size > 0 ? [`repair restated (first verdict stands): ${boundedIds([...restated.values()].map(row => `${row.id} ${row.kept} (repair said ${row.discarded}, ignored)`), 4)}`] : []),
+          ...(ignoredFields.size > 0 ? [`repair fields ignored (first value stands): ${boundedIds([...ignoredFields], 6)}`] : []),
+          ...note(...seen),
+        ]
         await this.decide(`REVIEW_SCHEMA_REPAIR ${runId}: repaired by ${repairId}${notes.length > 0 ? ` (${notes.join('; ')})` : ''}`)
         return current.packet
       }

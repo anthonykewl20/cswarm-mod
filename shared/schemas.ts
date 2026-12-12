@@ -1236,33 +1236,83 @@ function matrixRowsOf(packet: unknown): unknown[] {
 
 const rowIdOf = (row: unknown): string => (isRecord(row) && typeof row.id === 'string' ? row.id.trim() : '')
 
+/** What the first packet (or the packet left by an earlier repair) is judged by in a merge. */
+export type ReviewRepairBase = Pick<ReviewNormalization, 'rows' | 'malformed' | 'conflicts' | 'errors'>
+
 /**
- * FIX-LIVE-1: the ids a schema repair restated although the first packet already gave them a
- * valid row. `mergeReviewRepair` drops those rows (the first verdict stands); this names them,
- * de-duplicated in repair order, so the caller can note them.
+ * FIX-LIVE-1b: the ids whose first row stands against a repair: a valid row that is neither
+ * malformed elsewhere in the packet (the engine asked for it again) nor a conflicting duplicate.
  */
-export function restatedRepairIds(firstNorm: Pick<ReviewNormalization, 'rows'>, repair: unknown): string[] {
-  const kept = new Set(firstNorm.rows.map(entry => entry.id))
-  return [...new Set(matrixRowsOf(repair).map(rowIdOf).filter(id => kept.has(id)))]
+function keptRepairIds(base: ReviewRepairBase): Set<string> {
+  const asked = new Set([...base.malformed, ...base.conflicts])
+  return new Set(base.rows.map(entry => entry.id).filter(id => !asked.has(id)))
+}
+
+/** FIX-LIVE-1b: a non-matrix field the first packet already gave validly; a repair cannot replace it. */
+function fieldStands(first: Record<string, unknown>, base: ReviewRepairBase, field: string): boolean {
+  if (first[field] === undefined) return false
+  const prefix = `$.${field}`
+  return !base.errors.some(error => error.startsWith(prefix) && /^[.[:\s]|^$/.test(error.slice(prefix.length)))
+}
+
+const isMatrixField = (field: string) => MATRIX_FAMILIES.some(([table]) => table === field)
+
+/** One repair row dropped because its id's first row stands: the kept status and what the repair said. */
+export type RestatedRepairRow = { id: string; kept: MatrixStatus; discarded: string }
+
+/** What a merge discards of a repair: restated rows and top-level fields it may not override. */
+export type ReviewRepairDiscards = { restated: RestatedRepairRow[]; fields: string[] }
+
+/**
+ * FIX-LIVE-1b: what `mergeReviewRepair` will drop from this repair. `restated`: rows for ids whose
+ * first row stands (`keptRepairIds`), de-duplicated in repair order, with the repair's status
+ * (`malformed` when it gave none). `fields`: top-level fields the repair tried to change although
+ * the first packet's value was present and not named broken (the first value stands).
+ */
+export function reviewRepairDiscards(first: unknown, base: ReviewRepairBase, repair: unknown): ReviewRepairDiscards {
+  const firstRecord = isRecord(first) ? first : {}
+  const kept = keptRepairIds(base)
+  const byId = new Map<string, RestatedRepairRow>()
+  for (const row of matrixRowsOf(repair)) {
+    const id = rowIdOf(row)
+    if (!kept.has(id)) continue
+    const raw = isRecord(row) && typeof row.status === 'string' ? row.status.trim().toUpperCase() : ''
+    const said = (MATRIX_STATUSES as readonly string[]).includes(raw) ? raw : 'malformed'
+    const prior = byId.get(id)
+    if (prior === undefined) byId.set(id, { id, kept: base.rows.find(entry => entry.id === id)?.status as MatrixStatus, discarded: said })
+    else if (!prior.discarded.split('/').includes(said)) prior.discarded = `${prior.discarded}/${said}`
+  }
+  const fields = isRecord(repair)
+    ? Object.keys(repair).filter(
+        field => !isMatrixField(field) && fieldStands(firstRecord, base, field) && JSON.stringify(repair[field]) !== JSON.stringify(firstRecord[field]),
+      )
+    : []
+  return { restated: [...byId.values()], fields }
+}
+
+/** FIX-LIVE-1: the ids a schema repair restated although their first row stands (see `reviewRepairDiscards`). */
+export function restatedRepairIds(base: ReviewRepairBase, repair: unknown): string[] {
+  return reviewRepairDiscards(undefined, base, repair).restated.map(row => row.id)
 }
 
 /**
- * The packet a one-turn schema repair leaves (FIX-LIVE-1: a repair only fills gaps, it never
- * changes a verdict): the first packet's fields with the repair's laid over them, and as rows the
- * first packet's valid rows followed by the repair's rows for every other id. A repair row whose id
- * the first packet already gave validly is dropped, whatever its status (`restatedRepairIds` names
- * them), so the result is what a schema-complete first packet would have produced. Malformed rows
- * of the first packet are dropped: the repair replaces them. Conflicting duplicates inside the
- * repair itself still fail closed in `normalizeReviewPacket`.
+ * The packet a one-turn schema repair leaves (FIX-LIVE-1, FIX-LIVE-1b: a repair only fills gaps,
+ * it never changes a verdict the first packet gave). Rows: the first packet's valid rows, then the
+ * repair's rows for every id whose first row does not stand. An id the first packet gave validly
+ * and also malformed, or as a conflicting duplicate, does not stand: the repair's row joins the
+ * first one and the duplicate rule fails closed when they disagree. Top-level fields: the first
+ * packet's, and the repair's only where the first packet's field was missing or named broken by
+ * its validation (`$.<field>` errors). Malformed rows of the first packet are dropped.
  */
-export function mergeReviewRepair(first: unknown, firstNorm: Pick<ReviewNormalization, 'rows'>, repair: unknown): Record<string, unknown> {
-  const base = isRecord(first) ? first : {}
+export function mergeReviewRepair(first: unknown, base: ReviewRepairBase, repair: unknown): Record<string, unknown> {
+  const firstRecord = isRecord(first) ? first : {}
   const patch = isRecord(repair) ? repair : {}
-  const kept = new Set(firstNorm.rows.map(entry => entry.id))
-  const rows = [...firstNorm.rows, ...matrixRowsOf(patch).filter(row => !kept.has(rowIdOf(row)))]
+  const kept = keptRepairIds(base)
+  const rows = [...base.rows, ...matrixRowsOf(patch).filter(row => !kept.has(rowIdOf(row)))]
   const pick = (pattern: RegExp) => rows.filter(row => pattern.test(rowIdOf(row)))
   const other = rows.filter(row => !MATRIX_FAMILIES.some(([, pattern]) => pattern.test(rowIdOf(row))))
-  return { ...base, ...patch, outcome_matrix: [...pick(OC_ID), ...other], invariant_matrix: pick(INV_ID), proof_matrix: pick(PR_ID) }
+  const fills = Object.fromEntries(Object.entries(patch).filter(([field]) => !isMatrixField(field) && !fieldStands(firstRecord, base, field)))
+  return { ...firstRecord, ...fills, outcome_matrix: [...pick(OC_ID), ...other], invariant_matrix: pick(INV_ID), proof_matrix: pick(PR_ID) }
 }
 
 /**

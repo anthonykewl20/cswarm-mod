@@ -5,7 +5,7 @@
 // already gave validly is dropped (the first verdict stands) and reported as restated.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { computeEffectiveReviewVerdict, mergeReviewRepair, normalizeReviewPacket, restatedRepairIds } from '../shared/schemas'
+import { computeEffectiveReviewVerdict, mergeReviewRepair, normalizeReviewPacket, restatedRepairIds, reviewRepairDiscards } from '../shared/schemas'
 import type { ReviewPacket } from '../shared/schemas'
 import { REVIEW_REPAIR_MAX_BYTES, buildReviewRepairPrompt } from '../supervisor/prompts'
 import type { BuiltPrompt } from '../supervisor/prompts'
@@ -93,7 +93,7 @@ describe('FIX-LIVE-1: a schema repair fills gaps only', () => {
     expect(block).toContain('missing: OC-5')
     expect(block).toContain('malformed: INV-1')
     expect(block).toMatch(/only for the ids listed as missing or malformed/)
-    expect(block).toMatch(/rows for any other id are ignored/i)
+    expect(block).toMatch(/rows for ids not listed are ignored/i)
     expect(block).not.toContain('complete outcome_matrix')
     expect(block).not.toContain('Keep the verdicts')
     expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(REVIEW_REPAIR_MAX_BYTES)
@@ -112,6 +112,7 @@ describe('FIX-LIVE-1 engine: a repair that restates a row does not block the wav
         if (nth !== 1) {
           return {
             packet: {
+              verdict: 'FAIL',
               outcome_matrix: [{ id: 'OC-1', status: 'UNPROVEN', evidence: 'restated without new evidence' }],
               invariant_matrix: [{ id: 'INV-1', status: 'PASS', evidence: 'json export untouched' }],
             },
@@ -125,7 +126,142 @@ describe('FIX-LIVE-1 engine: a repair that restates a row does not block the wav
     expect(run.result.status, run.result.reason).toBe('DONE')
     expect(transport.ids().filter(id => id.startsWith('reviewer-'))).toEqual(['reviewer-w1', 'reviewer-w1-repair'])
     const repairedNote = run.board.decisions.find(item => item.decision.startsWith('REVIEW_SCHEMA_REPAIR reviewer-w1: repaired'))?.decision ?? ''
-    expect(repairedNote).toContain('repair restated OC-1 (ignored; first verdict stands)')
+    expect(repairedNote).toContain('repair restated (first verdict stands): OC-1 PASS (repair said UNPROVEN, ignored)')
+    expect(repairedNote).toContain('repair fields ignored (first value stands): verdict')
     expect(repairedNote).not.toContain('conflicting')
+  })
+})
+
+// FIX-LIVE-1b (judge findings on b5b36e0): an id the engine asked for again is not "kept", a repair
+// cannot replace a top-level field the first packet gave validly, the id list is never cut
+// silently, and the note says what was discarded.
+const FIX = { outcome_id: 'STD-1', file: 'src/audit-monolith.js', line: 12, issue: 'the redaction test mocks the module under test', required_fix: 'Drive redact() through the agreed test seam instead of a jest.mock of audit-monolith.js.' }
+
+function mergeOf(first: Record<string, unknown>, repair: unknown) {
+  const firstNorm = normalizeReviewPacket(first, OPTS)
+  const norm = normalizeReviewPacket(mergeReviewRepair(first, firstNorm, repair), OPTS)
+  return { firstNorm, norm, discards: reviewRepairDiscards(first, firstNorm, repair) }
+}
+
+describe('FIX-LIVE-1b: a repair cannot override a valid row the engine asked about, or a top-level verdict', () => {
+  // F1: OC-2 has a valid PASS row and a malformed duplicate; the engine asks for OC-2 again.
+  const ambiguous = () => ({ ...firstPacket(), outcome_matrix: [OC1, OC2, OC3, OC5], invariant_matrix: [INV1, { id: 'OC-2', status: 'N/A', evidence: '' }] })
+
+  it('F1: a repair FAIL for an id that was valid and malformed never yields an effective PASS', () => {
+    const { firstNorm, norm, discards } = mergeOf(ambiguous(), { outcome_matrix: [{ id: 'OC-2', status: 'FAIL', evidence: 'settleEscrow does not throw for REFUNDED' }] })
+    expect(firstNorm.malformed).toEqual(['OC-2'])
+    expect(firstNorm.missing).toEqual([])
+    expect(discards.restated).toEqual([])
+    expect(norm.rows.find(entry => entry.id === 'OC-2')?.status).toBe('FAIL')
+    expect(computeEffectiveReviewVerdict(norm.packet as ReviewPacket, REQUIRED)).toBe('FAIL')
+  })
+
+  it('F1: a repair that confirms the PASS for that id passes', () => {
+    const { norm } = mergeOf(ambiguous(), { outcome_matrix: [{ ...OC2, evidence: 'confirmed: ESCROW_ALREADY_TERMINAL is thrown' }] })
+    expect(norm.ok, norm.errors.join('; ')).toBe(true)
+    expect(computeEffectiveReviewVerdict(norm.packet as ReviewPacket, REQUIRED)).toBe('PASS')
+  })
+
+  it('a malformed-only first row is replaced by the repair row', () => {
+    const first = { ...firstPacket(), outcome_matrix: [OC1, { id: 'OC-2', status: 'maybe', evidence: 'x' }, OC3, OC5] }
+    const { firstNorm, norm } = mergeOf(first, { outcome_matrix: [{ ...OC2, status: 'UNPROVEN' }] })
+    expect(firstNorm.malformed).toEqual(['OC-2'])
+    expect(norm.ok, norm.errors.join('; ')).toBe(true)
+    expect(norm.rows.find(entry => entry.id === 'OC-2')?.status).toBe('UNPROVEN')
+    expect(computeEffectiveReviewVerdict(norm.packet as ReviewPacket, REQUIRED)).toBe('FAIL')
+  })
+
+  it('a first-packet conflict forced to FAIL cannot be restated to PASS by a repair, and stays noted', () => {
+    const first = { ...firstPacket(), outcome_matrix: [OC1, { ...OC1, status: 'UNPROVEN' }, OC2, OC3] }
+    const { firstNorm, norm } = mergeOf(first, { outcome_matrix: [OC5, OC1] })
+    expect(firstNorm.conflicts).toEqual(['OC-1'])
+    expect(norm.rows.find(entry => entry.id === 'OC-1')?.status).toBe('FAIL')
+    expect(norm.conflicts).toEqual(['OC-1'])
+    expect(computeEffectiveReviewVerdict(norm.packet as ReviewPacket, REQUIRED)).toBe('FAIL')
+  })
+
+  it('F2: a repair with verdict PASS and fixes [] over a first FAIL: the review still fails, the fixes are kept', () => {
+    const first = { ...firstPacket(), verdict: 'FAIL', standards_verdict: 'FAIL', standards_findings: ['the redaction test mocks the module under test'], fixes: [FIX] }
+    const repair = { outcome_matrix: [OC5], verdict: 'PASS', spec_verdict: 'PASS', standards_verdict: 'PASS', standards_findings: [], fixes: [], summary: 'all good' }
+    const { firstNorm, norm, discards } = mergeOf(first, repair)
+    expect(firstNorm.missing).toEqual(['OC-5'])
+    expect(norm.ok, norm.errors.join('; ')).toBe(true)
+    const packet = norm.packet as ReviewPacket
+    expect(packet.verdict).toBe('FAIL')
+    expect(packet.standards_verdict).toBe('FAIL')
+    expect(packet.fixes).toEqual([FIX])
+    expect(packet.summary).toBe(firstPacket().summary)
+    expect(computeEffectiveReviewVerdict(packet, REQUIRED)).toBe('FAIL')
+    expect(discards.fields).toEqual(['verdict', 'standards_verdict', 'standards_findings', 'fixes', 'summary'])
+  })
+
+  it('F2: a first packet missing standards_verdict takes it from the repair', () => {
+    const { standards_verdict: _verdict, standards_findings: _findings, ...first } = firstPacket()
+    const { norm, discards } = mergeOf(first, { outcome_matrix: [OC5], standards_verdict: 'PASS', standards_findings: [] })
+    expect(norm.ok, norm.errors.join('; ')).toBe(true)
+    expect((norm.packet as ReviewPacket).standards_verdict).toBe('PASS')
+    expect(computeEffectiveReviewVerdict(norm.packet as ReviewPacket, REQUIRED)).toBe('PASS')
+    expect(discards.fields).toEqual([])
+  })
+
+  it('F2: a top-level field the first validation named broken takes the repair value', () => {
+    const first = { ...firstPacket(), outcome_matrix: [OC1, OC2, OC3, OC5], verdict: 'MAYBE' }
+    const { firstNorm, norm } = mergeOf(first, { verdict: 'FAIL', fixes: [{ ...FIX, outcome_id: 'OC-3' }] })
+    expect(firstNorm.errors.some(error => error.startsWith('$.verdict'))).toBe(true)
+    // `fixes` was valid ([]) and not named broken, so the repair's fix is ignored and FAIL needs one.
+    expect(norm.ok).toBe(false)
+    expect(norm.errors).toContain('$.fixes: verdict "FAIL" requires at least one fix')
+    const { norm: second } = mergeOf(first, { verdict: 'PASS' })
+    expect(second.ok, second.errors.join('; ')).toBe(true)
+    expect((second.packet as ReviewPacket).verdict).toBe('PASS')
+  })
+
+  it('F4: the discards name the kept status and what the repair said', () => {
+    const repair = { outcome_matrix: [OC5, { ...OC3, status: 'UNPROVEN' }, { ...OC1, status: 'FAIL' }, { ...OC3, status: 'FAIL' }, { id: 'OC-2', status: '?', evidence: '' }] }
+    const { discards } = mergeOf(firstPacket(), repair)
+    expect(discards.restated).toEqual([
+      { id: 'OC-3', kept: 'PASS', discarded: 'UNPROVEN/FAIL' },
+      { id: 'OC-1', kept: 'PASS', discarded: 'FAIL' },
+      { id: 'OC-2', kept: 'PASS', discarded: 'malformed' },
+    ])
+  })
+})
+
+describe('FIX-LIVE-1b: the repair prompt never drops an id silently', () => {
+  const base: BuiltPrompt = { systemPrompt: 'SYS', userMessage: 'USER' } as BuiltPrompt
+  const blockOf = (out: BuiltPrompt) => out.userMessage.slice(out.userMessage.indexOf('<SCHEMA_REPAIR>'))
+  const listed = (block: string) => [...block.matchAll(/^(?:missing|malformed)(?: \(cont\.\))?: (.*)$/gm)].flatMap(match => (match[1] ?? '').split(', ')).filter(id => id !== 'none')
+
+  it('60 missing ids are all listed, wrapped across lines within the byte cap', () => {
+    const ids = Array.from({ length: 60 }, (_, index) => `OC-${index + 1}`)
+    const block = blockOf(buildReviewRepairPrompt(base, { missing: ids, malformed: [], errors: ['$.summary: expected non-empty string'] }))
+    expect(listed(block)).toEqual(ids)
+    expect(block).not.toMatch(/more: send a row/)
+    expect(block).toContain('field: $.summary')
+    expect(block.split('\n').every(line => line.length <= 240 || !/^(missing|malformed)/.test(line))).toBe(true)
+    expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(REVIEW_REPAIR_MAX_BYTES)
+  })
+
+  it('ids past the cap are counted on an explicit last line, and the merge accepts their rows', () => {
+    const ids = Array.from({ length: 300 }, (_, index) => `INV-${index + 1}`)
+    const block = blockOf(buildReviewRepairPrompt(base, { missing: ids, malformed: ['OC-2'], errors: [] }))
+    const shown = listed(block)
+    const more = Number(/and (\d+) more: send a row for every required id your packet lacks/.exec(block)?.[1])
+    expect(shown.length + more).toBe(301)
+    expect(shown).toEqual(ids.slice(0, shown.length))
+    expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(REVIEW_REPAIR_MAX_BYTES)
+    const opts = { requiredIds: ids, knownIds: ids }
+    const first = { ...firstPacket(), outcome_matrix: [], invariant_matrix: [] }
+    const firstNorm = normalizeReviewPacket(first, opts)
+    const repair = { invariant_matrix: ids.map(id => ({ id, status: 'PASS', evidence: `${id} holds` })) }
+    const norm = normalizeReviewPacket(mergeReviewRepair(first, firstNorm, repair), opts)
+    expect(norm.ok, norm.errors.join('; ')).toBe(true)
+    expect(norm.rows).toHaveLength(300)
+  })
+
+  it('the wording does not presume the agent remembers its first packet', () => {
+    const block = blockOf(buildReviewRepairPrompt(base, { missing: ['OC-5'], malformed: [], errors: [] }))
+    expect(block).not.toMatch(/your other verdicts stand/i)
+    expect(block).toContain('Rows for ids not listed are ignored.')
   })
 })
