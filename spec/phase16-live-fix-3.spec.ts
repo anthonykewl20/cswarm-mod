@@ -13,9 +13,9 @@ import { BREAKING_TEST_EDITS_CONSTRAINT, DEFAULT_GUARD, flatMissionToPacket } fr
 import type { FlatMission } from '../shared/flat-mission'
 import { preflightPlanOf, preflightText } from '../shared/preflight'
 import type { MissionPacket, TaskPacket } from '../shared/schemas'
-import { BREAKING_TEST_EDITS_LINE, NO_VERIFICATION_LINE, PANE_TEXT_WIDTH, PROPOSAL_REPLY_MAX_COLUMNS, formatProposalStaged, initialUiState, paneFrameLines, panePlanLines, paneTextWidth, planPreviewOf } from '../shared/ui-state'
+import { BREAKING_TEST_EDITS_LINE, NO_VERIFICATION_LINE, PANE_TEXT_WIDTH, PROPOSAL_REPLY_MAX_COLUMNS, formatProposalStaged, initialUiState, paneFrameLines, panePlanLines, paneTextWidth, planPreviewOf, reduceUiState, showsPlanButtons } from '../shared/ui-state'
 import type { PaneLine } from '../shared/ui-state'
-import { SWEEP_COLUMNS, sweepCases, sweepFrame } from './pane-warning-sweep'
+import { SWEEP_COLUMNS, allTabCases, sweepCases, sweepFrame, sweepState } from './pane-warning-sweep'
 import type { SweepCase } from './pane-warning-sweep'
 import { ANTI_SLACK_CODES, constraintsWaiveGate } from '../supervisor/anti-slack'
 import { normalizeMissionInput, validateMission } from '../supervisor/mission-validate'
@@ -397,5 +397,92 @@ describe('FIX-LIVE-3d: no approve affordance without every warning visible', () 
   it('the staged reply carries the same warning line', () => {
     const on = planPreviewOf(built(flat({ allow_breaking_test_edits: true })))
     expect(formatProposalStaged({ ...on, notes: [] }).split('\n')).toContain(BREAKING_TEST_EDITS_LINE)
+  })
+})
+
+// FIX-LIVE-3e (judge-3d M1): the Usage tab drew [ Approve ] with no warning row in every geometry,
+// and the tab was sticky across MISSION_PROPOSED. Now a staged plan opens on Progress, and the
+// Usage tab draws no button row (so no Approve) while the staged plan has warnings.
+describe('FIX-LIVE-3e: no tab draws Approve without every warning visible', () => {
+  const b = { initialUiState, paneFrameLines, paneTextWidth }
+  const WARNING_KEY = /^(no-verify|breaking-edits)(-\d+)?$/
+  const textOf = (frame: PaneLine[], key: string) =>
+    frame
+      .filter(line => line.key === key || line.key.startsWith(`${key}-`))
+      .map(line => line.text)
+      .join(' ')
+  // The pane draws the Approve Button exactly when the frame has a `buttons` row and
+  // showsPlanButtons(state) holds (hooks/pane-view.tsx, the `buttons` row).
+  const drawsApprove = (frame: PaneLine[], state: Parameters<typeof showsPlanButtons>[0]) => showsPlanButtons(state) && frame.some(line => line.key === 'buttons')
+
+  it('every tab x plan state x flags x rows 0..30 x widths 24..64: Approve only with every warning in full', () => {
+    const counts: Record<string, { drawn: number; withheld: number }> = {}
+    const failures: string[] = []
+    let frames = 0
+    for (const c of allTabCases(b)) {
+      frames++
+      const frame = paneFrameLines(c.state, c.rows, 'auto', c.width)
+      const id = `${c.tab}/${c.planState}/${c.plan}/${c.flags} ${c.rows}x${c.columns}`
+      if (frame.length > Math.max(1, c.rows)) failures.push(`${id}: ${frame.length} rows`)
+      if (new Set(frame.map(line => line.key)).size !== frame.length) failures.push(`${id}: a row drawn twice`)
+      const buttons = frame.find(line => line.key === 'buttons')
+      if (buttons !== undefined && showsPlanButtons(c.state) !== buttons.text.includes('[ Approve ]')) failures.push(`${id}: button text disagrees with the view`)
+      for (const line of frame.filter(line => WARNING_KEY.test(line.key))) if (line.text.length > c.width || line.text.includes('…')) failures.push(`${id}: clipped ${JSON.stringify(line)}`)
+      const expected: Array<[string, string]> = [
+        ...(c.state.planPreview?.verificationDisabled === true ? [['no-verify', NO_VERIFICATION_LINE] as [string, string]] : []),
+        ...(c.state.planPreview?.breakingTestEdits === true ? [['breaking-edits', BREAKING_TEST_EDITS_LINE] as [string, string]] : []),
+      ]
+      const bucket = (counts[`${c.tab}/${expected.length > 0 ? 'warn' : 'none'}`] ??= { drawn: 0, withheld: 0 })
+      if (drawsApprove(frame, c.state)) {
+        bucket.drawn++
+        for (const [key, text] of expected) if (textOf(frame, key) !== text) failures.push(`${id}: Approve without "${text}"`)
+      } else if (showsPlanButtons(c.state)) bucket.withheld++
+    }
+    expect(failures.slice(0, 10)).toEqual([])
+    expect(frames).toBe(2 * 4 * 2 * 4 * 31 * 41)
+    // Not vacuous: Approve is still drawn on both tabs for plans with no warning, and on Progress
+    // for plans with warnings; the Usage tab never draws it while the plan has warnings.
+    expect(counts['PROGRESS/warn']?.drawn).toBeGreaterThan(0)
+    expect(counts['PROGRESS/none']?.drawn).toBeGreaterThan(0)
+    expect(counts['TOKENS/none']?.drawn).toBeGreaterThan(0)
+    // Pending plans only (small/busy x 3 warning sets): no-preview plans have no warning.
+    expect(counts['TOKENS/warn']).toEqual({ drawn: 0, withheld: 2 * 3 * 31 * 41 })
+  })
+
+  it('the Usage tab with a warned plan says where the warnings are, in 24 columns, on its last row', () => {
+    const state = { ...sweepState(b, 'busy', 'both'), activeTab: 'TOKENS' as const }
+    for (const [rows, width] of [[20, 64], [6, 24], [1, 24], [0, 40]] as const) {
+      const frame = paneFrameLines(state, rows, 'auto', width)
+      expect(frame.some(line => line.key === 'buttons'), `${rows}x${width}`).toBe(false)
+      expect(frame.at(-1), `${rows}x${width}`).toEqual({ key: 'approve-hint', text: 'Warnings on Progress tab', tone: 'warning' })
+    }
+    expect(paneFrameLines(state, 20, 'auto', 64)).toHaveLength(20)
+  })
+
+  it('MISSION_PROPOSED from the Usage tab lands on Progress, where Approve sits under both warnings', () => {
+    const preview = { ...(sweepState(b, 'small', 'both').planPreview as NonNullable<ReturnType<typeof sweepState>['planPreview']>) }
+    const onUsage = reduceUiState(initialUiState(), { type: 'TAB_SELECTED', tab: 'TOKENS' })
+    expect(onUsage.activeTab).toBe('TOKENS')
+    const staged = reduceUiState(onUsage, { type: 'MISSION_PROPOSED', missionId: 'm', anchorHash: 'a'.repeat(64), missionHash: 'b'.repeat(64), baseCommit: 'c'.repeat(40), proposedTurn: 1, anchorTotals: { oc: 1, inv: 1, pr: 1 }, preview })
+    expect(staged.activeTab).toBe('PROGRESS')
+    const frame = paneFrameLines(staged)
+    expect(drawsApprove(frame, staged)).toBe(true)
+    expect(textOf(frame, 'no-verify')).toBe(NO_VERIFICATION_LINE)
+    expect(textOf(frame, 'breaking-edits')).toBe(BREAKING_TEST_EDITS_LINE)
+    // The `2` hotkey back to Usage withholds Approve again.
+    const back = reduceUiState(staged, { type: 'TAB_SELECTED', tab: 'TOKENS' })
+    expect(drawsApprove(paneFrameLines(back), back)).toBe(false)
+  })
+
+  it('Usage-tab frames of plans with no warning are byte-identical to 470ac42 (every plan state, rows 0..30, widths 24..64)', () => {
+    const baseline = JSON.parse(read('spec/fixtures/fix-live-3e-usage-baseline.json')) as Record<string, string>
+    const hashes = new Map<string, ReturnType<typeof createHash>>()
+    for (const c of allTabCases(b, ['none'], ['TOKENS'])) {
+      const key = `${c.plan}/${c.planState}/${c.rows}`
+      if (!hashes.has(key)) hashes.set(key, createHash('sha256'))
+      hashes.get(key)?.update(`${c.columns}:${JSON.stringify(paneFrameLines(c.state, c.rows, 'auto', c.width))}\n`)
+    }
+    expect(Object.keys(baseline)).toHaveLength(248)
+    expect(Object.fromEntries([...hashes].map(([key, hash]) => [key, hash.digest('hex')]))).toEqual(baseline)
   })
 })

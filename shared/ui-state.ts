@@ -782,6 +782,8 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
       const fastTrack = action.fastTrack === true
       return {
         ...base,
+        // FIX-LIVE-3e: a newly staged plan opens on its Plan Preview, never on a sticky Usage tab.
+        activeTab: 'PROGRESS',
         phase: 'MISSION_PROPOSED',
         phaseBeforeScout: null,
         missionId: action.missionId,
@@ -1977,7 +1979,8 @@ export function paneButtonsText(state: SwarmUiState): string {
  * buttons, a plan's warning rows (FIX-LIVE-3d), the title, the tab row, the footer and a `+N more
  * lines` note, then as many of the other rows as fit, top first. A box too short for every
  * warning row and the buttons draws no button row (so no [ Approve ]): the warnings, then
- * `Enlarge pane or /approve` on its last row.
+ * `Enlarge pane or /approve` on its last row. Any tab but Progress, while the staged plan has
+ * warnings, ends on `Warnings on Progress tab` in place of the button row (FIX-LIVE-3e).
  */
 export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'auto', width = PANE_TEXT_WIDTH): PaneLine[] {
   const lines = paneFrameLinesAt64(state, rows, governance, width)
@@ -1987,6 +1990,17 @@ export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, gove
 /** The last row of a box too short for a plan's warnings and [ Approve ] (FIX-LIVE-3d): fits 24 columns. */
 export const APPROVE_HINT_LINE = 'Enlarge pane or /approve'
 
+/** The last row of a tab other than Progress while the staged plan has warnings (FIX-LIVE-3e): 24 columns. */
+export const USAGE_WARNINGS_HINT_LINE = 'Warnings on Progress tab'
+
+/**
+ * FIX-LIVE-3e: only the Progress tab shows a staged plan's warning rows, so any other tab draws
+ * no button row (so no [ Approve ]) while that plan has warnings; its last row says where they are.
+ */
+function withholdsApproveOffPlanTab(state: SwarmUiState): boolean {
+  return showsPlanButtons(state) && state.activeTab !== 'PROGRESS' && state.planPreview !== null && planWarningLines(state.planPreview).length > 0
+}
+
 function paneFrameLinesAt64(state: SwarmUiState, rows: number, governance: GovernanceMode, width: number): PaneLine[] {
   const head = paneHeaderLines(state, governance)
   const footer = paneFooterLines(state)
@@ -1995,10 +2009,10 @@ function paneFrameLinesAt64(state: SwarmUiState, rows: number, governance: Gover
   const body = paneBodyLines(state, budget, width)
   const padded = [...body, ...Array.from({ length: Math.max(0, budget - body.length) }, (_, index) => ({ key: `pad-${index}`, text: '' }))]
   const tabs: PaneLine = { key: 'tabs', text: paneTabsText(state) }
-  const buttons: PaneLine = { key: 'buttons', text: paneButtonsText(state) }
+  const buttons: PaneLine = withholdsApproveOffPlanTab(state) ? { key: 'approve-hint', text: USAGE_WARNINGS_HINT_LINE, tone: 'warning' } : { key: 'buttons', text: paneButtonsText(state) }
   const full = [...head, tabs, ...padded, ...footer, buttons]
   if (rows >= full.length) return full
-  const content = full.filter(line => line.key !== 'buttons' && line.text.trim() !== '')
+  const content = full.filter(line => line !== buttons && line.text.trim() !== '')
   const room = Math.max(1, Math.floor(rows)) - 1
   if (content.length <= room) return [...content, buttons]
   // FIX-LIVE-3d: a plan's warning rows are pinned before everything but the buttons, and

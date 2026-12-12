@@ -64,3 +64,36 @@ export function* sweepCases(b: SweepBuilders, flagSet: SweepFlags[] = SWEEP_FLAG
 export function sweepFrame(b: SweepBuilders, c: SweepCase): string {
   return JSON.stringify(b.paneFrameLines(c.state, c.rows, 'auto', c.width))
 }
+
+// FIX-LIVE-3e (judge-3d M1): the same plans on every tab and in every plan state, rows 0..30 x
+// text widths 24..64 (body columns 26..66).
+export type SweepTab = 'PROGRESS' | 'TOKENS'
+export type SweepPlanState = 'pending' | 'approved' | 'no-preview' | 'stale'
+export type AllTabCase = { plan: 'small' | 'busy'; flags: SweepFlags; tab: SweepTab; planState: SweepPlanState; rows: number; columns: number; width: number; state: SwarmUiState }
+
+export const ALL_TAB_ROWS = Array.from({ length: 31 }, (_, index) => index)
+export const ALL_TAB_COLUMNS = Array.from({ length: 66 - 26 + 1 }, (_, index) => index + 26)
+export const SWEEP_TABS: SweepTab[] = ['PROGRESS', 'TOKENS']
+export const SWEEP_PLAN_STATES: SweepPlanState[] = ['pending', 'approved', 'no-preview', 'stale']
+
+export function allTabState(b: SweepBuilders, plan: 'small' | 'busy', flags: SweepFlags, tab: SweepTab, planState: SweepPlanState): SwarmUiState {
+  const staged = sweepState(b, plan, flags)
+  const pending = staged.pendingApproval as NonNullable<SwarmUiState['pendingApproval']>
+  const status = planState === 'approved' ? 'APPROVED' : planState === 'stale' ? 'STALE_ON_EDIT' : 'PENDING_APPROVAL'
+  return {
+    ...staged,
+    activeTab: tab,
+    planPreview: planState === 'no-preview' ? null : staged.planPreview,
+    pendingApproval: { ...pending, status, approvedVia: planState === 'approved' ? 'fast_track' : null },
+  } as SwarmUiState
+}
+
+export function* allTabCases(b: SweepBuilders, flagSet: SweepFlags[] = SWEEP_FLAGS, tabs: SweepTab[] = SWEEP_TABS, planStates: SweepPlanState[] = SWEEP_PLAN_STATES): Generator<AllTabCase> {
+  for (const plan of ['small', 'busy'] as const)
+    for (const flags of flagSet)
+      for (const tab of tabs)
+        for (const planState of planStates) {
+          const state = allTabState(b, plan, flags, tab, planState)
+          for (const rows of ALL_TAB_ROWS) for (const columns of ALL_TAB_COLUMNS) yield { plan, flags, tab, planState, rows, columns, width: b.paneTextWidth(columns), state }
+        }
+}

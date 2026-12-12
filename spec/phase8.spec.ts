@@ -492,8 +492,11 @@ describe('run state on launch and plan logging', () => {
     expect(busyState().activeTab).toBe('TOKENS')
     const hash = 'b'.repeat(64)
     const proposed = reduceUiState(reduceUiState(initialUiState(true), { type: 'TAB_SELECTED', tab: 'TOKENS' }), { type: 'MISSION_PROPOSED', missionId: 'm', anchorHash: 'a'.repeat(64), missionHash: hash, baseCommit: 'c'.repeat(40), proposedTurn: 1, anchorTotals: { oc: 1, inv: 1, pr: 1 } })
-    const launched = reduceUiState(reduceUiState(proposed, { type: 'APPROVED_BY_COMMAND', missionHash: hash }), { type: 'LAUNCHED', missionHash: hash })
-    expect(proposed.activeTab).toBe('TOKENS')
+    // FIX-LIVE-3e: a staged plan opens on Progress; the user can still move to Usage before launch.
+    expect(proposed.activeTab).toBe('PROGRESS')
+    const onUsage = reduceUiState(proposed, { type: 'TAB_SELECTED', tab: 'TOKENS' })
+    expect(onUsage.activeTab).toBe('TOKENS')
+    const launched = reduceUiState(reduceUiState(onUsage, { type: 'APPROVED_BY_COMMAND', missionHash: hash }), { type: 'LAUNCHED', missionHash: hash })
     expect(launched.phase).toBe('STARTING')
     expect(launched.activeTab).toBe('PROGRESS')
   })
