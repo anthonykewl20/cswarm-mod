@@ -96,6 +96,7 @@ import {
 } from './anti-slack'
 import type { AddedLine } from './anti-slack'
 import { capResultPacket, truncateDeterministic } from './circuit-breaker'
+import type { CappedResult } from './circuit-breaker'
 import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainBinDirs } from './deterministic-runner'
 import { writeRunReport } from './html-report'
 import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, repoLessonsBlock, specReviewLesson, standardsReviewLesson, workerBlockerLesson } from './lessons-store'
@@ -239,6 +240,24 @@ export const GATE_REPAIR_CODES: ReadonlySet<string> = new Set([
   'ONE_WAY_DOOR_UNPROVEN',
   'ONE_WAY_DOOR_WAIVER_REFUSED',
 ])
+/** The SDK's turn-limit ending: thrown as "Reached maximum number of turns (N)", or a result of subtype error_max_turns. */
+const TURN_LIMIT_TEXT = /maximum number of turns|error_max_turns/i
+/**
+ * FIX-LIVE-5: how a gate-repair pass ended without a result packet, when the ending says nothing
+ * against its edits: its turn limit (the SDK's error text, or every turn used with no error), or a
+ * clean exit whose answer holds no JSON. undefined for any other ending (a transport error, a
+ * blocker, a hard cap, an abort, a malformed packet): those still fail closed.
+ */
+export function packetlessRepairEnding(result: Pick<AgentTransportResult, 'outcome' | 'error' | 'blocker' | 'ledgerEntry'>, capped: { ok: boolean; code?: string }): { maxTurns: boolean; detail: string } | undefined {
+  if (capped.ok || result.blocker !== undefined) return undefined
+  if (result.outcome === 'FAILED') {
+    if (result.error !== undefined) return TURN_LIMIT_TEXT.test(result.error) ? { maxTurns: true, detail: oneLine(result.error, 200) } : undefined
+    const { turns_completed: turns, max_turns: max } = result.ledgerEntry
+    return max !== undefined && turns >= max ? { maxTurns: true, detail: `used ${turns}/${max} turns` } : undefined
+  }
+  if ((result.outcome === 'COMPLETED' || result.outcome === 'SOFT_CAPPED') && capped.code === 'NON_JSON_OUTPUT') return { maxTurns: false, detail: `${result.outcome.toLowerCase()} with no JSON packet` }
+  return undefined
+}
 /**
  * v0.1.16 (100x): the verify-ledger gate stops. PROPERTY_VIOLATED: a touched block / seam model
  * failed (its counterexample is in the reason); the others: a touched row is STALE / FAIL (STALE),
@@ -1937,7 +1956,7 @@ export class SwarmEngine {
       // The soft-cap check takes the larger of the live breaker peak and the reconciled ledger peak.
       const spent = Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0)
       if (this.gateRepairEligible(verdict, lease, role, probe, { peak_step_context_tokens: spent })) {
-        verdict = await this.runGateRepair({ wave, lease, role, first: verdict.stop, input, signal, live })
+        verdict = await this.runGateRepair({ wave, lease, role, first: verdict.stop, firstRunId: runId, firstResult: result, input, signal, live })
       }
       keepWorktree = verdict.kind === 'READY'
       return verdict
@@ -2006,6 +2025,9 @@ export class SwarmEngine {
     lease: SpawnLease
     role: LedgerRole
     first: Stop
+    /** FIX-LIVE-5: the first pass, whose packet is the claims record when the repair writes none. */
+    firstRunId: string
+    firstResult: AgentTransportResult
     input: Parameters<typeof buildSonnetCoderPrompt>[0]
     signal: AbortSignal
     live: TaskProgressRecord
@@ -2071,7 +2093,28 @@ export class SwarmEngine {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${code} (gate repair changed nothing)`)
       return { kind: 'STOP', stop: new Stop('FAILED', `${first.reason} (gate repair ${runId} changed no edit target)`, taskId, first.logPath) }
     }
-    const healed = await this.postWorkerGate(wave, repairLease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role)
+    // FIX-LIVE-5: a repair that ends at its turn limit (or exits cleanly) without a packet is judged by
+    // the gates on its edits, not by the missing self-report: the first pass's DONE packet stands as
+    // the claims record. Any other packet-less ending still fails closed in postWorkerGate.
+    let claims: { packet: ResultPacket; from: string } | undefined
+    let ending: { maxTurns: boolean; detail: string } | undefined
+    if (!this.controller.signal.aborted) {
+      ending = packetlessRepairEnding(result, capResultPacket(result.packet ?? result.finalText, taskId, `.swarm/results/${runId}.json`))
+      const firstCapped = ending === undefined ? undefined : capResultPacket(input.firstResult.packet ?? input.firstResult.finalText, taskId, `.swarm/results/${input.firstRunId}.json`)
+      if (ending !== undefined && firstCapped?.ok === true && firstCapped.packet.status === 'DONE') {
+        claims = { packet: firstCapped.packet, from: input.firstRunId }
+        const how = ending.maxTurns ? 'ended at max turns without a packet' : 'ended without a packet'
+        await this.transact(draft => {
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId} ${how}; gates re-run on its edits, ${input.firstRunId}'s packet kept as the claims record (${ending?.detail ?? ''})`, 600) })
+        })
+      } else ending = undefined
+    }
+    let healed = await this.postWorkerGate(wave, repairLease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role, claims)
+    if (healed.kind === 'STOP' && ending !== undefined && healed.stop.kind === 'FAILED') {
+      const how = ending.maxTurns ? 'ended at max turns without a packet' : 'ended without a packet'
+      const stop = healed.stop
+      healed = { ...healed, stop: new Stop(stop.kind, `${stop.reason} (gate repair ${runId} ${how}: ${ending.detail})`, stop.taskId, stop.logPath, stop.question, stop.planFault) }
+    }
     if (healed.kind === 'READY') {
       // v0.1.16 (100x): the proof summary's self_healed count.
       const ledger = this.ledger()
@@ -2131,14 +2174,18 @@ export class SwarmEngine {
     peak: { turn: number; step_context_tokens: number; peak_step_context_tokens: number },
     probe: GateProbe = { verifyExit: null },
     role: LedgerRole = 'worker',
+    /** FIX-LIVE-5: a packet-less gate repair is gated against its first pass's packet. */
+    claims?: { packet: ResultPacket; from: string },
   ): Promise<WorkerOutcome> {
     const taskId = lease.taskId
     const packet = lease.packet
     // FIX-LIVE-4b: only a failure of THIS gate run may widen the next repair's scope.
     this.inheritedFailures.delete(taskId)
     const logRef = `.swarm/results/${runId}.json`
-    const capped = capResultPacket(result.packet ?? result.finalText, taskId, logRef)
-    this.writeResult(runId, { outcome: result.outcome, packet: capped.ok ? capped.packet : null, rejected: capped.ok ? null : capped.reason, breaker: result.breaker ?? null })
+    const own = capResultPacket(result.packet ?? result.finalText, taskId, logRef)
+    const borrowed = !own.ok && claims !== undefined
+    const capped: CappedResult = borrowed ? { ok: true, packet: claims.packet, notesTruncated: false } : own
+    this.writeResult(runId, { outcome: result.outcome, packet: own.ok ? own.packet : null, rejected: own.ok ? null : own.reason, ...(borrowed ? { claims_from: claims.from } : {}), breaker: result.breaker ?? null })
     // A fixer's dispositions are claims, checked mechanically before the next review.
     if (role === 'fix_worker') this.fixDispositions.set(taskId, capped.ok ? (capped.packet.dispositions ?? []) : [])
     else if (capped.ok) {
