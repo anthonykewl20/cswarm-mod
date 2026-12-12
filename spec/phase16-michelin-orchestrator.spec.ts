@@ -359,13 +359,13 @@ describe('1 · plan-prep', () => {
       expect(digest.length).toBeLessThanOrEqual(1500)
       expect(digest).toMatch(/^<PLAN_SCAFFOLD>\n[\s\S]*\n<\/PLAN_SCAFFOLD>$/)
       expect(digest).toContain('"X-Escrow-Fee-Cents"')
-      expect(digest).toContain('wave 1 core: src/ledger/escrow.js')
+      expect(digest).toContain('core (an importer waits only to use what changes): src/ledger/escrow.js')
       const tight = formatPlanScaffoldDigest(scaffold, 260)
       expect(tight.length).toBeLessThanOrEqual(260)
       expect(tight).toContain('"X-Escrow-Fee-Cents"')
       expect(tight).toMatch(/\(\+\d+ more\)/)
       // A tight budget shortens lists but never drops a section or the narrowing line.
-      for (const label of ['literals (verbatim):', 'wave 1 core:', 'one-way doors:', 'seams:', 'leaves:']) expect(tight).toContain(`\n${label}`)
+      for (const label of ['literals (verbatim):', 'core (an importer waits only to use what changes):', 'one-way doors:', 'seams:', 'leaves:']) expect(tight).toContain(`\n${label}`)
       expect(tight).toMatch(/\nnarrowing: tsc --noEmit, eslint; agent-lint rules: 0\n<\/PLAN_SCAFFOLD>$/)
     })
 

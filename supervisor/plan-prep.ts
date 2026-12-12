@@ -1061,7 +1061,8 @@ export function formatPlanScaffoldDigest(s: PlanScaffold, maxChars = 1500): stri
   const tail = `narrowing: ${s.narrowingTools.length === 0 ? 'none' : s.narrowingTools.join(', ')}; agent-lint rules: ${s.agentLintRules}`
   const all: [string, string[]][] = [
     ['literals (verbatim)', s.literals.map(literal => JSON.stringify(literal))],
-    ['wave 1 core', s.topology.waves.core],
+    // v0.1.17 live: "wave 1 core" drew depends_on edges from tasks that only import a core file (a seam refusal).
+    ['core (an importer waits only to use what changes)', s.topology.waves.core],
     // Live Suite 2: price arithmetic listed as a door drew a one_way plan plan-check refused (a wasted turn).
     ['one-way doors', s.oneWayDoors.filter(door => !mathOnly(door)).map(door => `${door.path} [${door.signals.join('+')}]`)],
     [MONEY_MATH_LABEL, s.oneWayDoors.filter(mathOnly).map(door => door.path)],

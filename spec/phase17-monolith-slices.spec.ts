@@ -21,6 +21,8 @@ import { measureTask } from '../supervisor/measure-task'
 import { testFilesOf } from '../supervisor/mutation-gate'
 import { writeBoundPackets } from '../supervisor/packet-store'
 import { TEST_PATH, formatPlanScaffoldDigest, preparePlanScaffold } from '../supervisor/plan-prep'
+import { planCheckTask } from '../supervisor/plan-check'
+import type { PlanCheckTask } from '../supervisor/plan-check'
 import { planWaves } from '../supervisor/plan-waves'
 import type { PlanIssue, PlanOptions } from '../supervisor/plan-waves'
 import { buildFileIndex, preflightMission } from '../supervisor/preflight'
@@ -411,5 +413,40 @@ describe('3. polyglot test paths, symlinked CLI, build-meta freshness, partial-m
     const config = readFileSync(join(PLUGIN_ROOT, 'vitest.config.ts'), 'utf8')
     expect(config).toContain("setupFiles: ['spec/temp-cleanup-setup.ts']")
     expect(readFileSync(join(PLUGIN_ROOT, 'spec', 'temp-cleanup-setup.ts'), 'utf8')).toContain('afterAll(() => cleanupTemp())')
+  })
+})
+
+describe('4. live run 1 (orch-w1 6/6 turns, PLAN_CHECK_MISSING_SEAM): each wasted turn has a $0 cause, now removed', () => {
+  it('a read_only_ref range on a sliced target is never called "injected whole" (that drew a needless re-measure)', async () => {
+    const repo = monolithRepo()
+    const manifest = { ...candidate(SLICES), read_only_refs: [`${SERVICE}:1-22`, `${TEST}:1-27`] }
+    const receipt = (await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as BudgetReceipt
+    expect(receipt.verdict).toBe('ADMIT')
+    expect(receipt.warnings.join('\n')).not.toContain('injected whole')
+    expect(receipt.warnings).toContain(`read_only_ref ${SERVICE}:1-22 is dropped: ${SERVICE} is sliced (edit_slices); the worker read_slices other ranges on demand. Fine as is, no re-measure needed`)
+  })
+
+  it('a task that only imports a file an earlier task edits is offered the one-turn fix: drop the depends_on edge', () => {
+    const JOB = 'backend/app/Jobs/ProbeSiteHealthJob.php'
+    const card = { why: 'w', error_partition: ['otherwise: unchanged'] } as unknown as PlanCheckTask['spec_card']
+    const t1: PlanCheckTask = { task_id: 'T1', contract: 'c', edit_targets: [SERVICE], read_only_refs: [], depends_on: [], spec_card: card }
+    const t2: PlanCheckTask = { task_id: 'T2', contract: 'c', edit_targets: [JOB], read_only_refs: [], depends_on: ['T1'], spec_card: card }
+    const ctx = { tasks: [t1, t2], importsOf: (path: string) => (path === JOB ? [SERVICE] : []), waveOf: (id: string) => (id === 'T1' ? 1 : 2) }
+    const seam = planCheckTask(t2, ctx).find(issue => issue.code === 'PLAN_CHECK_MISSING_SEAM')
+    expect(seam?.message).toContain('; or, if T2 uses nothing T1 changes, drop T1 from depends_on (no re-measure: file-disjoint tasks share a wave)')
+    // Placed later by plan_waves alone (no depends_on of its own): only the seam_contract fix applies.
+    const placed = planCheckTask({ ...t2, depends_on: [] }, ctx).find(issue => issue.code === 'PLAN_CHECK_MISSING_SEAM')
+    expect(placed?.message).not.toContain('drop T1')
+  })
+
+  it('the plan scaffold no longer calls an imported file "wave 1": importers wait only to use what changes', () => {
+    const repo = tempRepo()
+    repo.write('backend/composer.json', JSON.stringify({ autoload: { 'psr-4': { 'App\\': 'app/' } } }))
+    repo.write(SERVICE, service)
+    repo.write('backend/app/Jobs/ProbeSiteHealthJob.php', '<?php\n\nnamespace App\\Jobs;\n\nuse App\\Services\\SiteHealthService;\n\nclass ProbeSiteHealthJob\n{\n}\n')
+    repo.commit('m')
+    const digest = formatPlanScaffoldDigest(preparePlanScaffold(repo.root, { mission_id: 'm', goal: 'g', files: [SERVICE, 'backend/app/Jobs/ProbeSiteHealthJob.php'] }))
+    expect(digest).toContain(`core (an importer waits only to use what changes): ${SERVICE}`)
+    expect(digest).not.toContain('wave 1 core')
   })
 })

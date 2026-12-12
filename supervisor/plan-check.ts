@@ -167,7 +167,11 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
   for (const file of list(task.edit_targets).map(filePathOf).filter(isSource)) {
     for (const imported of ctx.importsOf(file)) {
       const owner = editsOf.get(imported)
-      if (owner !== undefined) return gap(`${file} imports ${imported}, which ${owner} edits in an earlier wave,`, owner, [imported])
+      if (owner === undefined) continue
+      // v0.1.17 live: an import alone is no dependency. When the task's own depends_on put it after the
+      // owner, dropping that edge is a one-turn fix (receipts do not bind depends_on: no re-measure).
+      const drop = list(task.depends_on).includes(owner) ? `; or, if ${id} uses nothing ${owner} changes, drop ${owner} from depends_on (no re-measure: file-disjoint tasks share a wave)` : ''
+      return `${gap(`${file} imports ${imported}, which ${owner} edits in an earlier wave,`, owner, [imported])}${drop}`
     }
   }
   return undefined

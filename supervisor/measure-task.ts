@@ -372,7 +372,12 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     referenced.add(path)
     const range = parsed.startLine !== undefined && parsed.endLine !== undefined ? { start: parsed.startLine, end: parsed.endLine } : undefined
     if (editSet.has(path)) {
-      warnings.push(`read_only_ref ${spec} overlaps edit target ${path}, which is injected whole; its bytes are not counted twice`)
+      // v0.1.17 live: a sliced target is not injected whole; the old text drew a needless re-measure.
+      warnings.push(
+        editSlices?.[path] === undefined
+          ? `read_only_ref ${spec} overlaps edit target ${path}, which is injected whole; its bytes are not counted twice`
+          : `read_only_ref ${spec} is dropped: ${path} is sliced (edit_slices); the worker read_slices other ranges on demand. Fine as is, no re-measure needed`,
+      )
       pieces.push({ kind: 'overlap_skipped', spec, bytes: 0, tokens: 0, content: '', frame: '' })
       continue
     }
