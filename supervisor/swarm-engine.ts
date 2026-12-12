@@ -1336,7 +1336,12 @@ export class SwarmEngine {
               out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
             } catch (error) {
               refused(describeRefusal(error))
-              if (this.notePlanCheckIssues(error)) this.planRefusals++
+              const codes = this.notePlanCheckIssues(error)
+              if (codes.length > 0) {
+                this.planRefusals++
+                // Live Suite 2: a refused plan costs an orch turn; the board keeps why, for the audit.
+                await this.decide(`PLAN_CHECK_REFUSED: ${codes.join(', ')}`).catch(() => undefined)
+              }
               throw error
             }
             planned = true
@@ -1402,20 +1407,20 @@ export class SwarmEngine {
     }
   }
 
-  /** v0.1.16 Michelin: PLAN_CHECK_* issues a rejected plan_waves call named, per task, for telemetry. */
-  private notePlanCheckIssues(error: unknown): boolean {
-    if (!(error instanceof CswarmError)) return false
+  /** v0.1.16 Michelin: PLAN_CHECK_* issues a rejected plan_waves call named, per task, for telemetry (`T1 PLAN_CHECK_X` each). */
+  private notePlanCheckIssues(error: unknown): string[] {
+    if (!(error instanceof CswarmError)) return []
     const issues = Array.isArray(error.details) ? error.details : []
-    let refused = false
+    const named: string[] = []
     for (const issue of issues as { code?: unknown; task_id?: unknown }[]) {
       if (typeof issue?.code !== 'string' || !issue.code.startsWith('PLAN_CHECK_')) continue
-      refused = true
+      named.push(`${typeof issue.task_id === 'string' ? issue.task_id : '-'} ${issue.code}`)
       if (typeof issue.task_id !== 'string') continue
       const codes = this.planCheckCodes.get(issue.task_id) ?? new Set<string>()
       codes.add(issue.code)
       this.planCheckCodes.set(issue.task_id, codes)
     }
-    return refused
+    return named
   }
 
   /**

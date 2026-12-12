@@ -18,7 +18,7 @@ import { blockerReceipt } from '../supervisor/circuit-breaker'
 import { verifyCmdEnvOf } from '../supervisor/dependency-roots'
 import { LESSON_TEMPLATES, renderLessonTemplate, workerBlockerLesson } from '../supervisor/lessons-store'
 import { planCheckTask } from '../supervisor/plan-check'
-import { formatPlanScaffoldDigest, oneWaySignalsOf, preparePlanScaffold, refactorDoorSignalsOf } from '../supervisor/plan-prep'
+import { MONEY_MATH_LABEL, formatPlanScaffoldDigest, oneWaySignalsOf, preparePlanScaffold, refactorDoorSignalsOf } from '../supervisor/plan-prep'
 import { planWaves } from '../supervisor/plan-waves'
 import { ORCHESTRATOR_SYSTEM_PROMPT, ORCHESTRATOR_VERIFY_CMD_TURN_ONE, SCOPE_INLINE_MAX_BYTES, buildOrchestratorPrompt, scopeFilesInline } from '../supervisor/prompts'
 import { isOffMissionVerify } from '../supervisor/swarm-engine'
@@ -436,7 +436,14 @@ describe('P2-5 · orchestrator turns: refactor door, inlined scope, mission.veri
     repo.commit('base')
     const scaffold = preparePlanScaffold(repo.root, { goal: 'refactor calculateDiscount', scope: ['src'], verify: [] } as never)
     expect(scaffold.oneWayDoors).toEqual([{ path: 'src/pricing.ts', signals: ['money-math'] }, { path: 'src/settle.ts', signals: ['money'] }])
-    expect(formatPlanScaffoldDigest(scaffold)).toContain('one-way doors: src/pricing.ts [money-math], src/settle.ts [money]')
+    // Live Suite 2 (6/6 orch turns): money-math listed under "one-way doors" drew a one_way feature plan that
+    // plan-check refused; it sits on its own line, which names the two ways it can pass.
+    const digest = formatPlanScaffoldDigest(scaffold)
+    expect(digest).toContain('\none-way doors: src/settle.ts [money]\n')
+    expect(digest).toContain(`\n${MONEY_MATH_LABEL}: src/pricing.ts\n`)
+    expect(MONEY_MATH_LABEL).toBe('money-math (playbook refactor two_way; one_way needs a test-runner verify_cmd)')
+    // A money-math file with another hard signal stays a one-way door.
+    expect(formatPlanScaffoldDigest({ ...scaffold, oneWayDoors: [{ path: 'src/p.ts', signals: ['money-math', 'auth'] }] })).toContain('\none-way doors: src/p.ts [money-math+auth]\n')
   })
 
   it('a small scope is inlined in turn 1 with the mission.verify rule; a large one is not', () => {

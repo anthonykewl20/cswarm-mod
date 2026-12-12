@@ -180,6 +180,10 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
     expect(rows[0]).toMatchObject({ terminal_status: 'BLOCKED', failure_code: 'PLAN_NOT_WRITTEN', first_pass_yield: null, plan_check_rejections: 2, rework_tokens: 0, run_seq: 1 })
     expect(rows[0]?.orch_tokens).toBe(orchLedger(run))
     expect(readTelemetryOutcomes(outcomesPath(repo.root)).rows).toHaveLength(0)
+    // Live Suite 2: each refusal is on the board with its codes, so a lost orch turn can be audited.
+    const refusals = planRefusalDecisions(repo.root)
+    expect(refusals).toHaveLength(2)
+    for (const text of refusals) expect(text).toMatch(/^PLAN_CHECK_REFUSED: \S+ PLAN_CHECK_[A-Z_]+/)
   })
 
   it('P1-9b2: a receipt refusal alone is not a plan-check rejection (0)', { timeout: SLOW }, async () => {
@@ -196,6 +200,7 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
     })
     await runMission(repo, mission, transport)
     expect(missionRows(repo.root)[0]).toMatchObject({ terminal_status: 'BLOCKED', plan_check_rejections: 0 })
+    expect(planRefusalDecisions(repo.root)).toEqual([])
   })
 
   it('P1-9c: a mission whose task FAILED writes 1 mission row matching the engine result', { timeout: SLOW }, async () => {
@@ -683,4 +688,10 @@ function tempRepoForRows(): string {
 }
 function mkdirSyncFor(path: string): void {
   mkdirSync(dirname(path), { recursive: true })
+}
+
+/** The supervisor's PLAN_CHECK_REFUSED board decisions, oldest first. */
+function planRefusalDecisions(root: string): string[] {
+  const board = JSON.parse(readFileSync(join(root, '.swarm', 'board.json'), 'utf8')) as { decisions: { decision: string }[] }
+  return board.decisions.map(item => item.decision).filter(text => text.startsWith('PLAN_CHECK_REFUSED'))
 }

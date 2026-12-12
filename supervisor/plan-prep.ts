@@ -1028,19 +1028,26 @@ function listLine(label: string, items: string[], budget: number): string {
   return used === 0 ? `${line} none` : line
 }
 
+/** The scaffold line for files whose only signal is price arithmetic: not a door, and how it passes. */
+export const MONEY_MATH_LABEL = 'money-math (playbook refactor two_way; one_way needs a test-runner verify_cmd)'
+
 /** The compact `<PLAN_SCAFFOLD>` block orch-w1 reads on turn 1, at most `maxChars` characters. */
 export function formatPlanScaffoldDigest(s: PlanScaffold, maxChars = 1500): string {
   const open = '<PLAN_SCAFFOLD>'
   const close = '</PLAN_SCAFFOLD>'
+  const mathOnly = (door: OneWayDoor) => door.signals.length === 1 && door.signals[0] === 'money-math'
   const layer = (name: TopologyLayer) => s.topology.files.filter(file => file.layer === name).map(file => file.path)
   const tail = `narrowing: ${s.narrowingTools.length === 0 ? 'none' : s.narrowingTools.join(', ')}; agent-lint rules: ${s.agentLintRules}`
-  const sections: [string, string[]][] = [
+  const all: [string, string[]][] = [
     ['literals (verbatim)', s.literals.map(literal => JSON.stringify(literal))],
     ['wave 1 core', s.topology.waves.core],
-    ['one-way doors', s.oneWayDoors.map(door => `${door.path} [${door.signals.join('+')}]`)],
+    // Live Suite 2: price arithmetic listed as a door drew a one_way plan plan-check refused (a wasted turn).
+    ['one-way doors', s.oneWayDoors.filter(door => !mathOnly(door)).map(door => `${door.path} [${door.signals.join('+')}]`)],
+    [MONEY_MATH_LABEL, s.oneWayDoors.filter(mathOnly).map(door => door.path)],
     ['seams', layer('seam')],
     ['leaves', layer('leaf')],
   ]
+  const sections = all.filter(([label, items]) => label !== MONEY_MATH_LABEL || items.length > 0)
   // Every section keeps at least its `label: (+N more)` line, so a tight budget never hides a section.
   const minimal = sections.map(([label, items]) => (items.length === 0 ? `${label}: none` : `${label}: (+${items.length} more)`).length + 1)
   const lines: string[] = []
