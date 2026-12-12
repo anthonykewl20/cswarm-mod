@@ -21,6 +21,7 @@ import type {
   WavePhase,
 } from '../types'
 import { UNTRACKED_ENV_NOTE } from './preflight'
+import { breakingTestEditsAllowed, missionAnchorTexts } from './breaking-edits'
 import { computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
 import { addTokenCounts, estimateTokens, ledgerCountsFromModelUsage, sumTokenCounts, zeroTokenCounts } from './schemas'
 import type { AgentUsageEvent, BoardState, MissionPacket, ProgressEvent, ProofCheckTally, ProofSummaryFacts, StagingFacts, SwarmEvent, SwarmEventType } from './schemas'
@@ -2169,7 +2170,8 @@ export function planPreviewOf(mission: MissionPacket): SwarmPlanPreview {
     guards: anchor.must_not_break.map(item => item.invariant),
     verify: anchor.proof_contract.map(item => (item.cmd.trim() === '' ? `(manual) ${item.expected}` : item.cmd)),
     verificationDisabled: mission.verification_mode === 'disabled',
-    ...(mission.constraints.some(text => /\ballow_breaking_test_edits\b/.test(text)) ? { breakingTestEdits: true } : {}),
+    // FIX-LIVE-3c: the engine's own decision (the flag, or an un-negated breaking change / deprecation).
+    ...(breakingTestEditsAllowed(missionAnchorTexts(anchor, mission.constraints)) ? { breakingTestEdits: true } : {}),
   }
 }
 

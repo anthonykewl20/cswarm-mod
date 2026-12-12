@@ -108,6 +108,7 @@ import { breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runB
 import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH } from '../shared/verify-paths'
+import { missionAnchorTexts } from '../shared/breaking-edits'
 import { DIRECT_PLANNER_DECISION, directPlanTask } from './direct-planner'
 import {
   addWaiver,
@@ -4231,10 +4232,9 @@ export function reviewLessonTaskId(targets: readonly string[], wavePackets: read
   return owners.length === 1 ? owners[0]?.task_id : undefined
 }
 
-/** What the mission anchor and the mission's constraints say, for anchorPermitsPlaceholders. */
+/** What the mission anchor and the mission's constraints say (anchorPermitsPlaceholders, the base replay); the Plan Preview reads the same. */
 function anchorTexts(board: BoardState): string[] {
-  const anchor = board.outcome_anchor
-  return [anchor.final_outcome_summary, ...anchor.must_be_true.map(item => item.assertion), ...anchor.must_not_break.map(item => item.invariant), ...board.mission.constraints]
+  return missionAnchorTexts(board.outcome_anchor, board.mission.constraints)
 }
 
 /** A reader of repo paths under `root` (undefined: unreadable). */

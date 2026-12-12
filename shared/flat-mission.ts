@@ -45,7 +45,7 @@ export type FlatMission = {
   allow_large_scope?: boolean
   /**
    * v0.1.16 (FIX-LIVE-3): the user asked to change behaviour existing tests assert, so old
-   * assertions are rewritten. Becomes the constraint `allow_breaking_test_edits: <goal>`, which the
+   * assertions are rewritten. Becomes BREAKING_TEST_EDITS_CONSTRAINT, which the
    * base-test replay gate reads; without it the old tests replay and fail BASE_REGRESSION_BROKEN.
    */
   allow_breaking_test_edits?: boolean

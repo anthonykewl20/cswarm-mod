@@ -134,22 +134,9 @@ export const formatHits = (hits: readonly LineHit[], max = 4): string =>
 // ---------------------------------------------------------------------------------------------
 // 3. Base-test replay
 
-/**
- * Does the mission explicitly allow edits that break pre-existing tests? Only the literal
- * `allow_breaking_test_edits`, or an OC statement / constraint that announces an intentional
- * breaking change or deprecation, in a clause with no negation ("no breaking change" never counts).
- */
-export function breakingTestEditsAllowed(texts: readonly string[]): boolean {
-  for (const text of texts) {
-    if (/\ballow_breaking_test_edits\b/.test(text)) return true
-    for (const clause of text.split(/[.;!?\n]/)) {
-      if (!/\b(?:breaking[- ]change|deprecat\w*)\b/i.test(clause)) continue
-      if (/\b(?:no|not|never|without|avoid\w*|nothing)\b|n't\b/i.test(clause)) continue
-      return true
-    }
-  }
-  return false
-}
+// FIX-LIVE-3c: moved unchanged to shared/breaking-edits (no Node imports), so the Plan Preview
+// decides with the engine's own rule. Re-exported for existing imports.
+export { breakingTestEditsAllowed } from '../shared/breaking-edits'
 
 export type ChangedPath = { path: string; added: boolean }
 

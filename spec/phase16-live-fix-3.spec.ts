@@ -21,6 +21,7 @@ import { failureCategoryOfCode, outcomesPath, readTelemetryOutcomes } from '../s
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { PROOF_GATE_CODES, VERIFY_LEDGER_GATE_CODES } from '../supervisor/swarm-engine'
 import { breakingTestEditsAllowed } from '../supervisor/verification-hardening'
+import { breakingTestEditsAllowed as sharedBreakingTestEditsAllowed, missionAnchorTexts } from '../shared/breaking-edits'
 import { MISSION_ID, SLOW, ScriptedTransport, cand, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { PLUGIN_ROOT, cleanupTemp, forbidNetwork } from './helpers'
@@ -150,6 +151,79 @@ describe('FIX-LIVE-3b M1: the user sees breaking test edits allowed before /appr
     expect(reply[0]).toBe(`Staged plan "${MISSION_ID}".`)
     for (const line of reply.slice(0, -1)) expect(line.length).toBeLessThanOrEqual(PROPOSAL_REPLY_MAX_COLUMNS)
     expect(formatProposalStaged({ ...off, notes: [] })).not.toMatch(/Breaking test edits/)
+  })
+})
+
+// FIX-LIVE-3c: the engine skips the base replay when breakingTestEditsAllowed(anchorTexts(board))
+// holds, and that reads the summary, OCs, INVs and constraints, not only the literal flag. The
+// live v2 plan's goal "Intentional breaking change: ..." would have skipped it with no row.
+describe('FIX-LIVE-3c: the warning shows exactly when the base replay will be skipped', () => {
+  const rowsOf = (mission: MissionPacket) => panePlanLines({ ...initialUiState(), planPreview: planPreviewOf(mission) }).filter(row => row.text === BREAKING_TEST_EDITS_LINE)
+  const replyOf = (mission: MissionPacket) => formatProposalStaged({ ...planPreviewOf(mission), notes: [] }).split('\n').filter(line => line === BREAKING_TEST_EDITS_LINE)
+  const breakingGoal = 'Intentional breaking change: checkQuota returns { allowed, remaining } and its test asserts it'
+
+  it('a goal announcing a breaking change, with no flag, shows the row in the preview and the staged reply', () => {
+    const mission = built(flat({ goal: breakingGoal }))
+    expect(mission.constraints).toEqual([])
+    expect(breakingTestEditsAllowed(anchorTexts(mission))).toBe(true)
+    expect(planPreviewOf(mission).breakingTestEdits).toBe(true)
+    expect(rowsOf(mission)).toHaveLength(1)
+    expect(replyOf(mission)).toHaveLength(1)
+  })
+
+  it('a goal saying "no breaking change" shows no row; the flag alone shows it', () => {
+    const none = built(flat({ goal: 'Refactor checkQuota with no breaking change to its callers' }))
+    expect(planPreviewOf(none).breakingTestEdits ?? false).toBe(false)
+    expect(rowsOf(none)).toHaveLength(0)
+    expect(replyOf(none)).toHaveLength(0)
+    const flagged = built(flat({ allow_breaking_test_edits: true }))
+    expect(rowsOf(flagged)).toHaveLength(1)
+    expect(replyOf(flagged)).toHaveLength(1)
+  })
+
+  it('the shared helper reads the same fields the engine reads, and the engine uses it', () => {
+    const mission = { ...built(flat({ guards: ['g1', 'g2'] })), constraints: ['c1'] }
+    expect(missionAnchorTexts(mission.outcome_anchor, mission.constraints)).toEqual(anchorTexts(mission))
+    // mission.goal is not an anchor text: the engine reads final_outcome_summary, so the preview does too.
+    const goalOnly = { ...mission, goal: breakingGoal }
+    expect(breakingTestEditsAllowed(anchorTexts(goalOnly))).toBe(false)
+    expect(planPreviewOf(goalOnly).breakingTestEdits ?? false).toBe(false)
+    expect(sharedBreakingTestEditsAllowed).toBe(breakingTestEditsAllowed)
+    const engine = read('supervisor/swarm-engine.ts')
+    const body = /function anchorTexts\(board: BoardState\): string\[\] \{\n([\s\S]*?)\n\}/.exec(engine)?.[1] ?? ''
+    expect(body.trim()).toBe('return missionAnchorTexts(board.outcome_anchor, board.mission.constraints)')
+  })
+
+  it('table: in every anchor field, the preview row agrees with the engine decision', () => {
+    const texts: Array<[string, boolean]> = [
+      ['Intentional breaking change: capacity defaults to 5', true],
+      ['This is a breaking-change to the bucket API', true],
+      ['Deprecate take(); callers move to consume()', true],
+      ['take() is deprecated in favour of consume()', true],
+      ['allow_breaking_test_edits', true],
+      ['No breaking change to the public API', false],
+      ["We don't deprecate anything", false],
+      ['Avoid breaking changes; keep take() working', false],
+      ['Keep every test green', false],
+      ['Fix the off-by-one. Never deprecate take()', false],
+      ['Rename the helper. This is a breaking change', true],
+    ]
+    for (const [text, expected] of texts) {
+      const base = built(flat({ guards: ['dispatcher keeps working'] }))
+      const variants: Record<string, MissionPacket> = {
+        goal: built(flat({ goal: `${text} (rate limiter)`, guards: ['dispatcher keeps working'] })),
+        check: built(flat({ checks: [text], guards: ['dispatcher keeps working'] })),
+        guard: built(flat({ guards: [text] })),
+        constraint: { ...base, constraints: [text] },
+      }
+      for (const [field, mission] of Object.entries(variants)) {
+        const engine = breakingTestEditsAllowed(anchorTexts(mission))
+        expect(engine, `${field}: ${text}`).toBe(expected)
+        expect(planPreviewOf(mission).breakingTestEdits ?? false, `${field}: ${text}`).toBe(engine)
+        expect(rowsOf(mission).length, `${field}: ${text}`).toBe(engine ? 1 : 0)
+        expect(replyOf(mission).length, `${field}: ${text}`).toBe(engine ? 1 : 0)
+      }
+    }
   })
 })
 
