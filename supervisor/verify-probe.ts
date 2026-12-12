@@ -54,10 +54,15 @@ export function probedDurationMs(cache: VerifyProbeCache, cwd: string, cmd: stri
  * failure is about that file: a missing runner module or binary (vitest.mjs, phpunit) is never
  * excused by a missing test file.
  */
-/** True when the broken run's evidence line names the created file (its basename), so the failure is the file's absence. */
+/**
+ * True unless the broken run's evidence names something other than the created file: a silent
+ * exit (no output, evidence `exit N`) or a line naming the file's basename is its absence; a line
+ * naming a missing runner module or binary is not.
+ */
 function namesCreatedFile(evidence: string | undefined, path: string): boolean {
+  if (evidence === undefined || /^exit \d+$/.test(evidence)) return true
   const base = path.split('/').pop() ?? path
-  return evidence !== undefined && base !== '' && evidence.includes(base)
+  return base !== '' && evidence.includes(base)
 }
 
 export async function probeVerifyCommands(tasks: readonly unknown[], options: VerifyProbeOptions): Promise<VerifyProbeIssue[]> {
