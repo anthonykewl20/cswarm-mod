@@ -808,7 +808,7 @@ export function buildGateRepairPrompt(prompt: BuiltPrompt, facts: GateRepairFact
   ]
   if (facts.scope !== undefined) {
     const files = facts.scope.files.map(clean).join(', ')
-    head.push(`This repair may also edit ${files}: the inherited check ${clean(facts.scope.check)} (deferred to ${clean(facts.task_id)} by ${clean(facts.scope.from)}) failed here. A surviving model mutant on an upstream line may be an equivalent or redundant guard: simplify that code without changing behaviour (every gate runs again) and/or strengthen the model's initial states. Never lower the row's tier, weaken the model or edit tests to pass; the reviewer sees the whole diff.`)
+    head.push(`This repair may also edit ${files}: the inherited check ${clean(facts.scope.check)} (deferred to ${clean(facts.task_id)} by ${clean(facts.scope.from)}) failed here. A surviving model mutant on an upstream line may be a redundant guard no model can kill: drop it without changing behaviour (every gate runs again) and strengthen the model's initial states; usually both are needed. Never lower the row's tier, weaken the model or edit tests to pass; the reviewer sees the whole diff.`)
   }
   const lines = [`failure: ${clean(facts.failure)}`, ...facts.checks.map(check => `check: ${clean(check)}`)]
   let body = ''

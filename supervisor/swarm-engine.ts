@@ -217,7 +217,7 @@ export function modelRepairAdvice(line: string, inherited = false): string {
   // FIX-LIVE-4c: a seam row inherited from an upstream task may survive on that task's redundant
   // guard (an equivalent mutant no model kills); its repair may edit that code (inheritedRepairScope).
   return inherited
-    ? "Its mutants may survive on a redundant upstream guard: simplify that code (behaviour-preserving) and/or strengthen the model's initial states; never lower the row's tier"
+    ? "Its mutants may survive on a redundant upstream guard: drop it (behaviour-preserving) and strengthen the model's initial states, usually both; never lower the row's tier"
     : 'Strengthen the model, not the code: make it fail when any covered file returns a wrong answer, asserting the real postconditions and invariants of what it returns'
 }
 /** FIX-LIVE-4c: verify's own advice for a surviving model mutant, dropped from an inherited row's stop (a lower tier never proves a deferred door). */

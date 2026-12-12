@@ -21,7 +21,7 @@ import type { Repair } from './seam-live-replay'
 beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
 
-const INHERITED_ADVICE = /may be an equivalent or redundant guard/
+const INHERITED_ADVICE = /may be a redundant guard no model can kill/
 /** A repair that does what its prompt advises: simplify the upstream guard, else strengthen the model only. */
 const repairFollowsAdvice: Repair = req => (INHERITED_ADVICE.test(req.prompt.userMessage) ? repairGood(req) : repairModelOnly(req))
 /** A repair that lowers the row's tier (the advice verify prints for a non-door model row). */
@@ -36,7 +36,7 @@ describe('FIX-LIVE-4c MJ1: the inherited model failure gets honest repair advice
     const fix = transport.calls.find(call => call.agentRunId === 'w2-T2-gatefix')
     const text = fix?.prompt.userMessage ?? ''
     expect(text).toMatch(INHERITED_ADVICE)
-    expect(text).toContain('simplify that code without changing behaviour')
+    expect(text).toContain('drop it without changing behaviour'); expect(text).toContain('usually both are needed'); expect(text).not.toContain('and/or')
     expect(text).toContain("strengthen the model's initial states")
     expect(text).toMatch(/Never lower the row's tier, weaken the model or edit tests to pass/)
     expect(text).not.toContain('Strengthen the model, not the code')
@@ -199,7 +199,7 @@ describe('FIX-LIVE-4c MJ1: modelRepairAdvice', () => {
   it('an inherited model-weakness line gets the upstream-guard advice; a non-inherited one and a real violation are unchanged', () => {
     const line = 'FAIL q. SURVIVING_MODEL_MUTANT: 2/6 mutants killed; survived: src/quota.ts:5 <-><='
     expect(modelRepairAdvice(line)).toMatch(/^Strengthen the model, not the code: /)
-    expect(modelRepairAdvice(line, true)).toBe("Its mutants may survive on a redundant upstream guard: simplify that code (behaviour-preserving) and/or strengthen the model's initial states; never lower the row's tier")
+    expect(modelRepairAdvice(line, true)).toBe("Its mutants may survive on a redundant upstream guard: drop it (behaviour-preserving) and strengthen the model's initial states, usually both; never lower the row's tier")
     expect(modelRepairAdvice('FAIL q. INVARIANT_VIOLATED: x', true)).toBe('Fix the code (never weaken the model)')
   })
 })
