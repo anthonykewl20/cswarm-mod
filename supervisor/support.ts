@@ -3,10 +3,12 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, closeSync, constants as fsConstants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { canonicalJson } from '../shared/canonical'
+import { canonicalEditSlices } from '../shared/edit-slices'
+import type { EditSlices } from '../shared/edit-slices'
 import { plainCopy, safeStringify, thrownText } from '../shared/safe-json'
 import { validateBudgetPolicy } from '../shared/schemas'
 import type { BudgetPolicy } from '../shared/schemas'
@@ -132,6 +134,16 @@ export const EXECUTION_PLAN_TEMPLATE_PATH = join(PLUGIN_ROOT, 'skills', 'board-o
 /** v0.1.16: the receipt's spec_card_sha256: sha256 hex of canonicalJson(card), or "none" when the task has no card. */
 export function specCardSha256(card: unknown): string {
   return card === undefined ? 'none' : sha256Hex(canonicalJson(card))
+}
+
+/**
+ * v0.1.17: the receipt's edit_slices_sha256: sha256 hex of the canonical slices (paths sorted,
+ * raw windows merged, labels dropped), or undefined for an unsliced task. Any widening, narrowing
+ * or removal after measurement changes it.
+ */
+export function editSlicesSha256(slices: unknown): string | undefined {
+  if (slices === undefined) return undefined
+  return sha256Hex(canonicalJson(canonicalEditSlices(slices as EditSlices)))
 }
 
 export function sha256Hex(data: string | Uint8Array): string {
@@ -409,8 +421,25 @@ export function removeTree(path: string): string | undefined {
  * import.meta.url, so the entry file's own name must match too: otherwise importing plan-waves
  * into the supervisor CLI bundle would also run plan-waves' main.
  */
-export function isEntryPoint(metaUrl: string, names: readonly string[]): boolean {
-  const entry = process.argv[1]
-  if (entry === undefined || metaUrl !== pathToFileURL(entry).href) return false
+export function isEntryPoint(metaUrl: string, names: readonly string[], argv1: string | undefined = process.argv[1]): boolean {
+  const entry = argv1
+  if (entry === undefined) return false
+  // v0.1.17: compare real paths. Node resolves the main module through symlinks (unless
+  // --preserve-symlinks-main), so a plugin cache reached through a symlinked directory gave an
+  // import.meta.url that never equalled argv[1] and the CLI exited 0 having printed nothing.
+  const real = (path: string): string => {
+    try {
+      return realpathSync(path)
+    } catch {
+      return resolve(path)
+    }
+  }
+  let self: string
+  try {
+    self = fileURLToPath(metaUrl)
+  } catch {
+    return false
+  }
+  if (metaUrl !== pathToFileURL(entry).href && real(self) !== real(resolve(entry))) return false
   return names.includes(basename(entry).replace(/\.(?:[cm]?js|ts)$/, ''))
 }

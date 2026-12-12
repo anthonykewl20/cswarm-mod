@@ -6,6 +6,8 @@ import { accessSync, constants, lstatSync, mkdirSync, readFileSync, rmSync, stat
 import { delimiter, isAbsolute, join, posix } from 'node:path'
 
 import { UNTRACKED_ENV_NOTE, preflightPlanOf, preflightText } from '../shared/preflight'
+import { estimateTokensOfBytes } from '../shared/edit-slices'
+import { UNSLICEABLE_FILE_TOKENS, buildSymbolMap, formatSymbolMap, needsSliceMap, unsliceableReason } from '../shared/symbol-index'
 import type { PreflightFailure, PreflightPlan } from '../shared/preflight'
 import { runGhRead } from './gh-read'
 import type { GhExec } from './gh-read'
@@ -326,12 +328,25 @@ export function preflightMission(repo: string, input: unknown, extras: Preflight
   const failures = preflightText(plan)
   const files = classifyFiles(repoRoot, plan.files)
   for (const detail of files.problems) failures.push({ code: 'PREFLIGHT_SCOPE_INVALID', detail })
+  // v0.1.17: a large file is fine when it can be sliced (edit_slices); a blob no slice can hold is refused at $0.
+  for (const file of files.summary.existing) {
+    const abs = join(repoRoot, ...file.split('/'))
+    let size = 0
+    try {
+      size = statSync(abs).size
+    } catch {
+      continue
+    }
+    if (estimateTokensOfBytes(size) <= UNSLICEABLE_FILE_TOKENS) continue
+    const reason = unsliceableReason(file, readFileSync(abs))
+    if (reason !== undefined) failures.push({ code: 'PREFLIGHT_UNSLICEABLE_MONOLITH', detail: reason })
+  }
   const ctx: VerifyContext = { repoRoot, created: new Set([...files.summary.greenfield]), pathDirs: pathEnv.split(delimiter) }
   plan.verify.forEach((cmd, index) => {
     for (const detail of verifyProblems(ctx, cmd, index)) failures.push({ code: 'PREFLIGHT_VERIFY_INVALID', detail })
   })
   // Keep the codes in the gate's own order (text rules first, then scope, then verify).
-  const order = ['PREFLIGHT_UNRESOLVED_REQUIREMENTS', 'PREFLIGHT_HEDGED_PLAN', 'PREFLIGHT_SCOPE_INVALID', 'PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX', 'PREFLIGHT_VERIFY_INVALID', 'PREFLIGHT_UNRESOLVED_TICKETS']
+  const order = ['PREFLIGHT_UNRESOLVED_REQUIREMENTS', 'PREFLIGHT_HEDGED_PLAN', 'PREFLIGHT_SCOPE_INVALID', 'PREFLIGHT_UNSLICEABLE_MONOLITH', 'PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX', 'PREFLIGHT_VERIFY_INVALID', 'PREFLIGHT_UNRESOLVED_TICKETS']
   failures.sort((a, b) => order.indexOf(a.code) - order.indexOf(b.code))
   const env = (plan.envVerified ?? '').replace(/\s+/g, ' ').trim()
   return {
@@ -470,6 +485,8 @@ export async function preflightAndHydrate(repo: string, input: unknown, extras: 
 
 /** The file index's hard cap: the orchestrator's turn 1 carries all of it. */
 export const FILE_INDEX_MAX_BYTES = 4 * 1024
+/** v0.1.17: the cap when the index carries Symbol & Slice Maps of monolith files. */
+export const FILE_INDEX_MONOLITH_MAX_BYTES = 8 * 1024
 /** At most this many files are indexed: the plan's files first, then the ones its text names. */
 export const FILE_INDEX_MAX_FILES = 24
 /** The marker the last line of a cut index is. */
@@ -508,7 +525,7 @@ export function namedRepoFiles(repoRoot: string, text: string): string[] {
   return [...out].sort()
 }
 
-export type IndexedFile = { path: string; lines: number | null; exports: string[]; imports: string[] }
+export type IndexedFile = { path: string; lines: number | null; exports: string[]; imports: string[]; /** v0.1.17: set when the file needs a Symbol & Slice Map. */ text?: string }
 
 /** 1-based line numbers of offsets, one pass over the text (offsets sorted ascending). */
 function linesAt(text: string, offsets: readonly number[]): number[] {
@@ -578,7 +595,7 @@ function indexFile(repoRoot: string, path: string): IndexedFile {
   if (head.includes(0)) return { path, lines: 0, exports: ['(binary)'], imports: [] }
   const text = head.toString('utf8')
   const lines = text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
-  return { path, lines, ...indexSource(path, text) }
+  return { path, lines, ...indexSource(path, text), ...(needsSliceMap(buffer.length) ? { text } : {}) }
 }
 
 const listed = (items: readonly string[], max: number): string => (items.length <= max ? items.join(', ') : `${items.slice(0, max).join(', ')}, +${items.length - max} more`)
@@ -623,7 +640,15 @@ export function buildFileIndex(repoRoot: string, missionId: string, planFiles: r
     if (file.exports.length > 0) lines.push(`exports: ${listed(file.exports, INDEX_MAX_EXPORTS)}`)
     if (file.imports.length > 0) lines.push(`imports: ${listed(file.imports, INDEX_MAX_IMPORTS)}`)
   }
-  return { text: capLines(lines, FILE_INDEX_MAX_BYTES), files: indexed.length, noRule, stale: stale.map(row => row.id) }
+  // v0.1.17: Symbol & Slice Maps of the monoliths, the mission's own symbols first, in one shared budget.
+  const monoliths = indexed.filter(file => file.text !== undefined)
+  if (monoliths.length === 0) return { text: capLines(lines, FILE_INDEX_MAX_BYTES), files: indexed.length, noRule, stale: stale.map(row => row.id) }
+  const base = capLines(lines, FILE_INDEX_MAX_BYTES)
+  const room = FILE_INDEX_MONOLITH_MAX_BYTES - Buffer.byteLength(base) - 64
+  const share = Math.max(400, Math.floor(room / monoliths.length))
+  const maps = monoliths.map(file => formatSymbolMap(buildSymbolMap(file.path, file.text as string), namedText, share).trimEnd())
+  const out = capLines([...base.trimEnd().split('\n'), '', '## Symbol & Slice Maps (edit_slices: {"<path>":[{"start_line":a,"end_line":b,"label":"<symbol>"}]})', ...maps.flatMap(map => ['', ...map.split('\n')])], FILE_INDEX_MONOLITH_MAX_BYTES)
+  return { text: out, files: indexed.length, noRule, stale: stale.map(row => row.id) }
 }
 
 /** `lines` joined, at most `max` bytes: cut after the last whole line that fits with the marker. */

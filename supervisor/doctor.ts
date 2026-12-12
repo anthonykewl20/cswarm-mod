@@ -2,7 +2,9 @@
 // install (and, with --repo, of a repository's `.swarm/`). It never touches the network and never
 // writes: it reads files, stats mtimes and runs `git` locally. Each check is PASS, WARN or FAIL;
 // the command exits 1 only when one FAILs.
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 
 import { CSWARM_MOD_VERSION } from '../shared/version'
@@ -50,7 +52,59 @@ function newestSourceMtime(root: string): { mtime: number; file: string } | unde
   return newest
 }
 
-/** dist/*.mjs exist and are newer than every supervisor/*.ts and shared/*.ts (when the sources ship). */
+/** v0.1.17: the source trees whose content dist/.build-meta.json pins (only those present are compared). */
+export const BUILD_META_DIRS = ['supervisor', 'shared', 'hooks'] as const
+export const BUILD_META_FILE = '.build-meta.json'
+
+/**
+ * sha256 of one source tree's `*.ts` / `*.tsx` files (recursive, sorted, `path\0bytes\0` each), or
+ * undefined when the tree is absent. scripts/build.mjs computes the same digest (spec-pinned).
+ */
+export function sourceTreeDigest(root: string, dir: string): string | undefined {
+  const files: string[] = []
+  const walk = (rel: string): void => {
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(join(root, rel), { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const child = `${rel}/${entry.name}`
+      if (entry.isDirectory()) walk(child)
+      else if (entry.isFile() && /\.tsx?$/.test(entry.name)) files.push(child)
+    }
+  }
+  if (!existsSync(join(root, dir))) return undefined
+  walk(dir)
+  const hash = createHash('sha256')
+  for (const file of files.sort()) hash.update(`${file}\0`).update(readFileSync(join(root, file))).update('\0')
+  return hash.digest('hex')
+}
+
+/** The build's pinned digests matched against the trees present: fresh, stale (which tree) or unknown (no meta). */
+export function buildMetaFreshness(root: string): { state: 'fresh' | 'unknown' } | { state: 'stale'; dir: string } {
+  let meta: { sources?: Record<string, unknown> }
+  try {
+    meta = JSON.parse(readFileSync(join(root, 'dist', BUILD_META_FILE), 'utf8')) as { sources?: Record<string, unknown> }
+  } catch {
+    return { state: 'unknown' }
+  }
+  if (typeof meta.sources !== 'object' || meta.sources === null) return { state: 'unknown' }
+  let compared = 0
+  for (const dir of BUILD_META_DIRS) {
+    const now = sourceTreeDigest(root, dir)
+    if (now === undefined) continue
+    if (meta.sources[dir] !== now) return { state: 'stale', dir }
+    compared++
+  }
+  return compared === 0 ? { state: 'unknown' } : { state: 'fresh' }
+}
+
+/**
+ * dist/*.mjs exist and are fresh: v0.1.17 trusts dist/.build-meta.json's source digests when present
+ * (a copied plugin cache has arbitrary mtimes), else every bundle is newer than supervisor/*.ts and shared/*.ts.
+ */
 export function checkDist(root: string = PLUGIN_ROOT): DoctorCheck {
   const missing: string[] = []
   let oldest: { mtime: number; name: string } | undefined
@@ -66,6 +120,9 @@ export function checkDist(root: string = PLUGIN_ROOT): DoctorCheck {
     if (oldest === undefined || mtime < oldest.mtime) oldest = { mtime, name }
   }
   if (missing.length > 0) return fail('dist', `${missing.join(', ')} missing. Run npm run build in ${root}`)
+  const meta = buildMetaFreshness(root)
+  if (meta.state === 'fresh') return pass('dist', `bundles match the source digests in dist/${BUILD_META_FILE}`)
+  if (meta.state === 'stale') return warn('dist', `${meta.dir}/ changed since the build (dist/${BUILD_META_FILE}). Run npm run build in ${root}`)
   const source = newestSourceMtime(root)
   if (source === undefined || oldest === undefined) return pass('dist', `${DIST_BUNDLES.length} bundle(s) present (no sources to compare)`)
   if (oldest.mtime < source.mtime) return warn('dist', `dist/${oldest.name}.mjs is older than ${source.file}. Run npm run build in ${root}`)

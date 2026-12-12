@@ -5,6 +5,7 @@ import { closeSync, openSync, readSync, statSync } from 'node:fs'
 
 import type { TaskMode } from '../shared/schemas'
 import { stripAnsi } from './deterministic-runner'
+import { isTestFile } from '../shared/edit-slices'
 
 export type AntiSlackCode = 'UNVERIFIED_FINAL_EDIT' | 'VACUOUS_VERIFY_NO_TESTS' | 'UNFINISHED_STUB_MARKER'
 export const ANTI_SLACK_CODES: readonly AntiSlackCode[] = ['UNVERIFIED_FINAL_EDIT', 'VACUOUS_VERIFY_NO_TESTS', 'UNFINISHED_STUB_MARKER']
@@ -190,28 +191,15 @@ export function scanStubMarkers(lines: readonly AddedLine[]): StubHit[] {
 // ---------------------------------------------------------------------------------------------
 // v0.1.13 zero-trust proof gates: test files and explicit waivers
 
-const TEST_DIRS: ReadonlySet<string> = new Set(['test', 'tests', 'spec', '__tests__'])
 /**
- * Test file names by convention: `*.test.*` / `*.spec.*` (JS/TS), `*_test.go`, `test_*.py`,
- * `*_test.py`, Django's `tests.py`, `conftest.py`, `*_spec.rb` / `*_test.rb`, and `*Test` / `*Tests`
- * classes (PHP, Java, Kotlin, C#, Swift, Scala). Rust's inline `#[cfg(test)]` modules have no
- * file of their own: put the regression test in `tests/` for the red-on-base gate.
+ * v0.1.17: the one polyglot rule (shared/edit-slices isTestFile): `*.test.*`, `*.spec.*`,
+ * `*Test.php` / `*Tests.php` (and Java/Kotlin/C#/Swift/Scala), `*_test.go|py|rb`, `test_*.py`,
+ * `conftest.py`, `*_spec.rb`, or any path under tests/, test/, specs/, spec/ or __tests__/ at any
+ * depth (backend/tests/Unit/...). Rust's inline `#[cfg(test)]` modules have no file of their own:
+ * put the regression test in `tests/` for the red-on-base gate.
  */
-const TEST_FILE_NAMES: readonly RegExp[] = [
-  /\.(?:test|spec)\.[A-Za-z0-9]+$/,
-  /_test\.(?:go|py|rb|exs)$/,
-  /^test_[^/]*\.py$/,
-  /^(?:tests|conftest)\.py$/,
-  /_spec\.rb$/,
-  /Tests?\.(?:php|java|kt|kts|cs|swift|scala)$/,
-]
-
-/** `*.test.*`, `*.spec.*`, `*_test.go`, `*Test.php`, or a path under `test/`, `tests/`, `spec/` or `__tests__/`. */
 export function isTestFilePath(path: string): boolean {
-  const parts = path.replace(/:\d+-\d+$/, '').split('/')
-  const base = parts[parts.length - 1] ?? ''
-  if (TEST_FILE_NAMES.some(pattern => pattern.test(base))) return true
-  return parts.slice(0, -1).some(dir => TEST_DIRS.has(dir))
+  return isTestFile(path)
 }
 
 export type WaivableGate = 'regression_test' | 'mutation'

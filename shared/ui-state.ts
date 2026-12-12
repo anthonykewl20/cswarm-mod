@@ -2550,6 +2550,10 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
         if (blocker.partialDiffPath !== null) lines.push(`Partial diff: ${blocker.partialDiffPath}`)
       }
       if (!aborted) lines.push('', wakeNextStepFor(code))
+      // v0.1.17: tasks a PARTIAL_WAVE_MERGE kept on the staging branch, verified, before the stop.
+      const tasks = allTasks(state)
+      const merged = tasks.filter(task => task.status === 'DONE')
+      if (merged.length > 0) lines.push('', `Merged before the stop: ${merged.length}/${tasks.length} tasks verified & merged (${merged.map(task => task.task_id).join(', ')}).`)
       lines.push('', anchors)
       break
     }

@@ -15,6 +15,8 @@ export type PreflightCode =
   | 'PREFLIGHT_OUT_OF_SANDBOX'
   | 'PREFLIGHT_VERIFY_INVALID'
   | 'PREFLIGHT_UNRESOLVED_TICKETS'
+  /** v0.1.17: a listed file over the turn-1 cap that no line slice can hold (binary, minified, one undivided block). */
+  | 'PREFLIGHT_UNSLICEABLE_MONOLITH'
 
 export type PreflightFailure = { code: PreflightCode; detail: string }
 
@@ -44,6 +46,7 @@ export const PREFLIGHT_GUIDANCE: Readonly<Record<PreflightCode, string>> = {
   PREFLIGHT_SCOPE_INVALID: 'List every file the workers will edit or create, one repo-relative file path each (no directories, globs or "..."); inspect them first. A typo or a guessed path fails the PreToolUse scope lock after /approve.',
   PREFLIGHT_BATCH_TOO_LARGE: `Split the milestone into focused, file-complete batches (1-${PREFLIGHT_MAX_TICKETS} tickets, <= ${PREFLIGHT_MAX_FILES} files per mission) whose files you have inspected, and stage one batch at a time; pass allow_large_scope: true only when the user asked for one large batch.`,
   PREFLIGHT_OUT_OF_SANDBOX: 'Workers run in an isolated worktree with no gh, SSH, VPN, live DEV or host scripts. Do that work in Main Chat (gh_read, probes) before the swarm, or after DONE (gh pr create, scripts/safe-merge, live-DEV checks); keep verify to worktree tests, build and typecheck.',
+  PREFLIGHT_UNSLICEABLE_MONOLITH: 'A worker sees at most 46,848 turn-1 tokens and slices files by line. List the source a bundle is built from instead of the bundle, keep binaries out of files, or (with the user) split the undivided block first; then call propose_mission again.',
   PREFLIGHT_UNRESOLVED_TICKETS: 'Workers cannot read GitHub. Each cited #NNNN must be fetched (gh_read issue view, or pass gh_user) or documented under a heading naming it in spec_file (.swarm/specs/<name>.md); then call propose_mission again.',
   PREFLIGHT_VERIFY_INVALID: 'Each verify command must run in a fresh worktree as given: its executable on PATH or in node_modules/.bin, vendor/bin or .venv/bin, its npm/pnpm/yarn/composer script defined, its script file present. A Docker/Playwright/E2E/network verify also needs env_verified (one line on what you probed). Read package.json / composer.json / scripts/ first.',
 }

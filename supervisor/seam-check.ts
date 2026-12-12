@@ -8,6 +8,11 @@
 
 import type { ResultPacket, SpecCard, TaskPacket } from '../shared/schemas'
 import { stripComments } from './import-scan'
+import type { EditSlice, EditSlices } from '../shared/edit-slices'
+import { buildSymbolMap } from '../shared/symbol-index'
+import type { SymbolSpan } from '../shared/symbol-index'
+import { reanchorRange } from './slice-drift'
+import type { Hunk } from './slice-drift'
 
 export type SeamDrift = {
   task_id: string
@@ -248,4 +253,58 @@ export function checkSeams(input: SeamCheckInput): SeamCheckResult {
 /** One prompt line per drift entry. */
 export function seamDriftLines(drift: readonly SeamDrift[]): string[] {
   return drift.map(entry => oneLine(`${entry.task_id} [${entry.file}]: ${entry.reason}`, 240))
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.1.17: carrying a later wave's edit_slices across an earlier wave's edits of the same monolith
+
+/** One moved slice: `from` and `to` as `a..b`, and how it was found again. */
+export type SliceDrift = { path: string; label?: string; from: string; to: string; how: 'label' | 'delta' }
+
+/**
+ * The slices re-anchored from the commit their receipt measured to the merged head: a slice whose
+ * `label` names one declaration in the new text follows that declaration (its span); otherwise its
+ * endpoints move by the wave diff's line deltas (an EOF append stays at the new EOF). Slices whose
+ * lines are all gone and whose label is not found keep their delta-mapped start as a one-line window.
+ */
+export function reanchorEditSlices(
+  slices: EditSlices,
+  hunksOf: (path: string) => readonly Hunk[] | undefined,
+  readNew: (path: string) => string | undefined,
+  oldTotalOf: (path: string) => number | undefined,
+): { slices: EditSlices; drift: SliceDrift[] } {
+  const out: EditSlices = {}
+  const drift: SliceDrift[] = []
+  for (const path of Object.keys(slices).sort()) {
+    const list = slices[path] ?? []
+    const hunks = hunksOf(path)
+    if (hunks === undefined || hunks.length === 0) {
+      out[path] = list.map(slice => ({ ...slice }))
+      continue
+    }
+    const text = readNew(path)
+    const map = text === undefined ? undefined : buildSymbolMap(path, text)
+    const newTotal = map?.totalLines ?? 0
+    const oldTotal = oldTotalOf(path) ?? 0
+    out[path] = list.map(slice => {
+      const symbol = slice.label === undefined ? undefined : map?.symbols.filter(item => item.name === slice.label)
+      const moved = reanchorRange(slice.start_line, Math.min(slice.end_line, Math.max(slice.start_line, oldTotal)), hunks)
+      let next: EditSlice
+      let how: SliceDrift['how'] = 'delta'
+      if (symbol !== undefined && symbol.length === 1) {
+        const found = symbol[0] as SymbolSpan
+        next = { start_line: found.start, end_line: found.end, label: slice.label as string }
+        how = 'label'
+      } else {
+        const start = Math.max(1, moved.start)
+        const end = slice.end_line > oldTotal && oldTotal > 0 ? newTotal + 1 : Math.max(start, moved.end)
+        next = { start_line: start, end_line: end, ...(slice.label === undefined ? {} : { label: slice.label }) }
+      }
+      if (next.start_line !== slice.start_line || next.end_line !== slice.end_line) {
+        drift.push({ path, ...(slice.label === undefined ? {} : { label: slice.label }), from: `${slice.start_line}..${slice.end_line}`, to: `${next.start_line}..${next.end_line}`, how })
+      }
+      return next
+    })
+  }
+  return { slices: out, drift }
 }

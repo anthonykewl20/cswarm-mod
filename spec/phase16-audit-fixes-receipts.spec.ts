@@ -1,7 +1,6 @@
 // v0.1.16 audit block P0-2: the SpecCard is bound into the HMAC-signed budget receipt (spec_card_sha256).
 // Temp git repos, offline measurement: zero live model or API calls.
-import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { copyFileSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -20,7 +19,7 @@ import { SwarmEngine, spawnRefusedText } from '../supervisor/swarm-engine'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, reviewPacket, runMission } from './engine-fixtures'
 import type { AgentTransportRequest } from '../supervisor/transport'
-import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
+import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -461,7 +460,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
 
   it('P0-2o (F3): a budget-policy change between waves is absorbed by the boundary re-measure; the mission reaches DONE', { timeout: SLOW }, async () => {
     const repo = repoWith()
-    const dir = mkdtempSync(join(tmpdir(), 'cswarm-policy-'))
+    // v0.1.17: under the helpers' tracked temp dir, so the run leaves nothing in /tmp.
+    const dir = tempDir()
     const policyPath = join(dir, 'budget-policy.json')
     copyFileSync(POLICY_PATH, policyPath)
     const transport = new ScriptedTransport({

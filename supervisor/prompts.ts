@@ -11,6 +11,7 @@ import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPac
 import { truncateDeterministic } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
 import { decodeText, sliceLines } from './measure-task'
+import { EDIT_SLICE_PAD_LINES, injectedSliceWindows, renderEditSlicesBlock } from '../shared/edit-slices'
 import { GitObjectReader } from './repo-reader'
 import { PINNED_TIERS } from './spawn-gate'
 import type { Effort } from './spawn-gate'
@@ -83,7 +84,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   '0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds the hydrated ticket bodies and spec. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1; but when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task (no files shared with the others), so its worker reports the blocker at run time and the other tasks still merge. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most 6 turns: survey, measure all candidates in one call, plan_waves; from turn 5 only measure_task, plan_waves and report_plan_blocker answer.',
   'Task budgeting rules:',
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
-  '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations" and "exclusive_resources". task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
+  '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations", "exclusive_resources" and "edit_slices" ({"<path>":[{start_line,end_line,label}]} from the Symbol & Slice Map; required for [MONOLITH_SLICE_REQUIRED] files, whose code never moves out). task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
   '2b. Give every sonnet candidate "task_mode" (feature | bugfix | refactor | wiring; default feature) and "test_seam": one line of at most 160 chars naming the public interface the tests cross (exported API, CLI command, endpoint or package boundary), agreed before coding. wiring tasks prove themselves with build or typecheck; their verify_cmd runs no unit test.',
   `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds, error_partition ending "otherwise: ...", seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one), allow_large_file to grow a big file}. verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way; a mission asking for a refactor (same results, new shape across callers) is playbook and task_mode refactor, two_way unless it touches settlement money (charges, escrow, balances; a [money-math] door is not), migrations, auth or prod deploy.`,
   '3. Tiers: haiku is read-only (edit_targets must be [], verify_cmd may be ""); sonnet edits and needs a verify_cmd. Paths are repo-relative; ":start-end" ranges only on read_only_refs.',
@@ -198,14 +199,14 @@ function missionJson(mission: MissionContext): string {
 // ---------------------------------------------------------------------------------------------
 // Pre-injected slices (read at the staging commit, exactly as measure-task measured them)
 
-export type InjectedFile = { spec: string; path: string; mode: FileMode; lines?: { start: number; end: number }; content: string }
+export type InjectedFile = { spec: string; path: string; mode: FileMode; lines?: { start: number; end: number }; content: string; /** v0.1.17: the whole file's line count, set on sliced edit targets. */ totalLines?: number }
 
 /**
  * The task's edit targets (whole; `create` when missing) and read-only refs (whole or `:start-end`),
  * read from the git objects of `commit`, in measure-task's order, a ref overlapping an edit target
  * skipped. Throws MISSING_READ_ONLY_REF when a ref is still missing at `commit`.
  */
-export function loadInjectedFiles(repoRoot: string, commit: string, task: Pick<TaskPacket, 'edit_targets' | 'read_only_refs'>): InjectedFile[] {
+export function loadInjectedFiles(repoRoot: string, commit: string, task: Pick<TaskPacket, 'edit_targets' | 'read_only_refs' | 'edit_slices'>): InjectedFile[] {
   const reader = new GitObjectReader(repoRoot, commit)
   const files: InjectedFile[] = []
   const edits = new Set(task.edit_targets)
@@ -216,7 +217,18 @@ export function loadInjectedFiles(repoRoot: string, commit: string, task: Pick<T
       files.push({ spec: path, path, mode: 'create', content: '' })
       continue
     }
-    files.push({ spec: path, path, mode: 'edit', content: decodeText(path, reader.read(path)) })
+    const text = decodeText(path, reader.read(path))
+    const slices = task.edit_slices?.[path]
+    if (slices !== undefined) {
+      // v0.1.17: a sliced edit target injects its padded windows only, exactly as measure-task charged them.
+      const total = sliceLines(path, text, 1, Number.MAX_SAFE_INTEGER).totalLines
+      for (const window of injectedSliceWindows(slices, total)) {
+        const slice = sliceLines(path, text, window.start, window.end)
+        files.push({ spec: `${path}:${window.start}-${slice.endLine}`, path, mode: 'edit', lines: { start: window.start, end: slice.endLine }, content: slice.content, totalLines: total })
+      }
+      continue
+    }
+    files.push({ spec: path, path, mode: 'edit', content: text })
   }
   for (const spec of [...task.read_only_refs].sort(compareCodeUnits)) {
     const parsed = normalizeRepoPath(spec, { allowLineRange: true, allowGlobs: false })
@@ -293,6 +305,8 @@ function workerMessage(tier: WorkerTier, input: WorkerPromptInput): string {
     tier === 'sonnet' ? taskModeLine(taskModeOf(input.task), input.task.test_seam) : '',
     // v0.1.16 Michelin: the task's SpecCard (dynamic, measured by measure-task as its spec_card piece).
     input.task.spec_card === undefined ? '' : renderSpecCardBlock(input.task.spec_card),
+    // v0.1.17: the admitted monolith windows (measured by measure-task as its (edit_slices) piece).
+    renderEditSlicesBlock(input.task.edit_slices, path => input.files.find(file => file.path === path)?.totalLines ?? 0),
     framing.open,
     // v0.1.16: the github-devops skill for a DevOps/GitHub task, measured by measure-task.
     devopsBlockForTask(manifest.value),
@@ -487,6 +501,7 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
             ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode }),
             ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
             ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card }),
+            ...(task.edit_slices === undefined ? {} : { edit_slices: task.edit_slices }),
           })),
         )}`,
         'Re-measure every remaining task at STAGING_HEAD, split the oversized ones, then call plan_waves with the full remaining set (dependencies on DONE tasks are allowed).',
@@ -760,8 +775,15 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
 }
 
 /** Repo paths (no ranges) of a task's pre-injected content, for the free-read check. */
-export function preInjectedSpecs(task: Pick<TaskPacket, 'edit_targets' | 'read_only_refs'>): string[] {
-  return [...task.edit_targets, ...task.read_only_refs.filter(spec => !task.edit_targets.includes(stripLineRange(spec)))]
+export function preInjectedSpecs(task: Pick<TaskPacket, 'edit_targets' | 'read_only_refs' | 'edit_slices'>, totalLinesOf?: (path: string) => number | undefined): string[] {
+  const edits = task.edit_targets.flatMap(path => {
+    const slices = task.edit_slices?.[path]
+    if (slices === undefined) return [path]
+    // v0.1.17: only the injected windows are free to re-read; the rest of a monolith is metered.
+    const total = totalLinesOf?.(path) ?? Math.max(...slices.map(slice => slice.end_line)) + EDIT_SLICE_PAD_LINES
+    return injectedSliceWindows(slices, total).map(window => `${path}:${window.start}-${window.end}`)
+  })
+  return [...edits, ...task.read_only_refs.filter(spec => !task.edit_targets.includes(stripLineRange(spec)))]
 }
 
 // ---------------------------------------------------------------------------------------------

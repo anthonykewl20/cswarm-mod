@@ -8,6 +8,7 @@
 // - LINT_TAUTOLOGICAL_TEST: in added test code, identical operands (`assert.equal(x, x)`,
 //   `expect(x).toBe(x)`), a test()/it() body with no assertion, or typeof-only assertions.
 // - LINT_GOD_FILE_GROWTH: > 150 net added lines onto a non-test file that had > 500.
+// - LINT_EDIT_OUTSIDE_SLICE (v0.1.17): a hunk of a sliced monolith outside its admitted windows (base lines).
 // Declarative rules from verify/agent-lint.json report as LINT_RULE_<ID>; fastTscCheck adds LINT_TSC.
 // v0.1.16 audit: a bad rules file fails closed (LINT_CONFIG_INVALID, blocking), and the lint never
 // scans its own config or .swarm/**.
@@ -16,6 +17,8 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { thrownText } from '../shared/safe-json'
 import { isVerifyScratchPath } from '../shared/verify-paths'
+import { EDIT_SLICE_GROWTH_EXEMPT_LINES, EDIT_SLICE_HEADER_LINES, EDIT_SLICE_LINT_PAD_LINES, formatSliceRanges, hunksOutsideSlices, isTestFile } from '../shared/edit-slices'
+import type { EditSlices } from '../shared/edit-slices'
 
 export const AGENT_LINT_FILE = 'verify/agent-lint.json'
 export const AGENT_LINT_MAX_RULES = 64
@@ -27,8 +30,11 @@ export const TSC_MAX_FINDINGS = 20
 const MESSAGE_MAX_CHARS = 240
 const CANDIDATES_MAX = 4_000
 
-/** Test paths: spec/, test(s)/, __tests__/ directories, or *.test.* / *.spec.* files. */
-export const TEST_FILE = /(^|\/)(spec|tests?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/
+/**
+ * Test paths (v0.1.17: the shared polyglot rule, so backend/tests/Unit/FooTest.php and FooTest.php
+ * are tests here exactly as in plan-check, mutation-gate and verify-ledger).
+ */
+export const TEST_FILE = { test: (path: string): boolean => isTestFile(path) }
 
 export type AgentLintRule = {
   id: string
@@ -55,6 +61,8 @@ export type AgentLintInput = {
   rules?: AgentLintRule[]
   /** v0.1.16 audit: the load errors of `rules` (from loadAgentLintRules), each a blocking LINT_CONFIG_INVALID. */
   ruleErrors?: readonly string[]
+  /** v0.1.17: the task's admitted windows; a hunk outside them (base coordinates) is LINT_EDIT_OUTSIDE_SLICE. */
+  editSlices?: EditSlices
 }
 
 /** v0.1.16 audit: the lint's own config, the swarm's run state and the verify lock / mutant backups are never scanned (no self-lint). */
@@ -571,11 +579,20 @@ export function runAgentLint(input: AgentLintInput): AgentLintFinding[] {
       identicalOperandFindings(file.path, text, added, out)
       testBodyFindings(file.path, text, added, out)
     }
+    const slices = input.editSlices?.[file.path]
+    if (slices !== undefined && file.before !== '') {
+      // v0.1.17: every hunk's base span inside a padded window, the import header, or an admitted EOF append.
+      for (const { span } of hunksOutsideSlices(file.before, file.after, slices).slice(0, 4)) {
+        out.push({ code: 'LINT_EDIT_OUTSIDE_SLICE', file: file.path, line: span[0], message: clip(`base lines ${span[0]}..${span[1]} are outside the admitted edit_slices (${formatSliceRanges(slices)}, +-${EDIT_SLICE_LINT_PAD_LINES} lines, or lines 1..${EDIT_SLICE_HEADER_LINES}); revert that hunk`) })
+      }
+    }
     if (!isTest && input.allowLargeFile !== true) {
       const before = lineCountOf(file.before)
       const growth = lineCountOf(file.after) - before
-      if (before > GOD_FILE_BEFORE_LINES && growth > GOD_FILE_MAX_GROWTH) {
-        out.push({ code: 'LINT_GOD_FILE_GROWTH', file: file.path, message: `+${growth} lines onto a ${before}-line file; split the new code into its own module (or the plan sets spec_card.allow_large_file)` })
+      // v0.1.17: a surgical edit of a sliced monolith (<= 150 net added lines) is exempt; past that it stays surgical, never moved out.
+      const exempt = slices !== undefined && growth <= EDIT_SLICE_GROWTH_EXEMPT_LINES
+      if (!exempt && before > GOD_FILE_BEFORE_LINES && growth > GOD_FILE_MAX_GROWTH) {
+        out.push({ code: 'LINT_GOD_FILE_GROWTH', file: file.path, message: slices !== undefined ? `+${growth} lines onto a sliced ${before}-line monolith; keep the edit surgical (<= ${EDIT_SLICE_GROWTH_EXEMPT_LINES} net lines) inside its edit_slices` : `+${growth} lines onto a ${before}-line file; split the new code into its own module (or the plan sets spec_card.allow_large_file)` })
       }
     }
     for (const rule of rules) applyRule(rule, file, text, added, out)

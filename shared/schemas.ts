@@ -33,6 +33,8 @@ import type {
 import { canonicalJson, normalizeRepoPath } from './canonical'
 import type { RepoPathOptions } from './canonical'
 import { deriveCapStatus } from './context-zone'
+import { editSlicesErrors } from './edit-slices'
+import type { EditSlices } from './edit-slices'
 
 export type {
   AgentTokenLedgerEntry,
@@ -647,6 +649,11 @@ export type TaskPacket = {
   test_seam?: string
   /** v0.1.16 Michelin: the task's SpecCard (dynamic turn-1 context, counted by measure-task; not a budget field). */
   spec_card?: SpecCard
+  /**
+   * v0.1.17: the line windows a task edits in a large file (keys are edit_targets). measure-task
+   * charges the padded windows instead of the whole file and the receipt binds them (edit_slices_sha256).
+   */
+  edit_slices?: EditSlices
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -829,7 +836,7 @@ const TASK_FIELDS = [
 ] as const
 
 function checkTaskPacket(value: unknown, path: string, errors: Errors): void {
-  const task = readObject(value, path, errors, TASK_FIELDS, ['exclusive_resources', 'task_mode', 'test_seam', 'spec_card'])
+  const task = readObject(value, path, errors, TASK_FIELDS, ['exclusive_resources', 'task_mode', 'test_seam', 'spec_card', 'edit_slices'])
   if (task === undefined) return
   const taskId = readString(task.task_id, child(path, 'task_id'), errors, { pattern: TOKEN_ID, patternName: 'task id' })
   readTaskTitle(task.title, child(path, 'title'), errors)
@@ -871,6 +878,13 @@ function checkTaskPacket(value: unknown, path: string, errors: Errors): void {
     if (seam !== undefined && /[\x00-\x1f\x7f]/.test(seam)) errors.push(`${child(path, 'test_seam')}: must be one line with no control characters`)
   }
   if (task.spec_card !== undefined) checkSpecCard(task.spec_card, child(path, 'spec_card'), errors)
+  if (task.edit_slices !== undefined) {
+    const targets = Array.isArray(task.edit_targets) ? task.edit_targets.flatMap(item => {
+      const parsed = normalizeRepoPath(item, { allowLineRange: false, allowGlobs: false })
+      return parsed.ok ? [parsed.filePath] : []
+    }) : undefined
+    errors.push(...editSlicesErrors(task.edit_slices, child(path, 'edit_slices'), targets))
+  }
 
   if (tier === 'haiku' && Array.isArray(task.edit_targets) && task.edit_targets.length > 0) {
     errors.push(`${path}.edit_targets: must be empty for tier "haiku" (read-only), got ${task.edit_targets.length}`)
@@ -2432,6 +2446,7 @@ export const CANDIDATE_EXTRA_FIELDS = [
   'task_mode',
   'test_seam',
   'spec_card',
+  'edit_slices',
 ] as const
 
 /** The file part of a canonical spec: `src/a.ts:3-9` -> `src/a.ts`. */
@@ -2476,6 +2491,10 @@ export type MeasuredPieceKind =
   | 'verify_models_skill'
   /** v0.1.16 Michelin: the task's <SPEC_CARD> block (dynamic turn-1 context, never the static prefix). */
   | 'spec_card'
+  /** v0.1.17: one padded, merged edit_slices window of a sliced edit target (injected as mode="edit" lines). */
+  | 'edit_slice'
+  /** v0.1.17: the 2,000-token edit-growth margin charged once per sliced file (a reserve, nothing injected). */
+  | 'edit_slice_margin'
 
 /** One injected piece of the worker's turn-1 payload. */
 export type MeasuredPiece = {
@@ -2501,6 +2520,8 @@ export type BudgetMeasurement = {
   receipt_version: 1
   /** v0.1.16: sha256 hex of canonicalJson(spec_card), or "none" for a task without a card; HMAC-signed. */
   spec_card_sha256: string
+  /** v0.1.17: sha256 hex of canonicalJson(canonicalEditSlices(edit_slices)); present iff the task is sliced; HMAC-signed. */
+  edit_slices_sha256?: string
   verdict: BudgetVerdict
   tier: WorkerTier
   model: string
@@ -2544,6 +2565,8 @@ export function receiptSignedPayload(fields: {
   verdict: BudgetVerdict
   assumed_upstream_creations: readonly string[]
   spec_card_sha256: string
+  /** v0.1.17: signed only when present, so an unsliced receipt's bytes are what they were. */
+  edit_slices_sha256?: string
 }): string {
   return canonicalJson({
     git_head: fields.git_head,
@@ -2553,6 +2576,7 @@ export function receiptSignedPayload(fields: {
     verdict: fields.verdict,
     assumed_upstream_creations: [...fields.assumed_upstream_creations],
     spec_card_sha256: fields.spec_card_sha256,
+    ...(fields.edit_slices_sha256 === undefined ? {} : { edit_slices_sha256: fields.edit_slices_sha256 }),
   })
 }
 
@@ -2569,6 +2593,8 @@ const PIECE_KINDS: readonly MeasuredPieceKind[] = [
   'devops_skill',
   'verify_models_skill',
   'spec_card',
+  'edit_slice',
+  'edit_slice_margin',
 ]
 const MEASUREMENT_FIELDS = [
   'receipt_version',
@@ -2597,12 +2623,13 @@ const MEASUREMENT_FIELDS = [
 ] as const
 
 function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy | undefined, signed: boolean): void {
-  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason'] : ['fallback_reason', 'over_by'])
+  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason', 'edit_slices_sha256'] : ['fallback_reason', 'over_by', 'edit_slices_sha256'])
   if (m === undefined) return
   if (m.receipt_version !== undefined && m.receipt_version !== 1) {
     errors.push(`$.receipt_version: expected 1, got ${JSON.stringify(m.receipt_version) ?? describe(m.receipt_version)}`)
   }
   if (m.spec_card_sha256 !== 'none') readString(m.spec_card_sha256, '$.spec_card_sha256', errors, { pattern: HEX64, patternName: '64-char lowercase hex hash or "none"' })
+  readString(m.edit_slices_sha256, '$.edit_slices_sha256', errors, { pattern: HEX64, patternName: '64-char lowercase hex hash' })
   const verdict = readEnum(m.verdict, '$.verdict', errors, BUDGET_VERDICTS)
   if (signed && verdict !== undefined && verdict !== 'ADMIT') errors.push(`$.verdict: a receipt must be "ADMIT", got ${JSON.stringify(verdict)}`)
   const tier = readEnum(m.tier, '$.tier', errors, WORKER_TIERS)

@@ -10,7 +10,7 @@
 // - oneWayDoors: files with hard-to-reverse signals (money, schema, auth, public exports,
 //   destructive fs, production deploys).
 // - narrowingTools: the repo's own fast static checks.
-import { readdirSync, realpathSync } from 'node:fs'
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
 
 import { jsCandidates, loadImportConfig, parseJsonc, scanLocalImports, stripComments, languageOf } from './import-scan'
@@ -19,6 +19,7 @@ import type { EntryKind, RepoReader } from './repo-reader'
 import { loadAgentLintRules } from './agent-lint'
 import { readFilePrefix } from './support'
 import type { MissionPacket } from '../shared/schemas'
+import { MONOLITH_SLICE_TOKENS, estimateTokensOfBytes } from '../shared/edit-slices'
 
 export const WALK_MAX_ENTRIES = 5_000
 export const SCAN_MAX_FILES = 400
@@ -41,10 +42,11 @@ export const CODE_FILE = /\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|sca
  * testdata/, test-utils/, e2e/, cypress/, playwright/, testing/, mocks/ at any depth (W1-A r3 F28);
  * spec/ at the root only (src/spec/ is code); *.test.* / *.spec.* / *.cy.* / *.e2e.* / *.stories.*
  * code files, test_*.py, conftest.py, tests.py, *_test.go|py|rb, *_spec.rb, setupTests.ts,
- * jest.setup.ts, FooTest.java. A 003_create_ab_test.sql migration is not a test.
+ * jest.setup.ts, FooTest.java, FooTest.php (v0.1.17: Laravel/PHPUnit; tests/ and specs/ at any depth,
+ * so backend/tests/Unit/... is a test). A 003_create_ab_test.sql migration is not a test.
  */
 export const TEST_PATH =
-  /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|fixtures|testdata|test-utils|tests?|e2e|cypress|playwright|testing|mocks)\/|^(?:\.\/)?spec\/|\.(?:test|spec|cy|e2e|stories)\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$|(?:^|\/)(?:test_[^/]*|conftest|tests)\.py$|_test\.(?:go|py|rb)$|_spec\.rb$|(?:^|\/)(?:setupTests?|setup-tests|(?:jest|vitest)\.setup)\.[cm]?[jt]sx?$|(?:^|\/)[A-Z]\w*Tests?\.(?:java|kt|cs|scala|swift)$/
+  /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|fixtures|testdata|test-utils|tests?|specs|e2e|cypress|playwright|testing|mocks)\/|^(?:\.\/)?spec\/|\.(?:test|spec|cy|e2e|stories)\.(?:[cm]?[jt]sx?|php|go|py|rb|java|kt|cs|rs|swift|scala)$|(?:^|\/)(?:test_[^/]*|conftest|tests)\.py$|_test\.(?:go|py|rb)$|_spec\.rb$|(?:^|\/)(?:setupTests?|setup-tests|(?:jest|vitest)\.setup)\.[cm]?[jt]sx?$|(?:^|\/)[A-Z]\w*Tests?\.(?:php|java|kt|cs|scala|swift)$/
 /** v0.1.16 audit: verify/** and .swarm/** are harness artifacts (ledger, models, lint rules, plans), never product code. */
 export const ARTIFACT_PATH = /^(?:\.\/)?(?:verify|\.swarm)\//
 
@@ -76,6 +78,8 @@ export type PlanScaffold = {
   narrowingTools: string[]
   /** Valid rules in verify/agent-lint.json (0 when absent). */
   agentLintRules: number
+  /** v0.1.17: scope files over MONOLITH_SLICE_TOKENS, `path (N lines ~T tokens)`: plan them with edit_slices. */
+  monoliths?: string[]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1000,12 +1004,26 @@ export function preparePlanScaffold(repoRoot: string, mission: PlanScaffoldMissi
     if (signals.length > 0) oneWayDoors.push({ path, signals })
   }
 
+  // v0.1.17: monoliths in scope, sized $0 (stat + one newline count), never read into a prompt.
+  const monoliths: string[] = []
+  for (const file of [...new Set(scope.map(item => item.replace(/^\.\//, '').replace(/:\d+(?:-\d+)?$/, '')))].sort()) {
+    try {
+      const abs = join(repoRoot, ...file.split('/'))
+      const size = statSync(abs).size
+      if (!statSync(abs).isFile() || estimateTokensOfBytes(size) <= MONOLITH_SLICE_TOKENS) continue
+      const text = readFileSync(abs, 'utf8')
+      monoliths.push(`${file} (${text.split('\n').length - (text.endsWith('\n') ? 1 : 0)} lines ~${estimateTokensOfBytes(size)} tokens)`)
+    } catch {
+      continue
+    }
+  }
   return {
     literals: missionLiteralsOf(repoRoot, mission),
     topology,
     oneWayDoors,
     narrowingTools: narrowingToolsOf(repoRoot, walk),
     agentLintRules: loadAgentLintRules(repoRoot).rules.length,
+    ...(monoliths.length === 0 ? {} : { monoliths }),
   }
 }
 
@@ -1028,6 +1046,9 @@ function listLine(label: string, items: string[], budget: number): string {
   return used === 0 ? `${line} none` : line
 }
 
+/** v0.1.17: the scaffold line for monolith scope files (their Symbol & Slice Map is in the file index). */
+export const MONOLITH_LABEL = '[MONOLITH_SLICE_REQUIRED] (edit_slices from the file index; never move code out)'
+
 /** The scaffold line for files whose only signal is price arithmetic: not a door, and how it passes. */
 export const MONEY_MATH_LABEL = 'money-math (playbook refactor two_way; one_way needs a test-runner verify_cmd)'
 
@@ -1046,8 +1067,9 @@ export function formatPlanScaffoldDigest(s: PlanScaffold, maxChars = 1500): stri
     [MONEY_MATH_LABEL, s.oneWayDoors.filter(mathOnly).map(door => door.path)],
     ['seams', layer('seam')],
     ['leaves', layer('leaf')],
+    [MONOLITH_LABEL, s.monoliths ?? []],
   ]
-  const sections = all.filter(([label, items]) => label !== MONEY_MATH_LABEL || items.length > 0)
+  const sections = all.filter(([label, items]) => (label !== MONEY_MATH_LABEL && label !== MONOLITH_LABEL) || items.length > 0)
   // Every section keeps at least its `label: (+N more)` line, so a tight budget never hides a section.
   const minimal = sections.map(([label, items]) => (items.length === 0 ? `${label}: none` : `${label}: (+${items.length} more)`).length + 1)
   const lines: string[] = []

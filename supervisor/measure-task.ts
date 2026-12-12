@@ -5,6 +5,8 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import { EDIT_SLICES_SPEC, EDIT_SLICE_GROWTH_MARGIN_TOKENS, MONOLITH_SLICE_TOKENS, renderEditSlicesBlock, editSlicesErrors, estimateTokensOfBytes, injectedSliceWindows, sliceBoundsErrors } from '../shared/edit-slices'
+import type { EditSlices } from '../shared/edit-slices'
 import {
   BUDGET_MANIFEST_FIELDS,
   CANDIDATE_EXTRA_FIELDS,
@@ -45,6 +47,7 @@ import {
   resolveRepoRoot,
   sha256Hex,
   specCardSha256,
+  editSlicesSha256,
   isEntryPoint,
   writeFileAtomic,
 } from './support'
@@ -88,7 +91,7 @@ export type MeasureResult = BudgetMeasurement | BudgetReceipt
 // ---------------------------------------------------------------------------------------------
 // Manifest
 
-type Candidate = { payload: BudgetManifestPayload; upstreamCreations: string[]; specCard?: SpecCard }
+type Candidate = { payload: BudgetManifestPayload; upstreamCreations: string[]; specCard?: SpecCard; editSlices?: EditSlices }
 
 /** The breakdown spec of a task's `<SPEC_CARD>` piece. */
 export const SPEC_CARD_SPEC = '(spec_card)'
@@ -137,8 +140,14 @@ export function parseCandidate(value: unknown): Candidate {
       errors.push(...lines.filter(line => line !== hint))
     }
   }
+  let editSlices: EditSlices | undefined
+  if (record.edit_slices !== undefined) {
+    const sliceErrors = editSlicesErrors(record.edit_slices, '$.edit_slices', payload.ok ? payload.value.edit_targets : undefined)
+    if (sliceErrors.length > 0) errors.push(...sliceErrors)
+    else editSlices = record.edit_slices as EditSlices
+  }
   if (errors.length > 0 || !payload.ok) throw new CswarmError('INVALID_MANIFEST', 'the candidate manifest is invalid', errors)
-  return { payload: payload.value, upstreamCreations: upstream.sort(compareCodeUnits), ...(specCard === undefined ? {} : { specCard }) }
+  return { payload: payload.value, upstreamCreations: upstream.sort(compareCodeUnits), ...(specCard === undefined ? {} : { specCard }), ...(editSlices === undefined ? {} : { editSlices }) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -299,7 +308,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   }
   const { policy, policyHash } = loadPolicy(options.policyPath)
   const raw = options.manifest ?? readJsonFile(options.manifestPath ?? '', 'INVALID_MANIFEST', 'manifest')
-  const { payload: manifest, upstreamCreations, specCard } = parseCandidate(raw)
+  const { payload: manifest, upstreamCreations, specCard, editSlices } = parseCandidate(raw)
   const tierPolicy = policy[manifest.tier]
 
   const root = resolveRepoRoot(options.repo)
@@ -324,9 +333,32 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
       continue
     }
     const file = loadFile(reader, path, files)
+    const totalLines = lineStarts(file.text).length
+    const slices = editSlices?.[path]
+    if (slices !== undefined) {
+      // v0.1.17: only the padded, merged windows are injected and charged, plus one growth margin.
+      const bounds = sliceBoundsErrors(path, slices, totalLines)
+      if (bounds.length > 0) throw new CswarmError('INVALID_MANIFEST', `edit_slices for ${path} fall outside the file`, bounds)
+      for (const window of injectedSliceWindows(slices, totalLines)) {
+        const slice = sliceLines(path, file.text, window.start, window.end)
+        pieces.push(
+          makePiece(
+            { kind: 'edit_slice', spec: `${path}:${window.start}-${slice.endLine}`, content: slice.content, file_sha256: file.sha, total_lines: totalLines, start_line: window.start, end_line: slice.endLine, cacheKey: `${file.sha}:${window.start}-${slice.endLine}` },
+            'edit',
+            path,
+            { start: window.start, end: slice.endLine },
+          ),
+        )
+      }
+      pieces.push({ kind: 'edit_slice_margin', spec: `${path}(growth margin)`, bytes: EDIT_SLICE_GROWTH_MARGIN_TOKENS * 2, tokens: 0, content: '', frame: '' })
+      continue
+    }
+    if (editSlices !== undefined && estimateTokensOfBytes(file.bytes) > MONOLITH_SLICE_TOKENS) {
+      warnings.push(`${path} is ~${estimateTokensOfBytes(file.bytes)} tokens and injected whole; pass edit_slices for it ([MONOLITH_SLICE_REQUIRED])`)
+    }
     pieces.push(
       makePiece(
-        { kind: 'edit_target', spec: path, content: file.text, file_sha256: file.sha, total_lines: lineStarts(file.text).length, cacheKey: `${file.sha}:full` },
+        { kind: 'edit_target', spec: path, content: file.text, file_sha256: file.sha, total_lines: totalLines, cacheKey: `${file.sha}:full` },
         'edit',
         path,
       ),
@@ -397,6 +429,9 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   // v0.1.16 Michelin: the task's <SPEC_CARD> block, the very bytes workerMessage injects.
   const card = specCard === undefined ? '' : renderSpecCardBlock(specCard)
   if (card !== '') pieces.push({ kind: 'spec_card', spec: SPEC_CARD_SPEC, bytes: Buffer.byteLength(card, 'utf8'), tokens: 0, content: card, frame: '', cacheKey: sha256Hex(card) })
+  // v0.1.17: the <EDIT_SLICES> block workerMessage injects for a sliced task, byte for byte.
+  const slicesBlock = renderEditSlicesBlock(editSlices, path => (files.has(path) ? lineStarts((files.get(path) as Loaded).text).length : 0))
+  if (slicesBlock !== '') pieces.push({ kind: 'edit_slice', spec: EDIT_SLICES_SPEC, bytes: Buffer.byteLength(slicesBlock, 'utf8'), tokens: 0, content: slicesBlock, frame: '', cacheKey: sha256Hex(slicesBlock) })
   // v0.1.16: a DevOps/GitHub task carries the github-devops skill in its turn-1 context, counted
   // here byte for byte (and token for token in exact mode) so the receipt stays exact.
   const devops = devopsBlockForTask(manifest)
@@ -473,6 +508,8 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
           exactTokens.push((await counted(`text:${model}:${sha256Hex(text)}`, user(text))) + workerHeaderMaxTokens(manifest.tier))
         } else if (piece.kind === 'upstream_reserve') {
           exactTokens.push(Math.ceil(UPSTREAM_CREATION_RESERVE_BYTES / 2))
+        } else if (piece.kind === 'edit_slice_margin') {
+          exactTokens.push(EDIT_SLICE_GROWTH_MARGIN_TOKENS)
         } else if (piece.content === '' || piece.cacheKey === undefined) {
           exactTokens.push(0)
         } else {
@@ -506,6 +543,14 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const dynamicReserve = dynamicReserveOf(policy, manifest.tier)
   const maxInitialAllowed = tierPolicy.softCap - dynamicReserve
   const verdict = measuredInitial <= maxInitialAllowed ? 'ADMIT' : 'MUST_SPLIT'
+  if (verdict === 'MUST_SPLIT') {
+    // v0.1.17: a monolith edit target is split by slicing it, never by moving its code out.
+    for (const path of manifest.edit_targets) {
+      const file = files.get(path)
+      if (file === undefined || editSlices?.[path] !== undefined || estimateTokensOfBytes(file.bytes) <= MONOLITH_SLICE_TOKENS) continue
+      warnings.push(`[MONOLITH_SLICE_REQUIRED] ${path} is ${lineStarts(file.text).length} lines (~${estimateTokensOfBytes(file.bytes)} tokens): pass edit_slices {"${path}":[{"start_line":a,"end_line":b,"label":"method"}]} from the file index`)
+    }
+  }
   const breakdown: MeasuredPiece[] = pieces
     .map(({ content: _content, frame: _frame, cacheKey: _cacheKey, ...piece }) => piece)
     .sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes || compareCodeUnits(a.spec, b.spec))
@@ -513,6 +558,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const measurement: BudgetMeasurement = {
     receipt_version: 1,
     spec_card_sha256: specCardSha256(specCard),
+    ...(editSlices === undefined ? {} : { edit_slices_sha256: editSlicesSha256(editSlices) as string }),
     verdict,
     tier: manifest.tier,
     model: tierPolicy.model,

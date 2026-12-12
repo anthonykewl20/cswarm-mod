@@ -1831,3 +1831,38 @@ describe('v0.1.16 polyglot verify (pure shared modules)', () => {
     expect(wakeNextStepFor('WORKER_BLOCKER_MISSING_ENV_OR_CRED')).toBe(WAKE_NEXT_STEP)
   })
 })
+
+describe('v0.1.17 monolith slices and partial-merge wake-ups', () => {
+  const flatPlan = { id: MISSION_ID, goal: 'Fix the probe flapping in the health service', files: ['public/app.min.js'], checks: ['A single failed probe never flips a healthy site to down'], verify: ['npm test'] }
+
+  test('the supervisor\'s PREFLIGHT_UNSLICEABLE_MONOLITH refusal reaches Main Chat in the PREFLIGHT_* format, nothing staged', async ($, on) => {
+    const detail = 'public/app.min.js is minified (1 lines, 120001 bytes/line, ~60001 tokens); edit its source, not the bundle'
+    const refused = { exitCode: 1, json: { ok: false, code: 'PREFLIGHT_UNSLICEABLE_MONOLITH', codes: ['PREFLIGHT_UNSLICEABLE_MONOLITH'], errors: [`PREFLIGHT_UNSLICEABLE_MONOLITH: ${detail}`] } }
+    const h = harness(on, { 'validate-mission': refused })
+    await start($)
+    const text = errText(await $.tool.call({ tool: TOOL('propose_mission'), ...flatPlan } as never))
+    for (const line of text.split('\n')) expect(line.length, line).toBeLessThanOrEqual(88)
+    const flat = text.replace(/\n {2}/g, ' ').split('\n')
+    expect(flat[0]).toBe('propose_mission refused: PREFLIGHT_UNSLICEABLE_MONOLITH (nothing was staged).')
+    expect(flat[1]).toBe(`- PREFLIGHT_UNSLICEABLE_MONOLITH: ${detail}`)
+    expect(flat[2]).toMatch(/^- Next \(PREFLIGHT_UNSLICEABLE_MONOLITH\): A worker sees at most 46,848 turn-1 tokens/)
+    expect(h.opens).not.toContain('cswarm-dashboard')
+  })
+
+  test('a BLOCKED wake-up after a PARTIAL_WAVE_MERGE names the merged, verified tasks and the credited proof', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'fix health flapping')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    const plan = { ...planEvent, plan: { staging_branch: 'swarm/csv-export', total_waves: 1, waves: [{ wave_number: 1, task_ids: ['T1', 'T2'] }], tasks: [task('T1'), task('T2')] } } as SwarmEvent
+    await h.feed(plan)
+    const done = { type: 'PROGRESS', at: AT, mission_id: MISSION_ID, wave_number: 1, message: 'T1: kept (verified) on the staging branch while the wave stopped', task: { ...task('T1'), status: 'DONE' } } as SwarmEvent
+    const blocked = { ...blockedEvent, reason: 'WORKER_BLOCKER_MISSING_ENV_OR_CRED: T2: needs the VPN', code: 'WORKER_BLOCKER_MISSING_ENV_OR_CRED', task_id: 'T2', board_status: 'BLOCKED', anchor_progress: { oc: { done: 1, total: 1 }, inv: { done: 0, total: 1 }, pr: { done: 1, total: 1 } } } as SwarmEvent
+    await h.feed(done, blocked, { exit: { code: 1, signal: null } })
+    const wake = h.prompts[h.prompts.length - 1]?.text ?? ''
+    expect(wake.split('\n').join(' ')).toContain('Merged before the stop: 1/2 tasks verified & merged (T1).')
+    expect(wake).toContain('1/1 checks · 0/1 guards · 1/1 verified')
+    expect(wake).not.toContain('0/1 checks · 0/1 guards · 0/1 verified')
+  })
+})

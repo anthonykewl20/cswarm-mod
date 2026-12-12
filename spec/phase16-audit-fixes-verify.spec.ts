@@ -6,7 +6,6 @@ import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -15,7 +14,7 @@ import { filesSha256, MUTANTS_PER_FILE_BEFORE_UNDETECTED, mutantVerdict, mutateR
 import type { VerifyRow } from '../supervisor/verify-ledger'
 import { wholeFileSites } from '../supervisor/mutation-gate'
 import { PLUGIN_ROOT } from '../supervisor/support'
-import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
+import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeEach(() => forbidNetwork())
@@ -259,7 +258,8 @@ describe('P1-7: verify run refuses a row whose covered file is gone', () => {
   })
 
   it('P1-7: a covered file that is a symlink out of the repo, or a directory, is BROKEN', async () => {
-    const outside = join(tmpdir(), `cswarm-outside-${process.pid}.mjs`)
+    // v0.1.17: outside the repo but inside a tracked temp dir (removed with it), never a bare /tmp file.
+    const outside = join(tempDir(), `cswarm-outside-${process.pid}.mjs`)
     writeFileSync(outside, 'export const x = 1\n')
     const repo = gateRepo([gateRow({ covered_files: ['src/gate.mjs', 'src/link.mjs'] }), gateRow({ property_id: 'gate-dir', covered_files: ['src/gate.mjs', 'src/dir'] })])
     symlinkSync(outside, join(repo.root, 'src/link.mjs'))

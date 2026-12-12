@@ -44,3 +44,33 @@ await build({
   banner: { js: "const Fragment = 'Fragment'; const h = (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity).filter(child => child !== false && child !== null && child !== undefined && child !== true) });" },
   logLevel: 'info',
 })
+
+// v0.1.17: pin the source digests the bundles were built from, so `doctor` judges freshness by
+// content, not mtimes (a plugin cache copied file by file gives sources newer mtimes than dist/).
+// Same digest as supervisor/doctor.ts sourceTreeDigest: *.ts/*.tsx, recursive, sorted, `path\0bytes\0`.
+{
+  const { createHash } = await import('node:crypto')
+  const { existsSync, readdirSync, readFileSync, writeFileSync } = await import('node:fs')
+  const digest = dir => {
+    if (!existsSync(dir)) return undefined
+    const files = []
+    const walk = rel => {
+      for (const entry of readdirSync(rel, { withFileTypes: true })) {
+        const child = `${rel}/${entry.name}`
+        if (entry.isDirectory()) walk(child)
+        else if (entry.isFile() && /\.tsx?$/.test(entry.name)) files.push(child)
+      }
+    }
+    walk(dir)
+    const hash = createHash('sha256')
+    for (const file of files.sort()) hash.update(`${file}\0`).update(readFileSync(file)).update('\0')
+    return hash.digest('hex')
+  }
+  const sources = {}
+  for (const dir of ['supervisor', 'shared', 'hooks']) {
+    const value = digest(dir)
+    if (value !== undefined) sources[dir] = value
+  }
+  const version = JSON.parse(readFileSync('package.json', 'utf8')).version
+  writeFileSync('dist/.build-meta.json', `${JSON.stringify({ schema_version: 1, version, sources }, null, 2)}\n`)
+}

@@ -1,6 +1,6 @@
 {
   "name": "cswarm-mod",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "private": true,
   "type": "module",
   "description": "Mission-anchored agent swarm for Claude Code.",
@@ -27,6 +27,7 @@
     "types/",
     "skills/",
     "dist/supervisor-cli.mjs",
+    "dist/.build-meta.json",
     "dist/measure-task.mjs",
     "dist/plan-waves.mjs",
     "dist/analyze-telemetry.mjs",

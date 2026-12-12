@@ -110,6 +110,8 @@ import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyL
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH } from '../shared/verify-paths'
 import { missionAnchorTexts } from '../shared/breaking-edits'
+import { formatSliceRanges, hunksOutsideSlices } from '../shared/edit-slices'
+import type { EditSlices } from '../shared/edit-slices'
 import { DIRECT_PLANNER_DECISION, directPlanTask } from './direct-planner'
 import {
   addWaiver,
@@ -144,7 +146,7 @@ import type { VerifiedPackets } from './packet-store'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
 import { probedDurationMs } from './verify-probe'
 import type { VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
-import { reanchorRefs } from './slice-drift'
+import { hunksByPath, reanchorRefs } from './slice-drift'
 import {
   FIX_DISPOSITIONS_MAX_BYTES,
   GATE_REPAIR_MAX_TURNS,
@@ -164,8 +166,8 @@ import {
 } from './prompts'
 import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt, ScopeExtension } from './prompts'
 import { SpawnGate } from './spawn-gate'
-import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
-import type { SeamDrift } from './seam-check'
+import { SEAM_SOURCE_MAX_BYTES, checkSeams, reanchorEditSlices, seamDriftLines } from './seam-check'
+import type { SeamDrift, SliceDrift } from './seam-check'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, modelProves, oneWayModelRows, oneWayMutantGuidance, revertOutcome } from './one-way-proof'
@@ -1545,6 +1547,14 @@ export class SwarmEngine {
         packet.read_only_refs = anchored.refs
         drifted.push(...anchored.drift.map(item => `${id} ${item.from} -> ${item.to === null ? 'dropped' : item.to.slice(item.to.lastIndexOf(':') + 1)} (${item.kind})`))
       }
+      // v0.1.17: an earlier wave that edited the same monolith moved this task's edit_slices: follow them by label or line delta.
+      if (packet.edit_slices !== undefined && measuredAt !== undefined && measuredAt !== head) {
+        const moved = reanchorSlicesAcross(this.repoRoot, measuredAt, head, packet.edit_slices)
+        if (moved.drift.length > 0) {
+          packet.edit_slices = moved.slices
+          drifted.push(...moved.drift.map(item => `${id} ${item.path}:${item.from} -> ${item.to} (${item.how})`))
+        }
+      }
       const result = await this.measure(manifestOf(packet), head)
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })
       if (result.verdict === 'ADMIT' && 'receipt_hash' in result) {
@@ -1844,8 +1854,29 @@ export class SwarmEngine {
         if (result.merged && !draft.completed_commits.includes(result.mergedCommit)) draft.completed_commits.push(result.mergedCommit)
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${PARTIAL_WAVE_MERGE_DECISION} ${id}: verified; merged${result.merged ? ` at ${result.mergedCommit.slice(0, 12)}` : ' (no changes)'} while wave ${wave} stopped on ${failureCodeOf(stop.reason)}`, 600) })
       })
+      this.creditPartialMerge(id, item.lease.packet)
       const task = readBoard(this.repoRoot).tasks[id] as TaskProgressRecord
       this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`${id}: kept (verified) on the staging branch while the wave stopped`), task })
+    }
+  }
+
+  /**
+   * v0.1.17: a sibling kept by PARTIAL_WAVE_MERGE passed its verify_cmd and every mechanical gate,
+   * so the OC-* / PR-* ids only it claims count as verified in the stop's tallies (they used to read
+   * 0/N checks · 0/M verified). Ids another, unmerged task also claims stay open.
+   */
+  private creditPartialMerge(taskId: string, packet: TaskPacket): void {
+    let others: TaskPacket[] = []
+    try {
+      others = this.verifiedPackets().packets.filter(item => item.task_id !== taskId)
+    } catch {
+      return
+    }
+    const board = readBoard(this.repoRoot)
+    const shared = new Set(others.filter(item => board.tasks[item.task_id]?.status !== 'DONE').flatMap(item => [...item.satisfies_outcomes, ...item.produces_proofs]))
+    for (const id of [...packet.satisfies_outcomes, ...packet.produces_proofs]) {
+      if (shared.has(id) || this.matrix.get(id)?.status === 'PASS') continue
+      this.matrix.set(id, { id, status: 'PASS', evidence: `${PARTIAL_WAVE_MERGE_DECISION} ${taskId}: verify and mechanical gates passed; merged before the stop, not yet reviewed` })
     }
   }
 
@@ -1980,7 +2011,7 @@ export class SwarmEngine {
         repoRoot: this.repoRoot,
         cwd: worktree.worktreePath,
         task: packet,
-        preInjected: preInjectedSpecs(packet),
+        preInjected: preInjectedSpecs(packet, path => files.find(file => file.path === path)?.totalLines),
         maxTurns: lease.maxTurns,
         signal,
         onUsage: event => {
@@ -2125,7 +2156,7 @@ export class SwarmEngine {
         repoRoot: this.repoRoot,
         cwd: worktree,
         task: packet,
-        preInjected: preInjectedSpecs(packet),
+        preInjected: preInjectedSpecs(packet, path => input.input.files.find(file => file.path === path)?.totalLines),
         maxTurns: Math.min(GATE_REPAIR_MAX_TURNS, lease.maxTurns),
         signal: input.signal,
         onUsage: event => this.emit(event),
@@ -2347,6 +2378,12 @@ export class SwarmEngine {
         kind: 'STOP',
         stop: new Stop('FAILED', `VACUOUS_VERIFY_NO_TESTS: ${taskId}: \`${packet.verify_cmd}\` exited 0 but ran no test ("${oneLine(vacuous.marker, 80)}", log ${logRel ?? ''})`, taskId, logRel),
       }
+    }
+    // v0.1.17: a sliced monolith's final bytes stay inside the admitted windows (base coordinates), verification on or off.
+    const outside = this.sliceOutsideFindings(packet, worktree, lease.stagingHead)
+    if (outside.length > 0) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: LINT_EDIT_OUTSIDE_SLICE`)
+      return { kind: 'STOP', stop: new Stop('FAILED', `LINT_EDIT_OUTSIDE_SLICE: ${taskId}: ${oneLine(outside.join('; '), 400)}`, taskId, logRel) }
     }
     // v0.1.16: the $0 workflow audit on the task's touched .github/ files and CODEOWNERS.
     const audited = packet.edit_targets.filter(path => devopsAuditKind(path) !== undefined)
@@ -2650,6 +2687,7 @@ export class SwarmEngine {
       specLiterals: packet.spec_card?.verbatim_literals ?? [],
       allowLargeFile: packet.spec_card === undefined || packet.spec_card.allow_large_file === true,
       rules: loadAgentLintRules(this.repoRoot).rules,
+      ...(packet.edit_slices === undefined ? {} : { editSlices: packet.edit_slices }),
     }).filter(finding => finding.code === 'LINT_MISSING_SPEC_LITERAL' || touched.has(finding.file))
   }
 
@@ -2890,6 +2928,23 @@ export class SwarmEngine {
     const code = verifyLedgerCodeOf(problems)
     await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${code}`)
     return { kind: 'STOP', stop: new Stop('FAILED', `${code}: ${taskId}: ${oneLine(formatRowProblems(problems), 500)}`, taskId, logRel) }
+  }
+
+  /** v0.1.17: `file:a..b` base spans of the task's sliced monoliths that fall outside their admitted windows. */
+  private sliceOutsideFindings(packet: TaskPacket, worktree: string, base: string): string[] {
+    const out: string[] = []
+    for (const [path, slices] of Object.entries(packet.edit_slices ?? {})) {
+      const before = baseText(worktree, base, path)
+      if (before === null) continue
+      let after: string
+      try {
+        after = readFileSync(join(worktree, ...path.split('/')), 'utf8')
+      } catch {
+        after = ''
+      }
+      for (const { span } of hunksOutsideSlices(before, after, slices).slice(0, 3)) out.push(`${path}:${span[0]}..${span[1]} outside ${formatSliceRanges(slices)}`)
+    }
+    return out
   }
 
   private async testTamperGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
@@ -4439,7 +4494,7 @@ export function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`
 }
 
-const RESET_ADVICE_CODES = /^(MANIFEST_RECEIPT_MISMATCH|RECEIPT_SPEC_CARD_TAMPERED|INVALID_RECEIPT|INVALID_RECEIPT_SIGNATURE|MISSING_RECEIPT)$/
+const RESET_ADVICE_CODES = /^(MANIFEST_RECEIPT_MISMATCH|RECEIPT_SPEC_CARD_TAMPERED|RECEIPT_EDIT_SLICES_TAMPERED|INVALID_RECEIPT|INVALID_RECEIPT_SIGNATURE|MISSING_RECEIPT)$/
 
 /** The one-line BLOCKED reason when the spawn gate refuses; a receipt/tamper refusal says how to recover. */
 export function spawnRefusedText(code: string, message: string): string {
@@ -4681,9 +4736,24 @@ export function workerBlockerCode(kind: Exclude<WorkerBlockerKind, 'missing_slic
   return `WORKER_BLOCKER_${kind.toUpperCase()}`
 }
 
+/** v0.1.17: one `git diff -U0` between the receipt's commit and the head, then reanchorEditSlices over it. */
+function reanchorSlicesAcross(repoRoot: string, from: string, to: string, slices: EditSlices): { slices: EditSlices; drift: SliceDrift[] } {
+  const files = Object.keys(slices)
+  const out = git(repoRoot, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', from, to, '--', ...files])
+  if (out.status !== 0) return { slices, drift: [] }
+  const hunks = hunksByPath(out.stdout.toString('utf8'))
+  const show = (commit: string, path: string): string | undefined => {
+    const shown = git(repoRoot, ['show', `${commit}:${path}`])
+    return shown.status === 0 ? shown.stdout.toString('utf8') : undefined
+  }
+  const lines = (text: string | undefined) => (text === undefined || text === '' ? undefined : text.split('\n').length - (text.endsWith('\n') ? 1 : 0))
+  return reanchorEditSlices(slices, path => hunks.get(path), path => show(to, path), path => lines(show(from, path)))
+}
+
 function manifestOf(packet: TaskPacket): Record<string, unknown> {
   // v0.1.16 Michelin: the card is part of the measured bytes, so a refreshed receipt still matches it.
-  return { tier: packet.tier, read_only_refs: packet.read_only_refs, edit_targets: packet.edit_targets, contract: packet.contract, verify_cmd: packet.verify_cmd, ...(packet.spec_card === undefined ? {} : { spec_card: packet.spec_card }) }
+  // v0.1.17: and the admitted monolith windows, so a refreshed receipt charges (and binds) the same slices.
+  return { tier: packet.tier, read_only_refs: packet.read_only_refs, edit_targets: packet.edit_targets, contract: packet.contract, verify_cmd: packet.verify_cmd, ...(packet.spec_card === undefined ? {} : { spec_card: packet.spec_card }), ...(packet.edit_slices === undefined ? {} : { edit_slices: packet.edit_slices }) }
 }
 
 /** v0.1.16 Michelin: a one-way door's micro-mutation floor (still bounded by STRATIFIED_BUDGET_MS). */

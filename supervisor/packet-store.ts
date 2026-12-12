@@ -12,7 +12,7 @@ import { canonicalJson } from '../shared/canonical'
 import { extractBudgetManifestPayload, receiptSignedPayload, validateBudgetReceipt, validateTaskPacket } from '../shared/schemas'
 import type { BoardState, BudgetManifestPayload, BudgetReceipt, TaskPacket } from '../shared/schemas'
 import { readBoard } from './board-store'
-import { CswarmError, errnoOf, hexDigestsEqual, hmacSha256Hex, messageOf, readReceiptKey, sha256Hex, specCardSha256, writeFileAtomic } from './support'
+import { CswarmError, errnoOf, hexDigestsEqual, hmacSha256Hex, messageOf, readReceiptKey, sha256Hex, specCardSha256, editSlicesSha256, writeFileAtomic } from './support'
 
 export type TaskPacketsFile = { base_commit: string; packets: TaskPacket[] }
 /** What loadVerifiedPackets returns: every packet with the receipt it was verified against. */
@@ -170,6 +170,7 @@ function verifyReceiptOf(repoRoot: string, keyHex: string, task: TaskPacket, bin
         verdict: 'ADMIT',
         assumed_upstream_creations: Array.isArray(receipt.assumed_upstream_creations) ? (receipt.assumed_upstream_creations as string[]) : [],
         spec_card_sha256: receipt.spec_card_sha256 as string,
+        ...(typeof receipt.edit_slices_sha256 === 'string' ? { edit_slices_sha256: receipt.edit_slices_sha256 } : {}),
       }),
     )
   } catch {
@@ -178,6 +179,9 @@ function verifyReceiptOf(repoRoot: string, keyHex: string, task: TaskPacket, bin
   // Constant-time: the recomputed MAC against the hash the packet names, and the file's own claim.
   const signatureOk = expected !== undefined && hexDigestsEqual(expected, task.receipt_hash) && typeof receipt.receipt_hash === 'string' && hexDigestsEqual(receipt.receipt_hash, task.receipt_hash)
   if (!signatureOk) fail('INVALID_RECEIPT_SIGNATURE', `task ${id}: receipt ${task.receipt_hash} fails HMAC-SHA256 verification against .swarm/receipt.key`)
+  // v0.1.17: the receipt's signed slice digest is checked before the plan binding, so a widened
+  // slice is named as such; the spawn gate loads packets only through here, so it never reaches a worker.
+  if (receipt.edit_slices_sha256 !== editSlicesSha256(task.edit_slices)) fail('RECEIPT_EDIT_SLICES_TAMPERED', `task ${id}: edit_slices differ from the windows the signed receipt measured (widened, narrowed, added or removed after measurement)`)
   binding?.()
   if (receipt.spec_card_sha256 !== specCardSha256(task.spec_card)) fail('RECEIPT_SPEC_CARD_TAMPERED', `task ${id}: spec_card differs from the card the signed receipt measured (edited, added or removed after measurement)`)
   const verdict = validateBudgetReceipt(receipt)

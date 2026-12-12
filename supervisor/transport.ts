@@ -39,6 +39,8 @@ import {
 import type { BreakerSnapshot, StepUsage, ToolKind } from './circuit-breaker'
 import { compactVerifyOutput, runDeterministicCommand, swarmRelativeLogPath, toolchainBinDirs } from './deterministic-runner'
 import { decodeText, sliceLines } from './measure-task'
+import { MONOLITH_SLICE_TOKENS, READ_SLICE_MAX_LINES, estimateTokensOfBytes, formatSliceRanges } from '../shared/edit-slices'
+import type { EditSlice } from '../shared/edit-slices'
 import type { AgentRole, BuiltPrompt } from './prompts'
 import { ROLE_TIER } from './prompts'
 import { partitionNoise } from './repo-noise'
@@ -660,7 +662,41 @@ function readFileText(abs: string, path: string): string {
   return decodeText(path, readFileSync(abs))
 }
 
+/**
+ * v0.1.17: a monolith is a sliced edit target of this task, or any file over MONOLITH_SLICE_TOKENS
+ * (~bytes / 2). Its size and admitted windows, or undefined for an ordinary file.
+ */
+function monolithOf(session: Session, path: string, abs: string): { bytes: number; slices?: readonly EditSlice[] } | undefined {
+  const slices = session.request.task?.edit_slices?.[path]
+  let bytes: number
+  try {
+    bytes = statSync(abs).size
+  } catch {
+    return undefined
+  }
+  if (slices === undefined && estimateTokensOfBytes(bytes) <= MONOLITH_SLICE_TOKENS) return undefined
+  return { bytes, ...(slices === undefined ? {} : { slices }) }
+}
+
+/**
+ * MONOLITH_SLICE_GUARD, $0 and before any byte enters the model's context: a monolith is read
+ * only as start_line..end_line windows of at most READ_SLICE_MAX_LINES lines.
+ */
+export function monolithReadRefusal(path: string, info: { bytes: number; totalLines: number; slices?: readonly EditSlice[] }, start: number | undefined, end: number | undefined): string | undefined {
+  if (start !== undefined && end !== undefined && end >= start && end - start + 1 <= READ_SLICE_MAX_LINES) return undefined
+  const ranges = info.slices === undefined ? 'none (grep_repo for the symbol, then read_slice around it)' : formatSliceRanges(info.slices)
+  return `MONOLITH_SLICE_GUARD: ${path} is ${info.totalLines} lines (~${estimateTokensOfBytes(info.bytes)} tokens). Pass start_line & end_line (<= ${READ_SLICE_MAX_LINES} lines) to read_slice, or use grep_repo, within your admitted edit_slices: ${ranges}.`
+}
+
 function sliceFor(session: Session, resolved: Resolved, start: number | undefined, end: number | undefined): string {
+  const monolith = monolithOf(session, resolved.path, resolved.abs)
+  if (monolith !== undefined) {
+    const refusal = monolithReadRefusal(resolved.path, { ...monolith, totalLines: 0 }, start, end)
+    if (refusal !== undefined) {
+      const totalLines = lineCountOf(readFileText(resolved.abs, resolved.path))
+      throw new CswarmError('MONOLITH_SLICE_GUARD', (monolithReadRefusal(resolved.path, { ...monolith, totalLines }, start, end) as string).replace(/^MONOLITH_SLICE_GUARD: /, ''))
+    }
+  }
   const asked = start === undefined && end === undefined ? WHOLE_FILE : { start: start ?? 1, end: end ?? Number.MAX_SAFE_INTEGER }
   if (asked.end >= asked.start && session.reads.covers(resolved.path, asked.start, asked.end)) {
     progress(session, { current_action: `already read ${resolved.path}`, current_file: resolved.path })
@@ -867,6 +903,10 @@ function surgicalEdit(session: Session, args: { path: string; old_text: string; 
 
 function writeTarget(session: Session, args: { path: string; content: string }): string {
   const target = resolveForWrite(session.request.cwd, args.path, editTargetsOf(session), session.request.verifyOutputs === true)
+  // v0.1.17: an existing monolith is never overwritten whole (that is how code gets dropped or moved out).
+  if (exists(target.abs) && monolithOf(session, target.path, target.abs) !== undefined) {
+    throw new CswarmError('MONOLITH_WRITE_FORBIDDEN', `${target.path} is a sliced monolith: use surgical_edit within the admitted edit_slices${session.request.task?.edit_slices?.[target.path] === undefined ? '' : ` (${formatSliceRanges(session.request.task.edit_slices[target.path] as EditSlice[])})`}`)
+  }
   progress(session, { current_action: `editing ${target.path}`, current_file: target.path })
   mkdirSync(dirname(target.abs), { recursive: true })
   writeFileSync(target.abs, args.content)
@@ -934,6 +974,7 @@ async function inLoopLint(session: Session, task: TaskPacket, commandPassed: boo
     allowLargeFile: task.spec_card === undefined || task.spec_card.allow_large_file === true,
     rules: lint.rules,
     ruleErrors: lint.errors,
+    ...(task.edit_slices === undefined ? {} : { editSlices: task.edit_slices }),
     // v0.1.16 audit: a bad verify/agent-lint.json fails closed (LINT_CONFIG_INVALID), touched or not.
   }).filter(finding => finding.code === 'LINT_MISSING_SPEC_LITERAL' || finding.code === 'LINT_CONFIG_INVALID' || touched.has(finding.file))
   if (!commandPassed || findings.length > 0 || touched.size === 0) return findings

@@ -1,0 +1,299 @@
+// Pure TypeScript: no Node built-ins, no npm imports. Runs in the Mod engine and in Node.
+// v0.1.17 monolith slices: a task that edits a few methods of an 80k-token file names the line
+// windows it edits (`edit_slices`), so measure-task charges those windows (padded) instead of the
+// whole file, the worker reads and edits inside them, and agent-lint checks every hunk against them
+// in base-commit coordinates. Also the one polyglot test-path rule every gate shares.
+import { normalizeRepoPath } from './canonical'
+
+export type EditSlice = { start_line: number; end_line: number; label?: string }
+export type EditSlices = Record<string, EditSlice[]>
+/** A closed 1-based line interval. */
+export type LineRange = [number, number]
+
+/** Lines measure-task and the worker's turn 1 add on each side of a slice. */
+export const EDIT_SLICE_PAD_LINES = 40
+/** Lines agent-lint allows around a slice (base coordinates) before LINT_EDIT_OUTSIDE_SLICE. */
+export const EDIT_SLICE_LINT_PAD_LINES = 60
+/** The top-of-file header (namespace, use/import block) a sliced edit may always touch. */
+export const EDIT_SLICE_HEADER_LINES = 120
+/** The edit-growth margin charged once per sliced file. */
+export const EDIT_SLICE_GROWTH_MARGIN_TOKENS = 2_000
+/** Net added non-test lines a sliced monolith edit may add without LINT_GOD_FILE_GROWTH. */
+export const EDIT_SLICE_GROWTH_EXEMPT_LINES = 150
+/** The most lines one read_slice of a sliced monolith may return. */
+export const READ_SLICE_MAX_LINES = 300
+/** Files above this many estimated tokens get a Symbol & Slice Map. */
+export const MONOLITH_INDEX_TOKENS = 20_000
+export const MONOLITH_INDEX_BYTES = 60_000
+/** Above this, a file is a monolith: it must be sliced, and whole reads of it are refused. */
+export const MONOLITH_SLICE_TOKENS = 30_000
+/** The EOF window an append-only test edit names: the last this-many lines. */
+export const EOF_WINDOW_LINES = 80
+export const EDIT_SLICES_MAX_PER_FILE = 12
+export const EDIT_SLICE_LABEL_MAX_CHARS = 80
+
+/** The pessimistic token estimate every $0 gate shares: ceil(bytes / 2). */
+export function estimateTokensOfBytes(bytes: number): number {
+  return Math.ceil(bytes / 2)
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+const isLine = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+
+/**
+ * Shape errors of an `edit_slices` value (`$`-rooted under `path`): an object of canonical repo
+ * file paths to 1..12 slices `{ start_line >= 1, end_line >= start_line, label? }`. When
+ * `editTargets` is given every key must be one of them.
+ */
+export function editSlicesErrors(value: unknown, path: string, editTargets?: readonly string[]): string[] {
+  const errors: string[] = []
+  if (!isRecord(value)) return [`${path}: expected an object of file path -> [{ start_line, end_line, label? }]`]
+  const keys = Object.keys(value)
+  if (keys.length === 0) errors.push(`${path}: must name at least one file (omit edit_slices otherwise)`)
+  for (const key of keys) {
+    const at = `${path}[${JSON.stringify(key)}]`
+    const parsed = normalizeRepoPath(key, { allowLineRange: false, allowGlobs: false })
+    if (!parsed.ok) errors.push(`${at}: ${parsed.error}`)
+    else if (parsed.filePath !== key) errors.push(`${at}: use the canonical path ${JSON.stringify(parsed.filePath)}`)
+    else if (editTargets !== undefined && !editTargets.includes(key)) errors.push(`${at}: not one of edit_targets; slice only files the task edits`)
+    const list = value[key]
+    if (!Array.isArray(list) || list.length === 0) {
+      errors.push(`${at}: expected a non-empty array of { start_line, end_line, label? }`)
+      continue
+    }
+    if (list.length > EDIT_SLICES_MAX_PER_FILE) errors.push(`${at}: at most ${EDIT_SLICES_MAX_PER_FILE} slices per file`)
+    list.forEach((item, index) => {
+      const p = `${at}[${index}]`
+      if (!isRecord(item)) return errors.push(`${p}: expected { start_line, end_line, label? }`)
+      for (const name of Object.keys(item)) if (name !== 'start_line' && name !== 'end_line' && name !== 'label') errors.push(`${p}.${name}: unknown field`)
+      if (!isLine(item.start_line)) errors.push(`${p}.start_line: expected an integer >= 1`)
+      if (!isLine(item.end_line)) errors.push(`${p}.end_line: expected an integer >= 1`)
+      if (isLine(item.start_line) && isLine(item.end_line) && item.end_line < item.start_line) errors.push(`${p}: end_line ${item.end_line} is before start_line ${item.start_line}`)
+      if (item.label !== undefined && (typeof item.label !== 'string' || item.label.trim() === '' || item.label.length > EDIT_SLICE_LABEL_MAX_CHARS || /[\x00-\x1f\x7f]/.test(item.label))) {
+        errors.push(`${p}.label: a one-line string of 1..${EDIT_SLICE_LABEL_MAX_CHARS} chars`)
+      }
+      return undefined
+    })
+  }
+  return errors
+}
+
+/** Sorted, overlapping or adjacent intervals merged. */
+export function mergeRanges(ranges: readonly LineRange[]): LineRange[] {
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const out: LineRange[] = []
+  for (const [start, end] of sorted) {
+    const last = out[out.length - 1]
+    if (last !== undefined && start <= last[1] + 1) last[1] = Math.max(last[1], end)
+    else out.push([start, end])
+  }
+  return out
+}
+
+/**
+ * What a receipt binds: paths sorted, each file's raw slices merged (overlapping or adjacent)
+ * into `[start, end]` tuples. Labels are advice, not scope, so they are not bound.
+ */
+export function canonicalEditSlices(slices: EditSlices): Record<string, LineRange[]> {
+  const out: Record<string, LineRange[]> = {}
+  for (const path of Object.keys(slices).sort()) out[path] = mergeRanges((slices[path] ?? []).map(slice => [slice.start_line, slice.end_line] as LineRange))
+  return out
+}
+
+/** Each slice padded by `pad` lines, clamped to 1..totalLines, then merged. */
+export function paddedRanges(slices: readonly EditSlice[], totalLines: number, pad: number = EDIT_SLICE_PAD_LINES): LineRange[] {
+  const last = Math.max(1, totalLines)
+  return mergeRanges(slices.map(slice => [Math.max(1, slice.start_line - pad), Math.min(last, Math.max(1, slice.end_line + pad))] as LineRange))
+}
+
+/** Bounds a measurement refuses: every slice must lie in 1..totalLines + 1 (the +1 is an append at EOF). */
+export function sliceBoundsErrors(path: string, slices: readonly EditSlice[], totalLines: number): string[] {
+  return slices.flatMap((slice, index) =>
+    slice.end_line > totalLines + 1 ? [`edit_slices[${JSON.stringify(path)}][${index}]: lines ${slice.start_line}..${slice.end_line} run past the file's ${totalLines} lines (at most ${totalLines + 1}, an append at EOF)`] : [],
+  )
+}
+
+/** `file: a..b (label), c..d` for prompts and refusals. */
+export function formatSliceRanges(slices: readonly EditSlice[]): string {
+  return slices.map(slice => `${slice.start_line}..${slice.end_line}${slice.label === undefined ? '' : ` (${slice.label})`}`).join(', ')
+}
+
+// ---------------------------------------------------------------------------------------------
+// Base-anchored hunks (a line diff with `git diff -U0` coordinates)
+
+/** One hunk: `oldCount` base lines from `oldStart` replaced by `newCount` lines (a pure insertion has oldCount 0 and sits after line oldStart). */
+export type Hunk = { oldStart: number; oldCount: number; newStart: number; newCount: number }
+
+function splitLines(text: string): string[] {
+  if (text === '') return []
+  const lines = text.split('\n')
+  if (lines[lines.length - 1] === '') lines.pop()
+  return lines
+}
+
+/** Edit-script cost past which the diff gives up and reports one whole-file hunk. */
+export const HUNK_DIFF_MAX_COST = 6_000
+
+/**
+ * The hunks of `after` against `before`, with git's `-U0` numbering (Myers O((N+M)·D) on lines,
+ * common prefix and suffix trimmed first). A diff costlier than HUNK_DIFF_MAX_COST is one hunk
+ * over the whole changed middle, so a rewritten file is never mistaken for a small edit.
+ */
+export function lineHunks(before: string, after: string): Hunk[] {
+  const a = splitLines(before)
+  const b = splitLines(after)
+  let prefix = 0
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++
+  let suffix = 0
+  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++
+  const A = a.slice(prefix, a.length - suffix)
+  const B = b.slice(prefix, b.length - suffix)
+  if (A.length === 0 && B.length === 0) return []
+  const whole = (): Hunk[] => [hunkOf(prefix, A.length, prefix, B.length)]
+  if (A.length === 0 || B.length === 0) return whole()
+  const n = A.length
+  const m = B.length
+  const max = Math.min(n + m, HUNK_DIFF_MAX_COST)
+  const offset = max + 1
+  let v: Int32Array = new Int32Array(2 * max + 3)
+  const trace: Int32Array[] = []
+  let found = -1
+  for (let d = 0; d <= max && found < 0; d++) {
+    trace.push(v.slice())
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && (v[offset + k - 1] as number) < (v[offset + k + 1] as number)) ? (v[offset + k + 1] as number) : (v[offset + k - 1] as number) + 1
+      let y = x - k
+      while (x < n && y < m && A[x] === B[y]) {
+        x++
+        y++
+      }
+      v[offset + k] = x
+      if (x >= n && y >= m) {
+        found = d
+        break
+      }
+    }
+  }
+  if (found < 0) return whole()
+  // Backtrack the snake path into a list of kept (equal) line pairs.
+  const pairs: Array<[number, number]> = []
+  let x = n
+  let y = m
+  for (let d = found; d > 0; d--) {
+    v = trace[d] as Int32Array
+    const k = x - y
+    const prevK = k === -d || (k !== d && (v[offset + k - 1] as number) < (v[offset + k + 1] as number)) ? k + 1 : k - 1
+    const prevX = v[offset + prevK] as number
+    const prevY = prevX - prevK
+    while (x > prevX && y > prevY) {
+      x--
+      y--
+      pairs.push([x, y])
+    }
+    x = prevX
+    y = prevY
+  }
+  while (x > 0 && y > 0) {
+    x--
+    y--
+    pairs.push([x, y])
+  }
+  pairs.reverse()
+  const hunks: Hunk[] = []
+  let ai = 0
+  let bi = 0
+  for (const [pa, pb] of [...pairs, [n, m] as [number, number]]) {
+    if (pa > ai || pb > bi) hunks.push(hunkOf(prefix + ai, pa - ai, prefix + bi, pb - bi))
+    ai = pa + 1
+    bi = pb + 1
+  }
+  return hunks
+}
+
+/** `git diff -U0` numbering: a deletion/insertion's start is the line before it when its count is 0. */
+function hunkOf(oldFrom0: number, oldCount: number, newFrom0: number, newCount: number): Hunk {
+  return { oldStart: oldCount === 0 ? oldFrom0 : oldFrom0 + 1, oldCount, newStart: newCount === 0 ? newFrom0 : newFrom0 + 1, newCount }
+}
+
+/** The base-line span a hunk touches: oldStart .. oldStart + max(oldCount - 1, 0). */
+export function hunkBaseSpan(hunk: Hunk): LineRange {
+  return [hunk.oldStart, hunk.oldStart + Math.max(hunk.oldCount - 1, 0)]
+}
+
+export type OutsideHunk = { hunk: Hunk; span: LineRange }
+
+/**
+ * Hunks whose base span is not inside the admitted windows: each slice padded by
+ * EDIT_SLICE_LINT_PAD_LINES, the 1..EDIT_SLICE_HEADER_LINES header, and the base file's last line
+ * when a slice reaches EOF (an append). Base coordinates: an insertion in slice #1 never moves slice #2.
+ */
+export function hunksOutsideSlices(before: string, after: string, slices: readonly EditSlice[]): OutsideHunk[] {
+  const baseLines = splitLines(before).length
+  const allowed = paddedRanges(slices, baseLines, EDIT_SLICE_LINT_PAD_LINES)
+  allowed.push([1, EDIT_SLICE_HEADER_LINES])
+  if (slices.some(slice => slice.end_line >= baseLines)) allowed.push([Math.max(1, baseLines), baseLines + 1])
+  const windows = mergeRanges(allowed)
+  const out: OutsideHunk[] = []
+  for (const hunk of lineHunks(before, after)) {
+    const span = hunkBaseSpan(hunk)
+    // An insertion after line 0 is at the very top: inside the header.
+    const [from, to] = [Math.max(1, span[0]), Math.max(1, span[1])]
+    if (!windows.some(([start, end]) => from >= start && to <= end)) out.push({ hunk, span })
+  }
+  return out
+}
+
+/** Lines `after` adds net of lines it removes, against `before`. */
+export function netAddedLines(before: string, after: string): number {
+  return splitLines(after).length - splitLines(before).length
+}
+
+// ---------------------------------------------------------------------------------------------
+// Polyglot test paths (v0.1.17: one rule for plan-check, agent-lint, mutation-gate, verify-ledger)
+
+const TEST_DIR = /(^|\/)(tests?|specs?|__tests__)\//i
+const TEST_NAMES: readonly RegExp[] = [
+  /\.(?:test|spec)\.[A-Za-z0-9]+$/,
+  /_test\.(?:go|py|rb|exs)$/,
+  /^test_[^/]*\.py$/,
+  /^(?:tests|conftest)\.py$/,
+  /_spec\.rb$/,
+  /Tests?\.(?:php|java|kt|kts|cs|swift|scala)$/,
+]
+
+/**
+ * A test file in any language: under a tests/, test/, specs/, spec/ or __tests__/ directory at any
+ * depth (backend/tests/Unit/...), or named like one: *.test.*, *.spec.*, *Test.php, *Tests.php,
+ * *_test.go, test_*.py, *_test.py, conftest.py, *_spec.rb. A `:a-b` range suffix is ignored.
+ */
+export function isTestFile(path: string): boolean {
+  const clean = path.replace(/\\/g, '/').replace(/:\d+-\d+$/, '')
+  const base = clean.slice(clean.lastIndexOf('/') + 1)
+  return TEST_NAMES.some(pattern => pattern.test(base)) || TEST_DIR.test(clean)
+}
+
+/** The windows a sliced edit target injects on turn 1 (padded by EDIT_SLICE_PAD_LINES, merged), as measure-task charges them. */
+export function injectedSliceWindows(slices: readonly EditSlice[], totalLines: number): Array<{ start: number; end: number }> {
+  return paddedRanges(slices, totalLines, EDIT_SLICE_PAD_LINES).map(([start, end]) => ({ start, end }))
+}
+
+/** The breakdown spec of a task's `<EDIT_SLICES>` instruction block. */
+export const EDIT_SLICES_SPEC = '(edit_slices)'
+
+/**
+ * The worker's turn-1 `<EDIT_SLICES>` block (dynamic context, measured by measure-task byte for
+ * byte; '' for an unsliced task): the admitted windows per file and how to read and edit them.
+ */
+export function renderEditSlicesBlock(slices: EditSlices | undefined, totalLinesOf: (path: string) => number): string {
+  if (slices === undefined) return ''
+  const paths = Object.keys(slices).sort()
+  if (paths.length === 0) return ''
+  const lines = [
+    '<EDIT_SLICES>',
+    'These edit targets are monoliths: only these windows (base-commit lines) are injected below and in scope.',
+    ...paths.map(path => `- ${path} (${totalLinesOf(path)} lines): ${formatSliceRanges(slices[path] ?? [])}`),
+    `Read more only with read_slice start_line..end_line (<= ${READ_SLICE_MAX_LINES} lines) or grep_repo, never the whole file. Edit with surgical_edit inside a window (+-${EDIT_SLICE_LINT_PAD_LINES} lines) or the top ${EDIT_SLICE_HEADER_LINES} import lines; never write_target these files or move code out of them. A hunk elsewhere fails run_verify (LINT_EDIT_OUTSIDE_SLICE).`,
+    '</EDIT_SLICES>',
+  ]
+  return `${lines.join('\n')}\n`
+}

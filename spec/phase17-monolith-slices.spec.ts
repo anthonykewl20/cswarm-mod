@@ -1,0 +1,407 @@
+// v0.1.17 monolith slices, failing-first. From the first real mightybox mission (#4150 + #4151):
+// orch-w1 spent 5/6 turns and 130k tokens and stopped NEEDS_USER with 0 workers, because a
+// 79,077-token SiteHealthService.php (and two 50k-token *Test.php files) could only be admitted
+// whole. Each block below goes red when its fix is reverted.
+import { spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { performance } from 'node:perf_hooks'
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { EDIT_SLICE_PAD_LINES, editSlicesErrors, hunksOutsideSlices, isTestFile, lineHunks } from '../shared/edit-slices'
+import type { EditSlices } from '../shared/edit-slices'
+import type { BudgetMeasurement, BudgetReceipt, SwarmEvent, TaskPacket } from '../shared/schemas'
+import { buildSymbolMap, formatSymbolMap, unsliceableReason } from '../shared/symbol-index'
+import { formatWakePrompt, initialUiState, reduceUiState } from '../shared/ui-state'
+import { TEST_FILE, runAgentLint } from '../supervisor/agent-lint'
+import { isTestFilePath } from '../supervisor/anti-slack'
+import { BUILD_META_DIRS, DIST_BUNDLES, checkDist, sourceTreeDigest } from '../supervisor/doctor'
+import { measureTask } from '../supervisor/measure-task'
+import { testFilesOf } from '../supervisor/mutation-gate'
+import { writeBoundPackets } from '../supervisor/packet-store'
+import { TEST_PATH, formatPlanScaffoldDigest, preparePlanScaffold } from '../supervisor/plan-prep'
+import { planWaves } from '../supervisor/plan-waves'
+import type { PlanIssue, PlanOptions } from '../supervisor/plan-waves'
+import { buildFileIndex, preflightMission } from '../supervisor/preflight'
+import { buildSonnetCoderPrompt, loadInjectedFiles, preInjectedSpecs } from '../supervisor/prompts'
+import { reanchorEditSlices } from '../supervisor/seam-check'
+import { parseHunks } from '../supervisor/slice-drift'
+import { SpawnGate } from '../supervisor/spawn-gate'
+import { CswarmError, isEntryPoint } from '../supervisor/support'
+import { SdkAgentTransport, monolithReadRefusal } from '../supervisor/transport'
+import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
+import { updateBoard } from '../supervisor/board-store'
+import { initStagingWorktree } from '../supervisor/worktree-manager'
+import { MISSION_ID, anchorOf, missionOf } from './engine-fixtures'
+import { lineOf, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
+import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, stripClock, tempDir, tempRepo } from './helpers'
+import type { TempRepo } from './helpers'
+
+beforeAll(forbidNetwork)
+afterAll(cleanupTemp)
+
+const SERVICE = 'backend/app/Services/SiteHealthService.php'
+const TEST = 'backend/tests/Unit/Services/SiteHealthServiceTest.php'
+const NOW = new Date('2026-12-13T00:00:00Z')
+
+const service = phpServiceMonolith(160_000) // >= 80,000 pessimistic tokens
+const serviceTest = phpTestMonolith(110_000) // >= 55,000 pessimistic tokens
+const lines = (text: string) => text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+const methodSlice = (name: string, label = name) => {
+  const start = lineOf(service, `function ${name}(`) - 4
+  const end = buildSymbolMap(SERVICE, service).symbols.find(symbol => symbol.name === name)?.end as number
+  return { start_line: start, end_line: end, label }
+}
+const SLICES: EditSlices = {
+  [SERVICE]: [methodSlice('computeApplicationHealth'), methodSlice('computeApexApplicationHealth'), methodSlice('consecutiveProbeRounds')],
+  [TEST]: [{ start_line: lines(serviceTest) - 10, end_line: lines(serviceTest) + 1, label: 'eof' }],
+}
+
+function monolithRepo(): TempRepo {
+  const repo = tempRepo()
+  repo.write(SERVICE, service)
+  repo.write(TEST, serviceTest)
+  repo.commit('monolith')
+  return repo
+}
+
+function candidate(slices?: EditSlices): Record<string, unknown> {
+  return {
+    task_id: 'T4150',
+    title: 'Confirm consecutive failed probes before flapping health',
+    tier: 'sonnet',
+    read_only_refs: [],
+    edit_targets: [SERVICE, TEST],
+    contract: 'computeApplicationHealth and computeApexApplicationHealth return down only after consecutiveProbeRounds() >= CONFIRM_ROUNDS',
+    verify_cmd: 'npm test',
+    depends_on: [],
+    satisfies_outcomes: ['OC-1'],
+    produces_proofs: ['PR-1'],
+    ...(slices === undefined ? {} : { edit_slices: slices }),
+  }
+}
+
+async function planInputs(repo: TempRepo, measured: Record<string, unknown>, planned: Record<string, unknown>): Promise<PlanOptions> {
+  const receipt = (await measureTask({ manifest: measured, repo: repo.root, offlineFallback: true })) as BudgetReceipt
+  expect(receipt.verdict).toBe('ADMIT')
+  const anchor = anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'npm test' }])
+  const tasksPath = join(repo.root, '.swarm', 'tasks.json')
+  const boardPath = join(repo.root, '.swarm', 'board.json')
+  writeFileSync(tasksPath, JSON.stringify({ tasks: [{ ...planned, receipt_hash: receipt.receipt_hash }] }))
+  writeFileSync(boardPath, JSON.stringify({ mission: { ...missionOf(anchor), merge_cmd: 'git merge --no-ff --no-edit' }, outcome_anchor: anchor, base_branch: 'main', status: 'APPROVED' }))
+  return { tasksPath, boardPath, outPath: join(repo.root, '.swarm', 'execution-plan.md'), repo: repo.root, now: NOW, maxPerWave: 3 }
+}
+
+async function codes(promise: Promise<unknown>): Promise<string[]> {
+  try {
+    await promise
+  } catch (error) {
+    if (error instanceof CswarmError) return ((error.details as PlanIssue[] | undefined) ?? [{ code: error.code, message: error.message }]).map(issue => issue.code ?? error.code)
+    throw error
+  }
+  return []
+}
+
+describe('1. edit_slices admission: an 80k-token PHP class is admitted by its slices, never whole', () => {
+  it('the fixture has the #4150 geometry: >= 80,000 and >= 55,000 measured tokens', () => {
+    expect(Math.ceil(Buffer.byteLength(service) / 2)).toBeGreaterThanOrEqual(80_000)
+    expect(Math.ceil(Buffer.byteLength(serviceTest) / 2)).toBeGreaterThanOrEqual(55_000)
+  })
+
+  it('without edit_slices: MUST_SPLIT, and the report names [MONOLITH_SLICE_REQUIRED] for both monoliths', async () => {
+    const repo = monolithRepo()
+    const result = (await measureTask({ manifest: candidate(), repo: repo.root, offlineFallback: true })) as BudgetMeasurement
+    expect(result.verdict).toBe('MUST_SPLIT')
+    expect(result.measured_initial).toBeGreaterThan(130_000)
+    expect(result.warnings.filter(line => line.startsWith('[MONOLITH_SLICE_REQUIRED]'))).toHaveLength(2)
+  })
+
+  it('with edit_slices: ADMIT under 25,000 turn-1 tokens, charging padded slices + a 2,000-token margin per file, signed', async () => {
+    const repo = monolithRepo()
+    const receipt = (await measureTask({ manifest: candidate(SLICES), repo: repo.root, offlineFallback: true })) as BudgetReceipt
+    expect(receipt.verdict).toBe('ADMIT')
+    expect(receipt.measured_initial).toBeLessThan(25_000)
+    expect(receipt.edit_slices_sha256).toMatch(/^[0-9a-f]{64}$/)
+    const kinds = receipt.largest_first_breakdown.map(piece => piece.kind)
+    expect(kinds).not.toContain('edit_target')
+    expect(kinds.filter(kind => kind === 'edit_slice_margin')).toHaveLength(2)
+    const service = receipt.largest_first_breakdown.filter(piece => piece.kind === 'edit_slice' && piece.spec.startsWith(`${SERVICE}:`))
+    // Three methods padded by +-40 lines merge into windows that stay far below the whole file.
+    expect(service.length).toBeGreaterThanOrEqual(1)
+    for (const piece of service) expect((piece.end_line as number) - (piece.start_line as number)).toBeLessThan(400)
+    expect(receipt.largest_first_breakdown.find(piece => piece.kind === 'edit_slice_margin')?.tokens).toBe(2_000)
+  })
+
+  it('refuses a slice of a file the task does not edit, and a slice past EOF + 1', async () => {
+    const repo = monolithRepo()
+    const stray = await codes(measureTask({ manifest: candidate({ 'src/other.php': [{ start_line: 1, end_line: 2 }] }), repo: repo.root, offlineFallback: true }))
+    expect(stray).toEqual(['INVALID_MANIFEST'])
+    const past = await codes(measureTask({ manifest: candidate({ [SERVICE]: [{ start_line: 1, end_line: lines(service) + 2 }] }), repo: repo.root, offlineFallback: true }))
+    expect(past).toEqual(['INVALID_MANIFEST'])
+    expect(editSlicesErrors({ [SERVICE]: [{ start_line: 9, end_line: 3 }] }, '$.edit_slices', [SERVICE])[0]).toContain('end_line 3 is before start_line 9')
+  })
+
+  it('plan_waves refuses widened or removed slices after measurement (RECEIPT_EDIT_SLICES_TAMPERED) and accepts the measured ones', async () => {
+    const wide: EditSlices = { ...SLICES, [SERVICE]: [{ start_line: 1, end_line: lines(service) }] }
+    expect(await codes(planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate(wide))))).toContain('RECEIPT_EDIT_SLICES_TAMPERED')
+    expect(await codes(planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate())))).toContain('RECEIPT_EDIT_SLICES_TAMPERED')
+    const plan = await planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate(SLICES)))
+    expect(plan.total_waves).toBe(1)
+  })
+
+  it('the spawn gate refuses a packet whose slices were widened on disk after planning', async () => {
+    const repo = monolithRepo()
+    const head = repo.git('rev-parse', 'HEAD')
+    await planWaves(await planInputs(repo, candidate(SLICES), candidate(SLICES)))
+    initStagingWorktree(repo.root, MISSION_ID, head)
+    await updateBoard(repo.root, draft => {
+      draft.wave_number = 1
+    })
+    const path = join(repo.root, '.swarm', 'task-packets.json')
+    const file = JSON.parse(readFileSync(path, 'utf8')) as { base_commit: string; packets: TaskPacket[] }
+    const packet = file.packets[0] as TaskPacket
+    expect(packet.edit_slices).toEqual(SLICES)
+    // Even a key holder re-binding the packet cannot widen it: the receipt's edit_slices_sha256 differs.
+    packet.edit_slices = { ...SLICES, [SERVICE]: [{ start_line: 1, end_line: 5_000 }] }
+    expect(await codes(updateBoard(repo.root, draft => void writeBoundPackets(repo.root, file, draft)))).toEqual(['RECEIPT_EDIT_SLICES_TAMPERED'])
+    writeFileSync(path, JSON.stringify(file))
+    expect(await codes(new SpawnGate({ repoRoot: repo.root }).admit({ taskId: 'T4150', waveNumber: 1 }))).toEqual(['RECEIPT_EDIT_SLICES_TAMPERED'])
+  })
+
+  it("the worker's turn 1 carries the padded windows and an <EDIT_SLICES> block, byte for byte what measure-task charged", async () => {
+    const repo = monolithRepo()
+    const head = repo.git('rev-parse', 'HEAD')
+    const receipt = (await measureTask({ manifest: candidate(SLICES), repo: repo.root, offlineFallback: true })) as BudgetReceipt
+    const task = { ...candidate(SLICES), worker_id: 'w1-T4150', worktree: '.swarm/wt/w1-T4150', receipt_hash: receipt.receipt_hash } as unknown as TaskPacket
+    const files = loadInjectedFiles(repo.root, head, task)
+    expect(files.every(file => file.lines !== undefined)).toBe(true)
+    const prompt = buildSonnetCoderPrompt({ mission: missionOf(anchorOf(['OC-1'], [])), task, files })
+    const text = prompt.userMessage
+    expect(text).toContain('<EDIT_SLICES>')
+    expect(text).toContain(`- ${SERVICE} (${lines(service)} lines): `)
+    expect(text).toContain('(computeApplicationHealth)')
+    expect(text).not.toContain('collectSignal001(') // far outside every window
+    const charged = receipt.largest_first_breakdown.filter(piece => piece.kind === 'edit_slice').reduce((sum, piece) => sum + piece.bytes, 0)
+    const injected = files.reduce((sum, file) => sum + Buffer.byteLength(`<file path="${file.path}" mode="edit" lines="${file.lines?.start}-${file.lines?.end}">\n${file.content}${file.content.endsWith('\n') ? '' : '\n'}</file>\n`), 0)
+    const block = text.slice(text.indexOf('<EDIT_SLICES>'), text.indexOf('</EDIT_SLICES>') + '</EDIT_SLICES>\n'.length)
+    expect(charged).toBe(injected + Buffer.byteLength(block))
+    // Only the injected windows are free re-reads.
+    expect(preInjectedSpecs(task, path => (path === SERVICE ? lines(service) : lines(serviceTest))).every(spec => /:\d+-\d+$/.test(spec))).toBe(true)
+  })
+})
+
+describe('1b. $0 preflight and the Symbol & Slice Map', () => {
+  it('PREFLIGHT_UNSLICEABLE_MONOLITH refuses a 60,000-token single-line bundle (and a binary) at $0; the sliceable PHP monolith passes', () => {
+    const repo = tempRepo()
+    repo.write('public/app.min.js', `${'var a=1;'.repeat(15_000)}\n`)
+    repo.write('assets/blob.bin', new Uint8Array(120_000).fill(7).map((value, index) => (index === 10 ? 0 : value)))
+    repo.write(SERVICE, service)
+    repo.write('package.json', '{"scripts":{"test":"true"}}')
+    repo.commit('blobs')
+    const plan = (files: string[]) => ({ id: 'monolith-guard', goal: 'Fix the probe flapping in the health service', files, checks: ['a single failed probe never flips health'], verify: ['npm test'] })
+    const bundle = preflightMission(repo.root, plan(['public/app.min.js']))
+    expect(bundle.ok).toBe(false)
+    expect(bundle.failures.map(item => item.code)).toEqual(['PREFLIGHT_UNSLICEABLE_MONOLITH'])
+    expect(bundle.failures[0]?.detail).toContain('minified')
+    expect(preflightMission(repo.root, plan(['assets/blob.bin'])).failures.map(item => item.code)).toEqual(['PREFLIGHT_UNSLICEABLE_MONOLITH'])
+    expect(preflightMission(repo.root, plan([SERVICE])).ok).toBe(true)
+    expect(unsliceableReason(SERVICE, Buffer.from(service))).toBeUndefined()
+  })
+
+  it('one undivided 45k-token function is unsliceable; the same bytes split into declarations are not', () => {
+    const body = Array.from({ length: 3_000 }, (_, index) => `    $x${index} = ${index} * 2; // padding padding\n`).join('')
+    const one = `<?php\nfunction giant() {\n${body}}\n`
+    expect(unsliceableReason('src/giant.php', Buffer.from(one))).toContain('undivided')
+    const split = `<?php\n${Array.from({ length: 30 }, (_, k) => `function part${k}() {\n${body.slice(0, Math.floor(body.length / 30))}\n}\n`).join('')}`
+    expect(unsliceableReason('src/split.php', Buffer.from(split))).toBeUndefined()
+  })
+
+  it('the file index carries a <= 8 KB Symbol & Slice Map: MONOLITH_SLICE_REQUIRED, header, eof window, mission symbols first', () => {
+    const repo = tempRepo()
+    repo.write(SERVICE, service)
+    repo.write(TEST, serviceTest)
+    repo.commit('m')
+    const goal = 'Fix computeApplicationHealth, computeApexApplicationHealth and consecutiveProbeRounds'
+    const index = buildFileIndex(repo.root, 'health-flap', [SERVICE, TEST], goal)
+    expect(Buffer.byteLength(index.text)).toBeLessThanOrEqual(8 * 1024)
+    expect(index.text).toContain(`### Symbol & Slice Map: ${SERVICE} · ${lines(service)} lines`)
+    expect(index.text).toContain('[MONOLITH_SLICE_REQUIRED: pass edit_slices to measure-task]')
+    const want = buildSymbolMap(SERVICE, service).symbols.find(symbol => symbol.name === 'consecutiveProbeRounds')
+    expect(index.text).toContain(`- * consecutiveProbeRounds ${want?.start}..${want?.end} `)
+    expect(index.text).toMatch(/header: 1\.\.\d+ · eof_append: \d+\.\.\d+/)
+    // 200 methods: still well under 40 ms for the scan.
+    const big = phpServiceMonolith(400_000)
+    const started = performance.now()
+    const map = buildSymbolMap(SERVICE, big)
+    expect(performance.now() - started).toBeLessThan(40)
+    expect(map.symbols.length).toBeGreaterThan(200)
+    expect(Buffer.byteLength(formatSymbolMap(map, goal, 2_000))).toBeLessThanOrEqual(2_000)
+    const scaffold = formatPlanScaffoldDigest(preparePlanScaffold(repo.root, { mission_id: 'health-flap', goal, files: [SERVICE] }))
+    expect(scaffold).toContain('[MONOLITH_SLICE_REQUIRED]')
+  })
+})
+
+describe('2. the worker never sees a monolith whole: MONOLITH_SLICE_GUARD, MONOLITH_WRITE_FORBIDDEN, LINT_EDIT_OUTSIDE_SLICE', () => {
+  type FakeTool = { name: string; handler: (input: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[] }> }
+  function fakeSdk(script: (call: (name: string, args: Record<string, unknown>) => Promise<string>) => Promise<void>): { query: SdkQueryFn; factory: (name: string, list: unknown[]) => never } {
+    let tools: FakeTool[] = []
+    const factory = (_name: string, list: unknown[]) => {
+      tools = list as FakeTool[]
+      return { type: 'sdk', name: 'cswarm-tools', instance: {} } as never
+    }
+    const query = ((args: { prompt: AsyncIterable<unknown> }) =>
+      (async function* () {
+        await args.prompt[Symbol.asyncIterator]().next()
+        await script(async (name, input) => stripClock((await (tools.find(item => item.name === name) as FakeTool).handler(input, {})).content.map(part => part.text).join('')))
+        yield { type: 'result', subtype: 'success', is_error: false, result: '{"status":"DONE","files_changed":[],"verify":{"cmd":"x","exit_code":0,"passed":true,"summary":"ok"},"notes":"n"}', modelUsage: {} }
+      })()) as unknown as SdkQueryFn
+    return { query, factory }
+  }
+
+  it('a whole-file read_slice of a sliced monolith is refused before any byte is read; <= 300 lines and grep pass', async () => {
+    const repo = monolithRepo()
+    const head = repo.git('rev-parse', 'HEAD')
+    const task = { ...candidate(SLICES), worker_id: 'w1-T4150', worktree: '.', receipt_hash: 'r'.repeat(64) } as unknown as TaskPacket
+    const files = loadInjectedFiles(repo.root, head, task)
+    const prompt = buildSonnetCoderPrompt({ mission: missionOf(anchorOf(['OC-1'], [])), task, files })
+    const out: string[] = []
+    const fake = fakeSdk(async call => {
+      out.push(await call('read_slice', { path: SERVICE }))
+      out.push(await call('read_slice', { path: SERVICE, start_line: 1, end_line: 301 }))
+      out.push(await call('grep_repo', { pattern: 'function consecutiveProbeRounds' }))
+      out.push(await call('write_target', { path: SERVICE, content: '<?php\n' }))
+      out.push(await call('read_slice', { path: SERVICE, start_line: 1, end_line: 300 }))
+    })
+    const request: AgentTransportRequest = { role: 'sonnet_coder', agentRunId: 'w1-T4150', ledgerRole: 'worker', missionId: MISSION_ID, wave: 1, taskId: 'T4150', taskTitle: task.title, prompt, repoRoot: repo.root, cwd: repo.root, task, preInjected: preInjectedSpecs(task), maxTurns: 8 }
+    await new SdkAgentTransport({ sdkQueryFn: fake.query, mcpServerFactory: fake.factory }).runAgent(request)
+    expect(out[0]).toMatch(new RegExp(`^MONOLITH_SLICE_GUARD: ${SERVICE} is ${lines(service)} lines \\(~\\d+ tokens\\)\\. Pass start_line & end_line \\(<= 300 lines\\)`))
+    expect(out[0]).toContain('(computeApplicationHealth)')
+    expect(out[1]).toMatch(/^MONOLITH_SLICE_GUARD: /)
+    expect(out[2]).toContain('function consecutiveProbeRounds')
+    expect(out[3]).toMatch(/^MONOLITH_WRITE_FORBIDDEN: /)
+    expect(out[4]).toContain('namespace App\\Services;')
+    expect(readFileSync(join(repo.root, SERVICE), 'utf8')).toBe(service)
+    expect(monolithReadRefusal('a.php', { bytes: 200_000, totalLines: 5_000 }, 10, 309)).toBeUndefined()
+  })
+
+  it('LINT_EDIT_OUTSIDE_SLICE: an out-of-slice hunk is caught; an 80-line insertion in slice #1 never breaks slice #2 (base coordinates)', () => {
+    const slices = SLICES[SERVICE] as NonNullable<EditSlices[string]>
+    const base = service.split('\n')
+    const [first, second] = [slices[0], slices[2]] as [{ start_line: number; end_line: number }, { start_line: number; end_line: number }]
+    const grown = [...base]
+    // 80 new lines inside slice #1, then a one-line change inside slice #3 (its base line number).
+    grown.splice(second.start_line + 2, 1, '        $count = 0; // confirmed rounds only')
+    grown.splice(first.start_line + 6, 0, ...Array.from({ length: 80 }, (_, index) => `        // confirmation note ${index}`))
+    const inside = grown.join('\n')
+    const lint = (after: string, extra: { allowLargeFile?: boolean } = {}) => runAgentLint({ cwd: '/nonexistent', changedFiles: [{ path: SERVICE, before: service, after }], specLiterals: [], rules: [], editSlices: { [SERVICE]: slices }, ...extra })
+    expect(lint(inside, { allowLargeFile: false }).map(finding => finding.code)).toEqual([])
+    const outside = [...base]
+    outside.splice(20 + Math.floor(base.length / 4), 1, '        $weight = 99;')
+    const findings = lint(outside.join('\n'))
+    expect(findings.map(finding => finding.code)).toEqual(['LINT_EDIT_OUTSIDE_SLICE'])
+    expect(hunksOutsideSlices(service, inside, slices)).toEqual([])
+    expect(lineHunks('a\nb\nc\n', 'a\nB\nc\nd\n')).toEqual([{ oldStart: 2, oldCount: 1, newStart: 2, newCount: 1 }, { oldStart: 3, oldCount: 0, newStart: 4, newCount: 1 }])
+  })
+
+  it('a sliced surgical edit (<= 150 net lines) is exempt from LINT_GOD_FILE_GROWTH; the same growth unsliced is not', () => {
+    const slices = SLICES[SERVICE] as NonNullable<EditSlices[string]>
+    const base = service.split('\n')
+    base.splice((slices[0]?.start_line as number) + 6, 0, ...Array.from({ length: 140 }, (_, index) => `        // note ${index}`))
+    const after = base.join('\n')
+    expect(runAgentLint({ cwd: '/x', changedFiles: [{ path: SERVICE, before: service, after }], specLiterals: [], rules: [], allowLargeFile: false, editSlices: { [SERVICE]: slices } })).toEqual([])
+    const grown = service.replace('    public function computeApplicationHealth(', `${'        // more\n'.repeat(160)}    public function computeApplicationHealth(`)
+    expect(runAgentLint({ cwd: '/x', changedFiles: [{ path: SERVICE, before: service, after: grown }], specLiterals: [], rules: [], allowLargeFile: false }).map(finding => finding.code)).toEqual(['LINT_GOD_FILE_GROWTH'])
+    // Past 150 lines a sliced monolith still fails, but is never told to move code out of it.
+    const sliced = runAgentLint({ cwd: '/x', changedFiles: [{ path: SERVICE, before: service, after: grown }], specLiterals: [], rules: [], allowLargeFile: false, editSlices: { [SERVICE]: [{ start_line: 1, end_line: lines(grown) }] } })
+    expect(sliced.map(finding => finding.code)).toEqual(['LINT_GOD_FILE_GROWTH'])
+    expect(sliced[0]?.message).toContain('keep the edit surgical')
+    expect(sliced[0]?.message).not.toContain('own module')
+  })
+
+  it('a later wave re-anchors its slices by label (and by line delta) after wave 1 grew the same monolith', () => {
+    const grown = service.replace('    /**\n     * The application health of a site', `${'    // wave 1 helper line\n'.repeat(80)}    /**\n     * The application health of a site`)
+    const diff = spawnSync('git', ['diff', '--no-index', '-U0', '--', '-', '-'], { encoding: 'utf8' })
+    expect(diff.error).toBeUndefined()
+    const dir = tempDir()
+    writeFileSync(join(dir, 'a.php'), service)
+    writeFileSync(join(dir, 'b.php'), grown)
+    const raw = spawnSync('git', ['diff', '--no-index', '-U0', join(dir, 'a.php'), join(dir, 'b.php')], { encoding: 'utf8' }).stdout
+    const slices = SLICES[SERVICE] as NonNullable<EditSlices[string]>
+    const moved = reanchorEditSlices({ [SERVICE]: [...slices, { start_line: 30, end_line: 40 }] }, () => parseHunks(raw), () => grown, () => lines(service))
+    const at = (name: string) => buildSymbolMap(SERVICE, grown).symbols.find(symbol => symbol.name === name) as { start: number; end: number }
+    expect(moved.slices[SERVICE]?.[2]).toEqual({ start_line: at('consecutiveProbeRounds').start, end_line: at('consecutiveProbeRounds').end, label: 'consecutiveProbeRounds' })
+    expect(moved.slices[SERVICE]?.[3]).toEqual({ start_line: 30, end_line: 40 }) // above the insertion: unmoved
+    expect(moved.drift.filter(item => item.how === 'label')).toHaveLength(3)
+  })
+})
+
+describe('3. polyglot test paths, symlinked CLI, build-meta freshness, partial-merge footer, /tmp hygiene', () => {
+  const LARAVEL = ['backend/tests/Unit/Services/SiteHealthServiceTest.php', 'backend/tests/Unit/Jobs/ProbeSiteHealthJobTest.php', 'app/Jobs/ProbeSiteHealthJobTest.php', 'pkg/api/handler_test.go', 'tests/test_api.py', 'web/specs/cart.ts']
+
+  it('backend/tests/**/*Test.php and friends are tests in plan-check (TEST_PATH), agent-lint, mutation-gate and verify-ledger alike', () => {
+    for (const path of LARAVEL) {
+      expect(isTestFile(path), path).toBe(true)
+      expect(isTestFilePath(path), path).toBe(true)
+      expect(TEST_FILE.test(path), path).toBe(true)
+      expect(testFilesOf([{ path, added: false } as never]), path).toEqual([path])
+    }
+    for (const path of LARAVEL.slice(0, 5)) expect(TEST_PATH.test(path), path).toBe(true)
+    for (const path of ['backend/app/Services/SiteHealthService.php', 'app/Http/Latest.php', 'src/contest.php']) {
+      expect(isTestFile(path), path).toBe(false)
+      expect(TEST_PATH.test(path), path).toBe(false)
+    }
+    // A *Test.php growing by 400 lines is a test, never LINT_GOD_FILE_GROWTH.
+    const before = phpTestMonolith(40_000)
+    const after = before.replace(/}\n$/, `${'    // more\n'.repeat(400)}}\n`)
+    expect(runAgentLint({ cwd: '/x', changedFiles: [{ path: 'app/Jobs/ProbeSiteHealthJobTest.php', before, after }], specLiterals: [], rules: [], allowLargeFile: false })).toEqual([])
+  })
+
+  it('the CLI run through a symlinked plugin directory prints its full doctor output and exits 0 (no --preserve-symlinks-main)', () => {
+    const dir = tempDir()
+    const link = join(dir, 'plugins-cache-link')
+    symlinkSync(PLUGIN_ROOT, link, 'dir')
+    const run = spawnSync(process.execPath, [join(link, 'dist', 'supervisor-cli.mjs'), 'doctor'], { encoding: 'utf8', cwd: dir })
+    expect(run.status).toBe(0)
+    expect(run.stdout).toMatch(/Swarm doctor: (all )?\d+\/\d+|doctor/)
+    expect(run.stdout.trim().split('\n').length).toBeGreaterThan(5)
+    expect(isEntryPoint(`file://${join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs')}`, ['supervisor-cli'], join(link, 'dist', 'supervisor-cli.mjs'))).toBe(true)
+    expect(isEntryPoint(`file://${join(PLUGIN_ROOT, 'dist', 'measure-task.mjs')}`, ['supervisor-cli'], join(link, 'dist', 'supervisor-cli.mjs'))).toBe(false)
+  })
+
+  it('dist/.build-meta.json pins the source digests: a copied tree with newer .ts mtimes is fresh, an edited source is stale', () => {
+    const meta = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'dist', '.build-meta.json'), 'utf8')) as { sources: Record<string, string> }
+    for (const dir of BUILD_META_DIRS) expect(meta.sources[dir], dir).toBe(sourceTreeDigest(PLUGIN_ROOT, dir))
+    const copy = join(tempDir(), 'cswarm-mod')
+    mkdirSync(join(copy, 'dist'), { recursive: true })
+    for (const dir of ['shared', 'hooks']) cpSync(join(PLUGIN_ROOT, dir), join(copy, dir), { recursive: true })
+    for (const name of DIST_BUNDLES) writeFileSync(join(copy, 'dist', `${name}.mjs`), '// bundle\n')
+    const old = new Date('2026-01-01T00:00:00Z')
+    for (const name of DIST_BUNDLES) utimesSync(join(copy, 'dist', `${name}.mjs`), old, old)
+    expect(checkDist(copy).status).toBe('WARN') // no meta: the mtime rule, fooled by the copy order
+    writeFileSync(join(copy, 'dist', '.build-meta.json'), JSON.stringify({ schema_version: 1, sources: meta.sources }))
+    expect(checkDist(copy)).toMatchObject({ status: 'PASS' })
+    writeFileSync(join(copy, 'shared', 'version.ts'), `${readFileSync(join(copy, 'shared', 'version.ts'), 'utf8')}// edited\n`)
+    expect(checkDist(copy)).toMatchObject({ status: 'WARN' })
+    expect(checkDist(copy).detail).toContain('shared/ changed since the build')
+  })
+
+  it('a BLOCKED wake-up after PARTIAL_WAVE_MERGE reports the merged, verified tasks and their verified proof', () => {
+    let state = initialUiState()
+    const task = (id: string, status: 'DONE' | 'FAILED') => ({ task_id: id, title: `Task ${id}`, status, tier: 'sonnet', wave: 1, turn: 1, step_context_tokens: 0, peak_step_context_tokens: 0, current_action: '' })
+    const base = { at: NOW.toISOString(), mission_id: MISSION_ID }
+    state = reduceUiState(state, { type: 'SWARM_EVENT', event: { ...base, type: 'PROGRESS', wave_number: 1, message: 'w1', task: task('T1', 'DONE') } as unknown as SwarmEvent })
+    state = reduceUiState(state, { type: 'SWARM_EVENT', event: { ...base, type: 'PROGRESS', wave_number: 1, message: 'w1', task: task('T2', 'FAILED') } as unknown as SwarmEvent })
+    const event = { at: NOW.toISOString(), mission_id: MISSION_ID, type: 'BLOCKED', reason: 'WORKER_BLOCKER_MISSING_ENV_OR_CRED: T2: no VPN', code: 'WORKER_BLOCKER_MISSING_ENV_OR_CRED', board_status: 'BLOCKED', anchor_progress: { oc: { done: 1, total: 2 }, inv: { done: 0, total: 1 }, pr: { done: 1, total: 2 } } } as unknown as Extract<SwarmEvent, { type: 'BLOCKED' }>
+    state = reduceUiState(state, { type: 'SWARM_EVENT', event })
+    const wake = formatWakePrompt(event, state, 'n')
+    expect(wake).toContain('Merged before the stop: 1/2 tasks verified & merged (T1).')
+    expect(wake).toContain('1/2 checks · 0/1 guards · 1/2 verified')
+  })
+
+  it('every spec file removes its temp repos: the per-file cleanup hook is registered', () => {
+    const config = readFileSync(join(PLUGIN_ROOT, 'vitest.config.ts'), 'utf8')
+    expect(config).toContain("setupFiles: ['spec/temp-cleanup-setup.ts']")
+    expect(readFileSync(join(PLUGIN_ROOT, 'spec', 'temp-cleanup-setup.ts'), 'utf8')).toContain('afterAll(() => cleanupTemp())')
+  })
+})

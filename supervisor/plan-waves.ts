@@ -42,6 +42,7 @@ import type {
   WaveProofGate,
 } from '../shared/schemas'
 import { isTestFilePath } from './anti-slack'
+import type { EditSlices } from '../shared/edit-slices'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckWarnings } from './plan-check'
@@ -64,6 +65,7 @@ import {
   resolveRepoRoot,
   sha256Hex,
   specCardSha256,
+  editSlicesSha256,
   isEntryPoint,
   writeFileAtomic,
 } from './support'
@@ -251,6 +253,7 @@ function packetOf(task: Record<string, unknown>, payload: BudgetManifestPayload,
     ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode as TaskMode }),
     ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam as string }),
     ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card as SpecCard }),
+    ...(task.edit_slices === undefined ? {} : { edit_slices: task.edit_slices as EditSlices }),
   }
 }
 
@@ -448,6 +451,7 @@ function verifyReceipt(
         verdict: 'ADMIT',
         assumed_upstream_creations: Array.isArray(receipt.assumed_upstream_creations) ? (receipt.assumed_upstream_creations as string[]) : [],
         spec_card_sha256: receipt.spec_card_sha256 as string,
+        ...(typeof receipt.edit_slices_sha256 === 'string' ? { edit_slices_sha256: receipt.edit_slices_sha256 } : {}),
       }),
     )
   } catch {
@@ -472,6 +476,10 @@ function verifyReceipt(
   }
   if (receipt.spec_card_sha256 !== specCardSha256(task.raw.spec_card)) {
     return { issue: { code: 'RECEIPT_SPEC_CARD_TAMPERED', message: `task ${id}: spec_card differs from the card the signed receipt measured (edited, added or removed after measurement); re-measure`, task_id: id } }
+  }
+  // v0.1.17: the admitted line windows are signed; widening, narrowing or dropping them voids the receipt.
+  if (receipt.edit_slices_sha256 !== editSlicesSha256(task.raw.edit_slices)) {
+    return { issue: { code: 'RECEIPT_EDIT_SLICES_TAMPERED', message: `task ${id}: edit_slices differ from the windows the signed receipt measured (widened, narrowed, added or removed after measurement); re-measure`, task_id: id } }
   }
   const verdict = validateBudgetReceipt(receipt, policy)
   if (!verdict.ok) {
