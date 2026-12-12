@@ -4,6 +4,42 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-13
+
+Monolith slices: a worker edits an 80,000-token file through admitted line windows and never sees it whole. This fixes the production mission `health-flap-missing-models` (two tickets), where `orch-w1` spent 5 of 6 turns and 130.4k tokens and stopped `NEEDS_USER` with 0 workers started, because `SiteHealthService.php` (79,077 tokens) and two `*Test.php` files (over 46,848 tokens each) could only be admitted whole.
+
+Release gate (offline, $0): `npm run review:check` passes 20/20 with 1,677 unit tests and 117 Mod tests, and strict plugin and marketplace validation reports 0 errors, 0 warnings and 0 advice. The E2E dry run makes 662 assertions per run (`--repeat 5` gives 5 equal digests `6899114fb2c9ea3f` over 3,310 assertions). The soak makes 6,470 assertions over 2 runs (digest `37400facbf583970`). The `npm pack` tarball `cswarm-mod-0.1.17.tgz` has 58 files (1,437,361 bytes packed). The specs leave 0 `/tmp/cswarm-*` entries (33 before the fix). Every fix was mutation-checked: 21 of 21 deliberate reverts make a test fail, and reverting the temp cleanup leaves 33 entries in `/tmp`.
+
+Live release gate (unmocked, 180x48 tmux, `claude --plugin-dir` on a second account, Sonnet operator, no intervention after the request): a Laravel-shaped PHP repo on branch `development` with a 5,477-line, 99,881-token `SiteHealthService.php` (98 methods), a 53,329-token `SiteHealthServiceTest.php`, a 49,190-token `ProbeSiteHealthJobTest.php`, Composer PSR-4 autoload and an offline test runner. The mission (both tickets' behaviour, with code forbidden to move out of the service) reached DONE in run 3. It used 161.2k tokens: `orch-w1` 5/6 turns, 0 plan-check refusals and 0 `NEEDS_USER`. Turn-1 admission was 14,176, 10,181 and 9,046 tokens, and worker peaks were 9.7k, 7.6k and 6.3k. PHP mutants were 2/2 killed, red-on-base was 2/2, and the Opus review passed on cycle 2 after one sliced fix task. The diff was +34/-4 over 4 files with no new file, 410 tests pass on `swarm/<id>`, and `development` was untouched. Runs 1 and 2 found the five fixes listed under "Live verification fixes".
+
+### Added
+
+- **Symbol & Slice Map ($0).** Any scope file over 20,000 tokens or 60 KB gets a map in `.swarm/context/<id>-file-index.md` (8 KB at most, built in under 40 ms) and in the plan scaffold. The map shows the header range, each symbol's span with a token estimate, an `eof_append` window and, above 30,000 tokens, `[MONOLITH_SLICE_REQUIRED: pass edit_slices to measure-task]`. Symbols named in the mission are listed first. It covers PHP, JS/TS, Python, Go and Rust.
+- **`edit_slices` admission.** TaskPacket and `measure-task` (with `--batch`) take an optional `{"<path>":[{start_line,end_line,label}]}`. Keys must be the task's edit targets, and each slice must satisfy `1 <= start <= end <= lines + 1`. Each slice is padded by ±40 lines and merged, and only those bytes are charged, plus a 2,000-token growth margin per sliced file. Without slices, a monolith that must split says `[MONOLITH_SLICE_REQUIRED]`.
+- **HMAC-bound slices.** The signed receipt carries `edit_slices_sha256`. Both `plan_waves` and the spawn gate recompute it and refuse a widened, narrowed, added or removed slice with `RECEIPT_EDIT_SLICES_TAMPERED`. Waves still separate by file. A later wave re-anchors a task's slices by symbol label, or by line delta when the label is ambiguous.
+- **`PREFLIGHT_UNSLICEABLE_MONOLITH`.** At $0, before staging, this refuses a file over 46,848 tokens that cannot be sliced: a binary, a minified bundle (average line over 2,000 bytes), or one undivided block over 42,000 tokens.
+- **Slice-only worker turn 1.** The worker gets the padded windows and an `<EDIT_SLICES>` block, byte for byte what `measure-task` charged. `tier-prompts.ts` is unchanged.
+- **`MONOLITH_SLICE_GUARD` and `MONOLITH_WRITE_FORBIDDEN`.** On a monolith, a whole-file `read_slice` or a read over 300 lines is refused with the admitted windows, and so is a whole-file `write_target`. `grep_repo` and offset reads still work.
+- **`LINT_EDIT_OUTSIDE_SLICE`.** Each hunk's base span must fall inside a slice padded by ±60 lines, inside lines 1–120 (imports), or in the EOF window. Because spans are in base coordinates, an 80-line insertion in slice 1 never breaks slice 2. A sliced surgical edit of at most 150 net added lines is exempt from `LINT_GOD_FILE_GROWTH`. A larger one is told to keep the edit surgical, never to move code into its own module.
+
+### Fixed
+
+- **Polyglot test paths.** One `isTestFile` is shared by plan-check, agent-lint, anti-slack, the mutation gate and the verify ledger. It covers `backend/tests/**/*Test.php`, root `*Test.php`, `tests/`, `specs/` and `__tests__/` at any depth, `_test.go`, `test_*.py` and `_spec.rb`.
+- **Symlinked plugin cache.** `isEntryPoint` compares realpaths, so the CLI started through a symlinked plugin directory runs and prints its output. Before, it exited 0 with no output.
+- **Doctor freshness.** `dist/.build-meta.json` records source digests of `supervisor/`, `shared/` and `hooks/`. `doctor` compares them, so copying files to new mtimes no longer reports a false "stale build", and an edited source is still caught.
+- **Partial-merge wake-up.** After `PARTIAL_WAVE_MERGE`, a BLOCKED wake-up says `Merged before the stop: N/M tasks verified & merged (ids)`, and the merged tasks' OC/PR ids are credited. Before, it read `0/N checks · 0/M verified`.
+- **`/tmp` hygiene.** The specs remove every temp repo they create (`spec/temp-cleanup-setup.ts`).
+
+### Live verification fixes (runs 1 and 2)
+
+- **Run 1 (`orch-w1` 6/6 turns, `PLAN_CHECK_MISSING_SEAM`, 196.7k tokens).** All 5 measurements were admitted through slices (10.2k–15.7k tokens). The turns were wasted in three ways:
+  - The scaffold labelled the service `wave 1 core`, which drew an unneeded `depends_on` from a task that only imports it. The label now reads `core (an importer waits only to use what changes)`.
+  - The refusal offered only the 2-turn `seam_contract` fix. It now also names the 1-turn fix: drop the `depends_on` edge. Receipts do not bind it, so no re-measure is needed.
+  - A `read_only_ref` range on a sliced target was called "injected whole", which drew a needless re-measure. It now says the range is dropped and that no re-measure is needed.
+- **Run 2 (both tasks merged, then `FIX_OVERSIZED`, 248.6k tokens).**
+  - The reviewer's fix task for a 49k-token test file was measured whole. A review fix of a monolith now gets `edit_slices`: the owner's slices re-anchored, the lines the wave changed, and ±20 lines around each finding.
+  - Micro-mutation was waived as `non_test_verify_cmd` for `php backend/bin/run-tests`. Project test scripts (`php|python|node|ruby|bash … run-tests`, `./run-tests.sh`, `composer test`) now count as test runners.
+
 ## [0.1.16] - 2026-12-11
 
 Native Claude Code UX by default, plus real-repo GitHub and DevOps work from Main Chat: three `/swarm-mode` modes with `auto` as the default, a flat `propose_mission` plan with a Plan Preview in the Swarm panel, plain-language command replies, a $0 read-only `gh_read`, a hidden `github-devops` skill, a $0 workflow auditor and a scout hardened for large repos. Also TUI and doctor fixes from two live audits, and a rewritten README with SVGs rendered by the real pane renderer. Last, 100x verification: block and seam property models, a git-tracked `verify/ledger.tsv` with `/swarm-verify`, and strict assurance tiers in every wake-up. And the Michelin Kitchen orchestrator: a $0 plan scaffold, spec cards with a plan check, an in-loop agent lint, a post-wave seam check, first-pass-yield telemetry and a lint ratchet. `docs/assets/` is not in the npm package.

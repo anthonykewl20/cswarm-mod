@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.1.16" src="https://img.shields.io/badge/version-0.1.16-d97757">
+  <img alt="version 0.1.17" src="https://img.shields.io/badge/version-0.1.17-d97757">
   <img alt="Claude Code >= 2.1.340" src="https://img.shields.io/badge/Claude%20Code-%E2%89%A52.1.340-d97757">
   <img alt="Node >= 24" src="https://img.shields.io/badge/node-%E2%89%A524-3c873a">
   <img alt="strict validate 0/0/0" src="https://img.shields.io/badge/strict%20validate-0%2F0%2F0-2ea043">
@@ -48,10 +48,10 @@ cd /your/repo && claude --plugin-dir /path/to/cswarm-mod
 
 Then type `/swarm-doctor` in Claude Code. It checks the install and the repo offline and costs 0 tokens.
 
-**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.16.tgz` (1,399,604 bytes, packed) from the `v0.1.16` GitHub Release; it already contains `dist/`.
+**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.17.tgz` (1,437,361 bytes, packed) from the `v0.1.17` GitHub Release; it already contains `dist/`.
 
 ```bash
-mkdir cswarm-mod && tar -xzf cswarm-mod-0.1.16.tgz -C cswarm-mod --strip-components=1
+mkdir cswarm-mod && tar -xzf cswarm-mod-0.1.17.tgz -C cswarm-mod --strip-components=1
 cd cswarm-mod && npm install --omit=dev
 cd /your/repo && claude --plugin-dir /path/to/cswarm-mod
 ```
@@ -162,9 +162,9 @@ The design choices map to published findings. Each study's figures come from its
 
 **Verification you can rerun locally at $0** (0 model tokens, no network):
 
-| Command | Latest result (v0.1.16 release gate) |
+| Command | Latest result (v0.1.17 release gate) |
 |---|---|
-| `npm run review:check` | 20/20 checks · 1,629 unit tests · 112 Mod tests · strict plugin and marketplace validation 0 errors / 0 warnings / 0 advice · E2E 1,324 assertions, digest `6899114fb2c9ea3f` x2 · `npm pack` 55 files |
+| `npm run review:check` | 20/20 checks · 1,677 unit tests · 117 Mod tests · strict plugin and marketplace validation 0 errors / 0 warnings / 0 advice · E2E 1,324 assertions, digest `6899114fb2c9ea3f` x2 · `npm pack` 58 files · 0 `/tmp/cswarm-*` left |
 | `node scripts/e2e-smoke.mjs --dry-run --repeat 5 --compact` | 5/5 equal digests `6899114fb2c9ea3f` · 3,310 assertions |
 | `npm run test:soak` | 6,470 assertions over 2 runs · digest `37400facbf583970` x2 |
 
@@ -176,6 +176,7 @@ The design choices map to published findings. Each study's figures come from its
 | Cache, 3 live missions (board ledgers) | Warm reuse 99.9%–100.0% · Net cache 50.6%–83.8% |
 | Cache, cross-repo Sonnet workers (harvest, 10 attempts) | Net 72.9% |
 | `todo-cli` mission (2 waves, 4 Sonnet tasks) | 121.2k tokens in total, of which 36 were fresh (uncached) input tokens |
+| `health-flap` PHP monolith mission (v0.1.17 live run, 5,477-line 99.9k-token service, two ~50k-token `*Test.php` files) | DONE · 161.2k tokens · orchestrator 5/6 turns, 0 refusals, 0 `NEEDS_USER` · turn-1 admission 9.0k–14.2k via `edit_slices` · worker peaks 6.3k–9.7k · PHP mutants 2/2 killed · Opus review PASS after 1 sliced fix task · +34/-4, no file moved out · `development` untouched |
 | `slug-title-utils` mission (v0.1.16 hermetic-bridge live run, 1 wave, 2 Sonnet tasks) | 75.4k tokens · orchestrator 4/6 turns · DONE with 2 merges on `swarm/slug-title-utils` · the `health-m26-grouped` request shape was refused with `PREFLIGHT_*` codes and nothing was staged |
 | `strings-slugify` mission (1 wave) | 32.2k tokens · about 18.5 s from `/approve` to DONE · OC 4/4, INV 2/2, PR 2/2 |
 | Turn-1 admission vs actual (`pessimistic_fallback`) | `.go` 1.1688 · `.mjs` p50 1.1812, p95 1.2563 (n=4, too few samples to change the policy). It over-admits by 17–26%, with 0 cap breaches |
@@ -229,6 +230,16 @@ A run, end to end:
 4. **Plan:** the orchestrator reads the hydrated tickets (`.swarm/context/<id>-context.md`) as `<MISSION_CONTEXT>`. If the mission is not workable, it stops on turn 1 with `report_plan_blocker`, and you are asked. Otherwise it measures all candidate tasks in one `measure_task` call (signed `ADMIT` receipt, or `MUST_SPLIT`), within at most 6 turns, and `plan-waves` packs the admitted tasks into waves of 3 or fewer with 100% `OC-*`/`PR-*` coverage.
 5. **Waves:** each wave refreshes its receipts at the staging head. Every worker spawns through the `SpawnGate` (HMAC receipt, policy hash, staging commit, manifest, pinned model and tools) into its own `.swarm/wt/<worker_id>`. A mechanical gate runs `verify_cmd` and commits only the edit targets, then proofs run in `.swarm/wt/_staging`. A fresh Opus reviewer checks the outcome matrix, and if it fails, silent fix cycles run (no Main Chat wake-up) before the wave merges into `swarm/<mission_id>`.
 6. **Finish:** an optional `merge_cmd` runs on your branch. Exactly one `DONE`, `BLOCKED` or `NEEDS_USER` event wakes Main Chat.
+
+</details>
+
+<details>
+<summary><b>Feature reference: monolith slices (v0.1.17)</b></summary>
+
+- **Symbol & Slice Map ($0).** Files over 20,000 tokens or 60 KB get a map in the file index and the plan scaffold: header range, symbol spans with token estimates, an `eof_append` window, and `[MONOLITH_SLICE_REQUIRED]` above 30,000 tokens. Symbols the mission names come first.
+- **`edit_slices`.** A task names the line windows it edits. `measure-task` charges only those windows (±40 lines) plus a 2,000-token growth margin per file. The signed receipt binds them, and `plan_waves` and the spawn gate refuse any change (`RECEIPT_EDIT_SLICES_TAMPERED`). Later waves and review fixes re-anchor them.
+- **Enforcement.** Worker turn 1 holds only the windows. On a monolith, a whole-file read, a read over 300 lines or a whole-file write is refused (`MONOLITH_SLICE_GUARD`, `MONOLITH_WRITE_FORBIDDEN`). A hunk outside the windows (±60 lines, plus the 120 import lines and the EOF window) fails `LINT_EDIT_OUTSIDE_SLICE`.
+- **`PREFLIGHT_UNSLICEABLE_MONOLITH`.** A binary, minified or undivided file over 46,848 tokens is refused before anything is staged.
 
 </details>
 
