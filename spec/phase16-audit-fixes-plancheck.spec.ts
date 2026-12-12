@@ -56,7 +56,13 @@ async function admitEdited(root: string, file: { packets: TaskPacket[] }, taskId
   expect((await attempt())?.code).toBe('RECEIPT_SPEC_CARD_TAMPERED')
   const packet = file.packets.find(candidate => candidate.task_id === taskId) as TaskPacket
   const { receipt_hash: _old, worker_id: _worker, worktree: _worktree, ...manifest } = packet
-  const receipt = (await measureTask({ manifest: manifest as never, repo: root, offlineFallback: true })) as BudgetReceipt
+  // v0.1.17 live gate: a downgraded door is refused by measure_task itself, before any plan or spawn.
+  let receipt: BudgetReceipt
+  try {
+    receipt = (await measureTask({ manifest: manifest as never, repo: root, offlineFallback: true })) as BudgetReceipt
+  } catch (error) {
+    return error as CswarmError
+  }
   packet.receipt_hash = receipt.receipt_hash
   await updateBoard(root, draft => void writeBoundPackets(root, file as never, draft))
   return attempt()
@@ -76,11 +82,26 @@ function repoOf(files: Record<string, string>): TempRepo {
 }
 
 /** Re-measures every task offline at HEAD (fresh receipts), writes tasks.json + the draft board and plans. */
-async function planReplay(repo: TempRepo, tasks: readonly Record<string, unknown>[], board: Replay['board']): Promise<PlanIssue[] | 'PLANNED'> {
+/**
+ * v0.1.17 live gate: measure_task now refuses a two_way card over a door file. To keep plan_waves'
+ * own door check covered (a door that appears after measurement), `blindDoors` measures while each
+ * edit target holds neutral text, then restores the door content before plan_waves runs.
+ */
+async function measureDoorBlind(repo: TempRepo, manifest: Record<string, unknown>): Promise<BudgetReceipt> {
+  const saved = (manifest.edit_targets as string[]).map(path => [path, readFileSync(join(repo.root, path), 'utf8')] as const)
+  for (const [path] of saved) writeFileSync(join(repo.root, path), 'export const neutral = 1\n')
+  try {
+    return (await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as BudgetReceipt
+  } finally {
+    for (const [path, text] of saved) writeFileSync(join(repo.root, path), text)
+  }
+}
+
+async function planReplay(repo: TempRepo, tasks: readonly Record<string, unknown>[], board: Replay['board'], options: { blindDoors?: boolean } = {}): Promise<PlanIssue[] | 'PLANNED'> {
   const admitted: Record<string, unknown>[] = []
   for (const task of tasks) {
     const { receipt_hash: _old, ...manifest } = task
-    const receipt = (await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as BudgetReceipt
+    const receipt = options.blindDoors === true ? await measureDoorBlind(repo, manifest) : ((await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as BudgetReceipt)
     expect(receipt.verdict, `${String(task.task_id)}: ${JSON.stringify(receipt).slice(0, 400)}`).toBe('ADMIT')
     admitted.push({ ...task, receipt_hash: receipt.receipt_hash })
   }
@@ -453,10 +474,12 @@ describe('P0-1d · error details never print [object Object]', () => {
     const repo = harnessRepo()
     const twoWay = { ...HARNESS_CARD, door_type: 'two_way' }
     const t1 = harnessTask('T1', ['.github/workflows/release.yml'], { spec_card: { ...twoWay, boundary_matrix: [], why: 'Harden the release workflow.' } })
-    const t2 = harnessTask('T2', ['packages/ledger/escrow.js'], { spec_card: { ...twoWay, error_partition: ['RangeError: 422'] } })
+    // v0.1.17 live gate: escrow.js is a money door by path, so a two_way card on it is refused at measure_task
+    // and can never reach plan_waves; T2 keeps its incomplete error_partition under a correct one_way card.
+    const t2 = harnessTask('T2', ['packages/ledger/escrow.js'], { spec_card: { ...HARNESS_CARD, error_partition: ['RangeError: 422'] } })
     const admitted: Record<string, unknown>[] = []
     for (const task of [t1, t2]) {
-      const receipt = (await measureTask({ manifest: task, repo: repo.root, offlineFallback: true })) as BudgetReceipt
+      const receipt = await measureDoorBlind(repo, task)
       admitted.push({ ...task, receipt_hash: receipt.receipt_hash })
     }
     const tasksPath = join(repo.root, '.swarm', 'tasks.json')
@@ -471,7 +494,7 @@ describe('P0-1d · error details never print [object Object]', () => {
     }
     expect(refused).toBeInstanceOf(CswarmError)
     const issues = refused?.details as PlanIssue[]
-    expect(codesOf(issues).sort()).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR', 'PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR', 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION'])
+    expect(codesOf(issues).sort()).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR', 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION'])
     const message = refused?.message ?? ''
     expect(message).not.toContain('[object Object]')
     for (const issue of issues) expect(message).toContain(`${issue.code}: ${issue.message.replace(/^T\d+: /, '')}`)
@@ -724,10 +747,12 @@ describe('F11 · a multi-issue refusal: a code summary headline, each message on
     const repo = harnessRepo()
     const twoWay = { ...HARNESS_CARD, door_type: 'two_way' }
     const t1 = harnessTask('T1', ['.github/workflows/release.yml'], { spec_card: { ...twoWay, boundary_matrix: [], why: 'Harden the release workflow.' } })
-    const t2 = harnessTask('T2', ['packages/ledger/escrow.js'], { spec_card: { ...twoWay, error_partition: ['RangeError: 422'] } })
-    const result = await planReplay(repo, [t1, t2], harnessBoard())
+    // v0.1.17 live gate: escrow.js is a money door by path, so a two_way card on it is refused at measure_task
+    // and can never reach plan_waves; T2 keeps its incomplete error_partition under a correct one_way card.
+    const t2 = harnessTask('T2', ['packages/ledger/escrow.js'], { spec_card: { ...HARNESS_CARD, error_partition: ['RangeError: 422'] } })
+    const result = await planReplay(repo, [t1, t2], harnessBoard(), { blindDoors: true })
     const issues = issuesOf(result)
-    expect(issues.length).toBe(3)
+    expect(issues.length).toBe(2)
     let refused: CswarmError | undefined
     try {
       await planWaves({ tasksPath: join(repo.root, '.swarm', 'tasks.json'), boardPath: join(repo.root, '.swarm', 'board.json'), outPath: join(repo.root, '.swarm', 'p.md'), repo: repo.root, now: NOW })
@@ -735,7 +760,7 @@ describe('F11 · a multi-issue refusal: a code summary headline, each message on
       refused = error as CswarmError
     }
     const message = refused?.message ?? ''
-    expect(message.split('\n')[0]).toBe('3 plan-check issues: PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION:')
+    expect(message.split('\n')[0]).toBe('2 plan-check issues: PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION:')
     for (const issue of issues) expect(message.split(issue.message.replace(/^T\d+: /, '')).length - 1, issue.message).toBe(1)
     const reason = `${refused?.code}: ${message.replace(/\s+/g, ' ').trim()}`.slice(0, 300)
     for (const code of new Set(codesOf(issues))) expect(reason).toContain(code)
@@ -1158,8 +1183,9 @@ describe('F23 · SpawnGate refuses a two_way task that edits a money file', () =
     const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
     ;((file.packets.find(packet => packet.task_id === 'T1') as TaskPacket).spec_card as { door_type: string }).door_type = 'two_way'
     const refused = await admitEdited(repo.root, file, 'T1', 1)
-    expect(refused?.code, refused?.message).toBe('PLAN_CHECK_FAILED')
-    expect(refused?.message).toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
+    // v0.1.17 live gate: the re-measure of the relabelled packet refuses it, before SpawnGate runs.
+    expect(refused?.code, refused?.message).toBe('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
+    expect(refused?.message).toContain('packages/ledger/escrow.js (money) but its spec_card says two_way; mark it one_way')
   })
 })
 

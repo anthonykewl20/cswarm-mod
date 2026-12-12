@@ -54,8 +54,9 @@ import {
 import { GITHUB_DEVOPS_SPEC, devopsBlockForTask } from './devops-skill'
 import { VERIFY_MODELS_SPEC, verifyModelBlockForTask } from './verify-model-skill'
 import { renderSpecCardBlock } from './spec-card'
-import { SLICE_WINDOW_FILE_MIN_TOKENS, SLICE_WINDOW_TOO_WIDE, sliceWindowTooWideMessage, tooWideSliceWindows } from './plan-check'
-import type { SliceWindowFact } from './plan-check'
+import { PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, SLICE_WINDOW_FILE_MIN_TOKENS, SLICE_WINDOW_TOO_WIDE, planCheckTask, sliceWindowTooWideMessage, tooWideSliceWindows } from './plan-check'
+import type { PlanCheckTask, SliceWindowFact } from './plan-check'
+import { repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { buildSymbolMap } from '../shared/symbol-index'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, fileFooter, fileHeader, reservePlaceholder, taskFraming, workerHeaderMaxTokens } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
@@ -316,6 +317,13 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
 
   const root = resolveRepoRoot(options.repo)
   const gitHead = resolveCommit(root, options.commit ?? 'HEAD')
+  // v0.1.17 live gate (run 3): the door rule plan_waves enforces is deterministic from the repo, so it
+  // is refused here, while the planner still measures, never first on its last plan_waves turn.
+  if (specCard?.door_type === 'two_way') {
+    const task = { task_id: typeof (raw as Record<string, unknown>).task_id === 'string' ? ((raw as Record<string, unknown>).task_id as string) : 'candidate', edit_targets: manifest.edit_targets, contract: manifest.contract, spec_card: specCard }
+    const door = planCheckTask(task as PlanCheckTask, { oneWaySignals: repoOneWaySignals(root), refactorDoorSignals: repoRefactorDoorSignals(root) }).find(issue => issue.code === PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR)
+    if (door !== undefined) throw new CswarmError(PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, `${door.message}, then measure again`)
+  }
   const reader: RepoReader = options.commit === undefined ? new WorkingTreeReader(root) : new GitObjectReader(root, gitHead)
 
   const warnings: string[] = []

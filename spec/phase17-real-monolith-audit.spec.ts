@@ -404,3 +404,37 @@ describe('5. live gate run 2 (PLAN_NOT_WRITTEN): quoted ticket evidence in the c
     for (const required of ['unknown', 'application_unconfirmed', 'PAYOUT_LOCKED', 'X-Health-Round']) expect(literals).toContain(required)
   })
 })
+
+describe('6. live gate run 3 (PLAN_NOT_WRITTEN): a downgraded one_way door is refused at measure_task, not on the last plan_waves turn', () => {
+  // Live #4150/#4151 run 3: T3 edits TrackableJob.php (authorizeExecution: auth) under a two_way card;
+  // plan_waves refused it on turn 5 of 6, the re-measure took turn 6, plan_waves never ran again.
+  const JOB = '<?php\nabstract class TrackableJob\n{\n    protected function authorizeExecution(): ?JobExecutionDenial\n    {\n        return $this->policy->authorize($this->site);\n    }\n}\n'
+  const task = (door: 'one_way' | 'two_way') => ({
+    task_id: 'T3',
+    title: 'Discard jobs whose site is gone',
+    tier: 'sonnet',
+    read_only_refs: [],
+    edit_targets: ['app/Jobs/TrackableJob.php'],
+    contract: 'TrackableJob sets public bool $deleteWhenMissingModels = true',
+    verify_cmd: 'php vendor/bin/phpunit',
+    depends_on: [],
+    satisfies_outcomes: ['OC-1'],
+    produces_proofs: ['PR-1'],
+    spec_card: { why: 'Deleted sites end quietly.', playbook: 'bugfix', door_type: door, verbatim_literals: [], boundary_matrix: [], error_partition: ['otherwise: unchanged'] },
+  })
+
+  it('measure_task refuses the two_way card with the plan-check fix, and admits it once marked one_way', async () => {
+    const repo = repoWith({ 'app/Jobs/TrackableJob.php': JOB })
+    let code = 'ADMITTED'
+    let message = ''
+    try {
+      await measureTask({ manifest: task('two_way'), repo: repo.root, offlineFallback: true })
+    } catch (error) {
+      code = error instanceof CswarmError ? error.code : 'ERROR'
+      message = (error as Error).message
+    }
+    expect(code).toBe('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
+    expect(message).toContain('app/Jobs/TrackableJob.php (auth) but its spec_card says two_way; mark it one_way')
+    expect((await measureTask({ manifest: task('one_way'), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
+  })
+})
