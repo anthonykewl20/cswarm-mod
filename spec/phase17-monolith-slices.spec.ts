@@ -145,6 +145,14 @@ describe('1. edit_slices admission: an 80k-token PHP class is admitted by its sl
   it('plan_waves refuses widened or removed slices after measurement (RECEIPT_EDIT_SLICES_TAMPERED) and accepts the measured ones', async () => {
     const wide: EditSlices = { ...SLICES, [SERVICE]: [{ start_line: 1, end_line: lines(service) }] }
     expect(await codes(planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate(wide))))).toContain('RECEIPT_EDIT_SLICES_TAMPERED')
+    // plan_waves' own receipt check names the task and the fix (packet-store's later check is a second lock).
+    let issues: PlanIssue[] = []
+    try {
+      await planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate(wide)))
+    } catch (error) {
+      issues = ((error as CswarmError).details as PlanIssue[] | undefined) ?? []
+    }
+    expect(issues).toContainEqual(expect.objectContaining({ code: 'RECEIPT_EDIT_SLICES_TAMPERED', task_id: 'T4150', message: expect.stringContaining('after measurement); re-measure') }))
     expect(await codes(planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate())))).toContain('RECEIPT_EDIT_SLICES_TAMPERED')
     const plan = await planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate(SLICES)))
     expect(plan.total_waves).toBe(1)
