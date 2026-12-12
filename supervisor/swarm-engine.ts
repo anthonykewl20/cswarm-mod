@@ -4109,10 +4109,12 @@ export class SwarmEngine {
     const board = readBoard(this.repoRoot)
     const packets = this.verifiedPackets().packets
     const owners = new Map<string, TaskPacket>()
+    const editSets: string[][] = []
     for (const item of board.waves.slice(0, wave)) {
       for (const id of item.task_ids) {
         const packet = packets.find(entry => entry.task_id === id)
         if (packet?.tier !== 'sonnet') continue
+        editSets.push(packet.edit_targets)
         for (const target of packet.edit_targets) if (!owners.has(target)) owners.set(target, packet)
       }
     }
@@ -4132,7 +4134,9 @@ export class SwarmEngine {
       if (options.joint === true) quality.gateFailed = true
       else quality.reviewFailed = true
     }
-    const groups: string[][] = options.joint === true ? [files] : files.map(file => [file])
+    // FIX-LIVE-7: files one task edited together (a source and its test) are fixed by one task, so a
+    // new test is verified against its own source fix, never against the unfixed base.
+    const groups: string[][] = options.joint === true ? [files] : coupledFixGroups(files, editSets)
     for (let start = 0; start < groups.length; start += FIX_BATCH_SIZE) {
       this.throwIfAborted()
       const batch = groups.slice(start, start + FIX_BATCH_SIZE)
@@ -4154,7 +4158,7 @@ export class SwarmEngine {
           [
             options.joint === true
               ? `Make the merged wave ${wave} hold again: apply the post-merge gate's required fixes across ${file} (cycle ${cycle}) in one coherent change. Change nothing else.`
-              : `Apply the reviewer's required fixes to ${file} (wave ${wave}, review cycle ${cycle}). Change nothing else.`,
+              : `Apply the reviewer's required fixes to ${file} (wave ${wave}, review cycle ${cycle}). Change nothing else.${group.length > 1 ? ' One task edited these files together, so their fixes land in this one change: a test you add must pass with your own source fix.' : ''}`,
             `FINDINGS: ${findingIds.join(', ')}. Your final JSON must add "dispositions":[{"finding_id":"<id>","action":"FIXED|DISPUTED","ref":"<path>:<line> or <PR-id>","summary":"<=100 chars, one line"}], one per finding. DISPUTED only with a ref that shows the finding is wrong; the supervisor checks every ref.`,
             ...items.map(fix => `- [${fix.outcome_id}]${group.length > 1 ? ` ${fix.file}` : ''}${fix.line === undefined ? '' : ` line ${fix.line}`}: ${fix.issue} -> ${fix.required_fix}`),
           ].join('\n'),
@@ -4510,6 +4514,31 @@ function readReceiptPrediction(repoRoot: string, receiptHash: string): ReceiptPr
   } catch {
     return undefined
   }
+}
+
+/**
+ * FIX-LIVE-7: the fix-task groups of a failed review. Two fixed files share a group when one task
+ * (`editSets`, the edit targets of waves 1..N) edited both, transitively; a task's files that the
+ * review did not touch never join. Each group and the group order follow `files` (sorted), so
+ * fixes on unrelated files stay one parallel task per file, as before.
+ */
+export function coupledFixGroups(files: readonly string[], editSets: readonly (readonly string[])[]): string[][] {
+  const root = new Map<string, string>(files.map(file => [file, file]))
+  const find = (file: string): string => {
+    let at = file
+    while (root.get(at) !== at) at = root.get(at) as string
+    return at
+  }
+  for (const set of editSets) {
+    const touched = set.filter(file => root.has(file))
+    for (const file of touched.slice(1)) {
+      const [a, b] = [find(touched[0] as string), find(file)]
+      if (a !== b) root.set(files.indexOf(a) < files.indexOf(b) ? b : a, files.indexOf(a) < files.indexOf(b) ? a : b)
+    }
+  }
+  const groups = new Map<string, string[]>()
+  for (const file of files) groups.set(find(file), [...(groups.get(find(file)) ?? []), file])
+  return [...groups.values()]
 }
 
 /** The stop code of a worker's report_blocker that halts the wave. */

@@ -1,0 +1,18 @@
+{
+  "source": "LIVE-P2 Run 7 results/reviewer-w2.json fixes, paths remapped: packages/ledger/audit-monolith.js -> src/audit.js, test/escrow.test.js -> test/audit.test.js, OC-3 -> OC-1, redactDeep/normalizeAuditEntry -> redact",
+  "fixes": [
+    {
+      "file": "src/audit.js",
+      "issue": "redact recurses into every non-null object, so a Date, Map or class instance is turned into {}. Writing out[key] with key '__proto__' changes the prototype of the output object.",
+      "line": 3,
+      "outcome_id": "OC-1",
+      "required_fix": "In redact, only recurse into plain objects: add a check `const proto = Object.getPrototypeOf(value); if (proto !== Object.prototype && proto !== null) return value;` before building `out`. Replace the `out[key] = ...` assignment with `Object.defineProperty(out, key, { value: <computed>, enumerable: true, writable: true, configurable: true })` so '__proto__' becomes an own data property and never sets the prototype."
+    },
+    {
+      "file": "test/audit.test.js",
+      "issue": "No test covers non-plain objects or a '__proto__' key, so the regression goes undetected.",
+      "outcome_id": "OC-1",
+      "required_fix": "Add a node:test case that calls redact from src/audit.js. First, with { at: new Date(0) }, assert out.at instanceof Date. Second, with JSON.parse('{\"__proto__\":{\"token\":\"t\"}}'), assert Object.getPrototypeOf(out) === Object.prototype, Object.hasOwn(out, '__proto__') === true, and its own '__proto__' value's token is '[REDACTED]'."
+    }
+  ]
+}

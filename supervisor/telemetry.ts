@@ -235,6 +235,11 @@ export function failureCategoryOfCode(code: string): TelemetryFailureCategory {
   if (INVARIANT_GATE_CODES.test(code)) return 'INVARIANT_BREAK'
   if (VERIFY_GATE_CODES.test(code)) return 'VERIFY_FAIL'
   if (PROOF_GATE_CODES.test(code)) return 'PROOF_FAIL'
+  // FIX-LIVE-7: a worker's report_blocker is the worker speaking, never a transport fault. A spec
+  // that cannot be met as written misses its outcome (as FIX_OUT_OF_SCOPE does); a broken toolchain
+  // or a missing credential leaves the task unverifiable.
+  if (code === 'WORKER_BLOCKER_CONTRADICTORY_SPEC') return 'OUTCOME_MISS'
+  if (code === 'WORKER_BLOCKER_BROKEN_TOOLCHAIN' || code === 'WORKER_BLOCKER_MISSING_ENV_OR_CRED') return 'VERIFY_FAIL'
   return 'TRANSPORT_ERROR'
 }
 
