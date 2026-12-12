@@ -1687,7 +1687,11 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     if (over && max > 1) rows.push({ key: `${key}-more`, text: `${''.padEnd(PLAN_LABEL)}+${rest} more` })
     return rows
   }
-  const warning: PaneLine[] = plan.verificationDisabled ? [{ key: 'no-verify', text: fitLine('Verification is off for this plan: nothing will be verified.'), tone: 'warning' }] : []
+  const warning: PaneLine[] = [
+    ...(plan.verificationDisabled ? [{ key: 'no-verify', text: fitLine('Verification is off for this plan: nothing will be verified.'), tone: 'warning' as const }] : []),
+    // FIX-LIVE-3b: a waived gate is shown before /approve, like verification off.
+    ...(plan.breakingTestEdits === true ? [{ key: 'breaking-edits', text: fitLine(BREAKING_TEST_EDITS_LINE), tone: 'warning' as const }] : []),
+  ]
   // Everything shows when it fits; otherwise groups shrink in this order until the plan fits.
   const max = { goal: PLAN_GOAL_ROWS, file: 3, check: 5, verify: 4, guard: 3, env: 3 }
   // What Main Chat probed (env_verified, word-wrapped to 2 rows, never cut mid-word) and the
@@ -1701,16 +1705,17 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     ...group('verify', 'Verify', plan.verify, max.verify, false),
     ...group('env', 'Env', env, max.env, false).map(line => ({ ...line, dim: true })),
     ...group('guard', 'Guards', plan.guards, max.guard, false).map(line => ({ ...line, dim: true })),
-    ...warning,
   ]
   const shrink: Array<keyof typeof max> = ['guard', 'verify', 'guard', 'env', 'file', 'check', 'verify', 'check', 'file', 'guard', 'check', 'goal', 'goal', 'goal', 'goal']
+  // The warning rows are kept whatever the budget: the plan body is cut first.
+  const room = Math.max(1, budget) - warning.length
   let lines = build()
   for (const key of shrink) {
-    if (lines.length <= budget) break
+    if (lines.length <= room) break
     if (max[key] > (key === 'goal' ? 4 : 1)) max[key] -= 1
     lines = build()
   }
-  return lines.slice(0, Math.max(1, budget))
+  return [...lines.slice(0, Math.max(0, room)), ...warning].slice(0, Math.max(1, budget))
 }
 
 const TASK_MARKS: Readonly<Record<TaskProgressRecord['status'], { mark: string; word: string; tone?: PaneTone; dim?: true }>> = {
@@ -2135,13 +2140,14 @@ export function formatMissionBrief(mission: MissionPacket, facts: ProposalFacts,
 export const PROPOSAL_REPLY_MAX_COLUMNS = 64
 
 export function formatProposalStaged(
-  preview: Pick<SwarmPlanPreview, 'missionId' | 'files' | 'checks' | 'verify' | 'verificationDisabled'> & { notes?: readonly string[] },
+  preview: Pick<SwarmPlanPreview, 'missionId' | 'files' | 'checks' | 'verify' | 'verificationDisabled' | 'breakingTestEdits'> & { notes?: readonly string[] },
   fastTrack: { missionHash: string } | null = null,
 ): string {
   // Each line fits PROPOSAL_REPLY_MAX_COLUMNS (v0.1.17): the host previews a result cut at the
   // terminal width, mid-word (`… 1 verify cmd` / `).`), and the call's row already shows the counts.
   const lines = [`Staged plan "${preview.missionId}".`]
   if (preview.verificationDisabled) lines.push(VERIFICATION_DISABLED_BRIEF_LINE)
+  if (preview.breakingTestEdits === true) lines.push(BREAKING_TEST_EDITS_LINE)
   // The preflight's one-line notes (an untracked root .env), so Main Chat checks worktree test isolation.
   for (const note of preview.notes ?? []) lines.push(note.replace(/\s+/g, ' ').trim())
   lines.push(
@@ -2163,6 +2169,7 @@ export function planPreviewOf(mission: MissionPacket): SwarmPlanPreview {
     guards: anchor.must_not_break.map(item => item.invariant),
     verify: anchor.proof_contract.map(item => (item.cmd.trim() === '' ? `(manual) ${item.expected}` : item.cmd)),
     verificationDisabled: mission.verification_mode === 'disabled',
+    ...(mission.constraints.some(text => /\ballow_breaking_test_edits\b/.test(text)) ? { breakingTestEdits: true } : {}),
   }
 }
 
@@ -2328,6 +2335,8 @@ export function wakeMarker(nonce: string): string {
 }
 
 /** The Brief's warning line before /approve when the user turned verification off (v0.1.14). */
+/** FIX-LIVE-3b: one row in the Plan Preview and one line in the staged reply; short enough for a narrow pane. */
+export const BREAKING_TEST_EDITS_LINE = 'Breaking test edits allowed: base-test replay off'
 export const VERIFICATION_DISABLED_BRIEF_LINE = 'Verification: DISABLED ("no verification"); nothing is verified.'
 /** The wake-up proof line of a run whose verification was turned off in the brief (v0.1.14), verbatim. */
 export const NOTHING_VERIFIED_PROOFS_LINE = 'Proofs: NOTHING WAS VERIFIED (disabled via "no verification" in brief)'

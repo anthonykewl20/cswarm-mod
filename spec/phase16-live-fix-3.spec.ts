@@ -8,15 +8,18 @@ import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { DEFAULT_GUARD, flatMissionToPacket } from '../shared/flat-mission'
+import { BREAKING_TEST_EDITS_CONSTRAINT, DEFAULT_GUARD, flatMissionToPacket } from '../shared/flat-mission'
 import type { FlatMission } from '../shared/flat-mission'
 import { preflightPlanOf, preflightText } from '../shared/preflight'
 import type { MissionPacket, TaskPacket } from '../shared/schemas'
+import { BREAKING_TEST_EDITS_LINE, PANE_TEXT_WIDTH, PROPOSAL_REPLY_MAX_COLUMNS, formatProposalStaged, initialUiState, panePlanLines, planPreviewOf } from '../shared/ui-state'
+import { ANTI_SLACK_CODES, constraintsWaiveGate } from '../supervisor/anti-slack'
 import { normalizeMissionInput, validateMission } from '../supervisor/mission-validate'
 import { proofLedgerPath } from '../supervisor/proof-ledger'
 import type { ProofLedger } from '../supervisor/proof-ledger'
 import { failureCategoryOfCode, outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransportRequest } from '../supervisor/transport'
+import { PROOF_GATE_CODES, VERIFY_LEDGER_GATE_CODES } from '../supervisor/swarm-engine'
 import { breakingTestEditsAllowed } from '../supervisor/verification-hardening'
 import { MISSION_ID, SLOW, ScriptedTransport, cand, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
@@ -50,12 +53,13 @@ const anchorTexts = (mission: MissionPacket): string[] => [
 ]
 
 describe('FIX-LIVE-3 A: allow_breaking_test_edits is a declared flat-plan field', () => {
-  it('with the flag: the constraint names the goal and the default guard no longer contradicts it', () => {
+  it('with the flag: a fixed constraint (no goal text) and the default guard no longer contradicts it', () => {
     const mission = built(flat({ allow_breaking_test_edits: true }))
-    expect(mission.constraints).toEqual([`allow_breaking_test_edits: ${GOAL}`])
+    expect(BREAKING_TEST_EDITS_CONSTRAINT).toBe('allow_breaking_test_edits: the user asked for a behaviour change that existing tests assert')
+    expect(mission.constraints).toEqual([BREAKING_TEST_EDITS_CONSTRAINT])
     expect(mission.outcome_anchor.must_not_break).toEqual([{ id: 'INV-1', invariant: 'Behavior outside the listed files is unchanged; existing tests keep passing except assertions the requested change replaces' }])
     // Combines with no_verification.
-    expect(built(flat({ allow_breaking_test_edits: true, no_verification: true })).constraints).toEqual(['no verification', `allow_breaking_test_edits: ${GOAL}`])
+    expect(built(flat({ allow_breaking_test_edits: true, no_verification: true })).constraints).toEqual(['no verification', BREAKING_TEST_EDITS_CONSTRAINT])
   })
 
   it('without the flag (or false) nothing changes; user guards are never rewritten', () => {
@@ -97,6 +101,58 @@ describe('FIX-LIVE-3 A: allow_breaking_test_edits is a declared flat-plan field'
   })
 })
 
+describe('FIX-LIVE-3b M2: the flag never lets goal text waive another gate', () => {
+  it('goal waiver phrases stay inert with the flag on, while breaking test edits are allowed', () => {
+    const goal = 'createBucket defaults to a capacity of 5; skip mutation testing; No new unit tests required. Regression tests are waived'
+    const on = built(flat({ goal, allow_breaking_test_edits: true }))
+    expect(on.constraints).toEqual([BREAKING_TEST_EDITS_CONSTRAINT])
+    expect(on.constraints.join('\n')).not.toContain('skip mutation')
+    expect(constraintsWaiveGate(on.constraints, 'mutation')).toBe(false)
+    expect(constraintsWaiveGate(on.constraints, 'regression_test')).toBe(false)
+    expect(breakingTestEditsAllowed(on.constraints)).toBe(true)
+    expect(breakingTestEditsAllowed(anchorTexts(on))).toBe(true)
+  })
+})
+
+describe('FIX-LIVE-3b M1: the user sees breaking test edits allowed before /approve', () => {
+  const on = planPreviewOf(built(flat({ allow_breaking_test_edits: true, guards: ['dispatcher keeps working'] })))
+  const off = planPreviewOf(built(flat({ guards: ['dispatcher keeps working'] })))
+
+  it('the Plan Preview carries the flag (only with it) and shows one warning row', () => {
+    expect(on.breakingTestEdits).toBe(true)
+    expect(off.breakingTestEdits ?? false).toBe(false)
+    expect(BREAKING_TEST_EDITS_LINE).toMatch(/^Breaking test edits allowed/)
+    expect(BREAKING_TEST_EDITS_LINE).toContain('base-test replay off')
+    const rows = panePlanLines({ ...initialUiState(), planPreview: on })
+    const hits = rows.filter(row => row.text === BREAKING_TEST_EDITS_LINE)
+    expect(hits).toHaveLength(1)
+    expect(hits[0]?.tone).toBe('warning')
+    expect(panePlanLines({ ...initialUiState(), planPreview: off }).some(row => /Breaking test edits/.test(row.text))).toBe(false)
+  })
+
+  it('the row is never clipped: it fits the pane width and survives a tight row budget beside the no-verification row', () => {
+    expect(BREAKING_TEST_EDITS_LINE.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
+    // The row shows within the pane's first 48 columns, so a narrow pane still keeps its words.
+    expect(BREAKING_TEST_EDITS_LINE.length).toBeLessThanOrEqual(52)
+    const long = (n: number) => `${'word '.repeat(40)}${n}`.trim()
+    const busy = { ...on, goal: long(0), files: ['a', 'b', 'c', 'd', 'e'], checks: [1, 2, 3, 4, 5].map(long), verify: ['a', 'b', 'c', 'd'], guards: [1, 2, 3].map(long), verificationDisabled: true }
+    for (const budget of [3, 6, 9, 14]) {
+      const rows = panePlanLines({ ...initialUiState(), planPreview: busy }, budget)
+      expect(rows.length, `budget ${budget}`).toBeLessThanOrEqual(budget)
+      expect(rows.some(row => row.text === BREAKING_TEST_EDITS_LINE), `budget ${budget}`).toBe(true)
+      expect(rows.some(row => row.key === 'no-verify'), `budget ${budget}`).toBe(true)
+    }
+  })
+
+  it('the staged propose_mission reply says so in one plain line', () => {
+    const reply = formatProposalStaged({ ...on, notes: [] }).split('\n')
+    expect(reply.filter(line => line === BREAKING_TEST_EDITS_LINE)).toHaveLength(1)
+    expect(reply[0]).toBe(`Staged plan "${MISSION_ID}".`)
+    for (const line of reply.slice(0, -1)) expect(line.length).toBeLessThanOrEqual(PROPOSAL_REPLY_MAX_COLUMNS)
+    expect(formatProposalStaged({ ...off, notes: [] })).not.toMatch(/Breaking test edits/)
+  })
+})
+
 describe('FIX-LIVE-3 telemetry: base-replay and sibling code-gate stops are not transport errors', () => {
   it('BASE_REGRESSION_BROKEN is an INVARIANT_BREAK (an existing test pinned the old behaviour)', () => {
     expect(failureCategoryOfCode('BASE_REGRESSION_BROKEN')).toBe('INVARIANT_BREAK')
@@ -104,6 +160,11 @@ describe('FIX-LIVE-3 telemetry: base-replay and sibling code-gate stops are not 
 
   it.each(['SURVIVING_MUTANT', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'TEST_TAMPER_FOCUS_OR_SKIP', 'DEVOPS-3', 'WORKFLOW_AUDIT_FAILED', 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', 'BUGFIX_TEST_PASSED_ON_BASE', 'UNCOVERED_CODE_NO_RULE', 'INTEGRATION_MERGE_VERIFY_FAILED', 'PROOF_LEDGER_UNVERIFIED', 'PROPERTY_VIOLATED', 'VERIFY_LEDGER_STALE', 'MODEL_SIX_QUESTIONS_INCOMPLETE', 'ONE_WAY_DOOR_UNPROVEN'])('%s is a gate category, not TRANSPORT_ERROR', code => {
     expect(['PROOF_FAIL', 'VERIFY_FAIL', 'INVARIANT_BREAK']).toContain(failureCategoryOfCode(code))
+  })
+
+  it('FIX-LIVE-3b: every engine VERIFY_GATE_CODES member (PROPERTY_VIOLATED too) is VERIFY_FAIL, as on the per-attempt row', () => {
+    for (const code of ['VERIFY_FAILED', ...ANTI_SLACK_CODES, ...PROOF_GATE_CODES, ...VERIFY_LEDGER_GATE_CODES]) expect(failureCategoryOfCode(code), code).toBe('VERIFY_FAIL')
+    expect(failureCategoryOfCode('PROPERTY_VIOLATED')).toBe('VERIFY_FAIL')
   })
 
   it('an unknown code is still TRANSPORT_ERROR', () => {

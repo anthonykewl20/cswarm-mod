@@ -481,6 +481,8 @@ export type SwarmPlanPreview = {
   guards: string[]
   verify: string[]
   verificationDisabled: boolean
+  /** FIX-LIVE-3b: the plan allows breaking test edits (allow_breaking_test_edits), so the base-test replay is off. */
+  breakingTestEdits?: boolean
   /** v0.1.16 preflight: what Main Chat probed (env_verified) and the worktree .env note, if any. */
   env?: string[]
 }

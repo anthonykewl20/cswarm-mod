@@ -19,6 +19,11 @@ export const DEFAULT_GUARD = 'Behavior outside the listed files is unchanged; ex
  * The default guard when the user asked to change behaviour existing tests assert
  * (`allow_breaking_test_edits`): it must not contradict the assertions the change replaces.
  */
+/**
+ * FIX-LIVE-3b: the constraint `allow_breaking_test_edits: true` adds. A fixed sentence, never the goal:
+ * constraints can waive gates (constraintsWaiveGate), so free plan text must not reach them this way.
+ */
+export const BREAKING_TEST_EDITS_CONSTRAINT = 'allow_breaking_test_edits: the user asked for a behaviour change that existing tests assert'
 export const DEFAULT_GUARD_BREAKING = `${DEFAULT_GUARD} except assertions the requested change replaces`
 /** The one non-goal a flat plan carries: the scope is the file list. */
 export const DEFAULT_NON_GOAL = 'Changes outside the listed files'
@@ -103,7 +108,7 @@ export function flatMissionToPacket(input: unknown): { ok: true; mission: Missio
     non_goals: [DEFAULT_NON_GOAL],
     // The supervisor accepts verification off only when the brief says "no verification".
     // A declared breaking change is a constraint, so the gates, reviewers and workers all see it.
-    constraints: [...(input.no_verification === true ? ['no verification'] : []), ...(breaking ? [`allow_breaking_test_edits: ${goal}`] : [])],
+    constraints: [...(input.no_verification === true ? ['no verification'] : []), ...(breaking ? [BREAKING_TEST_EDITS_CONSTRAINT] : [])],
     acceptance: checks,
     open_questions: [],
     outcome_anchor: {
