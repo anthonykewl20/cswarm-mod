@@ -190,6 +190,9 @@ describe('FIX-LIVE-5b: packetlessRepairEnding recognises only the SDK max-turns 
     expect(packetlessRepairEnding(failed(MAX_TURNS_ERROR), { ok: true })).toBeUndefined()
     expect(packetlessRepairEnding({ ...failed(undefined), outcome: 'COMPLETED' }, NO_JSON)).toBeUndefined()
     expect(packetlessRepairEnding({ ...failed(undefined), outcome: 'SOFT_CAPPED' }, NO_JSON)).toBeUndefined()
+    // the outcome guard alone: the max-turns text on a non-FAILED ending is still not a turn limit
+    expect(packetlessRepairEnding({ ...failed(MAX_TURNS_ERROR), outcome: 'COMPLETED' }, NO_JSON)).toBeUndefined()
+    expect(packetlessRepairEnding({ ...failed(MAX_TURNS_ERROR), outcome: 'SOFT_CAPPED' }, NO_JSON)).toBeUndefined()
     expect(packetlessRepairEnding({ ...failed(MAX_TURNS_ERROR), blocker: { kind: 'toolchain', summary: 'x' } as never }, NO_JSON)).toBeUndefined()
   })
 })
