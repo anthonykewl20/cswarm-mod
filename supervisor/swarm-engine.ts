@@ -156,8 +156,9 @@ import {
   loadInjectedFiles,
   preInjectedSpecs,
   reviewRepairCause,
+  scopeFilesText,
 } from './prompts'
-import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt } from './prompts'
+import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt, ScopeExtension } from './prompts'
 import { SpawnGate } from './spawn-gate'
 import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
 import type { SeamDrift } from './seam-check'
@@ -2057,7 +2058,7 @@ export class SwarmEngine {
     await this.setTask(taskId, { status: 'FIXING', current_action: `gate repair: ${code}` }, `${taskId}: gate repair (${runId})`)
     await this.transact(draft => {
       draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId}: one ${GATE_REPAIR_MAX_TURNS}-turn pass in the same worktree after ${code}`, 600) })
-      if (scope !== undefined) draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_SCOPE_EXTENDED ${taskId}: ${scope.failure.check} (inherited from ${scope.failure.from}) failed; the repair may also edit ${scope.files.join(', ')} (no unmerged task owns them); every gate runs again`, 600) })
+      if (scope !== undefined) draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(scopeExtendedDecision({ task_id: taskId, files: scope.files, check: scope.failure.check, from: scope.failure.from }), 600) })
     })
     const extended = scope === undefined ? {} : { scope: { files: scope.files, check: scope.failure.check, from: scope.failure.from } }
     const prompt = buildGateRepairPrompt(buildSonnetCoderPrompt(input.input), { task_id: taskId, code, failure: first.reason, verify_cmd: packet.verify_cmd, checks, ...extended })
@@ -3918,6 +3919,7 @@ export class SwarmEngine {
     // v0.1.16: the pre-review $0 workflow audit of every .github/ or CODEOWNERS file the wave changed.
     const waveAudit = this.auditWaveDevops(waveBase, board.staging_branch)
     const seamWave = this.seamProofWaves(board).target(wave)
+    const extensions = scopeExtensionsOf(board, entry.task_ids)
     const prompt = buildOpusReviewerPrompt({
       ...(waveAudit === undefined || waveAudit.findings.length === 0 ? {} : { workflow_audit: formatAuditDigest(waveAudit) }),
       mission: this.missionContext(board),
@@ -3929,6 +3931,8 @@ export class SwarmEngine {
         required_ids: required,
         ...(scope.final ? {} : { active_wave_outcomes: scope.active, deferred_future_outcomes: scope.deferred }),
         ...(seamWave === undefined ? {} : { seam_deferred: { wave: seamWave.wave, files: seamWave.files } }),
+        // FIX-LIVE-6: what the engine itself let this wave's tasks edit beyond their edit_targets.
+        ...(extensions.length === 0 ? {} : { scope_extensions: extensions }),
       },
       proofs,
       staging_branch: board.staging_branch,
@@ -4136,6 +4140,16 @@ export class SwarmEngine {
         for (const target of packet.edit_targets) if (!owners.has(target)) owners.set(target, packet)
       }
     }
+    // FIX-LIVE-6: a file the engine granted a task (GATE_SCOPE_EXTENDED) is that task's to fix too.
+    const extensions = scopeExtensionsOf(board, board.waves.slice(0, wave).flatMap(item => item.task_ids))
+    for (const ext of extensions) {
+      const packet = packets.find(entry => entry.task_id === ext.task_id)
+      if (packet?.tier !== 'sonnet') continue
+      for (const file of ext.files) if (!owners.has(file)) owners.set(file, packet)
+      // FIX-LIVE-8: the granted files were edited together with the task's own, so their fixes share one task.
+      editSets.push([...packet.edit_targets, ...ext.files])
+    }
+    const waveExtensions = scopeExtensionsOf(board, board.waves[wave - 1]?.task_ids ?? [])
     const byFile = new Map<string, ReviewFix[]>()
     for (const fix of fixes) {
       const parsed = normalizeRepoPath(fix.file.trim().replace(/^\.\//, ''), { allowLineRange: false, allowGlobs: false })
@@ -4168,6 +4182,11 @@ export class SwarmEngine {
         const file = group.join(', ')
         const items = group.flatMap(item => byFile.get(item) ?? [])
         const verifyCmd = [...new Set(groupOwners.map(item => item.verify_cmd).filter(cmd => cmd !== ''))].join(' && ')
+        // FIX-LIVE-6: a fix of a task, or of a file, the engine extended this wave keeps that extended
+        // scope (its non-verify-output files join the edit targets, unless another fix of this cycle
+        // owns one) and is told why it was granted. Every gate runs on the fix as usual.
+        const granted = waveExtensions.filter(ext => ext.files.some(item => group.includes(item)) || groupOwners.some(item => item.task_id === ext.task_id))
+        const targets = [...group, ...new Set(granted.flatMap(ext => ext.files).filter(item => !group.includes(item) && !files.includes(item) && !isVerifyOutputPath(item)))]
         const taskId = `fix-w${wave}-c${cycle}-${start + offset + 1}`
         this.fixOwners.set(taskId, [...new Set(groupOwners.map(item => item.task_id))])
         const findingIds = [...new Set(items.map(fix => fix.outcome_id))].sort(compareIds)
@@ -4177,12 +4196,13 @@ export class SwarmEngine {
             options.joint === true
               ? `Make the merged wave ${wave} hold again: apply the post-merge gate's required fixes across ${file} (cycle ${cycle}) in one coherent change. Change nothing else.`
               : `Apply the reviewer's required fixes to ${file} (wave ${wave}, review cycle ${cycle}). Change nothing else.${group.length > 1 ? ' One task edited these files together, so their fixes land in this one change: a test you add must pass with your own source fix.' : ''}`,
+            ...granted.map(ext => `ENGINE-GRANTED SCOPE: ${ext.task_id} was granted ${scopeFilesText(ext.files)} when its inherited check ${ext.check} (deferred by ${ext.from}) failed; their current content is what makes that check pass, and every gate runs again on your change. A finding that asks to revert them is wrong if the revert fails that check: mark it DISPUTED citing the file. If you change them, simplify a redundant guard (behaviour-preserving) and/or strengthen the model; never lower a tier, weaken the model or edit tests to pass.`),
             `FINDINGS: ${findingIds.join(', ')}. Your final JSON must add "dispositions":[{"finding_id":"<id>","action":"FIXED|DISPUTED","ref":"<path>:<line> or <PR-id>","summary":"<=100 chars, one line"}], one per finding. DISPUTED only with a ref that shows the finding is wrong; the supervisor checks every ref.`,
             ...items.map(fix => `- [${fix.outcome_id}]${group.length > 1 ? ` ${fix.file}` : ''}${fix.line === undefined ? '' : ` line ${fix.line}`}: ${fix.issue} -> ${fix.required_fix}`),
           ].join('\n'),
           CONTRACT_MAX_CHARS,
         )
-        const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: group, contract, verify_cmd: verifyCmd }
+        const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: targets, contract, verify_cmd: verifyCmd }
         const measured = await this.measure(manifest, head)
         await recordZeroTokenStep(this.repoRoot, { now: this.now() })
         if (measured.verdict !== 'ADMIT' || !('receipt_hash' in measured)) {
@@ -4198,7 +4218,7 @@ export class SwarmEngine {
           tier: 'sonnet',
           worktree: `.swarm/wt/${workerId}`,
           read_only_refs: [],
-          edit_targets: [...group],
+          edit_targets: targets,
           depends_on: [],
           satisfies_outcomes: ocs,
           produces_proofs: [],
@@ -4472,6 +4492,24 @@ type GateFacts = { red: boolean; killed: number; tested: number; sites: number; 
 /** v0.1.16 Michelin: one task's FPY inputs, gathered as the run goes. */
 /** FIX-LIVE-4b: an inherited seam check (`model:<id>` / `one-way:<file>`) that failed at its consumer: the task that deferred it and its verify rows. */
 type InheritedFailure = { check: string; from: string; rows: readonly VerifyRow[] }
+
+/** FIX-LIVE-6: the GATE_SCOPE_EXTENDED board decision; scopeExtensionsOf reads it back. */
+export function scopeExtendedDecision(ext: ScopeExtension): string {
+  return `GATE_SCOPE_EXTENDED ${ext.task_id}: ${ext.check} (inherited from ${ext.from}) failed; the repair may also edit ${ext.files.join(', ')} (no unmerged task owns them); every gate runs again`
+}
+const SCOPE_EXTENDED_RE = /^GATE_SCOPE_EXTENDED (\S+): (\S+) \(inherited from (\S+)\) failed; the repair may also edit (.+) \(no unmerged task owns them\); every gate runs again$/
+
+/** FIX-LIVE-6: the scope extensions the engine granted `taskIds`, from the board's GATE_SCOPE_EXTENDED decisions (the latest per task). */
+export function scopeExtensionsOf(board: Pick<BoardState, 'decisions'>, taskIds: readonly string[]): ScopeExtension[] {
+  const ids = new Set(taskIds)
+  const found = new Map<string, ScopeExtension>()
+  for (const item of board.decisions) {
+    const match = SCOPE_EXTENDED_RE.exec(item.decision)
+    if (match === null || !ids.has(match[1] as string)) continue
+    found.set(match[1] as string, { task_id: match[1] as string, check: match[2] as string, from: match[3] as string, files: (match[4] as string).split(', ') })
+  }
+  return [...found.values()].sort((a, b) => compareIds(a.task_id, b.task_id))
+}
 
 type QualityFacts = { gatefix: boolean; gateFailed: boolean; reviewFailed: boolean; fixCycles: number; lintCaughtInLoop: boolean; missingSpecEscalation: boolean; reworkTokens: number; totalTokens: number; fixOutsideTargets?: boolean }
 

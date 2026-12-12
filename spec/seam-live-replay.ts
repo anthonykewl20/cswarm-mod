@@ -11,7 +11,7 @@ import { proofLedgerPath } from '../supervisor/proof-ledger'
 import type { ProofLedger } from '../supervisor/proof-ledger'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { ScriptedTransport, planVia, runMission, writeText } from './engine-fixtures'
-import type { Partial_, Run } from './engine-fixtures'
+import type { Handler, Partial_, Run } from './engine-fixtures'
 import { PLUGIN_ROOT, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -139,13 +139,15 @@ export const repairModelOnly: Repair = req => {
 }
 export const noChange = (req: AgentTransportRequest): Partial_ => packetDone(req, [])
 
-export type Plan = { packets?: Record<string, unknown>[]; t1?: (req: AgentTransportRequest) => Partial_; t2?: (req: AgentTransportRequest) => Partial_; t3?: (req: AgentTransportRequest) => Partial_; repair?: Repair; repairT3?: Repair }
+export type Plan = { packets?: Record<string, unknown>[]; t1?: (req: AgentTransportRequest) => Partial_; t2?: (req: AgentTransportRequest) => Partial_; t3?: (req: AgentTransportRequest) => Partial_; repair?: Repair; repairT3?: Repair; reviewer?: Handler; fix?: (req: AgentTransportRequest) => Partial_ }
 export async function replay(plan: Plan = {}): Promise<{ repo: TempRepo; run: Run; transport: ScriptedTransport }> {
   const repo = liveRepo()
   const packets = plan.packets ?? LIVE.packets
   const transport = new ScriptedTransport({
     orchestrator: req => planVia(req, (req.agentRunId.endsWith('-replan') ? packets.filter(c => c.task_id === 'T2') : packets) as never),
+    ...(plan.reviewer === undefined ? {} : { reviewer: plan.reviewer }),
     worker: req => {
+      if (req.agentRunId.includes('fix-')) return (plan.fix ?? noChange)(req)
       const gatefix = req.agentRunId.endsWith('-gatefix')
       if (req.agentRunId.includes('T1')) return gatefix ? noChange(req) : (plan.t1 ?? applyT1)(req)
       if (req.agentRunId.includes('T3')) return gatefix ? (plan.repairT3 ?? noChange)(req) : (plan.t3 ?? (r => packetDone(r, [])))(req)

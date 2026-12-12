@@ -508,7 +508,45 @@ export type ReviewWaveScope = {
   deferred_future_outcomes?: readonly string[]
   /** FIX-LIVE-4: a declared seam's consumer comes at `wave`: checks over `files` wait for it. */
   seam_deferred?: { wave: number; files: readonly string[] }
+  /** FIX-LIVE-6: the scope extensions the engine granted this wave's tasks (GATE_SCOPE_EXTENDED); absent: none. */
+  scope_extensions?: readonly ScopeExtension[]
 }
+
+/** FIX-LIVE-6: an engine-granted scope extension: `task_id`'s gate repair may also edit `files`, because its inherited `check` (deferred by `from`) failed. */
+export type ScopeExtension = { task_id: string; files: readonly string[]; check: string; from: string }
+
+/** FIX-LIVE-6: the reviewer is told at most this many extensions, of at most this many files each, each line at most SCOPE_LINE_MAX chars. */
+const SCOPE_EXTENSIONS_MAX = 4
+const SCOPE_FILES_MAX = 8
+const SCOPE_LINE_MAX = 400
+
+const cutLine = (text: string): string => {
+  const line = text.replace(/[\x00-\x1f\x7f]/g, ' ')
+  return line.length <= SCOPE_LINE_MAX ? line : `${line.slice(0, SCOPE_LINE_MAX - 1)}…`
+}
+
+/** `a, b, c and 4 more`: at most SCOPE_FILES_MAX files named. */
+export function scopeFilesText(files: readonly string[]): string {
+  const shown = files.slice(0, SCOPE_FILES_MAX).join(', ')
+  return files.length > SCOPE_FILES_MAX ? `${shown} and ${files.length - SCOPE_FILES_MAX} more` : shown
+}
+
+/** FIX-LIVE-6: the reviewer's lines for engine-granted scope extensions (none: no line at all). */
+function scopeExtensionLines(extensions: readonly ScopeExtension[] | undefined): string[] {
+  if (extensions === undefined || extensions.length === 0) return []
+  const shown = extensions.slice(0, SCOPE_EXTENSIONS_MAX)
+  const rest = extensions.slice(SCOPE_EXTENSIONS_MAX)
+  return [
+    ...shown.map(ext => cutLine(`SCOPE_EXTENDED ${ext.task_id}: the engine granted ${ext.task_id} also ${scopeFilesText(ext.files)}, because its inherited check ${ext.check} (deferred by ${ext.from}) failed; its gate repair edited them and every gate ran again.`)),
+    ...(rest.length === 0 ? [] : [cutLine(`SCOPE_EXTENDED (${rest.length} more task(s) not listed): ${rest.map(ext => ext.task_id).join(', ')}`)]),
+    'SCOPE_EXTENDED_RULE: edits by a task to its engine-granted files are in scope: never fail it or ask to revert them as outside its edit_targets. Judge them on their merits: behaviour-preserving, with no check weakened (no tier lowered, no model weakened, no test edited to pass).',
+  ]
+}
+
+/** FIX-LIVE-6: the columns of a verify/ledger.tsv row the engine's own gate `verify run` rewrites (verify-ledger.ts verifyRun, swarm-engine.ts verifyRowsGate). */
+export const ENGINE_WRITTEN_LEDGER_NOTE =
+  "ENGINE_WRITTEN: in verify/ledger.tsv the status, tier, files_sha256, red_proven, mutants and updated_commit columns are rewritten by the engine's own verify run in each task's gate (updated_commit is that task's base commit, by design): never call them hand-edited or ask a worker to regenerate them; judge a row's property_id, kind, covered_files and model_export."
+const touchesLedger = (diff: string): boolean => /^diff --git a\/verify\/ledger\.tsv b\//m.test(diff)
 
 export type ReviewerPromptInput = {
   mission: MissionContext
@@ -679,6 +717,8 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
     ...(deferred.length === 0 ? [] : [`DEFERRED_OUTCOMES: ${deferred.join(', ')} are delivered by later waves and are not judged in this wave; give them no row (a DEFERRED or PENDING row is ignored). Judge every required id.`]),
     ...(input.wave.seam_deferred === undefined ? [] : [`SEAM_DEFERRED: a declared seam's consumer (${input.wave.seam_deferred.files.join(', ')}) is updated in wave ${input.wave.seam_deferred.wave}; until then it may not match this wave's change. Do not fail this wave for that mismatch; judge the rest.`]),
     ...(input.verify_evidence === undefined || input.verify_evidence === '' ? [] : [`SUPERVISOR_VERIFY: ${input.verify_evidence}`]),
+    ...scopeExtensionLines(input.wave.scope_extensions),
+    ...(touchesLedger(input.current_wave_diff) || touchesLedger(input.cumulative_diff) ? [ENGINE_WRITTEN_LEDGER_NOTE] : []),
     `PROOF_LOGS:\n${proofs === '' ? '(no automated proof is due in this wave)' : proofs}`,
     ...(input.workflow_audit === undefined || input.workflow_audit === '' ? [] : [`${input.workflow_audit}\n(the supervisor fails the wave on BLOCK lines itself; weigh warn lines on the standards axis)`]),
     `CURRENT_WAVE_DIFF (git diff ${input.wave_base_head}...${input.staging_branch}):\n${bounded.current === '' ? '(empty)\n' : bounded.current}`,

@@ -8,9 +8,27 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { REVIEWER_SYSTEM_PROMPT, buildOpusReviewerPrompt } from '../supervisor/prompts'
-import { SLOW } from './engine-fixtures'
+import type { TaskPacket } from '../shared/schemas'
+import type { AgentTransportRequest } from '../supervisor/transport'
+import { SLOW, reviewPacket } from './engine-fixtures'
+import type { Partial_ } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork } from './helpers'
-import { repairGood, replay } from './seam-live-replay'
+import { packetDone, repairGood, replay } from './seam-live-replay'
+
+/** reviewer-w2 of the live run, cycle 1: its two OC-5 fixes, the model (T1's target) and the ledger (T2's). */
+const liveReviewer = (req: AgentTransportRequest): Partial_ => {
+  if (req.wave !== 2 || req.agentRunId.endsWith('-c2')) return { packet: reviewPacket(req, 'PASS') }
+  return {
+    packet: reviewPacket(req, 'FAIL', [
+      { outcome_id: 'OC-5', file: 'verify/models/quota.model.mjs', issue: 'Scope violation: wave 2 (task T2) edited verify/models/quota.model.mjs', required_fix: 'Restore verify/models/quota.model.mjs to its wave-1 content' },
+      { outcome_id: 'OC-5', file: 'verify/ledger.tsv', issue: 'The quota-block row was hand-written', required_fix: 'Regenerate the quota-block row with the verify tooling' },
+    ]),
+  }
+}
+const disputes = (req: AgentTransportRequest): Partial_ => {
+  const done = packetDone(req, []) as { packet: Record<string, unknown> }
+  return { packet: { ...done.packet, dispositions: [{ finding_id: 'OC-5', action: 'DISPUTED', ref: 'verify/models/quota.model.mjs:1', summary: 'engine-granted scope: reverting re-fails model:quota-block' }] } }
+}
 
 beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
@@ -44,5 +62,12 @@ describe('FIX-LIVE-8: the reviewer judges model and ledger edits on the supervis
     expect(text).toMatch(/SUPERVISOR_VERIFY: verify run on the merged tree: PASS \(/)
     expect(text).toMatch(/quota-block block exhaustive pass mutants \d+\/\d+\/\d+ over src\/dispatcher\.ts,src\/quota\.ts at [0-9a-f]{12}/)
     expect(text).toContain('a stronger model is not a scope violation')
+  })
+
+  it('(d) the live review\'s model and ledger fixes run as ONE fix task: the model joined T2 through its granted scope', { timeout: SLOW * 6 }, async () => {
+    const { run, transport } = await replay({ repair: repairGood, reviewer: liveReviewer, fix: disputes })
+    const fixes = transport.calls.filter(call => call.agentRunId.includes('fix-w2-c1-'))
+    expect(fixes.map(call => (call.task as TaskPacket).edit_targets)).toEqual([['verify/ledger.tsv', 'verify/models/quota.model.mjs', 'src/quota.ts']])
+    expect(run.result.status, run.result.reason).toBe('DONE')
   })
 })
