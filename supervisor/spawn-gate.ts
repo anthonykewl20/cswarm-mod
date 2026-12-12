@@ -9,7 +9,7 @@ import { readBoard } from './board-store'
 import { loadVerifiedPackets } from './packet-store'
 import { workerEffortOf } from './spec-card'
 import { planCheckTask } from './plan-check'
-import { repoImportsOf, repoOneWaySignals } from './plan-prep'
+import { repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { CswarmError, git, loadPolicy, resolveRepoRoot } from './support'
 
 export const DEFAULT_MAX_CONCURRENT_WORKERS = 3
@@ -183,7 +183,7 @@ export class SpawnGate {
     // v0.1.16 audit: the board's waves and the repo's 1-hop imports, so an import seam is checked too;
     // W1-A r2: the edited files' content signals, so the door check runs here as in plan_waves.
     const waveOf = new Map(board.waves.flatMap(wave => wave.task_ids.map(id => [id, wave.wave_number] as const)))
-    const planIssues = planCheckTask(task, { tasks: packets, importsOf: repoImportsOf(this.repoRoot), oneWaySignals: repoOneWaySignals(this.repoRoot), waveOf: id => waveOf.get(id) })
+    const planIssues = planCheckTask(task, { tasks: packets, importsOf: repoImportsOf(this.repoRoot), oneWaySignals: repoOneWaySignals(this.repoRoot), refactorDoorSignals: repoRefactorDoorSignals(this.repoRoot), waveOf: id => waveOf.get(id) })
     if (planIssues.length > 0) fail('PLAN_CHECK_FAILED', planIssues.map(issue => `${issue.code}: ${issue.message}`).join('; '))
 
     const stagingHead = this.stagingHead(board.staging_branch)

@@ -2329,6 +2329,17 @@ export function formatStoppedStagingLine(staging: StagingFacts | undefined, bran
 /** What Main Chat does after a BLOCKED or NEEDS_USER wake-up (never "workers cannot run tests"). */
 export const WAKE_NEXT_STEP = 'Next: resolve the named prerequisite in Main Chat (gh_read the ticket, probe the env, or ask the user), run /swarm-reset, then stage a clean, self-contained batch. Workers do run tests in their worktrees.'
 
+/** v0.1.16: the Next step after a broken verify command or runner: the toolchain is the prerequisite, not a ticket. */
+export const WAKE_NEXT_STEP_TOOLCHAIN =
+  'Next: fix the verify command or its runner (use the probed mission.verify commands, run them from repo root), run /swarm-reset, then re-stage the batch.'
+
+/** v0.1.16: the category-specific Next step for a stop code (toolchain, code gate / review, or env / credential prerequisite). */
+export function wakeNextStepFor(code: string | null | undefined): string {
+  if (code !== null && code !== undefined && /^(?:WORKER_BLOCKER_BROKEN_TOOLCHAIN|PLAN_VERIFY_CMD_BROKEN_ON_BASE)$/.test(code)) return WAKE_NEXT_STEP_TOOLCHAIN
+  if (needsFollowUpMission(code)) return WAKE_NEXT_STEP_FOLLOW_UP
+  return WAKE_NEXT_STEP
+}
+
 /**
  * Soft-wraps Markdown prose to `width` columns at spaces (a word longer than the width is split).
  * Table rows (`|`), fenced code and lines already within the width are kept as they are; a list
@@ -2538,7 +2549,7 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
         if (blocker.logPath !== null) lines.push(`Log: ${blocker.logPath}`)
         if (blocker.partialDiffPath !== null) lines.push(`Partial diff: ${blocker.partialDiffPath}`)
       }
-      if (!aborted) lines.push('', needsFollowUpMission(code) ? WAKE_NEXT_STEP_FOLLOW_UP : WAKE_NEXT_STEP)
+      if (!aborted) lines.push('', wakeNextStepFor(code))
       lines.push('', anchors)
       break
     }

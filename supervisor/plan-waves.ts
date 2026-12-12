@@ -2,6 +2,10 @@
 // coverage and an acyclic dependency graph, then packs tasks into waves deterministically,
 // writes `.swarm/board.json` and renders the execution plan, all with zero model tokens.
 import { auditTaskPacket } from '../shared/task-audit'
+import type { VerifyCmdEnv } from '../shared/task-audit'
+import { verifyCmdEnvOf } from './dependency-roots'
+import { probeVerifyCommands } from './verify-probe'
+import type { VerifyProbeOptions } from './verify-probe'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
@@ -41,7 +45,7 @@ import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckWarnings } from './plan-check'
 import type { PlanCheckTask, PlanWarning } from './plan-check'
-import { missionLiteralsOf, repoImportsOf, repoOneWaySignals } from './plan-prep'
+import { missionLiteralsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
   CswarmError,
@@ -77,6 +81,8 @@ export type PlanOptions = {
   now?: Date
   policyPath?: string
   templatePath?: string
+  /** v0.1.16: dry-run each new verify_cmd on the clean staging tree first (the engine sets this). */
+  probe?: VerifyProbeOptions
 }
 
 export type PlanResult = {
@@ -133,14 +139,24 @@ function fail(issues: PlanIssue[]): never {
 // ---------------------------------------------------------------------------------------------
 // Tasks
 
-function readTasks(path: string, issues: PlanIssue[]): Candidate[] {
+function readTaskList(path: string): unknown[] {
   const raw = readJsonFile(path, 'INVALID_TASKS', 'tasks file')
   const list = Array.isArray(raw) ? raw : typeof raw === 'object' && raw !== null && Array.isArray((raw as { tasks?: unknown }).tasks) ? (raw as { tasks: unknown[] }).tasks : undefined
   if (list === undefined) fail([{ code: 'INVALID_TASKS', message: `${path} must hold { "tasks": [...] } or an array of tasks` }])
-  return parseTasks(list, issues)
+  return list
 }
 
-function parseTasks(list: readonly unknown[], issues: PlanIssue[]): Candidate[] {
+function readTasks(path: string, issues: PlanIssue[], env?: VerifyCmdEnv): Candidate[] {
+  return parseTasks(readTaskList(path), issues, env)
+}
+
+/** The baseline dry run (verify-probe.ts): a refused plan names each broken verify_cmd. */
+async function probeOrFail(list: readonly unknown[], probe: VerifyProbeOptions, env: VerifyCmdEnv): Promise<void> {
+  const broken = await probeVerifyCommands(list, { ...probe, env })
+  if (broken.length > 0) fail(broken)
+}
+
+function parseTasks(list: readonly unknown[], issues: PlanIssue[], env?: VerifyCmdEnv): Candidate[] {
   if (list.length === 0) fail([{ code: 'EMPTY_TASKS', message: 'tasks[] is empty: there is nothing to plan' }])
 
   const seen = new Set<string>()
@@ -187,7 +203,7 @@ function parseTasks(list: readonly unknown[], issues: PlanIssue[]): Candidate[] 
       return
     }
     // v0.1.16 hermetic bridge: a worker only knows its packet and only reaches its worktree.
-    const audit = auditTaskPacket({ task_id: id, contract: payload.value.contract, verify_cmd: payload.value.verify_cmd })
+    const audit = auditTaskPacket({ task_id: id, contract: payload.value.contract, verify_cmd: payload.value.verify_cmd }, env)
     if (audit.length > 0) {
       for (const issue of audit) issues.push({ code: issue.code, message: issue.message, task_id: id })
       return
@@ -739,6 +755,7 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
     tasks: [...merged, ...checked],
     missionLiterals: missionLiteralsOf(root, mission),
     oneWaySignals: repoOneWaySignals(root),
+    refactorDoorSignals: repoRefactorDoorSignals(root),
     importsOf: repoImportsOf(root),
     ...(waves === undefined ? {} : { waveOf: (id: string) => waveById.get(id) }),
   })
@@ -761,6 +778,12 @@ export async function planWaves(options: PlanOptions): Promise<PlanResult> {
     throw new CswarmError('USAGE', `--max-per-wave must be an integer in 1..${MAX_TASKS_PER_WAVE}, got ${String(maxPerWave)}`)
   }
   const root = resolveRepoRoot(options.repo ?? process.cwd())
+  if (options.probe !== undefined) {
+    // The $0 dry run, outside the lock; a command the static lints refuse is never run (no npx
+    // download): probeVerifyCommands skips it and the locked parse reports it.
+    const env = verifyCmdEnvOf(root)
+    await probeOrFail(readTaskList(options.tasksPath), options.probe, env)
+  }
   return withBoardLock(root, () => planWavesLocked(options, root, maxPerWave))
 }
 
@@ -784,7 +807,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
     }
   }
 
-  const tasks = readTasks(options.tasksPath, issues)
+  const tasks = readTasks(options.tasksPath, issues, verifyCmdEnvOf(root))
   const draft = readDraft(options.boardPath, issues)
   if (issues.length > 0 || draft === undefined) fail(issues)
   const byId = new Map(tasks.map(task => [task.task_id, task]))
@@ -983,6 +1006,8 @@ export type ReplanOptions = {
   stagingHead: string
   maxPerWave?: number
   policyPath?: string
+  /** v0.1.16: dry-run each new verify_cmd on the clean staging tree first. */
+  probe?: VerifyProbeOptions
 }
 
 export type ReplanResult = {
@@ -1005,6 +1030,10 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
   if (!Number.isSafeInteger(maxPerWave) || maxPerWave < 1 || maxPerWave > MAX_TASKS_PER_WAVE) {
     throw new CswarmError('USAGE', `maxPerWave must be an integer in 1..${MAX_TASKS_PER_WAVE}, got ${String(maxPerWave)}`)
   }
+  if (options.probe !== undefined) {
+    // As planWaves: statically refused commands are skipped by the probe, never run.
+    await probeOrFail(options.tasks, options.probe, verifyCmdEnvOf(root))
+  }
   return withBoardLock(root, () => {
     const { policy, policyHash } = loadPolicy(options.policyPath)
     const previous = readBoard(root)
@@ -1024,7 +1053,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     const removed = previous.waves.slice(from - 1).flatMap(wave => wave.task_ids)
 
     const issues: PlanIssue[] = []
-    const tasks = parseTasks(options.tasks, issues)
+    const tasks = parseTasks(options.tasks, issues, verifyCmdEnvOf(root))
     for (const task of tasks) {
       if (keptIds.has(task.task_id)) issues.push({ code: 'DUPLICATE_TASK_ID', message: `task ${task.task_id} already ran in a merged wave`, task_id: task.task_id })
     }

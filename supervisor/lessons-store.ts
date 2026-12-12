@@ -210,6 +210,7 @@ export const LESSON_TEMPLATES = {
   weak_tests: { category: 'anti_slack', trigger: /^WEAK_TESTS_SURVIVED_ALL_MUTANTS$/, text: 'Tests on {ext} code survived {op} mutants: assert exact results and boundaries, not only that code runs.' },
   property_insensitive: { category: 'anti_slack', trigger: /^PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS$/, text: 'A property model of {ext} code passed with the code mutated: bind it to the real exports and assert results.' },
   worker_blocker: { category: 'worker_blocker', trigger: /^WORKER_BLOCKER_[A-Z_]{1,40}$/, text: '{ext} tasks stopped on a {blocker} blocker: fix it in the repo or brief before the next run.' },
+  planner_verify_cmd: { category: 'worker_blocker', trigger: /^WORKER_BLOCKER_BROKEN_TOOLCHAIN$/, text: '{ext} tasks: a planner-written verify_cmd outside mission.verify broke ({blocker}); use the probed mission.verify commands.' },
   verify_failed: { category: 'verify_failure', trigger: /^VERIFY_EXIT_NONZERO$/, text: '{runner} failed ({kind}) on {ext} edits: run_verify after each edit, fix every failure before DONE.' },
   need_context: { category: 'need_context', trigger: /^NEED_CONTEXT$/, text: '{ext} tasks needed {need} files under {dir}: list them in read_only_refs when planning.' },
   spec_miss: { category: 'spec_review', trigger: /^(?:OC|INV|PR)-[A-Za-z0-9][A-Za-z0-9_-]*$/, text: 'Spec miss on {id} in {ext} edits: prove it with a test at the test_seam before DONE.' },
@@ -525,13 +526,16 @@ export function gateStopLesson(
 }
 
 /** A worker's report_blocker that halted the wave (v0.1.14): the kind only, never the worker's summary. */
-export function workerBlockerLesson(input: { kind: 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'; edit_targets: readonly string[]; mission_id: string }): LessonInput {
+export function workerBlockerLesson(input: { kind: 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'; edit_targets: readonly string[]; mission_id: string; offMissionVerify?: boolean }): LessonInput {
+  // v0.1.16: a toolchain that broke on a verify_cmd the planner wrote (not one of mission.verify) is
+  // the planner's lesson: the repo is fine, the invented command was not.
+  const planner = input.kind === 'broken_toolchain' && input.offMissionVerify === true
   return {
     category: 'worker_blocker',
     trigger_code: `WORKER_BLOCKER_${input.kind.toUpperCase()}`,
     edit_targets: input.edit_targets,
     mission_id: input.mission_id,
-    template: 'worker_blocker',
+    template: planner ? 'planner_verify_cmd' : 'worker_blocker',
     params: { ext: extSlotOf(input.edit_targets), blocker: input.kind.replace(/_/g, '-') },
   }
 }

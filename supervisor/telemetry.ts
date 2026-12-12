@@ -323,15 +323,26 @@ export type FaultSignals = {
   missingSpecEscalation?: boolean
   /** FIX-LIVE-4: a gate failed on a check whose fix lies outside the task's edit_targets (the plan split it wrong). */
   fixOutsideTargets?: boolean
+  /** v0.1.16: the worker stopped on a broken toolchain running a verify_cmd that is not one of mission.verify. */
+  brokenToolchainOffMission?: boolean
+  /** v0.1.16: the task ended DONE with no gate repair, no gate stop and no review finding. */
+  cleanPass?: boolean
 }
 
 /**
- * Where a task's fault entered, first match wins: PLAN_OMISSION (plan-check codes fired, the
+ * Where a task's fault entered, first match wins: PLAN_OMISSION when the worker's broken toolchain
+ * was a planner-written verify_cmd outside mission.verify; NONE (or LINT_CAUGHT_IN_LOOP) for a
+ * clean pass (DONE, no gate repair or stop, no review finding); PLAN_OMISSION (plan-check codes fired, the
  * attempt escalated for a missing spec, or a gate failed where only another task's files could fix it); LINT_CAUGHT_IN_LOOP (agent-lint caught it in the loop and
  * neither the gate nor the review failed afterwards); MODEL_DRIFT (the gate or the review failed
  * with no plan omission); NONE otherwise.
  */
 export function attributeFault(signals: FaultSignals): TelemetryFaultAttribution {
+  // v0.1.16: an invented verify_cmd that cannot run is the plan's fault, whatever else happened.
+  if (signals.brokenToolchainOffMission === true) return 'PLAN_OMISSION'
+  // v0.1.16: a clean pass carries no fault: a plan_waves call the orchestrator re-sent before this
+  // plan was accepted is not an omission of the plan that ran (Seam Wave-2 T2 was charged one).
+  if (signals.cleanPass === true) return signals.lintCaughtInLoop === true ? 'LINT_CAUGHT_IN_LOOP' : 'NONE'
   if ((signals.planCheckCodes ?? []).length > 0 || signals.missingSpecEscalation === true || signals.fixOutsideTargets === true) return 'PLAN_OMISSION'
   const failedLate = signals.gateFailed === true || signals.reviewFailed === true
   if (signals.lintCaughtInLoop === true && !failedLate) return 'LINT_CAUGHT_IN_LOOP'
@@ -374,7 +385,10 @@ export function taskQualityOf(input: FaultSignals & FirstPassSignals & { reworkT
     first_pass_yield: firstPassYieldOf(input),
     rework_tokens: rework,
     rework_ratio: reworkRatioOf(rework, input.totalTokens),
-    fault_attribution: attributeFault(input),
+    fault_attribution: attributeFault({
+      ...input,
+      cleanPass: input.cleanPass ?? (input.status === 'DONE' && !input.gatefix && input.gateFailed !== true && input.reviewFailed !== true && input.reviewVerdict !== 'FAIL'),
+    }),
   }
 }
 

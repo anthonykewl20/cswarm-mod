@@ -85,7 +85,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
   '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations" and "exclusive_resources". task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
   '2b. Give every sonnet candidate "task_mode" (feature | bugfix | refactor | wiring; default feature) and "test_seam": one line of at most 160 chars naming the public interface the tests cross (exported API, CLI command, endpoint or package boundary), agreed before coding. wiring tasks prove themselves with build or typecheck; their verify_cmd runs no unit test.',
-  `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds, error_partition ending "otherwise: ...", seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one), allow_large_file to grow a big file}. verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way.`,
+  `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds, error_partition ending "otherwise: ...", seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one), allow_large_file to grow a big file}. verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way; a behavior-preserving refactor playbook proven offline stays two_way unless it touches settlement money (charges, escrow, balances), migrations, auth or prod deploy.`,
   '3. Tiers: haiku is read-only (edit_targets must be [], verify_cmd may be ""); sonnet edits and needs a verify_cmd. Paths are repo-relative; ":start-end" ranges only on read_only_refs.',
   '4. On MUST_SPLIT shrink by over_by, largest piece first: narrow whole-file refs to ":start-end" slices; scope the contract to one symbol; or split into sequential subtasks, where a later task lists a file an earlier one creates in upstream_creations and the creator in depends_on.',
   '5. For each unlisted_imports entry, add the slice the worker needs to read_only_refs and re-measure, or say in the contract why it is not needed.',
@@ -362,6 +362,8 @@ export type OrchestratorPromptInput = {
   file_index?: string
   /** v0.1.16 Michelin: the $0 `<PLAN_SCAFFOLD>` digest (plan-prep), INITIAL turn only, in the dynamic tail. */
   plan_scaffold?: string
+  /** v0.1.16 P2-5: a small mission scope's file texts (scopeFilesInline), INITIAL turn only, so planning needs no read_slice. */
+  scope_files?: readonly { path: string; text: string }[]
 }
 
 /** The hydrated mission context's cap in the orchestrator's static prefix (with the file index, both together). */
@@ -388,6 +390,26 @@ export function fileIndexBlock(index: string | undefined): string {
 export const ORCHESTRATOR_INITIAL_TURN_ONE = 'Check feasibility, split the mission into self-contained tasks, measure them all in one measure_task call, then call plan_waves with all of them.'
 export const ORCHESTRATOR_FILE_INDEX_TURN_ONE =
   'Turn 1: <FILE_INDEX> already holds each file\'s line count, exports (name:line), local imports and verify cover, so do not survey with list_files or whole-file reads: read_slice only a range the index lacks. Then at once make ONE batched measure_task call (candidates: every task; the measure-task --batch path), fix any MUST_SPLIT, and call plan_waves: about 2-3 turns in total. A stateful file marked NO RULE or a STALE row: give its sonnet task a contract line to add or refresh its verify/models block model and verify/ledger.tsv row.'
+
+/** v0.1.16 P2-5: a scope of at most this many files, this many bytes in all, is inlined in orch-w1's turn 1. */
+export const SCOPE_INLINE_MAX_FILES = 4
+export const SCOPE_INLINE_MAX_BYTES = 8_192
+export const ORCHESTRATOR_SCOPE_FILES_TURN_ONE = '<SCOPE_FILES> holds every scope file whole at STAGING_HEAD: do not read_slice them; measure and plan_waves at once.'
+/** v0.1.16 P2-5: verify_cmds come from the probed mission.verify commands (a broken one is refused before SpawnGate). */
+export const ORCHESTRATOR_VERIFY_CMD_TURN_ONE =
+  'verify_cmd: reuse the MISSION verify commands (plan_waves dry-runs each on base and refuses a broken one); never pass files to tsc when a tsconfig.json applies, never npx a package that is not installed.'
+
+/**
+ * The `<SCOPE_FILES>` block for a small scope (at most SCOPE_INLINE_MAX_FILES files and
+ * SCOPE_INLINE_MAX_BYTES in all), or '' when the scope is larger, empty or binary.
+ */
+export function scopeFilesInline(files: readonly { path: string; text: string }[] | undefined): string {
+  if (files === undefined || files.length === 0 || files.length > SCOPE_INLINE_MAX_FILES) return ''
+  if (files.reduce((sum, file) => sum + Buffer.byteLength(file.text), 0) > SCOPE_INLINE_MAX_BYTES) return ''
+  if (files.some(file => file.text.includes('\u0000'))) return ''
+  const body = files.map(file => `--- ${file.path}\n${file.text.replace(/<\/?SCOPE_FILES>/g, '')}${file.text.endsWith('\n') ? '' : '\n'}`).join('')
+  return `<SCOPE_FILES>\n${body}</SCOPE_FILES>`
+}
 
 /** The one sentence that goes with <PLAN_SCAFFOLD> (dynamic part, so the static prefix gains nothing). */
 export const ORCHESTRATOR_PLAN_SCAFFOLD_TURN_ONE = 'Copy <PLAN_SCAFFOLD> literals verbatim into spec_card.verbatim_literals and order waves by its core, seam, leaf split.'
@@ -422,7 +444,11 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
   const dynamic: string[] = [`STAGING_HEAD: ${input.staging_head} (measure_task measures here)`]
   switch (input.mode.kind) {
     case 'INITIAL':
-      dynamic.push('MODE: INITIAL_PLANNING', ORCHESTRATOR_INITIAL_TURN_ONE, ...(index === '' ? [] : [ORCHESTRATOR_FILE_INDEX_TURN_ONE]))
+      dynamic.push('MODE: INITIAL_PLANNING', ORCHESTRATOR_INITIAL_TURN_ONE, ...(index === '' ? [] : [ORCHESTRATOR_FILE_INDEX_TURN_ONE]), ORCHESTRATOR_VERIFY_CMD_TURN_ONE)
+      {
+        const inline = scopeFilesInline(input.scope_files)
+        if (inline !== '') dynamic.push(inline, ORCHESTRATOR_SCOPE_FILES_TURN_ONE)
+      }
       {
         const scaffold = planScaffoldBlock(input.plan_scaffold)
         if (scaffold !== '') dynamic.push(scaffold, ORCHESTRATOR_PLAN_SCAFFOLD_TURN_ONE)

@@ -563,12 +563,42 @@ export function repoOneWaySignals(root: string): (path: string) => string[] {
  * word of a path segment (split at non-alphanumerics, not camelCase) is `money`, even empty or new; weak words (ledger, account, balance) need content.
  */
 export function oneWaySignalsOf(path: string, content: string): string[] {
-  if (TEST_PATH.test(path) || ARTIFACT_PATH.test(path) || DOC_PATH.test(path)) return []
+  return oneWaySignalDetail(path, content).signals
+}
+
+/**
+ * v0.1.16 P2-5: the signals that still make a behavior-preserving `refactor` playbook task a
+ * one-way door: settlement money (a payment API, a balance mutation or UPDATE, a strong money
+ * path such as escrow/), schema migrations, auth, destructive data and prod deploy. Money that is
+ * only arithmetic (a `cents` line in a pricing function) is reversible by a revert there.
+ */
+export const REFACTOR_ONE_WAY_SIGNALS: readonly string[] = ['money', 'schema', 'auth', 'destructive-db', 'prod-deploy']
+
+export function refactorDoorSignalsOf(path: string, content: string): string[] {
+  const { signals, settlement } = oneWaySignalDetail(path, content)
+  return signals.filter(signal => REFACTOR_ONE_WAY_SIGNALS.includes(signal) && (signal !== 'money' || settlement))
+}
+
+/** repoOneWaySignals for a refactor-playbook task (refactorDoorSignalsOf over the same prefix). */
+export function repoRefactorDoorSignals(root: string): (path: string) => string[] {
+  return path => {
+    let content = ''
+    try {
+      content = readFilePrefix(join(root, ...path.split('/')), IMPORT_READ_MAX_BYTES).toString('utf8')
+    } catch {
+      content = ''
+    }
+    return refactorDoorSignalsOf(path, content)
+  }
+}
+
+function oneWaySignalDetail(path: string, content: string): { signals: string[]; settlement: boolean } {
+  if (TEST_PATH.test(path) || ARTIFACT_PATH.test(path) || DOC_PATH.test(path)) return { signals: [], settlement: false }
   const lexed = lex(path, content)
   const { code, bare } = lexed
   const isCode = CODE_FILE.test(path) || /\.(?:vue|svelte)$/i.test(path)
   const pathMoney = isCode && !/\.d\.[cm]?ts$/i.test(path) && pathSegmentWords(path).some(word => MONEY_PATH_STRONG.has(word))
-  if (code.trim() === '') return pathMoney ? ['money'] : []
+  if (code.trim() === '') return pathMoney ? { signals: ['money'], settlement: true } : { signals: [], settlement: false }
   const isSql = /\.sql$/i.test(path)
   const isJs = JS_FILE.test(path)
   const quoted = lexed.strings.map(([from, to]) => content.slice(from, to))
@@ -581,7 +611,8 @@ export function oneWaySignalsOf(path: string, content: string): string[] {
   const out: string[] = []
   const pathWords = wordsOf(path)
   const scope: 0 | 1 | 2 = pathWords.some(word => MONEY_WORDS.has(word)) ? 2 : pathWords.some(word => MONEY_CONTEXT_PATH.has(word)) ? 1 : 0
-  if (pathMoney || SQL_BALANCE.test(sqlText) || (isCode && (PAYMENT_API.test(code) || BALANCE_MUTATION.test(code) || (scope > 0 && BALANCE_MUTATION_SCOPED.test(code)) || code.split('\n').some(line => moneyLine(line, scope))))) out.push('money')
+  const settlement = pathMoney || SQL_BALANCE.test(sqlText) || (isCode && (PAYMENT_API.test(code) || BALANCE_MUTATION.test(code) || (scope > 0 && BALANCE_MUTATION_SCOPED.test(code))))
+  if (settlement || (isCode && code.split('\n').some(line => moneyLine(line, scope)))) out.push('money')
   if (schemaOf(path, content, lexed, quoted)) out.push('schema')
   if (isCode && (AUTH.test(code) || (isJs && authModuleImported(lexed, content)) || [...code.matchAll(COOKIE_CALL)].some(hit => SESSION_COOKIE.test(content.slice((hit.index ?? 0) + hit[0].length))))) out.push('auth')
   if (isRecord(manifest) && (manifest.exports !== undefined || manifest.main !== undefined)) out.push('public-exports')
@@ -591,7 +622,7 @@ export function oneWaySignalsOf(path: string, content: string): string[] {
     const commands = code.split('\n').filter(line => !/--dry-run\b/.test(line)).join('\n')
     if (DEPLOY_SETTING.some(pattern => pattern.test(bare)) || DEPLOY_COMMAND.test(commands)) out.push('prod-deploy')
   }
-  return out
+  return { signals: out, settlement }
 }
 
 // ---------------------------------------------------------------------------------------------

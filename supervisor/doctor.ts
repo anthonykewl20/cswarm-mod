@@ -6,6 +6,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { CSWARM_MOD_VERSION } from '../shared/version'
+import { describeDependencyRoots } from './dependency-roots'
 import { boardLockPath, boardPath, isPidAlive } from './board-store'
 import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
 import { PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
@@ -136,6 +137,13 @@ export function detectToolchains(repoRoot: string): string[] {
   if (has('go.mod')) out.push('go')
   if (has('pyproject.toml') || has('requirements.txt') || has('setup.py')) out.push('python')
   if (has('Cargo.toml')) out.push('rust')
+  // Monorepo / polyglot sub-packages (depth 1..3) whose installed trees worktrees borrow.
+  try {
+    const nested = describeDependencyRoots(repoRoot).filter(line => line.includes('/'))
+    if (nested.length > 0) out.push(`sub-package deps: ${nested.join('; ')}`)
+  } catch {
+    // Discovery is best effort.
+  }
   return out
 }
 

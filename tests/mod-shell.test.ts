@@ -4,7 +4,8 @@ import type { Engine, MockClock } from 'claude-code/testing'
 
 import { canonicalJson } from '../shared/canonical'
 import type { MissionPacket, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
-import { PANE_TEXT_WIDTH, SCOUTING_STATUS, classifyApprovalReply, formatStatusLine, initialUiState, panePlanLines } from '../shared/ui-state'
+import { classifyBaselineProbe, verifyCmdPitfalls } from '../shared/task-audit'
+import { PANE_TEXT_WIDTH, SCOUTING_STATUS, WAKE_NEXT_STEP, WAKE_NEXT_STEP_FOLLOW_UP, WAKE_NEXT_STEP_TOOLCHAIN, classifyApprovalReply, formatStatusLine, initialUiState, panePlanLines, wakeNextStepFor } from '../shared/ui-state'
 import { ORPHAN_BOARD } from './fixtures/orphan-board'
 
 const CWD = '/repo'
@@ -1804,5 +1805,26 @@ describe('v0.1.16 audit fix W1-C: blocked-scope guard hardening (F1 F2 F7 F8)', 
     const hint = h.prompts[h.prompts.length - 1]?.context.join(' ') ?? ''
     expect(hint).toContain('is FAILED')
     expect(hint).not.toMatch(/mission {2}/)
+  })
+})
+
+describe('v0.1.16 polyglot verify (pure shared modules)', () => {
+  test('verify_cmd pitfalls: tsc file args next to a tsconfig, and npx downloads', async () => {
+    const env = { tsconfigDirs: [''], localBins: { '': ['vitest'] } }
+    expect(verifyCmdPitfalls('T1', 'npx tsc --noEmit src/pricing.ts', env).map(issue => issue.code)).toEqual(['TASK_VERIFY_NPX_NETWORK_INSTALL', 'TASK_VERIFY_TSC_FILE_WITH_TSCONFIG'])
+    expect(verifyCmdPitfalls('T1', 'npx vitest run && npm run typecheck', env)).toEqual([])
+  })
+
+  test('the baseline probe tells a broken command from an honest red test', async () => {
+    expect(classifyBaselineProbe({ exitCode: 1, timedOut: false, output: 'error TS5112: tsconfig.json is present' }).verdict).toBe('broken')
+    expect(classifyBaselineProbe({ exitCode: 127, timedOut: false, output: 'sh: 1: nope: not found' }).verdict).toBe('broken')
+    expect(classifyBaselineProbe({ exitCode: 1, timedOut: false, output: 'AssertionError: expected 1 to be 2' }).verdict).toBe('failing')
+    expect(classifyBaselineProbe({ exitCode: 1, timedOut: true, output: '' }).verdict).toBe('inconclusive')
+  })
+
+  test('the wake-up Next: line follows the stop category', async () => {
+    expect(wakeNextStepFor('WORKER_BLOCKER_BROKEN_TOOLCHAIN')).toBe(WAKE_NEXT_STEP_TOOLCHAIN)
+    expect(wakeNextStepFor('SURVIVING_MUTANT')).toBe(WAKE_NEXT_STEP_FOLLOW_UP)
+    expect(wakeNextStepFor('WORKER_BLOCKER_MISSING_ENV_OR_CRED')).toBe(WAKE_NEXT_STEP)
   })
 })

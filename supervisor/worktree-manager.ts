@@ -4,13 +4,14 @@
 //   workers   refs/heads/swarm-wt/<mission_id>/<worker_id>  checked out at <repo>/.swarm/wt/<worker_id>
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
 import type { TaskPacket } from '../shared/schemas'
 import { isVerifyOutputPath } from '../shared/verify-paths'
 import { CswarmError, ensureSwarmRoot, resolveRepoRoot } from './support'
+import { dependencyRelPath, discoverDependencyRoots } from './dependency-roots'
 import { thrownText } from '../shared/safe-json'
 
 const MISSION_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
@@ -210,27 +211,210 @@ function isTrackedIn(repoRoot: string, dir: string): boolean {
 }
 
 /**
- * Symlinks `<worktree>/node_modules -> <repoRoot>/node_modules` (and `vendor`) when the repo root
- * has the directory, the worktree does not, and git does not track it: local vitest, tsc, vite,
- * eslint, phpunit, pest and phpstan then run inside `.swarm/wt/*` with no install. Each linked
- * name is excluded as `/<dir>` (no trailing slash: `node_modules/` never matches a symlink) so
- * status, merges and partial diffs stay clean. Returns the names linked. Best effort per entry.
+ * Borrows every untracked dependency tree of the primary checkout into a worktree: the root's
+ * `node_modules` / `vendor` (legacy, no manifest needed) and, to depth 3, each sub-package's
+ * `node_modules`, `vendor` and `.venv` / `venv` next to its package.json, composer.json or
+ * pyproject.toml (discoverDependencyRoots). node_modules and virtualenvs are symlinked to the
+ * realpath of the source. A Composer `vendor/` is never symlinked whole: PHP resolves `__DIR__`
+ * through the link, so `$baseDir` would load the main checkout's classes instead of the worker's
+ * edits. It is materialized (materializeComposerVendor). Each borrowed path is excluded as
+ * `/<path>` (no trailing slash: `node_modules/` never matches a symlink) so status, merges and
+ * partial diffs stay clean. Returns the relative paths borrowed. Best effort per entry.
  */
 export function linkWorktreeDependencies(repoRoot: string, worktreePath: string): string[] {
   const linked: string[] = []
-  for (const dir of DEPENDENCY_LINK_DIRS) {
-    const source = join(repoRoot, dir)
-    const target = join(worktreePath, dir)
+  const candidates: { relDir: string; dep: string }[] = DEPENDENCY_LINK_DIRS.map(dep => ({ relDir: '', dep }))
+  try {
+    for (const root of discoverDependencyRoots(repoRoot)) {
+      if (!candidates.some(seen => seen.relDir === root.relDir && seen.dep === root.dep)) candidates.push(root)
+    }
+  } catch {
+    // Discovery is best effort: the root links still work.
+  }
+  for (const candidate of candidates) {
+    const rel = dependencyRelPath(candidate)
+    const source = join(repoRoot, ...rel.split('/'))
+    const target = join(worktreePath, ...rel.split('/'))
     try {
-      if (!statSync(source).isDirectory() || lexists(target) || isTrackedIn(repoRoot, dir)) continue
-      symlinkSync(source, target, 'dir')
-      linked.push(dir)
+      if (!statSync(source).isDirectory() || lexists(target) || isTrackedIn(repoRoot, rel)) continue
+      // The worktree must already have the package directory (its manifest is tracked).
+      if (candidate.relDir !== '' && !statSync(join(worktreePath, ...candidate.relDir.split('/'))).isDirectory()) continue
+      if (candidate.dep === 'vendor' && isComposerVendor(source)) {
+        materializeComposerVendor(source, target, join(repoRoot, ...candidate.relDir.split('/').filter(Boolean)), join(worktreePath, ...candidate.relDir.split('/').filter(Boolean)))
+      } else {
+        symlinkSync(candidate.relDir === '' ? source : realpathSync(source), target, 'dir')
+      }
+      linked.push(rel)
     } catch {
       // A filesystem without symlinks just runs without the shortcut.
     }
   }
   if (linked.length > 0) ensureDependencyExcludes(worktreePath, linked)
   return linked
+}
+
+/** Names the marker file a materialized vendor/ carries (its content: the source vendor path). */
+export const MATERIALIZED_VENDOR_MARKER = '.cswarm-materialized'
+
+/** A Composer-installed vendor/: `autoload.php` plus `composer/autoload_real.php`. */
+export function isComposerVendor(vendorDir: string): boolean {
+  try {
+    return statSync(join(vendorDir, 'autoload.php')).isFile() && statSync(join(vendorDir, 'composer', 'autoload_real.php')).isFile()
+  } catch {
+    return false
+  }
+}
+
+/** Composer bin proxies and PHP scripts start like this; native binaries do not. */
+function isPhpScript(path: string): boolean {
+  try {
+    const head = readFileSync(path).subarray(0, 512).toString('latin1')
+    return head.startsWith('<?php') || /^#!.*\bphp\b/.test(head)
+  } catch {
+    return false
+  }
+}
+
+/** A Composer >= 2.2 bin proxy: it points the target at `__DIR__/../autoload.php` itself. */
+function isComposerBinProxy(path: string): boolean {
+  try {
+    const text = readFileSync(path, 'utf8')
+    return text.includes('_composer_autoload_path') || (text.includes('Proxy PHP file generated by Composer') && text.includes('autoload.php'))
+  } catch {
+    return false
+  }
+}
+
+function rewriteDirs(text: string, pairs: readonly (readonly [string, string])[]): string {
+  let out = text
+  for (const [from, to] of [...pairs].sort((a, b) => b[0].length - a[0].length)) {
+    if (from !== '' && from !== to) out = out.split(from).join(to)
+  }
+  return out
+}
+
+/** A real file at `target` with `source`'s mode: rewritten when it names the source package, else a hard link (copy across filesystems). */
+function placeGeneratedFile(source: string, target: string, pairs: readonly (readonly [string, string])[]): void {
+  const mode = statSync(source).mode & 0o777
+  const text = readFileSync(source, 'latin1')
+  const next = rewriteDirs(text, pairs)
+  if (next !== text) {
+    writeFileSync(target, next, { encoding: 'latin1', mode })
+    return
+  }
+  try {
+    linkSync(source, target)
+  } catch {
+    copyFileSync(source, target)
+    chmodSync(target, mode)
+  }
+}
+
+/**
+ * A real `<wtPkgDir>/vendor` whose autoloader resolves `$baseDir` to the worktree package: a real
+ * `autoload.php`, real `composer/*.php` (absolute source paths rewritten to the worktree; other
+ * files and the bundled packages under composer/ symlinked), a real `bin/` (Composer proxies as
+ * real executables, legacy PHP symlinks as thin wrappers that set `_composer_autoload_path` and
+ * PHPUNIT_COMPOSER_INSTALL, native binaries as symlinks) and one symlink per vendor package dir
+ * to its realpath. Well under 1 MB: generated files are hard links unless rewritten.
+ */
+export function materializeComposerVendor(srcVendor: string, wtVendor: string, srcPkgDir: string, wtPkgDir: string): void {
+  const realSrcPkg = realpathSync(srcPkgDir)
+  const realSrcVendor = realpathSync(srcVendor)
+  const pairs: (readonly [string, string])[] = [
+    [realSrcPkg, wtPkgDir],
+    [srcPkgDir, wtPkgDir],
+  ]
+  mkdirSync(wtVendor)
+  writeFileSync(join(wtVendor, MATERIALIZED_VENDOR_MARKER), `${realSrcVendor}\n`)
+  for (const entry of readdirSync(realSrcVendor, { withFileTypes: true })) {
+    const name = entry.name
+    const from = join(realSrcVendor, name)
+    const to = join(wtVendor, name)
+    if (name === MATERIALIZED_VENDOR_MARKER) continue
+    if (name === 'autoload.php' && entry.isFile()) {
+      placeGeneratedFile(from, to, pairs)
+    } else if (name === 'composer' && entry.isDirectory()) {
+      mkdirSync(to)
+      for (const inner of readdirSync(from, { withFileTypes: true })) {
+        const innerFrom = join(from, inner.name)
+        const innerTo = join(to, inner.name)
+        if (inner.isFile() && inner.name.endsWith('.php')) placeGeneratedFile(innerFrom, innerTo, pairs)
+        else symlinkSync(realpathSync(innerFrom), innerTo, inner.isDirectory() ? 'dir' : 'file')
+      }
+    } else if (name === 'bin' && entry.isDirectory()) {
+      mkdirSync(to)
+      for (const inner of readdirSync(from, { withFileTypes: true })) {
+        const innerFrom = join(from, inner.name)
+        const innerTo = join(to, inner.name)
+        let resolved: string
+        try {
+          resolved = realpathSync(innerFrom)
+        } catch {
+          continue
+        }
+        if (inner.isSymbolicLink()) {
+          // A direct link into a package is never a proxy: wrap it so it loads this vendor's autoloader.
+          if (isPhpScript(resolved)) writeFileSync(innerTo, phpBinWrapper(resolved), { mode: 0o755 })
+          else symlinkSync(resolved, innerTo, 'file')
+        } else if (inner.isFile() && isPhpScript(innerFrom) && isComposerBinProxy(innerFrom)) {
+          placeGeneratedFile(innerFrom, innerTo, pairs)
+        } else if (inner.isFile() && isPhpScript(innerFrom)) {
+          writeFileSync(innerTo, phpBinWrapper(resolved), { mode: 0o755 })
+        } else {
+          symlinkSync(resolved, innerTo, inner.isDirectory() ? 'dir' : 'file')
+        }
+      }
+    } else {
+      symlinkSync(realpathSync(from), to, entry.isDirectory() ? 'dir' : 'file')
+    }
+  }
+}
+
+/** A worktree bin entry for a PHP script the main vendor/bin links to directly (pre-2.2 Composer). */
+function phpBinWrapper(target: string): string {
+  const quoted = `'${target.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+  return [
+    '#!/usr/bin/env php',
+    '<?php',
+    '// cswarm worktree wrapper: the worktree vendor/autoload.php, never the main checkout\'s.',
+    "$GLOBALS['_composer_bin_dir'] = __DIR__;",
+    "$GLOBALS['_composer_autoload_path'] = __DIR__ . '/../autoload.php';",
+    "putenv('PHPUNIT_COMPOSER_INSTALL=' . __DIR__ . '/../autoload.php');",
+    "if (!defined('PHPUNIT_COMPOSER_INSTALL')) define('PHPUNIT_COMPOSER_INSTALL', __DIR__ . '/../autoload.php');",
+    `return include ${quoted};`,
+    '',
+  ].join('\n')
+}
+
+/** Deletes a materialized vendor/ without ever following a symlink into the source vendor. */
+function removeMaterialized(dir: string): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name)
+    if (entry.isDirectory() && !entry.isSymbolicLink()) removeMaterialized(path)
+    else unlinkSync(path)
+  }
+  rmdirSync(dir)
+}
+
+/** The relative paths in the cswarm block of a worktree's `info/exclude` (empty outside git). */
+function excludedDependencyPaths(worktreePath: string): string[] {
+  try {
+    const out = runGit(worktreePath, ['rev-parse', '--git-path', 'info/exclude'])
+    if (out.status !== 0) return []
+    const raw = out.stdout.trim()
+    const lines = readFileSync(isAbsolute(raw) ? raw : resolve(worktreePath, raw), 'utf8').split('\n')
+    const at = lines.indexOf(DEPS_EXCLUDE_MARKER)
+    if (at === -1) return []
+    const paths: string[] = []
+    for (const line of lines.slice(at + 1)) {
+      if (!line.startsWith('/') || line.length < 2) break
+      paths.push(line.slice(1))
+    }
+    return paths
+  } catch {
+    return []
+  }
 }
 
 /** Adds `/<dir>` for each name to the worktree's `info/exclude` under DEPS_EXCLUDE_MARKER, once. */
@@ -256,15 +440,26 @@ export function ensureDependencyExcludes(worktreePath: string, dirs: readonly st
   return path
 }
 
-/** Removes the dependency symlinks of a worktree (the links only: lstat, then unlink), before the worktree goes. */
+/**
+ * Removes the borrowed dependency trees of a worktree before the worktree goes: symlinks are
+ * unlinked (lstat, never followed) and a materialized vendor/ (MATERIALIZED_VENDOR_MARKER) is
+ * deleted entry by entry, its package links unlinked, never walked. Covers the root names and every
+ * path in the cswarm exclude block. Returns the relative paths removed.
+ */
 export function unlinkWorktreeDependencies(worktreePath: string): string[] {
   const removed: string[] = []
-  for (const dir of DEPENDENCY_LINK_DIRS) {
-    const target = join(worktreePath, dir)
+  const paths = [...new Set<string>([...DEPENDENCY_LINK_DIRS, ...excludedDependencyPaths(worktreePath)])]
+  for (const rel of paths) {
+    if (rel.split('/').some(part => part === '..' || part === '' || part === '.')) continue
+    const target = join(worktreePath, ...rel.split('/'))
     try {
-      if (lstatSync(target).isSymbolicLink()) {
+      const stat = lstatSync(target)
+      if (stat.isSymbolicLink()) {
         unlinkSync(target)
-        removed.push(dir)
+        removed.push(rel)
+      } else if (stat.isDirectory() && lexists(join(target, MATERIALIZED_VENDOR_MARKER))) {
+        removeMaterialized(target)
+        removed.push(rel)
       }
     } catch {
       // Absent: nothing to unlink.
@@ -323,6 +518,28 @@ export function initStagingWorktree(
 // Workers
 
 export type WorkerWorktree = { worktreePath: string; branchName: string; baseCommit: string }
+
+/** Paths a worktree has changed or added against its HEAD (`.swarm/` excluded); empty on any error. */
+export function worktreeChangedPaths(worktreePath: string): string[] {
+  try {
+    return [...new Set(dirtyPaths(worktreePath))].sort()
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Puts a clean worktree (the staging tree after a baseline verify probe) back to its HEAD: tracked
+ * edits reverted and new untracked files removed; ignored files (caches, the dependency links)
+ * stay. Returns the paths that were dirty. Never runs in the primary checkout.
+ */
+export function restoreCleanWorktree(worktreePath: string): string[] {
+  const dirty = dirtyPaths(worktreePath)
+  if (dirty.length === 0) return []
+  runGit(worktreePath, ['checkout', '--quiet', '--', ...NOT_SWARM])
+  runGit(worktreePath, ['clean', '-fdq', '--', ...NOT_SWARM])
+  return dirty
+}
 
 /** Opens `<repo>/.swarm/wt/<worker_id>` on a fresh `swarm-wt/<mission_id>/<worker_id>` at the staging HEAD. */
 export function createWorkerWorktree(repoRootInput: string, missionId: string, workerId: string): WorkerWorktree {

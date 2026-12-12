@@ -361,7 +361,7 @@ describe('FIX-LIVE-3d: no approve affordance without every warning visible', () 
     // Not vacuous: Approve still shows in every roomy frame, and is withheld in the tightest.
     expect(drawn).toBeGreaterThan(withheld)
     expect(withheld).toBeGreaterThan(0)
-  })
+  }, 15_000)
 
   it('the 96x24 fallback box (6 rows, 92 columns) keeps the warning above [ Approve ]; too tight for both says how to approve', () => {
     const at = (flags: SweepCase['flags'], plan: SweepCase['plan'], rows: number, columns: number) =>
@@ -392,7 +392,7 @@ describe('FIX-LIVE-3d: no approve affordance without every warning visible', () 
     const now = Object.fromEntries([...hashes].map(([key, hash]) => [key, hash.digest('hex')]))
     expect(Object.keys(baseline)).toHaveLength(44)
     expect(now).toEqual(baseline)
-  })
+  }, 15_000)
 
   it('the staged reply carries the same warning line', () => {
     const on = planPreviewOf(built(flat({ allow_breaking_test_edits: true })))

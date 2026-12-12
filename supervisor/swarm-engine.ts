@@ -13,7 +13,7 @@
 import { BLOCKER_SUMMARY_MAX_CHARS } from './transport'
 import { contextFileRel, readFileIndex } from './preflight'
 import { ORCHESTRATOR_MAX_TURNS, clipAtWord } from '../shared/task-audit'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
@@ -95,7 +95,7 @@ import {
   scanStubMarkers,
 } from './anti-slack'
 import type { AddedLine } from './anti-slack'
-import { capResultPacket, truncateDeterministic } from './circuit-breaker'
+import { blockerReceipt, capResultPacket, truncateDeterministic } from './circuit-breaker'
 import type { CappedResult } from './circuit-breaker'
 import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainBinDirs } from './deterministic-runner'
 import { writeRunReport } from './html-report'
@@ -142,6 +142,8 @@ import type { SeamPlanTask } from './seam-deferral'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
+import { probedDurationMs } from './verify-probe'
+import type { VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
 import { reanchorRefs } from './slice-drift'
 import {
   FIX_DISPOSITIONS_MAX_BYTES,
@@ -151,6 +153,8 @@ import {
   buildHaikuGruntPrompt,
   buildOpusReviewerPrompt,
   buildOrchestratorPrompt,
+  SCOPE_INLINE_MAX_BYTES,
+  SCOPE_INLINE_MAX_FILES,
   buildReviewRepairPrompt,
   buildSonnetCoderPrompt,
   loadInjectedFiles,
@@ -184,6 +188,8 @@ import {
   listWorkerWorktreeIds,
   mergeWorkerIntoStaging,
   partialDiffPath,
+  restoreCleanWorktree,
+  worktreeChangedPaths,
   stagingWorktreePath,
   SUPERVISOR_COMMIT_CONFIG,
   sweepRedCheckWorktrees,
@@ -563,6 +569,8 @@ export class SwarmEngine {
   private stagingOwned = false
   /** v0.1.16 Michelin: PLAN_CHECK_* codes a rejected plan_waves call named, by task id (FPY telemetry). */
   private readonly planCheckCodes = new Map<string, Set<string>>()
+  /** v0.1.16: each verify_cmd's baseline dry run on the clean staging tree, once per mission. */
+  private readonly verifyProbeCache: VerifyProbeCache = new Map()
   /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
   private planRefusals = 0
   private missionRowWritten = false
@@ -987,6 +995,7 @@ export class SwarmEngine {
             reviewFailed: facts.reviewFailed,
             missingSpecEscalation: facts.missingSpecEscalation,
             fixOutsideTargets: facts.fixOutsideTargets === true,
+            brokenToolchainOffMission: facts.brokenToolchainOffMission === true,
             status,
             gatefix: facts.gatefix,
             fixCycles: facts.fixCycles,
@@ -1285,7 +1294,7 @@ export class SwarmEngine {
       const context = this.hydratedContext()
       // v0.1.16: the $0 file index propose_mission wrote (line counts, exports, imports, verify cover).
       const fileIndex = readFileIndex(this.repoRoot, board.mission.mission_id)
-      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons, ...(context === undefined ? {} : { context }), ...(fileIndex === undefined ? {} : { file_index: fileIndex }), ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }) })
+      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons, ...(context === undefined ? {} : { context }), ...(fileIndex === undefined ? {} : { file_index: fileIndex }), ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }), ...(mode.kind === 'INITIAL' ? { scope_files: this.scopeFileTexts(board.mission.scope) } : {}) })
       let planned = false
       const runMax = Math.min(ORCHESTRATOR_MAX_TURNS, options.maxTurns ?? ORCHESTRATOR_MAX_TURNS)
       let turnNow = 1
@@ -1435,6 +1444,39 @@ export class SwarmEngine {
     return true
   }
 
+  /** The baseline dry run's settings: the clean staging tree, its toolchain PATH, 10 s per command. */
+  /**
+   * v0.1.16 P2-5: the texts of a small scope's plain files at the staging worktree (no globs, no
+   * directories), for orch-w1's `<SCOPE_FILES>`; empty when a scope entry is not one readable file
+   * or the scope is past SCOPE_INLINE_MAX_FILES / SCOPE_INLINE_MAX_BYTES.
+   */
+  private scopeFileTexts(scope: readonly string[]): { path: string; text: string }[] {
+    if (scope.length === 0 || scope.length > SCOPE_INLINE_MAX_FILES) return []
+    const cwd = stagingWorktreePath(this.repoRoot)
+    const out: { path: string; text: string }[] = []
+    let bytes = 0
+    for (const entry of scope) {
+      const path = entry.replace(/^\.\//, '')
+      if (/[*?[\]{}]/.test(path) || path.split('/').includes('..') || path.startsWith('/')) return []
+      try {
+        const file = join(cwd, ...path.split('/'))
+        const size = statSync(file)
+        if (!size.isFile()) return []
+        bytes += size.size
+        if (bytes > SCOPE_INLINE_MAX_BYTES) return []
+        out.push({ path, text: readFileSync(file, 'utf8') })
+      } catch {
+        return []
+      }
+    }
+    return out
+  }
+
+  private verifyProbeOptions(): VerifyProbeOptions {
+    const cwd = stagingWorktreePath(this.repoRoot)
+    return { cwd, cache: this.verifyProbeCache, logDir: join(this.repoRoot, '.swarm', 'logs'), prependPath: toolchainBinDirs(cwd, this.repoRoot), signal: this.controller.signal, afterRun: () => void restoreCleanWorktree(cwd) }
+  }
+
   private async planInitial(runId: string, tasks: Record<string, unknown>[]): Promise<unknown> {
     const dir = join(this.repoRoot, '.swarm', 'plan')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -1446,13 +1488,14 @@ export class SwarmEngine {
       outPath: join(this.repoRoot, '.swarm', 'execution-plan.md'),
       repo: this.repoRoot,
       now: this.now(),
+      probe: this.verifyProbeOptions(),
       ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
     })
     return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), ...(result.warnings === undefined ? {} : { warnings: result.warnings }) }
   }
 
   private async replan(fromWave: number, tasks: Record<string, unknown>[], stagingHead: string): Promise<unknown> {
-    const result = await replanRemainingWaves({ repoRoot: this.repoRoot, tasks, fromWave, stagingHead, ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }) })
+    const result = await replanRemainingWaves({ repoRoot: this.repoRoot, tasks, fromWave, stagingHead, probe: this.verifyProbeOptions(), ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }) })
     return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), removed_task_ids: result.removed_task_ids, ...(result.warnings === undefined ? {} : { warnings: result.warnings }) }
   }
 
@@ -2208,8 +2251,12 @@ export class SwarmEngine {
     const blocker = result.blocker
     if (blocker !== undefined && blocker.kind !== 'missing_slice') {
       const code = workerBlockerCode(blocker.kind)
+      // v0.1.16: the result file is the blocker's structured receipt, not "no JSON packet".
+      this.writeResult(runId, blockerReceipt({ code, kind: blocker.kind, reason: blocker.summary, turn: result.breaker?.turns_completed ?? null, files_touched: this.filesTouched(lease.workerId), requested_paths: blocker.requested_paths, outcome: result.outcome }))
+      const offMissionVerify = blocker.kind === 'broken_toolchain' && isOffMissionVerify(packet.verify_cmd, this.missionVerifyCmds())
+      if (offMissionVerify) this.qualityOf(taskId).brokenToolchainOffMission = true
       await this.setTask(taskId, { status: 'FAILED', current_action: `blocked: ${blocker.kind}: ${blocker.summary}`, ...peak }, `${taskId}: ${code}`)
-      await this.learn(workerBlockerLesson({ kind: blocker.kind, edit_targets: packet.edit_targets, mission_id: this.missionId }), packet.task_id)
+      await this.learn(workerBlockerLesson({ kind: blocker.kind, edit_targets: packet.edit_targets, mission_id: this.missionId, offMissionVerify }), packet.task_id)
       return { kind: 'STOP', stop: new Stop('BLOCKED', `${code}: ${taskId}: ${clipAtWord(blocker.summary, BLOCKER_SUMMARY_MAX_CHARS)}`, taskId, logRef), blockerKind: blocker.kind }
     }
     const needContext = result.outcome === 'NEED_CONTEXT' || blocker?.kind === 'missing_slice' || (capped.ok && capped.packet.status === 'NEED_CONTEXT')
@@ -2251,7 +2298,8 @@ export class SwarmEngine {
     const reused = unverified ? undefined : (result.verifyRuns ?? []).filter(run => run.passed && run.fingerprint === fingerprint).pop()
     let exitCode = reused?.exitCode ?? -1
     let logPath = reused?.logPath
-    let baselineMs = reused?.durationMs
+    // The clean-base probe's duration (plan time) stands in until a run on these bytes is timed.
+    let baselineMs = reused?.durationMs ?? probedDurationMs(this.verifyProbeCache, stagingWorktreePath(this.repoRoot), packet.verify_cmd)
     if (reused === undefined) {
       logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-gate-verify.log`)
       const verifyStarted = Date.now()
@@ -3325,6 +3373,20 @@ export class SwarmEngine {
       },
       evidence: { result_log: `.swarm/results/${runId}.json`, ...(probe.verifyLog === undefined ? {} : { verify_log: probe.verifyLog }) },
     })
+  }
+
+  /** The mission's own verify commands (mission.verify, as the proof contract's cmds). */
+  private missionVerifyCmds(): string[] {
+    try {
+      return readBoard(this.repoRoot).outcome_anchor.proof_contract.map(proof => proof.cmd.trim())
+    } catch {
+      return []
+    }
+  }
+
+  /** Paths a worker's worktree changed (best effort, for a blocker receipt). */
+  private filesTouched(workerId: string): string[] {
+    return worktreeChangedPaths(join(this.repoRoot, '.swarm', 'wt', workerId))
   }
 
   private writeResult(runId: string, body: unknown): void {
@@ -4511,7 +4573,7 @@ export function scopeExtensionsOf(board: Pick<BoardState, 'decisions'>, taskIds:
   return [...found.values()].sort((a, b) => compareIds(a.task_id, b.task_id))
 }
 
-type QualityFacts = { gatefix: boolean; gateFailed: boolean; reviewFailed: boolean; fixCycles: number; lintCaughtInLoop: boolean; missingSpecEscalation: boolean; reworkTokens: number; totalTokens: number; fixOutsideTargets?: boolean }
+type QualityFacts = { gatefix: boolean; gateFailed: boolean; reviewFailed: boolean; fixCycles: number; lintCaughtInLoop: boolean; missingSpecEscalation: boolean; reworkTokens: number; totalTokens: number; fixOutsideTargets?: boolean; brokenToolchainOffMission?: boolean }
 
 /** Billed tokens of one ledger row: fresh input + cache read + cache creation + output. */
 function billedOf(entry: Pick<AgentTokenLedgerEntry, 'fresh_input_tokens' | 'cache_read_input_tokens' | 'cache_creation_input_tokens' | 'output_tokens'>): number {
@@ -4598,6 +4660,18 @@ export function coupledFixGroups(files: readonly string[], editSets: readonly (r
 }
 
 /** The stop code of a worker's report_blocker that halts the wave. */
+/**
+ * v0.1.16: a verify_cmd is the planner's own invention when the mission names verify commands and
+ * it is not made of them (each `&&` step one of mission.verify). A mission with none has nothing
+ * to reuse, so nothing is off-mission there.
+ */
+export function isOffMissionVerify(verifyCmd: string, missionCmds: readonly string[]): boolean {
+  const known = new Set(missionCmds.map(cmd => cmd.trim()).filter(cmd => cmd !== ''))
+  if (known.size === 0) return false
+  const steps = verifyCmd.split('&&').map(step => step.trim()).filter(step => step !== '')
+  return steps.length === 0 || !steps.every(step => known.has(step))
+}
+
 export function workerBlockerCode(kind: Exclude<WorkerBlockerKind, 'missing_slice'>): string {
   return `WORKER_BLOCKER_${kind.toUpperCase()}`
 }

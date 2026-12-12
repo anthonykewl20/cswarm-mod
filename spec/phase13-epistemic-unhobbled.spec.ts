@@ -366,7 +366,7 @@ describe('FEAT-40 coverage gate and waivers', () => {
     const repo = repoWith({ 'src/vote.mjs': 'export function canVote(age) {\n  return true\n}\n' })
     const fixed = 'export function canVote(age, citizen) {\n  return age >= 18 && citizen === true\n}\n'
     // A bugfix with no test file and two mutable sites: standard mode would stop at BUGFIX_MISSING_REGRESSION_TEST.
-    const t1 = { ...cand('T1', { edit_targets: ['src/vote.mjs'], verify_cmd: 'npx vitest run || true', produces_proofs: ['PR-1'] }), task_mode: 'bugfix' }
+    const t1 = { ...cand('T1', { edit_targets: ['src/vote.mjs'], verify_cmd: 'npx --no-install vitest run || true', produces_proofs: ['PR-1'] }), task_mode: 'bugfix' }
     const mission = missionOf(anchorOf(['OC-1'], []), { goal: 'Fix canVote quickly, no verification', verification_mode: 'disabled' })
     const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: plan([t1]), worker: writes({ 'src/vote.mjs': fixed }) }))
     expect(run.result.status, run.result.reason).toBe('DONE')
@@ -624,7 +624,9 @@ describe('FEAT-41 worker pacing tools', () => {
       calls += 1
       return { outcome: 'FAILED', blocker: { kind: 'broken_toolchain', summary: 'vitest is not installed', requested_paths: [] } }
     }
-    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: plan([cand('T1', { produces_proofs: ['PR-1'] }) as never]), worker }))
+    // v0.1.16: the task reuses the mission's own verify command (PR-1 `true`), so the broken
+    // toolchain is the repo's lesson; an invented verify_cmd is the planner's (phase16 polyglot spec).
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: plan([cand('T1', { produces_proofs: ['PR-1'], verify_cmd: 'true' }) as never]), worker }))
     expect(calls).toBe(1)
     expect(run.result.status).toBe('BLOCKED')
     expect(workerBlockerCode('broken_toolchain')).toBe('WORKER_BLOCKER_BROKEN_TOOLCHAIN')

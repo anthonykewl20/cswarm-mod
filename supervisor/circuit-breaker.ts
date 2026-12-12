@@ -355,6 +355,36 @@ export function truncateDeterministic(text: string, max: number): string {
   return `${(space >= max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`
 }
 
+/** v0.1.16: the result file of a worker that ended through report_blocker (no JSON packet expected). */
+export type BlockerReceipt = {
+  outcome: string
+  blocker: { code: string; kind: string; reason: string; turn: number | null; files_touched: string[]; requested_paths: string[] }
+  packet: null
+  rejected: null
+}
+
+/**
+ * The structured receipt `.swarm/results/<worker>.json` holds when a worker stops on report_blocker:
+ * the blocker code, its reason (control characters flattened, at most 600 chars), the turn it
+ * stopped on, and the files its worktree had touched. It replaces "the final answer holds no JSON
+ * packet", which blamed a worker that did exactly what it was told.
+ */
+export function blockerReceipt(input: { code: string; kind: string; reason: string; turn: number | null; files_touched: readonly string[]; requested_paths?: readonly string[]; outcome?: string }): BlockerReceipt {
+  return {
+    outcome: input.outcome ?? 'FAILED',
+    blocker: {
+      code: input.code,
+      kind: input.kind,
+      reason: truncateDeterministic(clean(input.reason), 600),
+      turn: input.turn !== null && Number.isSafeInteger(input.turn) && input.turn >= 0 ? input.turn : null,
+      files_touched: [...new Set(input.files_touched)].sort(),
+      requested_paths: [...new Set(input.requested_paths ?? [])].sort(),
+    },
+    packet: null,
+    rejected: null,
+  }
+}
+
 /**
  * The worker's answer as a bounded ResultPacket: the first JSON object in its final text (prose
  * with no JSON is refused; long prose is never mined), unknown fields dropped, paths normalized,

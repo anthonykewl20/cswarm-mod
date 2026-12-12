@@ -35,6 +35,8 @@ export type PlanCheckContext = {
   tasks?: readonly PlanCheckTask[]
   /** One-way signals of an edited file (from its content); absent means no door check (W1-A F15: never from the path alone). */
   oneWaySignals?: (path: string) => string[]
+  /** v0.1.16 P2-5: the signals that keep a `refactor` playbook card one_way (settlement money, schema, auth, destructive-db, prod-deploy). */
+  refactorDoorSignals?: (path: string) => string[]
   /** v0.1.16 audit: a file's 1-hop local imports (repoImportsOf); absent means no import-edge seam check. */
   importsOf?: (path: string) => readonly string[]
   /** v0.1.16 audit: a task's wave from the actual packing; absent (or unknown) means the transitive depends_on closure. */
@@ -221,7 +223,7 @@ function cardIssues(task: PlanCheckTask, ctx: PlanCheckContext): PlanIssue[] {
   }
 
   if (card.door_type === 'two_way' && ctx.oneWaySignals !== undefined) {
-    const signalsOf = ctx.oneWaySignals
+    const signalsOf = card.playbook === 'refactor' && ctx.refactorDoorSignals !== undefined ? ctx.refactorDoorSignals : ctx.oneWaySignals
     for (const target of list(task.edit_targets)) {
       const signals = signalsOf(filePathOf(target))
       if (signals.length > 0) {
