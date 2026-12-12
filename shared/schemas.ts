@@ -1176,6 +1176,35 @@ export type ReviewNormalization = {
   rows: MatrixEntry[]
 }
 
+/** FIX-LIVE-1c: the review packet's top-level verdict fields, read by `readReviewVerdict`. */
+const REVIEW_VERDICT_FIELDS = ['verdict', 'spec_verdict', 'standards_verdict'] as const
+
+/** FIX-LIVE-1c: the nine top-level fields of a `ReviewPacket`; a repair key outside them is dropped. */
+const REVIEW_PACKET_FIELDS: ReadonlySet<string> = new Set([
+  'verdict', 'spec_verdict', 'standards_verdict', 'standards_findings', 'outcome_matrix', 'invariant_matrix', 'proof_matrix', 'fixes', 'summary',
+])
+
+/**
+ * FIX-LIVE-1c: a top-level verdict as the tolerant reader sees it, as row statuses are read:
+ * trimmed and upper-cased, with FAILED -> FAIL and PASSED -> PASS. Fail closed: any other string
+ * naming a failure word (FAIL, REJECT, BLOCK) is FAIL. Anything else is returned unchanged, so
+ * validation still names it broken and a repair may supply it.
+ */
+export function readReviewVerdict(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const word = value.trim().toUpperCase()
+  if (word === 'PASS' || word === 'PASSED') return 'PASS'
+  if (word === 'FAIL' || word === 'FAILED' || /FAIL|REJECT|BLOCK/.test(word)) return 'FAIL'
+  return value
+}
+
+/** FIX-LIVE-1c: a packet's verdict fields read by `readReviewVerdict` (other fields as they are). */
+function withReadVerdicts(packet: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...packet }
+  for (const field of REVIEW_VERDICT_FIELDS) if (Object.hasOwn(out, field) && out[field] !== undefined) out[field] = readReviewVerdict(out[field])
+  return out
+}
+
 const MATRIX_FAMILIES: readonly (readonly ['outcome_matrix' | 'invariant_matrix' | 'proof_matrix', RegExp])[] = [
   ['outcome_matrix', OC_ID],
   ['invariant_matrix', INV_ID],
@@ -1235,7 +1264,7 @@ export function normalizeReviewPacket(value: unknown, options: { requiredIds: re
   out.rows = order.map(id => byId.get(id) as MatrixEntry)
   out.missing = options.requiredIds.filter(id => !byId.has(id))
   const tableOf = (table: string) => out.rows.filter(entry => MATRIX_FAMILIES.find(([name]) => name === table)?.[1].test(entry.id) === true)
-  const routed = { ...value, outcome_matrix: tableOf('outcome_matrix'), invariant_matrix: tableOf('invariant_matrix'), proof_matrix: tableOf('proof_matrix') }
+  const routed = { ...withReadVerdicts(value), outcome_matrix: tableOf('outcome_matrix'), invariant_matrix: tableOf('invariant_matrix'), proof_matrix: tableOf('proof_matrix') }
   const checked = validateReviewPacket(routed)
   if (checked.ok) out.packet = checked.value
   else out.errors.push(...checked.errors)
@@ -1264,7 +1293,7 @@ function keptRepairIds(base: ReviewRepairBase): Set<string> {
 
 /** FIX-LIVE-1b: a non-matrix field the first packet already gave validly; a repair cannot replace it. */
 function fieldStands(first: Record<string, unknown>, base: ReviewRepairBase, field: string): boolean {
-  if (first[field] === undefined) return false
+  if (!Object.hasOwn(first, field) || first[field] === undefined) return false
   const prefix = `$.${field}`
   return !base.errors.some(error => error.startsWith(prefix) && /^[.[:\s]|^$/.test(error.slice(prefix.length)))
 }
@@ -1274,8 +1303,20 @@ const isMatrixField = (field: string) => MATRIX_FAMILIES.some(([table]) => table
 /** One repair row dropped because its id's first row stands: the kept status and what the repair said. */
 export type RestatedRepairRow = { id: string; kept: MatrixStatus; discarded: string }
 
-/** What a merge discards of a repair: restated rows and top-level fields it may not override. */
-export type ReviewRepairDiscards = { restated: RestatedRepairRow[]; fields: string[] }
+/**
+ * What a merge discards of a repair: restated rows, top-level fields it may not override, and
+ * (FIX-LIVE-1c) its keys outside the review packet's fields. Prototype names are never listed.
+ */
+export type ReviewRepairDiscards = { restated: RestatedRepairRow[]; fields: string[]; unknown: string[] }
+
+/** FIX-LIVE-1c: a name `Object.prototype` carries (`constructor`, `__proto__`, ...): never merged, never noted. */
+const isPrototypeName = (key: string) => key in Object.prototype
+
+/** FIX-LIVE-1c: the repair's own top-level keys that are review packet fields (matrices excluded). */
+const repairFieldsOf = (repair: Record<string, unknown>) => Object.keys(repair).filter(field => REVIEW_PACKET_FIELDS.has(field) && !isMatrixField(field))
+
+/** FIX-LIVE-1c: a field's value as the reader compares it (verdicts read by `readReviewVerdict`). */
+const comparable = (field: string, value: unknown) => JSON.stringify((REVIEW_VERDICT_FIELDS as readonly string[]).includes(field) ? readReviewVerdict(value) : value)
 
 /**
  * FIX-LIVE-1b: what `mergeReviewRepair` will drop from this repair. `restated`: rows for ids whose
@@ -1297,11 +1338,10 @@ export function reviewRepairDiscards(first: unknown, base: ReviewRepairBase, rep
     else if (!prior.discarded.split('/').includes(said)) prior.discarded = `${prior.discarded}/${said}`
   }
   const fields = isRecord(repair)
-    ? Object.keys(repair).filter(
-        field => !isMatrixField(field) && fieldStands(firstRecord, base, field) && JSON.stringify(repair[field]) !== JSON.stringify(firstRecord[field]),
-      )
+    ? repairFieldsOf(repair).filter(field => fieldStands(firstRecord, base, field) && comparable(field, repair[field]) !== comparable(field, firstRecord[field]))
     : []
-  return { restated: [...byId.values()], fields }
+  const unknown = isRecord(repair) ? Object.keys(repair).filter(key => !REVIEW_PACKET_FIELDS.has(key) && !isPrototypeName(key)) : []
+  return { restated: [...byId.values()], fields, unknown }
 }
 
 /** FIX-LIVE-1: the ids a schema repair restated although their first row stands (see `reviewRepairDiscards`). */
@@ -1317,6 +1357,8 @@ export function restatedRepairIds(base: ReviewRepairBase, repair: unknown): stri
  * first one and the duplicate rule fails closed when they disagree. Top-level fields: the first
  * packet's, and the repair's only where the first packet's field was missing or named broken by
  * its validation (`$.<field>` errors). Malformed rows of the first packet are dropped.
+ * FIX-LIVE-1c: only the repair's own keys among the review packet's fields are read; any other
+ * key (an unknown field, a prototype name such as `constructor` or `__proto__`) is dropped.
  */
 export function mergeReviewRepair(first: unknown, base: ReviewRepairBase, repair: unknown): Record<string, unknown> {
   const firstRecord = isRecord(first) ? first : {}
@@ -1325,7 +1367,7 @@ export function mergeReviewRepair(first: unknown, base: ReviewRepairBase, repair
   const rows = [...base.rows, ...matrixRowsOf(patch).filter(row => !kept.has(rowIdOf(row)))]
   const pick = (pattern: RegExp) => rows.filter(row => pattern.test(rowIdOf(row)))
   const other = rows.filter(row => !MATRIX_FAMILIES.some(([, pattern]) => pattern.test(rowIdOf(row))))
-  const fills = Object.fromEntries(Object.entries(patch).filter(([field]) => !isMatrixField(field) && !fieldStands(firstRecord, base, field)))
+  const fills = Object.fromEntries(repairFieldsOf(patch).filter(field => !fieldStands(firstRecord, base, field)).map(field => [field, patch[field]]))
   return { ...firstRecord, ...fills, outcome_matrix: [...pick(OC_ID), ...other], invariant_matrix: pick(INV_ID), proof_matrix: pick(PR_ID) }
 }
 

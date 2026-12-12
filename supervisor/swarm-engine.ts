@@ -3700,6 +3700,7 @@ export class SwarmEngine {
     const seen = [first]
     const restated = new Map<string, RestatedRepairRow>()
     const ignoredFields = new Set<string>()
+    const droppedKeys = new Set<string>()
     for (let ask = 1; ask <= REVIEW_REPAIR_MAX_ASKS; ask++) {
       const cause = reviewRepairCause(current)
       await this.decide(`REVIEW_SCHEMA_REPAIR ${runId}: ${ask} ask (${cause})`)
@@ -3724,6 +3725,7 @@ export class SwarmEngine {
       const discards = reviewRepairDiscards(packet, current, repair.packet)
       for (const row of discards.restated) if (!restated.has(row.id)) restated.set(row.id, row)
       for (const field of discards.fields) ignoredFields.add(field)
+      for (const key of discards.unknown) droppedKeys.add(key.length > 40 ? `${key.slice(0, 39)}…` : key)
       packet = mergeReviewRepair(packet, current, repair.packet)
       current = normalizeReviewPacket(packet, options)
       seen.push(current)
@@ -3731,6 +3733,7 @@ export class SwarmEngine {
         const notes = [
           ...(restated.size > 0 ? [`repair restated (first verdict stands): ${boundedIds([...restated.values()].map(row => `${row.id} ${row.kept} (repair said ${row.discarded}, ignored)`), 4)}`] : []),
           ...(ignoredFields.size > 0 ? [`repair fields ignored (first value stands): ${boundedIds([...ignoredFields], 6)}`] : []),
+          ...(droppedKeys.size > 0 ? [`repair unknown fields dropped: ${boundedIds([...droppedKeys], 6)}`] : []),
           ...note(...seen),
         ]
         await this.decide(`REVIEW_SCHEMA_REPAIR ${runId}: repaired by ${repairId}${notes.length > 0 ? ` (${notes.join('; ')})` : ''}`)

@@ -730,7 +730,7 @@ export function buildReviewRepairPrompt(prompt: BuiltPrompt, facts: ReviewRepair
   const head = [
     '<SCHEMA_REPAIR>',
     'Your review packet could not be validated. Reply with exactly one JSON object holding rows only for the ids listed as missing or malformed below, each in the table of its id prefix (outcome_matrix, invariant_matrix, proof_matrix) as {"id","status":"PASS|FAIL|UNPROVEN","evidence"}.',
-    'Rows for ids not listed are ignored. Add any other field below only if it is listed as broken; any other field is ignored.',
+    'Rows for ids not listed are ignored, unless a last line says more ids did not fit. Add any other field below only if it is listed as broken; any other field is ignored.',
   ]
   const ids = [...facts.missing.map(id => ['missing', clean(id)] as const), ...facts.malformed.map(id => ['malformed', clean(id)] as const)]
   const cut = (line: string) => (line.length > REVIEW_REPAIR_LINE_MAX ? `${line.slice(0, REVIEW_REPAIR_LINE_MAX - 1)}…` : line)
@@ -749,7 +749,7 @@ export function buildReviewRepairPrompt(prompt: BuiltPrompt, facts: ReviewRepair
       }
       if (line !== '') lines.push(cut(line))
     }
-    if (count < ids.length) lines.push(`and ${ids.length - count} more: send a row for every required id your packet lacks`)
+    if (count < ids.length) lines.push(`and ${ids.length - count} more not listed: send a row for every required id (rows for ids that already stand are ignored)`)
     return lines
   }
   const fits = (lines: readonly string[]) =>
