@@ -98,14 +98,18 @@ const STATUS_NUMBER = /(?<![\w.-])([1-5]\d\d)(?![\w.-])/g
 const STATUS_BEFORE = /(?:status|http|code|respon\w*|return\w*|repl\w*|answer\w*|fail\w* with|reject\w* with)\W{0,3}(?:code\W{0,3})?(?:of\W{0,2})?(?:an?\W{1,2})?(?:http\W{0,2})?$/i
 const STATUS_AFTER = /^\s*(?:status|response|error|conflict|not found|created|accepted|bad request|unauthori[sz]ed|forbidden|too many|unprocessable|ok\b|no content|gone|internal|service unavailable|payment required|precondition|locked|redirect|moved|see other|temporary)/i
 
-/** Verbatim literals of one text, in order of appearance. */
-export function extractLiterals(text: string): string[] {
+/**
+ * Verbatim literals of one text, in order of appearance. `quoted: false` skips quoted and
+ * backticked prose (v0.1.17 live gate: ticket evidence such as DEV site names, a DB table, alert
+ * codes and UI copy) and keeps only code-shaped literals: headers, CAPS codes, statuses, exports.
+ */
+export function extractLiterals(text: string, options: { quoted?: boolean } = {}): string[] {
   const found: { at: number; value: string }[] = []
   const add = (at: number, value: string) => {
     const trimmed = value.trim()
     if (trimmed.length >= 2 && trimmed.length <= LITERAL_MAX_CHARS) found.push({ at, value: trimmed })
   }
-  for (const hit of text.matchAll(QUOTED)) add(hit.index ?? 0, hit[2] as string)
+  if (options.quoted !== false) for (const hit of text.matchAll(QUOTED)) add(hit.index ?? 0, hit[2] as string)
   for (const hit of text.matchAll(X_HEADER)) add(hit.index ?? 0, hit[0])
   for (const header of KNOWN_HEADERS) {
     const pattern = new RegExp(`(?<![\\w-])${header}(?![\\w-])`, 'g')
@@ -148,7 +152,10 @@ function readCapped(abs: string, max: number): string | undefined {
   }
 }
 
-/** The mission's verbatim literals, then the hydrated context file's, deduplicated, at most LITERALS_MAX. */
+/**
+ * The mission's verbatim literals, then the hydrated context file's code-shaped ones (never its
+ * quoted ticket prose: evidence, not deliverables), deduplicated, at most LITERALS_MAX.
+ */
 export function missionLiteralsOf(repoRoot: string, mission: PlanScaffoldMission): string[] {
   const record = unwrapMission(mission)
   const out = new Set<string>()
@@ -156,7 +163,7 @@ export function missionLiteralsOf(repoRoot: string, mission: PlanScaffoldMission
   const id = typeof record.mission_id === 'string' ? record.mission_id : typeof record.id === 'string' ? record.id : undefined
   if (id !== undefined && SAFE_ID.test(id) && !id.includes('..')) {
     const context = readCapped(join(repoRoot, '.swarm', 'context', `${id}-context.md`), CONTEXT_MAX_BYTES)
-    if (context !== undefined) for (const literal of extractLiterals(context)) out.add(literal)
+    if (context !== undefined) for (const literal of extractLiterals(context, { quoted: false })) out.add(literal)
   }
   return [...out].slice(0, LITERALS_MAX)
 }

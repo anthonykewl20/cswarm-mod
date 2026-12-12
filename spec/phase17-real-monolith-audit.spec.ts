@@ -24,6 +24,7 @@ import { CswarmError } from '../supervisor/support'
 import { describeSplit } from '../supervisor/swarm-engine'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransportRequest } from '../supervisor/transport'
+import { missionLiteralsOf } from '../supervisor/plan-prep'
 import { buildSessionTools } from '../supervisor/transport'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
@@ -379,5 +380,27 @@ describe('4. live gate run 1 (PLAN_NOT_WRITTEN): a card edited after measurement
     const unmeasured = { ...candidate, receipt_hash: 'b'.repeat(64), spec_card: { ...CARD, literal_note: 'x' } }
     await call('plan_waves', { tasks: [unmeasured] })
     expect((planned[0]?.[0]?.spec_card as Record<string, unknown>).literal_note).toBe('x')
+  })
+})
+
+describe('5. live gate run 2 (PLAN_NOT_WRITTEN): quoted ticket evidence in the context file is not a deliverable literal', () => {
+  // Live #4150/#4151 run 2: 8 of 9 refusals were PLAN_CHECK_DROPPED_LITERAL for DEV site names, a DB
+  // table, alert codes and UI copy quoted in the ticket's "Found on live DEV" paragraph.
+  const CONTEXT = [
+    '# Mission context: health-confirm',
+    '',
+    'Found on live DEV on 2026-12-12 in `site_health_transitions` (last 24h). `rca3088x-d2` and `apm-woo-retained-1211` go healthy -> critical -> healthy with "Your WordPress admin area is not responding." (`application_health`, "Found in the last health check.").',
+    'They fill `failed_jobs` and trip `queue.dlq.threshold_breached` / `queue.dlq.burst_detected`.',
+    'A held payout fails with PAYOUT_LOCKED and the X-Health-Round header.',
+    '',
+  ].join('\n')
+  const MISSION = { mission_id: 'health-confirm', goal: 'Confirm application_health over two rounds', acceptance: ["A single critical round gives status 'unknown', reason_key `application_unconfirmed`"], scope: ['backend'] }
+
+  it('context quotes are not required; the mission texts and code-shaped context literals still are', () => {
+    const repo = tempRepo()
+    repo.write('.swarm/context/health-confirm-context.md', CONTEXT)
+    const literals = missionLiteralsOf(repo.root, MISSION as never)
+    for (const evidence of ['site_health_transitions', 'rca3088x-d2', 'apm-woo-retained-1211', 'Found in the last health check.', 'queue.dlq.threshold_breached', 'queue.dlq.burst_detected', 'failed_jobs']) expect(literals).not.toContain(evidence)
+    for (const required of ['unknown', 'application_unconfirmed', 'PAYOUT_LOCKED', 'X-Health-Round']) expect(literals).toContain(required)
   })
 })
