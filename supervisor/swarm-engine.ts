@@ -240,23 +240,20 @@ export const GATE_REPAIR_CODES: ReadonlySet<string> = new Set([
   'ONE_WAY_DOOR_UNPROVEN',
   'ONE_WAY_DOOR_WAIVER_REFUSED',
 ])
-/** The SDK's turn-limit ending: thrown as "Reached maximum number of turns (N)", or a result of subtype error_max_turns. */
-const TURN_LIMIT_TEXT = /maximum number of turns|error_max_turns/i
 /**
- * FIX-LIVE-5: how a gate-repair pass ended without a result packet, when the ending says nothing
- * against its edits: its turn limit (the SDK's error text, or every turn used with no error), or a
- * clean exit whose answer holds no JSON. undefined for any other ending (a transport error, a
- * blocker, a hard cap, an abort, a malformed packet): those still fail closed.
+ * The SDK's turn-limit error, whole: the CLI's "Reached maximum number of turns (N)", which the SDK
+ * throws wrapped as "Claude Code returned an error result: <text>" (the live run's exact shape).
  */
-export function packetlessRepairEnding(result: Pick<AgentTransportResult, 'outcome' | 'error' | 'blocker' | 'ledgerEntry'>, capped: { ok: boolean; code?: string }): { maxTurns: boolean; detail: string } | undefined {
-  if (capped.ok || result.blocker !== undefined) return undefined
-  if (result.outcome === 'FAILED') {
-    if (result.error !== undefined) return TURN_LIMIT_TEXT.test(result.error) ? { maxTurns: true, detail: oneLine(result.error, 200) } : undefined
-    const { turns_completed: turns, max_turns: max } = result.ledgerEntry
-    return max !== undefined && turns >= max ? { maxTurns: true, detail: `used ${turns}/${max} turns` } : undefined
-  }
-  if ((result.outcome === 'COMPLETED' || result.outcome === 'SOFT_CAPPED') && capped.code === 'NON_JSON_OUTPUT') return { maxTurns: false, detail: `${result.outcome.toLowerCase()} with no JSON packet` }
-  return undefined
+const TURN_LIMIT_ERROR = /^(?:Claude Code returned an error result: )?Reached maximum number of turns \(\d+\)$/
+/**
+ * FIX-LIVE-5 / 5b: a gate-repair pass that ended on the SDK's max-turns error with no JSON in its
+ * answer: the one ending that says nothing against its edits. undefined for every other ending (a
+ * clean or soft-capped exit with prose, a malformed or present packet, a crash with no error text,
+ * any other error, a blocker): those fail as before.
+ */
+export function packetlessRepairEnding(result: Pick<AgentTransportResult, 'outcome' | 'error' | 'blocker'>, capped: { ok: boolean; code?: string }): { maxTurns: true; detail: string } | undefined {
+  if (capped.ok || capped.code !== 'NON_JSON_OUTPUT' || result.blocker !== undefined || result.outcome !== 'FAILED') return undefined
+  return result.error !== undefined && TURN_LIMIT_ERROR.test(result.error.trim()) ? { maxTurns: true, detail: oneLine(result.error, 200) } : undefined
 }
 /**
  * v0.1.16 (100x): the verify-ledger gate stops. PROPERTY_VIOLATED: a touched block / seam model
@@ -2093,27 +2090,25 @@ export class SwarmEngine {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${code} (gate repair changed nothing)`)
       return { kind: 'STOP', stop: new Stop('FAILED', `${first.reason} (gate repair ${runId} changed no edit target)`, taskId, first.logPath) }
     }
-    // FIX-LIVE-5: a repair that ends at its turn limit (or exits cleanly) without a packet is judged by
-    // the gates on its edits, not by the missing self-report: the first pass's DONE packet stands as
-    // the claims record. Any other packet-less ending still fails closed in postWorkerGate.
-    let claims: { packet: ResultPacket; from: string } | undefined
-    let ending: { maxTurns: boolean; detail: string } | undefined
+    // FIX-LIVE-5: a repair that ends on the SDK's max-turns error without a packet is judged by the
+    // gates on its edits, not by the missing self-report: the first pass's DONE packet stands as the
+    // claims record. Any other ending (5b: prose, a malformed packet) still fails in postWorkerGate.
+    let claims: { packet: ResultPacket; from: string; note: string } | undefined
+    let ending: { maxTurns: true; detail: string } | undefined
     if (!this.controller.signal.aborted) {
       ending = packetlessRepairEnding(result, capResultPacket(result.packet ?? result.finalText, taskId, `.swarm/results/${runId}.json`))
       const firstCapped = ending === undefined ? undefined : capResultPacket(input.firstResult.packet ?? input.firstResult.finalText, taskId, `.swarm/results/${input.firstRunId}.json`)
       if (ending !== undefined && firstCapped?.ok === true && firstCapped.packet.status === 'DONE') {
-        claims = { packet: firstCapped.packet, from: input.firstRunId }
-        const how = ending.maxTurns ? 'ended at max turns without a packet' : 'ended without a packet'
+        claims = { packet: firstCapped.packet, from: input.firstRunId, note: `gate repair ${runId} ended at max turns; its gates were re-run; these claims are from ${input.firstRunId}, before its edits` }
         await this.transact(draft => {
-          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId} ${how}; gates re-run on its edits, ${input.firstRunId}'s packet kept as the claims record (${ending?.detail ?? ''})`, 600) })
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId} ended at max turns without a packet; gates re-run on its edits, ${input.firstRunId}'s packet kept as the claims record (${ending?.detail ?? ''})`, 600) })
         })
       } else ending = undefined
     }
     let healed = await this.postWorkerGate(wave, repairLease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role, claims)
     if (healed.kind === 'STOP' && ending !== undefined && healed.stop.kind === 'FAILED') {
-      const how = ending.maxTurns ? 'ended at max turns without a packet' : 'ended without a packet'
       const stop = healed.stop
-      healed = { ...healed, stop: new Stop(stop.kind, `${stop.reason} (gate repair ${runId} ${how}: ${ending.detail})`, stop.taskId, stop.logPath, stop.question, stop.planFault) }
+      healed = { ...healed, stop: new Stop(stop.kind, `${stop.reason} (gate repair ${runId} ended at max turns without a packet: ${ending.detail})`, stop.taskId, stop.logPath, stop.question, stop.planFault) }
     }
     if (healed.kind === 'READY') {
       // v0.1.16 (100x): the proof summary's self_healed count.
@@ -2174,8 +2169,8 @@ export class SwarmEngine {
     peak: { turn: number; step_context_tokens: number; peak_step_context_tokens: number },
     probe: GateProbe = { verifyExit: null },
     role: LedgerRole = 'worker',
-    /** FIX-LIVE-5: a packet-less gate repair is gated against its first pass's packet. */
-    claims?: { packet: ResultPacket; from: string },
+    /** FIX-LIVE-5: a packet-less gate repair is gated against its first pass's packet; `note` heads its assumptions for the reviewer. */
+    claims?: { packet: ResultPacket; from: string; note: string },
   ): Promise<WorkerOutcome> {
     const taskId = lease.taskId
     const packet = lease.packet
@@ -2184,7 +2179,8 @@ export class SwarmEngine {
     const logRef = `.swarm/results/${runId}.json`
     const own = capResultPacket(result.packet ?? result.finalText, taskId, logRef)
     const borrowed = !own.ok && claims !== undefined
-    const capped: CappedResult = borrowed ? { ok: true, packet: claims.packet, notesTruncated: false } : own
+    // FIX-LIVE-5b: the reviewer reads the borrowed claims with a note that they predate the repair.
+    const capped: CappedResult = borrowed ? { ok: true, packet: { ...claims.packet, assumptions: [claims.note, ...(claims.packet.assumptions ?? [])] }, notesTruncated: false } : own
     this.writeResult(runId, { outcome: result.outcome, packet: own.ok ? own.packet : null, rejected: own.ok ? null : own.reason, ...(borrowed ? { claims_from: claims.from } : {}), breaker: result.breaker ?? null })
     // A fixer's dispositions are claims, checked mechanically before the next review.
     if (role === 'fix_worker') this.fixDispositions.set(taskId, capped.ok ? (capped.packet.dispositions ?? []) : [])
