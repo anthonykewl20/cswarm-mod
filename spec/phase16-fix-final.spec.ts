@@ -180,16 +180,26 @@ describe('FIX-FINAL F3 · prompt and tool text: verbatim_literals holds only the
 // =============================================================================================
 // F4: a revert mutant whose check crashes is never a catch (one classifier, the engine path)
 
-describe('FIX-FINAL F4 · an engine one-way revert whose check exits 7 is not detected', () => {
-  it('a no-site JS change whose base bytes make the runner exit 7 is UNPROVEN, naming the crashed check', { timeout: SLOW }, async () => {
+describe('FIX-FINAL F4 · an engine one-way revert whose check is killed by a signal or cannot run is not detected', () => {
+  it('a no-site JS change whose base bytes make the runner die by SIGKILL is UNPROVEN, naming the crashed check', { timeout: SLOW }, async () => {
     const VERIFY = 'node --test --test-isolation=none'
-    const BASE = "export const MODE = 'off'\nif (MODE === 'off') process.exit(7)\n"
-    const NEXT = "export const MODE = 'on'\nif (MODE === 'off') process.exit(7)\n"
+    const BASE = "export const MODE = 'off'\nif (MODE === 'off') process.kill(process.pid, 'SIGKILL')\n"
+    const NEXT = "export const MODE = 'on'\nif (MODE === 'off') process.kill(process.pid, 'SIGKILL')\n"
     const TEST = "import { test } from 'node:test'\nimport { MODE } from '../src/mode.js'\ntest('loads', () => { void MODE })\n"
     const repo = repoWith({ 'package.json': PKG, 'src/mode.js': BASE, 'test/mode.test.js': TEST })
     const { run } = await oneWay(repo, ['src/mode.js'], { 'src/mode.js': NEXT }, VERIFY)
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: one-way door: restoring src\/mode\.js \(\.js, no mutable changed line\) .*\(\d+ check\(s\) crashed or timed out on it: no real kill\)/)
+  })
+
+  it('a mocha-style verify_cmd that exits 3 on the revert mutant is a real kill: the one-way task is DONE', { timeout: SLOW }, async () => {
+    const VERIFY = "sh -c 'node --test --test-isolation=none || exit 3'"
+    const BASE = "export const MODE = 'off'\n"
+    const NEXT = "export const MODE = 'on'\n"
+    const TEST = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { MODE } from '../src/mode.js'\ntest('mode is on', () => { assert.equal(MODE, 'on') })\n"
+    const repo = repoWith({ 'package.json': PKG, 'src/mode.js': BASE, 'test/mode.test.js': TEST })
+    const { run } = await oneWay(repo, ['src/mode.js'], { 'src/mode.js': NEXT }, VERIFY)
+    expect(run.result.status, run.result.reason).toBe('DONE')
   })
 })
 

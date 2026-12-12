@@ -327,7 +327,7 @@ Every item the v0.1.16 audit blocks left as a known limit or deferred, in one pl
   - In `refactor` mode, a JS file with no mutable changed line whose revert mutant survives is accepted and labelled `behaviour-preserving refactor (unproven)` in the decisions log.
   - A task-owned PR-* of type `manual_check` is never run, so a one-way task whose only owned check is one passes plan time and fails honestly with `ONE_WAY_DOOR_UNPROVEN` after one gatefix pass.
   - A non-JS-only one-way task rests on its four gates (waivers, strict audit, agent-lint, PR-*); its revert is advisory, so a release.yml edit that no check reads ships with an `advisory:` note. Beside a JS file the non-JS files are proven together by one revert mutant, so a check that reads one of them vouches for its non-JS siblings.
-  - A check exit other than 0, 1 or 2 counts as a crash, never a kill. A runner that exits with its failure count (mocha) at 3 or more failures is therefore read as crashed, and a revert it catches is reported as uncaught.
+  - A shell check counts as crashed, never a kill, only when a signal killed it (exit 128 or more) or it could not run (126 or 127). Every other non-zero exit, 1 to 125, is an assertion verdict and a real kill, so a runner that exits with its failure count (mocha) or a `set -e` script passing through a failing command's code still proves a one-way door.
   - The literal-spray refusal is a count rule (3 or more literals in 3 or more cards): a plan where every task genuinely writes the same 3 literals must still give each task only its own.
   - Money by path uses 7 strong words on path-segment boundaries; `src/escrowed.js` and `PaymentIcon.tsx` do not match.
 - **Verify honesty (W1-B: P1-4, P1-5, P1-7, P1-8).**

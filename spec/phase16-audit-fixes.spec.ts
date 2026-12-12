@@ -225,7 +225,7 @@ describe('P0-3 · a one-way door is provable: the Y7 package.json-only task is D
   })
 
   // FIX-FINAL F4: both real paths share one classifier (mutantOutcome): a `verify run`/`mutate` model
-  // that dies (exit 7) and an engine one-way mutant whose runner exits 7 are each counted killed, never
+  // that dies (SIGKILL) and an engine one-way mutant whose runner is killed by a signal are each counted killed, never
   // a real kill, and the pure rules agree.
   it('P0-3 x W1-B: the one-way proof and verify mutate agree on a real kill (a timeout or crash is never one)', { timeout: SLOW * 2 }, async () => {
     const tally = (killed: number, tested: number, timed_out: number, crashed = 0) => ({ killed, tested, timed_out, crashed, total_sites: tested, survivors: [], baseline_ms: 1, cap: 12 })
@@ -241,11 +241,11 @@ describe('P0-3 · a one-way door is provable: the Y7 package.json-only task is D
     expect(mutantsHold({ tested: 3, killed: 1, timedOut: 2 } as never)).toBe(true)
     expect(mutantVerdict(row, FULL, tally(3, 3, 2) as never).ok).toBe(true)
     expect([mutantOutcome({ failed: true, timedOut: false, crashed: false }), mutantOutcome({ failed: true, timedOut: true, crashed: false }), mutantOutcome({ failed: true, timedOut: false, crashed: true }), mutantOutcome({ failed: false, timedOut: false, crashed: false })]).toEqual(['killed', 'timed_out', 'crashed', 'survived'])
-    expect([1, 2, 7, 126, 127, 137].map(revertOutcomeOf)).toEqual(['killed', 'killed', 'crashed', 'crashed', 'crashed', 'crashed'])
+    expect([1, 2, 3, 7, 125, 126, 127, 134, 137].map(revertOutcomeOf)).toEqual(['killed', 'killed', 'killed', 'killed', 'killed', 'crashed', 'crashed', 'crashed', 'crashed'])
 
-    // Real path 1: `verify run` (which re-mutates). The blind model's only "kill" is the mutant that makes the runner exit 7.
+    // Real path 1: `verify run` (which re-mutates). The blind model's only "kill" is the mutant that SIGKILLs the runner.
     const verifyRepo = tempRepo()
-    verifyRepo.write('src/dispatcher.mjs', "const LIMIT = 2\nif (LIMIT !== 2) process.exit(7)\nexport function dispatch(used, limit) {\n  return used >= 0 && used < limit ? used + 1 : -1\n}\n")
+    verifyRepo.write('src/dispatcher.mjs', "const LIMIT = 2\nif (LIMIT !== 2) process.kill(process.pid, 'SIGKILL')\nexport function dispatch(used, limit) {\n  return used >= 0 && used < limit ? used + 1 : -1\n}\n")
     verifyRepo.write('verify/models/gate.model.mjs', BLIND_MODEL)
     verifyRepo.write('verify/ledger.tsv', serializeVerifyLedger([{ property_id: 'gate', kind: 'block', tier: 'unverified', status: 'never_run', covered_files: ['src/dispatcher.mjs'], files_sha256: '-', model_export: 'verify/models/gate.model.mjs#gateModel', red_proven: false, mutants: '-', updated_commit: '-' }]))
     let out = ''
@@ -254,9 +254,9 @@ describe('P0-3 · a one-way door is provable: the Y7 package.json-only task is D
     expect(code).toBe(1)
 
     // Real path 2: an engine one-way mission. The runner shares the test process (--test-isolation=none), so the
-    // `!==` -> `===` mutant exits it 7: counted killed by the mutation gate, never a real kill for the one-way door.
+    // `!==` -> `===` mutant SIGKILLs it: counted killed by the mutation gate, never a real kill for the one-way door.
     const VERIFY = 'node --test --test-isolation=none test/*.test.js'
-    const LIM = "const LIMIT = 2\nif (LIMIT !== 2) process.exit(7)\nexport const lim = n => n\n"
+    const LIM = "const LIMIT = 2\nif (LIMIT !== 2) process.kill(process.pid, 'SIGKILL')\nexport const lim = n => n\n"
     const LIM_TEST = "import { test } from 'node:test'\nimport { lim } from '../src/lim.js'\ntest('loads', () => { lim(1) })\n"
     const PKG = '{ "name": "shop", "private": true, "type": "module", "version": "1.0.0" }\n'
     const engineRepo = repoWith({ 'package.json': PKG })

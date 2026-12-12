@@ -124,9 +124,14 @@ export function mutantOutcome(run: { failed: boolean; timedOut: boolean; crashed
   return run.crashed ? 'crashed' : 'killed'
 }
 
-/** A shell check's failing exit that is no assertion verdict: a signal (128 + n), 126/127 (could not run) or any code but 1 and 2. */
+/**
+ * A shell check's failing exit that is no assertion verdict: it was killed by a signal (the runner
+ * reports 128 + n, so >= 128) or could not run (126 not executable, 127 not found). Every other
+ * non-zero code, 1 to 125, is an assertion verdict and a real kill: mocha exits with its failure
+ * count and a `set -e` script passes through the failing command's own code.
+ */
 export function shellCheckCrashed(exitCode: number): boolean {
-  return exitCode !== 0 && exitCode !== 1 && exitCode !== 2
+  return exitCode === 126 || exitCode === 127 || exitCode >= 128
 }
 
 /**
