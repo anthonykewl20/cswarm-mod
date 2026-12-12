@@ -284,6 +284,8 @@ const BOARD_FIELDS = new Set([
   'wave_proof_gates',
   // v0.1.16 audit P0-2: a re-plan of the written board carries its generation forward.
   'plan_generation',
+  // v0.1.17 audit: the supervisor run whose ledger entries the mission row sums.
+  'run_id',
 ])
 
 type Draft = Record<string, unknown> & { mission: BoardState['mission']; outcome_anchor: OutcomeAnchor }
@@ -960,6 +962,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
     base_commit: baseCommit,
     staging_branch: typeof draft.staging_branch === 'string' ? draft.staging_branch : `swarm/${mission.mission_id}`,
     ...(typeof draft.supervisor_pid === 'number' ? { supervisor_pid: draft.supervisor_pid } : {}),
+    ...(typeof draft.run_id === 'string' ? { run_id: draft.run_id } : {}),
     started_at: startedAt,
     updated_at: now,
     outcome_anchor: draft.outcome_anchor,

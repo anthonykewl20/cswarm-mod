@@ -106,6 +106,8 @@ export type AgentTokenLedgerEntry = {
   lifecycle_status: LedgerLifecycleStatus
   started_at: string
   finished_at?: string
+  /** v0.1.17 audit: the supervisor run (board.run_id) that started this agent; per-run token sums filter on it. */
+  run_id?: string
 }
 
 /** Done/total of each anchor family: outcomes (OC), invariants (INV) and proofs (PR). */
@@ -128,10 +130,16 @@ export type MissionOutcome = {
   failure_code: string | null
   /** plan_waves refusals carrying a PLAN_CHECK_* code. */
   plan_check_rejections: number
-  /** Orchestrator tokens: fresh + cache read + cache write + output (the total_billed_tokens basis). */
+  /** Orchestrator tokens of THIS run only (v0.1.17 audit): fresh + cache read + cache write + output. */
   orch_tokens: number
   first_pass_yield: number | null
   rework_tokens: number
+  /** v0.1.17 audit: the supervisor run this row closes (board.run_id); absent on older rows. */
+  run_id?: string
+  /** v0.1.17 audit: this run's worker + fix-worker tokens. */
+  worker_tokens?: number
+  /** v0.1.17 audit: this run's tokens over every agent on the board (the wake-up "Whole run" total). */
+  total_tokens?: number
 }
 
 export type TelemetryRole = 'worker' | 'fix_worker'

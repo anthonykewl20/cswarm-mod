@@ -3,6 +3,7 @@
 // after init (mission id, base, staging branch, outcome anchor) and on the append-only ledger.
 import { randomBytes } from 'node:crypto'
 import {
+  chmodSync,
   closeSync,
   existsSync,
   fsyncSync,
@@ -39,7 +40,7 @@ import type {
   WaveProofGate,
 } from '../shared/schemas'
 import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, resolveRepoRoot, sha256Hex } from './support'
-import { abortAndCleanupWorker, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
+import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000
 /** A lockfile nobody can parse is broken only once it is this old (its writer may still be mid-write). */
@@ -320,8 +321,15 @@ export type InitBoardOptions = {
   tasks?: Record<string, TaskProgressRecord>
   wave_proof_gates?: WaveProofGate[]
   supervisor_pid?: number
+  /** v0.1.17 audit: the supervisor run that creates the board (stamped on its ledger entries). */
+  run_id?: string
   now?: Date
   lockTimeoutMs?: number
+}
+
+/** v0.1.17 audit: a fresh supervisor run id: `r<compact UTC stamp>-<6 hex>` (a TOKEN_ID). */
+export function newRunId(now: Date = new Date()): string {
+  return `r${compactUtcStamp(now)}-${randomBytes(3).toString('hex')}`
 }
 
 /**
@@ -345,6 +353,7 @@ export async function initBoard(options: InitBoardOptions): Promise<BoardState> 
     base_commit: baseCommit,
     staging_branch: stagingBranchOf(mission.mission_id),
     ...(options.supervisor_pid === undefined ? {} : { supervisor_pid: options.supervisor_pid }),
+    ...(options.run_id === undefined ? {} : { run_id: options.run_id }),
     started_at: now,
     updated_at: now,
     outcome_anchor: mission.outcome_anchor,
@@ -457,11 +466,33 @@ export async function upsertLedgerEntry(repoRoot: string, entry: AgentTokenLedge
     repoRoot,
     draft => {
       const at = draft.agent_ledger.findIndex(item => item.agent_run_id === entry.agent_run_id)
-      if (at === -1) draft.agent_ledger.push(entry)
-      else draft.agent_ledger[at] = entry
+      // v0.1.17 audit: an entry keeps the run that started it; a new one takes the board's current run.
+      const runId = (at === -1 ? undefined : draft.agent_ledger[at]?.run_id) ?? entry.run_id ?? draft.run_id
+      const stamped = runId === undefined ? entry : { ...entry, run_id: runId }
+      if (at === -1) draft.agent_ledger.push(stamped)
+      else draft.agent_ledger[at] = stamped
     },
     options,
   )
+}
+
+/** v0.1.17 audit: the board's ledger entries of its current run (all of them on a board without run_id). */
+export function currentRunEntries(board: Pick<BoardState, 'agent_ledger' | 'run_id'>): AgentTokenLedgerEntry[] {
+  return board.run_id === undefined ? [...board.agent_ledger] : board.agent_ledger.filter(entry => entry.run_id === board.run_id)
+}
+
+/** v0.1.17 audit: this run's orchestrator, worker (+ fix-worker) and all-agent tokens, from its own ledger entries only. */
+export function runTokenTotals(board: Pick<BoardState, 'agent_ledger' | 'run_id'>): { orch: number; worker: number; total: number } {
+  let orch = 0
+  let worker = 0
+  let total = 0
+  for (const entry of currentRunEntries(board)) {
+    const sum = entry.fresh_input_tokens + entry.cache_read_input_tokens + entry.cache_creation_input_tokens + entry.output_tokens
+    total += sum
+    if (entry.role === 'orchestrator') orch += sum
+    else if (entry.role === 'worker' || entry.role === 'fix_worker') worker += sum
+  }
+  return { orch, worker, total }
 }
 
 /** Counts one deterministic zero-token step on the board. */
@@ -492,9 +523,17 @@ export function finalizeActiveLedger(ledger: readonly AgentTokenLedgerEntry[], l
 
 /** Board statuses no supervisor resumes: such a board is archived before the next mission starts. */
 export const ARCHIVABLE_BOARD_STATUSES: readonly BoardStatus[] = ['DONE', 'BLOCKED', 'FAILED', 'ABORTED']
-/** The run files that move into `.swarm/archive/<mission_id>-<ts>/` (telemetry, cache, lessons.jsonl and the key stay). */
-export const ARCHIVED_RUN_FILES = ['board.json', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html', 'plan-binding.json'] as const
+/** The run files that move into `.swarm/history/<ts>-<mission_id>-<run_id>/` (telemetry, cache, lessons.jsonl and the key stay). */
+export const ARCHIVED_RUN_FILES = ['board.json', 'ledger.jsonl', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html', 'plan-binding.json'] as const
+/** v0.1.17 audit: the run's directories that move with it, so the next run never overwrites its logs. */
+export const ARCHIVED_RUN_DIRS = ['logs', 'results'] as const
 
+/** v0.1.17 audit: where finished runs go: `.swarm/history/<compact_utc_ts>-<mission_id>-<run_id>/`. */
+export function historyRoot(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'history')
+}
+
+/** Before v0.1.17 (read only): `.swarm/archive/<mission_id>-<ts>/`. */
 export function archiveRoot(repoRoot: string): string {
   return join(repoRoot, '.swarm', 'archive')
 }
@@ -514,12 +553,16 @@ export type ArchiveResult =
       status: BoardStatus
       /** The board was left active by a dead supervisor and was ended here first. */
       orphaned: boolean
-      /** Repo-relative POSIX: `.swarm/archive/<mission_id>-<compact_utc_ts>`. */
+      /** Repo-relative POSIX: `.swarm/history/<compact_utc_ts>-<mission_id>-<run_id>`. */
       archive_dir: string
       moved: string[]
       removed_staging_worktree: boolean
-      /** `swarm/<mission_id>`, kept in git refs. */
+      /** `swarm/<mission_id>`: kept in git refs while it has commits over its base. */
       staging_branch: string
+      /** v0.1.17 audit: commits `swarm/<mission_id>` has over the base branch (undefined: unknown). */
+      staging_branch_ahead?: number
+      /** v0.1.17 audit: the branch had 0 commits over its base and was deleted. */
+      staging_branch_deleted: boolean
       cleaned_workers: string[]
       partial_diffs: string[]
       finalized_ledger_entries: string[]
@@ -613,13 +656,15 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
       }
     }
 
-    const root = archiveRoot(repoRoot)
+    // v0.1.17 audit: the whole run (board, ledger, proof ledger, logs/, results/) moves together, never overwritten.
+    const root = historyRoot(repoRoot)
     mkdirSync(root, { recursive: true, mode: 0o700 })
-    const base = `${missionId}-${compactUtcStamp(now)}`
+    const base = `${compactUtcStamp(now)}-${missionId}-${board.run_id ?? 'run'}`
     let name = base
     for (let n = 2; existsSync(join(root, name)); n++) name = `${base}-${n}`
     const dir = join(root, name)
     mkdirSync(dir, { mode: 0o700 })
+    chmodSync(dir, 0o700)
     const swarm = join(repoRoot, '.swarm')
     const moved: string[] = []
     for (const file of ARCHIVED_RUN_FILES) {
@@ -629,9 +674,21 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
       if (file === 'proposed-mission.json' && proposalMissionId(from) !== missionId) continue
       try {
         renameSync(from, join(dir, file))
+        chmodSync(join(dir, file), 0o600)
         moved.push(file)
       } catch (error) {
         throw new CswarmError('IO_ERROR', `cannot archive .swarm/${file}: ${messageOf(error)}`)
+      }
+    }
+    for (const sub of ARCHIVED_RUN_DIRS) {
+      const from = join(swarm, sub)
+      if (!existsSync(from)) continue
+      try {
+        renameSync(from, join(dir, sub))
+        chmodSync(join(dir, sub), 0o700)
+        moved.push(`${sub}/`)
+      } catch (error) {
+        throw new CswarmError('IO_ERROR', `cannot archive .swarm/${sub}/: ${messageOf(error)}`)
       }
     }
     let removed = false
@@ -640,17 +697,29 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     } catch {
       removed = false
     }
+    // v0.1.17 audit: a swarm/<id> with 0 commits over its base is a leftover; one with commits stays.
+    let branch: { deleted: boolean; ahead: number | undefined } = { deleted: false, ahead: undefined }
+    try {
+      const baseRef = git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${board.base_branch}`]).status === 0 ? `refs/heads/${board.base_branch}` : board.base_commit
+      branch = deleteZeroAheadStagingBranch(repoRoot, missionId, baseRef)
+    } catch {
+      branch = { deleted: false, ahead: undefined }
+    }
+    const archiveDir = `.swarm/history/${name}`
     return {
       archived: true as const,
       mission_id: missionId,
       status: board.status,
       orphaned: !terminal,
-      archive_dir: `.swarm/archive/${name}`,
+      archive_dir: archiveDir,
       moved,
       removed_staging_worktree: removed,
       staging_branch: board.staging_branch,
+      ...(branch.ahead === undefined ? {} : { staging_branch_ahead: branch.ahead }),
+      staging_branch_deleted: branch.deleted,
       cleaned_workers: cleaned,
-      partial_diffs: diffs,
+      // The partial diffs moved with logs/.
+      partial_diffs: diffs.map(path => (path.startsWith('.swarm/logs/') && moved.includes('logs/') ? `${archiveDir}/logs/${path.slice('.swarm/logs/'.length)}` : path)),
       finalized_ledger_entries: finalized,
     }
   })
@@ -671,17 +740,22 @@ export async function archiveIfTerminal(repoRoot: string, options: { now?: Date 
 
 export type ArchivedBoard = { archive_dir: string; board: BoardState }
 
-/** The newest `.swarm/archive/<mission_id>-<ts>/board.json` that still validates, or undefined. */
+/** The newest `.swarm/history/<ts>-<mission_id>-<run_id>/board.json` (or legacy `.swarm/archive/<mission_id>-<ts>/`) that still validates, or undefined. */
 export function newestArchivedBoard(repoRoot: string): ArchivedBoard | undefined {
-  const root = archiveRoot(repoRoot)
-  if (!existsSync(root)) return undefined
-  const stampOf = (name: string): string => /-(\d{8}T\d{6}Z)(?:-(\d+))?$/.exec(name)?.slice(1).map(part => (part ?? '0').padStart(6, '0')).join('') ?? ''
-  const names = readdirSync(root, { withFileTypes: true })
-    .filter(entry => entry.isDirectory())
-    .map(entry => entry.name)
-    .sort((a, b) => (stampOf(a) < stampOf(b) ? 1 : stampOf(a) > stampOf(b) ? -1 : a < b ? 1 : a > b ? -1 : 0))
-  for (const name of names) {
-    const path = join(root, name, 'board.json')
+  // history: `<ts>-<mission>-<run>[-n]`; legacy archive: `<mission>-<ts>[-n]`.
+  const stampOf = (dir: 'history' | 'archive', name: string): string => {
+    const hit = dir === 'history' ? /^(\d{8}T\d{6}Z)-.*?(?:-(\d+))?$/.exec(name) : /-(\d{8}T\d{6}Z)(?:-(\d+))?$/.exec(name)
+    return hit?.slice(1).map(part => (part ?? '0').padStart(6, '0')).join('') ?? ''
+  }
+  const candidates: Array<{ dir: 'history' | 'archive'; name: string; stamp: string }> = []
+  for (const dir of ['history', 'archive'] as const) {
+    const root = dir === 'history' ? historyRoot(repoRoot) : archiveRoot(repoRoot)
+    if (!existsSync(root)) continue
+    for (const entry of readdirSync(root, { withFileTypes: true })) if (entry.isDirectory()) candidates.push({ dir, name: entry.name, stamp: stampOf(dir, entry.name) })
+  }
+  candidates.sort((a, b) => (a.stamp < b.stamp ? 1 : a.stamp > b.stamp ? -1 : a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+  for (const { dir, name } of candidates) {
+    const path = join(repoRoot, '.swarm', dir, name, 'board.json')
     let text: string
     try {
       text = readFileSync(path, 'utf8')
@@ -693,7 +767,7 @@ export function newestArchivedBoard(repoRoot: string): ArchivedBoard | undefined
       const verdict = validateBoardState(parsed)
       if (!verdict.ok) continue
       checkAnchorIntegrity(verdict.value)
-      return { archive_dir: `.swarm/archive/${name}`, board: verdict.value }
+      return { archive_dir: `.swarm/${dir}/${name}`, board: verdict.value }
     } catch {
       continue
     }

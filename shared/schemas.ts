@@ -1659,9 +1659,10 @@ const LEDGER_REQUIRED = [
 ] as const
 
 function checkLedgerEntry(value: unknown, path: string, errors: Errors): void {
-  const entry = readObject(value, path, errors, LEDGER_REQUIRED, ['task_id', 'max_turns', 'auxiliary_by_model', 'finished_at'])
+  const entry = readObject(value, path, errors, LEDGER_REQUIRED, ['task_id', 'max_turns', 'auxiliary_by_model', 'finished_at', 'run_id'])
   if (entry === undefined) return
   readString(entry.agent_run_id, `${path}.agent_run_id`, errors, { pattern: TOKEN_ID, patternName: 'agent run id' })
+  readString(entry.run_id, `${path}.run_id`, errors, { pattern: TOKEN_ID, patternName: 'run id' })
   const role = readEnum(entry.role, `${path}.role`, errors, LEDGER_ROLES)
   const tier = readEnum(entry.tier, `${path}.tier`, errors, LEDGER_TIERS)
   if (role !== undefined && tier !== undefined && !ledgerTierAllowedForRole(role, tier)) {
@@ -1883,6 +1884,8 @@ export type BoardState = {
   status: BoardStatus
   waves: BoardWave[]
   tasks: Record<string, TaskProgressRecord>
+  /** v0.1.17 audit: this supervisor run's id (a new one on every runMission / runFromBoard); ledger entries carry it. */
+  run_id?: string
   /** Append-only for the whole run. */
   agent_ledger: AgentTokenLedgerEntry[]
   deterministic_zero_token_steps: number
@@ -1977,10 +1980,11 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
       'decisions',
       'review_cycles',
     ],
-    ['supervisor_pid', 'escalation', 'wave_proof_gates', 'anchor_progress', 'plan_generation'],
+    ['supervisor_pid', 'escalation', 'wave_proof_gates', 'anchor_progress', 'plan_generation', 'run_id'],
   )
   if (board === undefined) return result(value, errors)
   readInt(board.plan_generation, '$.plan_generation', errors, { min: 1 })
+  readString(board.run_id, '$.run_id', errors, { pattern: TOKEN_ID, patternName: 'run id' })
 
   if (board.schema_version !== undefined && board.schema_version !== 1) {
     errors.push(`$.schema_version: expected 1, got ${JSON.stringify(board.schema_version) ?? describe(board.schema_version)}`)
@@ -3261,11 +3265,17 @@ export type MissionOutcome = {
   failure_code: string | null
   /** plan_waves refusals carrying a PLAN_CHECK_* code, cumulative over this mission's runs. */
   plan_check_rejections: number
-  /** Orchestrator tokens, cumulative over runs; all four counts (fresh + cache read + cache write + output), the basis of total_billed_tokens. */
+  /** Orchestrator tokens of THIS run only (v0.1.17 audit: no longer cumulative); fresh + cache read + cache write + output. */
   orch_tokens: number
-  /** First-pass yield over the mission's task rows (all runs); null when no task ran. */
+  /** First-pass yield over this run's task rows; null when no task ran. */
   first_pass_yield: number | null
   rework_tokens: number
+  /** v0.1.17 audit: the supervisor run this row closes (board.run_id); absent on older rows. */
+  run_id?: string
+  /** v0.1.17 audit: this run's worker + fix-worker tokens. */
+  worker_tokens?: number
+  /** v0.1.17 audit: this run's tokens over every agent on the board (the wake-up "Whole run" total). */
+  total_tokens?: number
 }
 
 /** True for a parsed line that claims to be a mission row (the attempt validator never sees it). */
@@ -3275,8 +3285,11 @@ export function isMissionOutcomeLine(value: unknown): boolean {
 
 export function validateMissionOutcome(value: unknown): ValidationResult<MissionOutcome> {
   const errors: Errors = []
-  const row = readObject(value, '$', errors, ['record_kind', 'mission_id', 'recorded_at', 'run_seq', 'terminal_status', 'failure_code', 'plan_check_rejections', 'orch_tokens', 'first_pass_yield', 'rework_tokens'])
+  const row = readObject(value, '$', errors, ['record_kind', 'mission_id', 'recorded_at', 'run_seq', 'terminal_status', 'failure_code', 'plan_check_rejections', 'orch_tokens', 'first_pass_yield', 'rework_tokens'], ['run_id', 'worker_tokens', 'total_tokens'])
   if (row !== undefined) {
+    readString(row.run_id, '$.run_id', errors, { pattern: TOKEN_ID, patternName: 'run id' })
+    readInt(row.worker_tokens, '$.worker_tokens', errors, { min: 0 })
+    readInt(row.total_tokens, '$.total_tokens', errors, { min: 0 })
     if (row.record_kind !== 'mission') errors.push('$.record_kind: must be "mission"')
     readString(row.mission_id, '$.mission_id', errors, { pattern: MISSION_SLUG, patternName: 'mission slug' })
     const at = readString(row.recorded_at, '$.recorded_at', errors, { nonEmpty: true, maxLength: 40 })

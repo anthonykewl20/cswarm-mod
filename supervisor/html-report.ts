@@ -96,7 +96,7 @@ function missionLines(missions: readonly MissionOutcome[]): string[] {
       esc(m.plan_check_rejections),
       ' plan-check rejections · orchestrator ',
       esc(formatTokensK(m.orch_tokens)),
-      m.first_pass_yield === null ? ' · no task ran' : ` · mission FPY (all runs) ${esc(formatPercent(m.first_pass_yield * 100))}`,
+      m.first_pass_yield === null ? ' · no task ran' : ` · mission FPY (this run) ${esc(formatPercent(m.first_pass_yield * 100))}`,
       '</p>',
     ].join(''),
   )

@@ -54,6 +54,9 @@ import {
 import { GITHUB_DEVOPS_SPEC, devopsBlockForTask } from './devops-skill'
 import { VERIFY_MODELS_SPEC, verifyModelBlockForTask } from './verify-model-skill'
 import { renderSpecCardBlock } from './spec-card'
+import { SLICE_WINDOW_FILE_MIN_TOKENS, SLICE_WINDOW_TOO_WIDE, sliceWindowTooWideMessage, tooWideSliceWindows } from './plan-check'
+import type { SliceWindowFact } from './plan-check'
+import { buildSymbolMap } from '../shared/symbol-index'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, fileFooter, fileHeader, reservePlaceholder, taskFraming, workerHeaderMaxTokens } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 
@@ -323,6 +326,9 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const editSet = new Set(manifest.edit_targets)
   const upstreamSet = new Set(upstreamCreations)
   const referenced = new Set<string>()
+  // v0.1.17 audit: each injected window of a sliced file, for SLICE_WINDOW_TOO_WIDE.
+  const sliceWindows: SliceWindowFact[] = []
+  const taskId = typeof (raw as { task_id?: unknown }).task_id === 'string' ? ((raw as { task_id: string }).task_id) : 'task'
 
   for (const path of manifest.edit_targets) {
     const kind = reader.inspect(path)
@@ -339,8 +345,11 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
       // v0.1.17: only the padded, merged windows are injected and charged, plus one growth margin.
       const bounds = sliceBoundsErrors(path, slices, totalLines)
       if (bounds.length > 0) throw new CswarmError('INVALID_MANIFEST', `edit_slices for ${path} fall outside the file`, bounds)
+      const fileTokens = estimateTokensOfBytes(file.bytes)
+      const symbols = fileTokens > SLICE_WINDOW_FILE_MIN_TOKENS ? buildSymbolMap(path, file.text).symbols : []
       for (const window of injectedSliceWindows(slices, totalLines)) {
         const slice = sliceLines(path, file.text, window.start, window.end)
+        sliceWindows.push({ path, fileTokens, start: window.start, end: slice.endLine, tokens: estimateTokensOfBytes(Buffer.byteLength(slice.content, 'utf8')), symbols: symbols.filter(symbol => symbol.start >= window.start && symbol.start <= slice.endLine) })
         pieces.push(
           makePiece(
             { kind: 'edit_slice', spec: `${path}:${window.start}-${slice.endLine}`, content: slice.content, file_sha256: file.sha, total_lines: totalLines, start_line: window.start, end_line: slice.endLine, cacheKey: `${file.sha}:${window.start}-${slice.endLine}` },
@@ -434,6 +443,10 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   // v0.1.16 Michelin: the task's <SPEC_CARD> block, the very bytes workerMessage injects.
   const card = specCard === undefined ? '' : renderSpecCardBlock(specCard)
   if (card !== '') pieces.push({ kind: 'spec_card', spec: SPEC_CARD_SPEC, bytes: Buffer.byteLength(card, 'utf8'), tokens: 0, content: card, frame: '', cacheKey: sha256Hex(card) })
+  // v0.1.17 audit: a half-file window is not a slice, whether or not it fits the budget.
+  const wide = tooWideSliceWindows(sliceWindows)
+  if (wide.length > 0) throw new CswarmError(SLICE_WINDOW_TOO_WIDE, sliceWindowTooWideMessage(taskId, wide))
+
   // v0.1.17: the <EDIT_SLICES> block workerMessage injects for a sliced task, byte for byte.
   const slicesBlock = renderEditSlicesBlock(editSlices, path => (files.has(path) ? lineStarts((files.get(path) as Loaded).text).length : 0))
   if (slicesBlock !== '') pieces.push({ kind: 'edit_slice', spec: EDIT_SLICES_SPEC, bytes: Buffer.byteLength(slicesBlock, 'utf8'), tokens: 0, content: slicesBlock, frame: '', cacheKey: sha256Hex(slicesBlock) })
@@ -555,6 +568,9 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
       if (file === undefined || editSlices?.[path] !== undefined || estimateTokensOfBytes(file.bytes) <= MONOLITH_SLICE_TOKENS) continue
       warnings.push(`[MONOLITH_SLICE_REQUIRED] ${path} is ${lineStarts(file.text).length} lines (~${estimateTokensOfBytes(file.bytes)} tokens): pass edit_slices {"${path}":[{"start_line":a,"end_line":b,"label":"method"}]} from the file index`)
     }
+    // v0.1.17 audit: a sliced task over budget names its widest monolith windows and how to narrow them.
+    const widest = [...sliceWindows].filter(window => window.fileTokens > SLICE_WINDOW_FILE_MIN_TOKENS).sort((a, b) => b.tokens - a.tokens || a.start - b.start).slice(0, 2)
+    if (widest.length > 0) warnings.push(`${SLICE_WINDOW_TOO_WIDE}: ${sliceWindowTooWideMessage(taskId, widest)}`)
   }
   const breakdown: MeasuredPiece[] = pieces
     .map(({ content: _content, frame: _frame, cacheKey: _cacheKey, ...piece }) => piece)

@@ -941,8 +941,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     const result = await archiveTerminalBoard(repo.root)
     expect(result.archived).toBe(true)
     expect(() => readFileSync(bindingOf(repo.root))).toThrow()
-    const dirs = readdirSync(join(repo.root, '.swarm', 'archive'))
-    expect(dirs.some(dir => readdirSync(join(repo.root, '.swarm', 'archive', dir)).includes('plan-binding.json'))).toBe(true)
+    const dirs = readdirSync(join(repo.root, '.swarm', 'history'))
+    expect(dirs.some(dir => readdirSync(join(repo.root, '.swarm', 'history', dir)).includes('plan-binding.json'))).toBe(true)
   })
 
   it('P0-2ah (r3 F7): every receipt code SKILL.md names is one the supervisor throws', () => {

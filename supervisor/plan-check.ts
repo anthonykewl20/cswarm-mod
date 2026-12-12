@@ -289,6 +289,37 @@ function sprayedLiterals(tasks: readonly PlanCheckTask[]): PlanWarning | undefin
   return { code: PLAN_CHECK_SPRAYED_LITERALS, message: `${shared.length} literals (${named}) are each in the spec_card.verbatim_literals of ${SPRAY_MIN} or more tasks (${ids.join(', ')}); keep in each task's verbatim_literals only the literals its own edit_targets must contain (agent-lint fails a task whose files lack one)` }
 }
 
+// ---------------------------------------------------------------------------------------------
+// v0.1.17 audit: SLICE_WINDOW_TOO_WIDE. orch-w1 could not see the test monolith's symbols, so it
+// asked for ProbeSiteHealthJobTest.php:1-1310 (half the file) and, on MUST_SPLIT, split the task
+// into T2a/T2b/T2c that each kept the same half-file block. A window that wide is not a slice.
+
+export const SLICE_WINDOW_TOO_WIDE = 'SLICE_WINDOW_TOO_WIDE'
+/** A sliced file above this many estimated tokens has its windows held to the two caps below. */
+export const SLICE_WINDOW_FILE_MIN_TOKENS = 30_000
+export const SLICE_WINDOW_MAX_LINES = 400
+export const SLICE_WINDOW_MAX_TOKENS = 14_000
+export const SLICE_WINDOW_ADVICE =
+  'Narrow `edit_slices` to disjoint surgical windows (`header` + specific `[FIXTURE/SETUP]` / target methods + `eof_append`, typically <= 300 combined lines) instead of splitting into T2a/T2b/T2c with the same half-file block.'
+
+/** One injected window of a sliced file: its lines, its ~tokens and the declarations that start inside it. */
+export type SliceWindowFact = { path: string; fileTokens: number; start: number; end: number; tokens: number; symbols: readonly { name: string; start: number; end: number }[] }
+
+/** The windows over SLICE_WINDOW_MAX_LINES lines or SLICE_WINDOW_MAX_TOKENS tokens of a file over SLICE_WINDOW_FILE_MIN_TOKENS. */
+export function tooWideSliceWindows(windows: readonly SliceWindowFact[]): SliceWindowFact[] {
+  return windows.filter(window => window.fileTokens > SLICE_WINDOW_FILE_MIN_TOKENS && (window.end - window.start + 1 > SLICE_WINDOW_MAX_LINES || window.tokens > SLICE_WINDOW_MAX_TOKENS))
+}
+
+/** The refusal text (no code prefix) naming each window (path:a-b, lines, tokens, the symbol ranges inside it) and the fix. */
+export function sliceWindowTooWideMessage(taskId: string, wide: readonly SliceWindowFact[]): string {
+  const named = wide.map(window => {
+    const inside = window.symbols.map(symbol => `${symbol.name} L${symbol.start}-${symbol.end}`)
+    const list = inside.length <= 6 ? inside.join(', ') : `${inside.slice(0, 6).join(', ')} +${inside.length - 6} more`
+    return `${window.path}:${window.start}-${window.end} is ${window.end - window.start + 1} lines (~${window.tokens.toLocaleString('en-US')} tokens; cap ${SLICE_WINDOW_MAX_LINES} lines / ${SLICE_WINDOW_MAX_TOKENS.toLocaleString('en-US')} tokens on a file of ~${window.fileTokens.toLocaleString('en-US')} tokens) holding ${inside.length} symbols${list === '' ? '' : ` (${list})`}`
+  })
+  return `${taskId}: ${named.join('; ')}. ${SLICE_WINDOW_ADVICE}`
+}
+
 /** F8: the non-blocking plan-wide warnings (literal spray); none for a plan with no spec_card. */
 export function planCheckWarnings(input: Pick<PlanCheckInput, 'tasks'> & Partial<PlanCheckInput>): PlanWarning[] {
   const sprayed = sprayedLiterals(input.tasks)

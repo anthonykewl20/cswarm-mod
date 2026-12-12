@@ -86,10 +86,11 @@ describe('terminal board auto-archival between consecutive missions', () => {
     expect(ofType(events, 'BLOCKED')).toHaveLength(0)
     expect(readBoard(repo.root).mission.mission_id).toBe('csv-export-two')
 
-    const archives = readdirSync(join(repo.root, '.swarm', 'archive'))
+    // v0.1.17 audit: .swarm/history/<ts>-<mission>-<run_id>/
+    const archives = readdirSync(join(repo.root, '.swarm', 'history'))
     expect(archives).toHaveLength(1)
-    expect(archives[0]).toMatch(new RegExp(`^${MISSION_ID}-\\d{8}T\\d{6}Z$`))
-    const archived = join(repo.root, '.swarm', 'archive', archives[0] as string)
+    expect(archives[0]).toMatch(new RegExp(`^\\d{8}T\\d{6}Z-${MISSION_ID}-r\\d{8}T\\d{6}Z-[0-9a-f]{6}$`))
+    const archived = join(repo.root, '.swarm', 'history', archives[0] as string)
     expect(mode(archived)).toBe(0o700)
     expect(JSON.parse(readFileSync(join(archived, 'board.json'), 'utf8'))).toMatchObject({ status: 'DONE', mission: { mission_id: MISSION_ID } })
     for (const file of ['task-packets.json', 'execution-plan.md']) expect(existsSync(join(archived, file))).toBe(true)
@@ -108,7 +109,7 @@ describe('terminal board auto-archival between consecutive missions', () => {
     await runMission(repo, mission(), new ScriptedTransport({ orchestrator: oneTask() }))
     const ran = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify({ ...mission('csv-export-two'), scope: ['src/a.ts'] })], repo.root)
     expect(ran.code).toBe(0)
-    expect(ran.json).toMatchObject({ ok: true, mission_id: 'csv-export-two', archived_board: expect.stringMatching(/^\.swarm\/archive\/csv-export-\d{8}T\d{6}Z$/) })
+    expect(ran.json).toMatchObject({ ok: true, mission_id: 'csv-export-two', archived_board: expect.stringMatching(/^\.swarm\/history\/\d{8}T\d{6}Z-csv-export-r\d{8}T\d{6}Z-[0-9a-f]{6}$/) })
     expect(boardExists(repo.root)).toBe(false)
     // The new proposal is the new mission's: it stays in .swarm/, it was not archived.
     expect(JSON.parse(readFileSync(join(repo.root, '.swarm', 'proposed-mission.json'), 'utf8'))).toMatchObject({ mission_id: 'csv-export-two' })
@@ -123,7 +124,7 @@ describe('terminal board auto-archival between consecutive missions', () => {
       draft.status = 'BLOCKED'
     })
     const proposed = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify({ ...mission('next-one'), scope: ['src/a.ts'] })], repo.root)
-    expect(proposed.json).toMatchObject({ ok: true, archived_board: expect.stringContaining('.swarm/archive/') })
+    expect(proposed.json).toMatchObject({ ok: true, archived_board: expect.stringContaining('.swarm/history/') })
   })
 })
 
@@ -174,7 +175,7 @@ describe('reset: refuses a live run, ends an orphaned one, archives a finished o
     await archiveTerminalBoard(repo.root, { now: new Date('2026-12-09T10:00:00Z') })
     await engineFor(repo, new ScriptedTransport({ orchestrator: oneTask('src/b.ts') }), []).runMission(mission('later-run'))
     await archiveTerminalBoard(repo.root, { now: new Date('2026-12-09T11:00:00Z') })
-    expect(modStatus(repo.root).lastArchivedBoard).toMatchObject({ archiveDir: '.swarm/archive/later-run-20261209T110000Z', board: { mission: { mission_id: 'later-run' } } })
+    expect(modStatus(repo.root).lastArchivedBoard).toMatchObject({ archiveDir: expect.stringMatching(/^\.swarm\/history\/20261209T110000Z-later-run-r/), board: { mission: { mission_id: 'later-run' } } })
   })
 })
 

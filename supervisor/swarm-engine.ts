@@ -73,6 +73,8 @@ import {
   checkAnchorIntegrity,
   finalizeActiveLedger,
   initBoard,
+  newRunId,
+  runTokenTotals,
   isPidAlive,
   readBoard,
   recordZeroTokenStep,
@@ -370,12 +372,6 @@ export function reviewScopeOf(board: Pick<BoardState, 'waves' | 'tasks' | 'outco
 const NOT_STARTED_CODES: ReadonlySet<string> = new Set(['BOARD_EXISTS', 'BOARD_NOT_PLANNED', 'BOARD_NOT_RESUMABLE'])
 
 /** v0.1.16: the board's orchestrator tokens on the attempt rows' total_billed_tokens basis (fresh + cache read + cache write + output). */
-function orchestratorTokens(board: BoardState): number {
-  let sum = 0
-  for (const entry of board.agent_ledger) if (entry.role === 'orchestrator') sum += entry.fresh_input_tokens + entry.cache_read_input_tokens + entry.cache_creation_input_tokens + entry.output_tokens
-  return sum
-}
-
 /** The failure code a stop reason leads with (`VERIFY_FAILED: ...` -> `VERIFY_FAILED`). */
 export function failureCodeOf(reason: string): string {
   const match = /^([A-Z][A-Z0-9_]{1,63}):/.exec(reason)
@@ -386,8 +382,11 @@ export function failureCodeOf(reason: string): string {
  * v0.1.16: writes one mission row. `base` is what earlier runs of the mission counted; the FPY and
  * rework fields cover every run's tasks, like tokens and rejections. Throws on a bad write: callers guard.
  */
-async function writeMissionRow(repoRoot: string, missionId: string, base: { seq: number; rejections: number; orchTokens: number }, boardTokens: number, status: string, failureCode: string | null, at: Date): Promise<void> {
-  const fpy = summarizeMissionFpy(readTelemetryOutcomes(outcomesPath(repoRoot)).attempt_runs, missionId)
+async function writeMissionRow(repoRoot: string, missionId: string, base: { seq: number; rejections: number }, run: { runId?: string; orch: number; worker: number; total: number }, status: string, failureCode: string | null, at: Date): Promise<void> {
+  const read = readTelemetryOutcomes(outcomesPath(repoRoot))
+  // v0.1.17 audit: FPY and rework over THIS run's attempt rows only (those after the mission's earlier rows).
+  const earlier = read.mission_runs.filter(row => row.mission_id === missionId).length
+  const fpy = summarizeMissionFpy(read.attempt_runs.filter(item => item.run === earlier), missionId)
   await appendMissionOutcome(repoRoot, {
     record_kind: 'mission',
     mission_id: missionId,
@@ -396,17 +395,26 @@ async function writeMissionRow(repoRoot: string, missionId: string, base: { seq:
     terminal_status: status as 'DONE',
     failure_code: status === 'DONE' ? null : failureCode,
     plan_check_rejections: base.rejections,
-    orch_tokens: base.orchTokens + boardTokens,
+    orch_tokens: run.orch,
     first_pass_yield: fpy.attempts === 0 ? null : fpy.fpy,
     rework_tokens: Math.round(fpy.rework_tokens),
+    ...(run.runId === undefined ? {} : { run_id: run.runId }),
+    worker_tokens: run.worker,
+    total_tokens: run.total,
   })
 }
 
-/** v0.1.16: the base a new run of `missionId` starts from: the last row's run_seq + 1 and its cumulative counts. */
-function missionRunBase(repoRoot: string, missionId: string): { seq: number; rejections: number; orchTokens: number; priorAt?: string } {
+/** The tokens a mission row reports: the board's current run only (v0.1.17 audit), or zeros with no readable board. */
+function runTokensOf(board: BoardState | undefined): { runId?: string; orch: number; worker: number; total: number } {
+  if (board === undefined) return { orch: 0, worker: 0, total: 0 }
+  return { ...(board.run_id === undefined ? {} : { runId: board.run_id }), ...runTokenTotals(board) }
+}
+
+/** v0.1.16: the base a new run of `missionId` starts from: the last row's run_seq + 1 and its cumulative plan-check rejections (tokens are per run since v0.1.17). */
+function missionRunBase(repoRoot: string, missionId: string): { seq: number; rejections: number } {
   const runs = readTelemetryOutcomes(outcomesPath(repoRoot)).mission_runs.filter(row => row.mission_id === missionId)
   const prior = runs.reduce<MissionOutcome | undefined>((best, row) => (best === undefined || row.run_seq >= best.run_seq ? row : best), undefined)
-  return prior === undefined ? { seq: 1, rejections: 0, orchTokens: 0 } : { seq: prior.run_seq + 1, rejections: prior.plan_check_rejections, orchTokens: prior.orch_tokens, priorAt: prior.recorded_at }
+  return prior === undefined ? { seq: 1, rejections: 0 } : { seq: prior.run_seq + 1, rejections: prior.plan_check_rejections }
 }
 
 export { finalizeActiveLedger } from './board-store'
@@ -463,7 +471,9 @@ export function describeSplit(id: string, measured: Record<string, unknown>): st
   const file = pieces.map(piece => piece?.spec).find((spec): spec is string => typeof spec === 'string' && spec !== '(framing)')
   const over = typeof measured.over_by === 'number' ? ` over by ${measured.over_by.toLocaleString('en-US')} tokens` : ' over budget'
   const sizes = typeof measured.measured_initial === 'number' && typeof measured.max_initial_allowed === 'number' ? ` (${measured.measured_initial.toLocaleString('en-US')} of ${measured.max_initial_allowed.toLocaleString('en-US')} allowed)` : ''
-  return `${id}${over}${sizes}${file === undefined ? '' : `, largest ${file}`}`
+  // v0.1.17 audit: a sliced task's refusal carries measure-task's SLICE_WINDOW_TOO_WIDE guidance.
+  const wide = Array.isArray(measured.warnings) ? (measured.warnings as unknown[]).find((item): item is string => typeof item === 'string' && item.startsWith('SLICE_WINDOW_TOO_WIDE: ')) : undefined
+  return `${id}${over}${sizes}${file === undefined ? '' : `, largest ${file}`}${wide === undefined ? '' : `; ${wide}`}`
 }
 
 /**
@@ -576,8 +586,10 @@ export class SwarmEngine {
   /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
   private planRefusals = 0
   private missionRowWritten = false
-  /** v0.1.16: this run's place in the mission's rows, and what earlier runs already counted (mission row fields are cumulative). */
-  private runBase = { seq: 1, rejections: 0, orchTokens: 0 }
+  /** v0.1.16: this run's place in the mission's rows and the plan-check rejections earlier runs counted. */
+  private runBase = { seq: 1, rejections: 0 }
+  /** v0.1.17 audit: this supervisor run's id, on the board and on every ledger entry it starts. */
+  private runId = ''
   /** v0.1.16 Michelin: what the engine saw per task for its FPY row (telemetry only, never a gate). */
   private readonly qualityFacts = new Map<string, QualityFacts>()
   /** v0.1.16 Michelin: fix task id -> the owner task ids whose files it fixes. */
@@ -624,14 +636,15 @@ export class SwarmEngine {
     const mission = parsed.value
     this.missionId = mission.mission_id
     this.telemetry = new TelemetryRecorder(this.repoRoot, this.missionId)
-    this.loadRunBase(undefined)
+    this.loadRunBase()
+    this.runId = newRunId(this.now())
     await this.guardSetup(async () => {
       // A finished run's board is archived first, so consecutive missions never hit BOARD_EXISTS.
       await archiveIfTerminal(this.repoRoot, { now: this.now() })
       if (boardExists(this.repoRoot)) throw new CswarmError('BOARD_EXISTS', 'a board already exists; resume it with --from-board or abort it first')
       ensureSwarmDir(this.repoRoot)
       rmSync(abortSignalPath(this.repoRoot), { force: true })
-      const board = await initBoard({ repoRoot: this.repoRoot, mission, supervisor_pid: process.pid, now: this.now() })
+      const board = await initBoard({ repoRoot: this.repoRoot, mission, supervisor_pid: process.pid, run_id: this.runId, now: this.now() })
       initStagingWorktree(this.repoRoot, mission.mission_id, board.base_commit)
       // v0.1.16 (100x): parallel workers' verify/ledger.tsv rows merge line-wise (merge=union).
       ensureLedgerUnionMerge(this.repoRoot)
@@ -651,7 +664,8 @@ export class SwarmEngine {
     checkAnchorIntegrity(board)
     this.missionId = board.mission.mission_id
     this.telemetry = new TelemetryRecorder(this.repoRoot, this.missionId)
-    this.loadRunBase(board)
+    this.loadRunBase()
+    this.runId = newRunId(this.now())
     sweepRedCheckWorktrees(this.repoRoot)
     await this.guardSetup(async () => {
       if (board.total_waves < 1) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
@@ -670,6 +684,8 @@ export class SwarmEngine {
       this.stagingOwned = true
       await this.transact(draft => {
         draft.supervisor_pid = process.pid
+        // v0.1.17 audit: a resume is a new run; the entries it starts carry this id, earlier ones keep theirs.
+        draft.run_id = this.runId
       })
     })
     for (const wave of board.waves.filter(item => item.phase === 'MERGED')) this.recordWaveMatrix(board, wave.wave_number)
@@ -707,16 +723,15 @@ export class SwarmEngine {
    * v0.1.16: exactly one mission-level terminal row per supervise() run (DONE, FAILED, BLOCKED,
    * NEEDS_USER, ABORTED, incl. PLAN_NOT_WRITTEN): a mission stopped before dispatch writes no attempt
    * row, so without this the FPY ratchet never sees it. Telemetry only: a failed write changes nothing.
-   * The mission's last row (highest run_seq) fixes this run's run_seq and what earlier runs
-   * counted, so every row is cumulative for the mission. A resumed board keeps its own ledger, so its
-   * orchestrator tokens are not counted twice. Unreadable telemetry leaves a first run.
+   * The mission's last row (highest run_seq) fixes this run's run_seq and the rejections earlier runs
+   * counted. v0.1.17 audit: tokens are this run's only (ledger entries stamped with board.run_id), so
+   * a row always matches the wake-up's token table. Unreadable telemetry leaves a first run.
    */
-  private loadRunBase(resumed: BoardState | undefined): void {
-    this.runBase = { seq: 1, rejections: 0, orchTokens: 0 }
+  private loadRunBase(): void {
+    this.runBase = { seq: 1, rejections: 0 }
     this.missionRowWritten = false
     try {
-      const base = missionRunBase(this.repoRoot, this.missionId)
-      this.runBase = { ...base, orchTokens: resumed === undefined ? base.orchTokens : Math.max(0, base.orchTokens - orchestratorTokens(resumed)) }
+      this.runBase = missionRunBase(this.repoRoot, this.missionId)
     } catch {
       // Telemetry never decides anything.
     }
@@ -730,13 +745,13 @@ export class SwarmEngine {
     if (this.missionId === '' || this.missionRowWritten || !['DONE', 'FAILED', 'BLOCKED', 'NEEDS_USER', 'ABORTED'].includes(status)) return
     this.missionRowWritten = true
     await this.telemetrySafe(async () => {
-      let orchTokens = 0
+      let board: BoardState | undefined
       try {
-        orchTokens = orchestratorTokens(readBoard(this.repoRoot))
+        board = readBoard(this.repoRoot)
       } catch {
-        // No readable board: this run adds no orchestrator share.
+        // No readable board: this run reports no tokens.
       }
-      await writeMissionRow(this.repoRoot, this.missionId, { ...this.runBase, rejections: this.runBase.rejections + this.planRefusals }, orchTokens, status, failureCode, this.now())
+      await writeMissionRow(this.repoRoot, this.missionId, { ...this.runBase, rejections: this.runBase.rejections + this.planRefusals }, runTokensOf(board), status, failureCode, this.now())
     })
   }
 
@@ -5106,13 +5121,9 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
   )
   rmSync(abortSignalPath(repoRoot), { force: true })
   // v0.1.16: an abort from outside the supervisor ends the mission here, so it writes the mission's ABORTED row.
-  // The mission's last row already counted this board's tokens iff it was written after the board's last
-  // update (a stop writes its row after the final board write; a resume updates the board afterwards, so a
-  // killed resumed run is not covered). That is NEEDS_USER, BLOCKED and a setup stop; no row means not covered.
+  // v0.1.17 audit: with the tokens of the board's current run only, so nothing is ever counted twice.
   try {
-    const base = missionRunBase(repoRoot, missionId)
-    const covered = base.priorAt !== undefined && Date.parse(board.updated_at) <= Date.parse(base.priorAt)
-    await writeMissionRow(repoRoot, missionId, { ...base, orchTokens: covered ? Math.max(0, base.orchTokens - orchestratorTokens(board)) : base.orchTokens }, orchestratorTokens(next), 'ABORTED', 'ABORTED', options.now ?? new Date())
+    await writeMissionRow(repoRoot, missionId, missionRunBase(repoRoot, missionId), runTokensOf(next), 'ABORTED', 'ABORTED', options.now ?? new Date())
   } catch {
     // Telemetry never decides anything.
   }

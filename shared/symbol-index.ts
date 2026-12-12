@@ -3,9 +3,16 @@
 // range and its function / method / test declarations with line spans, so the orchestrator can name
 // edit_slices for an 80k-token file without reading it, and preflight can tell a sliceable monolith
 // from an unsliceable blob (binary, minified, or one undivided block).
-import { EOF_WINDOW_LINES, MONOLITH_INDEX_BYTES, MONOLITH_INDEX_TOKENS, MONOLITH_SLICE_TOKENS, estimateTokensOfBytes } from './edit-slices'
+import { EOF_WINDOW_LINES, MONOLITH_INDEX_BYTES, MONOLITH_INDEX_TOKENS, MONOLITH_SLICE_TOKENS, estimateTokensOfBytes, isTestFile } from './edit-slices'
 
-export type SymbolSpan = { name: string; start: number; end: number; tokens: number }
+/**
+ * v0.1.17 audit: in a test file every declaration is a test (`test*`, `#[Test]`, a `@test` docblock,
+ * a Pest / JS `test(...)` / `it(...)` closure) or a fixture (setUp / tearDown / beforeEach, data
+ * providers and helpers). A fixture is tagged [FIXTURE/SETUP] in the map, so a test edit slices the
+ * helpers it needs instead of a half-file block.
+ */
+export type SymbolKind = 'test' | 'fixture'
+export type SymbolSpan = { name: string; start: number; end: number; tokens: number; kind?: SymbolKind }
 export type SymbolMap = {
   path: string
   totalLines: number
@@ -22,6 +29,10 @@ export const UNSLICEABLE_FILE_TOKENS = 46_848
 export const UNDIVIDED_BLOCK_MAX_TOKENS = 42_000
 /** Average bytes per line above which a file is minified (one bundle line is not a slice). */
 export const MINIFIED_AVG_LINE_BYTES = 2_000
+/** v0.1.17 audit: the header (namespace, imports, traits, properties) is at most this many lines, never a half-file block. */
+export const SYMBOL_MAP_HEADER_MAX_LINES = 140
+/** v0.1.17 audit: a symbol name in the map is at most this many characters (the line range is the key). */
+export const SYMBOL_MAP_NAME_MAX_CHARS = 60
 
 /** A file gets a Symbol & Slice Map above MONOLITH_INDEX_TOKENS estimated tokens or MONOLITH_INDEX_BYTES. */
 export function needsSliceMap(bytes: number): boolean {
@@ -34,13 +45,19 @@ const KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'function', '
 function declOf(path: string, line: string): string | undefined {
   if (/\.php$/i.test(path)) {
     const hit = /^\s*(?:(?:public|protected|private|static|final|abstract)\s+)*function\s+&?([A-Za-z_]\w*)\s*\(/.exec(line)
-    return hit?.[1]
+    if (hit !== null) return hit[1]
+    // Pest: test('...', function () { ... }) / it('...') and its hooks.
+    const pest = /^\s*(test|it)\(\s*(['"])(.{1,80}?)\2/.exec(line)
+    if (pest !== null) return `${pest[1]}: ${pest[3]}`
+    return /^\s*(beforeEach|afterEach|beforeAll|afterAll)\(/.exec(line)?.[1]
   }
   if (/\.[cm]?[jt]sx?$/i.test(path)) {
     let hit = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)/.exec(line)
     if (hit !== null) return hit[1]
     hit = /^\s*(describe|it|test)(?:\.\w+)?\(\s*(['"`])(.{1,60}?)\2/.exec(line)
     if (hit !== null) return `${hit[1]}: ${hit[3]}`
+    hit = /^\s*(beforeEach|afterEach|beforeAll|afterAll)\(/.exec(line)
+    if (hit !== null) return hit[1]
     hit = /^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>/.exec(line)
     if (hit !== null) return hit[1]
     hit = /^\s+(?:(?:public|private|protected|static|async|readonly|override|get|set)\s+)*\*?([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\([^)]*\)\s*(?::[^{;]+)?\{\s*$/.exec(line)
@@ -89,6 +106,24 @@ function braceDelta(line: string, state: { block: boolean }, syntax: { hash: boo
   return { delta, opened }
 }
 
+const FIXTURE_NAMES = /^(?:setUp|tearDown|setUpBeforeClass|tearDownAfterClass|beforeEach|afterEach|beforeAll|afterAll|setup_method|teardown_method|setUpClass|tearDownClass)$/
+const TEST_NAME = /^(?:test(?:_|[A-Z0-9])|(?:test|it): )/
+
+/** A declaration's kind in a test file: a test (by name, `#[Test]` or a `@test` docblock just above it) or a fixture. */
+function kindOf(name: string, lines: readonly string[], start: number, testFile: boolean): SymbolKind | undefined {
+  if (FIXTURE_NAMES.test(name)) return 'fixture'
+  if (!testFile) return undefined
+  if (TEST_NAME.test(name)) return 'test'
+  // Walk up over attributes, a docblock and blank lines (at most 12).
+  for (let n = start - 1; n >= 1 && n >= start - 12; n--) {
+    const line = (lines[n - 1] as string).trim()
+    if (/^#\[(?:\\?PHPUnit\\Framework\\Attributes\\)?Test\b/.test(line) || /^(?:\/\*\*|\*)\s*@test\b/.test(line)) return 'test'
+    if (line === '' || line.startsWith('#[') || line.startsWith('*') || line.startsWith('/**') || line.startsWith('*/') || line.startsWith('@')) continue
+    break
+  }
+  return 'fixture'
+}
+
 function indentOf(line: string): number {
   return /^\s*/.exec(line)?.[0].length ?? 0
 }
@@ -107,6 +142,7 @@ export function buildSymbolMap(path: string, text: string): SymbolMap {
   const lineBytes = lines.map(line => encoder.encode(line).length + 1)
   const syntax = { hash: /\.php$/i.test(path), apostrophe: !/\.rs$/i.test(path) }
   const lang: Lang = /\.py$/i.test(path) ? 'python' : 'brace'
+  const testFile = isTestFile(path)
   const starts: Array<{ name: string; start: number }> = []
   lines.forEach((line, index) => {
     if (line.length > 4_000) return
@@ -148,10 +184,12 @@ export function buildSymbolMap(path: string, text: string): SymbolMap {
     while (end > decl.start && (lines[end - 1] as string).trim() === '') end--
     let sum = 0
     for (let n = decl.start; n <= end; n++) sum += lineBytes[n - 1] as number
-    symbols.push({ name: decl.name, start: decl.start, end, tokens: estimateTokensOfBytes(sum) })
+    const kind = kindOf(decl.name, lines, decl.start, testFile)
+    symbols.push({ name: decl.name, start: decl.start, end, tokens: estimateTokensOfBytes(sum), ...(kind === undefined ? {} : { kind }) })
   }
+  // v0.1.17 audit: 1 .. the line before the first declaration, at most SYMBOL_MAP_HEADER_MAX_LINES.
   const first = symbols[0]?.start
-  const header: [number, number] | undefined = first === undefined || first <= 1 ? undefined : [1, first - 1]
+  const header: [number, number] | undefined = first === undefined || first <= 1 ? undefined : [1, Math.min(first - 1, SYMBOL_MAP_HEADER_MAX_LINES)]
   return { path, totalLines, bytes, tokens: estimateTokensOfBytes(bytes), header, symbols, eof: [Math.max(1, totalLines - EOF_WINDOW_LINES), totalLines] }
 }
 
@@ -175,30 +213,61 @@ export function unsliceableReason(path: string, content: Uint8Array): string | u
 const identifiersOf = (text: string): Set<string> => new Set([...text.matchAll(/[A-Za-z_][A-Za-z0-9_]{3,}/g)].map(hit => (hit[0] as string).toLowerCase()))
 
 /**
- * The map as compact Markdown, at most `maxBytes`: the MONOLITH_SLICE_REQUIRED marker (over
- * MONOLITH_SLICE_TOKENS), header, EOF window, then the declarations the mission text names, then the
- * rest in line order until the budget, ending with how many were left out.
+ * v0.1.17 audit: the map as compact Markdown, EVERY declaration in line order, one line each:
+ * `L<start>-<end>: <name> (~<tok> tok)` with [MATCH] on the symbols the mission text names and
+ * [FIXTURE/SETUP] on a test file's setUp / helpers / providers, after the MONOLITH_SLICE_REQUIRED
+ * marker (over MONOLITH_SLICE_TOKENS), the header (<= SYMBOL_MAP_HEADER_MAX_LINES lines) and the
+ * eof_append window. Over `maxBytes`, runs of untagged neighbours collapse into one range line
+ * (longest run first), so every line of the file stays mapped: the map is never cut blind.
  */
 export function formatSymbolMap(map: SymbolMap, missionText: string, maxBytes: number): string {
   const wanted = identifiersOf(missionText)
   const named = (symbol: SymbolSpan) => wanted.has(symbol.name.toLowerCase().replace(/^(?:describe|it|test): /, ''))
+  const clip = (name: string) => (name.length <= SYMBOL_MAP_NAME_MAX_CHARS ? name : `${name.slice(0, SYMBOL_MAP_NAME_MAX_CHARS - 1)}…`)
   const head = [
     `### Symbol & Slice Map: ${map.path} · ${map.totalLines} lines · ~${map.tokens} tokens${map.tokens > MONOLITH_SLICE_TOKENS ? ' [MONOLITH_SLICE_REQUIRED: pass edit_slices to measure-task]' : ''}`,
-    `header: ${map.header === undefined ? 'none' : `${map.header[0]}..${map.header[1]}`} · eof_append: ${map.eof[0]}..${map.eof[1]} · symbols: ${map.symbols.length}`,
+    `header: ${map.header === undefined ? 'none' : `L${map.header[0]}-${map.header[1]}`} · eof_append: L${map.eof[0]}-${map.eof[1]} · symbols: ${map.symbols.length} (slice disjoint windows: header + [FIXTURE/SETUP] + target methods + eof_append)`,
   ]
-  const fmt = (symbol: SymbolSpan, mark: string) => `- ${mark}${symbol.name} ${symbol.start}..${symbol.end} ~${symbol.tokens}t`
-  const ordered = [...map.symbols.filter(named).map(symbol => fmt(symbol, '* ')), ...map.symbols.filter(symbol => !named(symbol)).map(symbol => fmt(symbol, ''))]
+  type Item = { text: string; tagged: boolean; symbols: SymbolSpan[] }
+  const items: Item[] = map.symbols.map(symbol => {
+    const tags = [...(named(symbol) ? ['[MATCH]'] : []), ...(symbol.kind === 'fixture' ? ['[FIXTURE/SETUP]'] : [])]
+    return { text: `L${symbol.start}-${symbol.end}: ${clip(symbol.name)} (~${symbol.tokens} tok)${tags.length === 0 ? '' : ` ${tags.join(' ')}`}`, tagged: tags.length > 0, symbols: [symbol] }
+  })
   const enc = (text: string) => new TextEncoder().encode(text).length
-  const out = [...head]
-  let used = enc(`${out.join('\n')}\n`)
-  for (const [index, line] of ordered.entries()) {
-    const tail = `- (+${ordered.length - index} more; grep_repo "function <name>" for the rest)`
-    if (used + enc(`${line}\n`) + enc(`${tail}\n`) > maxBytes) {
-      out.push(tail)
-      return `${out.join('\n')}\n`
-    }
-    out.push(line)
-    used += enc(`${line}\n`)
+  const size = () => enc(`${[...head, ...items.map(item => item.text)].join('\n')}\n`)
+  const collapsed = (run: readonly Item[]): Item => {
+    const all = run.flatMap(item => item.symbols)
+    const first = all[0] as SymbolSpan
+    const last = all[all.length - 1] as SymbolSpan
+    const tokens = all.reduce((sum, symbol) => sum + symbol.tokens, 0)
+    return { text: `L${first.start}-${last.end}: ${all.length} symbols ${clip(first.name).slice(0, 28)} .. ${clip(last.name).slice(0, 28)} (~${tokens} tok; read_slice to list)`, tagged: false, symbols: all }
   }
-  return `${out.join('\n')}\n`
+  // Collapse the longest run of untagged neighbours (then any neighbours) until the map fits.
+  for (const allowTagged of [false, true]) {
+    while (size() > maxBytes) {
+      let best: [number, number] | undefined
+      for (let at = 0; at < items.length; ) {
+        if (!allowTagged && (items[at] as Item).tagged) {
+          at++
+          continue
+        }
+        let end = at
+        while (end + 1 < items.length && (allowTagged || !(items[end + 1] as Item).tagged)) end++
+        if (end > at && (best === undefined || end - at > best[1] - best[0])) best = [at, end]
+        at = end + 1
+      }
+      if (best === undefined) break
+      // A run of the whole list halves at most per step, so a collapse never hides more than it must.
+      const span = allowTagged ? Math.max(1, Math.ceil((best[1] - best[0]) / 2)) : best[1] - best[0]
+      items.splice(best[0], span + 1, collapsed(items.slice(best[0], best[0] + span + 1)))
+      if (items.length <= 1) break
+    }
+  }
+  const out = [...head, ...items.map(item => item.text)]
+  let text = `${out.join('\n')}\n`
+  while (enc(text) > maxBytes && out.length > head.length) {
+    out.pop()
+    text = `${out.join('\n')}\n`
+  }
+  return text
 }

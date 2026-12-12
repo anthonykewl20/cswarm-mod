@@ -28,7 +28,7 @@ export const MONOLITH_INDEX_BYTES = 60_000
 /** Above this, a file is a monolith: it must be sliced, and whole reads of it are refused. */
 export const MONOLITH_SLICE_TOKENS = 30_000
 /** The EOF window an append-only test edit names: the last this-many lines. */
-export const EOF_WINDOW_LINES = 80
+export const EOF_WINDOW_LINES = 60
 export const EDIT_SLICES_MAX_PER_FILE = 12
 export const EDIT_SLICE_LABEL_MAX_CHARS = 80
 

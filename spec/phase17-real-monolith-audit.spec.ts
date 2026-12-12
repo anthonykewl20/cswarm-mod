@@ -1,0 +1,329 @@
+// v0.1.17 real monolith audit, failing-first. From the live #4150 + #4151 mightybox runs:
+//   1. orch-w1 asked for ProbeSiteHealthJobTest.php:1-1310 (47,499 of 46,848 tokens) because its
+//      <FILE_INDEX> held no symbol of that file: preflight's 8 KB map budget kept 28 of its 114
+//      symbols and the prompt's 4,096-char cut dropped even those. Then it split T2 into T2a/T2b/T2c
+//      that each kept the same half-file block (PLAN_NOT_WRITTEN, 6/6 turns).
+//   2. the re-run died on STAGING_BRANCH_EXISTS for a swarm/<id> with 0 commits, and each run's
+//      .swarm/logs overwrote the last one's.
+//   3. outcomes.jsonl said orch_tokens 313,686 (130,443 + 183,243) where the wake-up said 183,243.
+// Each block goes red when its fix is reverted.
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import type { BudgetReceipt, MissionOutcome, TaskPacket } from '../shared/schemas'
+import { SYMBOL_MAP_HEADER_MAX_LINES, buildSymbolMap, formatSymbolMap } from '../shared/symbol-index'
+import { computeRunTokenSummary } from '../shared/ui-state'
+import { archiveTerminalBoard, newestArchivedBoard } from '../supervisor/board-store'
+import { measureTask } from '../supervisor/measure-task'
+import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
+import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
+import { fileIndexBlock } from '../supervisor/prompts'
+import { CswarmError } from '../supervisor/support'
+import { describeSplit } from '../supervisor/swarm-engine'
+import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
+import type { AgentTransportRequest } from '../supervisor/transport'
+import { initStagingWorktree } from '../supervisor/worktree-manager'
+import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import type { Partial_ } from './engine-fixtures'
+import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
+import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
+import type { TempRepo } from './helpers'
+
+beforeAll(forbidNetwork)
+afterAll(cleanupTemp)
+
+const SERVICE = 'backend/app/Services/SiteHealthService.php'
+const FEATURE = 'backend/tests/Feature/Monitoring/ProbeSiteHealthJobTest.php'
+const UNIT = 'backend/tests/Unit/Services/SiteHealthServiceTest.php'
+const service = phpServiceMonolith(160_000) // ~80k tokens
+const feature = phpFeatureTestMonolith(140_000) // ~70k tokens
+const unit = phpTestMonolith(110_000) // ~55k tokens
+const GOAL = 'Fix computeApplicationHealth and consecutiveProbeRounds (#4150); ProbeSiteHealthJob deleteWhenMissingModels (#4151)'
+const linesOf = (text: string) => text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+
+function monolithRepo(): TempRepo {
+  const repo = tempRepo()
+  repo.write(SERVICE, service)
+  repo.write(FEATURE, feature)
+  repo.write(UNIT, unit)
+  repo.commit('monoliths')
+  return repo
+}
+
+describe('1. the orchestrator sees every symbol of every monolith (no blind 1-1310 slice)', () => {
+  it('the fixtures have the live geometry: three monoliths over 55k tokens, the feature test over 2,000 lines', () => {
+    expect(Math.ceil(Buffer.byteLength(service) / 2)).toBeGreaterThan(79_000)
+    expect(Math.ceil(Buffer.byteLength(feature) / 2)).toBeGreaterThan(69_000)
+    expect(linesOf(feature)).toBeGreaterThan(2_000)
+  })
+
+  it('the file index lists ALL symbols of all three monoliths in one L<a>-<b> line each, and the prompt carries it whole', () => {
+    const repo = monolithRepo()
+    const index = buildFileIndex(repo.root, 'health-flap', [SERVICE, FEATURE, UNIT], GOAL)
+    expect(Buffer.byteLength(index.text)).toBeLessThanOrEqual(FILE_INDEX_MONOLITH_MAX_BYTES)
+    for (const [path, text] of [[SERVICE, service], [FEATURE, feature], [UNIT, unit]] as const) {
+      const map = buildSymbolMap(path, text)
+      expect(map.symbols.length).toBeGreaterThan(60)
+      for (const symbol of map.symbols) expect(index.text).toContain(`L${symbol.start}-${symbol.end}: `)
+    }
+    expect(index.text).not.toContain('more; grep_repo')
+    expect(index.text).not.toContain('symbols ') // no collapsed range line was needed
+    // The orchestrator's <FILE_INDEX> keeps the LAST symbol of the LAST map (the 4,096-char cut lost it).
+    const block = fileIndexBlock(index.text)
+    const last = buildSymbolMap(UNIT, unit).symbols.at(-1)
+    expect(block).toContain(`L${last?.start}-${last?.end}: `)
+    expect(block).not.toMatch(/…\n<\/FILE_INDEX>$/)
+  })
+
+  it('setUp and helpers are [FIXTURE/SETUP]; #[Test], @test and test_* methods are tests; mission symbols are [MATCH]', () => {
+    const map = buildSymbolMap(FEATURE, feature)
+    const kind = (name: string) => map.symbols.find(symbol => symbol.name === name)?.kind
+    expect(kind('setUp')).toBe('fixture')
+    expect(kind('setupSiteWithProbe')).toBe('fixture')
+    expect(kind('makeAndRunJob')).toBe('fixture')
+    expect(kind('subflagProvider')).toBe('fixture')
+    expect(kind('fakeSignedEndpoints020')).toBe('fixture')
+    expect(kind('a_probe_round_003_records_its_reading')).toBe('test') // #[Test]
+    expect(kind('it_keeps_round_001_healthy_when_signals_pass')).toBe('test') // /** @test */
+    expect(kind('test_round_002_reading_is_published_once')).toBe('test')
+    const text = formatSymbolMap(map, 'setupSiteWithProbe and makeAndRunJob', 1e9)
+    const setUp = map.symbols.find(symbol => symbol.name === 'setUp')
+    expect(text).toContain(`L${setUp?.start}-${setUp?.end}: setUp (~${setUp?.tokens} tok) [FIXTURE/SETUP]`)
+    expect(text).toMatch(/L\d+-\d+: setupSiteWithProbe \(~\d+ tok\) \[MATCH\] \[FIXTURE\/SETUP\]/)
+    expect(text).toMatch(/L\d+-\d+: a_probe_round_003_records_its_reading \(~\d+ tok\)\n/)
+    // Pest closures in a PHP test file are tests too.
+    const pest = buildSymbolMap('tests/Feature/ProbeTest.php', "<?php\n\nuses(Tests\\TestCase::class);\n\nbeforeEach(function () {\n    $this->site = 1;\n});\n\ntest('a probe records its reading', function () {\n    expect(1)->toBe(1);\n});\n\nit('keeps a site healthy', function () {\n    expect(2)->toBe(2);\n});\n")
+    expect(pest.symbols.map(symbol => [symbol.name, symbol.kind])).toEqual([
+      ['beforeEach', 'fixture'],
+      ['test: a probe records its reading', 'test'],
+      ['it: keeps a site healthy', 'test'],
+    ])
+  })
+
+  it('the header is 1..firstSymbol-1 clamped to 140 lines, and eof_append is the last 60 lines', () => {
+    const map = buildSymbolMap(FEATURE, feature)
+    const setUp = map.symbols[0]
+    expect(map.header).toEqual([1, (setUp?.start ?? 0) - 1])
+    expect(map.eof).toEqual([linesOf(feature) - 60, linesOf(feature)])
+    // A file whose first declaration is at line 1,300 never gets a 1,299-line header.
+    const late = `<?php\n${'// generated fixture data\n'.repeat(1_298)}function late() {\n  return 1;\n}\n`
+    const lateMap = buildSymbolMap('src/late.php', late)
+    expect(lateMap.symbols[0]?.start).toBe(1_300)
+    expect(lateMap.header).toEqual([1, SYMBOL_MAP_HEADER_MAX_LINES])
+    expect(formatSymbolMap(lateMap, '', 1e9)).toContain(`header: L1-140 · eof_append: L${linesOf(late) - 60}-${linesOf(late)}`)
+  })
+
+  it('over its byte budget the map collapses untagged runs into range lines: every line stays mapped, [MATCH] and [FIXTURE/SETUP] stay', () => {
+    const map = buildSymbolMap(FEATURE, feature)
+    const text = formatSymbolMap(map, 'setupSiteWithProbe', 3_000)
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3_000)
+    expect(text).toContain('[MATCH] [FIXTURE/SETUP]')
+    expect(text).toMatch(/L\d+-\d+: \d+ symbols /)
+    const ranges = [...text.matchAll(/^L(\d+)-(\d+): /gm)].map(hit => [Number(hit[1]), Number(hit[2])] as const)
+    expect(ranges[0]?.[0]).toBe(map.symbols[0]?.start)
+    expect(ranges.at(-1)?.[1]).toBe(map.symbols.at(-1)?.end)
+  })
+})
+
+describe('1b. SLICE_WINDOW_TOO_WIDE: a half-file window is refused with the narrow-slices fix', () => {
+  const candidate = (slices: Record<string, { start_line: number; end_line: number; label?: string }[]>) => ({
+    task_id: 'T2',
+    title: 'Discard ProbeSiteHealthJob when its site is gone',
+    tier: 'sonnet',
+    read_only_refs: [],
+    edit_targets: [FEATURE],
+    contract: 'ProbeSiteHealthJob declares deleteWhenMissingModels; the feature test proves a deleted site is discarded',
+    verify_cmd: 'php artisan test --filter=ProbeSiteHealthJobTest',
+    depends_on: [],
+    satisfies_outcomes: ['OC-1'],
+    produces_proofs: ['PR-1'],
+    edit_slices: slices,
+  })
+
+  it('ProbeSiteHealthJobTest.php:1-1310 is SLICE_WINDOW_TOO_WIDE naming the window, its size, the symbols inside and the fix', async () => {
+    const repo = monolithRepo()
+    let error: unknown
+    try {
+      await measureTask({ manifest: candidate({ [FEATURE]: [{ start_line: 1, end_line: 1_270, label: 'half the file' }] }), repo: repo.root, offlineFallback: true })
+    } catch (caught) {
+      error = caught
+    }
+    expect(error).toBeInstanceOf(CswarmError)
+    expect((error as CswarmError).code).toBe(SLICE_WINDOW_TOO_WIDE)
+    const message = (error as CswarmError).message
+    expect(message).toContain(`${FEATURE}:1-1310 is 1310 lines`)
+    expect(message).toMatch(/holding \d+ symbols \(setUp L\d+-\d+, setupSiteWithProbe L\d+-\d+/)
+    expect(message).toContain('Narrow `edit_slices` to disjoint surgical windows (`header` + specific `[FIXTURE/SETUP]` / target methods + `eof_append`, typically <= 300 combined lines) instead of splitting into T2a/T2b/T2c with the same half-file block.')
+  })
+
+  it('the same edit as disjoint windows (header + setUp/helpers + eof_append) is admitted, every window <= 400 lines', async () => {
+    const repo = monolithRepo()
+    const map = buildSymbolMap(FEATURE, feature)
+    const fixture = map.symbols.filter(symbol => symbol.kind === 'fixture').slice(0, 3)
+    const slices = [
+      { start_line: 1, end_line: map.header?.[1] ?? 1, label: 'header' },
+      ...fixture.map(symbol => ({ start_line: symbol.start, end_line: symbol.end, label: symbol.name })),
+      { start_line: map.eof[0], end_line: map.eof[1] + 1, label: 'eof_append' },
+    ]
+    const receipt = (await measureTask({ manifest: candidate({ [FEATURE]: slices }), repo: repo.root, offlineFallback: true })) as BudgetReceipt
+    expect(receipt.verdict).toBe('ADMIT')
+    const windows = receipt.largest_first_breakdown.filter(piece => piece.kind === 'edit_slice' && piece.spec.startsWith(`${FEATURE}:`))
+    expect(windows.length).toBeGreaterThan(0)
+    for (const piece of windows) {
+      const [, a, b] = /:(\d+)-(\d+)$/.exec(piece.spec) as RegExpExecArray
+      expect(Number(b) - Number(a) + 1).toBeLessThanOrEqual(SLICE_WINDOW_MAX_LINES)
+    }
+  })
+
+  it('a MUST_SPLIT refusal of a sliced task carries the SLICE_WINDOW_TOO_WIDE guidance to the orchestrator', () => {
+    const text = describeSplit('T2c', {
+      over_by: 651,
+      measured_initial: 47_499,
+      max_initial_allowed: 46_848,
+      largest_first_breakdown: [{ spec: `${FEATURE}:1-390` }],
+      warnings: [`${SLICE_WINDOW_TOO_WIDE}: T2c: ${FEATURE}:1-390 is 390 lines. Narrow \`edit_slices\` to disjoint surgical windows`],
+    })
+    expect(text).toContain('T2c over by 651 tokens (47,499 of 46,848 allowed)')
+    expect(text).toContain(`; ${SLICE_WINDOW_TOO_WIDE}: T2c: ${FEATURE}:1-390`)
+  })
+})
+
+// ---- a two-run mission: run 1 stops PLAN_NOT_WRITTEN with 0 commits, run 2 plans and finishes.
+const VERIFY = 'node --test test/*.test.js'
+const BASE = ['export function createBucket(capacity = 10) {', '  return { capacity, tokens: capacity }', '}', ''].join('\n')
+const TAKE = [BASE.trimEnd(), '', 'export function take(bucket, cost = 1) {', "  if (cost < 0) throw new RangeError('cost must be non-negative')", '  if (cost === 0) return true', '  if (bucket.tokens >= cost) {', '    bucket.tokens = bucket.tokens - cost', '    return true', '  }', '  return false', '}', ''].join('\n')
+const TESTS = [
+  "import { test } from 'node:test'",
+  "import assert from 'node:assert/strict'",
+  "import { createBucket, take } from '../src/rate-limiter.js'",
+  '',
+  "test('take spends the last token exactly at capacity', () => {",
+  '  const bucket = createBucket(3)',
+  '  assert.equal(take(bucket, 3), true)',
+  '  assert.equal(bucket.tokens, 0)',
+  '  assert.equal(take(bucket, 1), false)',
+  '})',
+  "test('a zero cost always passes, even on an empty bucket', () => assert.equal(take(createBucket(0), 0), true))",
+  "test('a negative cost is a RangeError', () => assert.throws(() => take(createBucket(), -1), RangeError))",
+  '',
+].join('\n')
+const limiterRepo = () =>
+  repoWith({
+    'package.json': '{ "name": "limiter", "private": true, "type": "module" }\n',
+    'src/rate-limiter.js': BASE,
+    'test/rate-limiter.test.js': ["import { test } from 'node:test'", "import assert from 'node:assert/strict'", "import { createBucket } from '../src/rate-limiter.js'", '', "test('createBucket defaults to 10', () => assert.equal(createBucket().capacity, 10))", ''].join('\n'),
+  })
+const mission = () => missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }]))
+const plan = (req: AgentTransportRequest) => planVia(req, [{ ...cand('T1', { edit_targets: ['src/rate-limiter.js', 'test/take.test.js'], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'take() exported from src/' } as never])
+const worker = (req: AgentTransportRequest): Partial_ => {
+  writeText(join(req.cwd, 'src/rate-limiter.js'), TAKE)
+  writeText(join(req.cwd, 'test/take.test.js'), TESTS)
+  return { packet: { status: 'DONE', files_changed: ['src/rate-limiter.js', 'test/take.test.js'], verify: { cmd: (req.task as TaskPacket).verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+}
+const giveUp = () => new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'BLOCKED', reason: 'could not plan' } }) })
+const missionLines = (root: string): MissionOutcome[] =>
+  readFileSync(outcomesPath(root), 'utf8')
+    .split('\n')
+    .filter(line => line.trim() !== '')
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(line => line.record_kind === 'mission') as unknown as MissionOutcome[]
+const STAGING = `swarm/${MISSION_ID}`
+
+describe('2. a 0-commit swarm/<id> never blocks a re-run, and every run keeps its own logs', () => {
+  it('initStagingWorktree resets a 0-ahead swarm/<id> to the base; one with commits is STAGING_BRANCH_EXISTS naming the count', () => {
+    const repo = limiterRepo()
+    const head = repo.git('rev-parse', 'HEAD')
+    initStagingWorktree(repo.root, MISSION_ID, head)
+    const again = initStagingWorktree(repo.root, MISSION_ID, head)
+    expect(again).toMatchObject({ branchName: STAGING, head, reused: false, resetFromZeroAhead: true })
+    // A real commit on the branch is protected.
+    writeText(join(again.worktreePath, 'src/extra.js'), 'export const extra = 1\n')
+    repo.git('-C', again.worktreePath, 'add', 'src/extra.js')
+    repo.git('-C', again.worktreePath, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'work')
+    let code = ''
+    let message = ''
+    try {
+      initStagingWorktree(repo.root, MISSION_ID, head)
+    } catch (error) {
+      code = (error as CswarmError).code
+      message = (error as CswarmError).message
+    }
+    expect(code).toBe('STAGING_BRANCH_EXISTS')
+    expect(message).toContain('with 1 commit not on')
+  })
+
+  it('a re-run after a 0-commit PLAN_NOT_WRITTEN stop succeeds (no STAGING_BRANCH_EXISTS) and run 1 is archived whole in .swarm/history', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const first = await runMission(repo, mission(), giveUp())
+    expect(first.result.status).toBe('BLOCKED')
+    expect(repo.git('rev-list', '--count', `HEAD..${STAGING}`)).toBe('0')
+    const run1 = first.board.run_id as string
+    expect(run1).toMatch(/^r\d{8}T\d{6}Z-[0-9a-f]{6}$/)
+    // Run 1's logs (the orchestrator's tool logs in the live run).
+    mkdirSync(join(repo.root, '.swarm', 'logs'), { recursive: true })
+    writeFileSync(join(repo.root, '.swarm', 'logs', 'orch-w1-turn-1-tool-1.log'), 'run 1 log\n')
+    mkdirSync(join(repo.root, '.swarm', 'results'), { recursive: true })
+    writeFileSync(join(repo.root, '.swarm', 'results', 'orch-w1.json'), '{"run":1}\n')
+
+    const second = await runMission(repo, mission(), new ScriptedTransport({ orchestrator: plan, worker }))
+    expect(second.result.reason).toBeUndefined()
+    expect(second.result.status).toBe('DONE')
+    expect(second.board.run_id).not.toBe(run1)
+    expect(missionLines(repo.root).map(row => row.terminal_status)).toEqual(['BLOCKED', 'DONE'])
+    expect(missionLines(repo.root).some(row => row.failure_code === 'STAGING_BRANCH_EXISTS')).toBe(false)
+
+    const history = join(repo.root, '.swarm', 'history')
+    const dirs = readdirSync(history)
+    expect(dirs).toHaveLength(1)
+    expect(dirs[0]).toMatch(new RegExp(`^\\d{8}T\\d{6}Z-${MISSION_ID}-${run1}$`))
+    const dir = join(history, dirs[0] as string)
+    expect(readFileSync(join(dir, 'logs', 'orch-w1-turn-1-tool-1.log'), 'utf8')).toBe('run 1 log\n')
+    expect(readFileSync(join(dir, 'results', 'orch-w1.json'), 'utf8')).toBe('{"run":1}\n')
+    expect((JSON.parse(readFileSync(join(dir, 'board.json'), 'utf8')) as { run_id: string }).run_id).toBe(run1)
+    expect(statSync(dir).mode & 0o777).toBe(0o700)
+    expect(statSync(join(dir, 'board.json')).mode & 0o777).toBe(0o600)
+    expect(existsSync(join(repo.root, '.swarm', 'logs', 'orch-w1-turn-1-tool-1.log'))).toBe(false)
+  })
+
+  it('/swarm-reset deletes a 0-ahead swarm/<id> and keeps (and counts) one with commits', { timeout: SLOW }, async () => {
+    const blocked = limiterRepo()
+    await runMission(blocked, mission(), giveUp())
+    const reset = await archiveTerminalBoard(blocked.root)
+    expect(reset).toMatchObject({ archived: true, staging_branch: STAGING, staging_branch_deleted: true, staging_branch_ahead: 0 })
+    expect(blocked.git('branch', '--list', STAGING)).toBe('')
+    expect((reset as { archive_dir: string }).archive_dir).toMatch(/^\.swarm\/history\//)
+    expect(newestArchivedBoard(blocked.root)?.archive_dir).toBe((reset as { archive_dir: string }).archive_dir)
+
+    const done = limiterRepo()
+    const run = await runMission(done, mission(), new ScriptedTransport({ orchestrator: plan, worker }))
+    expect(run.result.status).toBe('DONE')
+    const kept = await archiveTerminalBoard(done.root)
+    expect(kept).toMatchObject({ archived: true, staging_branch_deleted: false })
+    expect((kept as { staging_branch_ahead: number }).staging_branch_ahead).toBeGreaterThan(0)
+    expect(done.git('branch', '--list', STAGING)).toContain(STAGING)
+  })
+})
+
+describe('3. outcomes.jsonl tokens are per run (run_id) and match the wake-up token table', () => {
+  it('run 2 reports its own orch_tokens / total_tokens, never run 1 + run 2; every ledger entry carries the run_id', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const first = await runMission(repo, mission(), giveUp())
+    const second = await runMission(repo, mission(), new ScriptedTransport({ orchestrator: plan, worker }))
+    expect(second.result.status).toBe('DONE')
+    const rows = missionLines(repo.root)
+    expect(rows).toHaveLength(2)
+    const orchOf = (entries: typeof first.board.agent_ledger) => entries.filter(entry => entry.role === 'orchestrator').reduce((sum, entry) => sum + entry.total_tokens, 0)
+    const one = orchOf(first.board.agent_ledger)
+    const two = orchOf(second.board.agent_ledger)
+    expect(one).toBeGreaterThan(0)
+    expect(rows[0]).toMatchObject({ run_seq: 1, run_id: first.board.run_id, orch_tokens: one, total_tokens: computeRunTokenSummary(first.board.agent_ledger, 0).grandTotal })
+    expect(rows[1]).toMatchObject({ run_seq: 2, run_id: second.board.run_id, orch_tokens: two, total_tokens: computeRunTokenSummary(second.board.agent_ledger, second.board.deterministic_zero_token_steps).grandTotal })
+    expect(rows[1]?.orch_tokens).not.toBe(one + two)
+    expect(rows[1]?.worker_tokens).toBe(second.board.agent_ledger.filter(entry => entry.role === 'worker' || entry.role === 'fix_worker').reduce((sum, entry) => sum + entry.total_tokens, 0))
+    for (const entry of second.board.agent_ledger) expect(entry.run_id).toBe(second.board.run_id)
+    const latest = readTelemetryOutcomes(outcomesPath(repo.root)).missions[0]
+    expect(latest).toMatchObject({ run_seq: 2, orch_tokens: two })
+  })
+})

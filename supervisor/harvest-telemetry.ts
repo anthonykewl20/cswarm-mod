@@ -115,7 +115,7 @@ export function sourceAt(dir: string): HarvestSource | undefined {
   const repoFiles = swarmFilesOf(join(root, '.swarm'))
   if (repoFiles.telemetryPath !== undefined || repoFiles.lessonsPath !== undefined) return { kind: 'repo', root, swarmDir: join(root, '.swarm'), ...repoFiles, repo_tag: repoTagOf(root) }
   const backupFiles = swarmFilesOf(root)
-  const looksLikeSwarm = isDir(join(root, 'telemetry')) || isFile(join(root, 'receipt.key')) || isDir(join(root, 'archive')) || isFile(join(root, 'board.json'))
+  const looksLikeSwarm = isDir(join(root, 'telemetry')) || isFile(join(root, 'receipt.key')) || isDir(join(root, 'archive')) || isDir(join(root, 'history')) || isFile(join(root, 'board.json'))
   if (backupFiles.telemetryPath !== undefined || (backupFiles.lessonsPath !== undefined && looksLikeSwarm)) return { kind: 'backup', root, swarmDir: root, ...backupFiles, repo_tag: repoTagOf(root) }
   return undefined
 }

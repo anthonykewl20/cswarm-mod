@@ -144,7 +144,8 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
     expect(allMissionLines(repo.root)).toHaveLength(1)
     expect(rows).toHaveLength(1)
     // the orchestrator's one run bills 1,000 + 4,000 + 500 + 300 (all four counts, as total_billed_tokens does)
-    expect(rows[0]).toEqual({ record_kind: 'mission', mission_id: 'csv-export', recorded_at: rows[0]?.recorded_at, run_seq: 1, terminal_status: 'DONE', failure_code: null, plan_check_rejections: 0, orch_tokens: 5_800, first_pass_yield: 1, rework_tokens: 0 })
+    // v0.1.17 audit: plus the run's id and its worker / all-agent tokens (orchestrator + worker + reviewer, 5,800 each)
+    expect(rows[0]).toEqual({ record_kind: 'mission', mission_id: 'csv-export', recorded_at: rows[0]?.recorded_at, run_seq: 1, terminal_status: 'DONE', failure_code: null, plan_check_rejections: 0, orch_tokens: 5_800, first_pass_yield: 1, rework_tokens: 0, run_id: run.board.run_id, worker_tokens: 5_800, total_tokens: run.board.agent_ledger.reduce((sum, entry) => sum + entry.total_tokens, 0) })
     expect(orchLedger(run)).toBe(5_800)
     const read = readTelemetryOutcomes(outcomesPath(repo.root))
     expect([read.malformed_lines, read.rows.length]).toEqual([0, 1])
@@ -301,15 +302,16 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
 describe('P1-9-fix F2/F5: setup-time BLOCKED outcomes and re-runs', () => {
   const giveUp = () => new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'BLOCKED', reason: 'no plan' } }) })
 
-  it('P1-9i: re-running a BLOCKED mission (STAGING_BRANCH_EXISTS) writes a second row, run_seq 2, with the earlier rejections carried', { timeout: SLOW }, async () => {
+  it('P1-9i: re-running a BLOCKED 0-commit mission (v0.1.17 audit: no STAGING_BRANCH_EXISTS) writes a second row, run_seq 2, rejections carried, its own tokens only', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const first = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
     expect(first.result.status).toBe('BLOCKED')
-    await expect(runMission(repo, limiterMission(), giveUp())).rejects.toMatchObject({ code: 'STAGING_BRANCH_EXISTS' })
+    const second = await runMission(repo, limiterMission(), giveUp())
+    expect(second.result.status).toBe('BLOCKED')
     const lines = allMissionLines(repo.root)
     expect(lines).toHaveLength(2)
     expect(lines[0]).toMatchObject({ run_seq: 1, failure_code: 'PLAN_NOT_WRITTEN', plan_check_rejections: 2 })
-    expect(lines[1]).toMatchObject({ run_seq: 2, terminal_status: 'BLOCKED', failure_code: 'STAGING_BRANCH_EXISTS', plan_check_rejections: 2, orch_tokens: lines[0]?.orch_tokens })
+    expect(lines[1]).toMatchObject({ run_seq: 2, terminal_status: 'BLOCKED', failure_code: 'PLAN_NOT_WRITTEN', plan_check_rejections: 2, orch_tokens: 5_800, run_id: second.board.run_id })
     // readers keep the latest run per mission
     const read = readTelemetryOutcomes(outcomesPath(repo.root))
     expect(read.missions).toHaveLength(1)
@@ -412,7 +414,7 @@ describe('P1-9 fix2 F1: the mission row is written before report.html', () => {
     const run = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
     expect(run.result.status, run.result.reason).toBe('DONE')
     const html = reportOf(repo.root)
-    expect(html).toContain('Mission outcome: <b>DONE</b> · run 1 · 0 plan-check rejections · orchestrator 5.8k · mission FPY (all runs) 100.0%')
+    expect(html).toContain('Mission outcome: <b>DONE</b> · run 1 · 0 plan-check rejections · orchestrator 5.8k · mission FPY (this run) 100.0%')
     expect(html).toContain('First-pass yield')
     expect(html).not.toContain('OTHER_MISSION_CODE')
     const manual = await MANUAL()
@@ -454,8 +456,8 @@ describe('P1-9 fix2 F2: an abort outside supervise() writes one ABORTED row', ()
   })
 })
 
-describe('P1-9 fix2 F3: FPY and rework span every run of the mission', () => {
-  it('P1-9p: a gatefix run then a clean re-run: run 2 reports FPY 1/2 and the run-1 rework, like tokens and rejections', { timeout: SLOW }, async () => {
+describe('P1-9 fix2 F3 (v0.1.17 audit: per run): FPY, rework and tokens are the run\'s own', () => {
+  it('P1-9p: a gatefix run then a clean re-run: run 2 reports its own FPY 1/1, no rework and its own tokens', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const first = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], false) }))
     expect(first.result.status, first.result.reason).toBe('DONE')
@@ -465,7 +467,7 @@ describe('P1-9 fix2 F3: FPY and rework span every run of the mission', () => {
     const lines = allMissionLines(repo.root)
     expect(lines).toHaveLength(2)
     expect(lines[0]).toMatchObject({ run_seq: 1, first_pass_yield: 0, rework_tokens: 5_800, orch_tokens: 5_800 })
-    expect(lines[1]).toMatchObject({ run_seq: 2, first_pass_yield: 0.5, rework_tokens: 5_800, orch_tokens: 11_600 })
+    expect(lines[1]).toMatchObject({ run_seq: 2, first_pass_yield: 1, rework_tokens: 0, orch_tokens: 5_800 })
     // the reader's per-run attempts keep both runs' task rows apart (the same record id is reused by a re-run)
     const read = readTelemetryOutcomes(outcomesPath(repo.root))
     expect(read.rows).toHaveLength(1)
@@ -515,7 +517,7 @@ describe('P1-9 fix2 F4/F5/F6: stop code, validator cross-checks, torn line', () 
 })
 
 describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accounting', () => {
-  it('P1-9t: runFromBoard resumes a planned board: run_seq 2 after a prior row, orch_tokens not double counted, DONE row written', { timeout: SLOW }, async () => {
+  it('P1-9t: runFromBoard resumes a planned board: run_seq 2 after a prior row, a new run_id, only its own tokens (the plan was run 1), DONE row written', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const transport = new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) })
     const first = engineFor(repo, transport, [])
@@ -529,7 +531,11 @@ describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accountin
     expect(result.status, result.reason).toBe('DONE')
     const lines = allMissionLines(repo.root)
     expect(lines).toHaveLength(2)
-    expect(lines[1]).toMatchObject({ run_seq: 2, terminal_status: 'DONE', failure_code: null, plan_check_rejections: 3, orch_tokens: 5_800, first_pass_yield: 1, rework_tokens: 0 })
+    const board = readBoard(repo.root)
+    const planRun = board.agent_ledger.find(entry => entry.role === 'orchestrator')?.run_id
+    expect(planRun).toBeDefined()
+    expect(board.run_id).not.toBe(planRun)
+    expect(lines[1]).toMatchObject({ run_seq: 2, terminal_status: 'DONE', failure_code: null, plan_check_rejections: 3, orch_tokens: 0, first_pass_yield: 1, rework_tokens: 0, run_id: board.run_id, worker_tokens: 5_800 })
   })
 
   it('P1-9u: BOARD_NOT_PLANNED and BOARD_NOT_RESUMABLE write no mission row', { timeout: SLOW }, async () => {
@@ -557,10 +563,11 @@ describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accountin
     await runMission(repo, limiterMission('m-clean'), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
     const report = analyzeTelemetry({ repo: repo.root })
     expect(report.mission_rows).toBe(3)
-    expect(report.missions).toMatchObject({ total: 2, orch_tokens: 5_800 + 11_600, rework_tokens: 5_800, plan_check_rejections: 0, first_pass_yield: 0.5 })
+    // v0.1.17 audit: each mission's latest row carries that run's own 5,800 orchestrator tokens.
+    expect(report.missions).toMatchObject({ total: 2, orch_tokens: 5_800 + 5_800, rework_tokens: 5_800, plan_check_rejections: 0, first_pass_yield: 0.5 })
     expect(report.raw_lines).toBe(report.total_records + (report.duplicates_dropped ?? 0) + (report.mission_rows ?? 0) + report.malformed_lines)
-    expect(renderMarkdown(report)).toContain('Orchestrator tokens: 17400. Rework tokens: 5800.')
-    expect(renderMarkdown(report)).toContain('Mission first-pass yield (all runs): 50%')
+    expect(renderMarkdown(report)).toContain('Orchestrator tokens: 11600. Rework tokens: 5800.')
+    expect(renderMarkdown(report)).toContain('Mission first-pass yield (latest run): 50%')
   })
 
   it('P1-9w: an unreadable run_seq order and a tie: the reader keeps the highest run_seq, a tie goes to the later line', () => {
@@ -623,18 +630,18 @@ describe('P1-9 fix3: abort token coverage, three runs, FPY labels', () => {
     expect(reportOf(repo.root)).toContain('· run 3 ·')
   })
 
-  it('P1-9aa: report.html labels the mission FPY "all runs" and the per-task FPY "latest run"', { timeout: SLOW }, async () => {
+  it('P1-9aa: report.html labels the mission FPY "this run" and the per-task FPY "latest run"', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], false) }))
     freshRun(repo)
     await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
     const html = reportOf(repo.root)
-    expect(html).toContain('mission FPY (all runs) 50.0%')
+    expect(html).toContain('mission FPY (this run) 100.0%')
     expect(html).toContain('FPY <b>100.0%</b> (1 of 1 task(s) done with no gatefix, no fix cycle and a first-cycle review PASS; latest run)')
   })
 })
 
-describe('P1-9 r4 F4 (integration): the abort coverage rule, at its boundary and on both sides (K1, K4, K5)', () => {
+describe('P1-9 r4 F4 (v0.1.17 audit: per run): an outside abort reports the board run\'s own tokens, whatever the prior rows say (K1, K4, K5)', () => {
   /** An orphaned APPROVED board (5,800 orchestrator tokens, no row) plus one seeded prior row of the mission, dated `at(board)`. */
   const orphanWithPrior = async (orchTokens: number, at: (boardUpdatedAt: string) => string): Promise<TempRepo> => {
     const repo = limiterRepo()
@@ -667,19 +674,20 @@ describe('P1-9 r4 F4 (integration): the abort coverage rule, at its boundary and
     return lines[1] as MissionOutcome
   }
 
-  it('K1: a prior row stamped at exactly board.updated_at covers the board (7,000 kept, not 12,800)', { timeout: SLOW }, async () => {
+  it('K1: a prior row stamped at exactly board.updated_at: the ABORTED row is the board run\'s 5,800 (never 7,000 or 12,800)', { timeout: SLOW }, async () => {
     const repo = await orphanWithPrior(7_000, updatedAt => updatedAt)
-    expect((await abortedRow(repo)).orch_tokens).toBe(7_000)
+    expect((await abortedRow(repo)).orch_tokens).toBe(5_800)
   })
 
-  it('K4: a prior row stamped BEFORE the board\'s last update does not cover it: prior 1,000 + board 5,800', { timeout: SLOW }, async () => {
+  it('K4: a prior row stamped BEFORE the board\'s last update: 5,800, never prior 1,000 + board 5,800', { timeout: SLOW }, async () => {
     const repo = await orphanWithPrior(1_000, updatedAt => shift(updatedAt, -1))
-    expect((await abortedRow(repo)).orch_tokens).toBe(6_800)
+    expect((await abortedRow(repo)).orch_tokens).toBe(5_800)
   })
 
-  it('K5: a covering two-run prior (7,000 cumulative, run 1 on an earlier board) keeps run 1\'s 1,200: base = prior - board, not 0', { timeout: SLOW }, async () => {
+  it('K5: a two-run prior of 7,000: still the board run\'s 5,800 with its run_id', { timeout: SLOW }, async () => {
     const repo = await orphanWithPrior(7_000, updatedAt => shift(updatedAt, 1))
-    expect((await abortedRow(repo)).orch_tokens).toBe(7_000)
+    const row = await abortedRow(repo)
+    expect(row).toMatchObject({ orch_tokens: 5_800, run_id: readBoard(repo.root).run_id })
   })
 })
 

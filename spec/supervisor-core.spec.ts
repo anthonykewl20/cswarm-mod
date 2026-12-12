@@ -356,7 +356,8 @@ describe('worktree-manager', () => {
 
     const staging = initStagingWorktree(repo.root, MISSION_ID, before.head)
     expect(staging).toMatchObject({ branchName: STAGING, head: before.head, reused: false })
-    expect(syncCode(() => initStagingWorktree(repo.root, MISSION_ID, before.head))).toBe('STAGING_BRANCH_EXISTS')
+    // v0.1.17 audit: a swarm/<id> with 0 commits over the base is reset, never STAGING_BRANCH_EXISTS.
+    expect(initStagingWorktree(repo.root, MISSION_ID, before.head)).toMatchObject({ branchName: STAGING, head: before.head, reused: false, resetFromZeroAhead: true })
 
     const t1 = packetOf({ id: 't1', edits: ['src/a.ts'] })
     const t2 = packetOf({ id: 't2', edits: ['src/b.ts', 'src/new.ts'] })

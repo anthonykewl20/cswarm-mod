@@ -489,12 +489,38 @@ export function unlinkWorktreeDependencies(worktreePath: string): string[] {
 // ---------------------------------------------------------------------------------------------
 // Staging
 
-export type StagingWorktree = { worktreePath: string; branchName: string; head: string; reused: boolean }
+export type StagingWorktree = { worktreePath: string; branchName: string; head: string; reused: boolean; resetFromZeroAhead?: boolean }
+
+/** Commits on `ref` that `base` does not have (`git rev-list --count base..ref`); undefined when git cannot say. */
+export function commitsAhead(repoRootInput: string, base: string, ref: string): number | undefined {
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const out = runGit(repoRoot, ['rev-list', '--count', '--end-of-options', `${base}..${ref}`])
+  const count = Number.parseInt(out.stdout.trim(), 10)
+  return out.status === 0 && Number.isSafeInteger(count) && count >= 0 ? count : undefined
+}
+
+/**
+ * v0.1.17 audit: deletes `swarm/<missionId>` when it carries no commit `base` lacks (a leftover of a
+ * 0-commit NEEDS_USER / BLOCKED / PLAN_NOT_WRITTEN stop); a branch with commits is kept. The staging
+ * worktree, if any, goes first (a checked-out branch cannot be deleted).
+ */
+export function deleteZeroAheadStagingBranch(repoRootInput: string, missionId: string, base: string): { deleted: boolean; ahead: number | undefined } {
+  checkMissionId(missionId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const branch = stagingBranchName(missionId)
+  if (!refExists(repoRoot, `refs/heads/${branch}`)) return { deleted: false, ahead: 0 }
+  const ahead = revParse(repoRoot, base) === undefined ? undefined : commitsAhead(repoRoot, base, `refs/heads/${branch}`)
+  if (ahead !== 0) return { deleted: false, ahead }
+  teardownStagingWorktree(repoRoot, missionId)
+  const out = runGit(repoRoot, ['branch', '-D', '--', branch])
+  return { deleted: out.status === 0, ahead }
+}
 
 /**
  * Creates `<repo>/.swarm/wt/_staging` on a new branch `swarm/<mission_id>` at `baseCommit`.
- * Fails closed (STAGING_BRANCH_EXISTS) if the branch exists, unless `reuseExisting`: then the
- * staging worktree must be clean and descend from `baseCommit`.
+ * An existing branch with 0 commits over `baseCommit` (v0.1.17 audit) is reset to it; one with
+ * commits fails closed (STAGING_BRANCH_EXISTS), unless `reuseExisting`: then the staging worktree
+ * must be clean and descend from `baseCommit`.
  */
 export function initStagingWorktree(
   repoRootInput: string,
@@ -511,10 +537,28 @@ export function initStagingWorktree(
   ensureLayout(repoRoot)
   pruneWorktrees(repoRoot)
 
-  if (refExists(repoRoot, `refs/heads/${branch}`)) {
-    if (options.reuseExisting !== true) {
-      throw new CswarmError('STAGING_BRANCH_EXISTS', `refs/heads/${branch} already exists; pass reuseExisting to resume the mission`)
+  if (refExists(repoRoot, `refs/heads/${branch}`) && options.reuseExisting !== true) {
+    // v0.1.17 audit: a branch with 0 commits over base is a leftover of a 0-commit stop: reset it to
+    // base. Only real commits (PARTIAL_WAVE_MERGE, DONE) are protected until the user acts on them.
+    const ahead = commitsAhead(repoRoot, base, `refs/heads/${branch}`)
+    if (ahead !== 0) {
+      throw new CswarmError(
+        'STAGING_BRANCH_EXISTS',
+        `refs/heads/${branch} already exists with ${ahead === undefined ? 'unknown' : ahead} commit${ahead === 1 ? '' : 's'} not on ${base.slice(0, 12)}; merge, rename or delete it (git branch -D ${branch}) first, or pass reuseExisting to resume the mission`,
+      )
     }
+    if (existsSync(path)) {
+      unlinkWorktreeDependencies(path)
+      const removed = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
+      if (removed.status !== 0) rmSync(path, { recursive: true, force: true })
+      pruneWorktrees(repoRoot)
+    }
+    mustGit(repoRoot, ['branch', '-f', '--', branch, base], 'STAGING_WORKTREE_FAILED')
+    mustGit(repoRoot, ['worktree', 'add', '--quiet', path, branch], 'STAGING_WORKTREE_FAILED')
+    linkWorktreeDependencies(repoRoot, path)
+    return { worktreePath: path, branchName: branch, head: stagingHeadOf(repoRoot, missionId), reused: false, resetFromZeroAhead: true }
+  }
+  if (refExists(repoRoot, `refs/heads/${branch}`)) {
     if (!existsSync(path)) mustGit(repoRoot, ['worktree', 'add', '--quiet', path, branch], 'STAGING_WORKTREE_FAILED')
     linkWorktreeDependencies(repoRoot, path)
     const head = stagingHeadOf(repoRoot, missionId)

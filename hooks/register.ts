@@ -1234,7 +1234,10 @@ export const register: Register = on => {
     await dispatch($, { type: 'RESET' })
     if (json.archived !== true) return { text: 'Nothing to archive; reset panel to ready', isTextDisplayOnly: true as const }
     const diffs = Array.isArray(json.partial_diffs) ? json.partial_diffs.map(String) : []
-    const detail = `${String(json.mission_id)} (${String(json.status).toLowerCase()}${json.orphaned === true ? ', orphaned run ended' : ''}) is in ${String(json.archive_dir)}; branch ${String(json.staging_branch)} kept${diffs.length > 0 ? `; partial diffs: ${diffs.join(', ')}` : ''}`
+    // v0.1.17 audit: a 0-commit swarm/<id> is deleted; one with commits is kept and says how many.
+    const ahead = typeof json.staging_branch_ahead === 'number' ? json.staging_branch_ahead : undefined
+    const branch = json.staging_branch_deleted === true ? `branch ${String(json.staging_branch)} deleted (0 commits ahead)` : `branch ${String(json.staging_branch)} kept${ahead === undefined ? '' : ` (${ahead} commit${ahead === 1 ? '' : 's'} ahead)`}`
+    const detail = `${String(json.mission_id)} (${String(json.status).toLowerCase()}${json.orphaned === true ? ', orphaned run ended' : ''}) is in ${String(json.archive_dir)}; ${branch}${diffs.length > 0 ? `; partial diffs: ${diffs.join(', ')}` : ''}`
     return {
       text: `Archived swarm board and reset panel to ready\n  ${detail}`,
       isTextDisplayOnly: true as const,

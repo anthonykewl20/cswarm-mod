@@ -229,19 +229,19 @@ describe('1b. $0 preflight and the Symbol & Slice Map', () => {
     expect(unsliceableReason('src/split.php', Buffer.from(split))).toBeUndefined()
   })
 
-  it('the file index carries a <= 8 KB Symbol & Slice Map: MONOLITH_SLICE_REQUIRED, header, eof window, mission symbols first', () => {
+  it('the file index carries a Symbol & Slice Map of every symbol: MONOLITH_SLICE_REQUIRED, header, eof window, [MATCH] on mission symbols', () => {
     const repo = tempRepo()
     repo.write(SERVICE, service)
     repo.write(TEST, serviceTest)
     repo.commit('m')
     const goal = 'Fix computeApplicationHealth, computeApexApplicationHealth and consecutiveProbeRounds'
     const index = buildFileIndex(repo.root, 'health-flap', [SERVICE, TEST], goal)
-    expect(Buffer.byteLength(index.text)).toBeLessThanOrEqual(8 * 1024)
+    expect(Buffer.byteLength(index.text)).toBeLessThanOrEqual(32 * 1024)
     expect(index.text).toContain(`### Symbol & Slice Map: ${SERVICE} · ${lines(service)} lines`)
     expect(index.text).toContain('[MONOLITH_SLICE_REQUIRED: pass edit_slices to measure-task]')
     const want = buildSymbolMap(SERVICE, service).symbols.find(symbol => symbol.name === 'consecutiveProbeRounds')
-    expect(index.text).toContain(`- * consecutiveProbeRounds ${want?.start}..${want?.end} `)
-    expect(index.text).toMatch(/header: 1\.\.\d+ · eof_append: \d+\.\.\d+/)
+    expect(index.text).toContain(`L${want?.start}-${want?.end}: consecutiveProbeRounds (~${want?.tokens} tok) [MATCH]`)
+    expect(index.text).toMatch(/header: L1-\d+ · eof_append: L\d+-\d+/)
     // 200 methods: still well under 40 ms for the scan.
     const big = phpServiceMonolith(400_000)
     const started = performance.now()

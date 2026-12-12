@@ -84,7 +84,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   '0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds the hydrated ticket bodies and spec. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1; but when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task (no files shared with the others), so its worker reports the blocker at run time and the other tasks still merge. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most 6 turns: survey, measure all candidates in one call, plan_waves; from turn 5 only measure_task, plan_waves and report_plan_blocker answer.',
   'Task budgeting rules:',
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
-  '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations", "exclusive_resources" and "edit_slices" ({"<path>":[{start_line,end_line,label}]} from the Symbol & Slice Map; required for [MONOLITH_SLICE_REQUIRED] files, whose code never moves out). task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
+  '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations", "exclusive_resources" and "edit_slices" ({"<path>":[{start_line,end_line,label}]} from the Symbol & Slice Map; required for [MONOLITH_SLICE_REQUIRED] files, whose code never moves out; disjoint windows: header, [FIXTURE/SETUP] and target methods, eof_append, never a half-file block). task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
   '2b. Give every sonnet candidate "task_mode" (feature | bugfix | refactor | wiring; default feature) and "test_seam": one line of at most 160 chars naming the public interface the tests cross (exported API, CLI command, endpoint or package boundary), agreed before coding. wiring tasks prove themselves with build or typecheck; their verify_cmd runs no unit test.',
   `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds, error_partition ending "otherwise: ...", seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one), allow_large_file to grow a big file}. verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way; a mission asking for a refactor (same results, new shape across callers) is playbook and task_mode refactor, two_way unless it touches settlement money (charges, escrow, balances; a [money-math] door is not), migrations, auth or prod deploy.`,
   '3. Tiers: haiku is read-only (edit_targets must be [], verify_cmd may be ""); sonnet edits and needs a verify_cmd. Paths are repo-relative; ":start-end" ranges only on read_only_refs.',
@@ -382,8 +382,13 @@ export type OrchestratorPromptInput = {
 
 /** The hydrated mission context's cap in the orchestrator's static prefix (with the file index, both together). */
 export const ORCHESTRATOR_CONTEXT_MAX_CHARS = 24_000
-/** The file index's share of ORCHESTRATOR_CONTEXT_MAX_CHARS (preflight writes at most 4 KB). */
+/** The file index's share of ORCHESTRATOR_CONTEXT_MAX_CHARS (preflight writes at most 4 KB without monoliths). */
 export const ORCHESTRATOR_FILE_INDEX_MAX_CHARS = 4_096
+/**
+ * v0.1.17 audit: an index with Symbol & Slice Maps is carried whole up to preflight's
+ * FILE_INDEX_MONOLITH_MAX_BYTES (32 KB): the 4,096-char cut kept no symbol of the second monolith.
+ */
+export const ORCHESTRATOR_MONOLITH_INDEX_MAX_CHARS = 32 * 1024
 
 /** The `<MISSION_CONTEXT>` block, or '' when there is none. */
 export function missionContextBlock(context: string | undefined, max = ORCHESTRATOR_CONTEXT_MAX_CHARS): string {
@@ -394,7 +399,8 @@ export function missionContextBlock(context: string | undefined, max = ORCHESTRA
 /** The `<FILE_INDEX>` block, or '' when there is none. */
 export function fileIndexBlock(index: string | undefined): string {
   const text = (index ?? '').replace(/<\/?FILE_INDEX>/g, '').trim()
-  return text === '' ? '' : `<FILE_INDEX>\n${truncateDeterministic(text, ORCHESTRATOR_FILE_INDEX_MAX_CHARS)}\n</FILE_INDEX>`
+  const max = text.includes('## Symbol & Slice Maps') ? ORCHESTRATOR_MONOLITH_INDEX_MAX_CHARS : ORCHESTRATOR_FILE_INDEX_MAX_CHARS
+  return text === '' ? '' : `<FILE_INDEX>\n${truncateDeterministic(text, max)}\n</FILE_INDEX>`
 }
 
 /**
@@ -445,7 +451,8 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
   const devops = isDevOpsOrGitHubScope(input.mission.scope, input.mission.goal) ? GITHUB_DEVOPS : ''
   // The file index and the hydrated context share ORCHESTRATOR_CONTEXT_MAX_CHARS: the index first.
   const index = fileIndexBlock(input.file_index)
-  const context = missionContextBlock(input.context, ORCHESTRATOR_CONTEXT_MAX_CHARS - (index === '' ? 0 : index.length))
+  // v0.1.17 audit: the Symbol & Slice Maps past 4 KB come on top; the context never drops below its share.
+  const context = missionContextBlock(input.context, ORCHESTRATOR_CONTEXT_MAX_CHARS - Math.min(index.length, ORCHESTRATOR_FILE_INDEX_MAX_CHARS + 32))
   const staticPart = [
     `MISSION: ${missionJson(input.mission)}`,
     `OUTCOME_ANCHOR: ${canonicalJson(input.anchor)}`,

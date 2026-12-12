@@ -180,3 +180,105 @@ export function lineOf(text: string, needle: string): number {
   if (at < 0) throw new Error(`${needle} not found`)
   return text.slice(0, at).split('\n').length
 }
+
+// v0.1.17 audit: a Laravel Feature test monolith shaped like mightybox's ProbeSiteHealthJobTest.php
+// (2,540 lines, ~62k tokens): a use block, a trait, properties, setUp, fixture helpers between the
+// tests, and tests declared three ways (#[Test], a /** @test */ docblock, a test_* name).
+const FEATURE_HEAD = `<?php
+
+namespace Tests\\Feature\\Monitoring;
+
+use App\\Jobs\\Monitoring\\ProbeSiteHealthJob;
+use App\\Models\\Site;
+use App\\Models\\SiteHealthProbe;
+use Illuminate\\Foundation\\Testing\\RefreshDatabase;
+use Illuminate\\Support\\Facades\\Http;
+use Illuminate\\Support\\Facades\\Queue;
+use PHPUnit\\Framework\\Attributes\\Test;
+use Tests\\TestCase;
+
+class ProbeSiteHealthJobTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private Site $site;
+
+    private int $rounds = 0;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Http::preventStrayRequests();
+        Queue::fake();
+    }
+
+    private function setupSiteWithProbe(array $overrides = []): Site
+    {
+        $this->site = Site::factory()->create(array_merge(['status' => 'active'], $overrides));
+        SiteHealthProbe::factory()->for($this->site)->create(['status' => 'ok', 'latency_ms' => 120]);
+        return $this->site;
+    }
+
+    private function makeAndRunJob(Site $site): void
+    {
+        $this->rounds++;
+        (new ProbeSiteHealthJob($site))->handle();
+    }
+
+    public static function subflagProvider(): array
+    {
+        return [
+            'debug' => ['debug', 'warning'],
+            'maintenance' => ['maintenance', 'warning'],
+            'rest' => ['rest', 'critical'],
+        ];
+    }
+
+`
+
+function featureTest(index: number): string {
+  const n = String(index).padStart(3, '0')
+  const body = `    {
+        $site = $this->setupSiteWithProbe(['name' => 'site-${n}']);
+        Http::fake([
+            '*/wp-json/*' => Http::response(['ok' => true, 'round' => ${index}], 200),
+            '*/wp-cron.php' => Http::response('', ${index % 3 === 0 ? 500 : 200}),
+        ]);
+        $this->makeAndRunJob($site);
+        $probe = SiteHealthProbe::query()->where('site_id', $site->id)->latest('id')->first();
+        $this->assertNotNull($probe);
+        $this->assertSame(${index % 3 === 0 ? "'warning'" : "'healthy'"}, $probe->status);
+        $this->assertLessThanOrEqual(${1000 + index}, $probe->latency_ms);
+        $this->assertSame(${index}, $this->rounds + ${index - 1});
+    }
+
+`
+  if (index % 3 === 0) return `    #[Test]\n    public function a_probe_round_${n}_records_its_reading(): void\n${body}`
+  if (index % 3 === 1) return `    /** @test */\n    public function it_keeps_round_${n}_healthy_when_signals_pass(): void\n${body}`
+  return `    public function test_round_${n}_reading_is_published_once(): void\n${body}`
+}
+
+function featureHelper(index: number): string {
+  const n = String(index).padStart(3, '0')
+  return `    private function fakeSignedEndpoints${n}(Site $site): void
+    {
+        Http::fake([
+            $site->url . '/wp-json/mightybox/v1/health' => Http::response(['signed' => true, 'round' => ${index}], 200),
+        ]);
+    }
+
+`
+}
+
+/** A Laravel Feature *Test.php of at least `minBytes` bytes: header, setUp, helpers, ~3-way tests. */
+export function phpFeatureTestMonolith(minBytes: number): string {
+  const parts = [FEATURE_HEAD]
+  let bytes = FEATURE_HEAD.length
+  for (let index = 1; bytes < minBytes; index++) {
+    const body = index % 20 === 0 ? featureHelper(index) + featureTest(index) : featureTest(index)
+    parts.push(body)
+    bytes += body.length
+  }
+  parts.push('}\n')
+  return parts.join('')
+}

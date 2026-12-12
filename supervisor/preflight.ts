@@ -485,8 +485,12 @@ export async function preflightAndHydrate(repo: string, input: unknown, extras: 
 
 /** The file index's hard cap: the orchestrator's turn 1 carries all of it. */
 export const FILE_INDEX_MAX_BYTES = 4 * 1024
-/** v0.1.17: the cap when the index carries Symbol & Slice Maps of monolith files. */
-export const FILE_INDEX_MONOLITH_MAX_BYTES = 8 * 1024
+/**
+ * v0.1.17: the cap when the index carries Symbol & Slice Maps of monolith files. v0.1.17 audit: 8 KB
+ * held 68 of the 318 symbols of the three #4150 monoliths (and the prompt kept only 4 KB of it), so
+ * orch-w1 saw no symbol of ProbeSiteHealthJobTest.php and sliced it 1-1310; 32 KB holds every one.
+ */
+export const FILE_INDEX_MONOLITH_MAX_BYTES = 32 * 1024
 /** At most this many files are indexed: the plan's files first, then the ones its text names. */
 export const FILE_INDEX_MAX_FILES = 24
 /** The marker the last line of a cut index is. */
@@ -644,9 +648,27 @@ export function buildFileIndex(repoRoot: string, missionId: string, planFiles: r
   const monoliths = indexed.filter(file => file.text !== undefined)
   if (monoliths.length === 0) return { text: capLines(lines, FILE_INDEX_MAX_BYTES), files: indexed.length, noRule, stale: stale.map(row => row.id) }
   const base = capLines(lines, FILE_INDEX_MAX_BYTES)
-  const room = FILE_INDEX_MONOLITH_MAX_BYTES - Buffer.byteLength(base) - 64
-  const share = Math.max(400, Math.floor(room / monoliths.length))
-  const maps = monoliths.map(file => formatSymbolMap(buildSymbolMap(file.path, file.text as string), namedText, share).trimEnd())
+  const room = FILE_INDEX_MONOLITH_MAX_BYTES - Buffer.byteLength(base) - 256
+  // v0.1.17 audit: a map smaller than its fair share leaves the rest to the bigger ones.
+  const built = monoliths.map(file => buildSymbolMap(file.path, file.text as string))
+  const full = built.map(map => Buffer.byteLength(formatSymbolMap(map, namedText, Number.MAX_SAFE_INTEGER)))
+  const shares = new Array<number>(built.length).fill(0)
+  let left = room
+  let open = built.map((_, index) => index)
+  while (open.length > 0) {
+    const fair = Math.max(400, Math.floor(left / open.length))
+    const fits = open.filter(index => (full[index] as number) <= fair)
+    if (fits.length === 0) {
+      for (const index of open) shares[index] = fair
+      break
+    }
+    for (const index of fits) {
+      shares[index] = full[index] as number
+      left -= full[index] as number
+    }
+    open = open.filter(index => !fits.includes(index))
+  }
+  const maps = built.map((map, index) => formatSymbolMap(map, namedText, shares[index] as number).trimEnd())
   const out = capLines([...base.trimEnd().split('\n'), '', '## Symbol & Slice Maps (edit_slices: {"<path>":[{"start_line":a,"end_line":b,"label":"<symbol>"}]})', ...maps.flatMap(map => ['', ...map.split('\n')])], FILE_INDEX_MONOLITH_MAX_BYTES)
   return { text: out, files: indexed.length, noRule, stale: stale.map(row => row.id) }
 }
