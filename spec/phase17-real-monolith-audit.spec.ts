@@ -24,6 +24,7 @@ import { CswarmError } from '../supervisor/support'
 import { describeSplit } from '../supervisor/swarm-engine'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransportRequest } from '../supervisor/transport'
+import { buildSessionTools } from '../supervisor/transport'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
@@ -325,5 +326,58 @@ describe('3. outcomes.jsonl tokens are per run (run_id) and match the wake-up to
     for (const entry of second.board.agent_ledger) expect(entry.run_id).toBe(second.board.run_id)
     const latest = readTelemetryOutcomes(outcomesPath(repo.root)).missions[0]
     expect(latest).toMatchObject({ run_seq: 2, orch_tokens: two })
+  })
+})
+
+describe('4. live gate run 1 (PLAN_NOT_WRITTEN): a card edited after measurement never voids the last-turn plan', () => {
+  // Live #4150/#4151 run 1: T2 and T4 were ADMITted, then plan_waves on turn 6 of 6 resent their
+  // spec_cards with an invented literal_note field -> INVALID_TASK, no turn left, 237k tokens, 0 code.
+  const CARD = { why: 'Prove deleted-site jobs are discarded.', playbook: 'feature', door_type: 'one_way', data_shape: 'queued job rows', verbatim_literals: [], boundary_matrix: [], error_partition: ['missing model: deleted'] }
+  const candidate = { task_id: 'T4', title: 'Discard jobs whose site is gone', tier: 'sonnet', read_only_refs: [], edit_targets: ['backend/app/Jobs/TrackableJob.php'], contract: 'deleteWhenMissingModels = true', verify_cmd: 'php vendor/bin/phpunit', depends_on: [], satisfies_outcomes: ['OC-1'], produces_proofs: ['PR-1'], spec_card: CARD }
+  const sessionTools = () => {
+    const planned: Record<string, unknown>[][] = []
+    const session = {
+      request: {
+        role: 'opus_orchestrator',
+        orchestrator: {
+          measureTask: async () => ({ verdict: 'ADMIT', receipt_hash: 'a'.repeat(64), measured_initial: 1, max_initial_allowed: 2 }),
+          planWaves: async (tasks: Record<string, unknown>[]) => {
+            planned.push(tasks)
+            return { waves: 1 }
+          },
+        },
+      },
+      breaker: { currentTurn: 6, checkTool: () => ({ allow: true }), boundToolOutput: (text: string) => ({ text }), isFastFailed: false },
+      admitted: new Map(),
+      reads: { record() {} },
+      planned: false,
+      startedMs: Date.now(),
+    }
+    const tools = buildSessionTools(session as never)
+    const call = async (name: string, args: unknown) => {
+      const tool = tools.find(item => item.name === name) as { handler: (args: unknown, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }
+      const out = await tool.handler(args, {})
+      return { text: out.content.map(piece => piece.text).join(''), isError: out.isError === true }
+    }
+    return { call, planned }
+  }
+
+  it('plan_waves restores the measured spec_card (and says so) when the resent card was edited after ADMIT', async () => {
+    const { call, planned } = sessionTools()
+    const measured = await call('measure_task', { candidate })
+    expect(measured.text).toContain('ADMIT')
+    const edited = { ...candidate, receipt_hash: 'a'.repeat(64), spec_card: { ...CARD, literal_note: 'cite queue.dlq.threshold_breached in the docblock' } }
+    const out = await call('plan_waves', { tasks: [edited] })
+    expect(out.isError).toBe(false)
+    expect(planned[0]?.[0]?.spec_card).toEqual(CARD)
+    expect(out.text).toContain('RECEIPT_FIELDS_RESTORED')
+    expect(out.text).toContain('T4: spec_card')
+  })
+
+  it('a task with no matching admitted receipt is sent as is (the validator still names its errors)', async () => {
+    const { call, planned } = sessionTools()
+    const unmeasured = { ...candidate, receipt_hash: 'b'.repeat(64), spec_card: { ...CARD, literal_note: 'x' } }
+    await call('plan_waves', { tasks: [unmeasured] })
+    expect((planned[0]?.[0]?.spec_card as Record<string, unknown>).literal_note).toBe('x')
   })
 })

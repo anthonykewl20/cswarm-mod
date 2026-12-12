@@ -19,7 +19,7 @@ import { deriveCapStatus } from '../shared/context-zone'
 import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS, PLAN_BLOCKER_CODES, clipAtWord } from '../shared/task-audit'
 import type { PlanBlocker, PlanBlockerCode } from '../shared/task-audit'
 import { isVerifyOutputPath } from '../shared/verify-paths'
-import { TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
+import { BUDGET_MANIFEST_FIELDS, TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket, WorkerBlockerKind } from '../shared/schemas'
 import { AGENT_LINT_FILE, fastTscCheck, formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { AgentLintFinding, AgentLintRule, ChangedFile } from './agent-lint'
@@ -1125,16 +1125,47 @@ async function measure(session: Session, candidate: Record<string, unknown>): Pr
   return summarizeMeasurement(result)
 }
 
+/** v0.1.17 live gate: the fields a budget receipt signs (manifest hash, spec_card_sha256, edit_slices_sha256). */
+export const RECEIPT_BOUND_FIELDS = [...BUDGET_MANIFEST_FIELDS, 'spec_card', 'edit_slices'] as const
+
+/**
+ * v0.1.17 live gate (run 1, PLAN_NOT_WRITTEN on turn 6 of 6): a task resent to plan_waves under the
+ * receipt_hash this session admitted gets back the exact signed fields it was measured with; an edit
+ * made after ADMIT (an invented spec_card.literal_note) was unmeasured and would void the receipt on
+ * the last turn. Each restored field is named in the result. Unmatched tasks are sent unchanged.
+ */
+export function restoreReceiptBoundFields(admitted: ReadonlyMap<string, Record<string, unknown>>, tasks: readonly Record<string, unknown>[]): { tasks: Record<string, unknown>[]; restored: string[] } {
+  const restored: string[] = []
+  const out = tasks.map(task => {
+    const id = typeof task.task_id === 'string' ? task.task_id : undefined
+    const measured = id === undefined ? undefined : admitted.get(id)
+    if (measured === undefined || measured.receipt_hash !== task.receipt_hash) return task
+    const next: Record<string, unknown> = { ...task }
+    const fields: string[] = []
+    for (const key of RECEIPT_BOUND_FIELDS) {
+      if (canonicalJson(task[key] ?? null) === canonicalJson(measured[key] ?? null)) continue
+      fields.push(key)
+      if (measured[key] === undefined) delete next[key]
+      else next[key] = measured[key]
+    }
+    if (fields.length > 0) restored.push(`${id}: ${fields.join(', ')}`)
+    return next
+  })
+  return { tasks: out, restored }
+}
+
 async function plan(session: Session, tasks: Record<string, unknown>[]): Promise<string> {
   const tools = session.request.orchestrator
   if (tools === undefined) throw new CswarmError('NO_PLANNER', 'plan_waves is not available to this agent')
   progress(session, { current_action: `planning waves for ${tasks.length} task(s)` })
+  const bound = restoreReceiptBoundFields(session.admitted, tasks)
+  const note = bound.restored.length === 0 ? {} : { RECEIPT_FIELDS_RESTORED: `edited after ADMIT, sent as measured: ${bound.restored.join('; ')}` }
   try {
-    const result = await tools.planWaves(tasks)
+    const result = await tools.planWaves(bound.tasks)
     session.planned = true
-    return canonicalJson({ ok: true, result })
+    return canonicalJson({ ok: true, result, ...note })
   } catch (error) {
-    if (error instanceof CswarmError) return canonicalJson({ ok: false, error: { code: error.code, message: error.message, details: error.details ?? null } })
+    if (error instanceof CswarmError) return canonicalJson({ ok: false, error: { code: error.code, message: error.message, details: error.details ?? null }, ...note })
     throw error
   }
 }
