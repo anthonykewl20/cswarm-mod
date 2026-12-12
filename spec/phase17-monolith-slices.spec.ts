@@ -9,13 +9,13 @@ import { performance } from 'node:perf_hooks'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { EDIT_SLICE_PAD_LINES, editSlicesErrors, hunksOutsideSlices, isTestFile, lineHunks } from '../shared/edit-slices'
+import { EDIT_SLICE_PAD_LINES, editSlicesErrors, fixEditSlices, hunksOutsideSlices, isTestFile, lineHunks } from '../shared/edit-slices'
 import type { EditSlices } from '../shared/edit-slices'
 import type { BudgetMeasurement, BudgetReceipt, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { buildSymbolMap, formatSymbolMap, unsliceableReason } from '../shared/symbol-index'
 import { formatWakePrompt, initialUiState, reduceUiState } from '../shared/ui-state'
 import { TEST_FILE, runAgentLint } from '../supervisor/agent-lint'
-import { isTestFilePath } from '../supervisor/anti-slack'
+import { isTestFilePath, isTestRunnerCommand } from '../supervisor/anti-slack'
 import { BUILD_META_DIRS, DIST_BUNDLES, checkDist, sourceTreeDigest } from '../supervisor/doctor'
 import { measureTask } from '../supervisor/measure-task'
 import { testFilesOf } from '../supervisor/mutation-gate'
@@ -35,7 +35,9 @@ import { SdkAgentTransport, monolithReadRefusal } from '../supervisor/transport'
 import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
 import { updateBoard } from '../supervisor/board-store'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
-import { MISSION_ID, anchorOf, missionOf } from './engine-fixtures'
+import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
+import type { Partial_ } from './engine-fixtures'
+import type { AgentTransportRequest as EngineRequest } from '../supervisor/transport'
 import { lineOf, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
 import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, stripClock, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
@@ -448,5 +450,58 @@ describe('4. live run 1 (orch-w1 6/6 turns, PLAN_CHECK_MISSING_SEAM): each waste
     const digest = formatPlanScaffoldDigest(preparePlanScaffold(repo.root, { mission_id: 'm', goal: 'g', files: [SERVICE, 'backend/app/Jobs/ProbeSiteHealthJob.php'] }))
     expect(digest).toContain(`core (an importer waits only to use what changes): ${SERVICE}`)
     expect(digest).not.toContain('wave 1 core')
+  })
+})
+
+describe('5. live run 2 (both tasks merged, then FIX_OVERSIZED and a no-runner mutation waiver)', () => {
+  it('fixEditSlices: owner slices, the wave\'s new-side hunks and +-20 lines around each finding, clamped and merged', () => {
+    const slices = fixEditSlices({ totalLines: 5_000, ownerSlices: [{ start_line: 2_600, end_line: 2_640 }], changed: [{ oldStart: 2_610, oldCount: 0, newStart: 2_611, newCount: 12 }, { oldStart: 4_990, oldCount: 1, newStart: 4_998, newCount: 0 }], findingLines: [2_700, 4_995] })
+    expect(slices).toEqual([
+      { start_line: 2_600, end_line: 2_640, label: 'review fix' },
+      { start_line: 2_680, end_line: 2_720, label: 'review fix' },
+      { start_line: 4_975, end_line: 5_001, label: 'review fix' },
+    ])
+    expect(fixEditSlices({ totalLines: 10, ownerSlices: [], changed: [], findingLines: [] })).toBeUndefined()
+    const many = fixEditSlices({ totalLines: 100_000, ownerSlices: [], changed: [], findingLines: Array.from({ length: 30 }, (_, index) => 1_000 * (index + 1)) })
+    expect(many).toHaveLength(12)
+    expect(editSlicesErrors({ 'a.php': many }, '$.edit_slices', ['a.php'])).toEqual([])
+  })
+
+  it('a project test script is a test runner (php bin/run-tests, composer test, ./run-tests.sh); other scripts are not', () => {
+    for (const cmd of ['php backend/bin/run-tests', 'cd backend && composer test', 'composer run-script test', './run-tests.sh', 'bash scripts/test.sh', 'python3 run_tests.py', 'node tests.mjs']) expect(isTestRunnerCommand(cmd), cmd).toBe(true)
+    for (const cmd of ['php artisan migrate', 'node scripts/test-data.js', 'bash deploy.sh', 'php bin/console cache:clear', 'grep -q test src/a.ts']) expect(isTestRunnerCommand(cmd), cmd).toBe(false)
+  })
+
+  it('a reviewer fix of a monolith is admitted through windows around the wave\'s edit and the finding line, and the mission is DONE', { timeout: SLOW }, async () => {
+    const BIG = 'src/big.js'
+    const TESTS = 'test/big.test.js'
+    const VERIFY = 'node --test test/*.test.js'
+    const fn = (index: number) => `/** Signal ${index}: a scaled reading, kept stable for the dashboards that chart it. */\nexport function f${index}(x) {\n  return x + ${index}\n}\n`
+    const big = Array.from({ length: 900 }, (_, index) => fn(index + 1)).join('\n')
+    expect(Math.ceil(Buffer.byteLength(big) / 2)).toBeGreaterThan(46_848)
+    const at = lineOf(big, 'export function f450(') + 1 // the `return` line
+    const testBase = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { f1 } from '../src/big.js'\n\ntest('f1 adds one', () => assert.equal(f1(1), 2))\n"
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: testBase })
+    const doubled = big.replace('  return x + 450\n', '  return x * 2\n')
+    const reviewed = big.replace('  return x + 450\n', '  return Math.trunc(x) * 2\n')
+    const testT1 = `${testBase.replace("import { f1 }", "import { f1, f450 }")}test('f450 doubles', () => assert.equal(f450(3), 6))\n`
+    const testFix = `${testT1}test('f450 drops the fraction first', () => assert.equal(f450(3.5), 6))\n`
+    const write = (req: EngineRequest, files: Record<string, string>): Partial_ => {
+      for (const [path, content] of Object.entries(files)) writeText(join(req.cwd, path), content)
+      return { packet: { status: 'DONE', files_changed: Object.keys(files), verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+    }
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [BIG, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'f450() exported from src/big.js', edit_slices: { [BIG]: [{ start_line: at - 2, end_line: at + 1, label: 'f450' }] } } as never]),
+      reviewer: (req, nth) => ({ packet: nth === 1 ? reviewPacket(req, 'FAIL', [{ outcome_id: 'OC-1', file: BIG, line: at, issue: 'f450 keeps the fraction of a fractional reading', required_fix: 'truncate x before doubling, and test 3.5' }]) : reviewPacket(req, 'PASS') }),
+      worker: req => (req.taskId?.startsWith('fix-') === true ? write(req, { [BIG]: reviewed, [TESTS]: testFix }) : write(req, { [BIG]: doubled, [TESTS]: testT1 })),
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    expect(run.result.reason).toBeUndefined()
+    expect(run.result.status).toBe('DONE')
+    const fix = transport.calls.find(call => call.taskId === 'fix-w1-c1-1')?.task as TaskPacket
+    const windows = fix.edit_slices?.[BIG] ?? []
+    expect(windows.some(slice => slice.start_line <= at && at <= slice.end_line)).toBe(true)
+    expect(run.board.tasks['fix-w1-c1-1']?.measured_initial_tokens).toBeLessThan(25_000)
+    expect(repo.git('show', `swarm/${MISSION_ID}:${BIG}`)).toContain('  return Math.trunc(x) * 2')
   })
 })

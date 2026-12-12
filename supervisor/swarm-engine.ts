@@ -110,8 +110,8 @@ import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyL
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH } from '../shared/verify-paths'
 import { missionAnchorTexts } from '../shared/breaking-edits'
-import { formatSliceRanges, hunksOutsideSlices } from '../shared/edit-slices'
-import type { EditSlices } from '../shared/edit-slices'
+import { MONOLITH_SLICE_TOKENS, estimateTokensOfBytes, fixEditSlices, formatSliceRanges, hunksOutsideSlices } from '../shared/edit-slices'
+import type { EditSlice, EditSlices, Hunk } from '../shared/edit-slices'
 import { DIRECT_PLANNER_DECISION, directPlanTask } from './direct-planner'
 import {
   addWaiver,
@@ -4324,7 +4324,10 @@ export class SwarmEngine {
           ].join('\n'),
           CONTRACT_MAX_CHARS,
         )
-        const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: targets, contract, verify_cmd: verifyCmd }
+        // v0.1.17 live run 2: a monolith target is fixed through windows (owner slices, wave hunks, finding lines).
+        const findingLines = new Map(group.map(item => [item, (byFile.get(item) ?? []).flatMap(fix => (fix.line === undefined ? [] : [fix.line]))]))
+        const slices = fixSlicesOf(this.repoRoot, head, targets, groupOwners, path => findingLines.get(path) ?? [])
+        const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: targets, contract, verify_cmd: verifyCmd, ...(slices === undefined ? {} : { edit_slices: slices }) }
         const measured = await this.measure(manifest, head)
         await recordZeroTokenStep(this.repoRoot, { now: this.now() })
         if (measured.verdict !== 'ADMIT' || !('receipt_hash' in measured)) {
@@ -4347,6 +4350,7 @@ export class SwarmEngine {
           contract: measured.manifest.contract,
           verify_cmd: measured.manifest.verify_cmd,
           receipt_hash: (measured as { receipt_hash: string }).receipt_hash,
+          ...(slices === undefined ? {} : { edit_slices: slices }),
           // A fix proves itself the way its owner did, at the same seam.
           ...(owner.task_mode === undefined ? {} : { task_mode: owner.task_mode }),
           ...(owner.test_seam === undefined ? {} : { test_seam: owner.test_seam }),
@@ -4748,6 +4752,33 @@ function reanchorSlicesAcross(repoRoot: string, from: string, to: string, slices
   }
   const lines = (text: string | undefined) => (text === undefined || text === '' ? undefined : text.split('\n').length - (text.endsWith('\n') ? 1 : 0))
   return reanchorEditSlices(slices, path => hunks.get(path), path => show(to, path), path => lines(show(from, path)))
+}
+
+/**
+ * v0.1.17 live run 2: the edit_slices of a review fix, at `head`, for each target over
+ * MONOLITH_SLICE_TOKENS: each owner's slices carried from its receipt's commit, the lines the wave
+ * changed since then and the reviewer's finding lines. undefined: no monolith target (or nothing to anchor).
+ */
+function fixSlicesOf(repoRoot: string, head: string, targets: readonly string[], owners: readonly TaskPacket[], findingLinesOf: (path: string) => readonly number[]): EditSlices | undefined {
+  const out: EditSlices = {}
+  for (const path of targets) {
+    const shown = git(repoRoot, ['show', `${head}:${path}`])
+    if (shown.status !== 0 || estimateTokensOfBytes(shown.stdout.length) <= MONOLITH_SLICE_TOKENS) continue
+    const text = shown.stdout.toString('utf8')
+    const ownerSlices: EditSlice[] = []
+    const changed: Hunk[] = []
+    for (const owner of owners) {
+      const from = receiptHeadOf(repoRoot, owner.receipt_hash)
+      if (from === undefined) continue
+      const own = owner.edit_slices?.[path]
+      if (own !== undefined) ownerSlices.push(...(from === head ? own : (reanchorSlicesAcross(repoRoot, from, head, { [path]: own }).slices[path] ?? [])))
+      const diff = git(repoRoot, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', from, head, '--', path])
+      if (diff.status === 0) changed.push(...(hunksByPath(diff.stdout.toString('utf8')).get(path) ?? []))
+    }
+    const slices = fixEditSlices({ totalLines: text.split('\n').length - (text.endsWith('\n') ? 1 : 0), ownerSlices, changed, findingLines: findingLinesOf(path) })
+    if (slices !== undefined) out[path] = slices
+  }
+  return Object.keys(out).length === 0 ? undefined : out
 }
 
 function manifestOf(packet: TaskPacket): Record<string, unknown> {

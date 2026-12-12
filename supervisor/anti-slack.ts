@@ -49,7 +49,7 @@ export function isUnverifiedFinalEdit(ledger: EditVerifyLedger | undefined): boo
 
 /** A command (or one link of a `&&` / `;` chain) that runs a test runner, in any common stack. */
 const TEST_RUNNER =
-  /(?:^|[\s;&|(/])(?:npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx\s+)?(?:vitest|jest|mocha|ava|tap|pytest|py\.test|phpunit|pest|rspec|ctest|nextest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::[\w:-]+)?\b|\bnode\s+(?:[^;&|]*\s)?--test\b|\bpython[\d.]*\s+-m\s+(?:pytest|unittest)\b|\b(?:go|cargo|dotnet|swift|deno|mix|zig\s+build)\s+test\b|\bcargo\s+nextest\b|\b(?:mvn|mvnw|gradle|gradlew)\b[^;&|]*\btest\b|\b(?:rake|bundle\s+exec\s+rake)\s+(?:test|spec)\b|\bphp\s+artisan\s+test\b|\bmake\s+(?:-\S+\s+)*test\b/
+  /(?:^|[\s;&|(/])(?:npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx\s+)?(?:vitest|jest|mocha|ava|tap|pytest|py\.test|phpunit|pest|rspec|ctest|nextest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::[\w:-]+)?\b|\bnode\s+(?:[^;&|]*\s)?--test\b|\bpython[\d.]*\s+-m\s+(?:pytest|unittest)\b|\b(?:go|cargo|dotnet|swift|deno|mix|zig\s+build)\s+test\b|\bcargo\s+nextest\b|\b(?:mvn|mvnw|gradle|gradlew)\b[^;&|]*\btest\b|\b(?:rake|bundle\s+exec\s+rake)\s+(?:test|spec)\b|\bphp\s+artisan\s+test\b|\bmake\s+(?:-\S+\s+)*test\b|\bcomposer\s+(?:run(?:-script)?\s+)?test\b|(?:^|[\s;&|(])(?:(?:php|python[\d.]*|node|ruby|perl|bash|sh)\s+|\.\/)(?:[\w.-]+\/)*(?:run[-_]?)?tests?(?:\.[a-z]+)?(?=$|[\s;&|)])/
 
 export function isTestRunnerCommand(cmd: string): boolean {
   return TEST_RUNNER.test(cmd)

@@ -90,6 +90,31 @@ export function mergeRanges(ranges: readonly LineRange[]): LineRange[] {
   return out
 }
 
+/** Lines around a reviewer's finding line that a monolith fix task may edit. */
+export const FIX_FINDING_LINES = 20
+
+/**
+ * v0.1.17 live run 2: a review fix of a monolith gets windows, never the whole file (FIX_OVERSIZED):
+ * the owner's slices (already re-anchored), the lines the wave changed (new-side hunks) and the
+ * reviewer's finding lines, merged and capped at EDIT_SLICES_MAX_PER_FILE. undefined: nothing to anchor.
+ */
+export function fixEditSlices(input: { totalLines: number; ownerSlices: readonly EditSlice[]; changed: readonly Hunk[]; findingLines: readonly number[] }): EditSlice[] | undefined {
+  const last = input.totalLines + 1
+  const clamp = ([start, end]: LineRange): LineRange => [Math.min(Math.max(1, start), last), Math.min(Math.max(1, end), last)]
+  const raw: LineRange[] = [
+    ...input.ownerSlices.map(slice => [slice.start_line, slice.end_line] as LineRange),
+    ...input.changed.map(hunk => [hunk.newStart, hunk.newStart + Math.max(1, hunk.newCount) - 1] as LineRange),
+    ...input.findingLines.filter(line => Number.isInteger(line) && line > 0).map(line => [line - FIX_FINDING_LINES, line + FIX_FINDING_LINES] as LineRange),
+  ]
+  const merged = mergeRanges(raw.map(clamp).filter(([start, end]) => start <= end))
+  while (merged.length > EDIT_SLICES_MAX_PER_FILE) {
+    let at = 0
+    for (let index = 1; index < merged.length - 1; index++) if ((merged[index + 1] as LineRange)[0] - (merged[index] as LineRange)[1] < (merged[at + 1] as LineRange)[0] - (merged[at] as LineRange)[1]) at = index
+    merged.splice(at, 2, [(merged[at] as LineRange)[0], (merged[at + 1] as LineRange)[1]])
+  }
+  return merged.length === 0 ? undefined : merged.map(([start_line, end_line]) => ({ start_line, end_line, label: 'review fix' }))
+}
+
 /**
  * What a receipt binds: paths sorted, each file's raw slices merged (overlapping or adjacent)
  * into `[start, end]` tuples. Labels are advice, not scope, so they are not bound.
