@@ -4,7 +4,7 @@
 //   workers   refs/heads/swarm-wt/<mission_id>/<worker_id>  checked out at <repo>/.swarm/wt/<worker_id>
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
@@ -298,16 +298,32 @@ function placeGeneratedFile(source: string, target: string, pairs: readonly (rea
   const mode = statSync(source).mode & 0o777
   const text = readFileSync(source, 'latin1')
   const next = rewriteDirs(text, pairs)
-  if (next !== text) {
-    writeFileSync(target, next, { encoding: 'latin1', mode })
-    return
-  }
+  // Never a hard link: it shares the source inode, so a worktree `composer dump-autoload` would
+  // write through into the main (or an external, read-only) checkout's vendor/.
+  writeFileSync(target, next, { encoding: 'latin1', mode })
+  chmodSync(target, mode)
+}
+
+/**
+ * Composer's static class maps: Composer >= 2.2's autoload_real.php never requires them (it loads
+ * autoload_static.php), so they stay symlinks unless this vendor's autoload_real.php names them.
+ */
+const COMPOSER_STATIC_MAPS = ['autoload_classmap.php', 'autoload_files.php', 'autoload_namespaces.php', 'autoload_psr4.php']
+
+/** A generated file that names an absolute source package path (copied so it names the worktree). */
+function namesSourceDir(file: string, pairs: readonly (readonly [string, string])[]): boolean {
+  const text = readFileSync(file, 'latin1')
+  return rewriteDirs(text, pairs) !== text
+}
+
+function composerRuntimeFiles(composerDir: string): (name: string) => boolean {
+  let real = ''
   try {
-    linkSync(source, target)
+    real = readFileSync(join(composerDir, 'autoload_real.php'), 'utf8')
   } catch {
-    copyFileSync(source, target)
-    chmodSync(target, mode)
+    real = ''
   }
+  return name => name.endsWith('.php') && (!COMPOSER_STATIC_MAPS.includes(name) || real.includes(name))
 }
 
 /**
@@ -316,7 +332,8 @@ function placeGeneratedFile(source: string, target: string, pairs: readonly (rea
  * files and the bundled packages under composer/ symlinked), a real `bin/` (Composer proxies as
  * real executables, legacy PHP symlinks as thin wrappers that set `_composer_autoload_path` and
  * PHPUNIT_COMPOSER_INSTALL, native binaries as symlinks) and one symlink per vendor package dir
- * to its realpath. Well under 1 MB: generated files are hard links unless rewritten.
+ * to its realpath. Only the files PHP loads at run time are copied (never hard-linked: a shared
+ * inode would let the worktree write into the source vendor); the static class maps stay links.
  */
 export function materializeComposerVendor(srcVendor: string, wtVendor: string, srcPkgDir: string, wtPkgDir: string): void {
   const realSrcPkg = realpathSync(srcPkgDir)
@@ -336,10 +353,11 @@ export function materializeComposerVendor(srcVendor: string, wtVendor: string, s
       placeGeneratedFile(from, to, pairs)
     } else if (name === 'composer' && entry.isDirectory()) {
       mkdirSync(to)
+      const runtime = composerRuntimeFiles(from)
       for (const inner of readdirSync(from, { withFileTypes: true })) {
         const innerFrom = join(from, inner.name)
         const innerTo = join(to, inner.name)
-        if (inner.isFile() && inner.name.endsWith('.php')) placeGeneratedFile(innerFrom, innerTo, pairs)
+        if (inner.isFile() && inner.name.endsWith('.php') && (runtime(inner.name) || namesSourceDir(innerFrom, pairs))) placeGeneratedFile(innerFrom, innerTo, pairs)
         else symlinkSync(realpathSync(innerFrom), innerTo, inner.isDirectory() ? 'dir' : 'file')
       }
     } else if (name === 'bin' && entry.isDirectory()) {

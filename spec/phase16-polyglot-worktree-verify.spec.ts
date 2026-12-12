@@ -45,7 +45,7 @@ function realBytes(dir: string): number {
     const path = join(dir, entry.name)
     if (entry.isSymbolicLink()) continue
     if (entry.isDirectory()) total += realBytes(path)
-    else if (statSync(path).nlink === 1) total += statSync(path).size
+    else total += statSync(path).size
   }
   return total
 }
@@ -74,6 +74,7 @@ function polyglotRepo(): TempRepo {
   writeFileSync(join(vendor, 'composer', 'autoload_real.php'), "<?php\n// real\n")
   writeFileSync(join(vendor, 'composer', 'autoload_psr4.php'), `<?php\n$baseDir = '${join(repo.root, 'backend')}';\nreturn array('App\\\\' => array($baseDir . '/app'));\n`)
   writeFileSync(join(vendor, 'composer', 'installed.json'), '{"packages":[]}\n')
+  writeFileSync(join(vendor, 'composer', 'autoload_classmap.php'), "<?php\n$vendorDir = dirname(__DIR__);\nreturn array();\n")
   writeFileSync(join(vendor, 'composer', 'pcre', 'keep.txt'), 'pcre\n')
   writeFileSync(join(vendor, 'acme', 'runner', 'bin', 'runner'), '#!/usr/bin/env php\n<?php\necho "runner";\n')
   writeFileSync(join(vendor, 'acme', 'runner', 'bin', 'native'), '\x7fELF-not-php')
@@ -120,6 +121,12 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
       const psr4 = readFileSync(join(vendor, 'composer', 'autoload_psr4.php'), 'utf8')
       expect(psr4).toContain(join(wt, 'backend'))
       expect(psr4).not.toContain(`'${join(repo.root, 'backend')}'`)
+      // Copies, never hard links: a worktree composer run cannot write into the source vendor.
+      expect(statSync(join(vendor, 'composer', 'autoload_real.php')).nlink).toBe(1)
+      expect(statSync(join(vendor, 'autoload.php')).nlink).toBe(1)
+      expect(statSync(join(repo.root, 'backend', 'vendor', 'composer', 'autoload_real.php')).nlink).toBe(1)
+      // A static class map Composer 2's autoload_real.php never loads stays a link (no 1.7 MB copy).
+      expect(lstatSync(join(vendor, 'composer', 'autoload_classmap.php')).isSymbolicLink()).toBe(true)
       expect(lstatSync(join(vendor, 'composer', 'pcre')).isSymbolicLink()).toBe(true)
       expect(lstatSync(join(vendor, 'acme')).isSymbolicLink()).toBe(true)
       expect(readlinkSync(join(vendor, 'acme'))).toBe(realpathSync(join(repo.root, 'backend', 'vendor', 'acme')))
