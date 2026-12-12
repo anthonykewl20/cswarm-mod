@@ -9,7 +9,7 @@ import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { BREAKING_TEST_EDITS_CONSTRAINT, DEFAULT_GUARD, flatMissionToPacket } from '../shared/flat-mission'
+import { ACCEPTED_RUNTIME_BLOCKER_CONSTRAINT, BREAKING_TEST_EDITS_CONSTRAINT, DEFAULT_GUARD, flatMissionToPacket } from '../shared/flat-mission'
 import type { FlatMission } from '../shared/flat-mission'
 import { preflightPlanOf, preflightText } from '../shared/preflight'
 import type { MissionPacket, TaskPacket } from '../shared/schemas'
@@ -103,6 +103,18 @@ describe('FIX-LIVE-3 A: allow_breaking_test_edits is a declared flat-plan field'
     for (const name of ['board-orchestration', 'engineering-craft', 'github-devops', 'intent-triage', 'task-budgeting']) {
       expect(read(`skills/${name}/SKILL.md`).split('\n').length, name).toBeLessThan(60)
     }
+  })
+})
+
+describe('live Suite 3: accept_runtime_blocker carries the user\'s accepted live-env risk to the planner', () => {
+  it('becomes one fixed constraint the orchestrator rule names, and waives no gate', async () => {
+    const { ORCHESTRATOR_SYSTEM_PROMPT } = await import('../supervisor/prompts')
+    expect(built(flat({ accept_runtime_blocker: true })).constraints).toEqual([ACCEPTED_RUNTIME_BLOCKER_CONSTRAINT])
+    expect(built(flat({ accept_runtime_blocker: true, allow_breaking_test_edits: true })).constraints).toEqual([BREAKING_TEST_EDITS_CONSTRAINT, ACCEPTED_RUNTIME_BLOCKER_CONSTRAINT])
+    expect(built(flat({ accept_runtime_blocker: false })).constraints).toEqual([])
+    expect(ACCEPTED_RUNTIME_BLOCKER_CONSTRAINT.startsWith('accepted_runtime_blocker: ')).toBe(true)
+    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task')
+    for (const gate of ['regression_test', 'mutation'] as const) expect(constraintsWaiveGate([ACCEPTED_RUNTIME_BLOCKER_CONSTRAINT], gate)).toBe(false)
   })
 })
 

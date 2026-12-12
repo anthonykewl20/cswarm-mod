@@ -7,7 +7,8 @@
 // PreToolUse hook allows only the `mcp__cswarm-tools__*` tools registered for the role. The prompt
 // is a stream, so a soft cap can push exactly one wrap-up message; a hard cap aborts on the spot.
 import { spawnSync } from 'node:child_process'
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import type { Dirent } from 'node:fs'
 import { dirname, join, relative, sep } from 'node:path'
 
 import type { HookCallback, McpServerConfig, Options, SDKUserMessage, SdkMcpToolDefinition, query as sdkQuery } from '@anthropic-ai/claude-agent-sdk'
@@ -403,8 +404,38 @@ function realInside(root: string, abs: string): boolean {
   return rel === '' || !(rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith(sep))
 }
 
-/** A canonical repo path inside `cwd`, never .swarm/ or .git/, never through a symlink out of it. */
-function resolveForRead(cwd: string, raw: unknown): Resolved {
+/**
+ * Is `real` inside the dependency tree `path` passes through (`node_modules/`, `vendor/`), where
+ * that tree is the worktree's own or the link worktree-manager made into the primary checkout
+ * (`repoRoot`)? Live Suite 3: a worker reads an installed SDK's types through that link.
+ */
+function insideLinkedDependency(root: string, repoRoot: string | undefined, path: string, real: string): boolean {
+  const segments = path.split('/')
+  for (let index = 0; index < segments.length - 1; index++) {
+    if (!DEPENDENCY_DIRS.includes(segments[index] as string)) continue
+    let target: string
+    try {
+      target = realpathSync(join(root, ...segments.slice(0, index + 1)))
+    } catch {
+      return false
+    }
+    const allowed = [root, ...(repoRoot === undefined ? [] : [safeRealpath(repoRoot)])].filter((dir): dir is string => dir !== undefined)
+    if (!allowed.some(dir => realInside(dir, target))) return false
+    return real === target || real.startsWith(target + sep)
+  }
+  return false
+}
+
+function safeRealpath(path: string): string | undefined {
+  try {
+    return realpathSync(path)
+  } catch {
+    return undefined
+  }
+}
+
+/** A canonical repo path inside `cwd`, never .swarm/ or .git/, never through a symlink out of it (but an installed dependency's link). */
+function resolveForRead(cwd: string, raw: unknown, repoRoot?: string): Resolved {
   const parsed = normalizeRepoPath(typeof raw === 'string' ? raw.trim().replace(/^\.\//, '') : raw, { allowLineRange: false, allowGlobs: false })
   if (!parsed.ok) throw new CswarmError('PATH_REFUSED', `path ${JSON.stringify(raw)}: ${parsed.error}`)
   if (reservedPath(parsed.filePath)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} is inside .swarm/ or .git/`)
@@ -416,7 +447,7 @@ function resolveForRead(cwd: string, raw: unknown): Resolved {
   } catch {
     throw new CswarmError('FILE_NOT_FOUND', `${parsed.filePath} does not exist; list_files with its directory as path_prefix shows what does`)
   }
-  if (!realInside(root, real)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} resolves outside the worktree`)
+  if (!realInside(root, real) && !insideLinkedDependency(root, repoRoot, parsed.filePath, real)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} resolves outside the worktree`)
   const relReal = relative(root, real).split(sep).join('/')
   if (reservedPath(relReal)) throw new CswarmError('PATH_REFUSED', `${parsed.filePath} resolves into .swarm/ or .git/`)
   return { spec: parsed.filePath, path: parsed.filePath, abs: real }
@@ -724,7 +755,92 @@ function listFiles(session: Session, rawPrefix: unknown): string {
   const meter = session.breaker.meterUnplannedRead(prefix === '' ? 'list:.' : prefix, Buffer.byteLength(body, 'utf8'))
   if (!meter.allow) throw new CswarmError(meter.code, meter.reason)
   progress(session, { current_action: `listing ${prefix === '' ? 'the repo' : prefix}` })
-  return body === '' ? '(no files)' : body
+  if (body === '' && prefix !== '') {
+    const onDisk = gitignoredListing(session, prefix)
+    if (onDisk !== undefined) return onDisk
+  }
+  const deps = isDependencyPath(`${prefix}/x`) ? '' : installedDependencyNote(session, prefix)
+  return body === '' ? (deps === '' ? '(no files)' : deps.slice(1)) : `${body}${deps}`
+}
+
+/** At most this many installed, manifest-declared package names in a list_files dependency note. */
+const DEPENDENCY_NOTE_MAX_NAMES = 20
+
+/**
+ * Live Suite 3: `node_modules/` under the listed directory exists on disk but is gitignored, so
+ * the listing never showed it and the planner wrote "there is no node_modules". This names it,
+ * with the packages the sibling package.json declares that are installed there.
+ */
+function installedDependencyNote(session: Session, prefix: string): string {
+  const rel = prefix === '' ? 'node_modules' : `${prefix}/node_modules`
+  let root: string
+  try {
+    root = realpathSync(session.request.cwd)
+    if (!statSync(join(root, ...rel.split('/'))).isDirectory()) return ''
+  } catch {
+    return ''
+  }
+  let declared: string[] = []
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, ...(prefix === '' ? [] : prefix.split('/')), 'package.json'), 'utf8')) as Record<string, unknown>
+    for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+      const block = manifest[field]
+      if (typeof block === 'object' && block !== null) declared.push(...Object.keys(block))
+    }
+  } catch {
+    // No manifest: the note still names the directory.
+  }
+  declared = [...new Set(declared)].filter(name => {
+    try {
+      return statSync(join(root, ...rel.split('/'), ...name.split('/'))).isDirectory()
+    } catch {
+      return false
+    }
+  }).sort()
+  const named = declared.slice(0, DEPENDENCY_NOTE_MAX_NAMES).map(name => `${rel}/${name}`).join(', ')
+  const more = declared.length > DEPENDENCY_NOTE_MAX_NAMES ? ` (+${declared.length - DEPENDENCY_NOTE_MAX_NAMES} more)` : ''
+  return `\n(${rel}/ is installed but gitignored, so not listed here${named === '' ? '' : `; declared packages installed: ${named}${more}`}; pass one as path_prefix to list it, then read_slice its files, such as index.d.ts)`
+}
+
+/**
+ * Live Suite 3: `git ls-files` shows nothing under a gitignored directory, so an installed
+ * dependency (`node_modules/@corp/vault-sdk`) listed as "(no files)" and the planner read it as
+ * not installed. A gitignored directory that exists is listed from disk, and says so.
+ */
+function gitignoredListing(session: Session, prefix: string): string | undefined {
+  let dir: Resolved
+  try {
+    dir = resolveForRead(session.request.cwd, prefix, session.request.repoRoot)
+    if (!statSync(dir.abs).isDirectory()) return undefined
+  } catch {
+    return undefined
+  }
+  const found: string[] = []
+  let more = 0
+  const walk = (abs: string, rel: string, depth: number): void => {
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(abs, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === '.git') continue
+      const childRel = `${rel}/${entry.name}`
+      if (entry.isDirectory() && depth < 6) walk(join(abs, entry.name), childRel, depth + 1)
+      else if (entry.isFile()) {
+        if (found.length < LIST_MAX_FILES) found.push(childRel)
+        else more++
+      }
+    }
+  }
+  walk(dir.abs, prefix, 0)
+  const kind = isDependencyPath(`${prefix}/x`) ? 'installed dependency files' : 'files'
+  const head = `(${prefix}/ is gitignored, so not in git; ${kind} on disk, read-only:)`
+  const body = found.length === 0 ? `(${prefix}/ is gitignored, so not in git; it exists on disk but holds no files)` : `${head}\n${found.join('\n')}${more > 0 ? `\n(${more} more)` : ''}`
+  const meter = session.breaker.meterUnplannedRead(prefix, Buffer.byteLength(body, 'utf8'))
+  if (!meter.allow) throw new CswarmError(meter.code, meter.reason)
+  return body
 }
 
 function editTargetsOf(session: Session): string[] {
@@ -1026,10 +1142,10 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
   const defs: Record<ToolName, () => SdkMcpToolDefinition> = {
     read_slice: () =>
       defineTool('read_slice', TOOL_DESCRIPTIONS.read_slice, { path: pathArg, start_line: lineArg('First').optional(), end_line: lineArg('Last').optional() }, async (args: { path: string; start_line?: number; end_line?: number }) =>
-        guarded(session, 'read_slice', () => sliceFor(session, resolveForRead(session.request.cwd, args.path), args.start_line, args.end_line))),
+        guarded(session, 'read_slice', () => sliceFor(session, resolveForRead(session.request.cwd, args.path, session.request.repoRoot), args.start_line, args.end_line))),
     read_staging_slice: () =>
       defineTool('read_staging_slice', 'Read lines start_line..end_line (1-indexed, inclusive) of a file in the staging tree.', { path: pathArg, start_line: lineArg('First'), end_line: lineArg('Last') }, async (args: { path: string; start_line: number; end_line: number }) =>
-        guarded(session, 'read_staging_slice', () => sliceFor(session, resolveForRead(session.request.cwd, args.path), args.start_line, args.end_line))),
+        guarded(session, 'read_staging_slice', () => sliceFor(session, resolveForRead(session.request.cwd, args.path, session.request.repoRoot), args.start_line, args.end_line))),
     grep_repo: () =>
       defineTool('grep_repo', TOOL_DESCRIPTIONS.grep_repo, { pattern: z.string().min(1).describe('JavaScript regular expression.'), path_prefix: pathArg.optional() }, async (args: { pattern: string; path_prefix?: string }) => guarded(session, 'grep_repo', () => grep(session, args.pattern, args.path_prefix))),
     list_files: () =>

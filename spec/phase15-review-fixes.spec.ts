@@ -5,7 +5,7 @@
 //   2. slice drift reads `+++ b/<path>` with core.quotePath=false (non-ASCII and spaced paths);
 //   3. an explicit noise-file path_prefix is honored, and only source maps are `.map` noise;
 //   5. every field_* eval target parses and grades, including the board `wave-cap` check.
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
@@ -279,6 +279,42 @@ describe('noise filter: explicit file prefixes and source-map alignment', () => 
     expect(out.grepAll).not.toContain('composer.lock')
     expect(out.listSrc).toContain('src/routes.map')
     expect(out.listSrc).not.toContain('schema.generated')
+  })
+})
+
+describe('live Suite 3: an installed, gitignored dependency is visible to list_files and read_slice', () => {
+  it('lists node_modules/@corp from disk (not "(no files)") and reads its types through the worktree link', async () => {
+    const repo = repoWith({ '.gitignore': 'node_modules\n', 'src/a.ts': 'export const a = 1\n', 'package.json': '{"dependencies":{"@corp/vault-sdk":"1.0.0","left-pad":"1.0.0"}}\n' })
+    const head = repo.git('rev-parse', 'HEAD')
+    repo.write('node_modules/@corp/vault-sdk/package.json', '{"name":"@corp/vault-sdk"}\n')
+    repo.write('node_modules/@corp/vault-sdk/index.d.ts', 'export function openVaultSession(ns: string): { leaseId: string; ttlSec: number }\n')
+    // A worker worktree: its node_modules is a link into the primary checkout; a vendor link out of both is not.
+    const wt = join(repo.root, '.swarm', 'wt', 'w1-T1')
+    mkdirSync(wt, { recursive: true })
+    repo.git('worktree', 'add', '-q', '--detach', wt, head)
+    symlinkSync(join(repo.root, 'node_modules'), join(wt, 'node_modules'))
+    const outside = repoWith({})
+    writeFileSync(join(outside.root, 'secret.txt'), 'nope\n')
+    symlinkSync(outside.root, join(wt, 'vendor'))
+    const out: Record<string, string> = {}
+    const fake = fakeSdk(async call => {
+      out.list = await call('list_files', { path_prefix: 'node_modules/@corp' })
+      out.read = await call('read_slice', { path: 'node_modules/@corp/vault-sdk/index.d.ts' })
+      out.escape = await call('read_slice', { path: 'vendor/secret.txt' })
+      out.missing = await call('list_files', { path_prefix: 'node_modules/@nope' })
+      out.all = await call('list_files', {})
+    })
+    await new SdkAgentTransport({ sdkQueryFn: fake.query, mcpServerFactory: fake.factory }).runAgent({ ...workerRequest(repo.root, head), cwd: wt })
+    expect(out.list).toContain('node_modules/@corp/ is gitignored, so not in git; installed dependency files on disk, read-only')
+    expect(out.list).toContain('node_modules/@corp/vault-sdk/index.d.ts')
+    expect(out.list).not.toBe('(no files)')
+    expect(out.read).toContain('openVaultSession(ns: string)')
+    expect(out.escape).toContain('PATH_REFUSED')
+    expect(out.missing).toMatch(/^\(no files\)/)
+    // Unprefixed: the gitignored tree is named, with the declared packages that are installed (not left-pad).
+    expect(out.all).toContain('(node_modules/ is installed but gitignored, so not listed here; declared packages installed: node_modules/@corp/vault-sdk; pass one as path_prefix')
+    expect(out.all).not.toContain('left-pad')
+    expect(out.all).not.toContain('node_modules/@corp/vault-sdk/index.d.ts')
   })
 })
 

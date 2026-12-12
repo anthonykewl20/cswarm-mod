@@ -44,7 +44,7 @@ The gate refuses anything else mechanically (`PREFLIGHT_*`): fix the cause, do n
 optional `guards`, `tickets` (1-5 issue numbers, fetched for the workers), `spec_file` (a Markdown
 spec you wrote; a `## #1234` heading documents a ticket), and `env_verified` (one line) when verify
 needs local Docker or E2E. It answers two plain lines and opens the Plan Preview. Then stop.
-- `no_verification: true` only if the user wrote "no verification"; `allow_breaking_test_edits: true` only if they asked to change what existing tests assert.
+- `no_verification: true` only if the user wrote "no verification"; `allow_breaking_test_edits: true` only if they asked to change what existing tests assert; `accept_runtime_blocker: true` only if you told them a task needs a live env the workers lack and they chose to stage it anyway (it reports the blocker; the rest still merges).
 - `/approve` (or the panel's Approve, or "approve" / "lgtm" / "ship it" in a later turn) starts
   it; only then call `dispatch_swarm` with the hash the hint names.
 - Any other reply sets the plan aside quietly: answer that reply; stage again only when asked.

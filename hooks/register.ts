@@ -746,6 +746,7 @@ const PROPOSE_TOOL = {
       env_verified: { type: 'string', minLength: 1, maxLength: ENV_VERIFIED_MAX, description: 'What you probed when verify needs Docker, Playwright or E2E.' },
       allow_large_scope: { type: 'boolean', description: `Only when the user asked for one batch over ${PREFLIGHT_MAX_FILES} files or 5 tickets.` },
       allow_breaking_test_edits: { type: 'boolean', description: 'Only if the user asked to change what existing tests assert (new return shape, changed default); else the old tests replay and fail BASE_REGRESSION_BROKEN.' },
+      accept_runtime_blocker: { type: 'boolean', description: 'User chose to stage a task needing a live env workers lack: it reports the blocker; the rest merges.' },
       fast_track: { type: 'boolean', description: 'Only when the goal came from /swarm in this same turn.' },
       no_verification: { type: 'boolean', description: 'Only when the user wrote "no verification".' },
     },

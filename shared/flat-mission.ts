@@ -24,6 +24,14 @@ export const DEFAULT_GUARD = 'Behavior outside the listed files is unchanged; ex
  * constraints can waive gates (constraintsWaiveGate), so free plan text must not reach them this way.
  */
 export const BREAKING_TEST_EDITS_CONSTRAINT = 'allow_breaking_test_edits: the user asked for a behaviour change that existing tests assert'
+/**
+ * Live Suite 3: the constraint `accept_runtime_blocker: true` adds. A fixed sentence: the user,
+ * told one task needs a live environment the workers lack, chose to stage it anyway. The
+ * orchestrator then plans that task on its own instead of a mission-wide PLAN_BLOCKER, its worker
+ * reports the blocker at run time, and the other tasks of the wave still merge.
+ */
+export const ACCEPTED_RUNTIME_BLOCKER_CONSTRAINT =
+  'accepted_runtime_blocker: the user chose to stage a task that needs a live environment the workers lack; plan it in its own task, and its worker reports the blocker at run time'
 export const DEFAULT_GUARD_BREAKING = `${DEFAULT_GUARD} except assertions the requested change replaces`
 /** The one non-goal a flat plan carries: the scope is the file list. */
 export const DEFAULT_NON_GOAL = 'Changes outside the listed files'
@@ -49,6 +57,8 @@ export type FlatMission = {
    * base-test replay gate reads; without it the old tests replay and fail BASE_REGRESSION_BROKEN.
    */
   allow_breaking_test_edits?: boolean
+  /** Live Suite 3: becomes ACCEPTED_RUNTIME_BLOCKER_CONSTRAINT (see there). */
+  accept_runtime_blocker?: boolean
 }
 
 const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
@@ -108,7 +118,11 @@ export function flatMissionToPacket(input: unknown): { ok: true; mission: Missio
     non_goals: [DEFAULT_NON_GOAL],
     // The supervisor accepts verification off only when the brief says "no verification".
     // A declared breaking change is a constraint, so the gates, reviewers and workers all see it.
-    constraints: [...(input.no_verification === true ? ['no verification'] : []), ...(breaking ? [BREAKING_TEST_EDITS_CONSTRAINT] : [])],
+    constraints: [
+      ...(input.no_verification === true ? ['no verification'] : []),
+      ...(breaking ? [BREAKING_TEST_EDITS_CONSTRAINT] : []),
+      ...(input.accept_runtime_blocker === true ? [ACCEPTED_RUNTIME_BLOCKER_CONSTRAINT] : []),
+    ],
     acceptance: checks,
     open_questions: [],
     outcome_anchor: {

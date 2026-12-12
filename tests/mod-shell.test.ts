@@ -1297,9 +1297,9 @@ describe('v0.1.16 native UX: auto governance, quiet drafts, flat plans, plain to
     expect((await ui.find({ type: 'Button', key: 'dismiss' }))?.text).toBe('Dismiss')
     const schema = h.schemas.propose_mission as { required: string[]; properties: Record<string, unknown> }
     expect(schema.required).toEqual(['id', 'goal', 'files', 'checks', 'verify'])
-    expect(Object.keys(schema.properties)).toEqual(['id', 'goal', 'files', 'checks', 'verify', 'guards', 'tickets', 'spec_file', 'env_verified', 'allow_large_scope', 'allow_breaking_test_edits', 'fast_track', 'no_verification'])
-    // FIX-LIVE-3: +allow_breaking_test_edits (was < 2_000 at 1972 chars); still per-turn small.
-    expect(JSON.stringify(schema).length).toBeLessThan(2_200)
+    expect(Object.keys(schema.properties)).toEqual(['id', 'goal', 'files', 'checks', 'verify', 'guards', 'tickets', 'spec_file', 'env_verified', 'allow_large_scope', 'allow_breaking_test_edits', 'accept_runtime_blocker', 'fast_track', 'no_verification'])
+    // FIX-LIVE-3: +allow_breaking_test_edits (was < 2_000 at 1972 chars); live Suite 3: +accept_runtime_blocker; still per-turn small.
+    expect(JSON.stringify(schema).length).toBeLessThan(2_400)
   })
 
   test('a flat plan out of bounds is refused before any CLI run, one short line per problem', async ($, on) => {
