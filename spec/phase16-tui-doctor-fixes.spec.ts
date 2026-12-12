@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { canonicalJson } from '../shared/canonical'
-import { computeEffectiveReviewVerdict, mergeReviewRepair, normalizeReviewPacket, validateSwarmEvent } from '../shared/schemas'
+import { computeEffectiveReviewVerdict, mergeReviewRepair, normalizeReviewPacket, restatedRepairIds, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, MatrixEntry, ProofSummaryFacts, ReviewPacket, StagingFacts, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
 import {
   PANE_TAB_ROW,
@@ -128,7 +128,7 @@ describe('FEAT-24 canonical id-prefix routing', () => {
     expect(computeEffectiveReviewVerdict(forced, AUDIT_REQUIRED)).toBe('FAIL')
   })
 
-  it('a repair answer fills the missing rows; a conflicting repair row fails closed', () => {
+  it('a repair answer fills the missing rows; a repair row restating a kept id is ignored (FIX-LIVE-1)', () => {
     const first = { ...auditPacket(), outcome_matrix: (auditPacket().outcome_matrix as MatrixEntry[]).filter(entry => entry.id !== 'INV-2') }
     const opts = { requiredIds: AUDIT_REQUIRED, knownIds: AUDIT_KNOWN }
     const firstNorm = normalizeReviewPacket(first, opts)
@@ -136,9 +136,20 @@ describe('FEAT-24 canonical id-prefix routing', () => {
     const fixed = normalizeReviewPacket(mergeReviewRepair(first, firstNorm, { invariant_matrix: [row('INV-2', 'PASS')] }), opts)
     expect(fixed.ok, fixed.errors.join('; ')).toBe(true)
     expect(computeEffectiveReviewVerdict(fixed.packet as ReviewPacket, AUDIT_REQUIRED)).toBe('PASS')
-    const torn = normalizeReviewPacket(mergeReviewRepair(first, firstNorm, { invariant_matrix: [row('INV-2', 'PASS'), row('INV-1', 'FAIL', 'INV-1 broke')] }), opts)
-    expect(torn.conflicts).toEqual(['INV-1'])
-    expect(computeEffectiveReviewVerdict(torn.packet as ReviewPacket, AUDIT_REQUIRED)).toBe('FAIL')
+    // FIX-LIVE-1: a schema repair only fills gaps; the first packet's INV-1 PASS stands.
+    const torn = { invariant_matrix: [row('INV-2', 'PASS'), row('INV-1', 'FAIL', 'INV-1 broke')] }
+    const kept = normalizeReviewPacket(mergeReviewRepair(first, firstNorm, torn), opts)
+    expect(kept.ok, kept.errors.join('; ')).toBe(true)
+    expect(kept.conflicts).toEqual([])
+    expect(restatedRepairIds(firstNorm, torn)).toEqual(['INV-1'])
+    expect(computeEffectiveReviewVerdict(kept.packet as ReviewPacket, AUDIT_REQUIRED)).toBe('PASS')
+  })
+
+  it('conflicting duplicate rows inside one packet still fail closed', () => {
+    const opts = { requiredIds: AUDIT_REQUIRED, knownIds: AUDIT_KNOWN }
+    const one = normalizeReviewPacket({ ...auditPacket(), invariant_matrix: [row('INV-1', 'FAIL', 'INV-1 broke')] }, opts)
+    expect(one.conflicts).toEqual(['INV-1'])
+    expect(computeEffectiveReviewVerdict(one.packet as ReviewPacket, AUDIT_REQUIRED)).toBe('FAIL')
   })
 
   it('the reviewer prompt names the routing rule in one line and allows one repair ask', () => {

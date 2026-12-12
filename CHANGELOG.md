@@ -211,6 +211,7 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and it
   - Conflicting duplicate rows fail closed.
   - Status case is ignored.
   - A packet that still misses or mangles a required id gets exactly one `<SCHEMA_REPAIR>` re-ask (`reviewer-wN-repair`, which appears in `agent_ledger`) before `REVIEW_INVALID`.
+  - A schema repair only fills gaps (FIX-LIVE-1, live torture Run 4). The re-ask asks only for the missing and malformed ids. A repair row for an id the first packet already gave is ignored: the first verdict stands, and the decision note says `repair restated <ids> (ignored; first verdict stands)`. Before this fix, a restated OC-3 (PASS, then UNPROVEN) was forced to FAIL with no fix, and the wave blocked as `REVIEW_FAILED`. Conflicting duplicates inside one packet still fail closed.
   - Mechanical proof overrides still win over the reviewer.
 - **Wake-ups (FEAT-12/20/35):**
   - Every terminal wake-up carries a `Branch:` line of at most 97 columns giving the commits ahead and whether the base branch moved.

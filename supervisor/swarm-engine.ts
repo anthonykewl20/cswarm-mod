@@ -23,6 +23,7 @@ import {
   computeEffectiveReviewVerdict,
   mergeReviewRepair,
   normalizeReviewPacket,
+  restatedRepairIds,
   STAGING_STAGED_MAX,
   requiredAnchorIds,
   reviewFailureReasons,
@@ -463,6 +464,11 @@ const PLAN_NOT_WRITTEN_MAX = 500
 /** The last refusal in time with the turn it came in and the run that received it. */
 function describeLast(last: { runId: string; turn: number; max: number; text: string }): string {
   return `last refusal (turn ${last.turn} of ${last.max}, ${last.runId}): ${last.text}`
+}
+
+/** FIX-LIVE-1: at most 8 ids, then `+N more`, so a decision note stays bounded. */
+function boundedIds(ids: readonly string[], max = 8): string {
+  return ids.length <= max ? ids.join(', ') : `${ids.slice(0, max).join(', ')} +${ids.length - max} more`
 }
 
 function oneLine(text: string, max = PROGRESS_MESSAGE_MAX): string {
@@ -3660,7 +3666,9 @@ export class SwarmEngine {
    * FEAT-24: the reviewer's packet read tolerantly (rows routed by id prefix, duplicates fail
    * closed, unknown ids dropped). Missing pinned ids or malformed rows get at most
    * REVIEW_REPAIR_MAX_ASKS schema-repair turns (`<runId>-repair`, a ledger row of its own); only a
-   * repair that still fails validation blocks the run as REVIEW_INVALID.
+   * repair that still fails validation blocks the run as REVIEW_INVALID. FIX-LIVE-1: a repair only
+   * fills gaps; a row it restates for an id the first packet already gave is ignored (the first
+   * verdict stands) and named in the decision note.
    */
   private async readReviewPacket(
     raw: unknown,
@@ -3704,10 +3712,11 @@ export class SwarmEngine {
       this.throwIfAborted()
       if (repair.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${repairId} reached its hard cap; resume is blocked`)
       if (repair.outcome === 'FAILED' && isRateLimitText(repair.error)) throw new Stop('BLOCKED', rateLimitReason(repairId, repair.error))
+      const restated = restatedRepairIds(current, repair.packet)
       packet = mergeReviewRepair(packet, current, repair.packet)
       current = normalizeReviewPacket(packet, options)
       if (current.ok && current.packet !== undefined) {
-        const notes = note(current)
+        const notes = [...(restated.length > 0 ? [`repair restated ${boundedIds(restated)} (ignored; first verdict stands)`] : []), ...note(current)]
         await this.decide(`REVIEW_SCHEMA_REPAIR ${runId}: repaired by ${repairId}${notes.length > 0 ? ` (${notes.join('; ')})` : ''}`)
         return current.packet
       }

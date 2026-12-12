@@ -1219,20 +1219,39 @@ export function normalizeReviewPacket(value: unknown, options: { requiredIds: re
   return out
 }
 
+/** Every row of a packet's three matrices, in table order. */
+function matrixRowsOf(packet: unknown): unknown[] {
+  return isRecord(packet) ? MATRIX_FAMILIES.flatMap(([table]) => (Array.isArray(packet[table]) ? (packet[table] as unknown[]) : [])) : []
+}
+
+const rowIdOf = (row: unknown): string => (isRecord(row) && typeof row.id === 'string' ? row.id.trim() : '')
+
 /**
- * The packet a one-turn schema repair leaves: the first packet's fields with the repair's laid
- * over them, and as rows the first packet's valid rows followed by every row of the repair (a
- * repair row that contradicts a kept one fails closed in `normalizeReviewPacket`). Malformed rows
- * of the first packet are dropped: the repair replaces them.
+ * FIX-LIVE-1: the ids a schema repair restated although the first packet already gave them a
+ * valid row. `mergeReviewRepair` drops those rows (the first verdict stands); this names them,
+ * de-duplicated in repair order, so the caller can note them.
+ */
+export function restatedRepairIds(firstNorm: Pick<ReviewNormalization, 'rows'>, repair: unknown): string[] {
+  const kept = new Set(firstNorm.rows.map(entry => entry.id))
+  return [...new Set(matrixRowsOf(repair).map(rowIdOf).filter(id => kept.has(id)))]
+}
+
+/**
+ * The packet a one-turn schema repair leaves (FIX-LIVE-1: a repair only fills gaps, it never
+ * changes a verdict): the first packet's fields with the repair's laid over them, and as rows the
+ * first packet's valid rows followed by the repair's rows for every other id. A repair row whose id
+ * the first packet already gave validly is dropped, whatever its status (`restatedRepairIds` names
+ * them), so the result is what a schema-complete first packet would have produced. Malformed rows
+ * of the first packet are dropped: the repair replaces them. Conflicting duplicates inside the
+ * repair itself still fail closed in `normalizeReviewPacket`.
  */
 export function mergeReviewRepair(first: unknown, firstNorm: Pick<ReviewNormalization, 'rows'>, repair: unknown): Record<string, unknown> {
   const base = isRecord(first) ? first : {}
   const patch = isRecord(repair) ? repair : {}
-  const rowsOf = (packet: Record<string, unknown>) => MATRIX_FAMILIES.flatMap(([table]) => (Array.isArray(packet[table]) ? (packet[table] as unknown[]) : []))
-  const rows = [...firstNorm.rows, ...rowsOf(patch)]
-  const idOf = (row: unknown): string => (isRecord(row) && typeof row.id === 'string' ? row.id.trim() : '')
-  const pick = (pattern: RegExp) => rows.filter(row => pattern.test(idOf(row)))
-  const other = rows.filter(row => !MATRIX_FAMILIES.some(([, pattern]) => pattern.test(idOf(row))))
+  const kept = new Set(firstNorm.rows.map(entry => entry.id))
+  const rows = [...firstNorm.rows, ...matrixRowsOf(patch).filter(row => !kept.has(rowIdOf(row)))]
+  const pick = (pattern: RegExp) => rows.filter(row => pattern.test(rowIdOf(row)))
+  const other = rows.filter(row => !MATRIX_FAMILIES.some(([, pattern]) => pattern.test(rowIdOf(row))))
   return { ...base, ...patch, outcome_matrix: [...pick(OC_ID), ...other], invariant_matrix: pick(INV_ID), proof_matrix: pick(PR_ID) }
 }
 

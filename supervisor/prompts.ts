@@ -717,15 +717,16 @@ export function reviewRepairCause(facts: ReviewRepairFacts, max = 300): string {
 /**
  * The reviewer's prompt for its one schema-repair turn (FEAT-24): the same system prompt and
  * user message (so the cached prefix is reused), then a `<SCHEMA_REPAIR>` block naming the exact
- * missing and malformed anchor ids. It asks only for the complete audit tables (plus any field
- * named as broken); verdicts it repeats must match, since a contradiction fails closed.
+ * missing and malformed anchor ids. It asks only for rows for those ids (plus any field named as
+ * broken); FIX-LIVE-1: a repair only fills gaps, so rows for any other id are ignored and the
+ * first verdict stands.
  */
 export function buildReviewRepairPrompt(prompt: BuiltPrompt, facts: ReviewRepairFacts): BuiltPrompt {
   const clean = (text: string) => text.replace(/[<>\x00-\x1f\x7f]/g, ' ')
   const head = [
     '<SCHEMA_REPAIR>',
-    'Your review packet could not be validated. Reply with exactly one JSON object holding only the complete outcome_matrix, invariant_matrix and proof_matrix: one row per required id, in the table of its id prefix, each {"id","status":"PASS|FAIL|UNPROVEN","evidence"}.',
-    'Keep the verdicts you already gave; a row that contradicts one fails the wave. Add any other field below only if it is listed as broken.',
+    'Your review packet could not be validated. Reply with exactly one JSON object holding rows only for the ids listed as missing or malformed below, each in the table of its id prefix (outcome_matrix, invariant_matrix, proof_matrix) as {"id","status":"PASS|FAIL|UNPROVEN","evidence"}.',
+    'Your other verdicts stand: rows for any other id are ignored. Add any other field below only if it is listed as broken.',
   ]
   const lines = [`missing: ${facts.missing.join(', ') || 'none'}`, `malformed: ${facts.malformed.join(', ') || 'none'}`, ...facts.errors.slice(0, 6).map(error => `field: ${error}`)].map(clean)
   let body = ''
