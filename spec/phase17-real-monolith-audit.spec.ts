@@ -438,3 +438,36 @@ describe('6. live gate run 3 (PLAN_NOT_WRITTEN): a downgraded one_way door is re
     expect((await measureTask({ manifest: task('one_way'), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
   })
 })
+
+describe('7. live gate run 4 (REPEATED_NEED_CONTEXT): a worker asking for another window of its own sliced monolith gets it', () => {
+  // Live #4150/#4151 run 4: T1 edits SiteHealthServiceTest.php through edit_slices and asked for
+  // SiteHealthServiceTest.php:900-975; the engine dropped every edit target from the request and
+  // stopped with "asked for no file that exists at the staging head".
+  it('the requested window joins edit_slices, the task is re-measured, the retry gets it, and the mission is DONE', { timeout: SLOW }, async () => {
+    const BIG = 'src/big.js'
+    const TESTS = 'test/big.test.js'
+    const VERIFY = 'node --test test/*.test.js'
+    const fn = (index: number) => `/** Signal ${index}: a scaled reading, kept stable for the dashboards that chart it. */\nexport function f${index}(x) {\n  return x + ${index}\n}\n`
+    const big = Array.from({ length: 900 }, (_, index) => fn(index + 1)).join('\n')
+    const at = big.split('\n').findIndex(line => line.startsWith('export function f450(')) + 2
+    const testBase = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { f1 } from '../src/big.js'\n\ntest('f1 adds one', () => assert.equal(f1(1), 2))\n"
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: testBase })
+    const doubled = big.replace('  return x + 450\n', '  return x * 2\n')
+    const testT1 = `${testBase.replace('import { f1 }', 'import { f1, f450 }')}test('f450 doubles', () => assert.equal(f450(3), 6))\n`
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [BIG, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'f450() exported from src/big.js', edit_slices: { [BIG]: [{ start_line: at - 2, end_line: at + 1, label: 'f450' }] } } as never]),
+      worker: (req, nth) => {
+        if (nth === 1) return { outcome: 'NEED_CONTEXT', blocker: { kind: 'missing_slice', summary: 'need f30 for the pattern', requested_paths: [`${BIG}:117-125`] } }
+        for (const [path, content] of Object.entries({ [BIG]: doubled, [TESTS]: testT1 })) writeText(join(req.cwd, path), content)
+        return { packet: { status: 'DONE', files_changed: [BIG, TESTS], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+      },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    expect(run.result.reason).toBeUndefined()
+    expect(run.result.status).toBe('DONE')
+    expect(run.board.decisions.some(item => item.decision.startsWith(`NEED_CONTEXT T1: re-measured with ${BIG}:117-125`))).toBe(true)
+    const retry = transport.calls.filter(call => call.taskId === 'T1').at(-1)?.task as TaskPacket
+    expect(retry.edit_slices?.[BIG]?.some(slice => slice.start_line === 117 && slice.end_line === 125)).toBe(true)
+    expect(retry.read_only_refs).not.toContain(`${BIG}:117-125`)
+  })
+})

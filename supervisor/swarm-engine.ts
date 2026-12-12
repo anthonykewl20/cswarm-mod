@@ -1952,14 +1952,26 @@ export class SwarmEngine {
     const packet = this.packetOf(taskId)
     const head = this.stagingHead()
     const refs = new Set(packet.read_only_refs)
+    // v0.1.17 live gate (run 4): a window of one of the task's own sliced monoliths joins its
+    // edit_slices (the worker edits through it), never read_only_refs, and is never dropped.
+    const slices: EditSlices = Object.fromEntries(Object.entries(packet.edit_slices ?? {}).map(([path, list]) => [path, [...list]]))
     const usable = missing.filter(spec => {
       const parsed = normalizeRepoPath(spec, { allowLineRange: true, allowGlobs: false })
-      if (!parsed.ok || packet.edit_targets.includes(parsed.filePath)) return false
-      return git(this.repoRoot, ['cat-file', '-e', `${head}:${parsed.filePath}`]).status === 0
+      if (!parsed.ok) return false
+      if (packet.edit_targets.includes(parsed.filePath)) {
+        const own = slices[parsed.filePath]
+        if (own === undefined || parsed.startLine === undefined || parsed.endLine === undefined) return false
+        if (own.some(slice => slice.start_line <= (parsed.startLine as number) && (parsed.endLine as number) <= slice.end_line)) return false
+        own.push({ start_line: parsed.startLine, end_line: parsed.endLine, label: 'need_context' })
+        own.sort((a, b) => a.start_line - b.start_line || a.end_line - b.end_line)
+        return true
+      }
+      if (git(this.repoRoot, ['cat-file', '-e', `${head}:${parsed.filePath}`]).status !== 0) return false
+      refs.add(spec)
+      return true
     })
-    if (usable.length === 0) return new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} asked for no file that exists at the staging head (${missing.join(', ') || 'none named'})`, taskId)
-    for (const spec of usable) refs.add(spec)
-    const candidate = { ...manifestOf(packet), read_only_refs: [...refs] }
+    if (usable.length === 0) return new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} asked for no file that exists at the staging head and no new window of its sliced edit targets (${missing.join(', ') || 'none named'})`, taskId)
+    const candidate = { ...manifestOf(packet), read_only_refs: [...refs], ...(packet.edit_slices === undefined ? {} : { edit_slices: slices }) }
     const result = await this.measure(candidate, head)
     await recordZeroTokenStep(this.repoRoot, { now: this.now() })
     if (result.verdict !== 'ADMIT' || !('receipt_hash' in result)) {
@@ -1969,7 +1981,7 @@ export class SwarmEngine {
     await this.transact(
       (draft, list) => {
         const index = list.findIndex(entry => entry.task_id === taskId)
-        if (index >= 0) list[index] = { ...packet, read_only_refs: result.manifest.read_only_refs, receipt_hash: receiptHash }
+        if (index >= 0) list[index] = { ...packet, read_only_refs: result.manifest.read_only_refs, ...(packet.edit_slices === undefined ? {} : { edit_slices: slices }), receipt_hash: receiptHash }
         const task = draft.tasks[taskId]
         if (task !== undefined) task.measured_initial_tokens = result.measured_initial
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: `NEED_CONTEXT ${taskId}: re-measured with ${usable.join(', ')} (${result.measured_initial} tokens)` })
