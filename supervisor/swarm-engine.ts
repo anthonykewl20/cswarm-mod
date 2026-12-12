@@ -105,7 +105,7 @@ import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
-import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
+import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, rowModelFile, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH } from '../shared/verify-paths'
 import { missionAnchorTexts } from '../shared/breaking-edits'
@@ -162,7 +162,7 @@ import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
 import type { SeamDrift } from './seam-check'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
-import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, oneWayModelRows, oneWayMutantGuidance, revertOutcome } from './one-way-proof'
+import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, modelProves, oneWayModelRows, oneWayMutantGuidance, revertOutcome } from './one-way-proof'
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRun, OneWayProofs, OneWayRevert } from './one-way-proof'
 import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
@@ -531,6 +531,8 @@ export class SwarmEngine {
   private verificationMode: 'standard' | 'disabled' = 'standard'
   /** Dispositions of the current fix cycle's fixers, by fix task id. */
   private readonly fixDispositions = new Map<string, FixDisposition[]>()
+  /** FIX-LIVE-4b: the inherited seam check whose failure stopped a task's last gate run (its repair may widen its scope). */
+  private readonly inheritedFailures = new Map<string, InheritedFailure>()
   /** Set when a fix cycle runs: checked before the next review. */
   private triage: ReviewTriage | undefined
   /** Failed PR-* proofs of the latest runProofs: exit code and failure digest. */
@@ -2010,14 +2012,18 @@ export class SwarmEngine {
   }): Promise<WorkerOutcome> {
     const { wave, lease, role, first } = input
     const taskId = lease.taskId
-    const packet = lease.packet
     const runId = `${lease.workerId}-gatefix`
     const code = failureCodeOf(first.reason)
+    // FIX-LIVE-4b: a repair of an inherited seam check may also edit that check's model and upstream files.
+    const scope = this.inheritedRepairScope(taskId, lease.packet)
+    const packet = scope?.packet ?? lease.packet
+    const repairLease: SpawnLease = scope === undefined ? lease : (Object.create(lease, { packet: { value: packet }, editTargets: { value: packet.edit_targets } }) as SpawnLease)
+    const watched = [...packet.edit_targets, ...(scope?.outputs ?? [])]
     const quality = this.qualityOf(taskId)
     quality.gatefix = true
     quality.gateFailed = true
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
-    const before = editTargetsFingerprint(worktree, packet.edit_targets)
+    const before = editTargetsFingerprint(worktree, watched)
     const board = readBoard(this.repoRoot)
     const outcomes = new Set(packet.satisfies_outcomes)
     const checks = [
@@ -2027,8 +2033,10 @@ export class SwarmEngine {
     await this.setTask(taskId, { status: 'FIXING', current_action: `gate repair: ${code}` }, `${taskId}: gate repair (${runId})`)
     await this.transact(draft => {
       draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId}: one ${GATE_REPAIR_MAX_TURNS}-turn pass in the same worktree after ${code}`, 600) })
+      if (scope !== undefined) draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_SCOPE_EXTENDED ${taskId}: ${scope.failure.check} (inherited from ${scope.failure.from}) failed; the repair may also edit ${scope.files.join(', ')} (no unmerged task owns them); every gate runs again`, 600) })
     })
-    const prompt = buildGateRepairPrompt(buildSonnetCoderPrompt(input.input), { task_id: taskId, code, failure: first.reason, verify_cmd: packet.verify_cmd, checks })
+    const extended = scope === undefined ? {} : { scope: { files: scope.files, check: scope.failure.check, from: scope.failure.from } }
+    const prompt = buildGateRepairPrompt(buildSonnetCoderPrompt(input.input), { task_id: taskId, code, failure: first.reason, verify_cmd: packet.verify_cmd, checks, ...extended })
     const live = { ...input.live, status: 'FIXING' as const }
     let result: AgentTransportResult
     try {
@@ -2059,11 +2067,11 @@ export class SwarmEngine {
     quality.reworkTokens += billedOf(result.ledgerEntry)
     quality.totalTokens += billedOf(result.ledgerEntry)
     const peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
-    if (!this.controller.signal.aborted && editTargetsFingerprint(worktree, packet.edit_targets) === before) {
+    if (!this.controller.signal.aborted && editTargetsFingerprint(worktree, watched) === before) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${code} (gate repair changed nothing)`)
       return { kind: 'STOP', stop: new Stop('FAILED', `${first.reason} (gate repair ${runId} changed no edit target)`, taskId, first.logPath) }
     }
-    const healed = await this.postWorkerGate(wave, lease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role)
+    const healed = await this.postWorkerGate(wave, repairLease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role)
     if (healed.kind === 'READY') {
       // v0.1.16 (100x): the proof summary's self_healed count.
       const ledger = this.ledger()
@@ -2071,6 +2079,28 @@ export class SwarmEngine {
       this.saveLedger()
     }
     return healed
+  }
+
+  /**
+   * FIX-LIVE-4b: when the failure that triggered a repair is a seam check the task INHERITED, the
+   * one repair pass may also edit the check's model file and the upstream files its rows cover,
+   * unless another not-yet-merged task owns one of them (then nothing widens). Model files are
+   * verify outputs every worker may write already; the others join the pass's edit targets, so the
+   * transport, tamper, mutation, coverage, door, commit and merge checks all see the same scope.
+   */
+  private inheritedRepairScope(taskId: string, packet: TaskPacket): { packet: TaskPacket; files: string[]; outputs: string[]; failure: InheritedFailure } | undefined {
+    const failure = this.inheritedFailures.get(taskId)
+    if (failure === undefined) return undefined
+    const pathOf = (target: string): string => target.replace(/:\d+(?:-\d+)?$/, '')
+    const mine = new Set(packet.edit_targets.map(pathOf))
+    const files = [...new Set(failure.rows.flatMap(row => [rowModelFile(row) ?? '', ...row.covered_files]))].filter(file => file !== '' && !mine.has(file))
+    if (files.length === 0) return undefined
+    const board = readBoard(this.repoRoot)
+    const merged = new Set(board.waves.filter(wave => wave.phase === 'MERGED').flatMap(wave => wave.task_ids))
+    if (this.verifiedPackets(board).packets.some(other => other.task_id !== taskId && !merged.has(other.task_id) && other.edit_targets.some(target => files.includes(pathOf(target))))) return undefined
+    const outputs = files.filter(file => isVerifyOutputPath(file))
+    const extra = files.filter(file => !isVerifyOutputPath(file))
+    return { packet: { ...packet, edit_targets: [...packet.edit_targets, ...extra] }, files, outputs, failure }
   }
 
   private liveProgress(live: TaskProgressRecord, patch: ProgressPatch): void {
@@ -2104,6 +2134,8 @@ export class SwarmEngine {
   ): Promise<WorkerOutcome> {
     const taskId = lease.taskId
     const packet = lease.packet
+    // FIX-LIVE-4b: only a failure of THIS gate run may widen the next repair's scope.
+    this.inheritedFailures.delete(taskId)
     const logRef = `.swarm/results/${runId}.json`
     const capped = capResultPacket(result.packet ?? result.finalText, taskId, logRef)
     this.writeResult(runId, { outcome: result.outcome, packet: capped.ok ? capped.packet : null, rejected: capped.ok ? null : capped.reason, breaker: result.breaker ?? null })
@@ -2261,7 +2293,7 @@ export class SwarmEngine {
       const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel, mode }) : undefined
       if (stopped !== undefined) return stopped
       // v0.1.16 Michelin: a one-way door takes no waiver, bar micro_mutation under a passing verify model.
-      const refused = await this.oneWayWaiverGate(taskId, packet, worktree, lease.stagingHead, logRel, facts, board, mode)
+      const refused = await this.oneWayWaiverGate(wave, taskId, packet, worktree, lease.stagingHead, logRel, facts, board, mode)
       if (refused !== undefined) return refused
       // v0.1.16 (100x): sync the touched test:anchor rows to this passing verify, then every touched row must hold.
       const rows = await this.verifyRowsGate(wave, taskId, packet, worktree, lease.stagingHead, facts, logRel)
@@ -2283,8 +2315,11 @@ export class SwarmEngine {
    * mutant; the non-JS files together by their revert mutant. 0 counted waivers, the strict audit
    * of touched .github files, agent-lint on the non-JS files and every task-owned PR-* (fenced) hold for both.
    */
-  private async oneWayWaiverGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined, facts: GateFacts, board: BoardState, mode: TaskMode): Promise<WorkerOutcome | undefined> {
+  private async oneWayWaiverGate(wave: number, taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined, facts: GateFacts, board: BoardState, mode: TaskMode): Promise<WorkerOutcome | undefined> {
     if (!isOneWayDoor(packet)) return undefined
+    // FIX-LIVE-4b: a seam-deferred row never ran on this tree, so it proves nothing here; a file only
+    // such rows pin has its door verdict deferred with them to the consumer (seam_deferrals).
+    const waiting = this.doorDeferrals(wave, taskId, packet, worktree)
     const files: OneWayFile[] = []
     for (const { path } of changedEditTargets(worktree, base, packet.edit_targets)) {
       const after = readFileOrNull(join(worktree, ...path.split('/')))
@@ -2297,7 +2332,7 @@ export class SwarmEngine {
     const verdict = await judgeOneWayDoor({
       files,
       waivers: this.ledger().waivers.filter(waiver => waiver.scope_id === taskId),
-      models: this.oneWayModels(worktree, files.map(file => file.path)),
+      models: this.oneWayModels(worktree, files.map(file => file.path)).filter(model => !waiting.rows.has(model.id)),
       verifyCmd: packet.verify_cmd,
       mode,
       testRunner: isTestRunnerCommand(packet.verify_cmd),
@@ -2306,8 +2341,10 @@ export class SwarmEngine {
       lint: () => this.oneWayLint(packet, worktree, base, files.filter(file => file.cls === 'non-js').map(file => file.path)),
       revert: paths => this.oneWayRevert(taskId, packet, worktree, base, paths, own),
       tests: packet.edit_targets.filter(path => isTestFilePath(path)),
+      deferred: [...waiting.files.keys()],
     })
     if (verdict.ok) {
+      await this.noteDoorDeferrals(wave, taskId, waiting.files, verdict.deferred ?? [])
       await this.transact(draft => {
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`ONE_WAY_DOOR ${taskId}: proven${verdict.notes.length === 0 ? '' : `; ${verdict.notes.join('; ')}`}`, 600) })
       })
@@ -2316,6 +2353,66 @@ export class SwarmEngine {
     await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${verdict.code}`)
     this.saveLedger()
     return { kind: 'STOP', stop: new Stop('FAILED', `${verdict.code}: ${taskId}: ${oneLine(verdict.detail, 400)}`, taskId, logRel, undefined, verdict.planFault) }
+  }
+
+  /**
+   * FIX-LIVE-4b: for a one-way task, `rows`: the block / seam rows its declared seam defers (they
+   * never ran on its tree); `files`: its edit targets every block / seam row pinning which is such a
+   * row (the door on them can only be proven by those rows, at the consumer they wait for).
+   */
+  private doorDeferrals(wave: number, taskId: string, packet: TaskPacket, worktree: string): { rows: Set<string>; files: Map<string, { rows: string[]; to: string }> } {
+    const files = new Map<string, { rows: string[]; to: string }>()
+    if (!isOneWayDoor(packet)) return { rows: new Set(), files }
+    const models = (readVerifyLedger(worktree)?.rows ?? []).filter(row => row.kind === 'block' || row.kind === 'seam')
+    if (models.length === 0) return { rows: new Set(), files }
+    const { own } = this.seamRowsOf(wave, taskId, packet, models)
+    for (const path of new Set(packet.edit_targets.map(target => target.replace(/:\d+(?:-\d+)?$/, '')))) {
+      const pinning = models.filter(row => pinnedFiles(row).includes(path))
+      const to = own.get(pinning[0]?.property_id ?? '')?.to
+      if (to !== undefined && pinning.every(row => own.get(row.property_id)?.to === to)) files.set(path, { rows: pinning.map(row => row.property_id), to })
+    }
+    return { rows: new Set(own.keys()), files }
+  }
+
+  /** FIX-LIVE-4b: records each deferred door (`one-way:<file>`); a file proven on a later pass of the same task clears its deferral. */
+  private async noteDoorDeferrals(wave: number, taskId: string, waiting: ReadonlyMap<string, { rows: string[]; to: string }>, deferred: readonly string[]): Promise<void> {
+    const rows: SeamDeferral[] = []
+    const decisions: string[] = []
+    const earlier = this.ledger().seam_deferrals ?? []
+    for (const [file, wait] of waiting) {
+      const check = `one-way:${file}`
+      if (deferred.includes(file)) {
+        const detail = `one-way door on ${file} deferred with ${wait.rows.map(id => `model:${id}`).join(', ')} to ${wait.to}`
+        rows.push({ wave, scope_id: taskId, check, status: 'DEFERRED', deferred_to: wait.to, detail })
+        decisions.push(`SEAM_DEFERRED ${taskId}: ${detail}`)
+      } else if (earlier.some(item => item.scope_id === taskId && item.check === check && item.status === 'DEFERRED')) {
+        rows.push({ wave, scope_id: taskId, check, status: 'PASS', deferred_to: '-', detail: `one-way door on ${file} proven by ${taskId} itself` })
+      }
+    }
+    await this.noteSeamDeferrals(rows, decisions)
+  }
+
+  /**
+   * FIX-LIVE-4b: the one-way doors deferred to this task resolve as the door rule would have: a
+   * passing block / seam row pinning the file that proves it (modelProves) satisfies the door,
+   * anything else fails it. Recorded PASS / FAIL in seam_deferrals; the first failure is returned.
+   */
+  private async resolveDoorDeferrals(wave: number, taskId: string, worktree: string, violated: string | undefined): Promise<{ file: string; from: string; rows: VerifyRow[] } | undefined> {
+    const doors = (this.ledger().seam_deferrals ?? []).filter(item => item.status === 'DEFERRED' && item.deferred_to === taskId && item.check.startsWith('one-way:'))
+    if (doors.length === 0) return undefined
+    const ledgerRows = (readVerifyLedger(worktree)?.rows ?? []).filter(row => row.kind === 'block' || row.kind === 'seam')
+    let failed: { file: string; from: string; rows: VerifyRow[] } | undefined
+    const rows: SeamDeferral[] = []
+    for (const door of doors) {
+      const file = door.check.slice('one-way:'.length)
+      const pinning = ledgerRows.filter(row => pinnedFiles(row).includes(file))
+      const proven = violated === undefined && this.oneWayModels(worktree, [file]).some(model => model.files.includes(file) && modelProves(model))
+      const by = pinning.map(row => `model:${row.property_id}`).join(', ') || 'no block/seam row'
+      rows.push({ wave, scope_id: taskId, check: door.check, status: proven ? 'PASS' : 'FAIL', deferred_to: '-', detail: `one-way door on ${file} ${proven ? 'proven' : 'unproven'} by ${by} (deferred by ${door.scope_id})` })
+      if (!proven) failed ??= { file, from: door.scope_id, rows: pinning }
+    }
+    await this.noteSeamDeferrals(rows, [])
+    return failed
   }
 
   /** P0-3: every passing block / seam row of the worktree's verify/ledger.tsv pinning a changed file. */
@@ -2563,7 +2660,14 @@ export class SwarmEngine {
       deferredNow.map(row => ({ wave, scope_id: taskId, check: SwarmEngine.seamCheckOf(row), status: 'DEFERRED', deferred_to: deferral(row).to, detail: deferral(row).detail })),
       deferredNow.map(row => `SEAM_DEFERRED ${taskId}: ${row.property_id} ${deferral(row).detail}`),
     )
-    if (ids.length === 0) return undefined
+    // FIX-LIVE-4b: a one-way door deferred to this task with its row resolves here, after the row ran.
+    const doorStop = async (violated: string | undefined): Promise<WorkerOutcome | undefined> => {
+      const door = await this.resolveDoorDeferrals(wave, taskId, worktree, violated)
+      if (door === undefined || violated !== undefined) return undefined
+      this.inheritedFailures.set(taskId, { check: `one-way:${door.file}`, from: door.from, rows: door.rows })
+      return stop('ONE_WAY_DOOR_UNPROVEN', `the one-way door on ${door.file} (deferred by ${door.from}) needs a passing block/seam verify model row pinning it that proves it (exhaustive, or bounded with every model mutant killed); ${door.rows.length === 0 ? 'none is left in verify/ledger.tsv' : `${door.rows.map(row => `${row.property_id} is ${row.status} ${row.tier}`).join(', ')}`}`)
+    }
+    if (ids.length === 0) return doorStop(undefined)
     await this.setTask(taskId, { status: 'VERIFYING', current_action: `verify run: ${ids.length} model / static row(s)` }, `${taskId}: verify run`)
     let run: Awaited<ReturnType<typeof verifyRun>>
     try {
@@ -2582,10 +2686,15 @@ export class SwarmEngine {
       [],
     )
     const violated = failed.find(line => parsed.rows.find(row => row.property_id === line.id)?.kind !== 'static')
+    const door = await doorStop(violated?.id)
+    if (door !== undefined) return door
     if (violated !== undefined) {
       // FIX-LIVE-4: a model over files this task may not edit is a plan fault, not the worker's.
       const covered = parsed.rows.find(row => row.property_id === violated.id)?.covered_files ?? []
       if (covered.some(file => !packet.edit_targets.some(target => target === file || target.startsWith(`${file}:`)))) this.qualityOf(taskId).fixOutsideTargets = true
+      const row = parsed.rows.find(item => item.property_id === violated.id)
+      const from = (this.ledger().seam_deferrals ?? []).find(item => item.status === 'DEFERRED' && item.deferred_to === taskId && item.check === `model:${violated.id}`)?.scope_id
+      if (inherited.has(violated.id) && row !== undefined && from !== undefined) this.inheritedFailures.set(taskId, { check: `model:${violated.id}`, from, rows: [row] })
       const cx = violated.counterexample === undefined ? '' : ` Counterexample: ${violated.counterexample}`
       const advice = modelRepairAdvice(violated.line)
       return stop('PROPERTY_VIOLATED', `model ${violated.id} failed on the changed code: ${violated.line}.${cx} ${advice} until \`verify run ${violated.id}\` passes`)
@@ -2884,7 +2993,9 @@ export class SwarmEngine {
             const operator = report.mutants[0]?.operator
             return fail('WEAK_TESTS_SURVIVED_ALL_MUTANTS', `${ratio}\`${packet.verify_cmd}\` still passed with each of ${report.tested} single-token mutants: ${report.survivors.join(', ')}`, input.logRel, operator === undefined ? {} : { operator })
           }
-          const survivor = report.mutants.find(item => !item.killed && !item.timedOut)
+          // FIX-LIVE-4b: a one-way door's survivors in files only a seam-deferred model row can prove wait with that row.
+          const waiting = isOneWayDoor(packet) ? this.doorDeferrals(input.wave, taskId, packet, worktree).files : new Map<string, unknown>()
+          const survivor = report.mutants.find(item => !item.killed && !item.timedOut && !waiting.has(fileOf.get(item.site) ?? ''))
           if (survivor !== undefined) {
             return fail('SURVIVING_MUTANT', `${ratio}\`${packet.verify_cmd}\` still passed with ${report.survivors.length} of ${report.tested} mutant(s) applied: ${report.survivors.slice(0, 3).map(label => `${label}`).join(', ')} (operator ${survivor.operator}); add a test that fails on ${survivor.site}`, input.logRel, { operator: survivor.operator })
           }
@@ -4277,6 +4388,9 @@ function readFileOrNull(path: string): Buffer | null {
 type GateFacts = { red: boolean; killed: number; tested: number; sites: number; timedOut: number; perFile: Record<string, OneWayMutants> }
 
 /** v0.1.16 Michelin: one task's FPY inputs, gathered as the run goes. */
+/** FIX-LIVE-4b: an inherited seam check (`model:<id>` / `one-way:<file>`) that failed at its consumer: the task that deferred it and its verify rows. */
+type InheritedFailure = { check: string; from: string; rows: readonly VerifyRow[] }
+
 type QualityFacts = { gatefix: boolean; gateFailed: boolean; reviewFailed: boolean; fixCycles: number; lintCaughtInLoop: boolean; missingSpecEscalation: boolean; reworkTokens: number; totalTokens: number; fixOutsideTargets?: boolean }
 
 /** Billed tokens of one ledger row: fresh input + cache read + cache creation + output. */

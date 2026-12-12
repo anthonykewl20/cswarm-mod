@@ -31,7 +31,7 @@ export type OneWayAudit = { warnings: readonly { rule: string; file: string; lin
 /** A revert mutant's result: `by` = the command whose assertion failed on it (verify_cmd or a PR-* id); `crashed` / `timedOut` = checks that died or hung on it (no real kill). */
 export type OneWayRevert = { detected: boolean; by: string; crashed?: number; timedOut?: number }
 /** `planFault`: no worker edit can fix it (no gatefix pass). */
-export type OneWayVerdict = { ok: true; notes: string[] } | { ok: false; code: 'ONE_WAY_DOOR_WAIVER_REFUSED' | 'ONE_WAY_DOOR_UNPROVEN'; detail: string; planFault: boolean }
+export type OneWayVerdict = { ok: true; notes: string[]; deferred?: string[] } | { ok: false; code: 'ONE_WAY_DOOR_WAIVER_REFUSED' | 'ONE_WAY_DOOR_UNPROVEN'; detail: string; planFault: boolean }
 
 const JS_EXTS: ReadonlySet<string> = new Set(['js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx'])
 const NEUTRAL_EXTS: ReadonlySet<string> = new Set(['md', 'mdx', 'markdown', 'txt', 'rst', 'adoc'])
@@ -254,6 +254,8 @@ export async function judgeOneWayDoor(input: {
   revert: (paths: readonly string[]) => Promise<OneWayRevert>
   /** P0-3 r3b: the task's test-path edit targets, the check a gatefix strengthens for NON-JS files. */
   tests?: readonly string[]
+  /** FIX-LIVE-4b: JS files whose only possible model rows a declared seam defers: unproven here, their verdict waits with the row. */
+  deferred?: readonly string[]
 }): Promise<OneWayVerdict> {
   const js = input.files.filter(file => file.cls === 'js')
   const other = input.files.filter(file => file.cls === 'non-js').map(file => file.path)
@@ -280,8 +282,15 @@ export async function judgeOneWayDoor(input: {
   }
   const revertJs: OneWayFile[] = []
   const sampled: OneWayFile[] = []
+  const deferred: string[] = []
+  const waits = (file: OneWayFile): boolean => {
+    if (input.deferred?.includes(file.path) !== true) return false
+    deferred.push(file.path)
+    return true
+  }
   for (const file of js) {
     const why = jsProof(file, input.models)
+    if (why !== undefined && why !== 'model' && why !== 'revert' && waits(file)) continue
     if (why === 'revert') revertJs.push(file)
     else if (why === undefined) sampled.push(file)
     else if (why !== 'model') return unproven(why)
@@ -308,11 +317,15 @@ export async function judgeOneWayDoor(input: {
   // mutation gate ran and stopped on the cap or the time budget (>= 1 real kill task-wide).
   const gateRan = input.testRunner === true && js.reduce((sum, file) => sum + file.mutants.killed - (file.mutants.crashed ?? 0), 0) >= 1
   for (const file of revertJs) {
-    if (file.sites > 0 && !gateRan) return unproven(jsRevertSurvived(file, input.testRunner === true ? 'idle' : 'none'))
+    if (file.sites > 0 && !gateRan) {
+      if (waits(file)) continue
+      return unproven(jsRevertSurvived(file, input.testRunner === true ? 'idle' : 'none'))
+    }
     const revert = await input.revert([file.path])
     const held = revertHeld(revert)
     // F31: the detecting check must be the test-runner verify_cmd that made the real kill, not a PR-* alone.
     if (held && (file.sites === 0 || revert.by === 'verify_cmd')) continue
+    if (waits(file)) continue
     if (input.mode === 'refactor' && file.sites === 0) notes.push(`behaviour-preserving refactor (unproven): ${file.path}`)
     else return unproven(`${jsRevertSurvived(file, 'unsampled', held ? revert.by : undefined)}${deadChecks(revert)}`)
   }
@@ -329,5 +342,6 @@ export async function judgeOneWayDoor(input: {
     }
   }
   if (input.files.length === 0) notes.push('neutral-only: no file needs a proof')
-  return { ok: true, notes }
+  if (deferred.length > 0) notes.push(`deferred with its seam model row: ${listOf(deferred)}`)
+  return deferred.length === 0 ? { ok: true, notes } : { ok: true, notes, deferred }
 }

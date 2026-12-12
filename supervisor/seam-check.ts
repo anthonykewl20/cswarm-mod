@@ -184,8 +184,12 @@ export function checkSeams(input: SeamCheckInput): SeamCheckResult {
     for (const want of invariantSignatures(seam.invariant)) {
       const found = exported.find(entry => entry.sig.name === want.name)
       if (found === undefined) {
-        const declared = sources.some(({ text }) => text !== undefined && new RegExp(`(^|[^.\\w$])${want.name.replace(/\$/g, '\\$')}\\b`).test(text))
-        if (!declared) add({ task_id, file: seam.upstream_files.join(','), reason: `${want.name} is not exported by ${seam.upstream_files.join(', ')} (invariant: ${seam.invariant})` })
+        const name = want.name.replace(/\$/g, '\\$')
+        const declared = sources.some(({ text }) => text !== undefined && new RegExp(`(^|[^.\\w$])${name}\\b`).test(text))
+        // FIX-LIVE-4b: a bare `max(` the upstream file only calls as a member (`Math.max(`) names a
+        // library call in prose, not one of its exports (an export renamed away stays drift).
+        const member = sources.some(({ text }) => text !== undefined && new RegExp(`\\.\\s*${name}\\s*\\(`).test(text))
+        if (!declared && !member) add({ task_id, file: seam.upstream_files.join(','), reason: `${want.name} is not exported by ${seam.upstream_files.join(', ')} (invariant: ${seam.invariant})` })
         continue
       }
       const have = found.sig.params

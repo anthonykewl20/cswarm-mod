@@ -787,6 +787,8 @@ export type GateRepairFacts = {
   verify_cmd: string
   /** The task's OC-* assertions and the mission's acceptance checks. */
   checks: readonly string[]
+  /** FIX-LIVE-4b: the extra files this one pass may edit because an inherited seam check failed. */
+  scope?: { files: readonly string[]; check: string; from: string }
 }
 
 /**
@@ -804,6 +806,10 @@ export function buildGateRepairPrompt(prompt: BuiltPrompt, facts: GateRepairFact
     `Your edits for ${clean(facts.task_id)} passed \`${clean(facts.verify_cmd)}\` but a mechanical gate rejected them (${clean(facts.code)}). Your edits are still in this worktree: read them, fix the code and tests so the gate passes, keep every check below true, then call run_verify on the final bytes and report DONE.`,
     'Do not weaken, skip or focus tests, and do not edit outside your edit targets. The full gate pipeline runs again; a second failure fails the task.',
   ]
+  if (facts.scope !== undefined) {
+    const files = facts.scope.files.map(clean).join(', ')
+    head.push(`This repair may also edit ${files}: the inherited check ${clean(facts.scope.check)} (deferred to ${clean(facts.task_id)} by ${clean(facts.scope.from)}) failed here. Fix the code they hold or strengthen the model; the reviewer sees the whole diff.`)
+  }
   const lines = [`failure: ${clean(facts.failure)}`, ...facts.checks.map(check => `check: ${clean(check)}`)]
   let body = ''
   for (const line of lines) {
