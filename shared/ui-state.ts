@@ -1667,7 +1667,7 @@ export const UNTRACKED_ENV_PANE = 'root .env untracked · not in worktrees'
  * group, folded to fit `budget` rows. A check or guard longer than its row ends at a word with `…`; when
  * the rows run short the goal folds last, down to 4 rows, its last row ending with `…`.
  */
-export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFINITY): PaneLine[] {
+export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFINITY, width = PANE_TEXT_WIDTH): PaneLine[] {
   const plan = state.planPreview
   if (plan === null) {
     const id = state.pendingApproval?.missionId ?? ''
@@ -1688,11 +1688,7 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     if (over && max > 1) rows.push({ key: `${key}-more`, text: `${''.padEnd(PLAN_LABEL)}+${rest} more` })
     return rows
   }
-  const warning: PaneLine[] = [
-    ...(plan.verificationDisabled ? [{ key: 'no-verify', text: fitLine('Verification is off for this plan: nothing will be verified.'), tone: 'warning' as const }] : []),
-    // FIX-LIVE-3b: a waived gate is shown before /approve, like verification off.
-    ...(plan.breakingTestEdits === true ? [{ key: 'breaking-edits', text: fitLine(BREAKING_TEST_EDITS_LINE), tone: 'warning' as const }] : []),
-  ]
+  const warning = planWarningLines(plan, width)
   // Everything shows when it fits; otherwise groups shrink in this order until the plan fits.
   const max = { goal: PLAN_GOAL_ROWS, file: 3, check: 5, verify: 4, guard: 3, env: 3 }
   // What Main Chat probed (env_verified, word-wrapped to 2 rows, never cut mid-word) and the
@@ -1717,6 +1713,24 @@ export function panePlanLines(state: SwarmUiState, budget = Number.POSITIVE_INFI
     lines = build()
   }
   return [...lines.slice(0, Math.max(0, room)), ...warning].slice(0, Math.max(1, budget))
+}
+
+/** FIX-LIVE-3d: the keys of a plan's warning rows (`no-verify`, `breaking-edits`, and `-1`, `-2` for wrapped rows). */
+export const PLAN_WARNING_KEY = /^(no-verify|breaking-edits)(-\d+)?$/
+
+/**
+ * The plan's approval-relevant warnings, word-wrapped to `width` and never clipped (FIX-LIVE-3d):
+ * verification off, and breaking test edits allowed (FIX-LIVE-3b: a waived gate is shown before
+ * /approve, like verification off). These are every warning row the Plan Preview has.
+ */
+export function planWarningLines(plan: SwarmPlanPreview, width = PANE_TEXT_WIDTH): PaneLine[] {
+  const texts: Array<[string, string]> = [
+    ...(plan.verificationDisabled ? [['no-verify', NO_VERIFICATION_LINE] as [string, string]] : []),
+    ...(plan.breakingTestEdits === true ? [['breaking-edits', BREAKING_TEST_EDITS_LINE] as [string, string]] : []),
+  ]
+  return texts.flatMap(([key, text]) =>
+    wrapLine(text, Math.max(1, Math.floor(width)), Number.POSITIVE_INFINITY, true).map((row, index): PaneLine => ({ key: index === 0 ? key : `${key}-${index}`, text: row, tone: 'warning' })),
+  )
 }
 
 const TASK_MARKS: Readonly<Record<TaskProgressRecord['status'], { mark: string; word: string; tone?: PaneTone; dim?: true }>> = {
@@ -1907,14 +1921,14 @@ export function paneBodyBudget(state: SwarmUiState, rows = PANE_INNER_ROWS): num
 }
 
 /** The active tab's body, windowed to `budget` rows (not padded). */
-export function paneBodyLines(state: SwarmUiState, budget = paneBodyBudget(state)): PaneLine[] {
+export function paneBodyLines(state: SwarmUiState, budget = paneBodyBudget(state), width = PANE_TEXT_WIDTH): PaneLine[] {
   if (state.activeTab === 'TOKENS') {
     if (state.agentLedger.length === 0) return windowPaneLines(paneIdleLines({ ...state, activeTab: 'TOKENS' }).body, [], budget)
     return paneTokenLines(state, budget)
   }
   const notices = paneNoticeLines(state)
   if (isReadyView(state)) return [...notices, ...(notices.length > 0 ? [{ key: 'notice-gap', text: '' }] : []), ...paneIdleLines(state).body].slice(0, budget)
-  if (isPlanView(state)) return panePlanLines(state, budget)
+  if (isPlanView(state)) return panePlanLines(state, budget, width)
   // The breathing row under the stepper folds first when the run's lines overflow the body.
   const roomy = paneProgressLines(state).length + notices.length + 4 <= budget
   const head = [paneProgressBarLine(state), paneStepperLine(state), ...(roomy ? [{ key: 'run-gap', text: '' }] : [])]
@@ -1960,19 +1974,25 @@ export function paneButtonsText(state: SwarmUiState): string {
  * are the pinned head, row 3 the tab row (`key: 'tabs'`), then the body padded to its fixed
  * height, the footer, and the button row last (`key: 'buttons'`), in every state. An inline box
  * with fewer rows (the 96x24 UNPLACED_FALLBACK box has 6) keeps, in this order of priority, the
- * buttons, the title, the tab row, the footer and a `+N more lines` note, then as many of the
- * other rows as fit, top first.
+ * buttons, a plan's warning rows (FIX-LIVE-3d), the title, the tab row, the footer and a `+N more
+ * lines` note, then as many of the other rows as fit, top first. A box too short for every
+ * warning row and the buttons draws no button row (so no [ Approve ]): the warnings, then
+ * `Enlarge pane or /approve` on its last row.
  */
 export function paneFrameLines(state: SwarmUiState, rows = PANE_INNER_ROWS, governance: GovernanceMode = 'auto', width = PANE_TEXT_WIDTH): PaneLine[] {
-  const lines = paneFrameLinesAt64(state, rows, governance)
+  const lines = paneFrameLinesAt64(state, rows, governance, width)
   return width >= PANE_TEXT_WIDTH ? lines : lines.map(line => (line.key === 'tabs' || line.key === 'buttons' ? line : refitPaneLine(line, width)))
 }
 
-function paneFrameLinesAt64(state: SwarmUiState, rows: number, governance: GovernanceMode): PaneLine[] {
+/** The last row of a box too short for a plan's warnings and [ Approve ] (FIX-LIVE-3d): fits 24 columns. */
+export const APPROVE_HINT_LINE = 'Enlarge pane or /approve'
+
+function paneFrameLinesAt64(state: SwarmUiState, rows: number, governance: GovernanceMode, width: number): PaneLine[] {
   const head = paneHeaderLines(state, governance)
   const footer = paneFooterLines(state)
   const budget = paneBodyBudget(state)
-  const body = paneBodyLines(state, budget)
+  // Warning rows are wrapped to the real width here; every other row is refit by the caller.
+  const body = paneBodyLines(state, budget, width)
   const padded = [...body, ...Array.from({ length: Math.max(0, budget - body.length) }, (_, index) => ({ key: `pad-${index}`, text: '' }))]
   const tabs: PaneLine = { key: 'tabs', text: paneTabsText(state) }
   const buttons: PaneLine = { key: 'buttons', text: paneButtonsText(state) }
@@ -1981,9 +2001,17 @@ function paneFrameLinesAt64(state: SwarmUiState, rows: number, governance: Gover
   const content = full.filter(line => line.key !== 'buttons' && line.text.trim() !== '')
   const room = Math.max(1, Math.floor(rows)) - 1
   if (content.length <= room) return [...content, buttons]
+  // FIX-LIVE-3d: a plan's warning rows are pinned before everything but the buttons, and
+  // [ Approve ] is never drawn without all of them: a box too short draws no button row.
+  const warnings = isPlanView(state) ? content.filter(line => PLAN_WARNING_KEY.test(line.key)) : []
+  if (warnings.length > room && showsPlanButtons(state)) {
+    const total = Math.max(1, Math.floor(rows))
+    const hint: PaneLine = { key: 'approve-hint', text: APPROVE_HINT_LINE, tone: 'warning' }
+    return total >= 2 ? [...warnings.slice(0, total - 1), hint] : warnings.slice(0, total)
+  }
   // Must-keep rows first, by priority; then a note for what folds; then the rest, top first.
   const title = content[0] as PaneLine
-  const pinned = [title, tabs, ...footer.filter(line => line.text.trim() !== '')].slice(0, room)
+  const pinned = [...warnings, title, tabs, ...footer.filter(line => line.text.trim() !== '')].slice(0, room)
   const kept = new Set<PaneLine>(pinned)
   const others = content.filter(line => !kept.has(line))
   const noteRoom = room - pinned.length
@@ -2336,9 +2364,15 @@ export function wakeMarker(nonce: string): string {
   return `[cswarm wake-up ${nonce}]`
 }
 
+/**
+ * FIX-LIVE-3b: one row in the Plan Preview and one line in the staged reply. FIX-LIVE-3d: 31
+ * columns, so one row from 31 text columns up; a narrower pane (down to 24) wraps it to two.
+ * Old test assertions may be rewritten, so the base-test replay is off.
+ */
+export const BREAKING_TEST_EDITS_LINE = 'Breaking test edits: replay off'
+/** The Plan Preview's row for a plan with verification turned off (wrapped, never clipped). */
+export const NO_VERIFICATION_LINE = 'Verification is off for this plan: nothing will be verified.'
 /** The Brief's warning line before /approve when the user turned verification off (v0.1.14). */
-/** FIX-LIVE-3b: one row in the Plan Preview and one line in the staged reply; short enough for a narrow pane. */
-export const BREAKING_TEST_EDITS_LINE = 'Breaking test edits allowed: base-test replay off'
 export const VERIFICATION_DISABLED_BRIEF_LINE = 'Verification: DISABLED ("no verification"); nothing is verified.'
 /** The wake-up proof line of a run whose verification was turned off in the brief (v0.1.14), verbatim. */
 export const NOTHING_VERIFIED_PROOFS_LINE = 'Proofs: NOTHING WAS VERIFIED (disabled via "no verification" in brief)'

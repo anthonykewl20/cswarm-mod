@@ -3,6 +3,7 @@
 // base-test replay failed T1 with BASE_REGRESSION_BROKEN, telemetry called it TRANSPORT_ERROR, and
 // the stop reason named a lever Main Chat did not have. Now `allow_breaking_test_edits` is a
 // declared flat-plan field: it becomes a mission constraint the strict gate already reads.
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -12,7 +13,10 @@ import { BREAKING_TEST_EDITS_CONSTRAINT, DEFAULT_GUARD, flatMissionToPacket } fr
 import type { FlatMission } from '../shared/flat-mission'
 import { preflightPlanOf, preflightText } from '../shared/preflight'
 import type { MissionPacket, TaskPacket } from '../shared/schemas'
-import { BREAKING_TEST_EDITS_LINE, PANE_TEXT_WIDTH, PROPOSAL_REPLY_MAX_COLUMNS, formatProposalStaged, initialUiState, panePlanLines, planPreviewOf } from '../shared/ui-state'
+import { BREAKING_TEST_EDITS_LINE, NO_VERIFICATION_LINE, PANE_TEXT_WIDTH, PROPOSAL_REPLY_MAX_COLUMNS, formatProposalStaged, initialUiState, paneFrameLines, panePlanLines, paneTextWidth, planPreviewOf } from '../shared/ui-state'
+import type { PaneLine } from '../shared/ui-state'
+import { SWEEP_COLUMNS, sweepCases, sweepFrame } from './pane-warning-sweep'
+import type { SweepCase } from './pane-warning-sweep'
 import { ANTI_SLACK_CODES, constraintsWaiveGate } from '../supervisor/anti-slack'
 import { normalizeMissionInput, validateMission } from '../supervisor/mission-validate'
 import { proofLedgerPath } from '../supervisor/proof-ledger'
@@ -122,8 +126,8 @@ describe('FIX-LIVE-3b M1: the user sees breaking test edits allowed before /appr
   it('the Plan Preview carries the flag (only with it) and shows one warning row', () => {
     expect(on.breakingTestEdits).toBe(true)
     expect(off.breakingTestEdits ?? false).toBe(false)
-    expect(BREAKING_TEST_EDITS_LINE).toMatch(/^Breaking test edits allowed/)
-    expect(BREAKING_TEST_EDITS_LINE).toContain('base-test replay off')
+    // FIX-LIVE-3d m1: short enough to keep whole on one row from 31 text columns up.
+    expect(BREAKING_TEST_EDITS_LINE).toBe('Breaking test edits: replay off')
     const rows = panePlanLines({ ...initialUiState(), planPreview: on })
     const hits = rows.filter(row => row.text === BREAKING_TEST_EDITS_LINE)
     expect(hits).toHaveLength(1)
@@ -133,8 +137,8 @@ describe('FIX-LIVE-3b M1: the user sees breaking test edits allowed before /appr
 
   it('the row is never clipped: it fits the pane width and survives a tight row budget beside the no-verification row', () => {
     expect(BREAKING_TEST_EDITS_LINE.length).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
-    // The row shows within the pane's first 48 columns, so a narrow pane still keeps its words.
-    expect(BREAKING_TEST_EDITS_LINE.length).toBeLessThanOrEqual(52)
+    // One row from 31 text columns up; narrower panes wrap it (the FIX-LIVE-3d sweep below).
+    expect(BREAKING_TEST_EDITS_LINE.length).toBeLessThanOrEqual(31)
     const long = (n: number) => `${'word '.repeat(40)}${n}`.trim()
     const busy = { ...on, goal: long(0), files: ['a', 'b', 'c', 'd', 'e'], checks: [1, 2, 3, 4, 5].map(long), verify: ['a', 'b', 'c', 'd'], guards: [1, 2, 3].map(long), verificationDisabled: true }
     for (const budget of [3, 6, 9, 14]) {
@@ -314,5 +318,84 @@ describe('FIX-LIVE-3 end to end through the flat propose path', () => {
     const rows = readTelemetryOutcomes(outcomesPath(repo.root)).rows.filter(row => /^T-?0?1$/.test(row.task_id) && row.actual.status === 'FAILED')
     expect(rows.length).toBeGreaterThan(0)
     for (const row of rows) expect(row.review.failure_category).toBe('INVARIANT_BREAK')
+  })
+})
+
+// FIX-LIVE-3d (judge M1r, m1): an inline box shorter than 20 rows folded body rows top first, so
+// the warning rows (the last body rows) went first while [ Approve ] stayed drawn. Warning rows
+// are now pinned and wrapped (never clipped), and the frame draws no button row at all, so no
+// Approve, unless every warning row fits beside it.
+describe('FIX-LIVE-3d: no approve affordance without every warning visible', () => {
+  const b = { initialUiState, paneFrameLines, paneTextWidth }
+  const WARNING_KEY = /^(no-verify|breaking-edits)(-\d+)?$/
+  const expected = (c: SweepCase) => [
+    ...(c.flags === 'no-verify' || c.flags === 'both' ? [NO_VERIFICATION_LINE] : []),
+    ...(c.flags === 'breaking' || c.flags === 'both' ? [BREAKING_TEST_EDITS_LINE] : []),
+  ]
+  const warningText = (frame: PaneLine[], key: string) =>
+    frame
+      .filter(line => line.key === key || line.key.startsWith(`${key}-`))
+      .map(line => line.text)
+      .join(' ')
+
+  it('(a) whenever [ Approve ] is drawn, every warning row is fully visible and unclipped; a frame without room draws no Approve', () => {
+    let drawn = 0
+    let withheld = 0
+    const failures: string[] = []
+    for (const c of sweepCases(b, ['breaking', 'no-verify', 'both'])) {
+      const frame = paneFrameLines(c.state, c.rows, 'auto', c.width)
+      const id = `${c.plan}/${c.flags} ${c.rows}x${c.columns}`
+      if (frame.length > c.rows) failures.push(`${id}: ${frame.length} rows`)
+      const buttons = frame.find(line => line.key === 'buttons')
+      const approve = buttons !== undefined && buttons.text.includes('[ Approve ]')
+      if (buttons !== undefined && !approve) failures.push(`${id}: a button row without Approve`)
+      const warnings = frame.filter(line => WARNING_KEY.test(line.key))
+      for (const line of warnings) if (line.text.length > c.width || line.text.includes('…') || line.tone !== 'warning') failures.push(`${id}: ${JSON.stringify(line)}`)
+      if (approve) {
+        drawn++
+        const keys: Record<string, string> = { [NO_VERIFICATION_LINE]: 'no-verify', [BREAKING_TEST_EDITS_LINE]: 'breaking-edits' }
+        for (const text of expected(c)) if (warningText(frame, keys[text] as string) !== text) failures.push(`${id}: Approve without "${text}"`)
+      } else withheld++
+    }
+    expect(failures.slice(0, 10)).toEqual([])
+    // Not vacuous: Approve still shows in every roomy frame, and is withheld in the tightest.
+    expect(drawn).toBeGreaterThan(withheld)
+    expect(withheld).toBeGreaterThan(0)
+  })
+
+  it('the 96x24 fallback box (6 rows, 92 columns) keeps the warning above [ Approve ]; too tight for both says how to approve', () => {
+    const at = (flags: SweepCase['flags'], plan: SweepCase['plan'], rows: number, columns: number) =>
+      [...sweepCases(b, [flags])].find(c => c.plan === plan && c.rows === rows && c.columns === columns) as SweepCase
+    for (const plan of ['small', 'busy'] as const) {
+      const fallback = paneFrameLines(at('breaking', plan, 6, 92).state, 6, 'auto', paneTextWidth(92)).map(line => line.text)
+      expect(fallback).toContain(BREAKING_TEST_EDITS_LINE)
+      expect(fallback.at(-1)).toMatch(/^\[ Approve \]/)
+    }
+    // Both warnings wrap to 5 rows at 24 text columns: a 5-row box has no room for Approve, so it
+    // draws no button row; its last row says how to approve instead.
+    const tight = paneFrameLines(at('both', 'busy', 5, SWEEP_COLUMNS[0] as number).state, 5, 'auto', 24)
+    expect(tight.some(line => line.key === 'buttons')).toBe(false)
+    expect(tight.map(line => line.text)).toEqual(['Verification is off for', 'this plan: nothing will', 'be verified.', 'Breaking test edits:', 'Enlarge pane or /approve'])
+    // A 6-row box at 24 columns holds both warnings (5 rows) and Approve.
+    const six = paneFrameLines(at('both', 'busy', 6, SWEEP_COLUMNS[0] as number).state, 6, 'auto', 24).map(line => line.text)
+    expect(six).toEqual(['Verification is off for', 'this plan: nothing will', 'be verified.', 'Breaking test edits:', 'replay off', '[ Approve ]  [ Dismiss ]  [ Hide (Esc) ]'])
+  })
+
+  it('(b) plans with no warnings render byte-identically to 58f2307 (rows 3..24 x columns 26..96 x small/busy)', () => {
+    const baseline = JSON.parse(read('spec/fixtures/fix-live-3d-pane-baseline.json')) as Record<string, string>
+    const hashes = new Map<string, ReturnType<typeof createHash>>()
+    for (const c of sweepCases(b, ['none'])) {
+      const key = `${c.plan}/${c.rows}`
+      if (!hashes.has(key)) hashes.set(key, createHash('sha256'))
+      hashes.get(key)?.update(`${c.columns}:${sweepFrame(b, c)}\n`)
+    }
+    const now = Object.fromEntries([...hashes].map(([key, hash]) => [key, hash.digest('hex')]))
+    expect(Object.keys(baseline)).toHaveLength(44)
+    expect(now).toEqual(baseline)
+  })
+
+  it('the staged reply carries the same warning line', () => {
+    const on = planPreviewOf(built(flat({ allow_breaking_test_edits: true })))
+    expect(formatProposalStaged({ ...on, notes: [] }).split('\n')).toContain(BREAKING_TEST_EDITS_LINE)
   })
 })
