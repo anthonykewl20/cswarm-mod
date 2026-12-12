@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { canonicalJson } from '../shared/canonical'
 import { anchorHashPreimage, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, MissionPacket, OutcomeAnchor, ReviewPacket, SwarmEvent, TaskPacket, TaskProgressRecord } from '../shared/schemas'
 import type { SwarmUiState } from '../shared/ui-state'
@@ -55,6 +56,7 @@ import type { AgentOutcome, AgentTransport, AgentTransportRequest, AgentTranspor
 import { sweepRedCheckWorktrees, createRedCheckWorktree, redCheckWorktreePath } from './worktree-manager'
 import { CORRUPT_LOCK_STALE_MS, acquireBoardLock, boardLockPath, isPidAlive, readBoard } from './board-store'
 import { loadVerifiedPackets } from './packet-store'
+import { monolithAuditExpectations, runMonolithAuditScenario } from './monolith-audit-scenario'
 
 export const SOAK_USAGE = 'usage: enterprise-soak [--repeat <1..5>] [--compact]'
 const AT = '2026-12-10T00:00:00.000Z'
@@ -808,6 +810,21 @@ async function monorepoStage(): Promise<void> {
 
 export type SoakOptions = { repeat: number; compact: boolean }
 
+/**
+ * (e) v0.1.17 real monolith audit, the same $0 scenario the E2E runs: ~80k-token PHP service +
+ * ~70k-token Feature *Test.php admitted by disjoint edit_slices, SLICE_WINDOW_TOO_WIDE on 1-1310,
+ * MONOLITH_SLICE_GUARD, LINT_EDIT_OUTSIDE_SLICE, a 0-commit PLAN_NOT_WRITTEN re-run with no
+ * STAGING_BRANCH_EXISTS, .swarm/history archival and per-run orch_tokens.
+ */
+async function monolithAuditSoakStage(): Promise<void> {
+  await stage('(e) v0.1.17 audit: 80k PHP + 70k Feature test via edit_slices, SLICE_WINDOW_TOO_WIDE, 0-commit re-run', async note => {
+    const facts = await runMonolithAuditScenario(tempDir('monolith-audit'))
+    for (const [label, actual, expected] of monolithAuditExpectations(facts)) expect(canonicalJson(actual) === canonicalJson(expected), `${label}: expected ${canonicalJson(expected)}, got ${canonicalJson(actual)}`)
+    note(`${facts.index.listed}/${facts.index.total} symbols in the file index; ADMIT ${facts.admit.measured_initial}/${facts.admit.max_initial_allowed} in ${facts.admit.windows} windows (widest ${facts.admit.widest_lines} lines); 1-1310 ${facts.too_wide.code}`)
+    note(`guard ${facts.guard.whole_read}, lint ${facts.lint.outside.join(',')}; re-run ${facts.rerun.run1.failure_code} -> ${facts.rerun.run2.status}, ${facts.rerun.staging_branch_exists} STAGING_BRANCH_EXISTS, orch_tokens ${facts.rerun.orch_tokens.join('/')}`)
+  })
+}
+
 export function parseSoakArgs(argv: readonly string[]): SoakOptions {
   let repeat: number | undefined
   let compact = false
@@ -860,6 +877,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         await monolithStage()
         await faultStage()
         await monorepoStage()
+        await monolithAuditSoakStage()
       } catch (error) {
         failure = `${error instanceof SoakAssertionError ? 'ASSERTION FAILED' : 'ERROR'}: ${messageOf(error)}`
         out(`\n${failure}\n`)

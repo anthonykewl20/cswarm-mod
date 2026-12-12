@@ -72,6 +72,7 @@ import { SpawnGate } from './spawn-gate'
 import { CswarmError, PLUGIN_ROOT, RM_TREE_OPTIONS, isEntryPoint, loadPolicy, messageOf, removeTree, sha256Hex } from './support'
 import { SwarmEngine } from './swarm-engine'
 import { SdkAgentTransport, buildLedgerEntry } from './transport'
+import { monolithAuditExpectations, runMonolithAuditScenario } from './monolith-audit-scenario'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult } from './transport'
 import { initStagingWorktree, stagingWorktreePath } from './worktree-manager'
 import { compactVerifyOutput, swarmRelativeLogPath } from './deterministic-runner'
@@ -160,6 +161,7 @@ async function stage(title: string, body: (note: (line: string) => void) => Prom
 export function scenarioDigestInput(logs: readonly Pick<StageLog, 'title' | 'lines' | 'checks'>[]): string {
   const normalize = (text: string): string =>
     text
+      .replace(/\br\d{8}T\d{6}Z-[0-9a-f]{6}\b/g, '<RUN_ID>')
       .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<TS>')
       .replace(/\b\d{8}T\d{6,9}Z?\b/g, '<TS>')
       .replace(/\b[0-9a-f]{7,64}\b/g, '<HEX>')
@@ -1247,7 +1249,11 @@ export async function dryRun(root: string): Promise<void> {
     const reset = runNode(SUPERVISOR_CLI, ['reset', '--repo', root, '--json'], root)
     expect(reset.code === 0 && reset.json.ok === true && reset.json.archived === true, `reset exited ${reset.code}: ${reset.stdout}`)
     const archived = String(reset.json.archive_dir ?? '')
-    expect(archived.startsWith(`.swarm/archive/${MISSION_ID}-`), `mission 1 archived by reset (got ${archived || 'nothing'})`)
+    // v0.1.17 audit: the whole run (board, proof ledger, logs/, results/) moves to .swarm/history/<ts>-<mission>-<run_id>.
+    expect(new RegExp(`^\\.swarm/history/\\d{8}T\\d{6}Z-${MISSION_ID}-r\\d{8}T\\d{6}Z-[0-9a-f]{6}$`).test(archived), `mission 1 archived by reset (got ${archived || 'nothing'})`)
+    expect(existsSync(join(root, archived, 'logs')) && !existsSync(join(root, '.swarm', 'logs')), 'mission 1 logs/ moved into its history dir (never overwritten by mission 2)')
+    // Mission 1 was merged into trunk: swarm/<id> has 0 commits over its base branch, so reset deletes it.
+    expect(reset.json.staging_branch_deleted === true && reset.json.staging_branch_ahead === 0 && git(root, 'branch', '--list', `swarm/${MISSION_ID}`) === '', `swarm/${MISSION_ID} (merged, 0 ahead) deleted by reset (ahead ${String(reset.json.staging_branch_ahead)})`)
     const archivedBoard = JSON.parse(readFileSync(join(root, archived, 'board.json'), 'utf8')) as BoardState
     expectEqual([archivedBoard.mission.mission_id, archivedBoard.status], [MISSION_ID, 'DONE'], 'the archived board')
     expect(!existsSync(boardPath(root)) && !existsSync(stagingWorktreePath(root)), 'the live board and _staging are gone')
@@ -1259,7 +1265,7 @@ export async function dryRun(root: string): Promise<void> {
     const validated = runNode(SUPERVISOR_CLI, ['validate-mission', '--repo', root, '--mission', '.swarm/inbox/mission-2.json'], root)
     expect(validated.code === 0 && validated.json.ok === true, `validate-mission for mission 2 exited ${validated.code}: ${validated.stdout}`)
     expect(!validated.stdout.includes('BOARD_EXISTS'), 'no BOARD_EXISTS')
-    note(`/swarm-reset archived ${MISSION_ID} as .swarm/archive/${MISSION_ID}-<ts>; validate-mission (mission ${SECOND_MISSION_ID}) ok; telemetry intact`)
+    note(`/swarm-reset archived ${MISSION_ID} (board, proof ledger, logs/) as .swarm/history/<ts>-${MISSION_ID}-<run_id>; swarm/${MISSION_ID} deleted (merged, 0 commits ahead); validate-mission (mission ${SECOND_MISSION_ID}) ok; telemetry intact`)
   })
 
   await stage(`Mission 2 (${SECOND_MISSION_ID}) on the same repo after /swarm-reset: measure, plan-waves, SwarmEngine, telemetry appended`, async note => {
@@ -1301,7 +1307,7 @@ export async function dryRun(root: string): Promise<void> {
     const t05 = rows.get(`${SECOND_MISSION_ID}:w1:T-05:a0`) as TelemetryOutcome
     expectEqual([t05.review.opus_verdict, t05.estimate_mode, t05.file_extensions], ['PASS', 'pessimistic_fallback', ['.ts']], 'mission 2 row')
     const reset = runNode(SUPERVISOR_CLI, ['reset', '--repo', root, '--json'], root)
-    expect(reset.code === 0 && String(reset.json.archive_dir ?? '').startsWith(`.swarm/archive/${SECOND_MISSION_ID}-`), `second reset exited ${reset.code}: ${reset.stdout}`)
+    expect(reset.code === 0 && String(reset.json.archive_dir ?? '').startsWith('.swarm/history/') && String(reset.json.archive_dir ?? '').includes(`-${SECOND_MISSION_ID}-r`), `second reset exited ${reset.code}: ${reset.stdout}`)
     expect(!existsSync(boardPath(root)), 'no live board after the second reset')
     note(`mission 2: T-05 ADMIT ${String(measured.measured_initial)}/${String(measured.max_initial_allowed)}, 1 wave, reviewer PASS, DONE on swarm/${SECOND_MISSION_ID}; telemetry ${rowsBefore.size} -> ${rows.size} rows; reset archived it`)
   })
@@ -1309,6 +1315,23 @@ export async function dryRun(root: string): Promise<void> {
   await directPlannerStage(root)
   await harvestStage(root)
   await geometryStage(finalUi, events)
+  await monolithAuditStage()
+}
+
+/**
+ * v0.1.17 real monolith audit: an ~80k-token PHP service + ~70k-token Feature *Test.php admitted by
+ * disjoint edit_slices, SLICE_WINDOW_TOO_WIDE on 1-1310, MONOLITH_SLICE_GUARD, LINT_EDIT_OUTSIDE_SLICE,
+ * and a re-run after a 0-commit PLAN_NOT_WRITTEN (no STAGING_BRANCH_EXISTS, history, per-run tokens).
+ */
+export async function monolithAuditStage(): Promise<void> {
+  await stage('v0.1.17 audit: monolith edit_slices, SLICE_WINDOW_TOO_WIDE, guard + lint, 0-commit re-run, history, per-run tokens', async note => {
+    const facts = await runMonolithAuditScenario(makeTempDir('cswarm-e2e-monolith-'))
+    for (const [label, actual, expected] of monolithAuditExpectations(facts)) expectEqual(actual, expected, label)
+    note(`service ${facts.service.lines} lines ~${facts.service.tokens} tok (${facts.service.symbols} symbols); feature test ${facts.feature.lines} lines ~${facts.feature.tokens} tok (${facts.feature.fixtures} [FIXTURE/SETUP], ${facts.feature.tests} tests)`)
+    note(`file index: ${facts.index.listed}/${facts.index.total} symbols listed, ${facts.index.bytes} bytes; disjoint slices ADMIT ${facts.admit.measured_initial}/${facts.admit.max_initial_allowed} in ${facts.admit.windows} windows (widest ${facts.admit.widest_lines} lines)`)
+    note(`1-1310: ${facts.too_wide.code}; whole read: ${facts.guard.whole_read}; out-of-slice hunk: ${facts.lint.outside.join(',')}`)
+    note(`re-run: run 1 ${facts.rerun.run1.status} ${String(facts.rerun.run1.failure_code)} (0 commits), run 2 ${facts.rerun.run2.status}; ${facts.rerun.staging_branch_exists} STAGING_BRANCH_EXISTS; ${facts.rerun.history_dirs} history dir with logs/; orch_tokens per run ${facts.rerun.orch_tokens.join(', ')} (never cumulative)`)
+  })
 }
 
 
