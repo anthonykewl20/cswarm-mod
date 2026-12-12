@@ -214,6 +214,12 @@ function readJsonObject(path: string): Record<string, unknown> | undefined {
 
 const MERGE_CODES = new Set(['MERGE_CONFLICT', 'MERGE_FAILED', 'UNAUTHORIZED_FILE_MODIFICATION', 'DIRTY_WORKER_WORKTREE', 'STAGING_WORKTREE_DIRTY', 'WORKER_WORKTREE_MISSING', 'WORKER_BRANCH_MISMATCH'])
 
+const INVARIANT_GATE_CODES = /^(?:BASE_REGRESSION_BROKEN|PROPERTY_VIOLATED)$/
+/** The swarm engine's VERIFY_GATE_CODES (proof gates and verify-ledger stops) plus the post-merge verify. */
+const VERIFY_GATE_CODES = /^(?:INTEGRATION_MERGE_VERIFY_FAILED|BUGFIX_[A-Z_]+|WEAK_TESTS_SURVIVED_ALL_MUTANTS|PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|VERIFY_LEDGER_[A-Z_]+)$/
+/** The remaining code gates of shared/ui-state.ts CODE_GATE_FAILURE, and the one-way-door proofs. */
+const PROOF_GATE_CODES = /^(?:SURVIVING_MUTANT|WEAK_TESTS_[A-Z_]+|TEST_TAMPER_[A-Z_]+|DEVOPS-\d+|WORKFLOW_AUDIT_FAILED|UNCOVERED_CODE_NO_RULE|PROOF_LEDGER_UNVERIFIED|MODEL_SIX_QUESTIONS_INCOMPLETE|ONE_WAY_DOOR_[A-Z_]+)$/
+
 /** The telemetry category of a stop code (`VERIFY_FAILED` -> VERIFY_FAIL, ...). */
 export function failureCategoryOfCode(code: string): TelemetryFailureCategory {
   if (code === 'ABORTED') return 'ABORTED'
@@ -223,6 +229,11 @@ export function failureCategoryOfCode(code: string): TelemetryFailureCategory {
   if (MERGE_CODES.has(code)) return 'MERGE_CONFLICT'
   if (code === 'MERGE_CMD_FAILED') return 'PROOF_FAIL'
   if (code === 'REVIEW_FAILED' || code === 'FIX_OUT_OF_SCOPE' || code === 'FIX_OVERSIZED') return 'OUTCOME_MISS'
+  // FIX-LIVE-3: code-gate stops are gate failures, never transport. A pre-existing test (or a
+  // property model) that the new code breaks is an invariant; the proof and ledger gates verify.
+  if (INVARIANT_GATE_CODES.test(code)) return 'INVARIANT_BREAK'
+  if (VERIFY_GATE_CODES.test(code)) return 'VERIFY_FAIL'
+  if (PROOF_GATE_CODES.test(code)) return 'PROOF_FAIL'
   return 'TRANSPORT_ERROR'
 }
 

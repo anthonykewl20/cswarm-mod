@@ -164,7 +164,7 @@ import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
 import type { AuditReport } from './workflow-audit'
-import { TelemetryRecorder, appendMissionOutcome, classifyNeedContext, estimateModeOf, failureCategoryOfReview, fileExtensionsOf, outcomesPath, readTelemetryOutcomes, summarizeMissionFpy, taskQualityOf } from './telemetry'
+import { TelemetryRecorder, appendMissionOutcome, classifyNeedContext, estimateModeOf, failureCategoryOfCode, failureCategoryOfReview, fileExtensionsOf, outcomesPath, readTelemetryOutcomes, summarizeMissionFpy, taskQualityOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
 import { buildLedgerEntry, cleanTitle } from './transport'
 import {
@@ -2638,7 +2638,7 @@ export class SwarmEngine {
     const broken = replay.failing.length > 0 ? `failing: ${replay.failing.join('; ')}` : replay.verdict === 'INCONCLUSIVE' ? 'the replay could not complete' : `exit ${replay.exitCode}`
     return {
       kind: 'STOP',
-      stop: new Stop('FAILED', `BASE_REGRESSION_BROKEN: ${taskId}: the base version of ${legacyTests.join(', ')} fails against the new ${sources.join(', ')} (${oneLine(broken, 240)}, log ${logRel}); keep the old assertions or state the breaking change in the mission (allow_breaking_test_edits)`, taskId, logRel),
+      stop: new Stop('FAILED', `BASE_REGRESSION_BROKEN: ${taskId}: the base version of ${legacyTests.join(', ')} fails against the new ${sources.join(', ')} (${oneLine(broken, 240)}, log ${logRel}); keep the old assertions, or re-propose with allow_breaking_test_edits: true when the user asked for this change`, taskId, logRel),
     }
   }
 
@@ -2984,7 +2984,7 @@ export class SwarmEngine {
     const maxTurns = Math.max(1, lease.maxTurns)
     const stopCode = verdict.kind === 'STOP' ? failureCodeOf(verdict.stop.reason) : undefined
     const category =
-      status === 'NEED_CONTEXT' ? 'NEED_CONTEXT' : status === 'HARD_CAPPED' ? 'CONTEXT_CAP' : status === 'ABORTED' ? 'ABORTED' : stopCode !== undefined && VERIFY_GATE_CODES.has(stopCode) ? 'VERIFY_FAIL' : status === 'FAILED' ? 'TRANSPORT_ERROR' : 'NONE'
+      status === 'NEED_CONTEXT' ? 'NEED_CONTEXT' : status === 'HARD_CAPPED' ? 'CONTEXT_CAP' : status === 'ABORTED' ? 'ABORTED' : stopCode !== undefined && VERIFY_GATE_CODES.has(stopCode) ? 'VERIFY_FAIL' : status === 'FAILED' ? (stopCode === undefined ? 'TRANSPORT_ERROR' : failureCategoryOfCode(stopCode)) : 'NONE'
     const missing = verdict.kind === 'NEED_CONTEXT' ? verdict.missing : []
     const row: TelemetryOutcome = {
       record_id: telemetryRecordId(this.missionId, wave, lease.taskId, attempt),

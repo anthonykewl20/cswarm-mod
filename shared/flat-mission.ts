@@ -15,6 +15,11 @@ export const FLAT_GUARDS = { min: 0, max: 3 } as const
 
 /** The guard every flat plan gets when it names none: the swarm stays in its files and breaks nothing. */
 export const DEFAULT_GUARD = 'Behavior outside the listed files is unchanged; existing tests keep passing'
+/**
+ * The default guard when the user asked to change behaviour existing tests assert
+ * (`allow_breaking_test_edits`): it must not contradict the assertions the change replaces.
+ */
+export const DEFAULT_GUARD_BREAKING = `${DEFAULT_GUARD} except assertions the requested change replaces`
 /** The one non-goal a flat plan carries: the scope is the file list. */
 export const DEFAULT_NON_GOAL = 'Changes outside the listed files'
 
@@ -33,6 +38,12 @@ export type FlatMission = {
   env_verified?: string
   /** v0.1.16 preflight: lift the 12-file cap, only when the user asked for one large batch. */
   allow_large_scope?: boolean
+  /**
+   * v0.1.16 (FIX-LIVE-3): the user asked to change behaviour existing tests assert, so old
+   * assertions are rewritten. Becomes the constraint `allow_breaking_test_edits: <goal>`, which the
+   * base-test replay gate reads; without it the old tests replay and fail BASE_REGRESSION_BROKEN.
+   */
+  allow_breaking_test_edits?: boolean
 }
 
 const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
@@ -84,19 +95,21 @@ export function flatMissionToPacket(input: unknown): { ok: true; mission: Missio
   const guards = stringList(input, 'guards', FLAT_GUARDS, FLAT_CHECK_MAX, errors)
   if (errors.length > 0) return { ok: false, errors }
   const summary = goal.length >= 15 ? goal : `${goal} (all checks pass)`
+  const breaking = input.allow_breaking_test_edits === true
   const mission: MissionPacket = {
     mission_id: id,
     goal,
     scope: files,
     non_goals: [DEFAULT_NON_GOAL],
     // The supervisor accepts verification off only when the brief says "no verification".
-    constraints: input.no_verification === true ? ['no verification'] : [],
+    // A declared breaking change is a constraint, so the gates, reviewers and workers all see it.
+    constraints: [...(input.no_verification === true ? ['no verification'] : []), ...(breaking ? [`allow_breaking_test_edits: ${goal}`] : [])],
     acceptance: checks,
     open_questions: [],
     outcome_anchor: {
       final_outcome_summary: summary,
       must_be_true: checks.map((assertion, index) => ({ id: `OC-${index + 1}`, assertion })),
-      must_not_break: (guards.length > 0 ? guards : [DEFAULT_GUARD]).map((invariant, index) => ({ id: `INV-${index + 1}`, invariant })),
+      must_not_break: (guards.length > 0 ? guards : [breaking ? DEFAULT_GUARD_BREAKING : DEFAULT_GUARD]).map((invariant, index) => ({ id: `INV-${index + 1}`, invariant })),
       proof_contract: verify.map((cmd, index) => ({ id: `PR-${index + 1}`, type: proofType(cmd), cmd, expected: `${cmd} exits 0` })),
     } as MissionPacket['outcome_anchor'],
     ...(input.fast_track === true ? { fast_track_slash_swarm: true } : {}),

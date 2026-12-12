@@ -1,0 +1,183 @@
+// FIX-LIVE-3 (v0.1.16): a live run asked for an intentional contract change (checkQuota returns
+// { allowed, remaining }, its test updated). propose_mission had no way to declare it, so the
+// base-test replay failed T1 with BASE_REGRESSION_BROKEN, telemetry called it TRANSPORT_ERROR, and
+// the stop reason named a lever Main Chat did not have. Now `allow_breaking_test_edits` is a
+// declared flat-plan field: it becomes a mission constraint the strict gate already reads.
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { DEFAULT_GUARD, flatMissionToPacket } from '../shared/flat-mission'
+import type { FlatMission } from '../shared/flat-mission'
+import { preflightPlanOf, preflightText } from '../shared/preflight'
+import type { MissionPacket, TaskPacket } from '../shared/schemas'
+import { normalizeMissionInput, validateMission } from '../supervisor/mission-validate'
+import { proofLedgerPath } from '../supervisor/proof-ledger'
+import type { ProofLedger } from '../supervisor/proof-ledger'
+import { failureCategoryOfCode, outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
+import type { AgentTransportRequest } from '../supervisor/transport'
+import { breakingTestEditsAllowed } from '../supervisor/verification-hardening'
+import { MISSION_ID, SLOW, ScriptedTransport, cand, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import type { Partial_ } from './engine-fixtures'
+import { PLUGIN_ROOT, cleanupTemp, forbidNetwork } from './helpers'
+
+beforeAll(() => forbidNetwork())
+afterAll(() => cleanupTemp())
+
+const read = (path: string) => readFileSync(join(PLUGIN_ROOT, path), 'utf8')
+
+const GOAL = 'createBucket defaults to a capacity of 5 instead of 10, and its test asserts the new default'
+const flat = (extra: Partial<FlatMission> = {}): FlatMission => ({
+  id: MISSION_ID,
+  goal: GOAL,
+  files: ['src/rate-limiter.js', 'test/rate-limiter.test.js'],
+  checks: ['createBucket() has a capacity of 5'],
+  verify: ['node --test test/*.test.js'],
+  ...extra,
+})
+const built = (input: FlatMission): MissionPacket => {
+  const out = flatMissionToPacket(input)
+  if (!out.ok) throw new Error(out.errors.join('; '))
+  return out.mission
+}
+/** What the engine's gates read (swarm-engine anchorTexts): summary, OCs, INVs, constraints. */
+const anchorTexts = (mission: MissionPacket): string[] => [
+  mission.outcome_anchor.final_outcome_summary,
+  ...mission.outcome_anchor.must_be_true.map(item => item.assertion),
+  ...mission.outcome_anchor.must_not_break.map(item => item.invariant),
+  ...mission.constraints,
+]
+
+describe('FIX-LIVE-3 A: allow_breaking_test_edits is a declared flat-plan field', () => {
+  it('with the flag: the constraint names the goal and the default guard no longer contradicts it', () => {
+    const mission = built(flat({ allow_breaking_test_edits: true }))
+    expect(mission.constraints).toEqual([`allow_breaking_test_edits: ${GOAL}`])
+    expect(mission.outcome_anchor.must_not_break).toEqual([{ id: 'INV-1', invariant: 'Behavior outside the listed files is unchanged; existing tests keep passing except assertions the requested change replaces' }])
+    // Combines with no_verification.
+    expect(built(flat({ allow_breaking_test_edits: true, no_verification: true })).constraints).toEqual(['no verification', `allow_breaking_test_edits: ${GOAL}`])
+  })
+
+  it('without the flag (or false) nothing changes; user guards are never rewritten', () => {
+    for (const input of [flat(), flat({ allow_breaking_test_edits: false })]) {
+      const mission = built(input)
+      expect(mission.constraints).toEqual([])
+      expect(mission.outcome_anchor.must_not_break).toEqual([{ id: 'INV-1', invariant: DEFAULT_GUARD }])
+    }
+    expect(DEFAULT_GUARD).toBe('Behavior outside the listed files is unchanged; existing tests keep passing')
+    const guarded = built(flat({ allow_breaking_test_edits: true, guards: ['Existing tests keep passing'] }))
+    expect(guarded.outcome_anchor.must_not_break).toEqual([{ id: 'INV-1', invariant: 'Existing tests keep passing' }])
+  })
+
+  it('breakingTestEditsAllowed fires on the built mission only with the flag', () => {
+    expect(breakingTestEditsAllowed(anchorTexts(built(flat({ allow_breaking_test_edits: true }))))).toBe(true)
+    expect(breakingTestEditsAllowed(anchorTexts(built(flat())))).toBe(false)
+  })
+
+  it('the propose_mission schema declares it (short), the receipt keeps it per turn small, and validation accepts it', () => {
+    const register = read('hooks/register.ts')
+    const line = register.split('\n').find(text => /^\s*allow_breaking_test_edits: \{ type: 'boolean'/.test(text))
+    expect(line, 'PROPOSE_TOOL.inputSchema.properties.allow_breaking_test_edits').toBeDefined()
+    expect(line).toContain('BASE_REGRESSION_BROKEN')
+    expect((line ?? '').length).toBeLessThan(400)
+    const repo = repoWith({ 'src/rate-limiter.js': 'export {}\n', 'test/rate-limiter.test.js': '\n' })
+    const input = flat({ allow_breaking_test_edits: true })
+    expect(preflightText(preflightPlanOf(input))).toEqual([])
+    const checked = validateMission(repo.root, normalizeMissionInput(repo.root, input))
+    expect(checked.errors ?? []).toEqual([])
+    expect(checked.ok).toBe(true)
+  })
+
+  it('Main Chat is taught when to set it (intent-triage), and every SKILL.md stays under 60 lines', () => {
+    const skill = read('skills/intent-triage/SKILL.md')
+    expect(skill).toContain('allow_breaking_test_edits: true')
+    for (const name of ['board-orchestration', 'engineering-craft', 'github-devops', 'intent-triage', 'task-budgeting']) {
+      expect(read(`skills/${name}/SKILL.md`).split('\n').length, name).toBeLessThan(60)
+    }
+  })
+})
+
+describe('FIX-LIVE-3 telemetry: base-replay and sibling code-gate stops are not transport errors', () => {
+  it('BASE_REGRESSION_BROKEN is an INVARIANT_BREAK (an existing test pinned the old behaviour)', () => {
+    expect(failureCategoryOfCode('BASE_REGRESSION_BROKEN')).toBe('INVARIANT_BREAK')
+  })
+
+  it.each(['SURVIVING_MUTANT', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'TEST_TAMPER_FOCUS_OR_SKIP', 'DEVOPS-3', 'WORKFLOW_AUDIT_FAILED', 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', 'BUGFIX_TEST_PASSED_ON_BASE', 'UNCOVERED_CODE_NO_RULE', 'INTEGRATION_MERGE_VERIFY_FAILED', 'PROOF_LEDGER_UNVERIFIED', 'PROPERTY_VIOLATED', 'VERIFY_LEDGER_STALE', 'MODEL_SIX_QUESTIONS_INCOMPLETE', 'ONE_WAY_DOOR_UNPROVEN'])('%s is a gate category, not TRANSPORT_ERROR', code => {
+    expect(['PROOF_FAIL', 'VERIFY_FAIL', 'INVARIANT_BREAK']).toContain(failureCategoryOfCode(code))
+  })
+
+  it('an unknown code is still TRANSPORT_ERROR', () => {
+    expect(failureCategoryOfCode('SPAWN_FAILED')).toBe('TRANSPORT_ERROR')
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// End to end, modelled on phase16-verification-hardening "Cheat D" / "Cheat D control".
+
+const VERIFY = 'node --test test/*.test.js'
+const PKG = { 'package.json': '{ "name": "limiter", "private": true, "type": "module" }\n' }
+const LIMITER_BASE = ['export function createBucket(capacity = 10) {', '  return { capacity, tokens: capacity }', '}', ''].join('\n')
+const LIMITER_TEST_BASE = [
+  "import { test } from 'node:test'",
+  "import assert from 'node:assert/strict'",
+  "import { createBucket } from '../src/rate-limiter.js'",
+  '',
+  "test('createBucket defaults to a capacity of 10', () => {",
+  '  assert.equal(createBucket().capacity, 10)',
+  '})',
+  '',
+].join('\n')
+const SHRUNK = LIMITER_BASE.replace('capacity = 10', 'capacity = 5')
+const EDITED_TEST = LIMITER_TEST_BASE.replace('a capacity of 10', 'a capacity of 5').replace('.capacity, 10)', '.capacity, 5)')
+
+const ledgerOf = (root: string): ProofLedger => JSON.parse(readFileSync(proofLedgerPath(root), 'utf8')) as ProofLedger
+const decisionsOf = (run: { board: { decisions: { decision: string }[] } }): string[] => run.board.decisions.map(item => item.decision)
+const writes =
+  (files: Record<string, string>) =>
+  (req: AgentTransportRequest): Partial_ => {
+    for (const [path, content] of Object.entries(files)) writeText(join(req.cwd, path), content)
+    const task = req.task as TaskPacket
+    return { packet: { status: 'DONE', files_changed: Object.keys(files), verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+  }
+const onePlan = (targets: string[]) => (req: AgentTransportRequest) =>
+  planVia(req, [{ ...cand('T1', { edit_targets: targets, verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'createBucket() exported from src/' } as never])
+const limiterRepo = () => repoWith({ ...PKG, 'src/rate-limiter.js': LIMITER_BASE, 'test/rate-limiter.test.js': LIMITER_TEST_BASE })
+
+/** The flat propose path: the same normalize + strict validation the CLI runs; the Cheat D control's mutation waiver added. */
+function proposed(root: string, input: FlatMission): MissionPacket {
+  const normalized = normalizeMissionInput(root, input) as MissionPacket
+  const checked = validateMission(root, normalized)
+  if (!checked.ok) throw new Error((checked.errors ?? []).join('; '))
+  return { ...normalized, constraints: [...normalized.constraints, 'mutation testing is waived for this mission'] }
+}
+
+describe('FIX-LIVE-3 end to end through the flat propose path', () => {
+  it('allow_breaking_test_edits: true merges the intended contract change and records BASE_REGRESSION_BROKEN SKIPPED', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const run = await runMission(
+      repo,
+      proposed(repo.root, flat({ allow_breaking_test_edits: true })),
+      new ScriptedTransport({ orchestrator: onePlan(['src/rate-limiter.js', 'test/rate-limiter.test.js']), worker: writes({ 'src/rate-limiter.js': SHRUNK, 'test/rate-limiter.test.js': EDITED_TEST }) }),
+    )
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect(repo.git('show', `swarm/${MISSION_ID}:src/rate-limiter.js`)).toBe(SHRUNK.trimEnd())
+    // The engine numbers the task T1 or T-01 (task-id normalization); either names the same task.
+    expect(decisionsOf(run).some(text => /^BASE_REGRESSION_REPLAY T-?0?1: skipped, the mission allows breaking test edits \(test\/rate-limiter\.test\.js\)$/.test(text))).toBe(true)
+    expect(ledgerOf(repo.root).integration_checks).toContainEqual({ wave: 1, cycle: 1, gate: 'BASE_REGRESSION_BROKEN', status: 'SKIPPED', detail: 'the mission allows breaking test edits' })
+  })
+
+  it('without the flag: BASE_REGRESSION_BROKEN names the real lever and telemetry files it as INVARIANT_BREAK', { timeout: SLOW }, async () => {
+    const repo = limiterRepo()
+    const run = await runMission(
+      repo,
+      proposed(repo.root, flat()),
+      new ScriptedTransport({ orchestrator: onePlan(['src/rate-limiter.js', 'test/rate-limiter.test.js']), worker: writes({ 'src/rate-limiter.js': SHRUNK, 'test/rate-limiter.test.js': EDITED_TEST }) }),
+    )
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason).toMatch(/^BASE_REGRESSION_BROKEN: T-?0?1: /)
+    expect(run.result.reason).toContain('keep the old assertions, or re-propose with allow_breaking_test_edits: true')
+    const rows = readTelemetryOutcomes(outcomesPath(repo.root)).rows.filter(row => /^T-?0?1$/.test(row.task_id) && row.actual.status === 'FAILED')
+    expect(rows.length).toBeGreaterThan(0)
+    for (const row of rows) expect(row.review.failure_category).toBe('INVARIANT_BREAK')
+  })
+})
