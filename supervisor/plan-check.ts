@@ -3,7 +3,7 @@
 // unchanged. planCheckTask is the per-task subset SpawnGate runs (everything but DROPPED_LITERAL,
 // which needs the whole plan).
 import { normalizeRepoPath } from '../shared/canonical'
-import { boundarySideOf } from '../shared/schemas'
+import { SPEC_CARD_SEAM_SHAPE, boundarySideOf } from '../shared/schemas'
 import type { TaskPacket } from '../shared/schemas'
 import { literalCandidatesOf, nearMissOf } from './agent-lint'
 import { isTestFilePath, isTestRunnerCommand } from './anti-slack'
@@ -149,7 +149,7 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
   const touched = [...new Set([...list(task.edit_targets), ...list(task.read_only_refs)].map(filePathOf))].filter(isSource)
   for (const item of dependsOnClosure(task, tasks)) {
     const shared = list(item.edit_targets).map(filePathOf).filter(path => isSource(path) && touched.includes(path))
-    if (shared.length > 0) return `${id}: builds on ${item.task_id}'s ${shared.slice(0, 3).join(', ')} but its spec_card has no seam_contract naming an upstream file (upstream_files + invariant)`
+    if (shared.length > 0) return `${id}: builds on ${item.task_id}'s ${shared.slice(0, 3).join(', ')} but its spec_card has no seam_contract naming an upstream file: add seam_contract ${SPEC_CARD_SEAM_SHAPE}`
   }
   if (ctx.importsOf === undefined) return undefined
   const editsOf = new Map<string, string>()
@@ -158,7 +158,7 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
   for (const file of list(task.edit_targets).map(filePathOf).filter(isSource)) {
     for (const imported of ctx.importsOf(file)) {
       const owner = editsOf.get(imported)
-      if (owner !== undefined) return `${id}: ${file} imports ${imported}, which ${owner} edits in an earlier wave, but its spec_card has no seam_contract naming an upstream file (upstream_files + invariant)`
+      if (owner !== undefined) return `${id}: ${file} imports ${imported}, which ${owner} edits in an earlier wave, but its spec_card has no seam_contract naming an upstream file: add seam_contract ${SPEC_CARD_SEAM_SHAPE}`
     }
   }
   return undefined

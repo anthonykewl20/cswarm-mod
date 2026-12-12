@@ -205,6 +205,7 @@ Fixes from the TUI and doctor audit (`.eval-staging/TUI_DOCTOR_AUDIT.md`) and it
 
 ### Fixed
 
+- **The orchestrator is told the seam_contract shape (FIX-LIVE-2, live seam-live Run 2):** plan-check demands a `seam_contract` on a task that builds on an earlier task's source files, but rule 2c never gave its shape. Opus guessed `{from_task, symbol, ...}`, measure_task refused it field by field, and the run blocked `PLAN_NOT_WRITTEN` after 6 turns with 0 tasks. Rule 2c, the board-orchestration skill and the `PLAN_CHECK_MISSING_SEAM` message now all give `{"upstream_files":["<repo path>"],"invariant":"<one line>"}`. A wrong shape is refused with one hint line `$.spec_card.seam_contract: expected <shape>`, placed first among the card errors so it survives the clip on the tool result. The per-field errors stay, and unknown keys are still refused.
 - **Tolerant review parsing (FEAT-24):**
   - Review rows are routed by id prefix (`OC-`/`INV-`/`PR-`) whichever table they sit in.
   - Unknown ids are dropped and can never fill a missing one.

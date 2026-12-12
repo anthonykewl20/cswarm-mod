@@ -658,6 +658,11 @@ export type SpecCardBoundaryKind = 'on_point' | 'off_point'
 /** v0.1.16 audit: `kind` (any case) marks the row's side of a threshold (else an on_point/off_point token anywhere in the row). */
 export type SpecCardBoundary = { case: string; input: string; expected: string; kind?: SpecCardBoundaryKind }
 export type SpecCardSeam = { upstream_files: string[]; invariant: string }
+/**
+ * FIX-LIVE-2: the seam_contract shape, word for word in the orchestrator prompt (rule 2c), the
+ * PLAN_CHECK_MISSING_SEAM message and the one hint line a wrong seam_contract is refused with.
+ */
+export const SPEC_CARD_SEAM_SHAPE = '{"upstream_files":["<repo path>"],"invariant":"<one line>"}'
 export type SpecCard = {
   /** Why the task exists, <= 140 chars. */
   why: string
@@ -717,6 +722,7 @@ function readSpecList(value: unknown, path: string, errors: Errors): string[] | 
 }
 
 function checkSpecCard(value: unknown, path: string, errors: Errors): void {
+  const start = errors.length
   const card = readObject(value, path, errors, SPEC_CARD_FIELDS, ['data_shape', 'seam_contract', 'allow_large_file'])
   if (card === undefined) return
   if (card.allow_large_file !== undefined) readBoolean(card.allow_large_file, child(path, 'allow_large_file'), errors)
@@ -742,12 +748,16 @@ function checkSpecCard(value: unknown, path: string, errors: Errors): void {
   })
   if (card.seam_contract !== undefined) {
     const at = child(path, 'seam_contract')
+    const before = errors.length
     const seam = readObject(card.seam_contract, at, errors, ['upstream_files', 'invariant'])
     if (seam !== undefined) {
       const files = readRepoPaths(seam.upstream_files, `${at}.upstream_files`, errors, { allowLineRange: false, allowGlobs: false }, { nonEmpty: true })
       if (files !== undefined && files.length > 8) errors.push(`${at}.upstream_files: at most 8 files, got ${files.length}`)
       readSpecLine(seam.invariant, `${at}.invariant`, errors, SPEC_CARD_DATA_SHAPE_MAX_CHARS)
     }
+    // FIX-LIVE-2: one hint line with the expected shape, first among the card's errors, so it
+    // survives the tool result's clip to the first few details; the per-field errors stay.
+    if (errors.length > before) errors.splice(start, 0, `${at}: expected ${SPEC_CARD_SEAM_SHAPE}`)
   }
 }
 

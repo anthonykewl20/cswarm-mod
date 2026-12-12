@@ -22,7 +22,7 @@ Never order waves by hand. A deterministic script checks the plan and packs it.
 - **Coverage.** Every `OC-*` must be satisfied by at least one task. Every `PR-*` must be produced by a task, or listed in the board's `wave_proof_gates`. Unknown ids are refused (`UNCOVERED_OUTCOMES`, `UNCOVERED_PROOFS`, `UNKNOWN_OUTCOME_OR_PROOF_ID`).
 - **Graph.** `depends_on` ids must exist (`UNKNOWN_DEPENDENCY_ID`) and form no cycle (`DEPENDENCY_CYCLE` gives the exact path). Every `assumed_upstream_creations` file must be an edit target of a transitive dependency (`UNPRODUCED_UPSTREAM_CREATION`).
 
-- **Plan check** (v0.1.16, $0). Each task's `spec_card` keeps every mission literal verbatim, gives threshold logic on_point/off_point rows, ends `error_partition` with an `otherwise:` rule, names a `seam_contract` when it builds on a dependency's files, and says `one_way` for money, schema, auth, public-export, destructive or deploy files (`PLAN_CHECK_*`). A plan with no `spec_card` skips it.
+- **Plan check** (v0.1.16, $0). Each task's `spec_card` keeps every mission literal verbatim, gives threshold logic on_point/off_point rows, ends `error_partition` with an `otherwise:` rule, names a `seam_contract` `{"upstream_files":["<repo path>"],"invariant":"<one line>"}` (the dependency's edited files it relies on, and that contract) when it builds on a dependency's files, and says `one_way` for money, schema, auth, public-export, destructive or deploy files (`PLAN_CHECK_*`). A plan with no `spec_card` skips it.
 
 ## Chief-of-Staff Root-Cause Clustering
 
