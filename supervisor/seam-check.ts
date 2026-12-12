@@ -7,6 +7,7 @@
 // upstream file, is drift too. Clean means zero orchestrator turns; drift feeds a bounded re-plan.
 
 import type { ResultPacket, SpecCard, TaskPacket } from '../shared/schemas'
+import { stripComments } from './import-scan'
 
 export type SeamDrift = {
   task_id: string
@@ -169,6 +170,31 @@ function oneLine(text: string, max = 200): string {
   return flat.length <= max ? flat : `${flat.slice(0, max - 3)}...`
 }
 
+/**
+ * FIX-LIVE-4c: the code of a JS/TS text, a small lexical pass (no parser): comments are blanked by
+ * stripComments, then every string / template literal body (escapes honoured, `${}` included) too.
+ */
+export function codeOnly(text: string): string {
+  const code = stripComments(text, 'js')
+  let out = ''
+  let i = 0
+  while (i < code.length) {
+    const c = code[i] as string
+    if (c !== '"' && c !== "'" && c !== '`') {
+      out += c
+      i++
+      continue
+    }
+    let j = i + 1
+    while (j < code.length && code[j] !== c && (c === '`' || code[j] !== '\n')) j += code[j] === '\\' ? 2 : 1
+    const end = Math.min(j, code.length)
+    const closed = code[end] === c
+    out += c + code.slice(i + 1, end).replace(/[^\n]/g, ' ') + (closed ? c : '')
+    i = closed ? end + 1 : end
+  }
+  return out
+}
+
 /** The post-wave seam check: pure apart from `readFile`, $0. */
 export function checkSeams(input: SeamCheckInput): SeamCheckResult {
   const drift: SeamDrift[] = []
@@ -188,7 +214,8 @@ export function checkSeams(input: SeamCheckInput): SeamCheckResult {
         const declared = sources.some(({ text }) => text !== undefined && new RegExp(`(^|[^.\\w$])${name}\\b`).test(text))
         // FIX-LIVE-4b: a bare `max(` the upstream file only calls as a member (`Math.max(`) names a
         // library call in prose, not one of its exports (an export renamed away stays drift).
-        const member = sources.some(({ text }) => text !== undefined && new RegExp(`\\.\\s*${name}\\s*\\(`).test(text))
+        // FIX-LIVE-4c: only a call in code counts, never one inside a comment or a string.
+        const member = sources.some(({ text }) => text !== undefined && new RegExp(`\\.\\s*${name}\\s*\\(`).test(codeOnly(text)))
         if (!declared && !member) add({ task_id, file: seam.upstream_files.join(','), reason: `${want.name} is not exported by ${seam.upstream_files.join(', ')} (invariant: ${seam.invariant})` })
         continue
       }

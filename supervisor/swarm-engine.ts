@@ -212,11 +212,16 @@ const REVIEW_LESSONS_MAX = 6
  * v0.1.16 the repair advice for a failed `verify run` line: a model the mutants slip past (or one
  * that checks nothing) is the defect, not the code, so the worker strengthens the model.
  */
-export function modelRepairAdvice(line: string): string {
-  return /\b(PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|SURVIVING_MODEL_MUTANT|VACUOUS_CONSTANT_CHECK)\b/.test(line)
-    ? 'Strengthen the model, not the code: make it fail when any covered file returns a wrong answer, asserting the real postconditions and invariants of what it returns'
-    : 'Fix the code (never weaken the model)'
+export function modelRepairAdvice(line: string, inherited = false): string {
+  if (!/\b(PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|SURVIVING_MODEL_MUTANT|VACUOUS_CONSTANT_CHECK)\b/.test(line)) return 'Fix the code (never weaken the model)'
+  // FIX-LIVE-4c: a seam row inherited from an upstream task may survive on that task's redundant
+  // guard (an equivalent mutant no model kills); its repair may edit that code (inheritedRepairScope).
+  return inherited
+    ? "Its mutants may survive on a redundant upstream guard: simplify that code (behaviour-preserving) and/or strengthen the model's initial states; never lower the row's tier"
+    : 'Strengthen the model, not the code: make it fail when any covered file returns a wrong answer, asserting the real postconditions and invariants of what it returns'
 }
+/** FIX-LIVE-4c: verify's own advice for a surviving model mutant, dropped from an inherited row's stop (a lower tier never proves a deferred door). */
+const BOUNDED_ADVICE = /; strengthen the model or set the row's tier to bounded$/
 
 export const PROOF_GATE_CODES = ['BUGFIX_MISSING_REGRESSION_TEST', 'BUGFIX_TEST_PASSED_ON_BASE', 'BUGFIX_RED_CHECK_INCONCLUSIVE', 'WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS'] as const
 /**
@@ -2439,22 +2444,32 @@ export class SwarmEngine {
    * FIX-LIVE-4b: the one-way doors deferred to this task resolve as the door rule would have: a
    * passing block / seam row pinning the file that proves it (modelProves) satisfies the door,
    * anything else fails it. Recorded PASS / FAIL in seam_deferrals; the first failure is returned.
+   * FIX-LIVE-4c: only a row that RAN and passed in this gate (`ran`) proves a door; when every row
+   * pinning the file is deferred again by this task (`own`, to one consumer), the door goes with them.
    */
-  private async resolveDoorDeferrals(wave: number, taskId: string, worktree: string, violated: string | undefined): Promise<{ file: string; from: string; rows: VerifyRow[] } | undefined> {
+  private async resolveDoorDeferrals(wave: number, taskId: string, worktree: string, violated: string | undefined, ran: ReadonlySet<string>, own: ReadonlyMap<string, { to: string }>): Promise<{ file: string; from: string; rows: VerifyRow[] } | undefined> {
     const doors = (this.ledger().seam_deferrals ?? []).filter(item => item.status === 'DEFERRED' && item.deferred_to === taskId && item.check.startsWith('one-way:'))
     if (doors.length === 0) return undefined
     const ledgerRows = (readVerifyLedger(worktree)?.rows ?? []).filter(row => row.kind === 'block' || row.kind === 'seam')
     let failed: { file: string; from: string; rows: VerifyRow[] } | undefined
     const rows: SeamDeferral[] = []
+    const decisions: string[] = []
     for (const door of doors) {
       const file = door.check.slice('one-way:'.length)
       const pinning = ledgerRows.filter(row => pinnedFiles(row).includes(file))
-      const proven = violated === undefined && this.oneWayModels(worktree, [file]).some(model => model.files.includes(file) && modelProves(model))
       const by = pinning.map(row => `model:${row.property_id}`).join(', ') || 'no block/seam row'
+      const to = own.get(pinning[0]?.property_id ?? '')?.to
+      if (to !== undefined && pinning.every(row => own.get(row.property_id)?.to === to)) {
+        const detail = `one-way door on ${file} (deferred by ${door.scope_id}) deferred again with ${by} to ${to}`
+        rows.push({ wave, scope_id: taskId, check: door.check, status: 'DEFERRED', deferred_to: to, detail })
+        decisions.push(`SEAM_DEFERRED ${taskId}: ${detail}`)
+        continue
+      }
+      const proven = violated === undefined && this.oneWayModels(worktree, [file]).some(model => model.files.includes(file) && ran.has(model.id) && modelProves(model))
       rows.push({ wave, scope_id: taskId, check: door.check, status: proven ? 'PASS' : 'FAIL', deferred_to: '-', detail: `one-way door on ${file} ${proven ? 'proven' : 'unproven'} by ${by} (deferred by ${door.scope_id})` })
       if (!proven) failed ??= { file, from: door.scope_id, rows: pinning }
     }
-    await this.noteSeamDeferrals(rows, [])
+    await this.noteSeamDeferrals(rows, decisions)
     return failed
   }
 
@@ -2704,8 +2719,8 @@ export class SwarmEngine {
       deferredNow.map(row => `SEAM_DEFERRED ${taskId}: ${row.property_id} ${deferral(row).detail}`),
     )
     // FIX-LIVE-4b: a one-way door deferred to this task with its row resolves here, after the row ran.
-    const doorStop = async (violated: string | undefined): Promise<WorkerOutcome | undefined> => {
-      const door = await this.resolveDoorDeferrals(wave, taskId, worktree, violated)
+    const doorStop = async (violated: string | undefined, ran: ReadonlySet<string> = new Set()): Promise<WorkerOutcome | undefined> => {
+      const door = await this.resolveDoorDeferrals(wave, taskId, worktree, violated, ran, seam.own)
       if (door === undefined || violated !== undefined) return undefined
       this.inheritedFailures.set(taskId, { check: `one-way:${door.file}`, from: door.from, rows: door.rows })
       return stop('ONE_WAY_DOOR_UNPROVEN', `the one-way door on ${door.file} (deferred by ${door.from}) needs a passing block/seam verify model row pinning it that proves it (exhaustive, or bounded with every model mutant killed); ${door.rows.length === 0 ? 'none is left in verify/ledger.tsv' : `${door.rows.map(row => `${row.property_id} is ${row.status} ${row.tier}`).join(', ')}`}`)
@@ -2729,7 +2744,7 @@ export class SwarmEngine {
       [],
     )
     const violated = failed.find(line => parsed.rows.find(row => row.property_id === line.id)?.kind !== 'static')
-    const door = await doorStop(violated?.id)
+    const door = await doorStop(violated?.id, new Set(run.lines.filter(line => line.ok).map(line => line.id)))
     if (door !== undefined) return door
     if (violated !== undefined) {
       // FIX-LIVE-4: a model over files this task may not edit is a plan fault, not the worker's.
@@ -2737,10 +2752,12 @@ export class SwarmEngine {
       if (covered.some(file => !packet.edit_targets.some(target => target === file || target.startsWith(`${file}:`)))) this.qualityOf(taskId).fixOutsideTargets = true
       const row = parsed.rows.find(item => item.property_id === violated.id)
       const from = (this.ledger().seam_deferrals ?? []).find(item => item.status === 'DEFERRED' && item.deferred_to === taskId && item.check === `model:${violated.id}`)?.scope_id
-      if (inherited.has(violated.id) && row !== undefined && from !== undefined) this.inheritedFailures.set(taskId, { check: `model:${violated.id}`, from, rows: [row] })
+      const upstream = inherited.has(violated.id) && row !== undefined && from !== undefined
+      if (upstream) this.inheritedFailures.set(taskId, { check: `model:${violated.id}`, from, rows: [row] })
       const cx = violated.counterexample === undefined ? '' : ` Counterexample: ${violated.counterexample}`
-      const advice = modelRepairAdvice(violated.line)
-      return stop('PROPERTY_VIOLATED', `model ${violated.id} failed on the changed code: ${violated.line}.${cx} ${advice} until \`verify run ${violated.id}\` passes`)
+      const advice = modelRepairAdvice(violated.line, upstream)
+      const line = upstream ? violated.line.replace(BOUNDED_ADVICE, '') : violated.line
+      return stop('PROPERTY_VIOLATED', `model ${violated.id} failed on the changed code: ${line}.${cx} ${advice} until \`verify run ${violated.id}\` passes`)
     }
     if (failed.length > 0) return stop('WORKFLOW_AUDIT_FAILED', failed.map(line => line.line).join('; '))
     // A passing model whose red was never proven (NEVER_FAILED: `verify run` above already mutated it
