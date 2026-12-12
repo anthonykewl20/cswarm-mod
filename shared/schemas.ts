@@ -1185,17 +1185,46 @@ const REVIEW_PACKET_FIELDS: ReadonlySet<string> = new Set([
 ])
 
 /**
- * FIX-LIVE-1c: a top-level verdict as the tolerant reader sees it, as row statuses are read:
- * trimmed and upper-cased, with FAILED -> FAIL and PASSED -> PASS. Fail closed: any other string
- * naming a failure word (FAIL, REJECT, BLOCK) is FAIL. Anything else is returned unchanged, so
- * validation still names it broken and a repair may supply it.
+ * FIX-LIVE-1c, FIX-LIVE-1d: a top-level verdict as the tolerant reader sees it. The value is trimmed
+ * and must then be printable ASCII (so "paß" or "ſ" can never fold into PASS); it is upper-cased.
+ * Exactly PASS or PASSED is PASS. A leading word FAIL, FAILED, REJECT, REJECTED or BLOCKED
+ * ("FAIL: x", "FAILED (2 issues)") is FAIL. Anything else ("PASS (no blockers)", "NOT FAILED",
+ * "UNBLOCKED", non-ASCII) is returned unchanged, so validation names it broken and a repair may
+ * supply it: a guessed FAIL with no fix would deadlock the review (liveness).
  */
 export function readReviewVerdict(value: unknown): unknown {
   if (typeof value !== 'string') return value
-  const word = value.trim().toUpperCase()
+  const trimmed = value.trim()
+  if (!/^[\x20-\x7e]*$/.test(trimmed)) return value
+  const word = trimmed.toUpperCase()
   if (word === 'PASS' || word === 'PASSED') return 'PASS'
-  if (word === 'FAIL' || word === 'FAILED' || /FAIL|REJECT|BLOCK/.test(word)) return 'FAIL'
+  if (/^(?:FAIL|FAILED|REJECT|REJECTED|BLOCKED)\b/.test(word)) return 'FAIL'
   return value
+}
+
+/**
+ * FIX-LIVE-1d: one bounded clause per top-level verdict of `first` that was not given as is: one
+ * coerced by more than trim and case (`verdict "FAIL: x" read as FAIL`), or one left broken and
+ * then supplied by a repair (`verdict "PASS (no blockers)" unrecognised; repair supplied PASS`).
+ */
+export function reviewVerdictNotes(first: unknown, final?: unknown): string[] {
+  if (!isRecord(first)) return []
+  const shown = (value: unknown) => {
+    const text = typeof value === 'string' ? value : String(JSON.stringify(value))
+    return JSON.stringify(text.length > 40 ? `${text.slice(0, 39)}…` : text)
+  }
+  const notes: string[] = []
+  for (const field of REVIEW_VERDICT_FIELDS) {
+    const raw = first[field]
+    if (raw === undefined) continue
+    const read = readReviewVerdict(raw)
+    if (read === 'PASS' || read === 'FAIL') {
+      if (typeof raw === 'string' && raw.trim().toUpperCase() !== read) notes.push(`${field} ${shown(raw)} read as ${read}`)
+    } else if (isRecord(final) && final[field] !== undefined) {
+      notes.push(`${field} ${shown(raw)} unrecognised; repair supplied ${shown(final[field]).slice(1, -1)}`)
+    }
+  }
+  return notes
 }
 
 /** FIX-LIVE-1c: a packet's verdict fields read by `readReviewVerdict` (other fields as they are). */

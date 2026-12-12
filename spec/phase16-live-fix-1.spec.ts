@@ -5,7 +5,7 @@
 // already gave validly is dropped (the first verdict stands) and reported as restated.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { computeEffectiveReviewVerdict, mergeReviewRepair, normalizeReviewPacket, restatedRepairIds, reviewRepairDiscards } from '../shared/schemas'
+import { computeEffectiveReviewVerdict, mergeReviewRepair, normalizeReviewPacket, readReviewVerdict, restatedRepairIds, reviewRepairDiscards, reviewVerdictNotes } from '../shared/schemas'
 import type { ReviewPacket } from '../shared/schemas'
 import { REVIEW_REPAIR_MAX_BYTES, buildReviewRepairPrompt } from '../supervisor/prompts'
 import type { BuiltPrompt } from '../supervisor/prompts'
@@ -313,14 +313,14 @@ describe('FIX-LIVE-1c m1: a negative first verdict stands against a repair PASS'
     expect((norm.packet as ReviewPacket).spec_verdict).toBe('PASS')
   })
 
-  it('rule: an unrecognised first verdict naming a failure word is read as FAIL; any other stays broken and the repair supplies it', () => {
-    for (const verdict of ['REJECTED', 'blocked', 'NEEDS_FIX_FAILURES']) {
+  it('rule (FIX-LIVE-1d): a first verdict whose leading word is a failure word is read as FAIL; any other stays broken and the repair supplies it', () => {
+    for (const verdict of ['REJECTED', 'blocked', 'reject: scope', 'Fail - see fixes']) {
       const { firstNorm, norm } = mergeOf(failing(verdict), { outcome_matrix: [OC5], verdict: 'PASS', fixes: [] })
       expect(firstNorm.errors, verdict).toEqual([])
       expect((norm.packet as ReviewPacket).verdict, verdict).toBe('FAIL')
       expect(computeEffectiveReviewVerdict(norm.packet as ReviewPacket, REQUIRED), verdict).toBe('FAIL')
     }
-    for (const verdict of ['LGTM', 'maybe', 42]) {
+    for (const verdict of ['LGTM', 'maybe', 42, 'NEEDS_FIX_FAILURES', 'BLOCKER']) {
       const first = { ...firstPacket(), outcome_matrix: [OC1, OC2, OC3, OC5], verdict }
       const { firstNorm, norm } = mergeOf(first, { verdict: 'pass' })
       expect(firstNorm.errors.some(error => error.startsWith('$.verdict')), String(verdict)).toBe(true)
@@ -384,6 +384,78 @@ describe('FIX-LIVE-1c m3: unknown repair keys are dropped and noted, never merge
       expect(repairedNote).toContain('repair unknown fields dropped: note')
       expect(repairedNote).not.toContain('constructor')
       expect(repairedNote).not.toContain('repair fields ignored')
+    })
+  })
+})
+
+// FIX-LIVE-1d (judge JUDGE-2b1c finding 1, liveness): 1c's substring rule read "PASS (no blockers)",
+// "NOT FAILED" and "UNBLOCKED" as FAIL; with fixes [] that FAIL stood, the repair's PASS was
+// discarded and the review blocked with no fix to act on. Coercion is now by leading word only:
+// exactly PASS/PASSED is PASS; a first word FAIL, FAILED, REJECT, REJECTED or BLOCKED is FAIL;
+// anything else (non-ASCII included, so "paß" never folds to PASS) stays broken and repairable.
+describe('FIX-LIVE-1d: verdict coercion by leading word only', () => {
+  const allRows = () => ({ ...firstPacket(), outcome_matrix: [OC1, OC2, OC3, OC5] })
+
+  for (const verdict of ['PASS (no blockers)', 'NOT FAILED', 'UNBLOCKED', 'non-blocking FAIL']) {
+    it(`first verdict ${JSON.stringify(verdict)} stays broken; a repair PASS is accepted and the result follows the rows`, () => {
+      const { firstNorm, norm } = mergeOf({ ...allRows(), verdict }, { verdict: 'PASS' })
+      expect(firstNorm.errors.some(error => error.startsWith('$.verdict')), firstNorm.errors.join('; ')).toBe(true)
+      expect(norm.ok, norm.errors.join('; ')).toBe(true)
+      expect((norm.packet as ReviewPacket).verdict).toBe('PASS')
+      expect(computeEffectiveReviewVerdict(norm.packet as ReviewPacket, REQUIRED)).toBe('PASS')
+      const failingRow = mergeOf({ ...allRows(), outcome_matrix: [OC1, OC2, { ...OC3, status: 'FAIL' }, OC5], verdict }, { verdict: 'PASS' })
+      expect(computeEffectiveReviewVerdict(failingRow.norm.packet as ReviewPacket, REQUIRED)).toBe('FAIL')
+    })
+  }
+
+  for (const verdict of ['FAIL: missing test', 'FAILED (2)']) {
+    it(`first verdict ${JSON.stringify(verdict)} is FAIL; a repair PASS is discarded and the fixes are kept`, () => {
+      const { firstNorm, norm, discards } = mergeOf({ ...firstPacket(), verdict, fixes: [{ ...FIX, outcome_id: 'OC-3' }] }, { outcome_matrix: [OC5], verdict: 'PASS', fixes: [] })
+      expect(firstNorm.errors).toEqual([])
+      expect(norm.ok, norm.errors.join('; ')).toBe(true)
+      expect((norm.packet as ReviewPacket).verdict).toBe('FAIL')
+      expect((norm.packet as ReviewPacket).fixes).toEqual([{ ...FIX, outcome_id: 'OC-3' }])
+      expect(discards.fields).toEqual(['verdict', 'fixes'])
+      expect(computeEffectiveReviewVerdict(norm.packet as ReviewPacket, REQUIRED)).toBe('FAIL')
+    })
+  }
+
+  it('non-ASCII never folds: "paß", "paſs" and fullwidth stay broken', () => {
+    for (const verdict of ['paß', 'paſs', 'PＡSS', 'faıl']) expect(readReviewVerdict(verdict), verdict).toBe(verdict)
+    const { firstNorm } = mergeOf({ ...allRows(), verdict: 'paß' }, {})
+    expect(firstNorm.errors.some(error => error.startsWith('$.verdict'))).toBe(true)
+    expect(readReviewVerdict(' pass\n')).toBe('PASS')
+    expect(readReviewVerdict('Failed\n')).toBe('FAIL')
+  })
+
+  it('the note names a coercion and a supply in one bounded clause each', () => {
+    const coerced = { ...firstPacket(), verdict: 'FAIL: missing test', spec_verdict: 'FAILED', standards_verdict: 'pass' }
+    expect(reviewVerdictNotes(coerced)).toEqual(['verdict "FAIL: missing test" read as FAIL', 'spec_verdict "FAILED" read as FAIL'])
+    const broken = { ...allRows(), verdict: 'PASS (no blockers)' }
+    const { norm } = mergeOf(broken, { verdict: 'PASS' })
+    expect(reviewVerdictNotes(broken, norm.packet)).toEqual(['verdict "PASS (no blockers)" unrecognised; repair supplied PASS'])
+    const long = reviewVerdictNotes({ verdict: `FAIL ${'x'.repeat(500)}` })
+    expect(long).toHaveLength(1)
+    expect(long[0]?.length ?? 0).toBeLessThanOrEqual(80)
+  })
+
+  describe('engine', () => {
+    const anchor = anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q done src/t1.ts' }])
+    const cands = [cand('T1', { produces_proofs: ['PR-1'] })]
+
+    it('a first packet "PASS (no blockers)" with all rows PASS but a missing id: the repair supplies both, the wave passes', { timeout: SLOW }, async () => {
+      const repo = repoWith()
+      const transport = new ScriptedTransport({
+        orchestrator: req => planVia(req, cands),
+        reviewer: (req, nth) => {
+          if (nth !== 1) return { packet: { verdict: 'PASS', invariant_matrix: [{ id: 'INV-1', status: 'PASS', evidence: 'json export untouched' }] } }
+          return { packet: { ...reviewPacket(req, 'PASS'), verdict: 'PASS (no blockers)', invariant_matrix: [] } }
+        },
+      })
+      const run = await runMission(repo, missionOf(anchor), transport)
+      expect(run.result.status, run.result.reason).toBe('DONE')
+      const repairedNote = run.board.decisions.find(item => item.decision.startsWith('REVIEW_SCHEMA_REPAIR reviewer-w1: repaired'))?.decision ?? ''
+      expect(repairedNote).toContain('verdict "PASS (no blockers)" unrecognised; repair supplied PASS')
     })
   })
 })

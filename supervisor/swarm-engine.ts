@@ -23,6 +23,7 @@ import {
   computeEffectiveReviewVerdict,
   mergeReviewRepair,
   normalizeReviewPacket,
+  reviewVerdictNotes,
   reviewRepairDiscards,
   STAGING_STAGED_MAX,
   requiredAnchorIds,
@@ -3691,7 +3692,7 @@ export class SwarmEngine {
       ]
     }
     if (first.ok && first.packet !== undefined) {
-      const notes = note(first)
+      const notes = [...reviewVerdictNotes(raw), ...note(first)]
       if (notes.length > 0) await this.decide(`REVIEW_ROUTED ${runId}: ${notes.join('; ')}`)
       return first.packet
     }
@@ -3734,6 +3735,7 @@ export class SwarmEngine {
           ...(restated.size > 0 ? [`repair restated (first verdict stands): ${boundedIds([...restated.values()].map(row => `${row.id} ${row.kept} (repair said ${row.discarded}, ignored)`), 4)}`] : []),
           ...(ignoredFields.size > 0 ? [`repair fields ignored (first value stands): ${boundedIds([...ignoredFields], 6)}`] : []),
           ...(droppedKeys.size > 0 ? [`repair unknown fields dropped: ${boundedIds([...droppedKeys], 6)}`] : []),
+          ...reviewVerdictNotes(raw, current.packet),
           ...note(...seen),
         ]
         await this.decide(`REVIEW_SCHEMA_REPAIR ${runId}: repaired by ${repairId}${notes.length > 0 ? ` (${notes.join('; ')})` : ''}`)
