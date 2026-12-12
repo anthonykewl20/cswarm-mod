@@ -260,6 +260,9 @@ describe('P1-2 · classifyBaselineProbe: broken command vs honest red test', () 
     expect(broken(1, ' FAIL  test/a.test.ts > adds\nAssertionError: expected 3 to be 4\n Tests  1 failed')).toBe('failing')
     expect(broken(0, '')).toBe('ok')
     expect(classifyBaselineProbe({ exitCode: 1, timedOut: true, output: 'error TS5112' }).verdict).toBe('inconclusive')
+    // Live Suite 1 (Node 24): the runner module is missing; its stack runs past 400 chars.
+    const NODE24_MISSING_RUNNER = 'node:internal/modules/cjs/loader:1520\n  throw err;\n  ^\n\nError: Cannot find module \'/home/x/frontend/node_modules/vitest/vitest.mjs\'\n    at Module._resolveFilename (node:internal/modules/cjs/loader:1517:15)\n    at wrapResolveFilename (node:internal/modules/cjs/loader:1071:27)\n    at defaultResolveImplForCJSLoading (node:internal/modules/cjs/loader:1095:10)\n    at resolveForCJSWithHooks (node:internal/modules/cjs/loader:1122:12)\n    at Module._load (node:internal/modules/cjs/loader:1294:5)\n    at wrapModuleLoad (node:internal/modules/cjs/loader:255:19)\n    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)\n    at node:internal/main/run_main_module:33:47 {\n  code: \'MODULE_NOT_FOUND\',\n  requireStack: []\n}\n\nNode.js v24.18.0'
+    expect(classifyBaselineProbe({ exitCode: 1, timedOut: false, output: NODE24_MISSING_RUNNER })).toEqual({ verdict: 'broken', evidence: "Error: Cannot find module '/home/x/frontend/node_modules/vitest/vitest.mjs'" })
     expect(classifyBaselineProbe({ exitCode: 1, timedOut: false, output: 'x\nerror TS5112: tsconfig.json is present\ny' }).evidence).toBe('error TS5112: tsconfig.json is present')
   })
 })
@@ -278,28 +281,30 @@ describe('P1-2 · probeVerifyCommands: a $0 dry run on the clean staging tree', 
   }
   const task = (task_id: string, verify_cmd: string, edit_targets: string[] = ['src/a.ts']) => ({ task_id, verify_cmd, contract: 'c', edit_targets })
 
-  it('refuses a broken command per task (deduplicated, exact output line), passes an honest red test and a created file, caches green durations', async () => {
+  it('refuses a broken command per task (deduplicated, exact output line), passes an honest red test and a created file (never a missing runner), caches green durations', async () => {
     const repo = probeRepo()
     const cache: VerifyProbeCache = new Map()
     const logDir = tempDir()
     let runs = 0
     const issues = await probeVerifyCommands(
-      [task('T1', 'sh bin/fake-tsc src/pricing.ts'), task('T2', 'sh bin/fake-tsc src/pricing.ts'), task('T3', 'sh bin/red-test'), task('T4', 'sh bin/green'), task('T5', 'test -f src/new.ts || exit 127', ['src/new.ts']), task('T6', 'no-such-runner-zz run')],
+      [task('T1', 'sh bin/fake-tsc src/pricing.ts'), task('T2', 'sh bin/fake-tsc src/pricing.ts'), task('T3', 'sh bin/red-test'), task('T4', 'sh bin/green'), task('T5', 'node src/new.mjs', ['src/new.mjs']), task('T6', 'no-such-runner-zz run'), task('T8', 'node bin/no-runner.mjs run src/new.test.mjs', ['src/new.test.mjs'])],
       { cwd: repo.root, cache, logDir, afterRun: () => { runs++; execFileSync('git', ['-C', repo.root, 'clean', '-fdq']) } },
     )
     expect(issues.map(issue => [issue.code, issue.task_id])).toEqual([
       [PLAN_VERIFY_CMD_BROKEN_ON_BASE, 'T1'],
       [PLAN_VERIFY_CMD_BROKEN_ON_BASE, 'T2'],
       [PLAN_VERIFY_CMD_BROKEN_ON_BASE, 'T6'],
+      // Live Suite 1: the runner module itself is missing; the absent test file does not excuse it.
+      [PLAN_VERIFY_CMD_BROKEN_ON_BASE, 'T8'],
     ])
     expect(issues[0]?.message).toContain('error TS5112: tsconfig.json is present')
-    expect(runs).toBe(5)
+    expect(runs).toBe(6)
     expect(probedDurationMs(cache, repo.root, 'sh bin/green')).toBeGreaterThanOrEqual(0)
     expect(probedDurationMs(cache, repo.root, 'sh bin/red-test')).toBeUndefined()
     expect(existsSync(join(repo.root, 'probe-artifact.txt'))).toBe(false)
     // A second call reuses the cache: nothing runs again.
     await probeVerifyCommands([task('T7', 'sh bin/green')], { cwd: repo.root, cache, logDir, afterRun: () => runs++ })
-    expect(runs).toBe(5)
+    expect(runs).toBe(6)
   })
 
   it('a statically refused command is never executed (no npx download)', async () => {

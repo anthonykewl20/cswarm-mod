@@ -1820,6 +1820,9 @@ describe('v0.1.16 polyglot verify (pure shared modules)', () => {
     expect(classifyBaselineProbe({ exitCode: 127, timedOut: false, output: 'sh: 1: nope: not found' }).verdict).toBe('broken')
     expect(classifyBaselineProbe({ exitCode: 1, timedOut: false, output: 'AssertionError: expected 1 to be 2' }).verdict).toBe('failing')
     expect(classifyBaselineProbe({ exitCode: 1, timedOut: true, output: '' }).verdict).toBe('inconclusive')
+    // Live Suite 1 (Node 24): the runner module is missing; its stack runs past 400 chars.
+    const NODE24_MISSING_RUNNER = 'node:internal/modules/cjs/loader:1520\n  throw err;\n  ^\n\nError: Cannot find module \'/home/x/frontend/node_modules/vitest/vitest.mjs\'\n    at Module._resolveFilename (node:internal/modules/cjs/loader:1517:15)\n    at wrapResolveFilename (node:internal/modules/cjs/loader:1071:27)\n    at defaultResolveImplForCJSLoading (node:internal/modules/cjs/loader:1095:10)\n    at resolveForCJSWithHooks (node:internal/modules/cjs/loader:1122:12)\n    at Module._load (node:internal/modules/cjs/loader:1294:5)\n    at wrapModuleLoad (node:internal/modules/cjs/loader:255:19)\n    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)\n    at node:internal/main/run_main_module:33:47 {\n  code: \'MODULE_NOT_FOUND\',\n  requireStack: []\n}\n\nNode.js v24.18.0'
+    expect(classifyBaselineProbe({ exitCode: 1, timedOut: false, output: NODE24_MISSING_RUNNER })).toEqual({ verdict: 'broken', evidence: "Error: Cannot find module '/home/x/frontend/node_modules/vitest/vitest.mjs'" })
   })
 
   test('the wake-up Next: line follows the stop category', async () => {

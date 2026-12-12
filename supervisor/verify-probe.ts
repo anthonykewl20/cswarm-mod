@@ -50,8 +50,16 @@ export function probedDurationMs(cache: VerifyProbeCache, cwd: string, cmd: stri
  * Dry-runs every distinct verify_cmd of `tasks` not probed before (deduplicated, in order) and
  * returns one issue per task whose command is broken on the base. Tasks the static audit refuses
  * are skipped: their own issue reports them, and nothing they name is ever executed. A task whose
- * command names a file it creates (an edit target absent from the base) is never refused.
+ * command names a file it creates (an edit target absent from the base) is excused only when the
+ * failure is about that file: a missing runner module or binary (vitest.mjs, phpunit) is never
+ * excused by a missing test file.
  */
+/** True when the broken run's evidence line names the created file (its basename), so the failure is the file's absence. */
+function namesCreatedFile(evidence: string | undefined, path: string): boolean {
+  const base = path.split('/').pop() ?? path
+  return evidence !== undefined && base !== '' && evidence.includes(base)
+}
+
 export async function probeVerifyCommands(tasks: readonly unknown[], options: VerifyProbeOptions): Promise<VerifyProbeIssue[]> {
   const byCmd = new Map<string, string[]>()
   const creates = new Map<string, string[]>()
@@ -97,7 +105,7 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
     }
     if (result.verdict !== 'broken') continue
     for (const id of ids) {
-      if ((creates.get(id) ?? []).some(path => cmd.includes(path))) continue
+      if ((creates.get(id) ?? []).some(path => cmd.includes(path) && namesCreatedFile(result.evidence, path))) continue
       issues.push({
         code: PLAN_VERIFY_CMD_BROKEN_ON_BASE,
         task_id: id,

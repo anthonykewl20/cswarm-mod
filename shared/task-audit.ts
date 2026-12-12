@@ -164,7 +164,7 @@ const BROKEN_COMMAND_PATTERNS: readonly RegExp[] = [
   /\b(?:unknown|invalid|unrecognized|unrecognised) (?:cli )?option\b/i,
   /\bcommand not found\b/i,
   /^(?:[\w./-]*sh|sh): (?:\d+: )?[^\n]*: not found$/m,
-  /Cannot find module '[^'\n]+'[\s\S]{0,400}?requireStack: \[\s*\]/,
+  /Cannot find module '[^'\n]+'[\s\S]{0,4000}?requireStack: \[\s*\]/,
   /can't open file [^\n]*No such file or directory/i,
   /^(?:[\w./-]*sh|sh)(?:: line \d+)?: [^\n]*: No such file or directory$/m,
   /Could not open input file/,
