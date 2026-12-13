@@ -113,6 +113,7 @@ import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH } from '../shared/verify-paths'
 import { missionAnchorTexts } from '../shared/breaking-edits'
 import { MONOLITH_SLICE_TOKENS, estimateTokensOfBytes, fixEditSlices, formatSliceRanges, hunksOutsideSlices } from '../shared/edit-slices'
+import { buildSymbolMap } from '../shared/symbol-index'
 import type { EditSlice, EditSlices, Hunk } from '../shared/edit-slices'
 import { DIRECT_PLANNER_DECISION, directPlanTask } from './direct-planner'
 import {
@@ -260,6 +261,8 @@ export const GATE_REPAIR_CODES: ReadonlySet<string> = new Set([
  * The SDK's turn-limit error, whole: the CLI's "Reached maximum number of turns (N)", which the SDK
  * throws wrapped as "Claude Code returned an error result: <text>" (the live run's exact shape).
  */
+/** v0.1.17 live gate (run 5): failing-test windows a turn-limit continuation may add to edit_slices. */
+export const TURN_LIMIT_MAX_WINDOWS = 8
 const TURN_LIMIT_ERROR = /^(?:Claude Code returned an error result: )?Reached maximum number of turns \(\d+\)$/
 /**
  * FIX-LIVE-5 / 5b: a gate-repair pass that ended on the SDK's max-turns error with no JSON in its
@@ -2064,6 +2067,16 @@ export class SwarmEngine {
       verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe, role)
       // The soft-cap check takes the larger of the live breaker peak and the reconciled ledger peak.
       const spent = Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0)
+      // v0.1.17 live gate (run 5): a first pass that hit its turn limit with edits gets one bounded continuation.
+      const continued = verdict.kind === 'STOP' && !this.controller.signal.aborted && role === 'worker' && lease.packet.tier === 'sonnet' && spent < lease.softCap && failureCodeOf(verdict.stop.reason) === 'WORKER_FAILED' && TURN_LIMIT_ERROR.test((result.error ?? '').trim())
+      if (continued && verdict.kind === 'STOP') {
+        const next = await this.turnLimitContinuation(lease, runId, verdict.stop)
+        if (next !== undefined) {
+          verdict = await this.runGateRepair({ wave, lease: next.lease, role, first: next.first, firstRunId: runId, firstResult: result, input, signal, live })
+          keepWorktree = verdict.kind === 'READY'
+          return verdict
+        }
+      }
       if (this.gateRepairEligible(verdict, lease, role, probe, { peak_step_context_tokens: spent })) {
         verdict = await this.runGateRepair({ wave, lease, role, first: verdict.stop, firstRunId: runId, firstResult: result, input, signal, live })
       }
@@ -2099,6 +2112,77 @@ export class SwarmEngine {
       }
       lease.release()
     }
+  }
+
+  /**
+   * v0.1.17 live gate (run 5): a sonnet worker that ended on the SDK's turn limit after editing its
+   * targets gets one continuation: verify runs on its edits; each failing test it names inside a
+   * sliced edit target joins edit_slices (the enclosing symbol, located in base coordinates by name);
+   * the widened task is re-measured; then the bounded gate-repair pass (GATE_REPAIR_MAX_TURNS) runs
+   * with the failure, and every post-turn gate runs again. undefined keeps the WORKER_FAILED stop: no
+   * edit to a target, a re-measure over budget, or an abort.
+   */
+  private async turnLimitContinuation(lease: SpawnLease, runId: string, first: Stop): Promise<{ lease: SpawnLease; first: Stop } | undefined> {
+    const packet = lease.packet
+    const taskId = lease.taskId
+    const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
+    const touched = git(worktree, ['status', '--porcelain', '--untracked-files=all', '--', ...packet.edit_targets]).stdout.toString('utf8').trim()
+    if (touched === '') return undefined
+    const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-turn-limit-verify.log`)
+    const run = await runDeterministicCommand({
+      cmd: packet.verify_cmd,
+      cwd: worktree,
+      logPath,
+      signal: this.controller.signal,
+      prependPath: toolchainBinDirs(worktree, this.repoRoot),
+      onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+    })
+    if (run.aborted || this.controller.signal.aborted) return undefined
+    const output = stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
+    const slices: EditSlices = Object.fromEntries(Object.entries(packet.edit_slices ?? {}).map(([path, list]) => [path, [...list]]))
+    const added: string[] = []
+    for (const [path, own] of Object.entries(slices)) {
+      const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const lines = [...new Set([...output.matchAll(new RegExp(`(?:^|[\\s/(])${escaped}:(\\d+)`, 'g'))].map(hit => Number(hit[1])))]
+      if (lines.length === 0) continue
+      const shown = git(this.repoRoot, ['show', `${lease.stagingHead}:${path}`])
+      if (shown.status !== 0 || !existsSync(join(worktree, path))) continue
+      const now = buildSymbolMap(path, readFileSync(join(worktree, path), 'utf8'))
+      const base = buildSymbolMap(path, shown.stdout.toString('utf8'))
+      for (const line of lines) {
+        const name = now.symbols.find(symbol => symbol.start <= line && line <= symbol.end)?.name
+        const span = name === undefined ? undefined : base.symbols.find(symbol => symbol.name === name)
+        if (span === undefined || own.some(slice => slice.start_line <= span.start && span.end <= slice.end_line)) continue
+        if (added.length >= TURN_LIMIT_MAX_WINDOWS) break
+        own.push({ start_line: span.start, end_line: span.end, label: `turn_limit:${name}`.slice(0, 60) })
+        added.push(`${path}:${span.start}-${span.end}`)
+      }
+      own.sort((a, b) => a.start_line - b.start_line || a.end_line - b.end_line)
+    }
+    let next = packet
+    if (added.length > 0) {
+      const result = await this.measure({ ...manifestOf(packet), edit_slices: slices }, lease.stagingHead)
+      await recordZeroTokenStep(this.repoRoot, { now: this.now() })
+      if (result.verdict !== 'ADMIT' || !('receipt_hash' in result)) return undefined
+      next = { ...packet, edit_slices: slices, receipt_hash: (result as { receipt_hash: string }).receipt_hash }
+      await this.transact(
+        (draft, list) => {
+          const index = list.findIndex(entry => entry.task_id === taskId)
+          if (index >= 0) list[index] = next
+          const task = draft.tasks[taskId]
+          if (task !== undefined) task.measured_initial_tokens = result.measured_initial
+        },
+        { packets: true },
+      )
+    }
+    const failing = oneLine(output.split('\n').filter(line => /fail|error|assert|expected|actual|not ok/i.test(line)).slice(0, 12).join(' | '), 900)
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}; ${added.length === 0 ? 'no new window' : `windows added: ${added.join(', ')}`}`, 600) })
+    })
+    const stop = new Stop('FAILED', `WORKER_TURN_LIMIT: ${taskId}: ${runId} used ${lease.maxTurns} turns before DONE; \`${packet.verify_cmd}\` exits ${run.exitCode}: ${failing || 'see the log'}`, taskId, relative(this.repoRoot, logPath))
+    const widened = next === packet ? lease : (Object.create(lease, { packet: { value: next }, editTargets: { value: next.edit_targets } }) as SpawnLease)
+    void first
+    return { lease: widened, first: stop }
   }
 
   /**

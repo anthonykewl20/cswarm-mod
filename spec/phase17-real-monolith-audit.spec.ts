@@ -23,7 +23,7 @@ import { fileIndexBlock } from '../supervisor/prompts'
 import { CswarmError } from '../supervisor/support'
 import { describeSplit } from '../supervisor/swarm-engine'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
-import type { AgentTransportRequest } from '../supervisor/transport'
+import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import { missionLiteralsOf } from '../supervisor/plan-prep'
 import { buildSessionTools } from '../supervisor/transport'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
@@ -469,5 +469,82 @@ describe('7. live gate run 4 (REPEATED_NEED_CONTEXT): a worker asking for anothe
     const retry = transport.calls.filter(call => call.taskId === 'T1').at(-1)?.task as TaskPacket
     expect(retry.edit_slices?.[BIG]?.some(slice => slice.start_line === 117 && slice.end_line === 125)).toBe(true)
     expect(retry.read_only_refs).not.toContain(`${BIG}:117-125`)
+  })
+})
+
+describe('8. live gate run 5 (WORKER_FAILED at 8/8 turns): a turn-limited worker with edits gets one bounded continuation', () => {
+  // Live #4150/#4151 run 5: T1 implemented the change (95 tests, 5 failing) but the 5 failing tests
+  // assert the old behaviour outside its edit_slices; it hit 8/8 turns and the task FAILED outright.
+  const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
+  const BIG = 'src/big.js'
+  const TESTS = 'test/big.test.js'
+  const VERIFY = 'node --test test/*.test.js'
+  const fn = (index: number) => `/** Signal ${index}: a scaled reading, kept stable for the dashboards that chart it. */\nexport function f${index}(x) {\n  return x + ${index}\n}\n`
+  const big = Array.from({ length: 900 }, (_, index) => fn(index + 1)).join('\n')
+  const at = big.split('\n').findIndex(line => line.startsWith('export function f450(')) + 2
+  const head = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport * as m from '../src/big.js'\n\n"
+  const tests = `${head}${Array.from({ length: 900 }, (_, index) => `test('f${index + 1} adds ${index + 1}', () => {\n  assert.equal(m.f${index + 1}(1), ${index + 2})\n})\n`).join('\n')}`
+  const oldTest = "test('f450 adds 450', () => {\n  assert.equal(m.f450(1), 451)\n})\n"
+  const newTest = "test('f450 adds 450', () => {\n  assert.equal(m.f450(3), 6)\n})\n"
+  const doubled = big.replace('  return x + 450\n', '  return x * 2\n')
+  const testLines = tests.split('\n').length - 1
+  const oldAt = tests.split('\n').findIndex(line => line.startsWith("test('f450 adds 450'")) + 1
+
+  class TurnLimited implements AgentTransport {
+    readonly inner: ScriptedTransport
+    constructor() {
+      this.inner = new ScriptedTransport({
+        orchestrator: req =>
+          planVia(req, [
+            {
+              ...cand('T1', { edit_targets: [BIG, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }),
+              task_mode: 'feature',
+              test_seam: 'f450() exported from src/big.js',
+              edit_slices: { [BIG]: [{ start_line: at - 2, end_line: at + 1, label: 'f450' }], [TESTS]: [{ start_line: 1, end_line: 4, label: 'header' }, { start_line: testLines - 20, end_line: testLines + 1, label: 'eof_append' }] },
+            } as never,
+          ]),
+        worker: req => {
+          if (req.agentRunId.endsWith('-gatefix')) {
+            writeText(join(req.cwd, TESTS), readFileSync(join(req.cwd, TESTS), 'utf8').replace(oldTest, newTest))
+            return { packet: { status: 'DONE', files_changed: [BIG, TESTS], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'finished the old f450 test' } }
+          }
+          writeText(join(req.cwd, BIG), doubled)
+          writeText(join(req.cwd, TESTS), `${tests}\ntest('f450 doubles', () => assert.equal(m.f450(3), 6))\n`)
+          return { outcome: 'FAILED', finalText: 'Now let me update the remaining tests.' }
+        },
+      })
+    }
+    async runAgent(request: AgentTransportRequest) {
+      const result = await this.inner.runAgent(request)
+      return request.role === 'sonnet_coder' && !request.agentRunId.endsWith('-gatefix') ? { ...result, error: MAX_TURNS } : result
+    }
+  }
+
+  it('the failing test window joins edit_slices, one 4-turn continuation finishes it, every gate reruns, DONE', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: tests })
+    const transport = new TurnLimited()
+    // As in the live mission: the behaviour change rewrites an existing test's expectation.
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }]), { constraints: ['allow_breaking_test_edits: the user asked for a behaviour change that existing tests assert'] })
+    const run = await runMission(repo, mission, transport)
+    expect(run.result.reason, run.board.decisions.map(item => item.decision).join('\n')).toBeUndefined()
+    expect(run.result.status).toBe('DONE')
+    expect(run.board.decisions.some(item => item.decision.startsWith('TURN_LIMIT_CONTINUATION w1-T1:') && item.decision.includes(`${TESTS}:${oldAt}-`))).toBe(true)
+    const fix = transport.inner.calls.find(call => call.agentRunId.endsWith('-gatefix'))
+    expect(fix?.prompt.userMessage).toContain('ran out of turns')
+    expect(fix?.task?.edit_slices?.[TESTS]?.some(slice => slice.start_line <= oldAt && oldAt + 2 <= slice.end_line)).toBe(true)
+    expect(repo.git('show', `swarm/${MISSION_ID}:${TESTS}`)).toContain('assert.equal(m.f450(3), 6)\n})')
+  })
+
+  it('a turn-limited worker that changed no edit target still fails WORKER_FAILED (no continuation)', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: tests })
+    const idle = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [BIG, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'f450()', edit_slices: { [BIG]: [{ start_line: at - 2, end_line: at + 1, label: 'f450' }] } } as never]),
+      worker: () => ({ outcome: 'FAILED', finalText: 'still reading' }),
+    })
+    const wrapped = { runAgent: async (request: AgentTransportRequest) => ({ ...(await idle.runAgent(request)), ...(request.role === 'sonnet_coder' ? { error: MAX_TURNS } : {}) }) }
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), wrapped)
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason).toMatch(/^WORKER_FAILED: w1-T1: .*Reached maximum number of turns \(8\)/)
+    expect(idle.calls.some(call => call.agentRunId.endsWith('-gatefix'))).toBe(false)
   })
 })
