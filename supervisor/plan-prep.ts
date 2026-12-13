@@ -176,13 +176,23 @@ export function missionLiteralsOf(repoRoot: string, mission: PlanScaffoldMission
 export function missionCorpusOf(repoRoot: string, mission: PlanScaffoldMission): string {
   const record = unwrapMission(mission)
   const anchor = isRecord(record.outcome_anchor) ? record.outcome_anchor : {}
-  const parts = [...missionTexts(record), ...strings(record.verify), ...fieldsOf(anchor.proof_contract, 'cmd')]
+  // A test named only inside a command line is not asked for (live run 9: Main Chat's own verify
+  // filter listed a test red on base); commands, and the "`<cmd>` exits 0" texts that echo them, drop out.
+  const commands = missionCommandsOf(mission).sort((a, b) => b.length - a.length)
+  const parts = missionTexts(record).map(text => commands.reduce((rest, cmd) => rest.split(cmd).join(' '), text))
   const id = typeof record.mission_id === 'string' ? record.mission_id : typeof record.id === 'string' ? record.id : undefined
   if (id !== undefined && SAFE_ID.test(id) && !id.includes('..')) {
     const context = readCapped(join(repoRoot, '.swarm', 'context', `${id}-context.md`), CONTEXT_MAX_BYTES)
     if (context !== undefined) parts.push(context)
   }
   return parts.join('\n')
+}
+
+/** The mission's own verify and proof commands. */
+export function missionCommandsOf(mission: PlanScaffoldMission): string[] {
+  const record = unwrapMission(mission)
+  const anchor = isRecord(record.outcome_anchor) ? record.outcome_anchor : {}
+  return [...new Set([...strings(record.verify), ...fieldsOf(anchor.proof_contract, 'cmd')].filter(cmd => cmd.trim() !== ''))]
 }
 
 function unwrapMission(mission: PlanScaffoldMission): Record<string, unknown> {

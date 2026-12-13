@@ -24,7 +24,7 @@ import { CswarmError } from '../supervisor/support'
 import { describeSplit } from '../supervisor/swarm-engine'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
-import { missionLiteralsOf } from '../supervisor/plan-prep'
+import { missionCorpusOf, missionLiteralsOf } from '../supervisor/plan-prep'
 import { buildSessionTools } from '../supervisor/transport'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { planWaves } from '../supervisor/plan-waves'
@@ -618,6 +618,18 @@ describe('10. live gate run 8 (#4058): a verify_cmd that is already red on a tes
     writeFileSync(tasksPath, JSON.stringify({ tasks: [{ ...task('T1', ['backend/app/Logging/ServerErrorEventPolicy.php']), title: 't', tier: 'sonnet', read_only_refs: [], depends_on: [] }] }))
     writeFileSync(boardPath, JSON.stringify({ mission: { mission_id: 'notification-failed-context', goal: 'approve exception_class for alert.notification_failed' } }))
     await expect(planWaves({ repo: repo.root, tasksPath, boardPath, probe: { cwd: repo.root, cache: new Map(), logDir: dir } } as never)).rejects.toMatchObject({ code: PLAN_VERIFY_CMD_PREEXISTING_RED })
+  })
+
+  it('live run 9: a red test named only inside the mission\'s own verify command (and its "exits 0" proof text) is still not asked for', async () => {
+    const repo = redRepo()
+    const cmd = "cd backend && php vendor/bin/phpunit --filter='AlertNotificationFailedPolicyTest|ServerErrorEventCatalogTest'"
+    const mission = { mission_id: 'notification-failed-context', goal: 'approve exception_class for alert.notification_failed', verify: [cmd], outcome_anchor: { proof_contract: [{ id: 'PR-1', cmd, expected: `${cmd} exits 0` }] } }
+    const corpus = missionCorpusOf(repo.root, mission as never)
+    expect(corpus).not.toContain('ServerErrorEventCatalogTest')
+    expect(corpus).toContain('alert.notification_failed')
+    const issues = await probeVerifyCommands([{ task_id: 'T1', verify_cmd: 'sh bin/phpunit-red', contract: 'c', edit_targets: ['backend/app/Logging/ServerErrorEventPolicy.php'] }], { cwd: repo.root, cache: new Map(), logDir: tempDirOf(repo), missionCorpus: corpus, missionCommands: ['sh bin/phpunit-red'] })
+    expect(issues[0]?.message).toContain("is the mission's own verify command")
+    expect(issues[0]?.message).toContain('report_plan_blocker')
   })
 })
 

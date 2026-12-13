@@ -47,7 +47,7 @@ import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckWarnings } from './plan-check'
 import type { PlanCheckTask, PlanWarning } from './plan-check'
-import { missionCorpusOf, missionLiteralsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
+import { missionCommandsOf, missionCorpusOf, missionLiteralsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
   CswarmError,
@@ -160,11 +160,11 @@ async function probeOrFail(list: readonly unknown[], probe: VerifyProbeOptions, 
 }
 
 /** The board's mission as the probe's corpus; no readable mission, no pre-existing-red check. */
-function missionCorpusOption(root: string, boardPath: string): { missionCorpus?: string } {
+function missionCorpusOption(root: string, boardPath: string): { missionCorpus?: string; missionCommands?: string[] } {
   try {
     const board = JSON.parse(readFileSync(boardPath, 'utf8')) as { mission?: unknown }
     if (typeof board.mission !== 'object' || board.mission === null) return {}
-    return { missionCorpus: missionCorpusOf(root, board.mission as never) }
+    return { missionCorpus: missionCorpusOf(root, board.mission as never), missionCommands: missionCommandsOf(board.mission as never) }
   } catch {
     return {}
   }

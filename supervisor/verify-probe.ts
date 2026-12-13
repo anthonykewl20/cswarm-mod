@@ -39,6 +39,8 @@ export type VerifyProbeOptions = {
   afterRun?: () => void
   /** The mission's own words (goal, checks, anchor, context file): a red test it names is the work. */
   missionCorpus?: string
+  /** The mission's own verify and proof commands: narrowing a task cannot fix one of these. */
+  missionCommands?: readonly string[]
 }
 
 export type VerifyProbeIssue = { code: typeof PLAN_VERIFY_CMD_BROKEN_ON_BASE | typeof PLAN_VERIFY_CMD_PREEXISTING_RED; message: string; task_id: string }
@@ -125,7 +127,9 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
         issues.push({
           code: PLAN_VERIFY_CMD_PREEXISTING_RED,
           task_id: id,
-          message: `task ${id}: verify_cmd \`${cmd}\` is already red on the clean base on ${unrelated.slice(0, 6).join(', ')}, which the task does not edit and the mission does not name, so no worker can turn it green; narrow the command to the tests this task writes or changes`,
+          message: (options.missionCommands ?? []).some(own => own.trim() === cmd.trim())
+            ? `task ${id}: verify_cmd \`${cmd}\` is the mission's own verify command and is already red on the clean base on ${unrelated.slice(0, 6).join(', ')}, which the mission does not name, so its proof can never pass; call report_plan_blocker so Main Chat restages the mission without ${unrelated.slice(0, 6).join(', ')} (or names it as work to fix)`
+            : `task ${id}: verify_cmd \`${cmd}\` is already red on the clean base on ${unrelated.slice(0, 6).join(', ')}, which the task does not edit and the mission does not name, so no worker can turn it green; narrow the command to the tests this task writes or changes`,
         })
       }
       continue
