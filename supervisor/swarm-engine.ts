@@ -256,6 +256,8 @@ export const GATE_REPAIR_CODES: ReadonlySet<string> = new Set([
   'VERIFY_LEDGER_RED_UNPROVEN',
   'ONE_WAY_DOOR_UNPROVEN',
   'ONE_WAY_DOOR_WAIVER_REFUSED',
+  // v0.1.17 live run 24 (user choice "repair for the missing test"): verify green, no test catches the bug.
+  'BUGFIX_TEST_PASSED_ON_BASE',
 ])
 /**
  * The SDK's turn-limit error, whole: the CLI's "Reached maximum number of turns (N)", which the SDK
@@ -2448,10 +2450,13 @@ export class SwarmEngine {
     input: Parameters<typeof buildSonnetCoderPrompt>[0]
     signal: AbortSignal
     live: TaskProgressRecord
+    /** v0.1.17 live run 24: 'testfix' is the one extra pass after a repair whose gates found no catching test. */
+    pass?: 'gatefix' | 'testfix'
   }): Promise<WorkerOutcome> {
     const { wave, lease, role, first } = input
     const taskId = lease.taskId
-    const runId = `${lease.workerId}-gatefix`
+    const pass = input.pass ?? 'gatefix'
+    const runId = `${lease.workerId}-${pass}`
     const code = failureCodeOf(first.reason)
     // FIX-LIVE-4b: a repair of an inherited seam check may also edit that check's model and upstream files.
     const scope = this.inheritedRepairScope(taskId, lease.packet)
@@ -2539,6 +2544,12 @@ export class SwarmEngine {
     if (healed.kind === 'STOP' && ending !== undefined && healed.stop.kind === 'FAILED') {
       const stop = healed.stop
       healed = { ...healed, stop: new Stop(stop.kind, `${stop.reason} (gate repair ${runId} ended at max turns without a packet: ${ending.detail})`, stop.taskId, stop.logPath, stop.question, stop.planFault) }
+    }
+    // v0.1.17 live run 24 (user choice "repair for the missing test"): a repair of another failure (the
+    // turn-limit continuation) whose bytes now pass verify, but whose tests pass without the fix, gets
+    // one more bounded pass told exactly that. Never a third pass, never after a testfix.
+    if (healed.kind === 'STOP' && healed.stop.kind === 'FAILED' && pass === 'gatefix' && code !== 'BUGFIX_TEST_PASSED_ON_BASE' && failureCodeOf(healed.stop.reason) === 'BUGFIX_TEST_PASSED_ON_BASE' && !this.controller.signal.aborted && peak.peak_step_context_tokens < lease.softCap) {
+      return this.runGateRepair({ ...input, first: healed.stop, live: { ...input.live, ...peak }, pass: 'testfix' })
     }
     if (healed.kind === 'READY') {
       // v0.1.16 (100x): the proof summary's self_healed count.
@@ -3424,7 +3435,7 @@ export class SwarmEngine {
         const onBase = fixed === undefined ? 'the staging base' : `the staging base with ${fixed.targets.join(', ')} at the mission base (before ${fixed.taskIds.join(', ')})`
         if (red.verdict === 'PASSED_ON_BASE') {
           const hint = fixed === undefined ? '' : `; a task that only updates existing tests for ${fixed.taskIds.join(', ')}'s new behaviour is task_mode refactor`
-          return fail('BUGFIX_TEST_PASSED_ON_BASE', `\`${packet.verify_cmd}\` exited 0 on ${onBase} with only ${tests.join(', ')} overlaid, so the test does not catch the bug${hint} (log ${logRel})`, logRel)
+          return fail('BUGFIX_TEST_PASSED_ON_BASE', `\`${packet.verify_cmd}\` exited 0 on ${onBase} with only ${tests.join(', ')} overlaid, so the test does not catch the bug: add the new tests your contract asks for, which must fail without the fix (re-seeding existing tests does not)${hint} (log ${logRel})`, logRel)
         }
         if (red.verdict === 'INCONCLUSIVE') {
           if (fixed !== undefined && red.controlExitCode !== undefined && red.controlExitCode !== 0) {

@@ -1260,3 +1260,58 @@ describe('33. live run 23 (T1b/T2: test-only bugfix tasks after T1\'s fix; red-o
     expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('A test-only task after a source task is bugfix if its tests must fail without that fix')
   })
 })
+
+describe('34. live run 24 (#4150 T1: 8/8 turns + 4/4 repair re-seeded existing tests and changed the service, never appended its new tests; BUGFIX_TEST_PASSED_ON_BASE; user choice "repair for the missing test")', () => {
+  const MAX_TURNS = (n: number) => `Claude Code returned an error result: Reached maximum number of turns (${n})`
+  const SRC = 'src/limit.js'
+  const TEST = 'test/limit.test.js'
+  const VERIFY = `node --test ${TEST}`
+  const BUGGY = 'export const clamp = (x, cap) => x\n'
+  const FIXED = 'export const clamp = (x, cap) => Math.min(x, cap)\n'
+  const RESEEDED = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { clamp } from '../src/limit.js'\n\ntest('clamp keeps small values', () => assert.equal(clamp(2, 5), 2))\n"
+  const CATCHING = `${RESEEDED}test('clamp keeps the cap', () => assert.equal(clamp(9, 5), 5))\n`
+  const repoOf = () => repoWith({ 'package.json': '{ "name": "lim", "private": true, "type": "module" }\n', [SRC]: BUGGY, [TEST]: RESEEDED })
+  const planT1 = (req: AgentTransportRequest) => planVia(req, [{ ...cand('T1', { edit_targets: [SRC, TEST], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'bugfix', test_seam: 'clamp()' } as never])
+
+  it('first pass and continuation run out of turns with the fix but no catching test: one -testfix pass adds it and the task merges', { timeout: SLOW }, async () => {
+    const repo = repoOf()
+    const inner = new ScriptedTransport({
+      orchestrator: planT1,
+      worker: req => {
+        if (req.agentRunId.endsWith('-gatefix')) writeText(join(req.cwd, SRC), FIXED)
+        else if (req.agentRunId.endsWith('-testfix')) writeText(join(req.cwd, TEST), CATCHING)
+        else {
+          // Live: the first pass re-seeded existing cases (still green on the base) and broke the source.
+          writeText(join(req.cwd, TEST), `${RESEEDED}test('clamp keeps zero', () => assert.equal(clamp(0, 5), 0))\n`)
+          writeText(join(req.cwd, SRC), 'export const clamp = (x, cap) => x > cap ? cap : x + 0 * \n')
+        }
+        return req.agentRunId.endsWith('-testfix') ? doneWorker(req) : { outcome: 'FAILED', finalText: 'about to report' }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest) => ({ ...(await inner.runAgent(request)), ...(request.agentRunId.endsWith('-testfix') ? {} : request.agentRunId.endsWith('-gatefix') ? { error: MAX_TURNS(4) } : request.role === 'sonnet_coder' ? { error: MAX_TURNS(8) } : {}) }) }
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    const decisions = run.board.decisions.map(item => item.decision).join('\n')
+    expect(inner.calls.map(call => call.agentRunId).filter(id => id.startsWith('w1-T1')), decisions).toEqual(['w1-T1', 'w1-T1-gatefix', 'w1-T1-testfix'])
+    const testfix = inner.calls.find(call => call.agentRunId === 'w1-T1-testfix')
+    expect(testfix?.prompt.userMessage).toContain('BUGFIX_TEST_PASSED_ON_BASE')
+    expect(testfix?.prompt.userMessage).toContain('add the new tests your contract asks for')
+    expect(run.result.reason, decisions).toBeUndefined()
+    expect(run.result.status).toBe('DONE')
+    expect(decisions).toMatch(/GATE_REPAIR w1-T1-testfix: one 4-turn pass in the same worktree after BUGFIX_TEST_PASSED_ON_BASE/)
+  })
+
+  it('a first pass that reports DONE with a green verify but no catching test gets the ordinary gate repair for it', { timeout: SLOW }, async () => {
+    const repo = repoOf()
+    const transport = new ScriptedTransport({
+      orchestrator: planT1,
+      worker: req => {
+        writeText(join(req.cwd, SRC), FIXED)
+        if (req.agentRunId.endsWith('-gatefix')) writeText(join(req.cwd, TEST), CATCHING)
+        return doneWorker(req)
+      },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    expect(transport.ids().filter(id => id.startsWith('w1-T1'))).toEqual(['w1-T1', 'w1-T1-gatefix'])
+    expect(run.result.status).toBe('DONE')
+  })
+})
