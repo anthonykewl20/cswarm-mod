@@ -1254,7 +1254,8 @@ export const register: Register = on => {
     const diffs = Array.isArray(json.partial_diffs) ? json.partial_diffs.map(String) : []
     // v0.1.17 audit: a 0-commit swarm/<id> is deleted; one with commits is kept and says how many.
     const ahead = typeof json.staging_branch_ahead === 'number' ? json.staging_branch_ahead : undefined
-    const branch = json.staging_branch_deleted === true ? `branch ${String(json.staging_branch)} deleted (0 commits ahead)` : `branch ${String(json.staging_branch)} kept${ahead === undefined ? '' : ` (${ahead} commit${ahead === 1 ? '' : 's'} ahead)`}`
+    const count = ahead === undefined ? '' : ` (${ahead} commit${ahead === 1 ? '' : 's'} ahead)`
+    const branch = json.staging_branch_deleted === true ? `branch ${String(json.staging_branch)} deleted (0 commits ahead)` : typeof json.staging_branch_kept_as === 'string' ? `branch ${String(json.staging_branch)} kept as ${json.staging_branch_kept_as}${count}, so the mission can be staged again` : `branch ${String(json.staging_branch)} kept${count}`
     const detail = `${String(json.mission_id)} (${String(json.status).toLowerCase()}${json.orphaned === true ? ', orphaned run ended' : ''}) is in ${String(json.archive_dir)}; ${branch}${diffs.length > 0 ? `; partial diffs: ${diffs.join(', ')}` : ''}`
     return {
       text: `Archived swarm board and reset panel to ready\n  ${detail}`,

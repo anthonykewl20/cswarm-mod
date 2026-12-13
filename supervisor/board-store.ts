@@ -563,6 +563,8 @@ export type ArchiveResult =
       staging_branch_ahead?: number
       /** v0.1.17 audit: the branch had 0 commits over its base and was deleted. */
       staging_branch_deleted: boolean
+      /** v0.1.17 live: a stopped run's branch with commits, renamed `swarm/<mission_id>-<run_id>`. */
+      staging_branch_kept_as?: string
       cleaned_workers: string[]
       partial_diffs: string[]
       finalized_ledger_entries: string[]
@@ -705,6 +707,14 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     } catch {
       branch = { deleted: false, ahead: undefined }
     }
+    // v0.1.17 live (run 17 stopped before any agent: STAGING_BRANCH_EXISTS): a stopped run's branch
+    // with commits moves to a per-run name, so the same mission stages again; its commits stay.
+    let keptAs: string | undefined
+    if (!branch.deleted && board.status !== 'DONE' && board.run_id !== undefined) {
+      const from = `refs/heads/${board.staging_branch}`
+      const to = `${board.staging_branch}-${board.run_id}`
+      if (git(repoRoot, ['show-ref', '--verify', '--quiet', from]).status === 0 && git(repoRoot, ['branch', '-m', '--', board.staging_branch, to]).status === 0) keptAs = to
+    }
     const archiveDir = `.swarm/history/${name}`
     return {
       archived: true as const,
@@ -717,6 +727,7 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
       staging_branch: board.staging_branch,
       ...(branch.ahead === undefined ? {} : { staging_branch_ahead: branch.ahead }),
       staging_branch_deleted: branch.deleted,
+      ...(keptAs === undefined ? {} : { staging_branch_kept_as: keptAs }),
       cleaned_workers: cleaned,
       // The partial diffs moved with logs/.
       partial_diffs: diffs.map(path => (path.startsWith('.swarm/logs/') && moved.includes('logs/') ? `${archiveDir}/logs/${path.slice('.swarm/logs/'.length)}` : path)),

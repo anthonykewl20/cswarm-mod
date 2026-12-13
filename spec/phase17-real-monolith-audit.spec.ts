@@ -20,7 +20,7 @@ import { CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_T
 import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
 import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
 import { fileIndexBlock } from '../supervisor/prompts'
-import { CswarmError } from '../supervisor/support'
+import { CswarmError, git } from '../supervisor/support'
 import { describeSplit } from '../supervisor/swarm-engine'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
@@ -907,5 +907,31 @@ describe('22. live run 16 re-run (REVIEW_INVALID: reviewer-w1 answered with no J
     expect(ask).not.toContain('holding rows only for the ids')
     expect(run.result.status, run.result.reason).toBe('DONE')
     expect(readFileSync(join(repo.root, '.swarm', 'logs', 'reviewer-w1-answer.log'), 'utf8')).toContain('the tests prove the discard')
+  })
+})
+
+describe('23. live run 17 (stopped before any agent: STAGING_BRANCH_EXISTS from run 16): /swarm-reset of a stopped run frees swarm/<id>, keeping its commits under a per-run name', () => {
+  it('reset renames a stopped run\'s staging branch with commits to swarm/<id>-<run_id>; the same mission stages again', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.js'], depends_on: ['T1'] })]),
+      worker: req => {
+        if ((req.task as TaskPacket).task_id === 'T2') return { outcome: 'FAILED', finalText: 'verify still red' } as never
+        writeText(join(req.cwd, 'src/a.js'), "export const a = 'done'\n")
+        return { packet: { status: 'DONE', files_changed: ['src/a.js'], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } } as never
+      },
+    })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }]))
+    const run = await runMission(repo, mission, transport)
+    expect(run.result.status, run.result.reason).toBe('FAILED')
+    const branch = `swarm/${MISSION_ID}`
+    const tip = git(repo.root, ['rev-parse', `refs/heads/${branch}`]).stdout.toString('utf8').trim()
+    const reset = await archiveTerminalBoard(repo.root, { allowOrphaned: true })
+    expect(reset.archived).toBe(true)
+    const keptAs = `${branch}-${run.board.run_id}`
+    expect((reset as { staging_branch_kept_as?: string }).staging_branch_kept_as).toBe(keptAs)
+    expect(git(repo.root, ['rev-parse', `refs/heads/${keptAs}`]).stdout.toString('utf8').trim()).toBe(tip)
+    expect(git(repo.root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).status).not.toBe(0)
+    expect(() => initStagingWorktree(repo.root, MISSION_ID, git(repo.root, ['rev-parse', 'HEAD']).stdout.toString('utf8').trim())).not.toThrow()
   })
 })
