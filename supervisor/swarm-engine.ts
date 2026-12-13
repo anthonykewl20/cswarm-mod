@@ -13,7 +13,7 @@
 import { BLOCKER_SUMMARY_MAX_CHARS } from './transport'
 import { contextFileRel, readFileIndex } from './preflight'
 import { ORCHESTRATOR_MAX_TURNS, clipAtWord } from '../shared/task-audit'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
@@ -1336,6 +1336,29 @@ export class SwarmEngine {
     return packet
   }
 
+  /**
+   * v0.1.17 live run 20 (PLAN_NOT_WRITTEN; the refused tries were kept nowhere): each planning call,
+   * its tasks' shape (ids, mode, targets, slices, contract size) and its outcome, one JSON line in
+   * `.swarm/logs/<orchestrator run>-attempts.jsonl`. Best effort: logging never fails planning.
+   */
+  private recordPlanAttempt(runId: string, turn: number, tool: 'measure_task' | 'plan_waves', tasks: readonly Record<string, unknown>[], answer: string, refused: boolean): void {
+    try {
+      const shape = tasks.map(task => ({
+        task_id: task.task_id,
+        task_mode: task.task_mode,
+        edit_targets: task.edit_targets,
+        depends_on: task.depends_on,
+        contract_words: typeof task.contract === 'string' ? task.contract.split(/\s+/).filter(word => word !== '').length : undefined,
+        ...(typeof task.edit_slices === 'object' && task.edit_slices !== null ? { edit_slices: Object.fromEntries(Object.entries(task.edit_slices as Record<string, unknown>).map(([path, list]) => [path, Array.isArray(list) ? list.map(slice => `${String((slice as { start_line?: unknown }).start_line)}-${String((slice as { end_line?: unknown }).end_line)}`) : list])) } : {}),
+      }))
+      const dir = join(this.repoRoot, '.swarm', 'logs')
+      mkdirSync(dir, { recursive: true })
+      appendFileSync(join(dir, `${runId}-attempts.jsonl`), `${JSON.stringify({ at: this.now().toISOString(), turn, tool, refused, tasks: shape, answer: answer.slice(0, 1_500) })}\n`)
+    } catch {
+      // diagnostics only
+    }
+  }
+
   private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number): Promise<BudgetMeasurement> {
     const result = await measureTask({
       manifest: candidate,
@@ -1410,10 +1433,15 @@ export class SwarmEngine {
           measureTask: async candidate => {
             try {
               const measured = await this.measure(candidate, stagingHead)
-              if (measured.verdict !== 'ADMIT') refused(`MUST_SPLIT: ${describeSplit(typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>)}`)
+              if (measured.verdict !== 'ADMIT') {
+                const why = `MUST_SPLIT: ${describeSplit(typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>)}`
+                refused(why)
+                this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], why, true)
+              } else this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], `ADMIT ${measured.measured_initial} of ${measured.max_initial_allowed}`, false)
               return measured
             } catch (error) {
               refused(describeRefusal(error))
+              this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], describeRefusal(error), true)
               throw error
             }
           },
@@ -1421,8 +1449,10 @@ export class SwarmEngine {
             let out: unknown
             try {
               out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
+              this.recordPlanAttempt(runId, turnNow, 'plan_waves', tasks, 'planned', false)
             } catch (error) {
               refused(describeRefusal(error))
+              this.recordPlanAttempt(runId, turnNow, 'plan_waves', tasks, describeRefusal(error), true)
               const codes = this.notePlanCheckIssues(error)
               if (codes.length > 0) {
                 this.planRefusals++

@@ -973,6 +973,12 @@ describe('25. live run 17 (T1a: a source-only bugfix split from its test, per th
     expect(seen[0]).toMatch(/^PLAN_BUGFIX_WITHOUT_TEST: T1 is a bugfix with no test file among its edit_targets/)
     expect(seen[0]).toContain('never split a fix from its test')
     expect(transport.calls.some(call => call.agentRunId.startsWith('w1-'))).toBe(false)
+    // v0.1.17 live run 20: every planning call is kept, refused or not, for diagnosis.
+    const attempts = readFileSync(join(repo.root, '.swarm', 'logs', 'orch-w1-attempts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { tool: string; refused: boolean; answer: string; tasks: { task_id: string; edit_targets: string[] }[] })
+    expect(attempts.map(item => item.tool)).toEqual(expect.arrayContaining(['measure_task', 'plan_waves']))
+    const refusedPlan = attempts.find(item => item.tool === 'plan_waves' && item.refused)
+    expect(refusedPlan?.answer).toMatch(/^PLAN_BUGFIX_WITHOUT_TEST: /)
+    expect(refusedPlan?.tasks[0]).toMatchObject({ task_id: 'T1', edit_targets: ['src/a.js'] })
   })
   it('TASK_TOO_CROWDED advises a split by behavior with new tests in a new file, never source first and tests after', async () => {
     const source = readFileSync(join(__dirname, '..', 'supervisor', 'measure-task.ts'), 'utf8')
