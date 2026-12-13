@@ -868,3 +868,27 @@ describe('20. live (user paste: PLAN_NOT_WRITTEN, MUST_SPLIT 63,104 of 46,848 on
     for (const group of groups) expect(Number(group[3])).toBeLessThanOrEqual(result.max_initial_allowed)
   })
 })
+
+describe('21. live run 16 (T3: first pass out of turns red, repair turned verify green then ran out of turns, task FAILED): the supervisor runs verify and gates the repair as DONE', () => {
+  const MAX_TURNS = (n: number) => `Claude Code returned an error result: Reached maximum number of turns (${n})`
+  it('neither pass wrote a packet; verify is green after the repair, so the gates judge its bytes and the task merges', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "lim", "private": true, "type": "module" }\n', 'src/limit.js': 'export const clamp = (x, cap) => x\n' })
+    const TEST = 'test/limit.test.js'
+    const VERIFY = `node --test ${TEST}`
+    const inner = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: ['src/limit.js', TEST], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'clamp() exported from src/limit.js' } as never]),
+      worker: req => {
+        writeText(join(req.cwd, TEST), "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { clamp } from '../src/limit.js'\n\ntest('clamp keeps the cap', () => assert.equal(clamp(9, 5), 5))\n")
+        if (req.agentRunId.endsWith('-gatefix')) writeText(join(req.cwd, 'src/limit.js'), 'export const clamp = (x, cap) => Math.min(x, cap)\n')
+        return { outcome: 'FAILED', finalText: 'about to report' }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest) => ({ ...(await inner.runAgent(request)), ...(request.role === 'sonnet_coder' || request.agentRunId.endsWith('-gatefix') ? { error: MAX_TURNS(request.agentRunId.endsWith('-gatefix') ? 4 : 8) } : {}) }) }
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    const decisions = run.board.decisions.map(item => item.decision).join('\n')
+    expect(inner.calls.some(call => call.agentRunId.endsWith('-gatefix')), decisions).toBe(true)
+    expect(run.result.reason, decisions).toBeUndefined()
+    expect(run.result.status).toBe('DONE')
+    expect(decisions).toMatch(/GATE_REPAIR \S+-gatefix ended at max turns without a packet; the supervisor ran verify \(exit 0/)
+  })
+})

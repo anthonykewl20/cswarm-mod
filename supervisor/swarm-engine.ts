@@ -2207,6 +2207,25 @@ export class SwarmEngine {
    * with the failure, and every post-turn gate runs again. undefined keeps the WORKER_FAILED stop: no
    * edit to a target, a re-measure over budget, or an abort.
    */
+  /** v0.1.17 live run 16: runs verify in `worktree`; the changed edit targets and a summary when it exits 0. */
+  private async supervisorVerifyClaim(worktree: string, packet: TaskPacket, runId: string): Promise<{ files: string[]; summary: string } | undefined> {
+    const touched = git(worktree, ['status', '--porcelain', '--untracked-files=all', '--', ...packet.edit_targets]).stdout.toString('utf8').trim()
+    if (touched === '') return undefined
+    const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-supervisor-verify.log`)
+    const run = await runDeterministicCommand({
+      cmd: packet.verify_cmd,
+      cwd: worktree,
+      logPath,
+      signal: this.controller.signal,
+      prependPath: toolchainBinDirs(worktree, this.repoRoot),
+      onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+    })
+    if (run.aborted || this.controller.signal.aborted || run.exitCode !== 0) return undefined
+    const output = stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
+    const files = touched.split('\n').map(line => line.slice(3).trim()).filter(line => line !== '').map(line => line.replace(/^"|"$/g, ''))
+    return { files, summary: oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-2).join(' | '), 300) || 'exit 0' }
+  }
+
   private async turnLimitContinuation(lease: SpawnLease, runId: string, first: Stop): Promise<{ lease: SpawnLease; first: Stop } | { green: true; files: string[]; summary: string } | undefined> {
     const packet = lease.packet
     const taskId = lease.taskId
@@ -2412,6 +2431,16 @@ export class SwarmEngine {
         await this.transact(draft => {
           draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId} ended at max turns without a packet; gates re-run on its edits, ${input.firstRunId}'s packet kept as the claims record (${ending?.detail ?? ''})`, 600) })
         })
+      } else if (ending !== undefined) {
+        // v0.1.17 live run 16: neither pass wrote a packet (both ran out of turns). The supervisor runs
+        // verify itself ($0); green, its own DONE claim goes to the gates, which judge the bytes.
+        const green = await this.supervisorVerifyClaim(worktree, lease.packet, runId)
+        if (green !== undefined) {
+          claims = { packet: { status: 'DONE', files_changed: green.files, verify: { cmd: lease.packet.verify_cmd, exit_code: 0, passed: true, summary: green.summary }, notes: `turn limit reached in ${input.firstRunId} and ${runId}; the supervisor ran verify (exit 0) and submitted these bytes` } as ResultPacket, from: 'supervisor', note: `${input.firstRunId} and gate repair ${runId} both ended at max turns; the supervisor ran verify (exit 0)` }
+          await this.transact(draft => {
+            draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId} ended at max turns without a packet; the supervisor ran verify (exit 0, ${green.summary}); submitted to the gates as DONE`, 600) })
+          })
+        } else ending = undefined
       } else ending = undefined
     }
     let healed = await this.postWorkerGate(wave, repairLease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role, claims)
