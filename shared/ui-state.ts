@@ -140,6 +140,7 @@ export type SwarmUiAction =
   | { type: 'PROPOSAL_INVALIDATED' }
   /** The approved mission's supervisor started: the approval is spent. */
   | { type: 'LAUNCHED'; missionHash: string }
+  | { type: 'RERUN_LAUNCHED' }
   /** The supervisor process ended; `terminalSeen` says whether it sent DONE / BLOCKED / NEEDS_USER first. */
   | { type: 'SUPERVISOR_EXITED'; code: number | null; signal: string | null; at: string; terminalSeen: boolean; detail?: string }
   | { type: 'PANE_OPEN_RESULT'; isPlaced: boolean }
@@ -198,6 +199,14 @@ export function canApprove(state: SwarmUiState, missionHash: string): boolean {
 }
 
 /** The proposal is approved and may be launched now. */
+/**
+ * v0.1.17 re-run: with no plan staged, /approve re-runs a stopped mission's failed and cancelled
+ * tasks once when the run FAILED or hit a rate limit (the engine re-checks: RERUN_NOT_ALLOWED).
+ */
+export function canRerun(state: SwarmUiState): boolean {
+  return !isRunActive(state) && state.pendingApproval === null && state.phase === 'BLOCKED' && state.blocker !== null && (state.blocker.boardStatus === 'FAILED' || state.blocker.code === 'RATE_LIMITED')
+}
+
 export function canLaunch(state: SwarmUiState, missionHash: string): boolean {
   return state.pendingApproval?.status === 'APPROVED' && state.pendingApproval.missionHash === missionHash && !isRunActive(state)
 }
@@ -837,6 +846,9 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
       if (!canLaunch(state, action.missionHash)) return state
       // A new run always opens on Progress, never on a stale Token Ledger tab.
       return { ...state, phase: 'STARTING', activeTab: 'PROGRESS', pendingApproval: null, planPreview: null, attention: null, blocker: null, confirmingAbort: false, abortArmedAtMs: null }
+    case 'RERUN_LAUNCHED':
+      if (!canRerun(state)) return state
+      return { ...state, phase: 'STARTING', activeTab: 'PROGRESS', planPreview: null, attention: null, blocker: null, confirmingAbort: false, abortArmedAtMs: null }
     case 'SUPERVISOR_EXITED': {
       if (state.phase === 'ABORTING') return reduceUiState(state, { type: 'ABORT_COMPLETED', at: action.at })
       if (action.terminalSeen || isSettled(state.phase) || state.phase === 'BLOCKED' || state.phase === 'NEEDS_USER') return state
@@ -2333,6 +2345,9 @@ export const WAKE_NEXT_STEP = 'Next: resolve the named prerequisite in Main Chat
 export const WAKE_NEXT_STEP_TOOLCHAIN =
   'Next: fix the verify command or its runner (use the probed mission.verify commands, run them from repo root), run /swarm-reset, then re-stage the batch.'
 
+/** v0.1.17 re-run: the wake-up line when /approve (no plan staged) would re-run the stopped tasks. */
+export const WAKE_RERUN_HINT = 'Or: /approve with no plan staged re-runs the failed and cancelled task(s) once, from the staging branch (one re-run per mission).'
+
 /** v0.1.16: the category-specific Next step for a stop code (toolchain, code gate / review, or env / credential prerequisite). */
 export function wakeNextStepFor(code: string | null | undefined): string {
   if (code !== null && code !== undefined && /^(?:WORKER_BLOCKER_BROKEN_TOOLCHAIN|PLAN_VERIFY_CMD_BROKEN_ON_BASE)$/.test(code)) return WAKE_NEXT_STEP_TOOLCHAIN
@@ -2550,6 +2565,8 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
         if (blocker.partialDiffPath !== null) lines.push(`Partial diff: ${blocker.partialDiffPath}`)
       }
       if (!aborted) lines.push('', wakeNextStepFor(code))
+      // v0.1.17 re-run: a FAILED run or a rate limit can re-run its unfinished tasks once, no re-stage.
+      if (!aborted && canRerun(state)) lines.push(WAKE_RERUN_HINT)
       // v0.1.17: tasks a PARTIAL_WAVE_MERGE kept on the staging branch, verified, before the stop.
       const tasks = allTasks(state)
       const merged = tasks.filter(task => task.status === 'DONE')

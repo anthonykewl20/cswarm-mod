@@ -32,6 +32,7 @@ import {
   hydrateFromBoard,
   initialControl,
   initialUiState,
+  canRerun,
   isAbortable,
   isRunActive,
   parseGovernanceMode,
@@ -336,7 +337,7 @@ async function cli($: Dollar, cwd: string, args: readonly string[], options: { s
 async function launchSupervisor(
   $: Dollar,
   cwd: string,
-  missionHash: string,
+  missionHash: string | null,
   via: LiveRun['launchedVia'],
 ): Promise<{ ok: true; run: LiveRun } | { ok: false; code: string; message: string }> {
   const before = await read($, ui)
@@ -346,15 +347,18 @@ async function launchSupervisor(
       code: 'ALREADY_RUNNING',
       message: 'a swarm is already running in this session',
     }
-  const check = await cli($, cwd, ['check-approval', '--repo', cwd, '--mission-hash', missionHash])
-  if (check.exitCode !== 0 || check.json?.ok !== true) {
-    const { code, message } = errorOf(check.json)
-    // A proposal whose base moved, or that disk no longer holds, cannot be approved again as is.
-    if (code === 'BASE_COMMIT_DRIFT' || code === 'MISSION_HASH_MISMATCH' || code === 'NO_PROPOSAL') await dispatch($, { type: 'PROPOSAL_INVALIDATED' })
-    return { ok: false, code, message }
+  // v0.1.17 re-run (missionHash null): no proposal to check; the engine refuses a run it may not re-run.
+  if (missionHash !== null) {
+    const check = await cli($, cwd, ['check-approval', '--repo', cwd, '--mission-hash', missionHash])
+    if (check.exitCode !== 0 || check.json?.ok !== true) {
+      const { code, message } = errorOf(check.json)
+      // A proposal whose base moved, or that disk no longer holds, cannot be approved again as is.
+      if (code === 'BASE_COMMIT_DRIFT' || code === 'MISSION_HASH_MISMATCH' || code === 'NO_PROPOSAL') await dispatch($, { type: 'PROPOSAL_INVALIDATED' })
+      return { ok: false, code, message }
+    }
   }
   // No mode change: while the run is live the tool.call guard holds edits, shell and subagents in every mode.
-  const state = await dispatch($, { type: 'LAUNCHED', missionHash })
+  const state = await dispatch($, missionHash === null ? { type: 'RERUN_LAUNCHED' } : { type: 'LAUNCHED', missionHash })
   if (state.phase !== 'STARTING')
     return {
       ok: false,
@@ -364,7 +368,7 @@ async function launchSupervisor(
   let opened: { token: Child; pid?: number }
   try {
     opened = await $.process.open({
-      argv: ['node', `${$.plugin.root}/${CLI_PATH}`, 'run', '--repo', cwd, '--mission', `${cwd}/.swarm/proposed-mission.json`],
+      argv: ['node', `${$.plugin.root}/${CLI_PATH}`, 'run', '--repo', cwd, ...(missionHash === null ? ['--rerun-failed'] : ['--mission', `${cwd}/.swarm/proposed-mission.json`])],
       cwd,
     })
   } catch (error) {
@@ -649,7 +653,12 @@ async function approveNow($: Dollar): Promise<string> {
   const state = await read($, ui)
   const pending = state.pendingApproval
   if (live !== null || isRunActive(state)) return `A swarm is already running (${phaseLabel(state)}).`
-  if (pending === null) return 'No plan is waiting for approval.'
+  if (pending === null) {
+    if (!canRerun(state)) return 'No plan is waiting for approval.'
+    const rerun = await launchSupervisor($, await cwdOf($), null, 'command')
+    if (!rerun.ok) return `Not re-run: ${rerun.code}: ${rerun.message}`
+    return `Re-running the failed and cancelled tasks of ${rerun.run.missionId} once, from its staging branch; /swarm-status shows progress`
+  }
   if (pending.status === 'STALE_ON_EDIT') return `Plan ${pending.missionId} was set aside (stale); ask Claude to stage it again.`
   if (pending.status === 'PENDING_APPROVAL') await dispatch($, { type: 'APPROVED_BY_COMMAND', missionHash: pending.missionHash })
   const launched = await launchSupervisor($, await cwdOf($), pending.missionHash, 'command')

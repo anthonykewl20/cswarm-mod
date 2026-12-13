@@ -961,6 +961,6 @@ describe('swarm engine', () => {
     await expect(new SwarmEngine({ repoRoot: repo.root, transport }).runMission(missionOf(anchorOf(['OC-1'], [])))).rejects.toBeInstanceOf(CswarmError)
     const usage = await runCli(CLI, ['run', '--repo', repo.root], repo.root)
     expect(usage.code).toBe(2)
-    expect(usage.stderr).toContain('run --repo <path> (--mission <json-path | -> | --from-board)')
+    expect(usage.stderr).toContain('run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed)')
   })
 })

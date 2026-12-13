@@ -448,6 +448,8 @@ type SiblingSlot = { taskId: string; controller: AbortController; lease?: SpawnL
 
 /** The abort reason of a sibling cancelled because another task of its wave stopped first (fail-fast). */
 export const SIBLING_CANCEL_REASON = 'SIBLING_BLOCKED'
+/** The board decision that marks a mission's one re-run (rerunFailed). */
+export const RERUN_DECISION = 'RERUN'
 /** A function, so TypeScript does not narrow a signal that another task may abort meanwhile. */
 const isCancelled = (slot: SiblingSlot | undefined): boolean => slot?.controller.signal.aborted === true
 export const PARTIAL_WAVE_MERGE_DECISION = 'PARTIAL_WAVE_MERGE'
@@ -585,6 +587,8 @@ export class SwarmEngine {
   private readonly planCheckCodes = new Map<string, Set<string>>()
   /** v0.1.16: each verify_cmd's baseline dry run on the clean staging tree, once per mission. */
   private readonly verifyProbeCache: VerifyProbeCache = new Map()
+  /** '' for a first run; '-rerun1' for the one re-run of a stopped wave (rerunFailed). */
+  private runSuffix = ''
   /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
   private planRefusals = 0
   private missionRowWritten = false
@@ -660,6 +664,53 @@ export class SwarmEngine {
       this.emitPlanReady()
       await this.runWaves()
     })
+  }
+
+  /**
+   * v0.1.17 re-run (user choice): one re-run of a fail-fast stop. The stopped wave is rewound to
+   * "between waves" on the same staging branch (its merged waves kept), and only its unfinished tasks
+   * run again, under `-rerun1` agent ids; waveBoundary re-measures every receipt at the staging head.
+   * A FAILED run or a rate limit qualifies; a prerequisite blocker, a hard cap, a plan stop, a wave
+   * that kept verified work, or a second re-run is refused (RERUN_NOT_ALLOWED).
+   */
+  async rerunFailed(): Promise<EngineResult> {
+    const board = readBoard(this.repoRoot)
+    const refuse = (why: string): never => {
+      throw new CswarmError('RERUN_NOT_ALLOWED', `${why}; /swarm-reset and stage the mission again`)
+    }
+    const code = failureCodeOf(board.escalation?.reason ?? '')
+    if (board.status !== 'FAILED' && !(board.status === 'BLOCKED' && code === 'RATE_LIMITED')) refuse(`the run is ${board.status}${code === '' ? '' : ` (${code})`}: only a FAILED run or a rate limit is re-run`)
+    if (board.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))) refuse('this mission was re-run once already')
+    const wave = board.wave_number
+    const entry = board.waves[wave - 1]
+    if (entry === undefined) return refuse('the run stopped before a wave ran')
+    if (entry.task_ids.some(id => board.tasks[id]?.status === 'DONE')) refuse(`wave ${wave} kept verified work (PARTIAL_WAVE_MERGE)`)
+    await this.guardSetup(async () => {
+      await updateBoard(
+        this.repoRoot,
+        draft => {
+          draft.status = wave === 1 ? 'APPROVED' : 'WAVE_ROLLOVER'
+          draft.wave_number = wave - 1
+          const rewound = draft.waves[wave - 1]
+          if (rewound !== undefined) {
+            rewound.phase = 'QUEUED'
+            rewound.review_cycles = 0
+            delete rewound.review_verdict
+            delete rewound.verify_passed
+            delete rewound.merged_commit
+          }
+          for (const id of entry.task_ids) {
+            const task = draft.tasks[id]
+            if (task !== undefined) Object.assign(task, { status: 'QUEUED', current_action: '', turn: 0, step_context_tokens: 0 })
+          }
+          delete draft.escalation
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${RERUN_DECISION} ${board.run_id ?? 'run'}: ${entry.task_ids.join(', ')} once more from ${board.staging_branch} after ${code || board.status}`, 600) })
+        },
+        { now: this.now() },
+      )
+    })
+    this.runSuffix = '-rerun1'
+    return this.runFromBoard()
   }
 
   /** Mode B: resume a planned board (APPROVED, or between waves). */
@@ -2031,9 +2082,18 @@ export class SwarmEngine {
       return { kind: 'STOP', stop: new Stop('BLOCKED', spawnRefusedText(code, messageOf(error)), taskId) }
     }
     let keepWorktree = false
+    // Fail-fast: a sibling may stop while this one waits in admit; it never starts with an aborted signal.
+    if (isCancelled(slot)) {
+      lease.release()
+      onFirstUsage?.()
+      await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first' }, `${taskId}: cancelled before it started`)
+      return { kind: 'CANCELLED', taskId }
+    }
     if (slot !== undefined) slot.lease = lease
     const signal = slot === undefined ? this.controller.signal : AbortSignal.any([this.controller.signal, slot.controller.signal])
-    const runId = attempt === 0 ? lease.workerId : `${lease.workerId}-retry${attempt}`
+    // v0.1.17 re-run: a re-run's agents carry their own ids, so the failed attempt's ledger entries stay.
+    const base = `${lease.workerId}${this.runSuffix}`
+    const runId = attempt === 0 ? base : `${base}-retry${attempt}`
     const probe: GateProbe = { verifyExit: null, verifyDurationMs: null }
     // Turn-1 context actually seen: the first usage that reports a context size (calibration only).
     let turn1Actual: number | null = null

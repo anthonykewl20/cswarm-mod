@@ -4,7 +4,7 @@
 //   propose --repo <path> (--stdin | --plan-json <json>)
 //   check-approval --repo <path> --mission-hash <sha256>
 //   scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]
-//   run --repo <path> (--mission <json-path | -> | --from-board) [--offline-fallback]
+//   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--offline-fallback]
 //   status --repo <path> [--json]
 //   abort --repo <path> [--json]
 //   reset --repo <path> [--json]
@@ -58,7 +58,7 @@ export const USAGE = [
   '       supervisor-cli propose --repo <path> (--stdin | --plan-json <json>)',
   '       supervisor-cli check-approval --repo <path> --mission-hash <sha256>',
   '       supervisor-cli scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]',
-  '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board) [--offline-fallback]',
+  '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--offline-fallback]',
   '       supervisor-cli status --repo <path> [--json]',
   '       supervisor-cli abort --repo <path> [--json]',
   '       supervisor-cli reset --repo <path> [--json]',
@@ -332,10 +332,11 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       return result.ok ? 0 : 1
     }
     if (command === 'run') {
-      const { rest: valued, on } = takeSwitches(rest, ['--from-board', '--offline-fallback'])
+      const { rest: valued, on } = takeSwitches(rest, ['--from-board', '--rerun-failed', '--offline-fallback'])
       const flags = parseFlags(valued, ['--repo', '--mission'], ['--repo'])
       const fromBoard = on.has('--from-board')
-      if (fromBoard === (flags['--mission'] !== undefined)) throw new CswarmError('USAGE', 'run needs exactly one of --mission or --from-board')
+      const rerun = on.has('--rerun-failed')
+      if ([fromBoard, rerun, flags['--mission'] !== undefined].filter(Boolean).length !== 1) throw new CswarmError('USAGE', 'run needs exactly one of --mission, --from-board or --rerun-failed')
       const apiKey = process.env.ANTHROPIC_API_KEY
       const engine = new SwarmEngine({
         repoRoot: flags['--repo'] as string,
@@ -345,7 +346,7 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
         measure: { offlineFallback: on.has('--offline-fallback'), ...(apiKey === undefined || apiKey === '' ? {} : { apiKey }) },
         onEvent: event => write(event),
       })
-      const result = fromBoard ? await engine.runFromBoard() : await engine.runMission(unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
+      const result = rerun ? await engine.rerunFailed() : fromBoard ? await engine.runFromBoard() : await engine.runMission(unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
       write({ result: { status: result.status, ...(result.reason === undefined ? {} : { reason: result.reason }) } })
       return result.status === 'DONE' || result.status === 'NEEDS_USER' ? 0 : 1
     }

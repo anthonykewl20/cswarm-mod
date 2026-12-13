@@ -168,10 +168,12 @@ describe('a gate error mid-wave', () => {
     expect(blocked).toHaveLength(1)
     expect(blocked[0]?.reason).toContain(detail)
     expect(validateBoardState(board).ok).toBe(true)
-    // Both workers ran: both are in outcomes.jsonl, the faulting one as FAILED.
+    // v0.1.17 fail-fast (user rule): T1's stop cancels T2 before or while it runs; the faulting one is
+    // in outcomes.jsonl as FAILED, and a T2 row, if T2 had started, is ABORTED.
     const rows = telemetryRows(repo.root)
-    expect(rows.map(row => row.task_id).sort()).toEqual(['T1', 'T2'])
+    expect(rows.map(row => row.task_id)).toContain('T1')
     expect((rows.find(row => row.task_id === 'T1')?.actual as { status: string }).status).toBe('FAILED')
+    for (const row of rows.filter(item => item.task_id !== 'T1')) expect((row.actual as { status: string }).status).toBe('ABORTED')
   })
 
   it('a throttled worker ends RATE_LIMITED with an actionable reason', { timeout: SLOW }, async () => {

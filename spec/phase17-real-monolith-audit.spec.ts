@@ -12,9 +12,9 @@ import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import type { BudgetReceipt, MissionOutcome, TaskPacket } from '../shared/schemas'
+import type { BudgetReceipt, MissionOutcome, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { SYMBOL_MAP_HEADER_MAX_LINES, buildSymbolMap, formatSymbolMap } from '../shared/symbol-index'
-import { computeRunTokenSummary } from '../shared/ui-state'
+import { canRerun, computeRunTokenSummary, initialUiState, reduceUiState } from '../shared/ui-state'
 import { archiveTerminalBoard, newestArchivedBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
 import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
@@ -29,7 +29,7 @@ import { buildSessionTools } from '../supervisor/transport'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { planWaves } from '../supervisor/plan-waves'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestsOf, probeVerifyCommands } from '../supervisor/verify-probe'
-import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
@@ -733,5 +733,55 @@ describe('14. live gate run 13 (142k-token repair that changed nothing): a turn-
     expect(run.result.status).toBe('DONE')
     expect(inner.calls.some(call => call.agentRunId.endsWith('-gatefix'))).toBe(false)
     expect(run.board.decisions.some(item => item.decision.includes('verify exits 0') && item.decision.includes('submitted to the gates as DONE'))).toBe(true)
+  })
+})
+
+describe('15. re-run (user choice "Auto re-run"): after a fail-fast stop, one re-run of the failed and cancelled tasks from the staging branch', () => {
+  it('rerunFailed() rewinds the stopped wave, runs only its unfinished tasks once (new -rerun1 ids, the failed attempt kept in the ledger), and a second re-run is refused', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
+    const done = (path: string) => ({ packet: { status: 'DONE', files_changed: [path], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } })
+    let failFirst = true
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.js'] })]),
+      worker: async req => {
+        const id = (req.task as TaskPacket).task_id
+        const path = id === 'T1' ? 'src/a.js' : 'src/b.js'
+        if (id === 'T1' && failFirst) return { outcome: 'FAILED', finalText: 'verify still red' } as never
+        if (id === 'T2' && failFirst) {
+          await new Promise<void>(resolve => { const timer = setTimeout(resolve, 8_000); req.signal?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true }) })
+          return { outcome: 'ABORTED' } as never
+        }
+        writeText(join(req.cwd, path), `export const ${id === 'T1' ? 'a' : 'b'} = 'done'\n`)
+        return done(path) as never
+      },
+    })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }]))
+    const started = Date.now()
+    const first = await runMission(repo, mission, transport)
+    expect(first.result.status).toBe('FAILED')
+    // T1 fails at once, while T2 may still sit in admit: T2 never starts with an aborted signal.
+    expect(Date.now() - started).toBeLessThan(7_000)
+    failFirst = false
+    const events: SwarmEvent[] = []
+    const second = await engineFor(repo, transport, events).rerunFailed()
+    expect(second.status, second.board.escalation?.reason).toBe('DONE')
+    expect(second.board.tasks.T1?.status).toBe('DONE')
+    expect(second.board.tasks.T2?.status).toBe('DONE')
+    const ids = second.board.agent_ledger.map(entry => entry.agent_run_id)
+    expect(ids).toEqual(expect.arrayContaining(['w1-T1', 'w1-T1-rerun1', 'w1-T2-rerun1']))
+    expect(second.board.decisions.some(item => /^RERUN r\d{8}T\d{6}Z-[0-9a-f]{6}: T1, T2 /.test(item.decision))).toBe(true)
+    await expect(engineFor(repo, transport, []).rerunFailed()).rejects.toMatchObject({ code: 'RERUN_NOT_ALLOWED' })
+  })
+})
+
+describe('16. re-run in the Mod: /approve with no staged plan re-runs a FAILED (or rate-limited) run once', () => {
+  const stopped = (boardStatus: 'FAILED' | 'BLOCKED', code: string) => ({ ...initialUiState(), phase: 'BLOCKED' as const, missionId: 'm', pendingApproval: null, blocker: { code, reason: `${code}: x`, taskId: 'T1', logPath: null, partialDiffPath: null, boardStatus } })
+  it('canRerun: a FAILED board or a rate limit, never a prerequisite blocker or a staged plan; RERUN_LAUNCHED starts it', () => {
+    expect(canRerun(stopped('FAILED', 'WORKER_TURN_LIMIT') as never)).toBe(true)
+    expect(canRerun(stopped('BLOCKED', 'RATE_LIMITED') as never)).toBe(true)
+    expect(canRerun(stopped('BLOCKED', 'WORKER_BLOCKER_MISSING_ENV_OR_CRED') as never)).toBe(false)
+    expect(canRerun({ ...stopped('FAILED', 'VERIFY_FAILED'), pendingApproval: { status: 'PENDING_APPROVAL' } } as never)).toBe(false)
+    expect(reduceUiState(stopped('FAILED', 'VERIFY_FAILED') as never, { type: 'RERUN_LAUNCHED' }).phase).toBe('STARTING')
+    expect(reduceUiState(stopped('BLOCKED', 'WORKER_BLOCKER_MISSING_ENV_OR_CRED') as never, { type: 'RERUN_LAUNCHED' }).phase).toBe('BLOCKED')
   })
 })
