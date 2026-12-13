@@ -16,7 +16,7 @@ import type { BudgetReceipt, MissionOutcome, SwarmEvent, TaskPacket } from '../s
 import { SYMBOL_MAP_HEADER_MAX_LINES, buildSymbolMap, formatSymbolMap } from '../shared/symbol-index'
 import { canRerun, computeRunTokenSummary, initialUiState, reduceUiState } from '../shared/ui-state'
 import { archiveTerminalBoard, newestArchivedBoard } from '../supervisor/board-store'
-import { CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_TOO_MUCH_WORK, measureTask } from '../supervisor/measure-task'
+import { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_MUCH_WORK, measureTask } from '../supervisor/measure-task'
 import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
 import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
 import { fileIndexBlock } from '../supervisor/prompts'
@@ -1063,5 +1063,22 @@ describe('27. live run 19 (continuation refused: MUST_SPLIT 47,329 of 46,848, me
     expect(four.max_initial_allowed).toBe(120_000 - (4 * (6_144 + 2_000) + 8_000))
     expect(four.verdict).toBe('ADMIT')
     expect((await measureTask({ manifest: manifest(lines), repo: repo.root, offlineFallback: true, maxTurns: 20 })).max_initial_allowed).toBe(46_848)
+  })
+})
+
+describe('28. live runs 13/15/19/21 (#4150 T1 out of turns at 220-401 words): a sonnet contract with more input->outcome rules than any finished task is refused', () => {
+  // Live data: every finished sonnet task had <= 5 "X -> Y" rules; every #4150 task that ran out of
+  // turns had 8-10. Words did not separate them (run 21 T1: 220 words, 8 rules).
+  const task = (rules: number) => ({
+    task_id: 'T1', title: 'confirm', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [], verify_cmd: 'true',
+    contract: `Change a. ${Array.from({ length: rules }, (_, index) => `case ${index} -> result ${index}`).join('; ')}.`,
+  })
+  it(`ADMIT at ${CONTRACT_MAX_OUTCOME_RULES} rules; ${TASK_TOO_MANY_BEHAVIOURS} above, naming the count and asking for tasks chained by depends_on`, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    expect((await measureTask({ manifest: task(CONTRACT_MAX_OUTCOME_RULES), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
+    await expect(measureTask({ manifest: task(CONTRACT_MAX_OUTCOME_RULES + 1), repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: TASK_TOO_MANY_BEHAVIOURS })
+    await expect(measureTask({ manifest: task(8), repo: repo.root, offlineFallback: true })).rejects.toThrow(/T1's contract specifies 8 input->outcome rules \(over 6\).*depends_on/)
+    // A haiku or opus contract is not limited by this rule.
+    expect((await measureTask({ manifest: { ...task(8), tier: 'haiku', edit_targets: [], read_only_refs: ['src/a.js'] }, repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
   })
 })

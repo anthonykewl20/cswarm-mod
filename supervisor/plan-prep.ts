@@ -1086,7 +1086,7 @@ function listLine(label: string, items: string[], budget: number): string {
 }
 
 /** v0.1.17: the scaffold line for monolith scope files (their Symbol & Slice Map is in the file index). */
-export const MONOLITH_LABEL = '[MONOLITH_SLICE_REQUIRED] (edit_slices from the file index; never move code out; when two would fill over 85% of the context window, split by behavior and put new tests in a new test file; a sonnet contract over 280 words is split by behavior)'
+export const MONOLITH_LABEL = '[MONOLITH_SLICE_REQUIRED] (edit_slices from the file index; never move code out; when two would fill over 85% of the context window, split by behavior and put new tests in a new test file; a sonnet contract over 280 words or 6 input->outcome rules is split by behavior)'
 
 /** The scaffold line for files whose only signal is price arithmetic: not a door, and how it passes. */
 export const MONEY_MATH_LABEL = 'money-math (playbook refactor two_way; one_way needs a test-runner verify_cmd)'

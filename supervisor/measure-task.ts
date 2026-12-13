@@ -600,6 +600,13 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
       `${taskId}'s contract is ${contractWords} words (over ${CONTRACT_WORK_MAX_WORDS}): more work than one ${tierPolicy.maxTurns}-turn worker finished in any live run; split the work into tasks of one behavior each (the later ones depends_on the earlier), do not shorten the contract by dropping detail, then measure each`,
     )
   }
+  const outcomeRules = (manifest.contract.match(/->|→/g) ?? []).length
+  if (verdict === 'ADMIT' && manifest.tier === 'sonnet' && outcomeRules > CONTRACT_MAX_OUTCOME_RULES) {
+    throw new CswarmError(
+      TASK_TOO_MANY_BEHAVIOURS,
+      `${taskId}'s contract specifies ${outcomeRules} input->outcome rules (over ${CONTRACT_MAX_OUTCOME_RULES}): no ${tierPolicy.maxTurns}-turn worker finished that many in any live run; split it into tasks of at most ${CONTRACT_MAX_OUTCOME_RULES} rules each, one behaviour group per task with the tests that prove it (a refactor its own first task; each later task depends_on the one whose code it builds on), then measure each`,
+    )
+  }
   const sliced = Object.keys(editSlices ?? {}).filter(path => manifest.edit_targets.includes(path))
   if (verdict === 'ADMIT' && sliced.length >= 2 && measuredInitial > Math.floor(maxInitialAllowed * CROWDED_SLICED_RATIO)) {
     const cost = sliced.map(path => `${path} ~${sliceWindows.filter(window => window.path === path).reduce((sum, window) => sum + window.tokens, 0)} tokens`)
@@ -706,6 +713,13 @@ export const TASK_TOO_CROWDED = 'TASK_TOO_CROWDED'
 /** v0.1.17: the longest sonnet contract admitted (live: finished <= 243 words, out of turns >= 320). */
 export const CONTRACT_WORK_MAX_WORDS = 280
 export const TASK_TOO_MUCH_WORK = 'TASK_TOO_MUCH_WORK'
+/**
+ * v0.1.17 live runs 13/15/19/21: the most "X -> Y" input->outcome rules a sonnet contract may
+ * specify. Every finished sonnet task had <= 5; every #4150 task that ran out of turns had 8-10
+ * (run 21's T1 at only 220 words had 8). A heuristic from 21 live tasks, between the two groups.
+ */
+export const CONTRACT_MAX_OUTCOME_RULES = 6
+export const TASK_TOO_MANY_BEHAVIOURS = 'TASK_TOO_MANY_BEHAVIOURS'
 
 /** Manifests one --batch call measures. */
 export const MEASURE_BATCH_MAX = 32
