@@ -851,3 +851,20 @@ describe('19. live (user paste): a mission proposed after a BLOCKED or NEEDS_USE
     })
   }
 })
+
+describe('20. live (user paste: PLAN_NOT_WRITTEN, MUST_SPLIT 63,104 of 46,848 on turn 5 of 6): MUST_SPLIT hands the planner a grouping that fits', () => {
+  it('[SPLIT_SUGGESTION] groups the edit targets into tasks that each fit, largest first, every target placed once', async () => {
+    const big = (name: string) => `<?php\nclass ${name} {\n${Array.from({ length: 700 }, (_, index) => `    public function m${index}(): int { return ${index}; } // ${'x'.repeat(10)}`).join('\n')}\n}\n`
+    const files = { 'app/UpdateController.php': big('UpdateController'), 'app/ApexWordPressReads.php': big('ApexWordPressReads'), 'app/ApexCapacityExecution.php': big('ApexCapacityExecution') }
+    const repo = repoWith(files)
+    const result = await measureTask({ manifest: { task_id: 'T1', title: 'core update', tier: 'sonnet', edit_targets: Object.keys(files), read_only_refs: [], depends_on: [], verify_cmd: 'true', contract: 'c' }, repo: repo.root, offlineFallback: true })
+    expect(result.verdict).toBe('MUST_SPLIT')
+    const line = result.warnings.find(item => item.startsWith('[SPLIT_SUGGESTION]'))
+    expect(line, result.warnings.join('\n')).toBeDefined()
+    const groups = [...(line as string).matchAll(/T1([a-z]): \[([^\]]+)\] ~(\d+) tokens/g)]
+    expect(groups.length).toBeGreaterThanOrEqual(2)
+    const placed = groups.flatMap(group => (group[2] as string).split(', '))
+    expect(placed.sort()).toEqual(Object.keys(files).sort())
+    for (const group of groups) expect(Number(group[3])).toBeLessThanOrEqual(result.max_initial_allowed)
+  })
+})

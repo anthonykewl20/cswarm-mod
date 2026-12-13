@@ -579,6 +579,8 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     // v0.1.17 audit: a sliced task over budget names its widest monolith windows and how to narrow them.
     const widest = [...sliceWindows].filter(window => window.fileTokens > SLICE_WINDOW_FILE_MIN_TOKENS).sort((a, b) => b.tokens - a.tokens || a.start - b.start).slice(0, 2)
     if (widest.length > 0) warnings.push(`${SLICE_WINDOW_TOO_WIDE}: ${sliceWindowTooWideMessage(taskId, widest)}`)
+    const split = splitSuggestion(taskId, manifest.edit_targets, pieces, measuredInitial, maxInitialAllowed)
+    if (split !== undefined) warnings.push(split)
   }
   // v0.1.17 live gate (#4150/#4151): a task that fits but leaves a worker no room to read, edit and
   // re-run verify is refused while the planner still measures. T1 over a service monolith and its test
@@ -653,6 +655,43 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
 // CLI
 
 export const MEASURE_USAGE = 'usage: measure-task (--manifest <path> | --batch <manifests.json>) --repo <path> [--commit <sha>] [--offline-fallback] [--strict-exact]'
+
+/**
+ * v0.1.17 live (PLAN_NOT_WRITTEN after three MUST_SPLIT tries): a grouping of the edit targets into
+ * tasks that each fit, first-fit decreasing. Each group carries the base prompt and every piece that
+ * is not an edit target's own (read refs, framing): a ceiling, since a split task may drop refs it
+ * does not need. A target that cannot fit even alone is named so it gets sliced instead.
+ */
+export function splitSuggestion(taskId: string, editTargets: readonly string[], pieces: readonly { kind: string; spec: string; tokens: number }[], measured: number, max: number): string | undefined {
+  if (editTargets.length < 2) return undefined
+  const ownerOf = (spec: string): string | undefined => editTargets.find(path => spec === path || spec.startsWith(`${path}:`) || spec.startsWith(`${path}(`))
+  const own = new Map<string, number>(editTargets.map(path => [path, 0]))
+  let owned = 0
+  for (const piece of pieces) {
+    const owner = ownerOf(piece.spec)
+    if (owner === undefined || piece.kind === 'read_only_ref' || piece.kind === 'upstream_reserve') continue
+    own.set(owner, (own.get(owner) ?? 0) + piece.tokens)
+    owned += piece.tokens
+  }
+  const shared = Math.max(0, measured - owned)
+  const groups: { targets: string[]; tokens: number }[] = []
+  const alone: string[] = []
+  for (const [path, tokens] of [...own].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))) {
+    if (shared + tokens > max) {
+      alone.push(`${path} ~${shared + tokens}`)
+      continue
+    }
+    const group = groups.find(item => item.tokens + tokens <= max)
+    if (group === undefined) groups.push({ targets: [path], tokens: shared + tokens })
+    else {
+      group.targets.push(path)
+      group.tokens += tokens
+    }
+  }
+  if (groups.length < 2 && alone.length === 0) return undefined
+  const named = groups.map((group, index) => `${taskId}${String.fromCharCode(97 + index)}: [${group.targets.join(', ')}] ~${group.tokens} tokens`)
+  return `[SPLIT_SUGGESTION] ${named.join('; ')}${alone.length > 0 ? `; too large even alone (slice it with edit_slices): ${alone.join(', ')}` : ''} (each with the read_only_refs it needs; a later task depends_on the one whose code it uses; measure each)`
+}
 
 /** v0.1.17: the share of max_initial_allowed a task over 2+ sliced monoliths may fill (TASK_TOO_CROWDED above it). */
 export const CROWDED_SLICED_RATIO = 0.85
