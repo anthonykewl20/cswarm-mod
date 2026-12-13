@@ -16,7 +16,7 @@ import type { BudgetReceipt, MissionOutcome, SwarmEvent, TaskPacket } from '../s
 import { SYMBOL_MAP_HEADER_MAX_LINES, buildSymbolMap, formatSymbolMap } from '../shared/symbol-index'
 import { canRerun, computeRunTokenSummary, initialUiState, reduceUiState } from '../shared/ui-state'
 import { archiveTerminalBoard, newestArchivedBoard } from '../supervisor/board-store'
-import { measureTask } from '../supervisor/measure-task'
+import { CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, measureTask } from '../supervisor/measure-task'
 import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
 import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
 import { fileIndexBlock } from '../supervisor/prompts'
@@ -783,5 +783,36 @@ describe('16. re-run in the Mod: /approve with no staged plan re-runs a FAILED (
     expect(canRerun({ ...stopped('FAILED', 'VERIFY_FAILED'), pendingApproval: { status: 'PENDING_APPROVAL' } } as never)).toBe(false)
     expect(reduceUiState(stopped('FAILED', 'VERIFY_FAILED') as never, { type: 'RERUN_LAUNCHED' }).phase).toBe('STARTING')
     expect(reduceUiState(stopped('BLOCKED', 'WORKER_BLOCKER_MISSING_ENV_OR_CRED') as never, { type: 'RERUN_LAUNCHED' }).phase).toBe('BLOCKED')
+  })
+})
+
+describe('17. live gate #4150/#4151 (T1 failed 3 times at 46,511 of 46,848): a task over two sliced monoliths with no room to work is refused at measure time', () => {
+  it(`ADMIT up to ${Math.round(CROWDED_SLICED_RATIO * 100)}% of the cap; above it ${TASK_TOO_CROWDED} names each file's cost and how to split`, { timeout: SLOW }, async () => {
+    const SVC = 'app/Services/SiteHealthService.php'
+    const TEST = 'tests/Unit/Services/SiteHealthServiceTest.php'
+    const repo = repoWith({ [SVC]: phpServiceMonolith(160_000), [TEST]: phpTestMonolith(110_000) })
+    const manifest = (lines: number) => ({
+      task_id: 'T1', title: 'confirm application_health', tier: 'sonnet', edit_targets: [SVC, TEST], read_only_refs: [], depends_on: [],
+      verify_cmd: 'true', contract: 'c',
+      edit_slices: { [SVC]: windows(lines, 'svc'), [TEST]: windows(lines, 'tests') },
+    })
+    // Disjoint 250-line windows 150 lines apart (the per-window cap is 400; close windows merge).
+    const windows = (lines: number, label: string) => Array.from({ length: Math.ceil(lines / 250) }, (_, index) => ({ start_line: index * 400 + 1, end_line: index * 400 + 250, label: `${label}${index}` }))
+    let admitted = 0
+    let crowded: CswarmError | undefined
+    for (let lines = 100; lines <= 4000 && crowded === undefined; lines += 40) {
+      try {
+        const result = await measureTask({ manifest: manifest(lines), repo: repo.root, offlineFallback: true })
+        if (result.verdict === 'MUST_SPLIT') break
+        expect(result.measured_initial).toBeLessThanOrEqual(Math.floor(result.max_initial_allowed * CROWDED_SLICED_RATIO))
+        admitted++
+      } catch (error) {
+        if (!(error instanceof CswarmError) || error.code !== TASK_TOO_CROWDED) throw error
+        crowded = error
+      }
+    }
+    expect(admitted).toBeGreaterThan(0)
+    expect(crowded?.message).toMatch(new RegExp(`T1 edits 2 sliced monoliths \\(${SVC.replace(/\//g, '\\/')} ~\\d+ tokens, ${TEST.replace(/\//g, '\\/')} ~\\d+ tokens\\) and measures \\d+ of \\d+ tokens`))
+    expect(crowded?.message).toContain('split it')
   })
 })

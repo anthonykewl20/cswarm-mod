@@ -2256,9 +2256,22 @@ export class SwarmEngine {
     }
     let next = packet
     if (added.length > 0) {
-      const result = await this.measure({ ...manifestOf(packet), edit_slices: slices }, lease.stagingHead)
+      // v0.1.17 live re-run: a refused re-measure is recorded (it used to end the task without a reason).
+      const refused = async (why: string): Promise<undefined> => {
+        await this.transact(draft => {
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}; windows ${added.join(', ')} do not fit one worker (${why}); no continuation: the task needs a split plan`, 600) })
+        })
+        return undefined
+      }
+      let result: BudgetMeasurement
+      try {
+        result = await this.measure({ ...manifestOf(packet), edit_slices: slices }, lease.stagingHead)
+      } catch (error) {
+        if (error instanceof CswarmError) return refused(`${error.code}: ${oneLine(error.message, 240)}`)
+        throw error
+      }
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })
-      if (result.verdict !== 'ADMIT' || !('receipt_hash' in result)) return undefined
+      if (result.verdict !== 'ADMIT' || !('receipt_hash' in result)) return refused(`MUST_SPLIT: measures ${result.measured_initial} of ${result.max_initial_allowed} tokens`)
       next = { ...packet, edit_slices: slices, receipt_hash: (result as { receipt_hash: string }).receipt_hash }
       await this.transact(
         (draft, list) => {

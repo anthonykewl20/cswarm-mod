@@ -580,6 +580,17 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     const widest = [...sliceWindows].filter(window => window.fileTokens > SLICE_WINDOW_FILE_MIN_TOKENS).sort((a, b) => b.tokens - a.tokens || a.start - b.start).slice(0, 2)
     if (widest.length > 0) warnings.push(`${SLICE_WINDOW_TOO_WIDE}: ${sliceWindowTooWideMessage(taskId, widest)}`)
   }
+  // v0.1.17 live gate (#4150/#4151): a task that fits but leaves a worker no room to read, edit and
+  // re-run verify is refused while the planner still measures. T1 over a service monolith and its test
+  // monolith measured 46,511 of 46,848 and ran out of turns three times; tasks at or under ~78% finished.
+  const sliced = Object.keys(editSlices ?? {}).filter(path => manifest.edit_targets.includes(path))
+  if (verdict === 'ADMIT' && sliced.length >= 2 && measuredInitial > Math.floor(maxInitialAllowed * CROWDED_SLICED_RATIO)) {
+    const cost = sliced.map(path => `${path} ~${sliceWindows.filter(window => window.path === path).reduce((sum, window) => sum + window.tokens, 0)} tokens`)
+    throw new CswarmError(
+      TASK_TOO_CROWDED,
+      `${taskId} edits ${sliced.length} sliced monoliths (${cost.join(', ')}) and measures ${measuredInitial} of ${maxInitialAllowed} tokens (over ${Math.round(CROWDED_SLICED_RATIO * 100)}%), leaving a worker no room to work: split it, one task per monolith (the source change first; the task that updates its existing tests depends_on it), then measure each`,
+    )
+  }
   const breakdown: MeasuredPiece[] = pieces
     .map(({ content: _content, frame: _frame, cacheKey: _cacheKey, ...piece }) => piece)
     .sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes || compareCodeUnits(a.spec, b.spec))
@@ -633,6 +644,10 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
 // CLI
 
 export const MEASURE_USAGE = 'usage: measure-task (--manifest <path> | --batch <manifests.json>) --repo <path> [--commit <sha>] [--offline-fallback] [--strict-exact]'
+
+/** v0.1.17: the share of max_initial_allowed a task over 2+ sliced monoliths may fill (TASK_TOO_CROWDED above it). */
+export const CROWDED_SLICED_RATIO = 0.85
+export const TASK_TOO_CROWDED = 'TASK_TOO_CROWDED'
 
 /** Manifests one --batch call measures. */
 export const MEASURE_BATCH_MAX = 32
