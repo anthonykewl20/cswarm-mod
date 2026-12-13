@@ -16,7 +16,7 @@ import type { BudgetReceipt, MissionOutcome, SwarmEvent, TaskPacket } from '../s
 import { SYMBOL_MAP_HEADER_MAX_LINES, buildSymbolMap, formatSymbolMap } from '../shared/symbol-index'
 import { canRerun, computeRunTokenSummary, initialUiState, reduceUiState } from '../shared/ui-state'
 import { archiveTerminalBoard, newestArchivedBoard } from '../supervisor/board-store'
-import { CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, measureTask } from '../supervisor/measure-task'
+import { CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_TOO_MUCH_WORK, measureTask } from '../supervisor/measure-task'
 import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
 import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
 import { fileIndexBlock } from '../supervisor/prompts'
@@ -812,7 +812,23 @@ describe('17. live gate #4150/#4151 (T1 failed 3 times at 46,511 of 46,848): a t
       }
     }
     expect(admitted).toBeGreaterThan(0)
-    expect(crowded?.message).toMatch(new RegExp(`T1 edits 2 sliced monoliths \\(${SVC.replace(/\//g, '\\/')} ~\\d+ tokens, ${TEST.replace(/\//g, '\\/')} ~\\d+ tokens\\) and measures \\d+ of \\d+ tokens`))
+    expect(crowded?.message).toMatch(new RegExp(`T1 edits 2 sliced monoliths \\(${SVC.replace(/\//g, '\\/')} ~\\d+ tokens, ${TEST.replace(/\//g, '\\/')} ~\\d+ tokens\\) and its starting context measures \\d+ of the \\d+-token context window allowance`))
     expect(crowded?.message).toContain('split it')
+  })
+})
+
+describe('18. live gate run 15 (T1 at 35,008 tokens, a 401-word contract, out of turns): a sonnet contract over the live work limit is refused at measure time', () => {
+  // Live runs: every sonnet task that finished had a contract of <= 243 words; every one that ran out
+  // of its 8 turns had >= 320 (320, 391, 401). Size in tokens did not separate them; contract work did.
+  const task = (words: number) => ({
+    task_id: 'T1', title: 'confirm application_health', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [],
+    verify_cmd: 'true', contract: Array.from({ length: words }, (_, index) => `word${index}`).join(' '),
+  })
+  it(`ADMIT at ${CONTRACT_WORK_MAX_WORDS} words; ${TASK_TOO_MUCH_WORK} above it, asking for a split, not shorter prose`, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    expect((await measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
+    const refused = measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true })
+    await expect(refused).rejects.toMatchObject({ code: TASK_TOO_MUCH_WORK })
+    await expect(measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true })).rejects.toThrow(/split the work .* do not shorten the contract/)
   })
 })

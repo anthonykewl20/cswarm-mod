@@ -583,12 +583,21 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   // v0.1.17 live gate (#4150/#4151): a task that fits but leaves a worker no room to read, edit and
   // re-run verify is refused while the planner still measures. T1 over a service monolith and its test
   // monolith measured 46,511 of 46,848 and ran out of turns three times; tasks at or under ~78% finished.
+  // v0.1.17 live gate (run 15): work, not size. Every sonnet task that finished had a contract of
+  // <= 243 words; every one that ran out of its turns had >= 320 (T1 at 35,008 tokens: 401 words).
+  const contractWords = manifest.contract.split(/\s+/).filter(word => word !== '').length
+  if (verdict === 'ADMIT' && manifest.tier === 'sonnet' && contractWords > CONTRACT_WORK_MAX_WORDS) {
+    throw new CswarmError(
+      TASK_TOO_MUCH_WORK,
+      `${taskId}'s contract is ${contractWords} words (over ${CONTRACT_WORK_MAX_WORDS}): more work than one ${tierPolicy.maxTurns}-turn worker finished in any live run; split the work into tasks of one behavior each (the later ones depends_on the earlier), do not shorten the contract by dropping detail, then measure each`,
+    )
+  }
   const sliced = Object.keys(editSlices ?? {}).filter(path => manifest.edit_targets.includes(path))
   if (verdict === 'ADMIT' && sliced.length >= 2 && measuredInitial > Math.floor(maxInitialAllowed * CROWDED_SLICED_RATIO)) {
     const cost = sliced.map(path => `${path} ~${sliceWindows.filter(window => window.path === path).reduce((sum, window) => sum + window.tokens, 0)} tokens`)
     throw new CswarmError(
       TASK_TOO_CROWDED,
-      `${taskId} edits ${sliced.length} sliced monoliths (${cost.join(', ')}) and measures ${measuredInitial} of ${maxInitialAllowed} tokens (over ${Math.round(CROWDED_SLICED_RATIO * 100)}%), leaving a worker no room to work: split it, one task per monolith (the source change first; the task that updates its existing tests depends_on it), then measure each`,
+      `${taskId} edits ${sliced.length} sliced monoliths (${cost.join(', ')}) and its starting context measures ${measuredInitial} of the ${maxInitialAllowed}-token context window allowance (over ${Math.round(CROWDED_SLICED_RATIO * 100)}%), leaving a worker no room to work: split it, one task per monolith (the source change first; the task that updates its existing tests depends_on it), then measure each`,
     )
   }
   const breakdown: MeasuredPiece[] = pieces
@@ -648,6 +657,9 @@ export const MEASURE_USAGE = 'usage: measure-task (--manifest <path> | --batch <
 /** v0.1.17: the share of max_initial_allowed a task over 2+ sliced monoliths may fill (TASK_TOO_CROWDED above it). */
 export const CROWDED_SLICED_RATIO = 0.85
 export const TASK_TOO_CROWDED = 'TASK_TOO_CROWDED'
+/** v0.1.17: the longest sonnet contract admitted (live: finished <= 243 words, out of turns >= 320). */
+export const CONTRACT_WORK_MAX_WORDS = 280
+export const TASK_TOO_MUCH_WORK = 'TASK_TOO_MUCH_WORK'
 
 /** Manifests one --batch call measures. */
 export const MEASURE_BATCH_MAX = 32
