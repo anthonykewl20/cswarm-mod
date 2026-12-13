@@ -712,3 +712,26 @@ describe('13. fail-fast waves (user rule, live run 6: T3 spent 119k tokens after
     })
   }
 })
+
+describe('14. live gate run 13 (142k-token repair that changed nothing): a turn-limited worker whose verify is green goes to the gates as DONE', () => {
+  const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
+  it('no repair agent runs, the mechanical gates pass, the task merges', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "lim", "private": true, "type": "module" }\n', 'src/limit.js': 'export const clamp = (x, cap) => x\n' })
+    const TEST = 'test/limit.test.js'
+    const VERIFY = `node --test ${TEST}`
+    const inner = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: ['src/limit.js', TEST], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'clamp() exported from src/limit.js' } as never]),
+      worker: req => {
+        writeText(join(req.cwd, 'src/limit.js'), 'export const clamp = (x, cap) => Math.min(x, cap)\n')
+        writeText(join(req.cwd, TEST), "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { clamp } from '../src/limit.js'\n\ntest('clamp keeps the cap', () => assert.equal(clamp(9, 5), 5))\n")
+        return { outcome: 'FAILED', finalText: 'about to report' }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest) => ({ ...(await inner.runAgent(request)), ...(request.role === 'sonnet_coder' ? { error: MAX_TURNS } : {}) }) }
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    expect(run.result.reason, run.board.decisions.map(item => item.decision).join('\n')).toBeUndefined()
+    expect(run.result.status).toBe('DONE')
+    expect(inner.calls.some(call => call.agentRunId.endsWith('-gatefix'))).toBe(false)
+    expect(run.board.decisions.some(item => item.decision.includes('verify exits 0') && item.decision.includes('submitted to the gates as DONE'))).toBe(true)
+  })
+})

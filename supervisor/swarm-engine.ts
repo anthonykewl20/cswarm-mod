@@ -2093,7 +2093,10 @@ export class SwarmEngine {
       const continued = verdict.kind === 'STOP' && !this.controller.signal.aborted && role === 'worker' && lease.packet.tier === 'sonnet' && spent < lease.softCap && failureCodeOf(verdict.stop.reason) === 'WORKER_FAILED' && TURN_LIMIT_ERROR.test((result.error ?? '').trim())
       if (continued && verdict.kind === 'STOP') {
         const next = await this.turnLimitContinuation(lease, runId, verdict.stop)
-        if (next !== undefined) {
+        if (next !== undefined && 'green' in next) {
+          const claimed = { ...result, outcome: 'COMPLETED' as const, error: undefined, packet: { status: 'DONE', files_changed: next.files, verify: { cmd: lease.packet.verify_cmd, exit_code: 0, passed: true, summary: next.summary }, notes: `turn limit reached; the supervisor ran verify (exit 0) and submitted these bytes` } }
+          verdict = await this.postWorkerGate(wave, lease, runId, claimed, peak, probe, role)
+        } else if (next !== undefined) {
           verdict = await this.runGateRepair({ wave, lease: next.lease, role, first: next.first, firstRunId: runId, firstResult: result, input, signal, live })
           keepWorktree = verdict.kind === 'READY'
           return verdict
@@ -2144,7 +2147,7 @@ export class SwarmEngine {
    * with the failure, and every post-turn gate runs again. undefined keeps the WORKER_FAILED stop: no
    * edit to a target, a re-measure over budget, or an abort.
    */
-  private async turnLimitContinuation(lease: SpawnLease, runId: string, first: Stop): Promise<{ lease: SpawnLease; first: Stop } | undefined> {
+  private async turnLimitContinuation(lease: SpawnLease, runId: string, first: Stop): Promise<{ lease: SpawnLease; first: Stop } | { green: true; files: string[]; summary: string } | undefined> {
     const packet = lease.packet
     const taskId = lease.taskId
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
@@ -2161,6 +2164,16 @@ export class SwarmEngine {
     })
     if (run.aborted || this.controller.signal.aborted) return undefined
     const output = stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
+    // v0.1.17 live gate (run 13): verify already passes. The bytes go to the gates as a DONE claim;
+    // a missing proof (red-on-base test, contract check) comes back as a named gate failure.
+    if (run.exitCode === 0) {
+      const files = touched.split('\n').map(line => line.slice(3).trim()).filter(line => line !== '').map(line => line.replace(/^"|"$/g, ''))
+      const summary = oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-2).join(' | '), 300) || 'exit 0'
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits 0 (${summary}); submitted to the gates as DONE`, 600) })
+      })
+      return { green: true, files, summary }
+    }
     const slices: EditSlices = Object.fromEntries(Object.entries(packet.edit_slices ?? {}).map(([path, list]) => [path, [...list]]))
     const added: string[] = []
     for (const [path, own] of Object.entries(slices)) {
