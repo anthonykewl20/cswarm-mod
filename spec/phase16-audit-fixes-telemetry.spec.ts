@@ -319,16 +319,18 @@ describe('P1-9-fix F2/F5: setup-time BLOCKED outcomes and re-runs', () => {
     expect(read.mission_runs).toHaveLength(2)
   })
 
-  it('P1-9j: a setup error after the board exists (EEXIST at .swarm/wt) writes a BLOCKED row; BOARD_EXISTS for the next mission writes none', { timeout: SLOW }, async () => {
+  it('P1-9j: a setup error after the board exists (EEXIST at .swarm/wt) writes a BLOCKED row and ends the board BLOCKED; the next mission archives it and starts', { timeout: SLOW }, async () => {
     const { repo, mission } = setup()
     repo.write('.swarm/wt', 'a file where the worktree dir should be\n')
     await expect(runMission(repo, mission, giveUp())).rejects.toBeDefined()
     const rows = allMissionLines(repo.root)
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ terminal_status: 'BLOCKED', failure_code: 'INTERNAL_ERROR', run_seq: 1, first_pass_yield: null, orch_tokens: 0 })
-    // the board is left behind (APPROVED): a second mission is refused before it starts, and writes no row
-    await expect(runMission(repo, missionOf(anchorOf(['OC-1'], []), { mission_id: 'second-mission' }), giveUp())).rejects.toMatchObject({ code: 'BOARD_EXISTS' })
-    expect(allMissionLines(repo.root)).toHaveLength(1)
+    // v0.1.17 live (run 17): the board ends BLOCKED, never an APPROVED orphan; the next mission
+    // archives it and starts (here it meets the same planted file and writes its own BLOCKED row).
+    expect(JSON.parse(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')).status).toBe('BLOCKED')
+    await expect(runMission(repo, missionOf(anchorOf(['OC-1'], []), { mission_id: 'second-mission' }), giveUp())).rejects.not.toMatchObject({ code: 'BOARD_EXISTS' })
+    expect(allMissionLines(repo.root)).toHaveLength(2)
     expect(existsSync(outcomesPath(repo.root))).toBe(true)
   })
 })

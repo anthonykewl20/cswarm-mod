@@ -935,3 +935,21 @@ describe('23. live run 17 (stopped before any agent: STAGING_BRANCH_EXISTS from 
     expect(() => initStagingWorktree(repo.root, MISSION_ID, git(repo.root, ['rev-parse', 'HEAD']).stdout.toString('utf8').trim())).not.toThrow()
   })
 })
+
+describe('24. live run 17 (setup stop STAGING_BRANCH_EXISTS left the new board APPROVED with no supervisor: an orphan)', () => {
+  it('a setup stop after the board exists ends the board BLOCKED with the reason', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const head = git(repo.root, ['rev-parse', 'HEAD']).stdout.toString('utf8').trim()
+    git(repo.root, ['branch', `swarm/${MISSION_ID}`, head])
+    git(repo.root, ['worktree', 'add', '--quiet', join(repo.root, '..', `wt-${Date.now()}`), `swarm/${MISSION_ID}`])
+    const side = git(repo.root, ['worktree', 'list', '--porcelain']).stdout.toString('utf8').split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice(9)).find(path => path !== repo.root) as string
+    writeText(join(side, 'src/a.js'), 'export const a = 2\n')
+    git(side, ['commit', '-qam', 'left over'])
+    git(repo.root, ['worktree', 'remove', '--force', side])
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'] })]) })
+    await expect(runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)).rejects.toMatchObject({ code: 'STAGING_BRANCH_EXISTS' })
+    const board = JSON.parse(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')) as { status: string; escalation?: { reason: string } }
+    expect(board.status).toBe('BLOCKED')
+    expect(board.escalation?.reason).toMatch(/^STAGING_BRANCH_EXISTS: /)
+  })
+})

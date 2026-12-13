@@ -862,6 +862,20 @@ export class SwarmEngine {
       } catch {
         boardStatus = undefined
       }
+      // v0.1.17 live (run 17): a setup stop after this run wrote its board ends that board BLOCKED;
+      // left APPROVED, it read as an orphan with no supervisor.
+      if (!NOT_STARTED_CODES.has(code) && boardStatus === 'APPROVED' && this.runId !== undefined) {
+        try {
+          await updateBoard(this.repoRoot, draft => {
+            if (draft.run_id !== this.runId) return
+            draft.status = 'BLOCKED'
+            draft.escalation = { at: this.now().toISOString(), reason }
+          }, { now: this.now() })
+          boardStatus = readBoard(this.repoRoot).status
+        } catch {
+          // The BLOCKED event below still goes out.
+        }
+      }
       this.releaseStaging()
       // v0.1.16: a setup stop after the mission has a board is a terminal BLOCKED run; one refused before it starts (BOARD_EXISTS, BOARD_NOT_*) is not.
       if (!NOT_STARTED_CODES.has(code) && boardStatus !== undefined) await this.recordMissionOutcome('BLOCKED', failureCodeOf(reason))
