@@ -47,7 +47,7 @@ import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckWarnings } from './plan-check'
 import type { PlanCheckTask, PlanWarning } from './plan-check'
-import { missionLiteralsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
+import { missionCorpusOf, missionLiteralsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
   CswarmError,
@@ -157,6 +157,17 @@ function readTasks(path: string, issues: PlanIssue[], env?: VerifyCmdEnv): Candi
 async function probeOrFail(list: readonly unknown[], probe: VerifyProbeOptions, env: VerifyCmdEnv): Promise<void> {
   const broken = await probeVerifyCommands(list, { ...probe, env })
   if (broken.length > 0) fail(broken)
+}
+
+/** The board's mission as the probe's corpus; no readable mission, no pre-existing-red check. */
+function missionCorpusOption(root: string, boardPath: string): { missionCorpus?: string } {
+  try {
+    const board = JSON.parse(readFileSync(boardPath, 'utf8')) as { mission?: unknown }
+    if (typeof board.mission !== 'object' || board.mission === null) return {}
+    return { missionCorpus: missionCorpusOf(root, board.mission as never) }
+  } catch {
+    return {}
+  }
 }
 
 function parseTasks(list: readonly unknown[], issues: PlanIssue[], env?: VerifyCmdEnv): Candidate[] {
@@ -805,7 +816,7 @@ export async function planWaves(options: PlanOptions): Promise<PlanResult> {
     // The $0 dry run, outside the lock; a command the static lints refuse is never run (no npx
     // download): probeVerifyCommands skips it and the locked parse reports it.
     const env = verifyCmdEnvOf(root)
-    await probeOrFail(readTaskList(options.tasksPath), options.probe, env)
+    await probeOrFail(readTaskList(options.tasksPath), { ...options.probe, ...missionCorpusOption(root, options.boardPath) }, env)
   }
   return withBoardLock(root, () => planWavesLocked(options, root, maxPerWave))
 }
@@ -1056,7 +1067,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
   }
   if (options.probe !== undefined) {
     // As planWaves: statically refused commands are skipped by the probe, never run.
-    await probeOrFail(options.tasks, options.probe, verifyCmdEnvOf(root))
+    await probeOrFail(options.tasks, { ...options.probe, ...missionCorpusOption(root, join(root, '.swarm', 'board.json')) }, verifyCmdEnvOf(root))
   }
   return withBoardLock(root, () => {
     const { policy, policyHash } = loadPolicy(options.policyPath)

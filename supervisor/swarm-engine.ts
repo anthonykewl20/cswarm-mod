@@ -107,7 +107,7 @@ import { dynamicReserveOf, measureTask } from './measure-task'
 import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
-import { breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
+import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
 import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, rowModelFile, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH } from '../shared/verify-paths'
@@ -2175,9 +2175,14 @@ export class SwarmEngine {
         { packets: true },
       )
     }
-    const failing = oneLine(output.split('\n').filter(line => /fail|error|assert|expected|actual|not ok/i.test(line)).slice(0, 12).join(' | '), 900)
+    // v0.1.17 live gate (run 6): a filter that matches no test ("No tests executed!") is named as such,
+    // so the pass writes the tests the contract names instead of spending its turns looking for a bug.
+    const selectsNone = run.exitCode !== 0 && NO_TESTS_SELECTED.test(output)
+    const failing = selectsNone
+      ? `verify selects no test (${oneLine(NO_TESTS_SELECTED.exec(output)?.[0] ?? '', 60)}): write the tests your contract names so \`${packet.verify_cmd}\` selects and runs them`
+      : oneLine(output.split('\n').filter(line => /fail|error|assert|expected|actual|not ok|exception/i.test(line)).slice(0, 12).join(' | '), 900) || oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-6).join(' | '), 600)
     await this.transact(draft => {
-      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}; ${added.length === 0 ? 'no new window' : `windows added: ${added.join(', ')}`}`, 600) })
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}${selectsNone ? ' (verify selects no test)' : ''}; ${added.length === 0 ? 'no new window' : `windows added: ${added.join(', ')}`}`, 600) })
     })
     const stop = new Stop('FAILED', `WORKER_TURN_LIMIT: ${taskId}: ${runId} used ${lease.maxTurns} turns before DONE; \`${packet.verify_cmd}\` exits ${run.exitCode}: ${failing || 'see the log'}`, taskId, relative(this.repoRoot, logPath))
     const widened = next === packet ? lease : (Object.create(lease, { packet: { value: next }, editTargets: { value: next.edit_targets } }) as SpawnLease)
@@ -3108,7 +3113,7 @@ export class SwarmEngine {
     const logRel = relative(this.repoRoot, logPath)
     if (replay.verdict === 'PASS') {
       await this.transact(draft => {
-        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`BASE_REGRESSION_REPLAY ${taskId}: the base versions of ${legacyTests.join(', ')} still pass on the new code (log ${logRel})`, 600) })
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(replay.selectsNone === true ? `BASE_REGRESSION_REPLAY ${taskId}: \`${packet.verify_cmd}\` selects none of the base tests of ${legacyTests.join(', ')}: nothing to replay (log ${logRel})` : `BASE_REGRESSION_REPLAY ${taskId}: the base versions of ${legacyTests.join(', ')} still pass on the new code (log ${logRel})`, 600) })
       })
       return undefined
     }

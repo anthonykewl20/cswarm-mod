@@ -162,8 +162,13 @@ export function changedBetween(cwd: string, base: string, head = 'HEAD'): Change
   return list.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 }
 
+/** v0.1.17 live gate (run 6): a test runner's "nothing matched" line (PHPUnit, Pest, Jest, Vitest, pytest, node --test). */
+export const NO_TESTS_SELECTED = /No tests executed!?|No tests found|No test files found|no tests ran|collected 0 items|^\S*\s*tests 0\s*$/im
+
 export type BaseReplayResult = {
   verdict: 'PASS' | 'BROKEN' | 'INCONCLUSIVE'
+  /** The command selected none of the base tests (a filter on tests the task adds): nothing to replay. */
+  selectsNone?: boolean
   exitCode: number | null
   timedOut: boolean
   aborted: boolean
@@ -267,8 +272,10 @@ export async function runBaseRegressionReplay(input: {
   } catch {
     log = ''
   }
+  const selectsNone = run.exitCode !== 0 && !run.timedOut && !run.aborted && NO_TESTS_SELECTED.test(log)
   return {
-    verdict: red === 'PASSED_ON_BASE' ? 'PASS' : red === 'RED' ? 'BROKEN' : 'INCONCLUSIVE',
+    verdict: red === 'PASSED_ON_BASE' || selectsNone ? 'PASS' : red === 'RED' ? 'BROKEN' : 'INCONCLUSIVE',
+    ...(selectsNone ? { selectsNone: true } : {}),
     exitCode: run.exitCode,
     timedOut: run.timedOut,
     aborted: run.aborted,

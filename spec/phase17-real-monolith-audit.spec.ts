@@ -27,6 +27,8 @@ import type { AgentTransport, AgentTransportRequest } from '../supervisor/transp
 import { missionLiteralsOf } from '../supervisor/plan-prep'
 import { buildSessionTools } from '../supervisor/transport'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
+import { planWaves } from '../supervisor/plan-waves'
+import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestsOf, probeVerifyCommands } from '../supervisor/verify-probe'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
@@ -548,3 +550,80 @@ describe('8. live gate run 5 (WORKER_FAILED at 8/8 turns): a turn-limited worker
     expect(idle.calls.some(call => call.agentRunId.endsWith('-gatefix'))).toBe(false)
   })
 })
+
+describe('9. live gate run 6 (gate repair changed nothing): a verify that selects no test is named, and the continuation is told to write the tests', () => {
+  // Live #4150/#4151 run 6: T1a's verify filtered on tests it never wrote ("No tests executed!", exit 1);
+  // the continuation summarised the failure as "-" and its 4-turn repair edited nothing.
+  const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
+  const SRC = 'src/limit.js'
+  const TEST = 'test/limit.test.js'
+  const VERIFY = `grep -q "clamp keeps the cap" ${TEST} 2>/dev/null && node --test ${TEST} || { echo "No tests executed!"; exit 1; }`
+
+  it('the WORKER_TURN_LIMIT reason and the repair prompt say the verify selects no test, and the written test finishes the task', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "lim", "private": true, "type": "module" }\n', [SRC]: 'export const clamp = (x, cap) => x\n', [TEST]: "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { clamp } from '../src/limit.js'\n\ntest('clamp passes small values', () => assert.equal(clamp(1, 5), 1))\n" })
+    const inner = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [SRC, TEST], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'clamp() exported from src/limit.js' } as never]),
+      worker: req => {
+        if (req.agentRunId.endsWith('-gatefix')) {
+          writeText(join(req.cwd, TEST), `${readFileSync(join(req.cwd, TEST), 'utf8')}test('clamp keeps the cap', () => assert.equal(clamp(9, 5), 5))\n`)
+          return { packet: { status: 'DONE', files_changed: [SRC, TEST], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'wrote the clamp test' } }
+        }
+        writeText(join(req.cwd, SRC), 'export const clamp = (x, cap) => Math.min(x, cap)\n')
+        return { outcome: 'FAILED', finalText: 'Next I will write the test.' }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest) => ({ ...(await inner.runAgent(request)), ...(request.role === 'sonnet_coder' && !request.agentRunId.endsWith('-gatefix') ? { error: MAX_TURNS } : {}) }) }
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    expect(run.result.reason, run.board.decisions.map(item => item.decision).join('\n')).toBeUndefined()
+    expect(run.result.status).toBe('DONE')
+    const fix = inner.calls.find(call => call.agentRunId.endsWith('-gatefix'))
+    expect(fix?.prompt.userMessage).toContain('selects no test')
+    expect(run.board.decisions.some(item => item.decision.includes('verify selects no test'))).toBe(true)
+  })
+})
+
+describe('10. live gate run 8 (#4058): a verify_cmd that is already red on a test the mission never asked to fix is refused at plan time', () => {
+  // Live run 8: T1's filter included ServerErrorEventCatalogTest, red on base (ticket #4146, not this
+  // mission); the worker did its task, verify stayed red, WORKER_REPORTED_FAILED. The probe had seen it.
+  const PHPUNIT_RED = '#!/bin/sh\nprintf "PHPUnit 12.5.20\\n\\nThere was 1 failure:\\n\\n1) Tests\\\\Unit\\\\Logging\\\\ServerErrorEventCatalogTest::test_the_catalog_matches\\nfixed event issued but not catalogued\\n\\nFAILURES!\\nTests: 37, Assertions: 90, Failures: 1.\\n"\nexit 1\n'
+  const task = (task_id: string, edit_targets: string[]) => ({ task_id, verify_cmd: 'sh bin/phpunit-red', contract: 'c', edit_targets })
+  function redRepo(): TempRepo {
+    const repo = tempRepo()
+    repo.write('bin/phpunit-red', PHPUNIT_RED)
+    repo.write('backend/app/Logging/ServerErrorEventPolicy.php', '<?php\n')
+    repo.commit('base')
+    return repo
+  }
+
+  it('failingTestsOf reads PHPUnit, pytest and Jest/Vitest failure lines', () => {
+    expect(failingTestsOf('1) Tests\\Unit\\Logging\\ServerErrorEventCatalogTest::test_x\nfoo\n2) Tests\\Feature\\AlphaTest::test_y with data set #1')).toEqual(['ServerErrorEventCatalogTest', 'AlphaTest'])
+    expect(failingTestsOf('FAILED tests/test_rate.py::test_take - AssertionError\n FAIL  src/limit.test.ts > clamp')).toEqual(['tests/test_rate.py', 'src/limit.test.ts'])
+  })
+
+  it('an unrelated red test is refused with its name; the same red test is accepted when the mission names it or the task edits its file', async () => {
+    const repo = redRepo()
+    const run = (tasks: object[], missionCorpus: string) => probeVerifyCommands(tasks, { cwd: repo.root, cache: new Map(), logDir: tempDirOf(repo), missionCorpus })
+    const refused = await run([task('T1', ['backend/app/Logging/ServerErrorEventPolicy.php'])], 'approve exception_class and user_id for alert.notification_failed')
+    expect(refused.map(issue => [issue.code, issue.task_id])).toEqual([[PLAN_VERIFY_CMD_PREEXISTING_RED, 'T1']])
+    expect(refused[0]?.message).toContain('ServerErrorEventCatalogTest')
+    expect(await run([task('T1', ['backend/app/Logging/ServerErrorEventPolicy.php'])], '#4146 ServerErrorEventCatalogTest red on development')).toEqual([])
+    expect(await run([task('T1', ['backend/tests/Unit/Logging/ServerErrorEventCatalogTest.php'])], 'unrelated')).toEqual([])
+  })
+
+  it('plan_waves reads the mission from the board and refuses before taking the lock', async () => {
+    const repo = redRepo()
+    const dir = tempDirOf(repo)
+    const tasksPath = join(dir, 'tasks.json')
+    const boardPath = join(dir, 'board.json')
+    writeFileSync(tasksPath, JSON.stringify({ tasks: [{ ...task('T1', ['backend/app/Logging/ServerErrorEventPolicy.php']), title: 't', tier: 'sonnet', read_only_refs: [], depends_on: [] }] }))
+    writeFileSync(boardPath, JSON.stringify({ mission: { mission_id: 'notification-failed-context', goal: 'approve exception_class for alert.notification_failed' } }))
+    await expect(planWaves({ repo: repo.root, tasksPath, boardPath, probe: { cwd: repo.root, cache: new Map(), logDir: dir } } as never)).rejects.toMatchObject({ code: PLAN_VERIFY_CMD_PREEXISTING_RED })
+  })
+})
+
+function tempDirOf(repo: TempRepo): string {
+  // Inside the temp repo (cleaned with it); .git/ keeps the probe's logs out of the work tree.
+  const dir = join(repo.root, '.git', 'probe-logs')
+  mkdirSync(dir, { recursive: true })
+  return dir
+}

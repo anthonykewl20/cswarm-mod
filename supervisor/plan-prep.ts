@@ -168,6 +168,23 @@ export function missionLiteralsOf(repoRoot: string, mission: PlanScaffoldMission
   return [...out].slice(0, LITERALS_MAX)
 }
 
+/**
+ * v0.1.17 live gate (run 8): the mission's own words as one text (its texts, its proof commands and
+ * the hydrated context file), for the verify probe to tell a red test the mission asks for from one
+ * it never mentions.
+ */
+export function missionCorpusOf(repoRoot: string, mission: PlanScaffoldMission): string {
+  const record = unwrapMission(mission)
+  const anchor = isRecord(record.outcome_anchor) ? record.outcome_anchor : {}
+  const parts = [...missionTexts(record), ...strings(record.verify), ...fieldsOf(anchor.proof_contract, 'cmd')]
+  const id = typeof record.mission_id === 'string' ? record.mission_id : typeof record.id === 'string' ? record.id : undefined
+  if (id !== undefined && SAFE_ID.test(id) && !id.includes('..')) {
+    const context = readCapped(join(repoRoot, '.swarm', 'context', `${id}-context.md`), CONTEXT_MAX_BYTES)
+    if (context !== undefined) parts.push(context)
+  }
+  return parts.join('\n')
+}
+
 function unwrapMission(mission: PlanScaffoldMission): Record<string, unknown> {
   const record = mission as Record<string, unknown>
   return isRecord(record.mission) ? record.mission : record

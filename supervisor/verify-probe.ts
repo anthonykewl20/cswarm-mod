@@ -13,10 +13,15 @@ import type { BaselineProbeVerdict, VerifyCmdEnv } from '../shared/task-audit'
 import { runDeterministicCommand } from './deterministic-runner'
 
 export const PLAN_VERIFY_CMD_BROKEN_ON_BASE = 'PLAN_VERIFY_CMD_BROKEN_ON_BASE'
+/**
+ * v0.1.17 live gate (run 8): the command runs, but a test it selects is already red on the base, the
+ * task edits no file of that test and the mission never names it: no worker can turn it green.
+ */
+export const PLAN_VERIFY_CMD_PREEXISTING_RED = 'PLAN_VERIFY_CMD_PREEXISTING_RED'
 /** The dry run's cap: long suites are inconclusive, never refused. */
 export const VERIFY_PROBE_TIMEOUT_MS = 10_000
 
-export type VerifyProbeResult = { verdict: BaselineProbeVerdict; exitCode: number; durationMs: number; evidence?: string }
+export type VerifyProbeResult = { verdict: BaselineProbeVerdict; exitCode: number; durationMs: number; evidence?: string; failing?: string[] }
 /** One mission's probe results by `cwd \0 cmd`: each command runs at most once per mission. */
 export type VerifyProbeCache = Map<string, VerifyProbeResult>
 
@@ -32,9 +37,11 @@ export type VerifyProbeOptions = {
   env?: VerifyCmdEnv
   /** Called after each run: restores the clean tree (a probe must leave no file behind). */
   afterRun?: () => void
+  /** The mission's own words (goal, checks, anchor, context file): a red test it names is the work. */
+  missionCorpus?: string
 }
 
-export type VerifyProbeIssue = { code: typeof PLAN_VERIFY_CMD_BROKEN_ON_BASE; message: string; task_id: string }
+export type VerifyProbeIssue = { code: typeof PLAN_VERIFY_CMD_BROKEN_ON_BASE | typeof PLAN_VERIFY_CMD_PREEXISTING_RED; message: string; task_id: string }
 
 function cacheKey(cwd: string, cmd: string): string {
   return `${cwd}\0${cmd}`
@@ -68,6 +75,7 @@ function namesCreatedFile(evidence: string | undefined, path: string): boolean {
 export async function probeVerifyCommands(tasks: readonly unknown[], options: VerifyProbeOptions): Promise<VerifyProbeIssue[]> {
   const byCmd = new Map<string, string[]>()
   const creates = new Map<string, string[]>()
+  const editTargets = new Map<string, string[]>()
   for (const item of tasks) {
     if (typeof item !== 'object' || item === null) continue
     const task = item as { task_id?: unknown; verify_cmd?: unknown; contract?: unknown; edit_targets?: unknown }
@@ -77,6 +85,7 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
     // Files the task creates: a command that runs one of them cannot run before the worker writes it.
     const targets = Array.isArray(task.edit_targets) ? task.edit_targets.filter((path): path is string => typeof path === 'string') : []
     creates.set(task.task_id, targets.filter(path => !existsSync(join(options.cwd, path))))
+    editTargets.set(task.task_id, targets)
   }
   const issues: VerifyProbeIssue[] = []
   for (const [cmd, ids] of byCmd) {
@@ -105,8 +114,21 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
         // The excerpt stands in.
       }
       const verdict = classifyBaselineProbe({ exitCode: run.exitCode, timedOut: run.timedOut, output })
-      result = { verdict: verdict.verdict, exitCode: run.exitCode, durationMs: run.durationMs, ...(verdict.evidence === undefined ? {} : { evidence: verdict.evidence }) }
+      const failing = verdict.verdict === 'failing' ? failingTestsOf(output) : []
+      result = { verdict: verdict.verdict, exitCode: run.exitCode, durationMs: run.durationMs, ...(verdict.evidence === undefined ? {} : { evidence: verdict.evidence }), ...(failing.length === 0 ? {} : { failing }) }
       options.cache.set(key, result)
+    }
+    if (result.verdict === 'failing' && result.failing !== undefined && options.missionCorpus !== undefined) {
+      for (const id of ids) {
+        const unrelated = result.failing.filter(name => !testIsTheWork(name, editTargets.get(id) ?? [], options.missionCorpus as string))
+        if (unrelated.length === 0) continue
+        issues.push({
+          code: PLAN_VERIFY_CMD_PREEXISTING_RED,
+          task_id: id,
+          message: `task ${id}: verify_cmd \`${cmd}\` is already red on the clean base on ${unrelated.slice(0, 6).join(', ')}, which the task does not edit and the mission does not name, so no worker can turn it green; narrow the command to the tests this task writes or changes`,
+        })
+      }
+      continue
     }
     if (result.verdict !== 'broken') continue
     for (const id of ids) {
@@ -119,4 +141,31 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
     }
   }
   return issues
+}
+
+/** At most this many failing test names are read from one probe log. */
+const FAILING_TESTS_MAX = 24
+
+/**
+ * The failing tests a runner names: PHPUnit/Pest `1) Ns\\ClassTest::method` (the class), pytest
+ * `FAILED path::name`, Jest/Vitest ` FAIL  path` (the file). Deduplicated, in output order.
+ */
+export function failingTestsOf(output: string): string[] {
+  const out = new Set<string>()
+  for (const line of output.split('\n')) {
+    const php = /^\d+\) (?:[A-Za-z_][\w]*\\)*([A-Za-z_]\w*)::\w+/.exec(line)
+    const py = /^FAILED ([\w./-]+\.py)::/.exec(line)
+    const js = /^\s*FAIL\s+([\w./-]+\.[cm]?[jt]sx?)\b/.exec(line)
+    const name = php?.[1] ?? py?.[1] ?? js?.[1]
+    if (name !== undefined) out.add(name)
+    if (out.size >= FAILING_TESTS_MAX) break
+  }
+  return [...out]
+}
+
+/** A red test is the task's work when the task edits its file or the mission names it. */
+function testIsTheWork(name: string, editTargets: readonly string[], corpus: string): boolean {
+  const stem = (name.split('/').pop() ?? name).replace(/\.[^.]+$/, '')
+  if (editTargets.some(path => path === name || (path.split('/').pop() ?? '').replace(/\.[^.]+$/, '') === stem)) return true
+  return corpus.includes(name) || new RegExp(`\\b${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(corpus)
 }
