@@ -343,7 +343,7 @@ describe('4. bounded orchestrator planning', () => {
     expect(JSON.parse(execFileSync('node', [join(CLI, '..', 'measure-task.mjs'), '--manifest', one, '--repo', repo.root, '--offline-fallback'], { encoding: 'utf8' }).trim())).toMatchObject({ ok: true, verdict: 'ADMIT' })
   })
 
-  it('/swarm path, real transport: a turn-1 report_plan_blocker ends the run NEEDS_USER with 0 workers; maxTurns 6; the hydrated context is in the prompt', { timeout: SLOW }, async () => {
+  it('/swarm path, real transport: a turn-1 report_plan_blocker ends the run NEEDS_USER with 0 workers; maxTurns 8; the hydrated context is in the prompt', { timeout: SLOW }, async () => {
     const repo = repoWith()
     writeFileSync(join(repo.root, '.gitignore'), '.swarm/\n')
     repo.commit('ignore swarm')
@@ -358,7 +358,7 @@ describe('4. bounded orchestrator planning', () => {
     expect(sdk.answers).toEqual([{ name: 'report_plan_blocker', text: expect.stringMatching(/^PLAN_BLOCKER_RECORDED/), isError: false }])
     expect(result.status).toBe('NEEDS_USER')
     expect(seen.map(call => call.role)).toEqual(['opus_orchestrator'])
-    expect(seen[0]?.maxTurns).toBe(6)
+    expect(seen[0]?.maxTurns).toBe(8)
     expect(seen[0]?.userMessage).toContain('<MISSION_CONTEXT>\n# Mission context')
     const needs = ofType(events, 'NEEDS_USER')
     expect(needs).toHaveLength(1)
@@ -367,11 +367,11 @@ describe('4. bounded orchestrator planning', () => {
     expect(readBoard(repo.root).escalation?.reason).toMatch(/^PLAN_BLOCKER_MISSING_TICKET_SPEC: /)
   })
 
-  it('real transport: survey tools answer TURN_FREEZE from turn 5; measure_task (batched), plan_waves and report_plan_blocker still answer', async () => {
+  it('real transport: survey tools answer TURN_FREEZE from turn 7; measure_task (batched), plan_waves and report_plan_blocker still answer', async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 1\n', 'src/b.ts': 'export const b = 1\n' })
     const measured: Record<string, unknown>[] = []
     const steps: Step[] = [{ turn: true }, { call: 'read_slice', args: { path: 'src/a.ts' } }]
-    for (let turn = 2; turn <= 5; turn++) steps.push({ turn: true })
+    for (let turn = 2; turn <= 7; turn++) steps.push({ turn: true })
     steps.push(
       { call: 'read_slice', args: { path: 'src/a.ts' } },
       { call: 'grep_repo', args: { pattern: 'const' } },
@@ -383,14 +383,14 @@ describe('4. bounded orchestrator planning', () => {
     const anchor = anchorOf(['OC-1'], [])
     const prompt = buildOrchestratorPrompt({ mission: missionOf(anchor), anchor, base_commit: repo.git('rev-parse', 'HEAD'), staging_head: repo.git('rev-parse', 'HEAD'), mode: { kind: 'INITIAL' } })
     const result = await new SdkAgentTransport({ sdkQueryFn: sdk.query, mcpServerFactory: sdk.factory }).runAgent({
-      role: 'opus_orchestrator', agentRunId: 'orch-w1', ledgerRole: 'orchestrator', missionId: 'csv-export', wave: 0, taskTitle: 'Plan mission waves', prompt, repoRoot: repo.root, cwd: repo.root, maxTurns: 6,
+      role: 'opus_orchestrator', agentRunId: 'orch-w1', ledgerRole: 'orchestrator', missionId: 'csv-export', wave: 0, taskTitle: 'Plan mission waves', prompt, repoRoot: repo.root, cwd: repo.root, maxTurns: 8,
       orchestrator: { measureTask: async candidate => (measured.push(candidate), { verdict: 'ADMIT', receipt_hash: `r-${String(candidate.task_id)}` }), planWaves: async () => ({ ok: true }) },
     })
     const [early, frozenRead, frozenGrep, batch, badCode, blocker] = sdk.answers
     expect(early?.isError).toBe(false)
     expect(early?.text).toContain('export const a = 1')
-    expect(frozenRead).toMatchObject({ isError: true, text: expect.stringMatching(/^TURN_FREEZE: turn 5 of 6; read_slice is closed/) })
-    expect(frozenGrep).toMatchObject({ isError: true, text: expect.stringMatching(/^TURN_FREEZE: turn 5 of 6; grep_repo is closed/) })
+    expect(frozenRead).toMatchObject({ isError: true, text: expect.stringMatching(/^TURN_FREEZE: turn 7 of 8; read_slice is closed/) })
+    expect(frozenGrep).toMatchObject({ isError: true, text: expect.stringMatching(/^TURN_FREEZE: turn 7 of 8; grep_repo is closed/) })
     expect(batch?.isError).toBe(false)
     expect(measured.map(item => item.task_id)).toEqual(['T1', 'T2'])
     expect(batch?.text).toMatch(/T1: [\s\S]*T2: /)

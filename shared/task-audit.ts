@@ -261,5 +261,10 @@ export type PlanBlockerCode = (typeof PLAN_BLOCKER_CODES)[number]
 export type PlanBlocker = { code: PlanBlockerCode; reason: string; missing_items: string[] }
 
 /** The orchestrator's turn budget, and the turn from which only planning tools answer. */
-export const ORCHESTRATOR_MAX_TURNS = 6
-export const ORCHESTRATOR_FREEZE_TURN = 5
+/**
+ * v0.1.17 live runs 16-22 (user choice "8 turns, freeze at 7"): the planner used 6/6 turns in 6 of 7
+ * runs and wrote no plan in 2; it measures from about turn 4, and each size or behaviour refusal
+ * costs a turn. Two more rounds to measure, fix and plan; survey tools still close two turns early.
+ */
+export const ORCHESTRATOR_MAX_TURNS = 8
+export const ORCHESTRATOR_FREEZE_TURN = 7

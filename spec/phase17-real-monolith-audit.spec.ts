@@ -19,13 +19,14 @@ import { archiveTerminalBoard, newestArchivedBoard } from '../supervisor/board-s
 import { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_MUCH_WORK, measureTask } from '../supervisor/measure-task'
 import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
 import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
-import { fileIndexBlock } from '../supervisor/prompts'
+import { ORCHESTRATOR_SYSTEM_PROMPT, fileIndexBlock } from '../supervisor/prompts'
 import { CswarmError, git } from '../supervisor/support'
 import { describeSplit } from '../supervisor/swarm-engine'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import { formatPlanScaffoldDigest, missionCorpusOf, missionLiteralsOf, preparePlanScaffold } from '../supervisor/plan-prep'
-import { buildSessionTools } from '../supervisor/transport'
+import { buildSessionTools, orchestratorToolFrozen } from '../supervisor/transport'
+import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS } from '../shared/task-audit'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { planWaves } from '../supervisor/plan-waves'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestsOf, probeVerifyCommands } from '../supervisor/verify-probe'
@@ -1080,5 +1081,16 @@ describe('28. live runs 13/15/19/21 (#4150 T1 out of turns at 220-401 words): a 
     await expect(measureTask({ manifest: task(8), repo: repo.root, offlineFallback: true })).rejects.toThrow(/T1's contract specifies 8 input->outcome rules \(over 6\).*depends_on/)
     // A haiku or opus contract is not limited by this rule.
     expect((await measureTask({ manifest: { ...task(8), tier: 'haiku', edit_targets: [], read_only_refs: ['src/a.js'] }, repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
+  })
+})
+
+describe('29. live runs 16-22 (planner 6/6 turns in 6 of 7 runs, PLAN_NOT_WRITTEN twice; user choice "8 turns, freeze at 7")', () => {
+  it('the orchestrator has 8 turns; survey tools close from turn 7, finishing tools answer through turn 8; the prompt says so', () => {
+    expect([ORCHESTRATOR_MAX_TURNS, ORCHESTRATOR_FREEZE_TURN]).toEqual([8, 7])
+    expect(orchestratorToolFrozen('opus_orchestrator', 6, 'read_slice')).toBe(false)
+    expect(orchestratorToolFrozen('opus_orchestrator', 7, 'read_slice')).toBe(true)
+    expect(orchestratorToolFrozen('opus_orchestrator', 8, 'measure_task')).toBe(false)
+    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('at most 8 turns: survey')
+    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('from turn 7 only measure_task')
   })
 })

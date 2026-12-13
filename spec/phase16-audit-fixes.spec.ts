@@ -610,7 +610,7 @@ describe('P2-15 · PLAN_NOT_WRITTEN names the last refusal and the ledger says F
     const run = await TORTURE_RUN()
     expect(run.status).toBe('BLOCKED')
     expect(run.reason).toMatch(/^PLAN_NOT_WRITTEN: /)
-    expect(run.reason).toContain('last refusal (turn 1 of 6, orch-w1): PLAN_CHECK_INCOMPLETE_ERROR_PARTITION: T1: error_partition has no "otherwise:" rule')
+    expect(run.reason).toContain('last refusal (turn 1 of 8, orch-w1): PLAN_CHECK_INCOMPLETE_ERROR_PARTITION: T1: error_partition has no "otherwise:" rule')
     expect(run.reason).not.toContain('[object Object]')
     expect(run.ledger).toBe('FAILED')
   })
