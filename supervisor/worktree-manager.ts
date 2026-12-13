@@ -5,7 +5,8 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { constants as fsConstants } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
 import type { TaskPacket } from '../shared/schemas'
@@ -344,6 +345,7 @@ export function materializeComposerVendor(srcVendor: string, wtVendor: string, s
   ]
   mkdirSync(wtVendor)
   writeFileSync(join(wtVendor, MATERIALIZED_VENDOR_MARKER), `${realSrcVendor}\n`)
+  const binPackages = composerBinPackages(realSrcVendor)
   for (const entry of readdirSync(realSrcVendor, { withFileTypes: true })) {
     const name = entry.name
     const from = join(realSrcVendor, name)
@@ -383,9 +385,69 @@ export function materializeComposerVendor(srcVendor: string, wtVendor: string, s
           symlinkSync(resolved, innerTo, inner.isDirectory() ? 'dir' : 'file')
         }
       }
+    } else if (entry.isDirectory() && binPackages.some(pkg => pkg.dir.startsWith(`${name}/`))) {
+      // v0.1.17 live: a package with bin scripts is a real dir, so a launcher that runs
+      // vendor/<pkg>/<bin> directly (php artisan test, PHPStan, paratest) loads this vendor's autoloader.
+      mkdirSync(to)
+      for (const inner of readdirSync(from, { withFileTypes: true })) {
+        const pkg = binPackages.find(item => item.dir === `${name}/${inner.name}`)
+        const innerFrom = join(from, inner.name)
+        if (pkg !== undefined && inner.isDirectory()) materializeBinPackage(innerFrom, join(to, inner.name), pkg.bins)
+        else symlinkSync(realpathSync(innerFrom), join(to, inner.name), inner.isDirectory() ? 'dir' : 'file')
+      }
     } else {
       symlinkSync(realpathSync(from), to, entry.isDirectory() ? 'dir' : 'file')
     }
+  }
+}
+
+/** v0.1.17 live: the vendor-relative dirs and bin paths of every installed package that declares `bin` (installed.json). */
+export function composerBinPackages(vendorDir: string): { dir: string; bins: string[] }[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(join(vendorDir, 'composer', 'installed.json'), 'utf8'))
+  } catch {
+    return []
+  }
+  const list = Array.isArray(parsed) ? parsed : typeof parsed === 'object' && parsed !== null && Array.isArray((parsed as { packages?: unknown }).packages) ? (parsed as { packages: unknown[] }).packages : []
+  const out: { dir: string; bins: string[] }[] = []
+  for (const item of list) {
+    if (typeof item !== 'object' || item === null) continue
+    const pkg = item as { name?: unknown; bin?: unknown; 'install-path'?: unknown }
+    const bins = Array.isArray(pkg.bin) ? pkg.bin.filter((bin): bin is string => typeof bin === 'string' && bin !== '' && !bin.split('/').includes('..') && !bin.startsWith('/')) : []
+    if (bins.length === 0) continue
+    const fromInstallPath = typeof pkg['install-path'] === 'string' ? relative(vendorDir, resolve(vendorDir, 'composer', pkg['install-path'])).split(sep).join('/') : undefined
+    const dir = fromInstallPath ?? (typeof pkg.name === 'string' ? pkg.name : undefined)
+    if (dir === undefined || !/^[^/.][^/]*\/[^/]+$/.test(dir)) continue
+    out.push({ dir, bins })
+  }
+  return out
+}
+
+/**
+ * A real package dir whose entries link to the source package, except each declared bin file (a
+ * real copy: a launcher's `__DIR__` and a phar's `Phar::running()` are then the worktree package,
+ * so their autoloader lookup lands on this vendor, as PHPUnit's and PHPStan's do) and the real dirs
+ * on the way to one. Copied (reflinked where the filesystem can), never hard-linked: a shared inode
+ * would let the worktree write into the source vendor.
+ */
+function materializeBinPackage(src: string, dst: string, bins: readonly string[]): void {
+  mkdirSync(dst)
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    const from = join(src, entry.name)
+    const to = join(dst, entry.name)
+    const nested = bins.filter(bin => bin.startsWith(`${entry.name}/`)).map(bin => bin.slice(entry.name.length + 1))
+    let resolved: string
+    try {
+      resolved = realpathSync(from)
+    } catch {
+      continue
+    }
+    if (bins.includes(entry.name) && statSync(resolved).isFile()) {
+      copyFileSync(resolved, to, fsConstants.COPYFILE_FICLONE)
+      chmodSync(to, statSync(resolved).mode & 0o777)
+    } else if (nested.length > 0 && statSync(resolved).isDirectory()) materializeBinPackage(resolved, to, nested)
+    else symlinkSync(resolved, to, statSync(resolved).isDirectory() ? 'dir' : 'file')
   }
 }
 
