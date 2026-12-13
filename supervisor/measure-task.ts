@@ -72,6 +72,11 @@ export type FetchLike = (url: string, init: { method: string; headers: Record<st
 }>
 
 export type MeasureOptions = {
+  /**
+   * v0.1.17 live run 19: the turns the agent this measures for will run (a 4-turn repair pass), so
+   * the reserve covers those turns only. Never more than the tier's maxTurns; absent means the tier's.
+   */
+  maxTurns?: number
   /** Path of the candidate manifest JSON (or pass `manifest`). */
   manifestPath?: string
   /** CLI only (v0.1.16): a JSON array of manifests measured in one call. */
@@ -301,9 +306,10 @@ function makePiece(base: Omit<Piece, 'bytes' | 'tokens' | 'frame'>, mode: FileMo
   return { ...base, frame: header + footer, bytes: Buffer.byteLength(header + base.content + footer, 'utf8'), tokens: 0 }
 }
 
-export function dynamicReserveOf(policy: BudgetPolicy, tier: WorkerTier): number {
+export function dynamicReserveOf(policy: BudgetPolicy, tier: WorkerTier, turns?: number): number {
   const t = policy[tier]
-  return t.maxTurns * (t.maxTurnOutput + t.maxToolResultPerTurn) + t.extraReadBudget
+  const n = turns === undefined || !Number.isSafeInteger(turns) || turns < 1 ? t.maxTurns : Math.min(turns, t.maxTurns)
+  return n * (t.maxTurnOutput + t.maxToolResultPerTurn) + t.extraReadBudget
 }
 
 export async function measureTask(options: MeasureOptions): Promise<MeasureResult> {
@@ -566,7 +572,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     measuredInitial = basePromptTokens + pieces.reduce((sum, piece) => sum + piece.tokens, 0)
   }
 
-  const dynamicReserve = dynamicReserveOf(policy, manifest.tier)
+  const dynamicReserve = dynamicReserveOf(policy, manifest.tier, options.maxTurns)
   const maxInitialAllowed = tierPolicy.softCap - dynamicReserve
   const verdict = measuredInitial <= maxInitialAllowed ? 'ADMIT' : 'MUST_SPLIT'
   if (verdict === 'MUST_SPLIT') {
@@ -624,6 +630,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     measured_initial: measuredInitial,
     dynamic_reserve: dynamicReserve,
     max_initial_allowed: maxInitialAllowed,
+    ...(options.maxTurns !== undefined && Number.isSafeInteger(options.maxTurns) && options.maxTurns >= 1 && options.maxTurns < tierPolicy.maxTurns ? { max_turns: options.maxTurns } : {}),
     worst_case_tokens: measuredInitial + dynamicReserve,
     soft_cap: tierPolicy.softCap,
     hard_cap: tierPolicy.hardCap,

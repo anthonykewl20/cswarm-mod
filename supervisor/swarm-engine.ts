@@ -1336,11 +1336,12 @@ export class SwarmEngine {
     return packet
   }
 
-  private async measure(candidate: Record<string, unknown>, commit: string): Promise<BudgetMeasurement> {
+  private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number): Promise<BudgetMeasurement> {
     const result = await measureTask({
       manifest: candidate,
       repo: this.repoRoot,
       commit,
+      ...(maxTurns === undefined ? {} : { maxTurns }),
       ...(this.measureSettings.offlineFallback === undefined ? {} : { offlineFallback: this.measureSettings.offlineFallback }),
       ...(this.measureSettings.apiKey === undefined ? {} : { apiKey: this.measureSettings.apiKey }),
       ...(this.measureSettings.fetchImpl === undefined ? {} : { fetchImpl: this.measureSettings.fetchImpl }),
@@ -2306,7 +2307,8 @@ export class SwarmEngine {
       }
       let result: BudgetMeasurement
       try {
-        result = await this.measure({ ...manifestOf(packet), edit_slices: slices }, lease.stagingHead)
+        // v0.1.17 live run 19: the continuation is a GATE_REPAIR_MAX_TURNS pass, so it is measured for those turns.
+        result = await this.measure({ ...manifestOf(packet), edit_slices: slices }, lease.stagingHead, GATE_REPAIR_MAX_TURNS)
       } catch (error) {
         if (error instanceof CswarmError) return refused(`${error.code}: ${oneLine(error.message, 240)}`)
         throw error

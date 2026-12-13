@@ -2627,7 +2627,7 @@ const MEASUREMENT_FIELDS = [
 ] as const
 
 function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy | undefined, signed: boolean): void {
-  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason', 'edit_slices_sha256'] : ['fallback_reason', 'over_by', 'edit_slices_sha256'])
+  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason', 'edit_slices_sha256', 'max_turns'] : ['fallback_reason', 'over_by', 'edit_slices_sha256', 'max_turns'])
   if (m === undefined) return
   if (m.receipt_version !== undefined && m.receipt_version !== 1) {
     errors.push(`$.receipt_version: expected 1, got ${JSON.stringify(m.receipt_version) ?? describe(m.receipt_version)}`)
@@ -2722,10 +2722,15 @@ function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy |
 
   if (policy !== undefined && tier !== undefined) {
     const expected = policy[tier]
+    // v0.1.17 live run 19: a receipt for a shorter pass (a 4-turn repair) names its turns; its reserve
+    // and allowance follow from them, never above the tier's maxTurns.
+    const turns = m.max_turns === undefined ? undefined : readInt(m.max_turns, '$.max_turns', errors, { min: 1, max: expected.maxTurns })
+    const wantedReserve = turns === undefined ? expected.dynamicReserve : turns * (expected.maxTurnOutput + expected.maxToolResultPerTurn) + expected.extraReadBudget
+    const wantedMax = turns === undefined ? expected.maxInitial : expected.softCap - wantedReserve
     const pairs: [string, unknown, unknown][] = [
       ['model', model, expected.model],
-      ['dynamic_reserve', reserve, expected.dynamicReserve],
-      ['max_initial_allowed', maxInitial, expected.maxInitial],
+      ['dynamic_reserve', reserve, wantedReserve],
+      ['max_initial_allowed', maxInitial, wantedMax],
       ['soft_cap', softCap, expected.softCap],
       ['hard_cap', hardCap, expected.hardCap],
     ]

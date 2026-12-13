@@ -1039,3 +1039,23 @@ describe('26. live run 18 (T1a reported FAILED: 8 of 9 pass; the failing existin
     expect(transport.calls.some(call => call.agentRunId.endsWith('-gatefix'))).toBe(false)
   })
 })
+
+describe('27. live run 19 (continuation refused: MUST_SPLIT 47,329 of 46,848, measured for 8 turns though the repair pass has 4)', () => {
+  it('measureTask({ maxTurns }) reserves room for that many turns only, never more than the tier allows', async () => {
+    const SVC = 'app/Services/SiteHealthService.php'
+    const repo = repoWith({ [SVC]: phpServiceMonolith(400_000) })
+    const manifest = (end: number) => ({ task_id: 'T1', title: 't', tier: 'sonnet', edit_targets: [SVC], read_only_refs: [], depends_on: [], verify_cmd: 'true', contract: 'c', edit_slices: { [SVC]: Array.from({ length: Math.ceil(end / 400) }, (_, index) => ({ start_line: index * 600 + 1, end_line: index * 600 + 300, label: `w${index}` })) } })
+    let lines = 4000
+    let eight = await measureTask({ manifest: manifest(lines), repo: repo.root, offlineFallback: true })
+    while (eight.measured_initial <= 50_000 && lines < 9000) {
+      lines += 400
+      eight = await measureTask({ manifest: manifest(lines), repo: repo.root, offlineFallback: true })
+    }
+    expect(eight.verdict).toBe('MUST_SPLIT')
+    expect(eight.max_initial_allowed).toBe(46_848)
+    const four = await measureTask({ manifest: manifest(lines), repo: repo.root, offlineFallback: true, maxTurns: 4 })
+    expect(four.max_initial_allowed).toBe(120_000 - (4 * (6_144 + 2_000) + 8_000))
+    expect(four.verdict).toBe('ADMIT')
+    expect((await measureTask({ manifest: manifest(lines), repo: repo.root, offlineFallback: true, maxTurns: 20 })).max_initial_allowed).toBe(46_848)
+  })
+})
