@@ -828,6 +828,16 @@ const REVIEW_REPAIR_LINE_MAX = 240
  */
 export function buildReviewRepairPrompt(prompt: BuiltPrompt, facts: ReviewRepairFacts): BuiltPrompt {
   const clean = (text: string) => text.replace(/[<>\x00-\x1f\x7f]/g, ' ')
+  // v0.1.17 live (run 16 re-run): a first answer with no JSON object has nothing to patch; asked for
+  // rows only, the repair sent no verdict, fixes or summary. Ask for the whole packet instead.
+  if (facts.errors.some(error => error.startsWith('$: expected a JSON object'))) {
+    const whole = [
+      '<SCHEMA_REPAIR>',
+      'Your answer held no JSON review packet. Reply with the complete review packet as exactly one JSON object, in the shape the review instructions above give: verdict, spec_verdict, standards_verdict, fixes, summary and the outcome_matrix, invariant_matrix and proof_matrix rows for every required id. Prose outside it is ignored.',
+      '</SCHEMA_REPAIR>',
+    ]
+    return { ...prompt, userMessage: `${prompt.userMessage}\n${whole.join('\n')}\n` }
+  }
   const head = [
     '<SCHEMA_REPAIR>',
     'Your review packet could not be validated. Reply with exactly one JSON object holding rows only for the ids listed as missing or malformed below, each in the table of its id prefix (outcome_matrix, invariant_matrix, proof_matrix) as {"id","status":"PASS|FAIL|UNPROVEN","evidence"}.',

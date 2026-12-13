@@ -29,7 +29,7 @@ import { buildSessionTools } from '../supervisor/transport'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { planWaves } from '../supervisor/plan-waves'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestsOf, probeVerifyCommands } from '../supervisor/verify-probe'
-import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
@@ -890,5 +890,22 @@ describe('21. live run 16 (T3: first pass out of turns red, repair turned verify
     expect(run.result.reason, decisions).toBeUndefined()
     expect(run.result.status).toBe('DONE')
     expect(decisions).toMatch(/GATE_REPAIR \S+-gatefix ended at max turns without a packet; the supervisor ran verify \(exit 0/)
+  })
+})
+
+describe('22. live run 16 re-run (REVIEW_INVALID: reviewer-w1 answered with no JSON; its repair, asked for rows only, sent no verdict, fixes or summary)', () => {
+  it('a first answer with no JSON object asks the repair for the complete packet, and the complete packet passes', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { produces_proofs: ['PR-1'] })]),
+      reviewer: (req, nth) => (nth === 1 ? { finalText: 'Both tasks look right; the tests prove the discard.' } : { packet: reviewPacket(req, 'PASS') }),
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q done src/t1.ts' }])), transport)
+    const ask = transport.calls.find(call => call.agentRunId === 'reviewer-w1-repair')?.prompt.userMessage ?? ''
+    expect(ask).toContain('held no JSON review packet')
+    expect(ask).toContain('the complete review packet')
+    expect(ask).not.toContain('holding rows only for the ids')
+    expect(run.result.status, run.result.reason).toBe('DONE')
+    expect(readFileSync(join(repo.root, '.swarm', 'logs', 'reviewer-w1-answer.log'), 'utf8')).toContain('the tests prove the discard')
   })
 })

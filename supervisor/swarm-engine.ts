@@ -4346,6 +4346,8 @@ export class SwarmEngine {
     this.throwIfAborted()
     if (result.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
     if (result.outcome === 'FAILED' && isRateLimitText(result.error)) throw new Stop('BLOCKED', rateLimitReason(runId, result.error))
+    // v0.1.17 live (run 16 re-run): an answer with no JSON packet is kept for diagnosis.
+    if (result.packet === undefined && typeof result.finalText === 'string') writeFileSync(join(this.repoRoot, '.swarm', 'logs', `${runId}-answer.log`), result.finalText.slice(0, 64 * 1024))
     const parsed = await this.readReviewPacket(result.packet, { runId, wave, cycle, prompt, required, deferred: scope.deferred, board })
 
     const effective = applyWorkflowAuditOverrides(applyMechanicalOverrides(parsed, proofs), waveAudit)
