@@ -913,7 +913,9 @@ export function buildGateRepairPrompt(prompt: BuiltPrompt, facts: GateRepairFact
     '<GATE_REPAIR>',
     facts.code === 'WORKER_TURN_LIMIT'
       ? `Your previous pass for ${clean(facts.task_id)} ran out of turns before it reported DONE, and \`${clean(facts.verify_cmd)}\` does not pass yet (failure below). Your edits are still in this worktree: do not redo them; finish the task (the failing tests are now inside your edit_slices), keep every check below true, then call run_verify on the final bytes and report DONE.`
-      : `Your edits for ${clean(facts.task_id)} passed \`${clean(facts.verify_cmd)}\` but a mechanical gate rejected them (${clean(facts.code)}). Your edits are still in this worktree: read them, fix the code and tests so the gate passes, keep every check below true, then call run_verify on the final bytes and report DONE.`,
+      : facts.code === 'WORKER_OUTSIDE_SLICES'
+        ? `Your previous pass for ${clean(facts.task_id)} reported FAILED because \`${clean(facts.verify_cmd)}\` fails in tests that were outside your edit_slices (failure below). Those tests are now inside your edit_slices. Your edits are still in this worktree: do not redo them; finish the task, update those tests only where the contract changes the behaviour they assert, keep every check below true, then call run_verify on the final bytes and report DONE.`
+        : `Your edits for ${clean(facts.task_id)} passed \`${clean(facts.verify_cmd)}\` but a mechanical gate rejected them (${clean(facts.code)}). Your edits are still in this worktree: read them, fix the code and tests so the gate passes, keep every check below true, then call run_verify on the final bytes and report DONE.`,
     'Do not weaken, skip or focus tests, and do not edit outside your edit targets. The full gate pipeline runs again; a second failure fails the task.',
   ]
   if (facts.scope !== undefined) {

@@ -980,3 +980,62 @@ describe('25. live run 17 (T1a: a source-only bugfix split from its test, per th
     expect(source).not.toContain('the source change first; the task that updates its existing tests depends_on it')
   })
 })
+
+describe('26. live run 18 (T1a reported FAILED: 8 of 9 pass; the failing existing test is outside its edit_slices, "outside my slices")', () => {
+  const BIG = 'src/big.js'
+  const TESTS = 'test/big.test.js'
+  const VERIFY = 'node --test test/*.test.js'
+  const fn = (index: number) => `/** Signal ${index}: a scaled reading, kept stable for the dashboards that chart it. */\nexport function f${index}(x) {\n  return x + ${index}\n}\n`
+  const big = Array.from({ length: 900 }, (_, index) => fn(index + 1)).join('\n')
+  const at = big.split('\n').findIndex(line => line.startsWith('export function f450(')) + 2
+  const head = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport * as m from '../src/big.js'\n\n"
+  const tests = `${head}${Array.from({ length: 900 }, (_, index) => `test('f${index + 1} adds ${index + 1}', () => {\n  assert.equal(m.f${index + 1}(1), ${index + 2})\n})\n`).join('\n')}`
+  const oldTest = "test('f450 adds 450', () => {\n  assert.equal(m.f450(1), 451)\n})\n"
+  const newTest = "test('f450 adds 450', () => {\n  assert.equal(m.f450(3), 6)\n})\n"
+  const doubled = big.replace('  return x + 450\n', '  return x * 2\n')
+  const testLines = tests.split('\n').length - 1
+  const oldAt = tests.split('\n').findIndex(line => line.startsWith("test('f450 adds 450'")) + 1
+  const plan = (req: AgentTransportRequest) =>
+    planVia(req, [{ ...cand('T1', { edit_targets: [BIG, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'f450() exported from src/big.js', edit_slices: { [BIG]: [{ start_line: at - 2, end_line: at + 1, label: 'f450' }], [TESTS]: [{ start_line: 1, end_line: 4, label: 'header' }, { start_line: testLines - 20, end_line: testLines + 1, label: 'eof_append' }] } } as never])
+  const failed = { packet: { status: 'FAILED', files_changed: [BIG, TESTS], verify: { cmd: VERIFY, exit_code: 1, passed: false, summary: "8 of 9 pass; 'f450 adds 450' fails" }, notes: 'the failing test is outside my slices', friction_signals: ['f450 adds 450 is outside my slices'] } }
+  const mission = () => missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }]), { constraints: ['allow_breaking_test_edits: the user asked for a behaviour change that existing tests assert'] })
+
+  it('the failing test window joins edit_slices and one repair pass finishes it: DONE', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: tests })
+    const transport = new ScriptedTransport({
+      orchestrator: plan,
+      worker: req => {
+        if (req.agentRunId.endsWith('-gatefix')) {
+          writeText(join(req.cwd, TESTS), readFileSync(join(req.cwd, TESTS), 'utf8').replace(oldTest, newTest))
+          return { packet: { status: 'DONE', files_changed: [BIG, TESTS], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'updated the old f450 test' } }
+        }
+        writeText(join(req.cwd, BIG), doubled)
+        writeText(join(req.cwd, TESTS), `${tests}\ntest('f450 doubles', () => assert.equal(m.f450(3), 6))\n`)
+        return failed as never
+      },
+    })
+    const run = await runMission(repo, mission(), transport)
+    const decisions = run.board.decisions.map(item => item.decision).join('\n')
+    expect(run.result.reason, decisions).toBeUndefined()
+    expect(run.result.status).toBe('DONE')
+    expect(decisions).toMatch(new RegExp(`SLICE_CONTINUATION w1-T1: reported FAILED; verify fails outside its edit_slices; windows added: ${TESTS}:${oldAt}-`))
+    const fix = transport.calls.find(call => call.agentRunId.endsWith('-gatefix'))
+    expect(fix?.prompt.userMessage).toContain('outside your edit_slices')
+    expect(fix?.task?.edit_slices?.[TESTS]?.some(slice => slice.start_line <= oldAt && oldAt + 2 <= slice.end_line)).toBe(true)
+  })
+
+  it('a FAILED report whose verify fails inside its own slices gets no continuation: the report stands', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: tests })
+    const transport = new ScriptedTransport({
+      orchestrator: plan,
+      worker: req => {
+        writeText(join(req.cwd, TESTS), `${tests}\ntest('f450 doubles', () => assert.equal(m.f450(3), 6))\n`)
+        return { ...failed, packet: { ...failed.packet, files_changed: [TESTS], notes: 'could not make f450 double' } } as never
+      },
+    })
+    const run = await runMission(repo, mission(), transport)
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason).toMatch(/^WORKER_REPORTED_FAILED: /)
+    expect(transport.calls.some(call => call.agentRunId.endsWith('-gatefix'))).toBe(false)
+  })
+})

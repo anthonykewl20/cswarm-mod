@@ -2164,9 +2164,13 @@ export class SwarmEngine {
       // The soft-cap check takes the larger of the live breaker peak and the reconciled ledger peak.
       const spent = Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0)
       // v0.1.17 live gate (run 5): a first pass that hit its turn limit with edits gets one bounded continuation.
-      const continued = verdict.kind === 'STOP' && !this.controller.signal.aborted && role === 'worker' && lease.packet.tier === 'sonnet' && spent < lease.softCap && failureCodeOf(verdict.stop.reason) === 'WORKER_FAILED' && TURN_LIMIT_ERROR.test((result.error ?? '').trim())
-      if (continued && verdict.kind === 'STOP') {
-        const next = await this.turnLimitContinuation(lease, runId, verdict.stop)
+      const eligible = verdict.kind === 'STOP' && !this.controller.signal.aborted && role === 'worker' && lease.packet.tier === 'sonnet' && spent < lease.softCap
+      const turnLimited = eligible && verdict.kind === 'STOP' && failureCodeOf(verdict.stop.reason) === 'WORKER_FAILED' && TURN_LIMIT_ERROR.test((result.error ?? '').trim())
+      // v0.1.17 live run 18: a worker that reports FAILED because verify fails in a test outside its
+      // edit_slices gets the same bounded window continuation; any other FAILED report stands.
+      const reportedOutside = eligible && verdict.kind === 'STOP' && failureCodeOf(verdict.stop.reason) === 'WORKER_REPORTED_FAILED' && lease.packet.edit_slices !== undefined
+      if ((turnLimited || reportedOutside) && verdict.kind === 'STOP') {
+        const next = await this.turnLimitContinuation(lease, runId, verdict.stop, turnLimited ? 'turn_limit' : 'reported_failed')
         if (next !== undefined && 'green' in next) {
           const claimed = { ...result, outcome: 'COMPLETED' as const, error: undefined, packet: { status: 'DONE', files_changed: next.files, verify: { cmd: lease.packet.verify_cmd, exit_code: 0, passed: true, summary: next.summary }, notes: `turn limit reached; the supervisor ran verify (exit 0) and submitted these bytes` } }
           verdict = await this.postWorkerGate(wave, lease, runId, claimed, peak, probe, role)
@@ -2240,7 +2244,7 @@ export class SwarmEngine {
     return { files, summary: oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-2).join(' | '), 300) || 'exit 0' }
   }
 
-  private async turnLimitContinuation(lease: SpawnLease, runId: string, first: Stop): Promise<{ lease: SpawnLease; first: Stop } | { green: true; files: string[]; summary: string } | undefined> {
+  private async turnLimitContinuation(lease: SpawnLease, runId: string, first: Stop, cause: 'turn_limit' | 'reported_failed' = 'turn_limit'): Promise<{ lease: SpawnLease; first: Stop } | { green: true; files: string[]; summary: string } | undefined> {
     const packet = lease.packet
     const taskId = lease.taskId
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
@@ -2259,6 +2263,8 @@ export class SwarmEngine {
     const output = stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
     // v0.1.17 live gate (run 13): verify already passes. The bytes go to the gates as a DONE claim;
     // a missing proof (red-on-base test, contract check) comes back as a named gate failure.
+    // A worker that reported FAILED with a green verify keeps its report: it said the work is not done.
+    if (run.exitCode === 0 && cause === 'reported_failed') return undefined
     if (run.exitCode === 0) {
       const files = touched.split('\n').map(line => line.slice(3).trim()).filter(line => line !== '').map(line => line.replace(/^"|"$/g, ''))
       const summary = oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-2).join(' | '), 300) || 'exit 0'
@@ -2287,12 +2293,14 @@ export class SwarmEngine {
       }
       own.sort((a, b) => a.start_line - b.start_line || a.end_line - b.end_line)
     }
+    // v0.1.17 live run 18: a FAILED report continues only when its failure lies outside its slices.
+    if (cause === 'reported_failed' && added.length === 0) return undefined
     let next = packet
     if (added.length > 0) {
       // v0.1.17 live re-run: a refused re-measure is recorded (it used to end the task without a reason).
       const refused = async (why: string): Promise<undefined> => {
         await this.transact(draft => {
-          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}; windows ${added.join(', ')} do not fit one worker (${why}); no continuation: the task needs a split plan`, 600) })
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits` : `SLICE_CONTINUATION ${runId}: reported FAILED`}; verify exits ${run.exitCode}; windows ${added.join(', ')} do not fit one worker (${why}); no continuation: the task needs a split plan`, 600) })
         })
         return undefined
       }
@@ -2323,9 +2331,13 @@ export class SwarmEngine {
       ? `verify selects no test (${oneLine(NO_TESTS_SELECTED.exec(output)?.[0] ?? '', 60)}): write the tests your contract names so \`${packet.verify_cmd}\` selects and runs them`
       : oneLine(output.split('\n').filter(line => /fail|error|assert|expected|actual|not ok|exception/i.test(line)).slice(0, 12).join(' | '), 900) || oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-6).join(' | '), 600)
     await this.transact(draft => {
-      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}${selectsNone ? ' (verify selects no test)' : ''}; ${added.length === 0 ? 'no new window' : `windows added: ${added.join(', ')}`}`, 600) })
+      const head = cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}${selectsNone ? ' (verify selects no test)' : ''}` : `SLICE_CONTINUATION ${runId}: reported FAILED; verify fails outside its edit_slices`
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${head}; ${added.length === 0 ? 'no new window' : `windows added: ${added.join(', ')}`}`, 600) })
     })
-    const stop = new Stop('FAILED', `WORKER_TURN_LIMIT: ${taskId}: ${runId} used ${lease.maxTurns} turns before DONE; \`${packet.verify_cmd}\` exits ${run.exitCode}: ${failing || 'see the log'}`, taskId, relative(this.repoRoot, logPath))
+    const stop =
+      cause === 'turn_limit'
+        ? new Stop('FAILED', `WORKER_TURN_LIMIT: ${taskId}: ${runId} used ${lease.maxTurns} turns before DONE; \`${packet.verify_cmd}\` exits ${run.exitCode}: ${failing || 'see the log'}`, taskId, relative(this.repoRoot, logPath))
+        : new Stop('FAILED', `WORKER_OUTSIDE_SLICES: ${taskId}: ${runId} reported FAILED; \`${packet.verify_cmd}\` exits ${run.exitCode} in ${added.join(', ')}, outside its edit_slices: ${failing || 'see the log'}`, taskId, relative(this.repoRoot, logPath))
     const widened = next === packet ? lease : (Object.create(lease, { packet: { value: next }, editTargets: { value: next.edit_targets } }) as SpawnLease)
     void first
     return { lease: widened, first: stop }
