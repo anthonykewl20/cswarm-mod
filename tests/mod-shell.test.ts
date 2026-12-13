@@ -768,6 +768,23 @@ describe('/swarm-reset and idle disk hydration', () => {
     expect(cliOf(h.runs)).toContain('reset')
   })
 
+  test('v0.1.17 re-run: in a fresh session, /approve with no plan staged loads the FAILED board on disk and re-runs it; an archived run is not re-run', async ($, on) => {
+    const failedBoard = { ...archivedBoard, status: 'FAILED' as const, escalation: { at: '2026-12-13T09:00:00.000Z', reason: 'WORKER_TURN_LIMIT: T1: w1-T1 used 8 turns before DONE' } }
+    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: false, supervisorAlive: false, board: failedBoard } } }, { isPlaced: false })
+    await start($)
+    const text = (await slash($, 'approve')).text
+    expect(text).toContain(`Re-running the failed and cancelled tasks of ${MISSION_ID} once`)
+    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--rerun-failed'])
+  })
+
+  test('v0.1.17 re-run: an archived FAILED run (after /swarm-reset) is never re-run', async ($, on) => {
+    const failedBoard = { ...archivedBoard, status: 'FAILED' as const, escalation: { at: '2026-12-13T09:00:00.000Z', reason: 'WORKER_TURN_LIMIT: T1: x' } }
+    const h = harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: failedBoard, formattedLedger: '' } } } }, { isPlaced: false })
+    await start($)
+    expect((await slash($, 'approve')).text).toBe('No plan is waiting for approval.')
+    expect(h.opened).toHaveLength(0)
+  })
+
   test('while IDLE, /swarm-status and /swarm-tokens open the pane on the newest archived run at 0 tokens', async ($, on) => {
     const h = harness(on, { status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, lastArchivedBoard: { archiveDir: ARCHIVE_DIR, board: archivedBoard, formattedLedger: '' } } } })
     await start($)

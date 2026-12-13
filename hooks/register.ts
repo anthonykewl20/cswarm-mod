@@ -588,7 +588,7 @@ function phaseOfBoard(status: BoardState['status']): SwarmPhase {
   }
 }
 
-type DiskRun = { state: SwarmUiState; header: string }
+type DiskRun = { state: SwarmUiState; header: string; current: boolean }
 
 /**
  * While the session is IDLE: the board on disk, or else the newest archived one, as a UI state
@@ -604,9 +604,13 @@ async function diskRun($: Dollar, idle: SwarmUiState): Promise<DiskRun | null> {
   const board = raw === undefined ? null : validateBoardState(raw)
   if (board === null || !board.ok) return null
   const hydrated = hydrateFromBoard({ ...initialUiState(idle.isInteractive), paneMode: idle.paneMode }, board.value)
-  const state: SwarmUiState = { ...hydrated, phase: phaseOfBoard(board.value.status), attention: board.value.escalation?.reason ?? null }
+  const reason = board.value.escalation?.reason ?? null
+  // v0.1.17 re-run: a stopped board carries its stop as the blocker, so a fresh session's /approve sees it.
+  const stopped = reason !== null && (board.value.status === 'FAILED' || board.value.status === 'BLOCKED')
+  const blocker = stopped ? { code: /^([A-Z][A-Z0-9_]+):/.exec(reason)?.[1] ?? board.value.status, reason, taskId: null, logPath: null, partialDiffPath: null, boardStatus: board.value.status } : hydrated.blocker
+  const state: SwarmUiState = { ...hydrated, phase: phaseOfBoard(board.value.status), attention: reason, blocker }
   const where = json.hasBoard === true ? '.swarm/board.json' : String(archived?.archiveDir ?? '.swarm/archive')
-  return { state, header: `Last run ${board.value.mission.mission_id} (${board.value.status.toLowerCase()}), read from ${where}` }
+  return { state, header: `Last run ${board.value.mission.mission_id} (${board.value.status.toLowerCase()}), read from ${where}`, current: json.hasBoard === true }
 }
 
 async function openDashboard($: Dollar, tab: 'PROGRESS' | 'TOKENS'): Promise<SwarmUiState> {
@@ -654,7 +658,12 @@ async function approveNow($: Dollar): Promise<string> {
   const pending = state.pendingApproval
   if (live !== null || isRunActive(state)) return `A swarm is already running (${phaseLabel(state)}).`
   if (pending === null) {
-    if (!canRerun(state)) return 'No plan is waiting for approval.'
+    // A fresh session starts IDLE: the stopped run on disk (not an archived one) is loaded first.
+    if (state.phase === 'IDLE') {
+      const disk = await diskRun($, state)
+      if (disk !== null && disk.current) await dispatch($, { type: 'DISK_RUN_LOADED', state: disk.state })
+    }
+    if (!canRerun(await read($, ui))) return 'No plan is waiting for approval.'
     const rerun = await launchSupervisor($, await cwdOf($), null, 'command')
     if (!rerun.ok) return `Not re-run: ${rerun.code}: ${rerun.message}`
     return `Re-running the failed and cancelled tasks of ${rerun.run.missionId} once, from its staging branch; /swarm-status shows progress`
