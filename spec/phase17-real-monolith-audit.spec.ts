@@ -832,3 +832,22 @@ describe('18. live gate run 15 (T1 at 35,008 tokens, a 401-word contract, out of
     await expect(measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true })).rejects.toThrow(/split the work .* do not shorten the contract/)
   })
 })
+
+describe('19. live (user paste): a mission proposed after a BLOCKED or NEEDS_USER run reports only its own agents', () => {
+  for (const phase of ['BLOCKED', 'NEEDS_USER'] as const) {
+    it(`after ${phase}: the new proposal starts a fresh cycle (no rows, tasks or waves of health-a1-jobs-cache-domains)`, () => {
+      const old = {
+        ...initialUiState(), phase, missionId: 'health-a1-jobs-cache-domains', totalWaves: 1, currentWave: 1,
+        agentLedger: [{ agent_run_id: 'w1-T1-jobs-discard', tier: 'sonnet', model: 'claude-sonnet-5-5', lifecycle_status: 'FAILED' }],
+        tasksByWave: { 1: [{ task_id: 'T1-jobs-discard', status: 'FAILED' }] },
+        blocker: { code: 'WORKER_BLOCKER_BROKEN_TOOLCHAIN', reason: 'x', taskId: 'T1-jobs-discard', logPath: null, partialDiffPath: null, boardStatus: 'BLOCKED' },
+      }
+      const next = reduceUiState(old as never, { type: 'MISSION_PROPOSED', missionId: 'apex-core-update', anchorHash: 'a', missionHash: 'h', baseCommit: 'c', proposedTurn: 1, anchorTotals: { oc: 1, inv: 1, pr: 1 } } as never)
+      expect(next.missionId).toBe('apex-core-update')
+      expect(next.agentLedger).toEqual([])
+      expect(next.tasksByWave).toEqual({})
+      expect(next.totalWaves).toBe(0)
+      expect(next.blocker).toBeNull()
+    })
+  }
+})

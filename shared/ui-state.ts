@@ -787,7 +787,9 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
     }
     case 'MISSION_PROPOSED': {
       if (isRunActive(state)) return state
-      const base = state.phase === 'DONE' || state.phase === 'ABORTED' ? freshCycle(state) : state
+      // v0.1.17 live: a stopped run (BLOCKED, NEEDS_USER) ends its cycle too, or its agent rows and
+      // one-way-door notes leak into the next mission's report.
+      const base = state.phase === 'DONE' || state.phase === 'ABORTED' || state.phase === 'BLOCKED' || state.phase === 'NEEDS_USER' ? freshCycle(state) : state
       const fastTrack = action.fastTrack === true
       return {
         ...base,
