@@ -147,7 +147,7 @@ import type { SeamPlanTask } from './seam-deferral'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
-import { probedDurationMs } from './verify-probe'
+import { PLAN_VERIFY_CMD_PREEXISTING_RED, probeVerifyCommands, probedDurationMs } from './verify-probe'
 import type { VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
 import { hunksByPath, reanchorRefs } from './slice-drift'
 import {
@@ -171,7 +171,7 @@ import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorM
 import { SpawnGate } from './spawn-gate'
 import { SEAM_SOURCE_MAX_BYTES, checkSeams, reanchorEditSlices, seamDriftLines } from './seam-check'
 import type { SeamDrift, SliceDrift } from './seam-check'
-import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
+import { formatPlanScaffoldDigest, missionCorpusOf, preparePlanScaffold } from './plan-prep'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, modelProves, oneWayModelRows, oneWayMutantGuidance, revertOutcome } from './one-way-proof'
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRun, OneWayProofs, OneWayRevert } from './one-way-proof'
@@ -654,6 +654,8 @@ export class SwarmEngine {
       this.stagingOwned = true
     })
     return this.supervise(async () => {
+      const unprovable = await this.missionProofPreexistingRed(mission)
+      if (unprovable !== undefined) throw unprovable
       const planned = (await this.directPlan(mission)) ? 'PLANNED' : await this.runOrchestrator(1, { kind: 'INITIAL' })
       if (planned !== 'PLANNED') throw planned
       this.emitPlanReady()
@@ -1495,6 +1497,35 @@ export class SwarmEngine {
       }
     }
     return out
+  }
+
+  /**
+   * v0.1.17 live gate (run 10): the mission's own automated proofs run once on the clean staging
+   * tree ($0, before any agent). A proof red on a test outside the mission's scope that the mission
+   * never names can never pass: Main Chat restages it (NEEDS_USER) instead of the orchestrator
+   * spending its turns on a plan no verify can satisfy.
+   */
+  private async missionProofPreexistingRed(mission: MissionPacket): Promise<Stop | undefined> {
+    if (this.verificationDisabled()) return undefined
+    const proofs = mission.outcome_anchor.proof_contract.filter(proof => proof.type === 'automated_test' && proof.cmd.trim() !== '')
+    if (proofs.length === 0) return undefined
+    const scope = (mission.scope ?? []).filter((path): path is string => typeof path === 'string')
+    const issues = await probeVerifyCommands(
+      proofs.map(proof => ({ task_id: proof.id, verify_cmd: proof.cmd, contract: '', edit_targets: scope })),
+      { ...this.verifyProbeOptions(), missionCorpus: missionCorpusOf(this.repoRoot, mission as never) },
+    )
+    const red = issues.filter(issue => issue.code === PLAN_VERIFY_CMD_PREEXISTING_RED)
+    if (red.length === 0) return undefined
+    const names = red.map(issue => {
+      const proof = proofs.find(item => item.id === issue.task_id) as (typeof proofs)[number]
+      const tests = /already red on the clean base on (.+?), which the task/.exec(issue.message)?.[1] ?? 'a test'
+      return `${proof.id} \`${proof.cmd}\` is red on the base on ${tests}`
+    })
+    const reason = `MISSION_PROOF_PREEXISTING_RED: ${names.join('; ')}, which the mission neither scopes nor names, so this proof can never pass`
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(reason, 600) })
+    })
+    return new Stop('NEEDS_USER', oneLine(reason, 900), undefined, undefined, clipAtWord(`${reason}. No agent started. In Main Chat, drop those tests from the proof (they are red before this change), or name them in the mission as work to fix; then /swarm-reset and stage again.`, 1_500))
   }
 
   private verifyProbeOptions(): VerifyProbeOptions {

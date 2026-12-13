@@ -639,3 +639,29 @@ function tempDirOf(repo: TempRepo): string {
   mkdirSync(dir, { recursive: true })
   return dir
 }
+
+describe('11. live gate run 10 (#4058, 102k orchestrator tokens, PLAN_NOT_WRITTEN): the mission\'s own proof red on an unnamed test stops before planning', () => {
+  // Live run 10: PR-2 (a regression set) held ServerErrorEventCatalogTest, red on base and named nowhere
+  // in the mission; the orchestrator was told to narrow a task's verify, which PR-2 coverage forbade.
+  const RED = '#!/bin/sh\nprintf "1) Tests\\\\Unit\\\\Logging\\\\ServerErrorEventCatalogTest::test_the_catalog_matches\\nfixed event issued but not catalogued\\nFAILURES!\\n"\nexit 1\n'
+
+  it('NEEDS_USER MISSION_PROOF_PREEXISTING_RED names the test and the proof, and no agent runs', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'bin/phpunit-red': RED, 'src/policy.js': 'export const keep = []\n' })
+    let agents = 0
+    const transport = { runAgent: async () => { agents++; throw new Error('no agent may run') } }
+    const anchor = anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }, { id: 'PR-2', cmd: 'sh bin/phpunit-red' }])
+    const run = await runMission(repo, missionOf(anchor, { goal: 'approve exception_class for alert.notification_failed', scope: ['src/policy.js'] }), transport as never)
+    expect(agents).toBe(0)
+    expect(run.result.status).toBe('NEEDS_USER')
+    expect(run.result.reason).toMatch(/^MISSION_PROOF_PREEXISTING_RED: PR-2 `sh bin\/phpunit-red` .*ServerErrorEventCatalogTest/)
+  })
+
+  it('the same red proof is fine when the mission names the test as its work', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'bin/phpunit-red': RED, 'src/policy.js': 'export const keep = []\n' })
+    const inner = new ScriptedTransport({ orchestrator: () => ({ outcome: 'FAILED', finalText: 'stop here' }) })
+    const anchor = anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'sh bin/phpunit-red' }])
+    const run = await runMission(repo, missionOf(anchor, { goal: 'Make ServerErrorEventCatalogTest pass by cataloguing the events', scope: ['src/policy.js'] }), inner)
+    expect(inner.calls.length).toBeGreaterThan(0)
+    expect(run.result.reason ?? '').not.toContain('MISSION_PROOF_PREEXISTING_RED')
+  })
+})
