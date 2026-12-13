@@ -1359,12 +1359,19 @@ export class SwarmEngine {
     }
   }
 
-  private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number): Promise<BudgetMeasurement> {
+  /** A review or gate fix task: its contract is the engine's (a re-run has no fixOwners, hence the id). */
+  private isFixTask(taskId: string): boolean {
+    return this.fixOwners.has(taskId) || /^fix-w\d+-c\d+-\d+$/.test(taskId)
+  }
+
+  private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number, engineAuthored = false): Promise<BudgetMeasurement> {
     const result = await measureTask({
       manifest: candidate,
       repo: this.repoRoot,
       commit,
       ...(maxTurns === undefined ? {} : { maxTurns }),
+      // v0.1.17 live run 23: a fix task's contract is the engine's, which cannot split it.
+      ...(engineAuthored ? { engineAuthored: true } : {}),
       ...(this.measureSettings.offlineFallback === undefined ? {} : { offlineFallback: this.measureSettings.offlineFallback }),
       ...(this.measureSettings.apiKey === undefined ? {} : { apiKey: this.measureSettings.apiKey }),
       ...(this.measureSettings.fetchImpl === undefined ? {} : { fetchImpl: this.measureSettings.fetchImpl }),
@@ -1699,7 +1706,7 @@ export class SwarmEngine {
           drifted.push(...moved.drift.map(item => `${id} ${item.path}:${item.from} -> ${item.to} (${item.how})`))
         }
       }
-      const result = await this.measure(manifestOf(packet), head)
+      const result = await this.measure(manifestOf(packet), head, undefined, this.isFixTask(id))
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })
       if (result.verdict === 'ADMIT' && 'receipt_hash' in result) {
         refreshed.set(id, { packet, receipt_hash: (result as { receipt_hash: string }).receipt_hash, measured: result.measured_initial })
@@ -2093,7 +2100,7 @@ export class SwarmEngine {
     })
     if (usable.length === 0) return new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} asked for no file that exists at the staging head and no new window of its sliced edit targets (${missing.join(', ') || 'none named'})`, taskId)
     const candidate = { ...manifestOf(packet), read_only_refs: [...refs], ...(packet.edit_slices === undefined ? {} : { edit_slices: slices }) }
-    const result = await this.measure(candidate, head)
+    const result = await this.measure(candidate, head, undefined, this.isFixTask(taskId))
     await recordZeroTokenStep(this.repoRoot, { now: this.now() })
     if (result.verdict !== 'ADMIT' || !('receipt_hash' in result)) {
       return new Stop('BLOCKED', `OVERSIZED_NEED_CONTEXT: ${taskId} with ${usable.join(', ')} measures ${result.measured_initial} tokens, over the ${result.max_initial_allowed} limit by ${result.over_by ?? 0}`, taskId)
@@ -2338,7 +2345,7 @@ export class SwarmEngine {
       let result: BudgetMeasurement
       try {
         // v0.1.17 live run 19: the continuation is a GATE_REPAIR_MAX_TURNS pass, so it is measured for those turns.
-        result = await this.measure({ ...manifestOf(packet), edit_slices: slices }, lease.stagingHead, GATE_REPAIR_MAX_TURNS)
+        result = await this.measure({ ...manifestOf(packet), edit_slices: slices }, lease.stagingHead, GATE_REPAIR_MAX_TURNS, this.isFixTask(lease.taskId))
       } catch (error) {
         if (error instanceof CswarmError) return refused(`${error.code}: ${oneLine(error.message, 240)}`)
         throw error
@@ -4641,7 +4648,7 @@ export class SwarmEngine {
         const findingLines = new Map(group.map(item => [item, (byFile.get(item) ?? []).flatMap(fix => (fix.line === undefined ? [] : [fix.line]))]))
         const slices = fixSlicesOf(this.repoRoot, head, targets, groupOwners, path => findingLines.get(path) ?? [])
         const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: targets, contract, verify_cmd: verifyCmd, ...(slices === undefined ? {} : { edit_slices: slices }) }
-        const measured = await this.measure(manifest, head)
+        const measured = await this.measure(manifest, head, undefined, true)
         await recordZeroTokenStep(this.repoRoot, { now: this.now() })
         if (measured.verdict !== 'ADMIT' || !('receipt_hash' in measured)) {
           throw new Stop('BLOCKED', `FIX_OVERSIZED: the fix task for ${file} measures ${measured.measured_initial} tokens, over the ${measured.max_initial_allowed} limit`)

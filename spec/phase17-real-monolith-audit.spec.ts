@@ -16,7 +16,7 @@ import type { BudgetReceipt, MissionOutcome, SwarmEvent, TaskPacket } from '../s
 import { SYMBOL_MAP_HEADER_MAX_LINES, buildSymbolMap, formatSymbolMap } from '../shared/symbol-index'
 import { canRerun, computeRunTokenSummary, initialUiState, reduceUiState } from '../shared/ui-state'
 import { archiveTerminalBoard, newestArchivedBoard } from '../supervisor/board-store'
-import { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_MUCH_WORK, measureTask } from '../supervisor/measure-task'
+import { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, countOutcomeRules, TASK_TOO_CROWDED, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_MUCH_WORK, measureTask } from '../supervisor/measure-task'
 import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
 import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
 import { ORCHESTRATOR_SYSTEM_PROMPT, fileIndexBlock } from '../supervisor/prompts'
@@ -30,7 +30,7 @@ import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS } from '../shared/task
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { planWaves } from '../supervisor/plan-waves'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestsOf, probeVerifyCommands } from '../supervisor/verify-probe'
-import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
+import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
@@ -1092,5 +1092,49 @@ describe('29. live runs 16-22 (planner 6/6 turns in 6 of 7 runs, PLAN_NOT_WRITTE
     expect(orchestratorToolFrozen('opus_orchestrator', 8, 'measure_task')).toBe(false)
     expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('at most 8 turns: survey')
     expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('from turn 7 only measure_task')
+  })
+})
+
+describe('30. live run 23 (wave 1 review FAIL, 4 findings: BLOCKED INTERNAL_ERROR "task\'s contract specifies 8 input->outcome rules"): the engine-built review fix task is not held to the planner\'s split gates', () => {
+  it('a review FAIL whose findings hold more than 6 "->" and over 280 words still spawns its fix task, which runs and re-review passes', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q header src/a.ts || true' }]))
+    const wordy = Array.from({ length: 40 }, (_, index) => `word${index}`).join(' ')
+    // Live: the reviewer's findings quote seeded rounds ("['critical','ok','ok'] -> ...") and each fix line adds its own "->".
+    const fixes = Array.from({ length: 4 }, (_, index) => ({ outcome_id: 'OC-1', file: 'src/a.ts', line: index + 1, issue: `seeds critical -> ok -> ok ${wordy}`, required_fix: `seed critical -> critical first ${wordy}` }))
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]),
+      reviewer: (req, nth) => (nth === 1 ? { packet: reviewPacket(req, 'FAIL', fixes) } : { packet: reviewPacket(req, 'PASS') }),
+      worker: req => doneWorker(req, req.taskId?.startsWith('fix-') === true ? 'done header' : 'done'),
+    })
+    const { result, board } = await runMission(repo, mission, transport)
+    expect(result.reason).toBeUndefined()
+    expect(result.status).toBe('DONE')
+    const fix = transport.calls.find(call => call.taskId === 'fix-w1-c1-1')
+    expect((fix?.task?.contract.match(/->/g) ?? []).length).toBeGreaterThan(CONTRACT_MAX_OUTCOME_RULES)
+    expect(fix?.task?.contract.split(/\s+/).length).toBeGreaterThan(CONTRACT_WORK_MAX_WORDS)
+    expect(board.tasks['fix-w1-c1-1']).toMatchObject({ status: 'DONE' })
+  })
+
+  it('measureTask({ engineAuthored: true }) skips only the planner\'s split advice; the context-window verdict still applies', async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const manifest = { task_id: 'fix-w1-c1-1', title: 'fix', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [], verify_cmd: 'true', contract: Array.from({ length: 9 }, (_, index) => `case ${index} -> result ${index}`).join('; ') }
+    await expect(measureTask({ manifest, repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: TASK_TOO_MANY_BEHAVIOURS })
+    expect((await measureTask({ manifest, repo: repo.root, offlineFallback: true, engineAuthored: true })).verdict).toBe('ADMIT')
+  })
+})
+
+describe('31. live run 23 (the fix contract\'s "8 rules" were 3 rules and 5 PHP calls: $site->forceDelete(), DB::table(\'jobs\')->count()): a member access is code, not an input->outcome rule', () => {
+  it('counts "X -> Y" and "X → Y" rules, not PHP member access; a planner contract over 6 real rules is still refused', async () => {
+    expect(countOutcomeRules("calls $site->forceDelete(), runs runWorker(), asserts DB::table('jobs')->count() === 0 and $this->app->make(X)")).toBe(0)
+    expect(countOutcomeRules('newest critical -> unknown; two critical -> critical; ok → keep; seeds critical -> ok')).toBe(4)
+    // Known limit: an unspaced word->word reads as member access (no live contract wrote a rule that way).
+    expect(countOutcomeRules('critical->critical')).toBe(0)
+    expect(countOutcomeRules("Remove $tracking->delete(): stale -> ignored")).toBe(1)
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const contract = (rules: number, calls: number) => `${Array.from({ length: rules }, (_, index) => `case ${index} -> result ${index}`).join('; ')}. ${Array.from({ length: calls }, (_, index) => `$site->call${index}()`).join(', ')}`
+    const manifest = (c: string) => ({ task_id: 'T3', title: 't', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [], verify_cmd: 'true', contract: c })
+    expect((await measureTask({ manifest: manifest(contract(3, 5)), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
+    await expect(measureTask({ manifest: manifest(contract(7, 0)), repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: TASK_TOO_MANY_BEHAVIOURS })
   })
 })

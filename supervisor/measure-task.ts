@@ -77,6 +77,12 @@ export type MeasureOptions = {
    * the reserve covers those turns only. Never more than the tier's maxTurns; absent means the tier's.
    */
   maxTurns?: number
+  /**
+   * v0.1.17 live run 23: the contract was written by the engine (a review or gate fix task), not the
+   * planner. The planner's split advice (TASK_TOO_MUCH_WORK, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_CROWDED)
+   * is skipped, since only the planner can split; the context-window verdict still applies.
+   */
+  engineAuthored?: boolean
   /** Path of the candidate manifest JSON (or pass `manifest`). */
   manifestPath?: string
   /** CLI only (v0.1.16): a JSON array of manifests measured in one call. */
@@ -593,22 +599,23 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   // monolith measured 46,511 of 46,848 and ran out of turns three times; tasks at or under ~78% finished.
   // v0.1.17 live gate (run 15): work, not size. Every sonnet task that finished had a contract of
   // <= 243 words; every one that ran out of its turns had >= 320 (T1 at 35,008 tokens: 401 words).
+  const plannerGates = options.engineAuthored !== true
   const contractWords = manifest.contract.split(/\s+/).filter(word => word !== '').length
-  if (verdict === 'ADMIT' && manifest.tier === 'sonnet' && contractWords > CONTRACT_WORK_MAX_WORDS) {
+  if (plannerGates && verdict === 'ADMIT' && manifest.tier === 'sonnet' && contractWords > CONTRACT_WORK_MAX_WORDS) {
     throw new CswarmError(
       TASK_TOO_MUCH_WORK,
       `${taskId}'s contract is ${contractWords} words (over ${CONTRACT_WORK_MAX_WORDS}): more work than one ${tierPolicy.maxTurns}-turn worker finished in any live run; split the work into tasks of one behavior each (the later ones depends_on the earlier), do not shorten the contract by dropping detail, then measure each`,
     )
   }
-  const outcomeRules = (manifest.contract.match(/->|→/g) ?? []).length
-  if (verdict === 'ADMIT' && manifest.tier === 'sonnet' && outcomeRules > CONTRACT_MAX_OUTCOME_RULES) {
+  const outcomeRules = countOutcomeRules(manifest.contract)
+  if (plannerGates && verdict === 'ADMIT' && manifest.tier === 'sonnet' && outcomeRules > CONTRACT_MAX_OUTCOME_RULES) {
     throw new CswarmError(
       TASK_TOO_MANY_BEHAVIOURS,
       `${taskId}'s contract specifies ${outcomeRules} input->outcome rules (over ${CONTRACT_MAX_OUTCOME_RULES}): no ${tierPolicy.maxTurns}-turn worker finished that many in any live run; split it into tasks of at most ${CONTRACT_MAX_OUTCOME_RULES} rules each, one behaviour group per task with the tests that prove it (a refactor its own first task; each later task depends_on the one whose code it builds on), then measure each`,
     )
   }
   const sliced = Object.keys(editSlices ?? {}).filter(path => manifest.edit_targets.includes(path))
-  if (verdict === 'ADMIT' && sliced.length >= 2 && measuredInitial > Math.floor(maxInitialAllowed * CROWDED_SLICED_RATIO)) {
+  if (plannerGates && verdict === 'ADMIT' && sliced.length >= 2 && measuredInitial > Math.floor(maxInitialAllowed * CROWDED_SLICED_RATIO)) {
     const cost = sliced.map(path => `${path} ~${sliceWindows.filter(window => window.path === path).reduce((sum, window) => sum + window.tokens, 0)} tokens`)
     throw new CswarmError(
       TASK_TOO_CROWDED,
@@ -720,6 +727,21 @@ export const TASK_TOO_MUCH_WORK = 'TASK_TOO_MUCH_WORK'
  */
 export const CONTRACT_MAX_OUTCOME_RULES = 6
 export const TASK_TOO_MANY_BEHAVIOURS = 'TASK_TOO_MANY_BEHAVIOURS'
+
+/**
+ * The "X -> Y" input->outcome rules a contract specifies. v0.1.17 live run 23: a member access written
+ * in the contract (PHP `$site->forceDelete()`, `DB::table('jobs')->count()`) is code, not a rule: an
+ * arrow right after an identifier, `)`, `]` or quote and right before a name is not counted.
+ */
+export function countOutcomeRules(contract: string): number {
+  let count = 0
+  for (const match of contract.matchAll(/->|→/g)) {
+    const at = match.index ?? 0
+    const memberAccess = match[0] === '->' && /[\w)\]'"]/.test(contract[at - 1] ?? '') && /[A-Za-z_$]/.test(contract[at + 2] ?? '')
+    if (!memberAccess) count += 1
+  }
+  return count
+}
 
 /** Manifests one --batch call measures. */
 export const MEASURE_BATCH_MAX = 32
