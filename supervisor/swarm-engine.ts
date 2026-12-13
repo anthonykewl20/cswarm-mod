@@ -446,8 +446,7 @@ type WorkerOutcome =
 /** A wave sibling's cancel handle: its own abort, the lease once admitted, and whether it settled. */
 type SiblingSlot = { taskId: string; controller: AbortController; lease?: SpawnLease; settled: boolean }
 
-/** report_blocker kinds every sibling of the wave will hit as well: a missing tool, env, credential or spec. */
-const SYSTEMIC_BLOCKERS: ReadonlySet<string> = new Set(['missing_env_or_cred', 'broken_toolchain', 'contradictory_spec'])
+/** The abort reason of a sibling cancelled because another task of its wave stopped first (fail-fast). */
 export const SIBLING_CANCEL_REASON = 'SIBLING_BLOCKED'
 /** A function, so TypeScript does not narrow a signal that another task may abort meanwhile. */
 const isCancelled = (slot: SiblingSlot | undefined): boolean => slot?.controller.signal.aborted === true
@@ -1798,7 +1797,10 @@ export class SwarmEngine {
     const onSettled = (id: string, outcome: WorkerOutcome): WorkerOutcome => {
       const slot = slots.get(id)
       if (slot !== undefined) slot.settled = true
-      if (outcome.kind === 'STOP' && outcome.blockerKind !== undefined && SYSTEMIC_BLOCKERS.has(outcome.blockerKind)) this.cancelUneditedSiblings(wave, id, slots)
+      // v0.1.17 fail-fast (user rule): the first stop cancels every running or queued sibling, edits or
+      // not; nothing keeps spending after a failure. Siblings that already finished and passed are not
+      // running: a prerequisite blocker still merges those (PARTIAL_WAVE_MERGE).
+      if (outcome.kind === 'STOP') this.cancelRunningSiblings(wave, id, slots)
       return outcome
     }
     const jobs = order.map(id => {
@@ -1856,26 +1858,15 @@ export class SwarmEngine {
     }
   }
 
-  /** Cancels every unsettled sibling of `blockedId` that has not edited a file (a queued one included). */
-  private cancelUneditedSiblings(wave: number, blockedId: string, slots: ReadonlyMap<string, SiblingSlot>): void {
+  /** Cancels every unsettled sibling of `stoppedId` (running or queued, edits or not). */
+  private cancelRunningSiblings(wave: number, stoppedId: string, slots: ReadonlyMap<string, SiblingSlot>): void {
     const cancelled: string[] = []
     for (const slot of slots.values()) {
-      if (slot.taskId === blockedId || slot.settled || slot.controller.signal.aborted) continue
-      if (slot.lease !== undefined && this.workerHasEdits(slot.lease)) continue
+      if (slot.taskId === stoppedId || slot.settled || slot.controller.signal.aborted) continue
       slot.controller.abort(SIBLING_CANCEL_REASON)
       cancelled.push(slot.taskId)
     }
-    if (cancelled.length > 0) this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`${blockedId} hit a systemic blocker; cancelled unedited sibling(s) ${cancelled.join(', ')}`) })
-  }
-
-  /** Whether a running worker changed any file in its worktree yet (0 edits: safe to cancel). */
-  private workerHasEdits(lease: SpawnLease): boolean {
-    try {
-      const out = git(join(this.repoRoot, '.swarm', 'wt', lease.workerId), ['status', '--porcelain', '--untracked-files=all'])
-      return out.status !== 0 || out.stdout.toString('utf8').trim() !== ''
-    } catch {
-      return true
-    }
+    if (cancelled.length > 0) this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`${stoppedId} stopped; cancelled sibling(s) ${cancelled.join(', ')}`) })
   }
 
   /** Merges a stopped wave's verified siblings in task order; the first merge failure discards the rest. */
@@ -2029,7 +2020,7 @@ export class SwarmEngine {
     if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
     if (slot?.controller.signal.aborted === true) {
       onFirstUsage?.()
-      await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling hit a blocker first' }, `${taskId}: cancelled before it started`)
+      await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first' }, `${taskId}: cancelled before it started`)
       return { kind: 'CANCELLED', taskId }
     }
     let lease: SpawnLease
@@ -2091,7 +2082,7 @@ export class SwarmEngine {
       await this.recordLedger(result.ledgerEntry)
       if (isCancelled(slot) && !this.controller.signal.aborted) {
         // Cancelled by a sibling's systemic blocker: its worktree (no edits) is cleaned below.
-        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling hit a blocker first', ...peak }, `${taskId}: cancelled (sibling blocker)`)
+        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first', ...peak }, `${taskId}: cancelled (sibling blocker)`)
         verdict = { kind: 'CANCELLED', taskId }
         return verdict
       }

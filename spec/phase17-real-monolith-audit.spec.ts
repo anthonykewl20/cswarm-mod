@@ -679,3 +679,36 @@ describe('12. live gate run 12 (#4150/#4151, PLAN_NOT_WRITTEN on turn 5): the mi
     expect(digest).toContain('backend/app/Jobs/ZTrackableJob.php [auth')
   })
 })
+
+describe('13. fail-fast waves (user rule, live run 6: T3 spent 119k tokens after T1a had failed): the first stop cancels every running sibling, edits or not', () => {
+  for (const [label, failing] of [
+    ['a FAILED verify', { outcome: 'FAILED', finalText: 'verify still red' }],
+    ['a systemic blocker', { outcome: 'FAILED', blocker: { kind: 'broken_toolchain', summary: 'php cannot load the autoloader in this worktree', requested_paths: [] } }],
+  ] as const) {
+    it(`${label}: the sibling that already edited a file is aborted at once and nothing merges`, { timeout: SLOW }, async () => {
+      const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
+      let sibling: 'aborted' | 'ran' = 'ran'
+      const inner = new ScriptedTransport({
+        orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.js'] })]),
+        worker: async req => {
+          if ((req.task as TaskPacket).task_id === 'T1') {
+            await new Promise(resolve => setTimeout(resolve, 150))
+            return failing as never
+          }
+          writeText(join(req.cwd, 'src/b.js'), 'export const b = 2\n')
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, 8_000)
+            req.signal?.addEventListener('abort', () => (clearTimeout(timer), (sibling = 'aborted'), resolve()), { once: true })
+          })
+          return sibling === 'aborted' ? ({ outcome: 'ABORTED' } as never) : ({ packet: { status: 'DONE', files_changed: ['src/b.js'], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } } as never)
+        },
+      })
+      const started = Date.now()
+      const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), inner)
+      expect(sibling).toBe('aborted')
+      expect(Date.now() - started).toBeLessThan(7_000)
+      expect(run.board.tasks.T2?.status).toBe('ABORTED')
+      expect(run.board.completed_commits).toHaveLength(0)
+    })
+  }
+})
