@@ -953,3 +953,30 @@ describe('24. live run 17 (setup stop STAGING_BRANCH_EXISTS left the new board A
     expect(board.escalation?.reason).toMatch(/^STAGING_BRANCH_EXISTS: /)
   })
 })
+
+describe('25. live run 17 (T1a: a source-only bugfix split from its test, per the crowded-split advice, stopped at BUGFIX_MISSING_REGRESSION_TEST after 7 turns)', () => {
+  it(`plan_waves refuses a bugfix task with no test file (${'PLAN_BUGFIX_WITHOUT_TEST'}) before any worker; the same task with its test is planned`, { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const seen: string[] = []
+    const transport = new ScriptedTransport({
+      orchestrator: async (req, nth) => {
+        const fix = { ...cand('T1', { edit_targets: nth === 1 ? ['src/a.js'] : ['src/a.js', 'test/a.test.js'], produces_proofs: ['PR-1'] }), task_mode: 'bugfix' } as never
+        try {
+          return await planVia(req, [fix])
+        } catch (error) {
+          seen.push(String((error as { code?: string }).code) + ': ' + (error as Error).message)
+          return { finalText: 'refused' } as never
+        }
+      },
+    })
+    await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport).catch(() => undefined)
+    expect(seen[0]).toMatch(/^PLAN_BUGFIX_WITHOUT_TEST: T1 is a bugfix with no test file among its edit_targets/)
+    expect(seen[0]).toContain('never split a fix from its test')
+    expect(transport.calls.some(call => call.agentRunId.startsWith('w1-'))).toBe(false)
+  })
+  it('TASK_TOO_CROWDED advises a split by behavior with new tests in a new file, never source first and tests after', async () => {
+    const source = readFileSync(join(__dirname, '..', 'supervisor', 'measure-task.ts'), 'utf8')
+    expect(source).toContain('split it by behavior, each task keeping its source slice and the test that proves it')
+    expect(source).not.toContain('the source change first; the task that updates its existing tests depends_on it')
+  })
+})

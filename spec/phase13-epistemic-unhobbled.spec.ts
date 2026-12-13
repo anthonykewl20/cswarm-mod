@@ -227,7 +227,7 @@ describe('FEAT-39 assurance tiers', () => {
     const repo = repoWith({ 'src/vote.mjs': 'export function canVote(age) {\n  return true\n}\n' })
     const anchor = anchorOf(['OC-1'], [])
     const mission = missionOf(anchor)
-    const t1 = { ...cand('T1', { edit_targets: ['src/vote.mjs'], verify_cmd: 'true', produces_proofs: ['PR-1'] }), task_mode: 'bugfix' }
+    const t1 = { ...cand('T1', { edit_targets: ['src/vote.mjs', 'test/vote.test.mjs'], verify_cmd: 'true', produces_proofs: ['PR-1'] }), task_mode: 'bugfix' }
     const tamper = (req: AgentTransportRequest): Partial_ => {
       const forged = { ...emptyProofLedger(mission.mission_id, anchor.anchor_hash), verification_mode: 'disabled', summary_verdict: 'NOTHING_WAS_VERIFIED' }
       writeText(proofLedgerPath(repo.root), `${canonicalJson(forged)}\n`)

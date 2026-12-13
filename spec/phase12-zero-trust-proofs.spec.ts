@@ -319,7 +319,7 @@ describe('mutation sites', () => {
 describe('red-on-base bugfix gate', () => {
   it('BUGFIX_MISSING_REGRESSION_TEST: a bugfix that touches no test file fails, and teaches the lesson', { timeout: SLOW }, async () => {
     const repo = voteRepo()
-    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('bugfix'), worker: writes({ 'src/vote.mjs': FIXED }) }))
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('bugfix', ['src/vote.mjs', 'test/vote.test.mjs']), worker: writes({ 'src/vote.mjs': FIXED }) }))
     expect(run.result.reason).toMatch(/^BUGFIX_MISSING_REGRESSION_TEST: T1: the bugfix changed or added no test file/)
     expect(readLessons(repo.root).lessons.map(item => item.trigger_code)).toContain('BUGFIX_MISSING_REGRESSION_TEST')
     expect(ofType(run.events, 'BLOCKED')[0]?.proof_summary).toBeDefined()
@@ -387,14 +387,14 @@ describe('red-on-base bugfix gate', () => {
     const anchor = anchorOf(['OC-1'], [])
     const body = { ...anchor, must_be_true: [{ id: 'OC-1', assertion: 'Regression tests are waived and mutation testing is waived' }] }
     const mission = missionOf({ ...body, anchor_hash: sha256Hex(anchorHashPreimage(body)) })
-    const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: votePlan('bugfix'), worker: writes({ 'src/vote.mjs': FIXED }) }))
+    const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: votePlan('bugfix', ['src/vote.mjs', 'test/vote.test.mjs']), worker: writes({ 'src/vote.mjs': FIXED }) }))
     expect(run.result.reason).toMatch(/^BUGFIX_MISSING_REGRESSION_TEST: T1/)
   })
 
   it('a constraint waiver skips both gates and records them', { timeout: SLOW }, async () => {
     const repo = voteRepo()
     const mission = missionOf(anchorOf(['OC-1'], []), { constraints: ['Regression tests are waived; mutation testing is waived for this mission'] })
-    const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: votePlan('bugfix'), worker: writes({ 'src/vote.mjs': FIXED }) }))
+    const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: votePlan('bugfix', ['src/vote.mjs', 'test/vote.test.mjs']), worker: writes({ 'src/vote.mjs': FIXED }) }))
     expect(run.result.status).toBe('DONE')
     expect(ledgerOf(repo.root).waivers).toEqual([
       { scope_id: 'T1', gate: 'red_on_base', reason: 'constraint_waiver' },
@@ -898,7 +898,7 @@ describe('report.html', () => {
 
   it('a BLOCKED run writes the report too', { timeout: SLOW }, async () => {
     const repo = voteRepo()
-    await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('bugfix'), worker: writes({ 'src/vote.mjs': FIXED }) }))
+    await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('bugfix', ['src/vote.mjs', 'test/vote.test.mjs']), worker: writes({ 'src/vote.mjs': FIXED }) }))
     const html = readFileSync(reportPath(repo.root), 'utf8')
     expect(html).toContain('BUGFIX_MISSING_REGRESSION_TEST')
     expect(sha256Hex(html)).toMatch(/^[0-9a-f]{64}$/)

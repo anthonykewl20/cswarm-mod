@@ -27,6 +27,7 @@ import {
   validateMissionPacket,
   validateOutcomeAnchor,
   validateTaskPacket,
+  briefSaysNoVerification,
 } from '../shared/schemas'
 import type {
   BoardState,
@@ -41,7 +42,7 @@ import type {
   TaskProgressRecord,
   WaveProofGate,
 } from '../shared/schemas'
-import { isTestFilePath } from './anti-slack'
+import { constraintsWaiveGate, isTestFilePath } from './anti-slack'
 import type { EditSlices } from '../shared/edit-slices'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
@@ -543,6 +544,8 @@ export function tasksConflict(u: Footprint, v: Footprint): boolean {
 
 export type TaskRisk = { transitive_dependents_count: number; architectural_risk_score: number; admitted_initial_tokens: number }
 export const RISK_COVERAGE_CAP = 4
+/** v0.1.17 live run 17: a bugfix task with no test file among its edit targets. */
+export const PLAN_BUGFIX_WITHOUT_TEST = 'PLAN_BUGFIX_WITHOUT_TEST'
 
 /**
  * Each task's scheduling weight (v0.1.13): how many tasks it unlocks (transitive dependents), and
@@ -851,6 +854,16 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   if (gateErrors.length > 0) issues.push({ code: 'INVALID_WAVE_PROOF_GATES', message: gateErrors.join('; ') })
   const gates = gateErrors.length === 0 ? ((draft.wave_proof_gates as WaveProofGate[] | undefined) ?? []) : []
   checkCoverage(tasks, draft.outcome_anchor, gates, issues)
+
+  // v0.1.17 live run 17: a bugfix task proves itself with its own test red on the base; one with no
+  // test file among its edit targets always stops at BUGFIX_MISSING_REGRESSION_TEST, and a test-only
+  // task after another task's fix sees its test pass on that base. Refused here, before any worker.
+  if (!constraintsWaiveGate(draft.mission.constraints ?? [], 'regression_test') && !briefSaysNoVerification(draft.mission)) {
+    for (const task of tasks) {
+      if (task.raw.task_mode !== 'bugfix' || task.payload.edit_targets.some(path => isTestFilePath(path))) continue
+      issues.push({ code: PLAN_BUGFIX_WITHOUT_TEST, task_id: task.task_id, message: `${task.task_id} is a bugfix with no test file among its edit_targets: its regression test belongs in the same task, which must fail on the base without the fix. Add the test to this task (a new test file costs far less of the context window than an existing monolith test file); never split a fix from its test. Re-measure and plan_waves again` })
+    }
+  }
 
   // Dependencies: unknown ids first, then cycles.
   let graphOk = true

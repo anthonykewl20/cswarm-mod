@@ -599,7 +599,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     const cost = sliced.map(path => `${path} ~${sliceWindows.filter(window => window.path === path).reduce((sum, window) => sum + window.tokens, 0)} tokens`)
     throw new CswarmError(
       TASK_TOO_CROWDED,
-      `${taskId} edits ${sliced.length} sliced monoliths (${cost.join(', ')}) and its starting context measures ${measuredInitial} of the ${maxInitialAllowed}-token context window allowance (over ${Math.round(CROWDED_SLICED_RATIO * 100)}%), leaving a worker no room to work: split it, one task per monolith (the source change first; the task that updates its existing tests depends_on it), then measure each`,
+      `${taskId} edits ${sliced.length} sliced monoliths (${cost.join(', ')}) and its starting context measures ${measuredInitial} of the ${maxInitialAllowed}-token context window allowance (over ${Math.round(CROWDED_SLICED_RATIO * 100)}%), leaving a worker no room to work: split it by behavior, each task keeping its source slice and the test that proves it; put new tests in a new test file rather than the existing monolith test file (never split a bugfix from its test: the test must fail on the base without the fix), then measure each`,
     )
   }
   const breakdown: MeasuredPiece[] = pieces
