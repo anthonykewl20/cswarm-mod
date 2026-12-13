@@ -546,6 +546,8 @@ export type TaskRisk = { transitive_dependents_count: number; architectural_risk
 export const RISK_COVERAGE_CAP = 4
 /** v0.1.17 live run 17: a bugfix task with no test file among its edit targets. */
 export const PLAN_BUGFIX_WITHOUT_TEST = 'PLAN_BUGFIX_WITHOUT_TEST'
+/** v0.1.17 live run 23: a test-only feature task after a source task proves nothing of its own and mutates nothing. */
+export const PLAN_TEST_ONLY_FEATURE_AFTER_FIX = 'PLAN_TEST_ONLY_FEATURE_AFTER_FIX'
 
 /**
  * Each task's scheduling weight (v0.1.13): how many tasks it unlocks (transitive dependents), and
@@ -863,6 +865,28 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
       if (task.raw.task_mode !== 'bugfix' || task.payload.edit_targets.some(path => isTestFilePath(path))) continue
       issues.push({ code: PLAN_BUGFIX_WITHOUT_TEST, task_id: task.task_id, message: `${task.task_id} is a bugfix with no test file among its edit_targets: its regression test belongs in the same task, which must fail on the base without the fix. Add the test to this task (a new test file costs far less of the context window than an existing monolith test file); never split a fix from its test. Re-measure and plan_waves again` })
     }
+  }
+
+  // v0.1.17 live run 23 (user choice "prove vs the fix's base"): a task editing only tests after a
+  // task that edits source is either a bugfix (its tests fail on the base before that fix, and its
+  // mutants run over the fix's lines) or a refactor (it only updates existing tests). As a feature
+  // it would mutate nothing and leave a waiver.
+  for (const task of tasks) {
+    const mode = typeof task.raw.task_mode === 'string' ? task.raw.task_mode : DEFAULT_TASK_MODE
+    if (mode !== 'feature' || task.payload.edit_targets.length === 0 || !task.payload.edit_targets.every(path => isTestFilePath(path))) continue
+    const seen = new Set<string>()
+    const queue = [...task.depends_on]
+    const fixes: string[] = []
+    while (queue.length > 0) {
+      const id = queue.shift() as string
+      const dep = byId.get(id)
+      if (seen.has(id) || dep === undefined) continue
+      seen.add(id)
+      if (dep.payload.edit_targets.some(path => !isTestFilePath(path))) fixes.push(id)
+      queue.push(...dep.depends_on)
+    }
+    if (fixes.length === 0) continue
+    issues.push({ code: PLAN_TEST_ONLY_FEATURE_AFTER_FIX, task_id: task.task_id, message: `${task.task_id} edits only test files after ${fixes.sort().join(', ')}: give it task_mode bugfix if it adds tests that must fail without that fix (checked on the base before it; its verify_cmd runs only test files that exist before it), or refactor if it only updates existing tests for the new behaviour. Re-measure is not needed; plan_waves again` })
   }
 
   // Dependencies: unknown ids first, then cycles.

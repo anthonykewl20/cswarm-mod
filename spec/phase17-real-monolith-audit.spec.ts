@@ -21,7 +21,8 @@ import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/pla
 import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
 import { ORCHESTRATOR_SYSTEM_PROMPT, fileIndexBlock } from '../supervisor/prompts'
 import { CswarmError, git } from '../supervisor/support'
-import { describeSplit } from '../supervisor/swarm-engine'
+import { ONE_WAY_DOOR_SLOW_MUTANTS, ONE_WAY_DOOR_SLOW_VERIFY_MAX_MS, describeSplit, mutantCapFor, mutationTimingFor } from '../supervisor/swarm-engine'
+import { REDCHECK_TIMEOUT_MS, findMutationSites, redCheckTimeoutMs, runMicroMutation } from '../supervisor/mutation-gate'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import { formatPlanScaffoldDigest, missionCorpusOf, missionLiteralsOf, preparePlanScaffold } from '../supervisor/plan-prep'
@@ -1136,5 +1137,126 @@ describe('31. live run 23 (the fix contract\'s "8 rules" were 3 rules and 5 PHP 
     const manifest = (c: string) => ({ task_id: 'T3', title: 't', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [], verify_cmd: 'true', contract: c })
     expect((await measureTask({ manifest: manifest(contract(3, 5)), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
     await expect(measureTask({ manifest: manifest(contract(7, 0)), repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: TASK_TOO_MANY_BEHAVIOURS })
+  })
+})
+
+describe('32. live runs 17-23 (#4151 T3 waived micro_mutation in every run that reached the gates: insufficient_mutable_operators x9, slow_verify_suite in run 23 at 13.1 s; user choice "real mutants")', () => {
+  const DOOR = { spec_card: { door_type: 'one_way' } } as Pick<TaskPacket, 'spec_card'>
+  const TWO = { spec_card: { door_type: 'two_way' } } as Pick<TaskPacket, 'spec_card'>
+
+  it('a boolean literal assigned to a property or variable is a mutation site (true <-> false); comparisons and array arrows are not', () => {
+    const lines = [
+      { file: 'backend/app/Jobs/TrackableJob.php', line: 12, text: '    public bool $deleteWhenMissingModels = true;' },
+      { file: 'src/a.ts', line: 3, text: '  let open = false' },
+      { file: 'src/b.php', line: 4, text: "  if ($x == true || $y === false) { $z = ['a' => true]; }" },
+    ]
+    const sites = findMutationSites(lines, new Map(), { extended: true }).filter(site => site.operator === 'boolean')
+    expect(sites.map(site => `${site.file}:${site.from}->${site.to}`)).toEqual(['backend/app/Jobs/TrackableJob.php:true->false', 'src/a.ts:false->true'])
+    // The classic (non-extended) family is unchanged.
+    expect(findMutationSites(lines).filter(site => site.operator === 'boolean')).toEqual([])
+  })
+
+  it(`a one-way door whose verify takes 5-${ONE_WAY_DOOR_SLOW_VERIFY_MAX_MS / 1000} s gets ${ONE_WAY_DOOR_SLOW_MUTANTS} real mutants with a timeout sized to its suite; a two-way task or a slower door still waives`, () => {
+    expect(mutantCapFor(DOOR, 13_100)).toBe(ONE_WAY_DOOR_SLOW_MUTANTS)
+    expect([mutantCapFor(TWO, 13_100), mutantCapFor(DOOR, ONE_WAY_DOOR_SLOW_VERIFY_MAX_MS + 1)]).toEqual([0, 0])
+    const timing = mutationTimingFor(DOOR, 13_100)
+    expect(timing.mutantTimeoutMs).toBeGreaterThanOrEqual(2 * 13_100)
+    expect(timing.budgetMs).toBe(ONE_WAY_DOOR_SLOW_MUTANTS * (timing.mutantTimeoutMs as number))
+    // A fast suite keeps the default timing.
+    expect(mutationTimingFor(DOOR, 1_000)).toEqual({})
+  })
+
+  it('a slow verify (8.5 s, over the 8 s default mutant timeout) kills its mutant with that timing instead of timing out', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/Job.php': '<?php\nclass Job {\n    public bool $deleteWhenMissingModels = true;\n}\n' })
+    const sites = findMutationSites([{ file: 'src/Job.php', line: 3, text: '    public bool $deleteWhenMissingModels = true;' }], new Map(), { extended: true })
+    expect(sites).toHaveLength(1)
+    const timing = mutationTimingFor(DOOR, 8_500)
+    const report = await runMicroMutation({ repoRoot: repo.root, worktree: repo.root, sites, verifyCmd: "sleep 8.5; grep -q 'Models = true' src/Job.php", baselineMs: 8_500, logPathOf: n => join(repo.root, `m${n}.log`), stratified: true, maxMutants: mutantCapFor(DOOR, 8_500), ...timing })
+    expect(report).toMatchObject({ tested: 1, killed: 1, timedOut: 0 })
+    expect(readFileSync(join(repo.root, 'src/Job.php'), 'utf8')).toContain('Models = true;')
+  })
+})
+
+describe('33. live run 23 (T1b/T2: test-only bugfix tasks after T1\'s fix; red-on-base overlays them on a staging head that already holds the fix; user choice "prove vs the fix\'s base")', () => {
+  const RUNNER = {
+    'bin/vitest': 'node test/run.mjs\n',
+    'test/run.mjs': ["import { readdirSync } from 'node:fs'", 'let n = 0', "for (const file of readdirSync('test').filter(name => name.endsWith('.test.mjs')).sort()) {", '  await import(`./${file}`)', '  n++', '}', 'console.log(`Tests ${n} passed (${n})`)', ''].join('\n'),
+  }
+  const BUGGY = 'export function canVote(age, citizen) {\n  return true\n}\n'
+  const FIXED = 'export function canVote(age, citizen) {\n  return age >= 18 && citizen === true\n}\n'
+  const AGE_TEST = "import { canVote } from '../src/vote.mjs'\nif (canVote(18, true) !== true) throw new Error('adult at 18')\nif (canVote(17, true) !== false) throw new Error('minor')\n"
+  const CITIZEN_TEST = "import { canVote } from '../src/vote.mjs'\nif (canVote(30, false) !== false) throw new Error('non-citizen')\nif (canVote(30, true) !== true) throw new Error('citizen')\n"
+  const FIXTURE_ONLY = "import { canVote } from '../src/vote.mjs'\nif (canVote(40, true) !== true) throw new Error('adult')\n"
+  const VERIFY = 'sh bin/vitest run'
+  const writes = (files: Record<string, string>) => (req: AgentTransportRequest): Partial_ => {
+    for (const [path, content] of Object.entries(files)) writeText(join(req.cwd, path), content)
+    return { packet: { status: 'DONE', files_changed: Object.keys(files), verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+  }
+  const plan = (t2Mode: string, t2Test: string) => (req: AgentTransportRequest) =>
+    planVia(req, [
+      { ...cand('T1', { edit_targets: ['src/vote.mjs', 'test/age.test.mjs'], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'bugfix', test_seam: 'canVote()' } as never,
+      { ...cand('T2', { edit_targets: [t2Test], verify_cmd: VERIFY, depends_on: ['T1'] }), task_mode: t2Mode, test_seam: 'canVote()' } as never,
+    ])
+  const workers = (t2Test: string, t2Body: string) => (req: AgentTransportRequest): Partial_ => (req.taskId === 'T1' ? writes({ 'src/vote.mjs': FIXED, 'test/age.test.mjs': AGE_TEST })(req) : writes({ [t2Test]: t2Body })(req))
+  const ledger = (root: string) => JSON.parse(readFileSync(join(root, '.swarm', 'proof-ledger.json'), 'utf8')) as { waivers: unknown[]; mutant_results: { scope_id: string; tested: number; killed: number; red_on_base: boolean }[] }
+
+  it('a test-only bugfix after a fix is red against the staging head with that fix\'s sources at the mission base, and its mutants run over the fix\'s lines: DONE, no waiver', { timeout: SLOW }, async () => {
+    const repo = repoWith({ ...RUNNER, 'src/vote.mjs': BUGGY })
+    const transport = new ScriptedTransport({ orchestrator: plan('bugfix', 'test/citizen.test.mjs'), worker: workers('test/citizen.test.mjs', CITIZEN_TEST) })
+    const { result, board } = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)
+    expect(result.reason).toBeUndefined()
+    expect(result.status).toBe('DONE')
+    const red = board.decisions.find(item => item.decision.startsWith('RED_ON_BASE') && item.decision.includes('citizen'))
+    expect(red?.decision).toContain('src/vote.mjs, test/age.test.mjs at the mission base (before T1)')
+    const t2 = ledger(repo.root).mutant_results.find(item => item.scope_id === 'T2')
+    expect(t2).toMatchObject({ red_on_base: true })
+    expect(t2?.tested).toBeGreaterThanOrEqual(2)
+    expect(ledger(repo.root).waivers).toEqual([])
+  })
+
+  it('a test-only bugfix whose tests also pass before the fix (fixture updates) stops BUGFIX_TEST_PASSED_ON_BASE, naming task_mode refactor', { timeout: SLOW }, async () => {
+    const repo = repoWith({ ...RUNNER, 'src/vote.mjs': BUGGY })
+    const transport = new ScriptedTransport({ orchestrator: plan('bugfix', 'test/adult.test.mjs'), worker: workers('test/adult.test.mjs', FIXTURE_ONLY) })
+    const { result } = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)
+    expect(result.reason).toMatch(/BUGFIX_TEST_PASSED_ON_BASE: T2: /)
+    expect(result.reason).toContain('task_mode refactor')
+  })
+
+  it('a red that is not the task\'s own (verify fails on the base before the fix without its tests) is INCONCLUSIVE, never a proof', { timeout: SLOW }, async () => {
+    const repo = repoWith({ ...RUNNER, 'src/vote.mjs': BUGGY })
+    const t2Verify = `${VERIFY} && test -f test/age.test.mjs`
+    const orchestrator = (req: AgentTransportRequest) =>
+      planVia(req, [
+        { ...cand('T1', { edit_targets: ['src/vote.mjs', 'test/age.test.mjs'], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'bugfix', test_seam: 'canVote()' } as never,
+        { ...cand('T2', { edit_targets: ['test/citizen.test.mjs'], verify_cmd: t2Verify, depends_on: ['T1'] }), task_mode: 'bugfix', test_seam: 'canVote()' } as never,
+      ])
+    const transport = new ScriptedTransport({ orchestrator, worker: workers('test/citizen.test.mjs', CITIZEN_TEST) })
+    const { result } = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)
+    expect(result.reason).toMatch(/BUGFIX_RED_CHECK_INCONCLUSIVE: T2: .* before test\/citizen\.test\.mjs were overlaid/)
+    expect(result.reason).toContain('runs only test files that exist before T1')
+  })
+
+  it('the red check of a slow suite gets twice its baseline plus 5 s (T3: 13.1 s against the old 15 s cap)', () => {
+    expect(redCheckTimeoutMs(1_000)).toBe(REDCHECK_TIMEOUT_MS)
+    expect(redCheckTimeoutMs(13_139)).toBe(31_278)
+  })
+
+  it(`plan_waves refuses a test-only feature task after a fix (${'PLAN_TEST_ONLY_FEATURE_AFTER_FIX'}): bugfix if it adds tests that fail without the fix, refactor if it only updates tests`, { timeout: SLOW }, async () => {
+    const repo = repoWith({ ...RUNNER, 'src/vote.mjs': BUGGY })
+    const seen: string[] = []
+    const transport = new ScriptedTransport({
+      orchestrator: async req => {
+        try {
+          return await plan('feature', 'test/citizen.test.mjs')(req)
+        } catch (error) {
+          seen.push(String((error as { code?: string }).code) + ': ' + (error as Error).message)
+          return { finalText: 'refused' } as never
+        }
+      },
+    })
+    await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport).catch(() => undefined)
+    expect(seen[0]).toMatch(/PLAN_TEST_ONLY_FEATURE_AFTER_FIX: T2 /)
+    expect(seen[0]).toContain('refactor')
+    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('A test-only task after a source task is bugfix if its tests must fail without that fix')
   })
 })

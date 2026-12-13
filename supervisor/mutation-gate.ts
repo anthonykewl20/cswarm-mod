@@ -27,6 +27,13 @@ import { createRedCheckWorktree, redCheckWorktreePath, removeRedCheckWorktree } 
 
 /** The red-on-base run gets at most this long (or the verify timeout, if shorter). */
 export const REDCHECK_TIMEOUT_MS = 15_000
+/**
+ * v0.1.17 live run 23 (#4151 T3 verify 13.1 s, red check capped at 15 s): the red check of a slow suite
+ * gets twice its baseline plus 5 s, never less than REDCHECK_TIMEOUT_MS.
+ */
+export function redCheckTimeoutMs(baselineMs: number): number {
+  return Math.max(REDCHECK_TIMEOUT_MS, Math.ceil(Math.max(0, baselineMs) * 2) + 5_000)
+}
 /** A baseline verify slower than this skips the micro-mutator (slow integration suites never stall a wave). */
 export const MUTATION_SLOW_VERIFY_MS = 5_000
 /** Hard wall budget of all mutants of one task together. */
@@ -104,6 +111,8 @@ export type RedCheckResult = {
   overlaid: string[]
   /** `_redcheck-<worker_id>` was removed afterwards. */
   cleanedUp: boolean
+  /** v0.1.17: with restoreFromBase, verify's exit on that base before the overlay (must be 0 for a RED to count). */
+  controlExitCode?: number | null
 }
 
 /** Exit codes a shell gives when the command itself could not run (126 not executable, 127 not found or spawn error). */
@@ -134,14 +143,46 @@ export async function runRedOnBaseCheck(input: {
   verifyCmd: string
   logPath: string
   verifyTimeoutMs?: number
+  /** v0.1.17: this run's timeout (a slow suite's, sized to its baseline); default REDCHECK_TIMEOUT_MS. */
+  timeoutMs?: number
+  /**
+   * v0.1.17 live run 23: files put back to `commit` before the tests are overlaid (a file absent there
+   * is removed): a test-only task after another task's fix is checked against the base before that fix.
+   * verify then runs twice: without the overlay (the control, which must pass) and with it. A failing
+   * control is INCONCLUSIVE: the red would not be this task's tests'.
+   */
+  restoreFromBase?: { commit: string; files: readonly string[] }
   signal?: AbortSignal
   onZeroTokenStep?: () => Promise<void> | void
 }): Promise<RedCheckResult> {
   const path = redCheckWorktreePath(input.repoRoot, input.workerId)
   let run: DeterministicRunResult | undefined
+  let control: DeterministicRunResult | undefined
   let cleanedUp = false
   try {
     createRedCheckWorktree(input.repoRoot, input.workerId, input.base)
+    for (const file of input.restoreFromBase?.files ?? []) {
+      const to = join(path, ...file.split('/'))
+      const shown = git(path, ['show', `${input.restoreFromBase?.commit}:${file}`])
+      if (shown.status === 0) {
+        mkdirSync(dirname(to), { recursive: true })
+        writeFileSync(to, shown.stdout)
+      } else if (existsSync(to)) {
+        rmSync(to)
+      }
+    }
+    if (input.restoreFromBase !== undefined) {
+      control = await runDeterministicCommand({
+        cmd: input.verifyCmd,
+        cwd: path,
+        logPath: input.logPath.replace(/\.log$/, '-control.log'),
+        timeoutMs: Math.min(input.verifyTimeoutMs ?? REDCHECK_TIMEOUT_MS, input.timeoutMs ?? REDCHECK_TIMEOUT_MS),
+        env: GATE_ENV(),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        prependPath: toolchainBinDirs(path, input.repoRoot),
+        ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
+      })
+    }
     for (const file of input.testFiles) {
       const from = join(input.worktree, ...file.split('/'))
       const to = join(path, ...file.split('/'))
@@ -152,7 +193,7 @@ export async function runRedOnBaseCheck(input: {
       cmd: input.verifyCmd,
       cwd: path,
       logPath: input.logPath,
-      timeoutMs: Math.min(input.verifyTimeoutMs ?? REDCHECK_TIMEOUT_MS, REDCHECK_TIMEOUT_MS),
+      timeoutMs: Math.min(input.verifyTimeoutMs ?? REDCHECK_TIMEOUT_MS, input.timeoutMs ?? REDCHECK_TIMEOUT_MS),
       env: GATE_ENV(),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
       prependPath: toolchainBinDirs(path, input.repoRoot),
@@ -169,10 +210,11 @@ export async function runRedOnBaseCheck(input: {
     aborted: run.aborted,
     durationMs: run.durationMs,
     passedOnBase: run.exitCode === 0 && !run.timedOut && !run.aborted,
-    verdict: redCheckVerdict(run),
+    verdict: control !== undefined && redCheckVerdict(run) === 'RED' && (control.exitCode !== 0 || control.timedOut || control.aborted) ? 'INCONCLUSIVE' : redCheckVerdict(run),
     logPath: input.logPath,
     overlaid: [...input.testFiles],
     cleanedUp,
+    ...(control === undefined ? {} : { controlExitCode: control.exitCode }),
   }
 }
 
@@ -275,6 +317,9 @@ const EXTENDED_PATTERNS: readonly Pattern[] = [
   { operator: 'math', re: /\bMath\.(?:floor|ceil|min|max|round|trunc)\b/g, flip: from => `Math.${MATH_FLIP[from.slice(5)] as string}` },
   { operator: 'arithmetic', re: /(?<=\s)[+\-*/%](?=\s)/g, flip: from => ARITH_FLIP[from] as string },
   { operator: 'negation', re: /(?<=(?:[:=(,]|\breturn)\s*)!?[A-Za-z_$][\w$.]*(?=\s*\?(?![.?:]))/g, flip: from => (from.startsWith('!') ? from.slice(1) : `!${from}`) },
+  // v0.1.17 live #4151: a boolean literal assigned to a property or variable (`public bool $deleteWhenMissingModels = true;`).
+  // A comparison (`==`, `===`, `!=`, `<=`, `>=`) or an array arrow (`=>`) is not an assignment.
+  { operator: 'boolean', re: /(?<=(?<![=!<>])=\s*)(?:true|false|True|False)\b/g, flip: from => ({ true: 'false', false: 'true', True: 'False', False: 'True' })[from] as string },
 ]
 
 /** Source languages the mutator touches. Markdown, YAML, CSS, HTML, JSON and the like never get a mutant. */
@@ -523,6 +568,8 @@ export async function runMicroMutation(input: {
   maxMutants?: number
   /** Wall budget of all mutants together (default MUTATION_TOTAL_BUDGET_MS). */
   budgetMs?: number
+  /** v0.1.17: each mutant's timeout (default mutantTimeoutMs(baselineMs), at most MUTANT_TIMEOUT_MAX_MS). */
+  mutantTimeoutMs?: number
   /** A completed non-zero run counts as a kill only if this accepts its log (default: any). */
   isKill?: (logPath: string) => boolean
   /** v0.1.16: run exactly these sites (already selected) and never stop at the first kill. */
@@ -546,7 +593,7 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
   const chosen = input.stratified === true ? input.sites.slice(0, input.maxMutants ?? STRATIFIED_MAX_MUTANTS) : selectMutants(input.sites, input.maxMutants ?? MUTATION_MAX_MUTANTS)
   const budget = input.budgetMs ?? MUTATION_TOTAL_BUDGET_MS
   const started = now()
-  const perMutant = mutantTimeoutMs(input.baselineMs)
+  const perMutant = input.mutantTimeoutMs ?? mutantTimeoutMs(input.baselineMs)
   for (const [n, site] of chosen.entries()) {
     if (input.signal?.aborted === true) break
     const remaining = budget - (now() - started)

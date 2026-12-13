@@ -106,7 +106,7 @@ import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask } from './measure-task'
 import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
-import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
+import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
 import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, rowModelFile, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
@@ -1357,6 +1357,33 @@ export class SwarmEngine {
     } catch {
       // diagnostics only
     }
+  }
+
+  /**
+   * v0.1.17 live run 23: a task that edits only test files and depends (transitively) on tasks that
+   * edit source files proves those tasks' fix. Returns their source files and ids, else undefined.
+   */
+  private dependencyFixOf(board: BoardState, packet: TaskPacket): { sources: string[]; targets: string[]; taskIds: string[] } | undefined {
+    if (packet.edit_targets.length === 0 || !packet.edit_targets.every(isTestFilePath) || packet.depends_on.length === 0) return undefined
+    const byId = new Map(this.verifiedPackets(board).packets.map(item => [item.task_id, item]))
+    const seen = new Set<string>()
+    const queue = [...packet.depends_on]
+    const sources = new Set<string>()
+    const targets = new Set<string>()
+    const taskIds: string[] = []
+    while (queue.length > 0) {
+      const id = queue.shift() as string
+      if (seen.has(id)) continue
+      seen.add(id)
+      const dep = byId.get(id)
+      if (dep === undefined) continue
+      const own = dep.edit_targets.filter(path => !isTestFilePath(path))
+      if (own.length > 0) taskIds.push(id)
+      for (const path of own) sources.add(path)
+      for (const path of dep.edit_targets) targets.add(path)
+      queue.push(...dep.depends_on)
+    }
+    return sources.size === 0 ? undefined : { sources: [...sources].sort(), targets: [...targets].sort(), taskIds: taskIds.sort(compareIds) }
   }
 
   /** A review or gate fix task: its contract is the engine's (a re-run has no fixOwners, hence the id). */
@@ -3363,6 +3390,10 @@ export class SwarmEngine {
     const zeroTokenStep = () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined)
     if (mode === 'wiring' && isTestRunnerCommand(packet.verify_cmd)) this.waive(taskId, 'vacuous_test', 'wiring_task')
 
+    // v0.1.17 live run 23 (user choice "prove vs the fix's base"): a test-only task after another
+    // task's fix proves that fix: its red check and its mutants use the fix's source files.
+    const fixed = this.dependencyFixOf(board, packet)
+    const slowTimeoutMs = redCheckTimeoutMs(input.baselineMs ?? 0)
     // 1. Red-on-base: the bugfix's own test must fail without the production fix.
     if (mode === 'bugfix') {
       if (constraintsWaiveGate(constraints, 'regression_test')) {
@@ -3383,22 +3414,29 @@ export class SwarmEngine {
           verifyCmd: packet.verify_cmd,
           logPath,
           verifyTimeoutMs: DEFAULT_TIMEOUT_MS,
+          timeoutMs: slowTimeoutMs,
+          ...(fixed === undefined ? {} : { restoreFromBase: { commit: board.base_commit, files: [...new Set([...fixed.targets, ...tests])].sort() } }),
           signal: this.controller.signal,
           onZeroTokenStep: zeroTokenStep,
         })
         if (red.aborted || this.controller.signal.aborted) return aborted()
         const logRel = relative(this.repoRoot, logPath)
+        const onBase = fixed === undefined ? 'the staging base' : `the staging base with ${fixed.targets.join(', ')} at the mission base (before ${fixed.taskIds.join(', ')})`
         if (red.verdict === 'PASSED_ON_BASE') {
-          return fail('BUGFIX_TEST_PASSED_ON_BASE', `\`${packet.verify_cmd}\` exited 0 on the staging base with only ${tests.join(', ')} overlaid, so the test does not catch the bug (log ${logRel})`, logRel)
+          const hint = fixed === undefined ? '' : `; a task that only updates existing tests for ${fixed.taskIds.join(', ')}'s new behaviour is task_mode refactor`
+          return fail('BUGFIX_TEST_PASSED_ON_BASE', `\`${packet.verify_cmd}\` exited 0 on ${onBase} with only ${tests.join(', ')} overlaid, so the test does not catch the bug${hint} (log ${logRel})`, logRel)
         }
         if (red.verdict === 'INCONCLUSIVE') {
+          if (fixed !== undefined && red.controlExitCode !== undefined && red.controlExitCode !== 0) {
+            return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` exited ${red.controlExitCode} on ${onBase} before ${tests.join(', ')} were overlaid, so a red would not be this task's tests': a test-only task's verify_cmd runs only test files that exist before ${fixed.taskIds.join(', ')} (log ${logRel})`, logRel)
+          }
           const why = red.timedOut ? `timed out after ${Math.round(red.durationMs)} ms` : `exited ${red.exitCode} (the command could not run)`
-          return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` ${why} on the staging base with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})`, logRel)
+          return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` ${why} on ${onBase} with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})`, logRel)
         }
         input.facts.red = true
         this.recordTaskMutants(taskId, runId, input.facts)
         await this.transact(draft => {
-          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`RED_ON_BASE ${runId}: ${tests.join(', ')} exited ${red.exitCode} on the staging base without the fix (log ${logRel})`, 600) })
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`RED_ON_BASE ${runId}: ${tests.join(', ')} exited ${red.exitCode} on ${onBase} without the fix (log ${logRel})`, 600) })
         })
       }
     }
@@ -3414,19 +3452,21 @@ export class SwarmEngine {
           ? 'non_test_verify_cmd'
           : input.baselineMs === undefined
             ? 'no_baseline_duration'
-            : mutantCapFor(packet, input.baselineMs) === 0
+            : mutantCapFor(packet, input.baselineMs, fixed !== undefined) === 0
               ? 'slow_verify_suite'
               : undefined
       if (waiver !== undefined) {
         this.waive(taskId, 'micro_mutation', waiver)
       } else {
-        const sources = packet.edit_targets.filter(target => !isTestFilePath(target))
-        const added = addedLinesOfTargets(worktree, lease.stagingHead, sources)
+        const own = packet.edit_targets.filter(target => !isTestFilePath(target))
+        // A test-only task after a fix mutates that fix's lines (its changes since the mission base).
+        const sources = own.length === 0 && fixed !== undefined ? fixed.sources : own
+        const added = addedLinesOfTargets(worktree, own.length === 0 && fixed !== undefined ? board.base_commit : lease.stagingHead, sources)
         // v0.1.16: stratified over files, hunks and lines (boundary flips first), every mutant run.
         const candidates = findMutationSites(added, opaqueLinesOf(worktree, sources), { extended: true })
         // v0.1.16 (100x): the cap adapts to the baseline verify time (12 / 6 / 3 mutants);
         // a one-way door gets ONE_WAY_DOOR_MUTANT_FLOOR, inside the same time budget.
-        const cap = mutantCapFor(packet, input.baselineMs ?? 0)
+        const cap = mutantCapFor(packet, input.baselineMs ?? 0, fixed !== undefined)
         const sites = selectStratifiedMutants(candidates, added, cap)
         if (sites.length < 2) this.waive(taskId, 'micro_mutation', 'insufficient_mutable_operators')
         if (sites.length > 0) {
@@ -3439,12 +3479,13 @@ export class SwarmEngine {
             baselineMs: input.baselineMs ?? 0,
             logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${runId}-mutant-${n}.log`),
             // A verify_cmd that regenerates an edit target under a mutant must not leave that copy behind.
-            restoreTargets: packet.edit_targets,
+            restoreTargets: [...new Set([...packet.edit_targets, ...sources])],
             signal: this.controller.signal,
             onZeroTokenStep: zeroTokenStep,
             stratified: true,
             maxMutants: cap,
             budgetMs: this.mutationBudgetMs,
+            ...mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined),
           })
           if (this.controller.signal.aborted) return aborted()
           // This attempt's result REPLACES any earlier attempt's (a gatefix re-runs every gate).
@@ -5117,9 +5158,34 @@ export const SEAM_REPLAN_MAX_TURNS = 3
  * whose suite is fast enough to mutate at all. A too-slow suite stays 0 (the slow_verify_suite
  * waiver), which oneWayWaiverGate refuses unless a passing block / seam verify model covers the task.
  */
-export function mutantCapFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number): number {
+export function mutantCapFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false): number {
   const cap = adaptiveMutantCap(baselineMs)
-  return isOneWayDoor(task) && cap > 0 ? Math.max(ONE_WAY_DOOR_MUTANT_FLOOR, cap) : cap
+  // v0.1.17 live run 23: a test-only task proving an earlier task's fix gets the slow-suite floor too.
+  if (provesDependencyFix && cap === 0) return baselineMs <= ONE_WAY_DOOR_SLOW_VERIFY_MAX_MS ? ONE_WAY_DOOR_SLOW_MUTANTS : 0
+  if (!isOneWayDoor(task)) return cap
+  if (cap > 0) return Math.max(ONE_WAY_DOOR_MUTANT_FLOOR, cap)
+  // v0.1.17 live #4151 (user choice "real mutants"): a one-way door on a slow suite is still mutated.
+  return baselineMs <= ONE_WAY_DOOR_SLOW_VERIFY_MAX_MS ? ONE_WAY_DOOR_SLOW_MUTANTS : 0
+}
+
+/**
+ * v0.1.17: a one-way door (or a test-only task proving an earlier fix) whose verify takes up to this
+ * long is mutated even though it is a slow suite. Live #4150: ProbeSiteHealthJobTest alone takes 82-85 s,
+ * so its 3 mutants cost about 4-5 minutes; a slower suite is still waived slow_verify_suite.
+ */
+export const ONE_WAY_DOOR_SLOW_VERIFY_MAX_MS = 120_000
+/** v0.1.17: the mutants such a door gets (one per changed file first, by stratified selection). */
+export const ONE_WAY_DOOR_SLOW_MUTANTS = 3
+
+/**
+ * v0.1.17 live run 23 (#4151 T3 verify 13.1 s): the default mutant timeout (at most 8 s) would time
+ * out every mutant of a slow one-way door, proving nothing. Such a door gets a timeout of twice its
+ * baseline plus 5 s, and a budget of that for each of its mutants. A fast suite keeps the defaults.
+ */
+export function mutationTimingFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false): { mutantTimeoutMs?: number; budgetMs?: number } {
+  if (adaptiveMutantCap(baselineMs) > 0 || mutantCapFor(task, baselineMs, provesDependencyFix) === 0) return {}
+  const mutantTimeoutMs = Math.ceil(baselineMs * 2) + 5_000
+  return { mutantTimeoutMs, budgetMs: ONE_WAY_DOOR_SLOW_MUTANTS * mutantTimeoutMs }
 }
 
 function relative(root: string, path: string): string {

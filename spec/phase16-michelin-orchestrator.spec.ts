@@ -706,7 +706,9 @@ describe('2 · SpecCard', () => {
     it('a one_way task gets at least 12 mutants on a mutable suite, and none on a too-slow one (the waiver path)', () => {
       expect([mutantCapFor(packetOf('one_way'), 1_000), mutantCapFor(packetOf('two_way'), 1_000)]).toEqual([12, 6])
       expect([mutantCapFor(packetOf('one_way'), 5_000), mutantCapFor(packetOf('two_way'), 5_000)]).toEqual([12, 3])
-      expect([mutantCapFor(packetOf('one_way'), 60_000), mutantCapFor(packetOf('two_way'), 60_000), mutantCapFor({}, 60_000)]).toEqual([0, 0, 0])
+      // v0.1.17 live #4151 (user choice "real mutants"): a one-way door up to 120 s gets 3 mutants; slower still waives.
+      expect([mutantCapFor(packetOf('one_way'), 60_000), mutantCapFor(packetOf('two_way'), 60_000), mutantCapFor({}, 60_000)]).toEqual([3, 0, 0])
+      expect(mutantCapFor(packetOf('one_way'), 200_000)).toBe(0)
     })
 
     const oneTask = (door: SpecCard['door_type']) => async (req: AgentTransportRequest) => planVia(req, [{ ...cand('T1', { produces_proofs: ['PR-1'] }), spec_card: { ...CARD, door_type: door } } as never])
