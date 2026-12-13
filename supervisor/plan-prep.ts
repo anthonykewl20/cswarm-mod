@@ -1023,8 +1023,13 @@ export function preparePlanScaffold(repoRoot: string, mission: PlanScaffoldMissi
     if (candidates.size >= SCAN_MAX_FILES + ONE_WAY_MAX) break
     if (prefixes.some(prefix => file === prefix || file.startsWith(`${prefix}/`))) candidates.add(file)
   }
+  // v0.1.17 live gate (run 12): the files the mission names come first, then its scope directories,
+  // then the rest, so the cap and the digest's budget never hide a door the plan will edit.
+  const exact = new Set(scope.map(item => item.replace(/^\.\//, '').replace(/:\d+(?:-\d+)?$/, '')))
+  for (const path of exact) if (walk.files.includes(path)) candidates.add(path)
+  const rank = (path: string): number => (exact.has(path) ? 0 : prefixes.some(prefix => path.startsWith(`${prefix}/`)) ? 1 : 2)
   const oneWayDoors: OneWayDoor[] = []
-  for (const path of [...candidates].sort()) {
+  for (const path of [...candidates].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0))) {
     if (oneWayDoors.length >= ONE_WAY_MAX) break
     let content = texts.get(path)
     if (content === undefined) {

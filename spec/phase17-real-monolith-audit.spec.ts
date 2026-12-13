@@ -24,7 +24,7 @@ import { CswarmError } from '../supervisor/support'
 import { describeSplit } from '../supervisor/swarm-engine'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
-import { missionCorpusOf, missionLiteralsOf } from '../supervisor/plan-prep'
+import { formatPlanScaffoldDigest, missionCorpusOf, missionLiteralsOf, preparePlanScaffold } from '../supervisor/plan-prep'
 import { buildSessionTools } from '../supervisor/transport'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { planWaves } from '../supervisor/plan-waves'
@@ -663,5 +663,19 @@ describe('11. live gate run 10 (#4058, 102k orchestrator tokens, PLAN_NOT_WRITTE
     const run = await runMission(repo, missionOf(anchor, { goal: 'Make ServerErrorEventCatalogTest pass by cataloguing the events', scope: ['src/policy.js'] }), inner)
     expect(inner.calls.length).toBeGreaterThan(0)
     expect(run.result.reason ?? '').not.toContain('MISSION_PROOF_PREEXISTING_RED')
+  })
+})
+
+describe('12. live gate run 12 (#4150/#4151, PLAN_NOT_WRITTEN on turn 5): the mission\'s own one-way doors lead the plan scaffold', () => {
+  // Live: 40 repo-wide auth doors filled the scaffold; TrackableJob.php, the mission's own edit target,
+  // sat in "(+31 more)", so the planner wrote two_way and learned otherwise from measure_task on turn 5.
+  it('a scoped door sorted last is collected and named in the 1,500-char digest', () => {
+    const files: Record<string, string> = { 'backend/app/Jobs/ZTrackableJob.php': '<?php\nclass ZTrackableJob { public function authorizeExecution(): bool { return $this->user->can("run"); } }\n' }
+    for (let index = 0; index < 60; index++) files[`backend/app/Jobs/Apex/Job${String(index).padStart(2, '0')}.php`] = `<?php\nclass Job${index} { public function authorizeExecution(): bool { return $this->user->can("run"); } }\n`
+    const repo = repoWith(files)
+    const scaffold = preparePlanScaffold(repo.root, { mission_id: 'm', goal: 'discard jobs whose site is gone', scope: ['backend/app/Jobs/Apex', 'backend/app/Jobs/ZTrackableJob.php'] } as never)
+    expect(scaffold.oneWayDoors[0]?.path).toBe('backend/app/Jobs/ZTrackableJob.php')
+    const digest = formatPlanScaffoldDigest(scaffold)
+    expect(digest).toContain('backend/app/Jobs/ZTrackableJob.php [auth')
   })
 })
