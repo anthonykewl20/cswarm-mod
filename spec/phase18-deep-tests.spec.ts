@@ -742,3 +742,56 @@ describe('18. a reset never archives under a supervisor that is still finishing'
     }
   })
 })
+
+describe('19. re-runs and resumes: one re-run at a time, and never a second supervisor on a live board', () => {
+  // rerunFailed checked the status and "already re-run" on a readBoard outside the lock, then rewound
+  // under it: two /approve re-runs at once both passed the check and both rewound and ran. runFromBoard
+  // accepted an APPROVED / WAVE_ROLLOVER board with no liveness check, so a resume from another session
+  // between waves ran a second supervisor over a live one.
+  const failedOnce = async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    let fail = true
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: req => {
+        if (fail) return { outcome: 'FAILED', finalText: 'verify still red' } as never
+        writeText(join(req.cwd, 'src/a.js'), "export const a = 'done'\n")
+        return { packet: { status: 'DONE', files_changed: ['src/a.js'], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } }
+      },
+    })
+    const first = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)
+    expect(first.result.status).toBe('FAILED')
+    fail = false
+    return { repo, transport }
+  }
+
+  it('two re-runs started together: exactly one rewinds and runs, the other is refused RERUN_NOT_ALLOWED', { timeout: SLOW * 2 }, async () => {
+    const { repo, transport } = await failedOnce()
+    const outcomes = await Promise.allSettled([engineFor(repo, transport, []).rerunFailed(), engineFor(repo, transport, []).rerunFailed()])
+    const board = readBoard(repo.root)
+    expect(board.decisions.filter(item => item.decision.startsWith('RERUN ')).length, board.decisions.map(item => item.decision).join('\n')).toBe(1)
+    expect(outcomes.filter(item => item.status === 'rejected').map(item => (item as PromiseRejectedResult).reason?.code)).toEqual(['RERUN_NOT_ALLOWED'])
+  })
+
+  it('a resume of a board whose supervisor is alive in another process is refused ALREADY_RUNNING', { timeout: SLOW }, async () => {
+    const { repo, transport } = await failedOnce()
+    const proc = spawn('sleep', ['30'], { stdio: 'ignore' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    try {
+      // Between waves, as a live supervisor leaves it: APPROVED, wave 0, its pid on the board.
+      await updateBoard(repo.root, draft => {
+        draft.status = 'APPROVED'
+        draft.wave_number = 0
+        const wave = draft.waves[0]
+        if (wave !== undefined) wave.phase = 'QUEUED'
+        delete draft.escalation
+        draft.supervisor_pid = proc.pid as number
+        delete draft.supervisor_start_ticks
+      })
+      await expect(engineFor(repo, transport, []).runFromBoard()).rejects.toMatchObject({ code: 'ALREADY_RUNNING' })
+      expect(readBoard(repo.root).supervisor_pid).toBe(proc.pid)
+    } finally {
+      proc.kill()
+    }
+  })
+})
