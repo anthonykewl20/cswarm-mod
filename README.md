@@ -48,7 +48,7 @@ cd /your/repo && claude --plugin-dir /path/to/cswarm-mod
 
 Then type `/swarm-doctor` in Claude Code. It checks the install and the repo offline and costs 0 tokens.
 
-**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.17.tgz` (1,437,361 bytes, packed) from the `v0.1.17` GitHub Release; it already contains `dist/`.
+**Option B: pre-built release tarball (no build step).** Download `cswarm-mod-0.1.17.tgz` (1,505,393 bytes, packed) from the `v0.1.17` GitHub Release; it already contains `dist/`.
 
 ```bash
 mkdir cswarm-mod && tar -xzf cswarm-mod-0.1.17.tgz -C cswarm-mod --strip-components=1
