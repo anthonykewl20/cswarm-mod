@@ -12,7 +12,7 @@ import { summarizeProofLedger } from '../supervisor/proof-ledger'
 import { stripVerifyNoise } from '../supervisor/deterministic-runner'
 import { failingTestCasesOf, failingTestsOf } from '../supervisor/verify-probe'
 import type { ProofLedger } from '../supervisor/proof-ledger'
-import { SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import { SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 
 describe('1. run 27 (turn-limit DONE claim): files_changed keeps the first path whole', () => {
   // Run 27, .swarm/results/w1-T1-missing-model-jobs.json and w1-T2a-app-health-confirm.json: the
@@ -259,5 +259,34 @@ describe('5. repair chains: never a third repair pass', () => {
     expect(ids).toEqual(['w1-T1', 'w1-T1-gatefix', 'w1-T1-gatefix2'])
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason).toMatch(/^BUGFIX_TEST_PASSED_ON_BASE: T1:/)
+  })
+})
+
+describe('6. a re-run\'s repair passes keep their own ledger ids', () => {
+  // runGateRepair named every repair `${workerId}-${pass}`, dropping the re-run suffix the first pass
+  // carries (`w1-T1-rerun1`). A re-run's `w1-T1-gatefix` then replaced the failed attempt's ledger entry
+  // of the same id (upsertLedgerEntry keeps the old run_id), so the first run's repair tokens vanished
+  // and the re-run's were filed under the old run.
+  it('w1-T1-gatefix and w1-T1-rerun1-gatefix are two entries', { timeout: SLOW }, async () => {
+    const TEST = 'test/a.test.js'
+    const VERIFY = `node --test ${TEST}`
+    const repo = repoWith({ 'package.json': '{ "name": "a", "private": true, "type": "module" }\n', 'src/a.js': 'export const a = 1\n' })
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: ['src/a.js', TEST], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'bugfix', test_seam: 'a exported from src/a.js' } as never]),
+      worker: req => {
+        writeText(join(req.cwd, 'src/a.js'), `export const a = 1 // ${req.agentRunId}\n`)
+        writeText(join(req.cwd, TEST), "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { a } from '../src/a.js'\n\ntest('a is one', () => assert.equal(a, 1))\n")
+        return { packet: { status: 'DONE', files_changed: ['src/a.js', TEST], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: '' } }
+      },
+    })
+    const first = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    expect(first.result.reason).toMatch(/^BUGFIX_TEST_PASSED_ON_BASE: T1:/)
+    const second = await engineFor(repo, transport, []).rerunFailed()
+    expect(second.status).toBe('FAILED')
+    const ids = second.board.agent_ledger.map(entry => entry.agent_run_id)
+    expect(ids).toEqual(expect.arrayContaining(['w1-T1', 'w1-T1-gatefix', 'w1-T1-rerun1', 'w1-T1-rerun1-gatefix']))
+    const runOf = new Map(second.board.agent_ledger.map(entry => [entry.agent_run_id, entry.run_id]))
+    expect(runOf.get('w1-T1-rerun1-gatefix')).toBe(runOf.get('w1-T1-rerun1'))
+    expect(runOf.get('w1-T1-gatefix')).toBe(runOf.get('w1-T1'))
   })
 })
