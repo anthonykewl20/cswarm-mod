@@ -2229,6 +2229,13 @@ export class SwarmEngine {
         return verdict
       }
       verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe, role)
+      // v0.1.18: a sibling stopped the wave while this task sat in its gates. A gate stop is moot (the
+      // task re-runs with the wave) and must neither start a repair pass nor stand as the wave's reason.
+      if (verdict.kind === 'STOP' && isCancelled(slot) && !this.controller.signal.aborted) {
+        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first', ...peak }, `${taskId}: cancelled in its gates (sibling stop)`)
+        verdict = { kind: 'CANCELLED', taskId }
+        return verdict
+      }
       // The soft-cap check takes the larger of the live breaker peak and the reconciled ledger peak.
       const spent = Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0)
       // v0.1.17 live gate (run 5): a first pass that hit its turn limit with edits gets one bounded continuation.
@@ -2484,6 +2491,11 @@ export class SwarmEngine {
     const { wave, lease, role, first } = input
     const taskId = lease.taskId
     const pass = input.pass ?? 'gatefix'
+    // v0.1.18: no repair pass once a sibling stop cancelled this task (gatefix2 / testfix included).
+    if (input.signal.aborted && !this.controller.signal.aborted) {
+      await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first' }, `${taskId}: cancelled before its gate repair (sibling stop)`)
+      return { kind: 'CANCELLED', taskId }
+    }
     // v0.1.18: named after the pass it repairs (`w1-T1-rerun1-gatefix`), so a re-run's or retry's
     // repair never replaces the failed attempt's ledger entry, logs or results of the same name.
     const runId = `${input.firstRunId}-${pass}`

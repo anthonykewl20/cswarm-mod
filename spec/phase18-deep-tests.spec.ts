@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
+import type { TaskPacket } from '../shared/schemas'
 import { formatChecksHeadline, formatProofsLine, proofGapLines, WAKE_PROSE_COLUMNS } from '../shared/ui-state'
 import { summarizeProofLedger } from '../supervisor/proof-ledger'
 import { stripVerifyNoise } from '../supervisor/deterministic-runner'
@@ -288,5 +289,36 @@ describe('6. a re-run\'s repair passes keep their own ledger ids', () => {
     const runOf = new Map(second.board.agent_ledger.map(entry => [entry.agent_run_id, entry.run_id]))
     expect(runOf.get('w1-T1-rerun1-gatefix')).toBe(runOf.get('w1-T1-rerun1'))
     expect(runOf.get('w1-T1-gatefix')).toBe(runOf.get('w1-T1'))
+  })
+})
+
+describe('7. fail-fast: a task cancelled by a sibling stop starts no repair pass', () => {
+  // Fail-fast aborts only the sibling's slot controller; every repair guard checked the run's own
+  // controller. A sibling still in its post-worker gates when another task failed went on into a
+  // 4-turn gate repair after the wave had already stopped.
+  it('T1 fails while T2 is in its slow verify: T2 gets no -gatefix', { timeout: SLOW }, async () => {
+    const TEST = 'test/b.test.js'
+    const VERIFY = `sleep 2 && node --test ${TEST}`
+    const repo = repoWith({ 'package.json': '{ "name": "ab", "private": true, "type": "module" }\n', 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [
+        cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }),
+        { ...cand('T2', { edit_targets: ['src/b.js', TEST], verify_cmd: VERIFY }), task_mode: 'bugfix', test_seam: 'b exported from src/b.js' } as never,
+      ]),
+      worker: async req => {
+        const id = (req.task as TaskPacket).task_id
+        if (id === 'T1') {
+          await new Promise(resolve => setTimeout(resolve, 800))
+          return { outcome: 'FAILED', finalText: 'cannot do it' }
+        }
+        writeText(join(req.cwd, 'src/b.js'), `export const b = 1 // ${req.agentRunId}\n`)
+        writeText(join(req.cwd, TEST), "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { b } from '../src/b.js'\n\ntest('b is one', () => assert.equal(b, 1))\n")
+        return { packet: { status: 'DONE', files_changed: ['src/b.js', TEST], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: '' } }
+      },
+    })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason, `${transport.calls.map(call => call.agentRunId).join(',')}\n${run.board.decisions.map(item => item.decision).join('\n')}`).toMatch(/^WORKER_FAILED: w1-T1/)
+    expect(transport.calls.map(call => call.agentRunId)).not.toContain('w1-T2-gatefix')
   })
 })
