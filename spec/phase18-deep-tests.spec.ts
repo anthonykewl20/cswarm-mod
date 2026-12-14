@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import type { TaskPacket } from '../shared/schemas'
+import { calledSignatureWindows } from '../shared/edit-slices'
 import { formatChecksHeadline, formatProofsLine, proofGapLines, WAKE_PROSE_COLUMNS } from '../shared/ui-state'
 import { summarizeProofLedger } from '../supervisor/proof-ledger'
 import { stripVerifyNoise } from '../supervisor/deterministic-runner'
@@ -320,5 +321,41 @@ describe('7. fail-fast: a task cancelled by a sibling stop starts no repair pass
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason, `${transport.calls.map(call => call.agentRunId).join(',')}\n${run.board.decisions.map(item => item.decision).join('\n')}`).toMatch(/^WORKER_FAILED: w1-T1/)
     expect(transport.calls.map(call => call.agentRunId)).not.toContain('w1-T2-gatefix')
+  })
+})
+
+describe('8. calledSignatureWindows: the whole signature of every callable declaration form', () => {
+  // v0.1.17 run 25 added these windows so a test sees computeHealth($site, $disabledSignals). The
+  // window ended at the first line holding any ')', so a default value like `new Site()` cut it before
+  // the parameter it exists for; `static public` / `final public` / `abstract public`, Python methods
+  // and `async def`, and `export default` / `export const f = (` were never found.
+  const lines = (text: string, window: { start: number; end: number }) => text.split('\n').slice(window.start - 1, window.end).join('\n')
+  const far = Array.from({ length: 200 }, (_, index) => `    // filler ${index}`).join('\n')
+
+  it('PHP: a default value with parentheses does not end the window; modifiers in any order', () => {
+    const php = ['<?php', 'class SiteHealthService', '{', far, '    public function computeHealth(', '        Site $site = new Site(),', '        array $disabledSignals = []', '    ): array {', '        return [];', '    }', far, '    final public static function make(int $a): self { return new self(); }', '    abstract public function probe(Site $site): array;', '    static public function legacy(', '        $a,', '    ) {}', '}'].join('\n')
+    const tests = '$svc->computeHealth($site, ["application_health"]); SiteHealthService::make(1); $svc->probe($site); SiteHealthService::legacy(2);'
+    const windows = calledSignatureWindows('app/Services/SiteHealthService.php', php, [{ start: 1, end: 3 }], [tests])
+    const texts = windows.map(window => lines(php, window))
+    expect(texts.find(text => text.includes('computeHealth'))).toContain('array $disabledSignals = []')
+    expect(texts.find(text => text.includes('computeHealth'))).toContain('): array {')
+    expect(texts.some(text => text.includes('function make('))).toBe(true)
+    expect(texts.some(text => text.includes('function probe('))).toBe(true)
+    expect(texts.find(text => text.includes('function legacy('))).toContain('    ) {}')
+  })
+
+  it('Python: methods and async def, a multi-line signature up to its closing parenthesis', () => {
+    const py = ['class Health:', far.replace(/\/\//g, '#'), '    async def compute(', '        self,', '        site: Site = Site(),', '        disabled: list[str] | None = None,', '    ) -> dict:', '        return {}', ''].join('\n')
+    const windows = calledSignatureWindows('app/health.py', py, [{ start: 1, end: 1 }], ['await health.compute(site, ["x"])'])
+    expect(windows).toHaveLength(1)
+    expect(lines(py, windows[0] as { start: number; end: number })).toContain('    ) -> dict:')
+  })
+
+  it('TS/JS: export default function and exported arrow functions', () => {
+    const ts = [far, 'export default function render(opts: Opts = defaults()): string {', '  return ""', '}', 'export const clamp = (x: number, cap: number = max()): number => Math.min(x, cap)', ''].join('\n')
+    const windows = calledSignatureWindows('src/render.ts', ts, [{ start: 1, end: 1 }], ['render({}); clamp(9, 5)'])
+    const texts = windows.map(window => lines(ts, window))
+    expect(texts.some(text => text.includes('function render('))).toBe(true)
+    expect(texts.some(text => text.includes('const clamp = ('))).toBe(true)
   })
 })
