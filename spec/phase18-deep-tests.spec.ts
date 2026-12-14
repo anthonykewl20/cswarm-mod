@@ -155,3 +155,62 @@ describe('3. test-runner parsing: a risky test is not a failure, and each runner
     expect(failingTestCasesOf(stripVerifyNoise(coloured))).toHaveLength(3)
   })
 })
+
+describe('4. a continuation pass is prompted with the windows it was measured with', () => {
+  // runGateRepair built the repair prompt from the FIRST pass's input (its packet and injected files),
+  // while turnLimitContinuation had widened edit_slices with turn_limit:* windows and re-measured.
+  // The prompt then said "the failing tests are now inside your edit_slices" without injecting or
+  // listing them; the worker spent its 4 turns reading them, unmetered (they were marked pre-injected).
+  const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
+  const BIG = 'src/big.js'
+  const TESTS = 'test/big.test.js'
+  const VERIFY = 'node --test test/*.test.js'
+  const fn = (index: number) => `/** Signal ${index}: a scaled reading, kept stable for the dashboards that chart it. */\nexport function f${index}(x) {\n  return x + ${index}\n}\n`
+  const big = Array.from({ length: 900 }, (_, index) => fn(index + 1)).join('\n')
+  const at = big.split('\n').findIndex(line => line.startsWith('export function f450(')) + 2
+  const head = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport * as m from '../src/big.js'\n\n"
+  const tests = `${head}${Array.from({ length: 900 }, (_, index) => `test('f${index + 1} adds ${index + 1}', () => {\n  assert.equal(m.f${index + 1}(1), ${index + 2})\n})\n`).join('\n')}`
+  const oldTest = "test('f450 adds 450', () => {\n  assert.equal(m.f450(1), 451)\n})\n"
+  const newTest = "test('f450 adds 450', () => {\n  assert.equal(m.f450(3), 6)\n})\n"
+  const doubled = big.replace('  return x + 450\n', '  return x * 2\n')
+  const testLines = tests.split('\n').length - 1
+  const oldAt = tests.split('\n').findIndex(line => line.startsWith("test('f450 adds 450'")) + 1
+
+  it('the gatefix prompt injects and lists the turn_limit window', { timeout: SLOW }, async () => {
+    const inner = new ScriptedTransport({
+      orchestrator: req =>
+        planVia(req, [
+          {
+            ...cand('T1', { edit_targets: [BIG, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }),
+            task_mode: 'feature',
+            test_seam: 'f450() exported from src/big.js',
+            edit_slices: { [BIG]: [{ start_line: at - 2, end_line: at + 1, label: 'f450' }], [TESTS]: [{ start_line: 1, end_line: 4, label: 'header' }, { start_line: testLines - 20, end_line: testLines + 1, label: 'eof_append' }] },
+          } as never,
+        ]),
+      worker: req => {
+        if (req.agentRunId.endsWith('-gatefix')) {
+          writeText(join(req.cwd, TESTS), readFileSync(join(req.cwd, TESTS), 'utf8').replace(oldTest, newTest))
+          return { packet: { status: 'DONE', files_changed: [BIG, TESTS], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'finished the old f450 test' } }
+        }
+        writeText(join(req.cwd, BIG), doubled)
+        writeText(join(req.cwd, TESTS), `${tests}\ntest('f450 doubles', () => assert.equal(m.f450(3), 6))\n`)
+        return { outcome: 'FAILED', finalText: 'Now let me update the remaining tests.' }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest) => {
+      const result = await inner.runAgent(request)
+      return request.role === 'sonnet_coder' && !request.agentRunId.endsWith('-gatefix') ? { ...result, error: MAX_TURNS } : result
+    } }
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: tests })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }]), { constraints: ['allow_breaking_test_edits: the user asked for a behaviour change that existing tests assert'] })
+    const run = await runMission(repo, mission, transport)
+    expect(run.result.status, run.board.decisions.map(item => item.decision).join('\n')).toBe('DONE')
+    const first = inner.calls.find(call => call.agentRunId === 'w1-T1')
+    const fix = inner.calls.find(call => call.agentRunId.endsWith('-gatefix'))
+    // The first pass never saw the old f450 test (outside its slices); the repair pass must.
+    expect(first?.prompt.userMessage).not.toContain('assert.equal(m.f450(1), 451)')
+    expect(fix?.task?.edit_slices?.[TESTS]?.some(slice => slice.start_line <= oldAt && oldAt + 2 <= slice.end_line)).toBe(true)
+    expect(fix?.prompt.userMessage).toContain('assert.equal(m.f450(1), 451)')
+    expect(fix?.prompt.userMessage).toContain('turn_limit:')
+  })
+})
