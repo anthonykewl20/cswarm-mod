@@ -154,9 +154,20 @@ export function buildSymbolMap(path: string, text: string): SymbolMap {
     let end = totalLines
     if (lang === 'python') {
       const base = indentOf(lines[decl.start - 1] as string)
-      for (let n = decl.start + 1; n <= totalLines; n++) {
+      // v0.1.18: the body starts after the signature's closing parenthesis (black puts `) -> int:` at
+      // the def's indent), and a comment-only line (even at column 0) never ends the body.
+      let open = 0
+      let bodyFrom = decl.start + 1
+      for (let n = decl.start; n <= totalLines && n < decl.start + 40; n++) {
+        for (const char of lines[n - 1] as string) open += char === '(' ? 1 : char === ')' ? -1 : 0
+        if (open <= 0) {
+          bodyFrom = n + 1
+          break
+        }
+      }
+      for (let n = bodyFrom; n <= totalLines; n++) {
         const line = lines[n - 1] as string
-        if (line.trim() !== '' && indentOf(line) <= base) {
+        if (line.trim() !== '' && !line.trimStart().startsWith('#') && indentOf(line) <= base) {
           end = n - 1
           break
         }
