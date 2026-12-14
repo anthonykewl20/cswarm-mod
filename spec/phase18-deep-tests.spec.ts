@@ -214,3 +214,50 @@ describe('4. a continuation pass is prompted with the windows it was measured wi
     expect(fix?.prompt.userMessage).toContain('turn_limit:')
   })
 })
+
+describe('5. repair chains: never a third repair pass', () => {
+  // swarm-engine runGateRepair: gatefix (the turn-limit continuation) -> gatefix2 (CONTINUATION_PROGRESS)
+  // -> testfix (BUGFIX_TEST_PASSED_ON_BASE) was possible: the testfix guard checked pass !== 'testfix'
+  // and the incoming code, which after gatefix2 is CONTINUATION_PROGRESS. The comments say "Never a
+  // third pass".
+  const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
+  const SRC = 'src/calc.js'
+  const TESTS = 'test/calc.test.js'
+  const VERIFY = 'node --test test/*.test.js'
+  const head = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add, mul } from '../src/calc.js'\n\n"
+  const mulTest = "test('mul', () => assert.equal(mul(2, 3), 6))\n"
+  const failingBoth = `${head}${mulTest}test('add two', () => assert.equal(add(2, 2), 4))\ntest('add three', () => assert.equal(add(3, 1), 4))\n`
+  const failingOne = `${head}${mulTest}test('add two', () => assert.equal(add(2, 0), 2))\ntest('add three', () => assert.equal(add(3, 1), 4))\n`
+  const greenOnBase = `${head}${mulTest}test('add two', () => assert.equal(add(2, 0), 2))\ntest('add three', () => assert.equal(add(3, 0), 3))\n`
+  const done = { status: 'DONE', files_changed: [SRC, TESTS], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'done' }
+
+  it('gatefix -> gatefix2 -> (no testfix): the bugfix stops on BUGFIX_TEST_PASSED_ON_BASE', { timeout: SLOW }, async () => {
+    const inner = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [SRC, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'bugfix', test_seam: 'add() exported from src/calc.js' } as never]),
+      worker: req => {
+        const id = req.agentRunId
+        if (id.endsWith('-gatefix')) writeText(join(req.cwd, TESTS), failingOne)
+        else if (id.endsWith('-gatefix2')) writeText(join(req.cwd, TESTS), greenOnBase)
+        else if (id.endsWith('-testfix')) writeText(join(req.cwd, TESTS), greenOnBase)
+        else {
+          writeText(join(req.cwd, SRC), 'export function add(a, b) { return a - b }\nexport function mul(a, b) { return a * b }\n// touched\n')
+          writeText(join(req.cwd, TESTS), failingBoth)
+          return { outcome: 'FAILED', finalText: 'Now let me fix add.' }
+        }
+        return { packet: done }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest) => {
+      const result = await inner.runAgent(request)
+      return request.role === 'sonnet_coder' && request.agentRunId === 'w1-T1' ? { ...result, error: MAX_TURNS } : result
+    } }
+    const repo = repoWith({ 'package.json': '{ "name": "calc", "private": true, "type": "module" }\n', [SRC]: 'export function add(a, b) { return a - b }\nexport function mul(a, b) { return a * b }\n', [TESTS]: `${head}${mulTest}` })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    const decisions = run.board.decisions.map(item => item.decision).join('\n')
+    expect(decisions).toContain('CONTINUATION_PROGRESS w1-T1-gatefix:')
+    const ids = inner.calls.filter(call => call.role === 'sonnet_coder').map(call => call.agentRunId)
+    expect(ids).toEqual(['w1-T1', 'w1-T1-gatefix', 'w1-T1-gatefix2'])
+    expect(run.result.status).toBe('FAILED')
+    expect(run.result.reason).toMatch(/^BUGFIX_TEST_PASSED_ON_BASE: T1:/)
+  })
+})
