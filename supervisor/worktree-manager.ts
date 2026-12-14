@@ -1229,6 +1229,24 @@ export function worktreeTreeHash(repoRootInput: string, worktreePath: string, ed
 }
 
 /** Worker worktree directories under `.swarm/wt/` (never `_staging`). */
+/**
+ * v0.1.18: the worker ids of a mission's `swarm-wt/<mission_id>/<worker>` branches, with or without
+ * a worktree (a killed supervisor can leave either), so a reset leaves none for the next run.
+ */
+export function listWorkerBranchIds(repoRootInput: string, missionId: string): string[] {
+  checkMissionId(missionId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const prefix = `refs/heads/${workerBranchName(missionId, '')}`
+  const out = runGit(repoRoot, ['for-each-ref', '--format=%(refname)', prefix])
+  if (out.status !== 0) return []
+  return out.stdout
+    .split('\n')
+    .filter(line => line.startsWith(prefix))
+    .map(line => line.slice(prefix.length))
+    .filter(id => WORKER_ID.test(id))
+    .sort()
+}
+
 export function listWorkerWorktreeIds(repoRootInput: string): string[] {
   const repoRoot = resolveRepoRoot(repoRootInput)
   const dir = worktreesDir(repoRoot)
