@@ -31,7 +31,7 @@ import { buildSessionTools, orchestratorToolFrozen } from '../supervisor/transpo
 import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS } from '../shared/task-audit'
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { planWaves } from '../supervisor/plan-waves'
-import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestsOf, probeVerifyCommands } from '../supervisor/verify-probe'
+import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands } from '../supervisor/verify-probe'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
@@ -1377,5 +1377,54 @@ describe('36. live run 25 (#4150 T1a: the planner\'s read_only_refs SiteHealthSe
     const injected = loadInjectedFiles(repo.root, 'HEAD', { edit_targets: [SVC, TEST], read_only_refs: [`${SVC}:150-160`], edit_slices: slices }).find(file => file.spec === `${SVC}:150-160`)
     expect(injected).toMatchObject({ mode: 'read', lines: { start: 150, end: 160 } })
     expect(injected?.content).toContain('// line 150')
+  })
+})
+
+describe('37. live run 26 (#4150 T2: 8/8 turns, then the 4/4 continuation took verify from 5 failing tests to 2, both old tests asserting the old behaviour; WORKER_FAILED; user choice "progress-gated 2nd pass")', () => {
+  const MAX_TURNS = (n: number) => `Claude Code returned an error result: Reached maximum number of turns (${n})`
+  const SRC = 'src/rank.js'
+  const TEST = 'test/rank.test.js'
+  const VERIFY = `node --test ${TEST}`
+  const TESTS = ["import { test } from 'node:test'", "import assert from 'node:assert/strict'", "import { rank } from '../src/rank.js'", "test('a', () => assert.equal(rank('a'), 1))", "test('b', () => assert.equal(rank('b'), 2))", "test('c', () => assert.equal(rank('c'), 3))", "test('d', () => assert.equal(rank('d'), 4))", ''].join('\n')
+  const source = (known: string) => `export const rank = name => (${JSON.stringify(known)}.indexOf(name) + 1) || 0\n`
+  const repoOf = () => repoWith({ 'package.json': '{ "name": "rank", "private": true, "type": "module" }\n', [SRC]: source(''), [TEST]: TESTS })
+  const planT1 = (req: AgentTransportRequest) => planVia(req, [{ ...cand('T1', { edit_targets: [SRC, TEST], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'rank()' } as never])
+  const run = async (repairWrites: string) => {
+    const repo = repoOf()
+    const inner = new ScriptedTransport({
+      orchestrator: planT1,
+      worker: req => {
+        // first pass: 1 of 4 right (3 failing); gatefix: repairWrites; gatefix2: all four.
+        writeText(join(req.cwd, SRC), source(req.agentRunId.endsWith('-gatefix2') ? 'abcd' : req.agentRunId.endsWith('-gatefix') ? repairWrites : 'a'))
+        return req.agentRunId.endsWith('-gatefix2') ? doneWorker(req) : { outcome: 'FAILED', finalText: 'about to report' }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest) => ({ ...(await inner.runAgent(request)), ...(request.agentRunId.endsWith('-gatefix2') ? {} : request.agentRunId.endsWith('-gatefix') ? { error: MAX_TURNS(4) } : request.role === 'sonnet_coder' ? { error: MAX_TURNS(8) } : {}) }) }
+    const out = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    return { ...out, inner, decisions: out.board.decisions.map(item => item.decision).join('\n') }
+  }
+
+  it('counts failing test cases, not files (PHPUnit Class::method, node:test, pytest)', () => {
+    expect(failingTestCasesOf('1) Tests\\Unit\\SiteHealthServiceTest::test_a\n2) Tests\\Unit\\SiteHealthServiceTest::test_b@apex with data (true)\n')).toEqual(['Tests\\Unit\\SiteHealthServiceTest::test_a', 'Tests\\Unit\\SiteHealthServiceTest::test_b@apex'])
+    expect(failingTestCasesOf('✖ b (1.2ms)\n✖ failing tests:\n✖ b (1.2ms)\n✖ c (0.4ms)\n')).toEqual(['b', 'c'])
+    expect(failingTestCasesOf('FAILED tests/test_x.py::test_one - AssertionError\n')).toEqual(['tests/test_x.py::test_one'])
+  })
+
+  it('a continuation that cut the failing tests (3 -> 1) and broke nothing new gets one more pass naming what is left; the task merges', { timeout: SLOW }, async () => {
+    const out = await run('abc')
+    expect(out.inner.calls.map(call => call.agentRunId).filter(id => id.startsWith('w1-T1')), out.decisions).toEqual(['w1-T1', 'w1-T1-gatefix', 'w1-T1-gatefix2'])
+    expect(out.decisions).toMatch(/CONTINUATION_PROGRESS w1-T1-gatefix: verify failed 3 test\(s\) before the repair and 1 after \(d\); one more 4-turn pass/)
+    expect(out.inner.calls.find(call => call.agentRunId === 'w1-T1-gatefix2')?.prompt.userMessage).toContain('still fails 1 of the 3')
+    expect(out.result.reason, out.decisions).toBeUndefined()
+    expect(out.result.status).toBe('DONE')
+  })
+
+  it('no progress (still 3 failing) or a new failure: no extra pass, the task stops as before', { timeout: SLOW }, async () => {
+    const none = await run('a')
+    expect(none.inner.calls.some(call => call.agentRunId.endsWith('-gatefix2'))).toBe(false)
+    expect(none.result.status).toBe('FAILED')
+    const broke = await run('xbcd') // b, c, d now right, a newly broken: 1 failing, fewer than 3, not a subset
+    expect(broke.inner.calls.some(call => call.agentRunId.endsWith('-gatefix2'))).toBe(false)
+    expect(broke.result.status).toBe('FAILED')
   })
 })

@@ -167,6 +167,25 @@ export function failingTestsOf(output: string): string[] {
   return [...out]
 }
 
+/**
+ * v0.1.17 live run 26: the failing test CASES of a verify output (PHPUnit `Class::method`, its data-set
+ * label kept, pytest node ids, node:test and vitest case lines), so progress inside one test class can
+ * be counted. At most 200, first seen first.
+ */
+export function failingTestCasesOf(output: string): string[] {
+  const out = new Set<string>()
+  for (const line of output.split('\n')) {
+    const php = /^\d+\) ([A-Za-z_][\w\\]*::[\w@]+)/.exec(line)?.[1]
+    const py = /^FAILED ([\w./-]+\.py::[^\s]+)/.exec(line)?.[1]
+    const node = /^\s*✖ (.+?)(?: \([\d.]+m?s\))?\s*$/.exec(line)?.[1]
+    const vitest = /^\s*[×✗] (.+?)(?: \d+m?s)?\s*$/.exec(line)?.[1]
+    const name = php ?? py ?? (node === 'failing tests:' ? undefined : node) ?? vitest
+    if (name !== undefined) out.add(name)
+    if (out.size >= 200) break
+  }
+  return [...out]
+}
+
 /** A red test is the task's work when the task edits its file or the mission names it. */
 function testIsTheWork(name: string, editTargets: readonly string[], corpus: string): boolean {
   const stem = (name.split('/').pop() ?? name).replace(/\.[^.]+$/, '')

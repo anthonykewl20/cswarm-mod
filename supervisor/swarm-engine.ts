@@ -147,7 +147,7 @@ import type { SeamPlanTask } from './seam-deferral'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
-import { PLAN_VERIFY_CMD_PREEXISTING_RED, probeVerifyCommands, probedDurationMs } from './verify-probe'
+import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
 import type { VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
 import { hunksByPath, reanchorRefs } from './slice-drift'
 import {
@@ -2293,6 +2293,30 @@ export class SwarmEngine {
    * edit to a target, a re-measure over budget, or an abort.
    */
   /** v0.1.17 live run 16: runs verify in `worktree`; the changed edit targets and a summary when it exits 0. */
+  /**
+   * v0.1.17 live run 26: did the continuation repair make progress? The failing test cases of the
+   * turn-limit verify (before) against a fresh verify of the repair's bytes (after): progress when some
+   * still fail, fewer than before, and every one of them failed before (nothing newly broken).
+   */
+  private async continuationProgress(worktree: string, packet: TaskPacket, firstRunId: string, runId: string): Promise<{ before: number; after: string[]; log: string } | undefined> {
+    const beforeLog = join(this.repoRoot, '.swarm', 'logs', `${firstRunId}-turn-limit-verify.log`)
+    if (!existsSync(beforeLog)) return undefined
+    const before = failingTestCasesOf(stripVerifyNoise(readLogForScan(beforeLog, 256 * 1024)))
+    const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-progress-verify.log`)
+    const run = await runDeterministicCommand({
+      cmd: packet.verify_cmd,
+      cwd: worktree,
+      logPath,
+      signal: this.controller.signal,
+      prependPath: toolchainBinDirs(worktree, this.repoRoot),
+      onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+    })
+    if (run.aborted || this.controller.signal.aborted || run.exitCode === 0) return undefined
+    const after = failingTestCasesOf(stripVerifyNoise(readLogForScan(logPath, 256 * 1024)))
+    if (after.length === 0 || after.length >= before.length || !after.every(name => before.includes(name))) return undefined
+    return { before: before.length, after, log: relative(this.repoRoot, logPath) }
+  }
+
   private async supervisorVerifyClaim(worktree: string, packet: TaskPacket, runId: string): Promise<{ files: string[]; summary: string } | undefined> {
     const touched = git(worktree, ['status', '--porcelain', '--untracked-files=all', '--', ...packet.edit_targets]).stdout.toString('utf8').trim()
     if (touched === '') return undefined
@@ -2450,8 +2474,11 @@ export class SwarmEngine {
     input: Parameters<typeof buildSonnetCoderPrompt>[0]
     signal: AbortSignal
     live: TaskProgressRecord
-    /** v0.1.17 live run 24: 'testfix' is the one extra pass after a repair whose gates found no catching test. */
-    pass?: 'gatefix' | 'testfix'
+    /**
+     * v0.1.17 live run 24: 'testfix' is the one extra pass after a repair whose gates found no catching
+     * test; live run 26: 'gatefix2' the one extra pass after a continuation that cut its failing tests.
+     */
+    pass?: 'gatefix' | 'testfix' | 'gatefix2'
   }): Promise<WorkerOutcome> {
     const { wave, lease, role, first } = input
     const taskId = lease.taskId
@@ -2548,7 +2575,20 @@ export class SwarmEngine {
     // v0.1.17 live run 24 (user choice "repair for the missing test"): a repair of another failure (the
     // turn-limit continuation) whose bytes now pass verify, but whose tests pass without the fix, gets
     // one more bounded pass told exactly that. Never a third pass, never after a testfix.
-    if (healed.kind === 'STOP' && healed.stop.kind === 'FAILED' && pass === 'gatefix' && code !== 'BUGFIX_TEST_PASSED_ON_BASE' && failureCodeOf(healed.stop.reason) === 'BUGFIX_TEST_PASSED_ON_BASE' && !this.controller.signal.aborted && peak.peak_step_context_tokens < lease.softCap) {
+    // v0.1.17 live run 26 (user choice "progress-gated 2nd pass"): the turn-limit continuation ended red
+    // but cut the failing test cases, every one left having failed before it: one more bounded pass,
+    // told exactly which cases are left. Never a third pass.
+    if (healed.kind === 'STOP' && healed.stop.kind === 'FAILED' && pass === 'gatefix' && code === 'WORKER_TURN_LIMIT' && !this.controller.signal.aborted && peak.peak_step_context_tokens < lease.softCap) {
+      const progress = await this.continuationProgress(worktree, packet, input.firstRunId, runId)
+      if (progress !== undefined) {
+        await this.transact(draft => {
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`CONTINUATION_PROGRESS ${runId}: verify failed ${progress.before} test(s) before the repair and ${progress.after.length} after (${progress.after.join(', ')}); one more ${GATE_REPAIR_MAX_TURNS}-turn pass`, 600) })
+        })
+        const stop = new Stop('FAILED', `CONTINUATION_PROGRESS: ${taskId}: \`${packet.verify_cmd}\` still fails ${progress.after.length} of the ${progress.before} tests it failed before your last pass: ${progress.after.join(', ')}. Make exactly these pass (the mission's behaviour change may mean an old test's expectation is what changes); change nothing else (log ${progress.log})`, taskId, progress.log)
+        return this.runGateRepair({ ...input, first: stop, live: { ...input.live, ...peak }, pass: 'gatefix2' })
+      }
+    }
+    if (healed.kind === 'STOP' && healed.stop.kind === 'FAILED' && pass !== 'testfix' && code !== 'BUGFIX_TEST_PASSED_ON_BASE' && failureCodeOf(healed.stop.reason) === 'BUGFIX_TEST_PASSED_ON_BASE' && !this.controller.signal.aborted && peak.peak_step_context_tokens < lease.softCap) {
       return this.runGateRepair({ ...input, first: healed.stop, live: { ...input.live, ...peak }, pass: 'testfix' })
     }
     if (healed.kind === 'READY') {
