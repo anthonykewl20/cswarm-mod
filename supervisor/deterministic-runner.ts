@@ -111,6 +111,15 @@ export function toolchainEnv(worktree: string, repoRoot: string): { prependPath:
   return { prependPath: toolchainBinDirs(worktree, repoRoot), pythonPath }
 }
 
+/**
+ * v0.1.18: a command run in a cswarm worktree (`.swarm/wt/*`) gets UV_NO_SYNC=1. The worktree shares
+ * the main checkout's .venv, and `uv run` would sync the worktree's project into it, repointing the
+ * main checkout's editable install at the worktree (user decision: no sync; the venv is used as is).
+ */
+export function withWorktreeUvNoSync(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
+  return /[\\/]\.swarm[\\/]wt[\\/]/.test(`${resolve(cwd)}/`) ? { ...env, UV_NO_SYNC: '1' } : env
+}
+
 /** v0.1.18: `env` with `dirs` in front of its PYTHONPATH (path.delimiter); unchanged when there are none. */
 export function withPythonPathPrefix(env: NodeJS.ProcessEnv, dirs: readonly string[]): NodeJS.ProcessEnv {
   if (dirs.length === 0) return env
@@ -422,7 +431,7 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   const child = spawn('/bin/sh', ['-c', options.cmd], {
     cwd,
     detached: true,
-    env: withPythonPathPrefix(withPathPrefix(buildRunnerEnv(options.env ?? process.env), options.prependPath ?? []), options.pythonPath ?? []),
+    env: withWorktreeUvNoSync(withPythonPathPrefix(withPathPrefix(buildRunnerEnv(options.env ?? process.env), options.prependPath ?? []), options.pythonPath ?? []), cwd),
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const pid = child.pid

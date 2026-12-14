@@ -938,3 +938,51 @@ describe('23b. the mission-proof check keeps allowing a node:test or go test wri
     expect(failingTestsOf('✖ failing tests:\n\ntest at test/a.test.js:3:1\n✖ a (1ms)\n')).toEqual(['test/a.test.js'])
   })
 })
+
+describe('24. `uv run` in a worker worktree leaves the main checkout\'s venv alone (A9 uv; user decision: UV_NO_SYNC=1)', () => {
+  // A worktree borrows the main checkout's .venv (linkWorktreeDependencies symlinks it). `uv run`
+  // syncs the project into the venv it uses, so a verify `uv run pytest` in .swarm/wt/<worker>
+  // rewrote the main venv's editable __editable__.*.pth from <repo>/src to <worktree>/src: the user's
+  // own checkout then imported the worker's code (reproduced by hand with uv 0.11.26).
+  const envOf = async (cwd: string) => {
+    const logPath = join(tempDir(), 'env.log')
+    const run = await runDeterministicCommand({ cmd: 'printf %s "${UV_NO_SYNC:-unset}"', cwd, logPath, env: { ...process.env, UV_NO_SYNC: undefined } })
+    expect(run.exitCode).toBe(0)
+    return readFileSync(logPath, 'utf8')
+  }
+
+  it('a command run in .swarm/wt/* gets UV_NO_SYNC=1; one run in the main checkout keeps its env', async () => {
+    const repo = tempDir()
+    const wt = join(repo, '.swarm', 'wt', 'w1')
+    mkdirSync(wt, { recursive: true })
+    expect(await envOf(wt)).toContain('1')
+    expect(await envOf(wt)).not.toContain('unset')
+    expect(await envOf(repo)).toContain('unset')
+  })
+
+  const uvSynced = (() => {
+    if (spawnSync('uv', ['--version']).status !== 0) return undefined
+    const repo = tempDir()
+    writeFileSync(join(repo, 'pyproject.toml'), '[project]\nname = "pkg"\nversion = "0.1.0"\nrequires-python = ">=3.8"\n\n[build-system]\nrequires = ["setuptools>=61"]\nbuild-backend = "setuptools.build_meta"\n\n[tool.setuptools.packages.find]\nwhere = ["src"]\n')
+    mkdirSync(join(repo, 'src', 'pkg'), { recursive: true })
+    writeFileSync(join(repo, 'src', 'pkg', '__init__.py'), 'X = 1\n')
+    // Offline: the spec never downloads; without a cached setuptools it is skipped.
+    return spawnSync('uv', ['sync', '--offline', '-q'], { cwd: repo }).status === 0 ? repo : undefined
+  })()
+
+  it.runIf(uvSynced !== undefined)('real uv: `uv run` in a worktree sharing the venv leaves the editable .pth pointing at the main checkout', { timeout: SLOW }, async () => {
+    const repo = uvSynced as string
+    const site = readdirSync(join(repo, '.venv', 'lib'))[0] as string
+    const sitePackages = join(repo, '.venv', 'lib', site, 'site-packages')
+    const pth = readdirSync(sitePackages).find(name => name.startsWith('__editable__') && name.endsWith('.pth')) as string
+    const before = readFileSync(join(sitePackages, pth), 'utf8')
+    expect(before).toContain(join(repo, 'src'))
+    const wt = join(repo, '.swarm', 'wt', 'w1')
+    mkdirSync(join(wt, 'src', 'pkg'), { recursive: true })
+    for (const file of ['pyproject.toml', 'uv.lock', 'src/pkg/__init__.py']) writeFileSync(join(wt, file), readFileSync(join(repo, file)))
+    symlinkSync(join(repo, '.venv'), join(wt, '.venv'))
+    const run = await runDeterministicCommand({ cmd: 'uv run --offline python -c "import pkg"', cwd: wt, logPath: join(tempDir(), 'uv.log'), env: { ...process.env, UV_NO_SYNC: undefined, VIRTUAL_ENV: undefined } })
+    expect(run.exitCode).toBe(0)
+    expect(readFileSync(join(sitePackages, pth), 'utf8')).toBe(before)
+  })
+})
