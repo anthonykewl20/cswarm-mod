@@ -1148,8 +1148,13 @@ describe('v0.1.16 real-world UX: third-party MCP, gh_read and /swarm-mode', () =
     expect((await slash($, 'swarm-mode')).text).toContain('off')
     expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).deny).toBe(RUNNING)
     expect((await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts' } as never)).result).toBe('reached the engine')
+    // v0.1.18: Monitor runs a shell command, PowerShell is a shell, Workflow spawns subagents: they wait too.
+    expect((await $.tool.call({ tool: 'Monitor', command: 'until git status; do sleep 5; done', description: 'x' } as never)).deny).toBe(RUNNING)
+    expect((await $.tool.call({ tool: 'PowerShell', command: 'git commit -am x' } as never)).deny).toBe(RUNNING)
+    expect((await $.tool.call({ tool: 'Workflow', script: 'export const meta = {}' } as never)).deny).toBe(RUNNING)
     await h.feed(doneEvent, { exit: { code: 0, signal: null } })
     expect((await $.tool.call({ tool: 'Bash', command: 'scripts/safe-merge' } as never)).result).toBe('reached the engine')
+    expect((await $.tool.call({ tool: 'Monitor', command: 'true', description: 'x' } as never)).result).toBe('reached the engine')
     const ui = await $.ui.mount(PANE)
     expect(await ui.find({ text: /^Swarm · Done$/ })).toBeDefined()
     await slash($, 'swarm', 'next batch: tickets 3 and 4')
@@ -1171,6 +1176,8 @@ describe('v0.1.16 real-world UX: third-party MCP, gh_read and /swarm-mode', () =
     await h.feed(planEvent)
     await h.feed({ ...blockedEvent, code: 'SURVIVING_MUTANT', reason: 'SURVIVING_MUTANT: T1: src/a.js:6 <-><=' }, { exit: { code: 1, signal: null } })
     for (const command of BYPASSES) expect((await $.tool.call({ tool: 'Bash', command } as never)).deny, command).toBe(SWARM_DIR)
+    // v0.1.18: the other shells (Monitor's command, PowerShell) are refused the same bypass.
+    for (const tool of ['Monitor', 'PowerShell']) for (const command of BYPASSES) expect((await $.tool.call({ tool, command, description: 'x' } as never)).deny, `${tool}: ${command}`).toBe(SWARM_DIR)
     for (const command of ['git diff main...swarm/csv-export', 'git log --oneline swarm/csv-export', 'cat .swarm/logs/T1.verify.log', 'git commit -m "unrelated"']) {
       expect((await $.tool.call({ tool: 'Bash', command } as never)).result, command).toBe('reached the engine')
     }
