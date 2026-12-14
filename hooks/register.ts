@@ -76,7 +76,10 @@ const PERSON_ORIGINS: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'
 /** The host-file tools a strict Main Chat is refused with the host-ops reason. */
 const HOST_EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
 /** What waits in Main Chat (every mode) while a swarm launches or runs: edits, shell and subagents. */
-const RUNNING_BLOCKED_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'Agent', 'Task'])
+// v0.1.18: Monitor runs a shell command, PowerShell is a shell and Workflow spawns subagents, so they wait too.
+/** v0.1.18: tools that run a shell command from `command` (Monitor's until-loop is one). */
+const SHELL_TOOLS: ReadonlySet<string> = new Set(['Bash', 'PowerShell', 'Monitor'])
+const RUNNING_BLOCKED_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell', 'Monitor', 'Agent', 'Task', 'Workflow'])
 /** `gh` invoked anywhere in a shell command. */
 const GH_COMMAND = /\bgh\s+/
 /** v0.1.16: a shell command that enters a swarm worktree (`cd .swarm/wt/_staging`, `cd ./.swarm`). */
@@ -997,7 +1000,7 @@ export const register: Register = on => {
     if (blockedEdit) return { deny: BLOCKED_SCOPE_MESSAGE }
     if (mode === 'strict' && !MAIN_CHAT_TOOLS.has(tool)) return { deny: lockdownReason(tool, input) }
     if (RUNNING_BLOCKED_TOOLS.has(tool) && (await isSwarmBusy($))) return { deny: RUNNING_MESSAGE }
-    if (tool === 'Bash' && isSwarmBypassCommand(String(input.command ?? '')) && (await hasStoppedBoard($))) return { deny: SWARM_DIR_MESSAGE }
+    if (SHELL_TOOLS.has(tool) && isSwarmBypassCommand(String(input.command ?? '')) && (await hasStoppedBoard($))) return { deny: SWARM_DIR_MESSAGE }
     return runWithAdvice()
   }).catch(($, e, next) => {
     if (next.called) return next(e)
