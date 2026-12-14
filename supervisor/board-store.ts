@@ -7,7 +7,6 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
-  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -60,7 +59,8 @@ export function boardLockPath(repoRoot: string): string {
 // ---------------------------------------------------------------------------------------------
 // Lockfile
 
-type LockRecord = { pid: number; token: string; acquired_at_ms: number }
+/** v0.1.18: start_ticks (Linux) names the holder process, so a reused pid never keeps a dead lock held. */
+type LockRecord = { pid: number; token: string; acquired_at_ms: number; start_ticks?: number }
 
 export type LockOptions = { lockTimeoutMs?: number }
 
@@ -78,11 +78,12 @@ function parseLock(text: string): LockRecord | undefined {
       typeof record.token !== 'string' ||
       !/^[0-9a-f]{32}$/.test(record.token) ||
       typeof record.acquired_at_ms !== 'number' ||
-      !Number.isFinite(record.acquired_at_ms)
+      !Number.isFinite(record.acquired_at_ms) ||
+      (record.start_ticks !== undefined && (typeof record.start_ticks !== 'number' || !Number.isSafeInteger(record.start_ticks)))
     ) {
       return undefined
     }
-    return { pid: record.pid, token: record.token, acquired_at_ms: record.acquired_at_ms }
+    return { pid: record.pid, token: record.token, acquired_at_ms: record.acquired_at_ms, ...(record.start_ticks === undefined ? {} : { start_ticks: record.start_ticks as number }) }
   } catch {
     return undefined
   }
@@ -96,6 +97,36 @@ export function isPidAlive(pid: number): boolean {
   } catch (error) {
     return errnoOf(error) === 'EPERM'
   }
+}
+
+/**
+ * v0.1.18: when the process `pid` started, in clock ticks since boot (/proc/<pid>/stat field 22).
+ * With the pid it names one process even after the pid is reused. Undefined off Linux or when gone.
+ */
+export function processStartTicks(pid: number): number | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    // Field 2 (comm) may hold spaces and parens: fields 3.. follow its last ')'.
+    const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19])
+    return Number.isSafeInteger(ticks) && ticks >= 0 ? ticks : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** isPidAlive, and with `startTicks` the very process that recorded them: a reused pid reads as gone. Elsewhere than Linux: isPidAlive. */
+export function isProcessAlive(pid: number, startTicks?: number): boolean {
+  if (!isPidAlive(pid)) return false
+  if (startTicks === undefined) return true
+  const now = processStartTicks(pid)
+  return now === undefined || now === startTicks
+}
+
+let ownStartTicks: number | undefined | null = null
+/** This process's start ticks, read once. */
+export function ownProcessStartTicks(): number | undefined {
+  if (ownStartTicks === null) ownStartTicks = processStartTicks(process.pid)
+  return ownStartTicks
 }
 
 function readText(path: string): string | undefined {
@@ -115,29 +146,36 @@ function tryUnlink(path: string): void {
   }
 }
 
+/** A breaker's mutex older than this was left by a crashed breaker (breaking takes microseconds). */
+const BREAK_MUTEX_STALE_MS = 30_000
+
 /**
- * Breaks a stale lock without clobbering a fresh one: the lock is renamed aside, and only if the
- * renamed file still holds what we judged stale is it deleted; otherwise it is linked back.
+ * Breaks a stale lock without clobbering a fresh one. v0.1.18: one breaker at a time (a `.break`
+ * mutex created exclusively), which deletes the lock only if it still holds what was judged stale.
+ * The lock is never renamed aside: while it was, a third contender could create a fresh lock and
+ * the link-back then failed, deleting the live lock that had been renamed. False: not broken now.
  */
-function breakStaleLock(path: string, judged: string): void {
-  const tomb = `${path}.stale.${process.pid}.${randomBytes(6).toString('hex')}`
+function breakStaleLock(path: string, judged: string): boolean {
+  const mutex = `${path}.break`
   try {
-    renameSync(path, tomb)
+    writeFileSync(mutex, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
   } catch (error) {
-    if (errnoOf(error) === 'ENOENT') return
-    throw new CswarmError('IO_ERROR', `cannot break stale lock ${path}: ${messageOf(error)}`)
+    if (errnoOf(error) !== 'EEXIST') throw new CswarmError('IO_ERROR', `cannot break stale lock ${path}: ${messageOf(error)}`)
+    try {
+      if (Date.now() - statSync(mutex).mtimeMs > BREAK_MUTEX_STALE_MS) tryUnlink(mutex)
+    } catch {
+      // Gone already.
+    }
+    return false
   }
-  if (readText(tomb) === judged) {
-    tryUnlink(tomb)
-    return
-  }
-  // Someone re-acquired between our read and the rename: put their lock back.
   try {
-    linkSync(tomb, path)
-  } catch {
-    // A third party holds the lock now; theirs stands.
+    // Only the dead holder could change these bytes, and the other breakers wait on the mutex.
+    if (readText(path) !== judged) return false
+    tryUnlink(path)
+    return true
+  } finally {
+    tryUnlink(mutex)
   }
-  tryUnlink(tomb)
 }
 
 /** Judges an existing lock: `stale` (safe to break), or `held`. */
@@ -152,7 +190,7 @@ function judgeLock(path: string, text: string): 'stale' | 'held' {
     }
     return ageMs > CORRUPT_LOCK_STALE_MS ? 'stale' : 'held'
   }
-  return isPidAlive(record.pid) ? 'held' : 'stale'
+  return isProcessAlive(record.pid, record.start_ticks) ? 'held' : 'stale'
 }
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
@@ -164,7 +202,8 @@ export async function acquireBoardLock(repoRoot: string, options: LockOptions = 
   const deadline = Date.now() + timeoutMs
   let attempt = 0
   for (;;) {
-    const record: LockRecord = { pid: process.pid, token, acquired_at_ms: Date.now() }
+    const ticks = ownProcessStartTicks()
+    const record: LockRecord = { pid: process.pid, token, acquired_at_ms: Date.now(), ...(ticks === undefined ? {} : { start_ticks: ticks }) }
     try {
       writeFileSync(path, `${JSON.stringify(record)}\n`, { flag: 'wx', mode: 0o600 })
       return { token, path, release: () => releaseBoardLock(path, token) }
@@ -173,10 +212,7 @@ export async function acquireBoardLock(repoRoot: string, options: LockOptions = 
     }
     const text = readText(path)
     if (text === undefined) continue
-    if (judgeLock(path, text) === 'stale') {
-      breakStaleLock(path, text)
-      continue
-    }
+    if (judgeLock(path, text) === 'stale' && breakStaleLock(path, text)) continue
     const remaining = deadline - Date.now()
     if (remaining <= 0) {
       const holder = parseLock(text)
