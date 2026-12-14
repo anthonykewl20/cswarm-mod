@@ -10,7 +10,7 @@ import { performance } from 'node:perf_hooks'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { EDIT_SLICE_PAD_LINES, editSlicesErrors, fixEditSlices, hunksOutsideSlices, isTestFile, lineHunks } from '../shared/edit-slices'
-import type { EditSlices } from '../shared/edit-slices'
+import type { EditSlice, EditSlices } from '../shared/edit-slices'
 import type { BudgetMeasurement, BudgetReceipt, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { buildSymbolMap, formatSymbolMap, unsliceableReason } from '../shared/symbol-index'
 import { formatWakePrompt, initialUiState, reduceUiState } from '../shared/ui-state'
@@ -335,7 +335,7 @@ describe('2. the worker never sees a monolith whole: MONOLITH_SLICE_GUARD, MONOL
     expect(sliced[0]?.message).not.toContain('own module')
   })
 
-  it('a later wave re-anchors its slices by label (and by line delta) after wave 1 grew the same monolith', () => {
+  it('a later wave re-anchors its slices by line delta, and by label where wave 1 edited inside one, after wave 1 grew the same monolith', () => {
     const grown = service.replace('    /**\n     * The application health of a site', `${'    // wave 1 helper line\n'.repeat(80)}    /**\n     * The application health of a site`)
     const diff = spawnSync('git', ['diff', '--no-index', '-U0', '--', '-', '-'], { encoding: 'utf8' })
     expect(diff.error).toBeUndefined()
@@ -346,9 +346,17 @@ describe('2. the worker never sees a monolith whole: MONOLITH_SLICE_GUARD, MONOL
     const slices = SLICES[SERVICE] as NonNullable<EditSlices[string]>
     const moved = reanchorEditSlices({ [SERVICE]: [...slices, { start_line: 30, end_line: 40 }] }, () => parseHunks(raw), () => grown, () => lines(service))
     const at = (name: string) => buildSymbolMap(SERVICE, grown).symbols.find(symbol => symbol.name === name) as { start: number; end: number }
-    expect(moved.slices[SERVICE]?.[2]).toEqual({ start_line: at('consecutiveProbeRounds').start, end_line: at('consecutiveProbeRounds').end, label: 'consecutiveProbeRounds' })
+    // v0.1.18: slices no hunk touched shift by the exact delta (docblock lines kept), not to the label's span.
+    expect(moved.slices[SERVICE]?.[2]).toEqual({ start_line: (slices[2]?.start_line ?? 0) + 80, end_line: at('consecutiveProbeRounds').end, label: 'consecutiveProbeRounds' })
     expect(moved.slices[SERVICE]?.[3]).toEqual({ start_line: 30, end_line: 40 }) // above the insertion: unmoved
-    expect(moved.drift.filter(item => item.how === 'label')).toHaveLength(3)
+    expect(moved.drift.filter(item => item.how === 'delta')).toHaveLength(3)
+    // A hunk inside a labelled slice: the slice follows its declaration.
+    const edited = grown.replace(/(function consecutiveProbeRounds[^\n]*\n)/, `$1${'        // wave 1 edit\n'.repeat(3)}`)
+    const raw2 = (() => { writeFileSync(join(dir, 'c.php'), edited); return spawnSync('git', ['diff', '--no-index', '-U0', join(dir, 'b.php'), join(dir, 'c.php')], { encoding: 'utf8' }).stdout })()
+    const followed = reanchorEditSlices({ [SERVICE]: [moved.slices[SERVICE]?.[2] as EditSlice] }, () => parseHunks(raw2), () => edited, () => lines(grown))
+    const span = buildSymbolMap(SERVICE, edited).symbols.find(symbol => symbol.name === 'consecutiveProbeRounds') as { start: number; end: number }
+    expect(followed.slices[SERVICE]).toEqual([{ start_line: span.start, end_line: span.end, label: 'consecutiveProbeRounds' }])
+    expect(followed.drift.map(item => item.how)).toEqual(['label'])
   })
 })
 

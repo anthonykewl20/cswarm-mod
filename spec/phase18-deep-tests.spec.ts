@@ -9,6 +9,8 @@ import { describe, expect, it } from 'vitest'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import type { TaskPacket } from '../shared/schemas'
 import { calledSignatureWindows } from '../shared/edit-slices'
+import { reanchorEditSlices } from '../supervisor/seam-check'
+import { parseHunks } from '../supervisor/slice-drift'
 import { formatChecksHeadline, formatProofsLine, proofGapLines, WAKE_PROSE_COLUMNS } from '../shared/ui-state'
 import { summarizeProofLedger } from '../supervisor/proof-ledger'
 import { stripVerifyNoise } from '../supervisor/deterministic-runner'
@@ -357,5 +359,29 @@ describe('8. calledSignatureWindows: the whole signature of every callable decla
     const texts = windows.map(window => lines(ts, window))
     expect(texts.some(text => text.includes('function render('))).toBe(true)
     expect(texts.some(text => text.includes('const clamp = ('))).toBe(true)
+  })
+})
+
+describe('9. re-anchoring: a slice no hunk touched keeps its exact range, label or not', () => {
+  // reanchorEditSlices replaced any slice whose label names one declaration with that declaration's
+  // whole span whenever the file had any hunk, even one far below the slice: a 21-line slice inside a
+  // 400-line method became 400 lines (charged and injected), a slice over a method plus its helpers
+  // shrank to the method.
+  const body = Array.from({ length: 398 }, (_, index) => `  const v${index} = x + ${index}`).join('\n')
+  const text = ['// header', ...Array.from({ length: 298 }, (_, index) => `// filler ${index}`), 'export function computeHealth(x) {', body, '}', ...Array.from({ length: 1400 }, (_, index) => `// tail ${index}`), ''].join('\n')
+  const at = text.split('\n').indexOf('export function computeHealth(x) {') + 1
+  const slice = { start_line: at + 220, end_line: at + 240, label: 'computeHealth' }
+
+  it('a hunk 1,300 lines below: the slice stays put', () => {
+    const hunks = parseHunks('@@ -2000,0 +2001,2 @@\n+a\n+b\n')
+    const after = reanchorEditSlices({ 'src/health.js': [slice] }, () => hunks, () => text.replace('// tail 1300\n', '// tail 1300\na\nb\n'), () => text.split('\n').length - 1)
+    expect(after.slices['src/health.js']).toEqual([slice])
+    expect(after.drift).toEqual([])
+  })
+
+  it('a hunk above: the slice shifts by its delta, keeping its length', () => {
+    const hunks = parseHunks('@@ -10,0 +11,3 @@\n+a\n+b\n+c\n')
+    const after = reanchorEditSlices({ 'src/health.js': [slice] }, () => hunks, () => text, () => text.split('\n').length - 1)
+    expect(after.slices['src/health.js']).toEqual([{ ...slice, start_line: slice.start_line + 3, end_line: slice.end_line + 3 }])
   })
 })

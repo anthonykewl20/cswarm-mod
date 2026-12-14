@@ -262,9 +262,9 @@ export function seamDriftLines(drift: readonly SeamDrift[]): string[] {
 export type SliceDrift = { path: string; label?: string; from: string; to: string; how: 'label' | 'delta' }
 
 /**
- * The slices re-anchored from the commit their receipt measured to the merged head: a slice whose
- * `label` names one declaration in the new text follows that declaration (its span); otherwise its
- * endpoints move by the wave diff's line deltas (an EOF append stays at the new EOF). Slices whose
+ * The slices re-anchored from the commit their receipt measured to the merged head: a slice a hunk
+ * overlapped or deleted whose `label` names one declaration in the new text follows that declaration
+ * (its span); otherwise its endpoints move by the wave diff's line deltas (an EOF append stays at the new EOF). Slices whose
  * lines are all gone and whose label is not found keep their delta-mapped start as a one-line window.
  */
 export function reanchorEditSlices(
@@ -291,7 +291,9 @@ export function reanchorEditSlices(
       const moved = reanchorRange(slice.start_line, Math.min(slice.end_line, Math.max(slice.start_line, oldTotal)), hunks)
       let next: EditSlice
       let how: SliceDrift['how'] = 'delta'
-      if (symbol !== undefined && symbol.length === 1) {
+      // v0.1.18: a slice no hunk touched maps exactly by delta; its label is followed only when a hunk
+      // overlapped or deleted it (a far hunk used to widen a partial-method slice to the whole method).
+      if (symbol !== undefined && symbol.length === 1 && moved.kind !== 'unchanged' && moved.kind !== 'shifted') {
         const found = symbol[0] as SymbolSpan
         next = { start_line: found.start, end_line: found.end, label: slice.label as string }
         how = 'label'
