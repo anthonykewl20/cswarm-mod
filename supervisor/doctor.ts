@@ -8,7 +8,7 @@ import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 
 import { CSWARM_MOD_VERSION } from '../shared/version'
-import { describeDependencyRoots } from './dependency-roots'
+import { describeDependencyRoots, pythonVenvGaps } from './dependency-roots'
 import { boardLockPath, boardPath, isPidAlive } from './board-store'
 import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
 import { PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
@@ -283,6 +283,13 @@ function repoChecks(repo: string): DoctorCheck[] {
   checks.push(checkLessons(root))
   const toolchains = detectToolchains(root)
   checks.push(toolchains.length > 0 ? pass('toolchains', toolchains.join(', ')) : warn('toolchains', 'no package.json, composer.json, go.mod, pyproject.toml or Cargo.toml at the root'))
+  // v0.1.18: only when there is a gap, so a repo without one reads as before.
+  try {
+    const [first, ...rest] = pythonVenvGaps(root)
+    if (first !== undefined) checks.push({ ...warn('python_venv', first), ...(rest.length > 0 ? { issues: rest } : {}) })
+  } catch {
+    // Discovery is best effort.
+  }
   checks.push(checkDevopsTools(root))
   return checks
 }

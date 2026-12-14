@@ -71,6 +71,46 @@ export function discoverDependencyRoots(repoRoot: string, maxDepth: number = DEP
   return out
 }
 
+/**
+ * v0.1.18 `doctor` lines: Python venvs a worktree cannot borrow. MANIFEST_DEPS links a venv only next
+ * to a pyproject.toml inside the repo, so a setup.py/setup.cfg-only package's venv and poetry's venv
+ * kept outside the repo (virtualenvs.in-project false) are never linked: verify in a worktree runs
+ * without them, or imports the main checkout through their editable install.
+ */
+export function pythonVenvGaps(repoRoot: string, maxDepth: number = DEPENDENCY_DISCOVERY_MAX_DEPTH): string[] {
+  const out: string[] = []
+  const walk = (relDir: string, depth: number): void => {
+    const abs = relDir === '' ? repoRoot : join(repoRoot, ...relDir.split('/'))
+    const at = (name: string) => (relDir === '' ? name : `${relDir}/${name}`)
+    const pyproject = isFile(join(abs, 'pyproject.toml'))
+    const setup = isFile(join(abs, 'setup.py')) ? 'setup.py' : isFile(join(abs, 'setup.cfg')) ? 'setup.cfg' : undefined
+    const venv = ['.venv', 'venv'].find(dep => isDir(join(abs, dep)))
+    if (!pyproject && setup !== undefined && venv !== undefined) out.push(`${at(venv)} (${setup}, no pyproject.toml): not linked into worktrees; verify there runs without it`)
+    if (pyproject && venv === undefined) {
+      let poetry = isFile(join(abs, 'poetry.lock'))
+      try {
+        poetry ||= /^\[tool\.poetry\]/m.test(readFileSync(join(abs, 'pyproject.toml'), 'utf8'))
+      } catch {
+        // Unreadable: judged by poetry.lock alone.
+      }
+      if (poetry) out.push(`${at('pyproject.toml')} (poetry): no in-repo .venv; a venv outside the repo is not linked into worktrees and its editable install imports the main checkout (poetry config virtualenvs.in-project true, then poetry install)`)
+    }
+    if (depth >= maxDepth) return
+    let names: string[]
+    try {
+      names = readdirSync(abs, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && !DEPENDENCY_DISCOVERY_SKIP.has(entry.name))
+        .map(entry => entry.name)
+        .sort()
+    } catch {
+      return
+    }
+    for (const name of names) walk(relDir === '' ? name : `${relDir}/${name}`, depth + 1)
+  }
+  walk('', 0)
+  return out
+}
+
 /** `doctor` lines: one per discovered dependency tree, e.g. `backend/vendor (composer.json)`. */
 export function describeDependencyRoots(repoRoot: string): string[] {
   return discoverDependencyRoots(repoRoot).map(root => `${dependencyRelPath(root)} (${root.relDir === '' ? '' : `${root.relDir}/`}${root.manifest})`)

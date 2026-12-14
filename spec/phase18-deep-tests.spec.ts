@@ -41,6 +41,7 @@ import { LIVE, applyT1, decisionsOf, repairGood, replay } from './seam-live-repl
 import type { BudgetReceipt, TaskPacket } from '../shared/schemas'
 import { measureTask } from '../supervisor/measure-task'
 import { main } from '../supervisor/cli'
+import { runDoctor } from '../supervisor/doctor'
 import { acquireBoardLock, archiveTerminalBoard, boardExists, boardLockPath, readBoard, updateBoard } from '../supervisor/board-store'
 import { stagingWorktreePath, workerBranchName, workerWorktreePath } from '../supervisor/worktree-manager'
 import { loadInjectedFiles, preInjectedOf } from '../supervisor/prompts'
@@ -877,5 +878,28 @@ describe('21. calledSignatureWindows: TS/JS class methods, and the class the tes
     expect(calledSignatureWindows('src/jobs.ts', ts, [{ start: 1, end: 1 }], [tsTest])).toEqual([{ start: lineOf(ts, 'run(y'), end: lineOf(ts, 'run(y') }])
     // A test that names neither class keeps every declaration (no guess).
     expect(calledSignatureWindows('src/jobs.ts', ts, [{ start: 1, end: 1 }], ['factory().run(1)\n'])).toHaveLength(2)
+  })
+})
+
+describe('22. doctor names Python venvs worktrees cannot borrow', () => {
+  // dependency-roots MANIFEST_DEPS maps a venv only next to a pyproject.toml, inside the repo. A
+  // setup.py-only package's .venv and poetry's venv in its cache dir (virtualenvs.in-project false)
+  // are never linked into worktrees, and their editable installs point at the main checkout: verify
+  // in a worktree runs without them, or imports the main checkout's source. Doctor said nothing.
+  const pythonCheck = (root: string) => runDoctor({ repo: root }).checks.find(check => check.id === 'python_venv')
+
+  it('a setup.py-only package with a .venv, and a poetry project with no in-repo venv, are WARN lines; a pyproject .venv is silent', () => {
+    const repo = repoWith({ 'legacy/setup.py': 'from setuptools import setup\nsetup(name="legacy")\n', 'svc/pyproject.toml': '[tool.poetry]\nname = "svc"\n', 'svc/poetry.lock': '# lock\n', 'ok/pyproject.toml': '[project]\nname = "ok"\n' })
+    mkdirSync(join(repo.root, 'legacy', '.venv', 'lib'), { recursive: true })
+    mkdirSync(join(repo.root, 'ok', '.venv', 'lib'), { recursive: true })
+    const check = pythonCheck(repo.root)
+    expect(check?.status).toBe('WARN')
+    const text = [check?.detail ?? '', ...(check?.issues ?? [])].join('\n')
+    expect(text).toMatch(/legacy\/\.venv \(setup\.py, no pyproject\.toml\): not linked into worktrees/)
+    expect(text).toMatch(/svc\/pyproject\.toml \(poetry\): no in-repo \.venv/)
+    expect(text).not.toContain('ok/')
+    const clean = repoWith({ 'pyproject.toml': '[project]\nname = "ok"\n' })
+    mkdirSync(join(clean.root, '.venv', 'lib'), { recursive: true })
+    expect(pythonCheck(clean.root)).toBeUndefined()
   })
 })
