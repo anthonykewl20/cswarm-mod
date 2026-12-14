@@ -477,3 +477,36 @@ describe('12. Python symbol spans: a black-formatted signature and a column-0 co
     expect(map.symbols.find(symbol => symbol.name === 'bar')).toMatchObject({ start: 12, end: 13 })
   })
 })
+
+describe('13. a turn-limit continuation never starts above 65,000 tokens of context', () => {
+  // The 4-turn re-measure admits up to 120,000 - (4 x 8,144 + 8,000) = 79,424 tokens of starting
+  // context, so a continuation could start past 65k before its first turn. Observed 4-turn repair
+  // passes (10, mightybox history) measured 29.4k-46.5k and peaked 25.3k-37.4k, each below its start.
+  const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
+  const BIG = 'src/big.js'
+  const TESTS = 'test/big.test.js'
+  const VERIFY = 'node --test test/*.test.js'
+  const big = "export function f450(x) {\n  return x + 450\n}\n"
+  const pad = (n: number) => Array.from({ length: 260 }, (_, index) => `  assert.ok(true, 'a long padding assertion line that keeps test ${n} large enough ${index}')`).join('\n')
+  const head = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport * as m from '../src/big.js'\n\n"
+  const gap = (n: number) => Array.from({ length: 100 }, (_, index) => `test('gap ${n}.${index}', () => { assert.ok(true) })\n`).join('')
+  const tests = `${head}${Array.from({ length: 5 }, (_, n) => `test('f450 case ${n}', () => {\n${pad(n)}\n  assert.equal(m.f450(1), 451)\n})\n${gap(n)}`).join('\n')}${gap(5)}${gap(6)}`
+  const testLines = tests.split('\n').length - 1
+
+  it('the oversized window is refused with a reason, not admitted at up to 79,424', { timeout: SLOW }, async () => {
+    const inner = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [BIG, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'f450()', edit_slices: { [TESTS]: [{ start_line: 1, end_line: 4, label: 'header' }, { start_line: testLines - 20, end_line: testLines + 1, label: 'eof' }] } } as never]),
+      worker: req => {
+        writeText(join(req.cwd, BIG), big.replace('x + 450', 'x * 2'))
+        return { outcome: 'FAILED', finalText: 'Now let me update the old test.' }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest) => ({ ...(await inner.runAgent(request)), ...(request.role === 'sonnet_coder' ? { error: MAX_TURNS } : {}) }) }
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: tests })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }]), { constraints: ['allow_breaking_test_edits: the user asked for this behaviour change'] })
+    const run = await runMission(repo, mission, transport)
+    const decisions = run.board.decisions.map(item => item.decision).join('\n')
+    expect(inner.calls.some(call => call.agentRunId.endsWith('-gatefix')), `measured ${run.board.tasks.T1?.measured_initial_tokens}\n${decisions}`).toBe(false)
+    expect(decisions).toMatch(/TURN_LIMIT_CONTINUATION w1-T1: .*do not fit one worker \(.*65,000/)
+  })
+})

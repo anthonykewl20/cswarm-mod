@@ -266,6 +266,12 @@ export const GATE_REPAIR_CODES: ReadonlySet<string> = new Set([
  */
 /** v0.1.17 live gate (run 5): failing-test windows a turn-limit continuation may add to edit_slices. */
 export const TURN_LIMIT_MAX_WINDOWS = 8
+/**
+ * v0.1.18: the most starting context a turn-limit / slice continuation may measure (the 4-turn budget
+ * admits up to 79,424). Ten observed 4-turn repair passes measured 29.4k-46.5k and peaked 25.3k-37.4k,
+ * each below its measured start: a bound seen in practice, not a proof.
+ */
+export const CONTINUATION_MAX_START_TOKENS = 65_000
 const TURN_LIMIT_ERROR = /^(?:Claude Code returned an error result: )?Reached maximum number of turns \(\d+\)$/
 /**
  * FIX-LIVE-5 / 5b: a gate-repair pass that ended on the SDK's max-turns error with no JSON in its
@@ -2413,6 +2419,9 @@ export class SwarmEngine {
       }
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })
       if (result.verdict !== 'ADMIT' || !('receipt_hash' in result)) return refused(`MUST_SPLIT: measures ${result.measured_initial} of ${result.max_initial_allowed} tokens`)
+      // v0.1.18: the 4-turn admission allows up to 79,424 tokens of starting context; a continuation keeps
+      // its context window under CONTINUATION_MAX_START_TOKENS at the start, as every observed pass did.
+      if (result.measured_initial > CONTINUATION_MAX_START_TOKENS) return refused(`CONTINUATION_TOO_LARGE: measures ${result.measured_initial.toLocaleString('en-US')} tokens of starting context; a continuation starts with at most ${CONTINUATION_MAX_START_TOKENS.toLocaleString('en-US')} so its context window keeps room`)
       next = { ...packet, edit_slices: slices, receipt_hash: (result as { receipt_hash: string }).receipt_hash }
       await this.transact(
         (draft, list) => {
