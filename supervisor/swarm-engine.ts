@@ -203,6 +203,7 @@ import {
   sweepRedCheckWorktrees,
   teardownStagingWorktree,
   workerForkPoint,
+  unrecordedStagingMerges,
 } from './worktree-manager'
 
 /**
@@ -702,6 +703,7 @@ export class SwarmEngine {
       return { code, wave, entry }
     }
     judge(board)
+    this.refuseUnrecordedStagingMerges(board)
     let raced: unknown
     await this.guardSetup(async () => {
       await updateBoard(
@@ -743,6 +745,16 @@ export class SwarmEngine {
   }
 
   /** Mode B: resume a planned board (APPROVED, or between waves). */
+  /**
+   * v0.1.18 (A5c, user decision: refuse): a staging merge the board never recorded (the supervisor
+   * died between the merge and its board write) stops a resume or re-run before any setup.
+   */
+  private refuseUnrecordedStagingMerges(board: BoardState): void {
+    const found = unrecordedStagingMerges(this.repoRoot, board.mission.mission_id, board.base_commit, board.completed_commits)
+    if (found.length === 0) return
+    throw new CswarmError('STAGING_UNRECORDED_MERGE', `${board.staging_branch} holds merge(s) the board never recorded (${found.join(', ')}): a supervisor stopped between a merge and its board write; /swarm-reset and stage the mission again`)
+  }
+
   async runFromBoard(): Promise<EngineResult> {
     const board = readBoard(this.repoRoot)
     checkAnchorIntegrity(board)
@@ -758,6 +770,7 @@ export class SwarmEngine {
       }
     }
     otherSupervisor(board)
+    this.refuseUnrecordedStagingMerges(board)
     await this.guardSetup(async () => {
       if (board.total_waves < 1) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
       if (board.status !== 'APPROVED' && board.status !== 'WAVE_ROLLOVER') {

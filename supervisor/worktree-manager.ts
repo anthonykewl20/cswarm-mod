@@ -1300,3 +1300,24 @@ export function editTargetsFingerprint(worktreePath: string, editTargets: readon
   }
   return hash.digest('hex')
 }
+
+/**
+ * v0.1.18 (A5c): the supervisor's `cswarm(<id>): merge <task>` commits on swarm/<id> since
+ * `baseCommit` that the board never recorded in completed_commits (a supervisor killed between the
+ * merge and its board write), as `<task> at <12-char sha>`, oldest first. No staging branch: none.
+ */
+export function unrecordedStagingMerges(repoRootInput: string, missionId: string, baseCommit: string, recorded: readonly string[]): string[] {
+  checkMissionId(missionId)
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const out = runGit(repoRoot, ['log', '--merges', '--reverse', '--format=%H%x00%s', `${baseCommit}..refs/heads/${stagingBranchName(missionId)}`])
+  if (out.status !== 0) return []
+  const prefix = `cswarm(${missionId}): merge `
+  const known = new Set(recorded)
+  const found: string[] = []
+  for (const line of out.stdout.split('\n')) {
+    const [sha, subject] = line.split('\0')
+    if (sha === undefined || subject === undefined || !subject.startsWith(prefix) || known.has(sha)) continue
+    found.push(`${subject.slice(prefix.length).split(' ')[0] ?? '?'} at ${sha.slice(0, 12)}`)
+  }
+  return found
+}
