@@ -31,6 +31,8 @@ export type VerifyProbeOptions = {
   cache: VerifyProbeCache
   logDir: string
   prependPath?: readonly string[]
+  /** v0.1.18: the worktree's editable-install source dirs (toolchainEnv). */
+  pythonPath?: readonly string[]
   timeoutMs?: number
   signal?: AbortSignal
   /** Static lint facts: a command the lints already refuse is never run (no npx download). */
@@ -102,6 +104,7 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
         timeoutMs: options.timeoutMs ?? VERIFY_PROBE_TIMEOUT_MS,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
         ...(options.prependPath === undefined ? {} : { prependPath: options.prependPath }),
+        ...(options.pythonPath === undefined ? {} : { pythonPath: options.pythonPath }),
       })
       try {
         options.afterRun?.()

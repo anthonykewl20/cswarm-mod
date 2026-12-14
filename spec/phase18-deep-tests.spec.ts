@@ -1,7 +1,7 @@
 // v0.1.18 deep tests, failing-first. Each block reproduces a bug a user hits, from a real artifact
 // (the v0.1.17 run-27 .swarm/ of /tmp/mightybox-v0117-live) or from a spec, and goes red when its
 // fix is reverted.
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { describe, expect, it } from 'vitest'
@@ -13,7 +13,8 @@ import { reanchorEditSlices } from '../supervisor/seam-check'
 import { parseHunks } from '../supervisor/slice-drift'
 import { formatChecksHeadline, formatProofsLine, proofGapLines, WAKE_PROSE_COLUMNS } from '../shared/ui-state'
 import { summarizeProofLedger } from '../supervisor/proof-ledger'
-import { stripVerifyNoise } from '../supervisor/deterministic-runner'
+import { runDeterministicCommand, stripVerifyNoise, toolchainEnv } from '../supervisor/deterministic-runner'
+import { tempDir } from './helpers'
 import { failingTestCasesOf, failingTestsOf } from '../supervisor/verify-probe'
 import type { ProofLedger } from '../supervisor/proof-ledger'
 import { SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
@@ -383,5 +384,44 @@ describe('9. re-anchoring: a slice no hunk touched keeps its exact range, label 
     const hunks = parseHunks('@@ -10,0 +11,3 @@\n+a\n+b\n+c\n')
     const after = reanchorEditSlices({ 'src/health.js': [slice] }, () => hunks, () => text, () => text.split('\n').length - 1)
     expect(after.slices['src/health.js']).toEqual([{ ...slice, start_line: slice.start_line + 3, end_line: slice.end_line + 3 }])
+  })
+})
+
+describe('10. Python editable installs: verify imports the worktree\'s source, not the main checkout\'s', () => {
+  // Reproduced with pip 26 + setuptools (scratch repo, src layout, `pip install -e .`): a worktree
+  // borrowing the main checkout's .venv by symlink ran `.venv/bin/pytest` against the MAIN checkout's
+  // src/ (the __editable__.*.pth holds its absolute path): a correct fix still failed `assert 0 == 4`,
+  // a red check proves nothing, and no mutant in the worktree can ever be killed. `uv sync` and
+  // `poetry install` make the same editable install by default.
+  function venvRepo(): { repo: string; wt: string } {
+    const root = tempDir()
+    const repo = join(root, 'repo')
+    const wt = join(root, 'wt')
+    const site = join(repo, '.venv', 'lib', 'python3.12', 'site-packages')
+    mkdirSync(site, { recursive: true })
+    mkdirSync(join(repo, 'src', 'calc'), { recursive: true })
+    mkdirSync(join(repo, 'libs', 'shared', 'shared'), { recursive: true })
+    writeFileSync(join(repo, 'pyproject.toml'), '[project]\nname = "calc"\n')
+    writeFileSync(join(site, '__editable__.calc-0.1.0.pth'), `${join(repo, 'src')}\n`)
+    writeFileSync(join(site, 'distutils-precedence.pth'), "import os; var = 'SETUPTOOLS_USE_DISTUTILS'\n")
+    writeFileSync(join(site, 'outside.pth'), '/usr/lib/python3/dist-packages\n')
+    writeFileSync(join(site, '__editable___shared_0_1_finder.py'), `MAPPING: dict[str, str] = {'shared': '${join(repo, 'libs', 'shared', 'shared')}'}\nNAMESPACES = {}\n`)
+    for (const dir of ['src/calc', 'libs/shared/shared']) mkdirSync(join(wt, ...dir.split('/')), { recursive: true })
+    symlinkSync(join(repo, '.venv'), join(wt, '.venv'), 'dir')
+    return { repo, wt }
+  }
+
+  it('maps each editable path under the repo to the worktree, ignoring import lines and outside paths', () => {
+    const { repo, wt } = venvRepo()
+    expect(toolchainEnv(wt, repo).pythonPath).toEqual([join(wt, 'src'), join(wt, 'libs', 'shared')])
+    expect(toolchainEnv(repo, repo).pythonPath).toEqual([])
+  })
+
+  it('a verify command sees them first on PYTHONPATH', async () => {
+    const { repo, wt } = venvRepo()
+    const logPath = join(tempDir(), 'py.log')
+    const run = await runDeterministicCommand({ cmd: 'printf %s "$PYTHONPATH"', cwd: wt, logPath, env: { ...process.env, PYTHONPATH: '/already/there' }, ...toolchainEnv(wt, repo) })
+    expect(run.exitCode).toBe(0)
+    expect(readFileSync(logPath, 'utf8')).toContain(`${join(wt, 'src')}:${join(wt, 'libs', 'shared')}:/already/there`)
   })
 })

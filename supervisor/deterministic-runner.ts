@@ -9,6 +9,7 @@ import { closeSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { constants as osConstants } from 'node:os'
 
+import { editableSourceDirs } from './dependency-roots'
 import { CswarmError } from './support'
 import { thrownText } from '../shared/safe-json'
 
@@ -36,6 +37,8 @@ export type DeterministicRunOptions = {
   env?: NodeJS.ProcessEnv
   /** Directories put in front of the child's PATH, in order (see toolchainBinDirs). */
   prependPath?: readonly string[]
+  /** v0.1.18: directories put in front of the child's PYTHONPATH, in order (see toolchainEnv). */
+  pythonPath?: readonly string[]
   /** Called once the command has finished: one deterministic step that spent no model tokens. */
   onZeroTokenStep?: () => Promise<void> | void
 }
@@ -86,6 +89,33 @@ export function toolchainBinDirs(worktree: string, repoRoot: string): string[] {
     }
   }
   return out
+}
+
+/**
+ * v0.1.18: what a command run in `worktree` needs from the toolchain: the bin dirs for PATH, and the
+ * worktree's copies of the source dirs an editable Python install points to in the main checkout
+ * (editableSourceDirs), for PYTHONPATH. In the main checkout itself the latter is empty.
+ */
+export function toolchainEnv(worktree: string, repoRoot: string): { prependPath: string[]; pythonPath: string[] } {
+  const pythonPath: string[] = []
+  if (resolve(worktree) !== resolve(repoRoot)) {
+    for (const rel of editableSourceDirs(repoRoot)) {
+      const dir = join(worktree, ...rel.split('/'))
+      try {
+        if (statSync(dir).isDirectory()) pythonPath.push(dir)
+      } catch {
+        // Not in this checkout: nothing to map.
+      }
+    }
+  }
+  return { prependPath: toolchainBinDirs(worktree, repoRoot), pythonPath }
+}
+
+/** v0.1.18: `env` with `dirs` in front of its PYTHONPATH (path.delimiter); unchanged when there are none. */
+export function withPythonPathPrefix(env: NodeJS.ProcessEnv, dirs: readonly string[]): NodeJS.ProcessEnv {
+  if (dirs.length === 0) return env
+  const rest = (env.PYTHONPATH ?? '').split(delimiter).filter(entry => entry !== '' && !dirs.includes(entry))
+  return { ...env, PYTHONPATH: [...dirs, ...rest].join(delimiter) }
 }
 
 /** `env` with `dirs` in front of its PATH (path.delimiter), entries already present moved to the front. */
@@ -392,7 +422,7 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   const child = spawn('/bin/sh', ['-c', options.cmd], {
     cwd,
     detached: true,
-    env: withPathPrefix(buildRunnerEnv(options.env ?? process.env), options.prependPath ?? []),
+    env: withPythonPathPrefix(withPathPrefix(buildRunnerEnv(options.env ?? process.env), options.prependPath ?? []), options.pythonPath ?? []),
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const pid = child.pid
