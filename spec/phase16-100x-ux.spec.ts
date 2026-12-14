@@ -156,7 +156,7 @@ describe('report.html tier rows and mutation line', () => {
     ledger.mutation_summary = { ...ledger.mutation_summary, tasks_checked: 3, mutants_tested: 14, mutants_killed: 14, total_mutable_sites: 18 }
     ledger.gate_repairs_succeeded = 2
     const html = renderRunReport(board, [], ledger)
-    expect(html).toContain('micro-mutation: <b>mutants 14/14 killed (14/18 sites) · 2 gate repairs passed</b> over <b>3</b> task(s)')
+    expect(html).toContain('micro-mutation: <b>mutants 14/14 killed (14/18 sites)</b> over <b>3</b> task(s) · gate repairs passed: <b>2</b>')
   })
 })
 

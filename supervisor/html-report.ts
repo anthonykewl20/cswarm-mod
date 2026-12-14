@@ -225,7 +225,7 @@ export function renderRunReport(board: BoardState, packets: readonly TaskPacket[
           `<p>Per-file coverage: <b>${esc(coverage.checked_files)}</b> changed non-test file(s) checked · uncovered: <b>${esc(coverage.uncovered.length)}</b></p>`,
           table(['Uncovered file (UNCOVERED_CODE_NO_RULE)'], coverage.uncovered.map(file => [`<code>${esc(file, 160)}</code>`]), 'Every changed non-test file is covered by a check or excused by a waiver.'),
         ]),
-    `<p>Red-on-base verified: <b>${esc(ms?.red_on_base_verified ?? 0)}</b> · micro-mutation: <b>${esc(formatMutantsPhrase(ms?.mutants_killed ?? 0, ms?.mutants_tested ?? 0, ms?.mutant_sites, ms?.self_healed))}</b> over <b>${esc(ms?.tasks_checked ?? 0)}</b> task(s) · cached proof reuse: <b>${esc(ledger?.cached_reuse_count ?? 0)}</b></p>`,
+    `<p>Red-on-base verified: <b>${esc(ms?.red_on_base_verified ?? 0)}</b> · micro-mutation: <b>${esc(formatMutantsPhrase(ms?.mutants_killed ?? 0, ms?.mutants_tested ?? 0, ms?.mutant_sites))}</b> over <b>${esc(ms?.tasks_checked ?? 0)}</b> task(s) · gate repairs passed: <b>${esc(ms?.self_healed ?? 0)}</b> · cached proof reuse: <b>${esc(ledger?.cached_reuse_count ?? 0)}</b></p>`,
     '<h2>Post-Merge Integration Gate</h2>',
     table(['Wave', 'Gate', 'Status', 'Detail'], integrationRows, 'No post-merge integration gate ran.'),
     '<h2>Waivers &amp; Excused Code</h2>',
