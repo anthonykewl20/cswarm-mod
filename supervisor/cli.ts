@@ -231,8 +231,25 @@ function literalsFromFile(path: string): string[] {
 // ---------------------------------------------------------------------------------------------
 // main
 
+/** v0.1.18: set once the event pipe's reader is gone (EPIPE); later events are dropped. */
+let stdoutGone = false
+
 function write(value: unknown): void {
+  if (stdoutGone) return
   process.stdout.write(`${canonicalJson(value)}\n`)
+}
+
+/**
+ * v0.1.18: a supervisor whose session died hard (no SIGTERM) used to crash on its next event write
+ * (an unhandled EPIPE), wherever it was: even between a staging merge and the board write recording
+ * it. With this guard it finishes the run headless; the board, report and logs on disk tell the next
+ * session what happened. Any other stdout error still throws.
+ */
+export function guardStdoutPipe(stream: NodeJS.WriteStream = process.stdout): void {
+  stream.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') throw error
+    stdoutGone = true
+  })
 }
 
 /** Boolean switches out of argv (parseFlags only knows valued flags). */
@@ -464,5 +481,6 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
 }
 
 if (isEntryPoint(import.meta.url, ['cli', 'supervisor-cli'])) {
+  guardStdoutPipe()
   process.exitCode = await main(process.argv.slice(2))
 }
