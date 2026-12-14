@@ -39,7 +39,7 @@ import type {
   WaveProofGate,
 } from '../shared/schemas'
 import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
-import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
+import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listWorkerBranchIds, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000
 /** A lockfile nobody can parse is broken only once it is this old (its writer may still be mid-write). */
@@ -682,13 +682,14 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     const cleaned: string[] = []
     const diffs: string[] = []
     let finalized: string[] = []
-    if (!terminal) {
-      if (alive) throw new CswarmError('SWARM_ALREADY_RUNNING', `mission ${missionId} is ${board.status} under live supervisor pid ${pid}; /swarm-abort it first`)
-      if (options.allowOrphaned !== true) throw new CswarmError('ORPHANED_RUN', `mission ${missionId} was left ${board.status} with no live supervisor: run /swarm-reset or /swarm-abort first`)
-      // Orphaned: nobody else will clean up. Save every worker's work, close the ledger, end the board.
+    // Save every leftover worker's work as a partial diff and remove its worktree and branch.
+    // v0.1.18: a terminal board too (a supervisor killed after writing its status leaves its workers;
+    // their swarm-wt/<mission_id>/<worker> branches stopped the same mission's next run with
+    // WORKER_BRANCH_EXISTS), and a branch whose worktree is already gone.
+    const cleanWorkers = (): void => {
       sweepRedCheckWorktrees(repoRoot)
       const byWorker = new Map(Object.values(board.tasks).map(task => [task.worker_id, task] as const))
-      for (const workerId of listWorkerWorktreeIds(repoRoot)) {
+      for (const workerId of [...new Set([...listWorkerWorktreeIds(repoRoot), ...listWorkerBranchIds(repoRoot, missionId)])].sort()) {
         const task = byWorker.get(workerId)
         try {
           const fork = workerForkPoint(repoRoot, missionId, workerId) ?? board.base_commit
@@ -701,6 +702,13 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
           // Best effort: `git worktree prune` covers the rest.
         }
       }
+    }
+    if (terminal) cleanWorkers()
+    if (!terminal) {
+      if (alive) throw new CswarmError('SWARM_ALREADY_RUNNING', `mission ${missionId} is ${board.status} under live supervisor pid ${pid}; /swarm-abort it first`)
+      if (options.allowOrphaned !== true) throw new CswarmError('ORPHANED_RUN', `mission ${missionId} was left ${board.status} with no live supervisor: run /swarm-reset or /swarm-abort first`)
+      // Orphaned: nobody else will clean up. Save every worker's work, close the ledger, end the board.
+      cleanWorkers()
       const at = now.toISOString()
       finalized = board.agent_ledger.filter(entry => entry.lifecycle_status === 'ACTIVE').map(entry => entry.agent_run_id)
       const next = structuredClone(board)

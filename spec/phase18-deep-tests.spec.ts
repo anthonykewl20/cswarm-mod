@@ -2,7 +2,7 @@
 // (the v0.1.17 run-27 .swarm/ of /tmp/mightybox-v0117-live) or from a spec, and goes red when its
 // fix is reverted.
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { describe, expect, it, vi } from 'vitest'
@@ -42,7 +42,7 @@ import type { BudgetReceipt, TaskPacket } from '../shared/schemas'
 import { measureTask } from '../supervisor/measure-task'
 import { main } from '../supervisor/cli'
 import { acquireBoardLock, archiveTerminalBoard, boardExists, boardLockPath, readBoard, updateBoard } from '../supervisor/board-store'
-import { stagingWorktreePath } from '../supervisor/worktree-manager'
+import { stagingWorktreePath, workerBranchName, workerWorktreePath } from '../supervisor/worktree-manager'
 import { loadInjectedFiles, preInjectedOf } from '../supervisor/prompts'
 import { calledSignatureWindows } from '../shared/edit-slices'
 import { buildSymbolMap } from '../shared/symbol-index'
@@ -793,5 +793,34 @@ describe('19. re-runs and resumes: one re-run at a time, and never a second supe
     } finally {
       proc.kill()
     }
+  })
+})
+
+describe('20. a terminal reset leaves no worker worktree or branch for the next run of the same mission', () => {
+  // worktree-manager createWorkerWorktree refuses WORKER_BRANCH_EXISTS / WORKER_WORKTREE_EXISTS. A
+  // worker the run left behind (a supervisor killed after writing its terminal status) survived
+  // archiveTerminalBoard, which removed only _staging, so the same mission's next run stopped on it.
+  it('a FAILED run, archived, then the same mission again: the next run starts its worker', { timeout: SLOW * 2 }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    let fail = true
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: req => {
+        if (fail) return { outcome: 'FAILED', finalText: 'verify still red' } as never
+        writeText(join(req.cwd, 'src/a.js'), "export const a = 'done'\n")
+        return { packet: { status: 'DONE', files_changed: ['src/a.js'], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } }
+      },
+    })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }]))
+    const first = await runMission(repo, mission, transport)
+    expect(first.result.status).toBe('FAILED')
+    const left = { branches: repo.git('branch', '--list', 'swarm-wt/*').trim(), worktrees: existsSync(join(repo.root, '.swarm', 'wt')) ? readdirSync(join(repo.root, '.swarm', 'wt')) : [] }
+    // A supervisor killed after it wrote FAILED leaves its worker: recreate one the way the engine does.
+    repo.git('worktree', 'add', '--quiet', '-b', workerBranchName(first.board.mission.mission_id, 'w1-T1'), workerWorktreePath(repo.root, 'w1-T1'), 'HEAD')
+    expect((await archiveTerminalBoard(repo.root)).archived).toBe(true)
+    fail = false
+    const second = await runMission(repo, mission, transport)
+    expect(second.result.status, `${second.result.reason} (left by the FAILED run itself: ${JSON.stringify(left)})`).toBe('DONE')
+    expect(repo.git('branch', '--list', 'swarm-wt/*').trim()).toBe('')
   })
 })
