@@ -41,7 +41,8 @@ import { LIVE, applyT1, decisionsOf, repairGood, replay } from './seam-live-repl
 import type { BudgetReceipt, TaskPacket } from '../shared/schemas'
 import { measureTask } from '../supervisor/measure-task'
 import { main } from '../supervisor/cli'
-import { acquireBoardLock, boardLockPath, readBoard } from '../supervisor/board-store'
+import { acquireBoardLock, archiveTerminalBoard, boardExists, boardLockPath, readBoard, updateBoard } from '../supervisor/board-store'
+import { stagingWorktreePath } from '../supervisor/worktree-manager'
 import { loadInjectedFiles, preInjectedOf } from '../supervisor/prompts'
 import { calledSignatureWindows } from '../shared/edit-slices'
 import { buildSymbolMap } from '../shared/symbol-index'
@@ -700,5 +701,44 @@ describe('17. board lock liveness: a reused pid does not keep a dead lock held; 
     }
     expect(removed.filter(text => text !== stale)).toEqual([])
     expect(readFileSync(path, 'utf8')).toBe(live)
+  })
+})
+
+describe('18. a reset never archives under a supervisor that is still finishing', () => {
+  // archiveTerminalBoard skipped the liveness check once the board status was terminal. The engine
+  // writes that status in finish/finishStopped, then still saves its ledger, writes report.html and
+  // removes _staging (supervise's finally). A /swarm-reset, or a new run from another session, in
+  // that window archived under it, and its teardownStagingWorktree could remove the NEW run's _staging.
+  it('a terminal board whose supervisor (pid and start time) still runs is refused SUPERVISOR_FINISHING; a reused pid is not', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q done src/a.ts' }]))
+    const run = await runMission(repo, mission, new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]) }))
+    expect(run.result.status).toBe('DONE')
+    // The run's very last step released the board: nothing names its (finished) supervisor.
+    expect(readBoard(repo.root).supervisor_pid).toBeUndefined()
+    const proc = spawn('sleep', ['30'], { stdio: 'ignore' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    try {
+      const pid = proc.pid as number
+      const ticks = existsSync('/proc/self/stat') ? Number(readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.split(' ')[19]) : undefined
+      // The supervisor wrote DONE and is still in its finally (ledger, report, staging teardown).
+      await updateBoard(repo.root, draft => {
+        draft.supervisor_pid = pid
+        if (ticks !== undefined) draft.supervisor_start_ticks = ticks
+      })
+      mkdirSync(stagingWorktreePath(repo.root), { recursive: true })
+      await expect(archiveTerminalBoard(repo.root)).rejects.toMatchObject({ code: 'SUPERVISOR_FINISHING' })
+      expect(boardExists(repo.root)).toBe(true)
+      expect(existsSync(stagingWorktreePath(repo.root))).toBe(true)
+      if (ticks !== undefined) {
+        // The pid now runs another process (a different start time): the board is archived.
+        await updateBoard(repo.root, draft => {
+          draft.supervisor_start_ticks = ticks - 1
+        })
+        expect((await archiveTerminalBoard(repo.root)).archived).toBe(true)
+      }
+    } finally {
+      proc.kill()
+    }
   })
 })

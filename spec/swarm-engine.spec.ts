@@ -931,6 +931,8 @@ describe('swarm engine', () => {
       worker: async req => {
         await updateBoard(repo.root, draft => {
           draft.supervisor_pid = dummy.pid as number
+          // v0.1.18: the stand-in's start time is not recorded (the engine's own would name another process).
+          delete draft.supervisor_start_ticks
         })
         cli = await runCli(CLI, ['abort', '--repo', repo.root], repo.root)
         await new Promise(resolve => (req.signal?.aborted === true ? resolve(undefined) : req.signal?.addEventListener('abort', resolve)))

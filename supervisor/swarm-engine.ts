@@ -75,7 +75,8 @@ import {
   initBoard,
   newRunId,
   runTokenTotals,
-  isPidAlive,
+  isSupervisorAlive,
+  supervisorStartOf,
   readBoard,
   recordZeroTokenStep,
   updateBoard,
@@ -748,6 +749,8 @@ export class SwarmEngine {
       this.stagingOwned = true
       await this.transact(draft => {
         draft.supervisor_pid = process.pid
+        delete draft.supervisor_start_ticks
+        Object.assign(draft, supervisorStartOf(process.pid))
         // v0.1.17 audit: a resume is a new run; the entries it starts carry this id, earlier ones keep theirs.
         draft.run_id = this.runId
       })
@@ -780,6 +783,25 @@ export class SwarmEngine {
       for (const dispose of this.disposers) dispose()
       this.disposers = []
       this.releaseStaging()
+      await this.releaseSupervisorPid()
+    }
+  }
+
+  /**
+   * v0.1.18: the very last step of a run (after the ledger, the report and the staging teardown):
+   * the board stops naming this process, so a /swarm-reset or the next run may archive it. Until
+   * then archiveTerminalBoard refuses SUPERVISOR_FINISHING.
+   */
+  private async releaseSupervisorPid(): Promise<void> {
+    if (this.missionId === '' || !boardExists(this.repoRoot)) return
+    try {
+      await updateBoard(this.repoRoot, draft => {
+        if (draft.supervisor_pid !== process.pid) return
+        delete draft.supervisor_pid
+        delete draft.supervisor_start_ticks
+      })
+    } catch {
+      // Best effort: a pid that is gone reads as gone, and start_ticks tells a reused one apart.
     }
   }
 
@@ -5503,7 +5525,7 @@ export function statusReport(repoRoot: string): StatusReport {
     total_waves: board.total_waves,
     staging_branch: board.staging_branch,
     supervisor_pid: pid ?? null,
-    supervisor_alive: pid !== undefined && isPidAlive(pid),
+    supervisor_alive: isSupervisorAlive(board),
     waves: board.waves.map(wave => ({ wave_number: wave.wave_number, phase: wave.phase, task_ids: wave.task_ids, review_cycles: wave.review_cycles, merged_commit: wave.merged_commit ?? null })),
     tasks: board.waves.flatMap(wave =>
       wave.task_ids.map(id => {
@@ -5541,7 +5563,7 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
   if (TERMINAL.includes(board.status)) return { status: board.status, signalled: false, supervisor_pid: pid ?? null, cleaned_workers: [], partial_diffs: [], finalized_ledger_entries: [] }
   ensureSwarmDir(repoRoot)
   writeFileSync(abortSignalPath(repoRoot), `${new Date().toISOString()}\n`, { mode: 0o600 })
-  const alive = pid !== undefined && pid !== process.pid && isPidAlive(pid)
+  const alive = pid !== undefined && pid !== process.pid && isSupervisorAlive(board)
   if (alive) {
     try {
       ;(options.kill ?? ((target: number) => process.kill(target, 'SIGTERM')))(pid)
