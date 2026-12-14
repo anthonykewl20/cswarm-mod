@@ -1875,6 +1875,8 @@ export type BoardState = {
   base_commit: string
   staging_branch: string
   supervisor_pid?: number
+  /** v0.1.18: the supervisor's process start time (Linux clock ticks): with supervisor_pid it names one process even after the pid is reused. */
+  supervisor_start_ticks?: number
   started_at: string
   updated_at: string
   outcome_anchor: OutcomeAnchor
@@ -1980,7 +1982,7 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
       'decisions',
       'review_cycles',
     ],
-    ['supervisor_pid', 'escalation', 'wave_proof_gates', 'anchor_progress', 'plan_generation', 'run_id'],
+    ['supervisor_pid', 'supervisor_start_ticks', 'escalation', 'wave_proof_gates', 'anchor_progress', 'plan_generation', 'run_id'],
   )
   if (board === undefined) return result(value, errors)
   readInt(board.plan_generation, '$.plan_generation', errors, { min: 1 })
@@ -2001,6 +2003,7 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
     errors.push('$.staging_branch: must differ from base_branch')
   }
   readInt(board.supervisor_pid, '$.supervisor_pid', errors, { min: 1 })
+  readInt(board.supervisor_start_ticks, '$.supervisor_start_ticks', errors, { min: 0 })
   const startedAt = readIsoTime(board.started_at, '$.started_at', errors)
   const updatedAt = readIsoTime(board.updated_at, '$.updated_at', errors)
   if (startedAt !== undefined && updatedAt !== undefined && Date.parse(updatedAt) < Date.parse(startedAt)) {

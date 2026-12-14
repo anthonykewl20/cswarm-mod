@@ -122,6 +122,17 @@ export function isProcessAlive(pid: number, startTicks?: number): boolean {
   return now === undefined || now === startTicks
 }
 
+/** The board's supervisor_start_ticks for `pid`: known only for this very process. */
+export function supervisorStartOf(pid: number): { supervisor_start_ticks?: number } {
+  const ticks = pid === process.pid ? ownProcessStartTicks() : undefined
+  return ticks === undefined ? {} : { supervisor_start_ticks: ticks }
+}
+
+/** v0.1.18: the board's supervisor is this very process (pid and start time), not a reused pid. */
+export function isSupervisorAlive(board: Pick<BoardState, 'supervisor_pid' | 'supervisor_start_ticks'>): boolean {
+  return board.supervisor_pid !== undefined && isProcessAlive(board.supervisor_pid, board.supervisor_start_ticks)
+}
+
 let ownStartTicks: number | undefined | null = null
 /** This process's start ticks, read once. */
 export function ownProcessStartTicks(): number | undefined {
@@ -388,7 +399,7 @@ export async function initBoard(options: InitBoardOptions): Promise<BoardState> 
     base_branch: baseBranch,
     base_commit: baseCommit,
     staging_branch: stagingBranchOf(mission.mission_id),
-    ...(options.supervisor_pid === undefined ? {} : { supervisor_pid: options.supervisor_pid }),
+    ...(options.supervisor_pid === undefined ? {} : { supervisor_pid: options.supervisor_pid, ...supervisorStartOf(options.supervisor_pid) }),
     ...(options.run_id === undefined ? {} : { run_id: options.run_id }),
     started_at: now,
     updated_at: now,
@@ -662,8 +673,12 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     let board = readBoard(repoRoot)
     const missionId = board.mission.mission_id
     const pid = board.supervisor_pid
-    const alive = pid !== undefined && isPidAlive(pid)
+    const alive = isSupervisorAlive(board)
     const terminal = ARCHIVABLE_BOARD_STATUSES.includes(board.status)
+    // v0.1.18: a terminal status is written before the supervisor saves its ledger and report and
+    // removes _staging; it clears supervisor_pid as its very last step. Archiving under it let its
+    // teardown remove the next run's _staging. (This process's own pid is never "another" supervisor.)
+    if (terminal && alive && pid !== process.pid) throw new CswarmError('SUPERVISOR_FINISHING', `mission ${missionId} is ${board.status} and its supervisor pid ${pid} is still finishing (ledger, report, staging teardown); try again in a few seconds`)
     const cleaned: string[] = []
     const diffs: string[] = []
     let finalized: string[] = []

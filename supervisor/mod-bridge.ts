@@ -14,7 +14,7 @@ import { canonicalJson } from '../shared/canonical'
 import { validateMissionPacket } from '../shared/schemas'
 import type { BoardState, BoardStatus, MissionPacket } from '../shared/schemas'
 import { formatTokenLedgerReport, initialUiState } from '../shared/ui-state'
-import { ARCHIVABLE_BOARD_STATUSES, boardExists, isPidAlive, newestArchivedBoard, readBoard } from './board-store'
+import { ARCHIVABLE_BOARD_STATUSES, boardExists, isSupervisorAlive, newestArchivedBoard, readBoard } from './board-store'
 import { validateMission } from './mission-validate'
 import { CswarmError, ensureSwarmRoot, messageOf, resolveCommit, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 
@@ -146,7 +146,7 @@ function assertNoActiveRun(repoRoot: string): void {
   } catch (error) {
     throw new CswarmError('BOARD_EXISTS', `.swarm/board.json exists but is unreadable: ${messageOf(error)}`)
   }
-  const alive = board.supervisor_pid !== undefined && board.supervisor_pid !== process.pid && isPidAlive(board.supervisor_pid)
+  const alive = board.supervisor_pid !== undefined && board.supervisor_pid !== process.pid && isSupervisorAlive(board)
   if (ARCHIVABLE_BOARD_STATUSES.includes(board.status)) return
   if (alive) {
     throw new CswarmError('ALREADY_RUNNING', `mission ${board.mission.mission_id} is ${board.status} under supervisor pid ${board.supervisor_pid ?? '?'}`)
@@ -240,7 +240,7 @@ export function modStatus(repo: string): ModStatus {
     return { hasBoard: true, isOrphaned: false, supervisorAlive: false, error: { code, message: messageOf(error) } }
   }
   const pid = board.supervisor_pid
-  const supervisorAlive = pid !== undefined && pid !== process.pid && isPidAlive(pid)
+  const supervisorAlive = pid !== undefined && pid !== process.pid && isSupervisorAlive(board)
   const ui = {
     ...initialUiState(false),
     missionId: board.mission.mission_id,
