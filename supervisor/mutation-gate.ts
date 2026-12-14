@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 import { normalizeRepoPath } from '../shared/canonical'
 import type { AddedLine } from './anti-slack'
 import { isTestFilePath } from './anti-slack'
-import { runDeterministicCommand, toolchainBinDirs } from './deterministic-runner'
+import { runDeterministicCommand, toolchainEnv } from './deterministic-runner'
 import type { DeterministicRunResult } from './deterministic-runner'
 import { CswarmError, git, sha256Hex } from './support'
 import { parsePropertyReceipts } from './property-checker'
@@ -179,7 +179,7 @@ export async function runRedOnBaseCheck(input: {
         timeoutMs: Math.min(input.verifyTimeoutMs ?? REDCHECK_TIMEOUT_MS, input.timeoutMs ?? REDCHECK_TIMEOUT_MS),
         env: GATE_ENV(),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
-        prependPath: toolchainBinDirs(path, input.repoRoot),
+        ...toolchainEnv(path, input.repoRoot),
         ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
       })
     }
@@ -196,7 +196,7 @@ export async function runRedOnBaseCheck(input: {
       timeoutMs: Math.min(input.verifyTimeoutMs ?? REDCHECK_TIMEOUT_MS, input.timeoutMs ?? REDCHECK_TIMEOUT_MS),
       env: GATE_ENV(),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
-      prependPath: toolchainBinDirs(path, input.repoRoot),
+      ...toolchainEnv(path, input.repoRoot),
       ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
     })
   } finally {
@@ -609,7 +609,7 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
         timeoutMs: Math.min(perMutant, remaining),
         env: GATE_ENV(),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
-        prependPath: toolchainBinDirs(input.worktree, input.repoRoot),
+        ...toolchainEnv(input.worktree, input.repoRoot),
         ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
       }),
     )

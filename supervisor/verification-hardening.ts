@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path'
 
 import type { AddedLine } from './anti-slack'
 import { isTestFilePath } from './anti-slack'
-import { runDeterministicCommand, toolchainBinDirs } from './deterministic-runner'
+import { runDeterministicCommand, toolchainEnv } from './deterministic-runner'
 import type { DeterministicRunResult } from './deterministic-runner'
 import { MUTABLE_CODE_EXTS, maskCode, opaqueLines, redCheckVerdict } from './mutation-gate'
 import { git } from './support'
@@ -258,7 +258,7 @@ export async function runBaseRegressionReplay(input: {
       timeoutMs: input.timeoutMs,
       ...(input.env === undefined ? {} : { env: input.env }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
-      prependPath: toolchainBinDirs(path, input.repoRoot),
+      ...toolchainEnv(path, input.repoRoot),
       ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
     })
   } finally {

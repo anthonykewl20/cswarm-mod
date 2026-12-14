@@ -99,7 +99,7 @@ import {
 import type { AddedLine } from './anti-slack'
 import { blockerReceipt, capResultPacket, truncateDeterministic } from './circuit-breaker'
 import type { CappedResult } from './circuit-breaker'
-import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainBinDirs } from './deterministic-runner'
+import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainEnv } from './deterministic-runner'
 import { writeRunReport } from './html-report'
 import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, repoLessonsBlock, specReviewLesson, standardsReviewLesson, workerBlockerLesson } from './lessons-store'
 import type { LessonInput } from './lessons-store'
@@ -1662,7 +1662,7 @@ export class SwarmEngine {
 
   private verifyProbeOptions(): VerifyProbeOptions {
     const cwd = stagingWorktreePath(this.repoRoot)
-    return { cwd, cache: this.verifyProbeCache, logDir: join(this.repoRoot, '.swarm', 'logs'), prependPath: toolchainBinDirs(cwd, this.repoRoot), signal: this.controller.signal, afterRun: () => void restoreCleanWorktree(cwd) }
+    return { cwd, cache: this.verifyProbeCache, logDir: join(this.repoRoot, '.swarm', 'logs'), ...toolchainEnv(cwd, this.repoRoot), signal: this.controller.signal, afterRun: () => void restoreCleanWorktree(cwd) }
   }
 
   private async planInitial(runId: string, tasks: Record<string, unknown>[]): Promise<unknown> {
@@ -2316,7 +2316,7 @@ export class SwarmEngine {
       cwd: worktree,
       logPath,
       signal: this.controller.signal,
-      prependPath: toolchainBinDirs(worktree, this.repoRoot),
+      ...toolchainEnv(worktree, this.repoRoot),
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
     })
     if (run.aborted || this.controller.signal.aborted || run.exitCode === 0) return undefined
@@ -2334,7 +2334,7 @@ export class SwarmEngine {
       cwd: worktree,
       logPath,
       signal: this.controller.signal,
-      prependPath: toolchainBinDirs(worktree, this.repoRoot),
+      ...toolchainEnv(worktree, this.repoRoot),
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
     })
     if (run.aborted || this.controller.signal.aborted || run.exitCode !== 0) return undefined
@@ -2355,7 +2355,7 @@ export class SwarmEngine {
       cwd: worktree,
       logPath,
       signal: this.controller.signal,
-      prependPath: toolchainBinDirs(worktree, this.repoRoot),
+      ...toolchainEnv(worktree, this.repoRoot),
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
     })
     if (run.aborted || this.controller.signal.aborted) return undefined
@@ -2760,7 +2760,7 @@ export class SwarmEngine {
         cwd: worktree,
         logPath,
         signal: this.controller.signal,
-        prependPath: toolchainBinDirs(worktree, this.repoRoot),
+        ...toolchainEnv(worktree, this.repoRoot),
         onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
       })
       probe.verifyDurationMs = Math.max(0, Date.now() - verifyStarted)
@@ -3065,7 +3065,7 @@ export class SwarmEngine {
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
       logPath: join(this.repoRoot, '.swarm', 'logs', `${log}.log`),
       signal: this.controller.signal,
-      prependPath: toolchainBinDirs(worktree, this.repoRoot),
+      ...toolchainEnv(worktree, this.repoRoot),
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
     })
     this.throwIfAborted()
@@ -4010,7 +4010,7 @@ export class SwarmEngine {
       cwd: stagingWorktreePath(this.repoRoot),
       logPath,
       signal: this.controller.signal,
-      prependPath: toolchainBinDirs(stagingWorktreePath(this.repoRoot), this.repoRoot),
+      ...toolchainEnv(stagingWorktreePath(this.repoRoot), this.repoRoot),
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
     })
     this.throwIfAborted()

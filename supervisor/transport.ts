@@ -37,7 +37,7 @@ import {
   truncateDeterministic,
 } from './circuit-breaker'
 import type { BreakerSnapshot, StepUsage, ToolKind } from './circuit-breaker'
-import { compactVerifyOutput, runDeterministicCommand, swarmRelativeLogPath, toolchainBinDirs } from './deterministic-runner'
+import { compactVerifyOutput, runDeterministicCommand, swarmRelativeLogPath, toolchainEnv } from './deterministic-runner'
 import { decodeText, sliceLines } from './measure-task'
 import { MONOLITH_SLICE_TOKENS, READ_SLICE_MAX_LINES, estimateTokensOfBytes, formatSliceRanges } from '../shared/edit-slices'
 import type { EditSlice } from '../shared/edit-slices'
@@ -994,7 +994,7 @@ async function runVerify(session: Session): Promise<string> {
     cwd: session.request.cwd,
     logPath,
     signal: session.abortController.signal,
-    prependPath: toolchainBinDirs(session.request.cwd, session.request.repoRoot),
+    ...toolchainEnv(session.request.cwd, session.request.repoRoot),
   })
   // The raw log holds every byte (0600). The anti-slack check reads it, never the compacted answer.
   const raw = readLogForScan(logPath)
