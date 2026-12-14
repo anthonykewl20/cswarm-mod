@@ -7,12 +7,12 @@
 // and its pre-injected slices, the board checkpoint, the wave diff).
 import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS } from '../shared/task-audit'
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
-import { SPEC_CARD_PROMPT_FIELDS, SPEC_CARD_SEAM_SHAPE, briefSaysNoVerification, compareCodeUnits, extractBudgetManifestPayload, stripLineRange, taskModeOf } from '../shared/schemas'
+import { SPEC_CARD_PROMPT_FIELDS, SPEC_CARD_SEAM_SHAPE, briefSaysNoVerification, compareCodeUnits, extractBudgetManifestPayload, taskModeOf } from '../shared/schemas'
 import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPacket, VerificationMode, WorkerTier } from '../shared/schemas'
 import { truncateDeterministic } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
 import { decodeText, sliceLines } from './measure-task'
-import { EDIT_SLICE_PAD_LINES, calledSignatureWindows, injectedSliceWindows, isTestFile, renderEditSlicesBlock, slicedReadRanges } from '../shared/edit-slices'
+import { calledSignatureWindows, injectedSliceWindows, isTestFile, renderEditSlicesBlock, slicedReadRanges } from '../shared/edit-slices'
 import { GitObjectReader } from './repo-reader'
 import { PINNED_TIERS } from './spawn-gate'
 import type { Effort } from './spawn-gate'
@@ -795,16 +795,14 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
   }
 }
 
-/** Repo paths (no ranges) of a task's pre-injected content, for the free-read check. */
-export function preInjectedSpecs(task: Pick<TaskPacket, 'edit_targets' | 'read_only_refs' | 'edit_slices'>, totalLinesOf?: (path: string) => number | undefined): string[] {
-  const edits = task.edit_targets.flatMap(path => {
-    const slices = task.edit_slices?.[path]
-    if (slices === undefined) return [path]
-    // v0.1.17: only the injected windows are free to re-read; the rest of a monolith is metered.
-    const total = totalLinesOf?.(path) ?? Math.max(...slices.map(slice => slice.end_line)) + EDIT_SLICE_PAD_LINES
-    return injectedSliceWindows(slices, total).map(window => `${path}:${window.start}-${window.end}`)
-  })
-  return [...edits, ...task.read_only_refs.filter(spec => !task.edit_targets.includes(stripLineRange(spec)))]
+/**
+ * The free-read list: exactly what turn 1 injected (loadInjectedFiles), `path:start-end` for a
+ * window or slice, the bare path for a whole file. v0.1.18: it used to be rebuilt from the packet,
+ * which left out the ranged read-only refs and signature windows on a sliced target (metered twice)
+ * and listed every unsliced edit target whole, injected or not (an inherited repair scope read free).
+ */
+export function preInjectedOf(files: readonly InjectedFile[]): string[] {
+  return files.map(file => (file.lines === undefined ? file.path : `${file.path}:${file.lines.start}-${file.lines.end}`))
 }
 
 // ---------------------------------------------------------------------------------------------

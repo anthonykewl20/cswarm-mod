@@ -65,7 +65,7 @@ import type { HarvestReport } from './harvest-telemetry'
 import { boardPath, readBoard } from './board-store'
 import { loadVerifiedPackets, taskPacketsPath } from './packet-store'
 import { measureTask } from './measure-task'
-import { buildHaikuGruntPrompt, loadInjectedFiles, preInjectedSpecs } from './prompts'
+import { buildHaikuGruntPrompt, loadInjectedFiles, preInjectedOf } from './prompts'
 import type { MissionContext } from './prompts'
 import { runScout } from './scout-runner'
 import { SpawnGate } from './spawn-gate'
@@ -1657,7 +1657,8 @@ export async function liveSmoke(root: string): Promise<void> {
     const packet: TaskPacket = { ...cand, worker_id: 'live-T-03', worktree: '.swarm/wt/live-T-03', receipt_hash: receipt.receipt_hash }
     const head = git(root, 'rev-parse', 'HEAD')
     const context: MissionContext = { mission_id: mission.mission_id, goal: mission.goal, scope: mission.scope, non_goals: mission.non_goals, constraints: mission.constraints, acceptance: mission.acceptance }
-    const built = buildHaikuGruntPrompt({ mission: context, task: packet, files: loadInjectedFiles(root, head, packet) })
+    const injected = loadInjectedFiles(root, head, packet)
+    const built = buildHaikuGruntPrompt({ mission: context, task: packet, files: injected })
     // Proves a live in-process SDK MCP tool call end to end (schema, handler, MCP text result).
     const prompt = {
       ...built,
@@ -1676,7 +1677,7 @@ export async function liveSmoke(root: string): Promise<void> {
       repoRoot: root,
       cwd: root,
       task: packet,
-      preInjected: preInjectedSpecs(packet),
+      preInjected: preInjectedOf(injected),
       maxTurns: 2,
       onProgress: patch => {
         if (patch.current_action?.startsWith('reading ') === true) reads.push(patch.current_action)

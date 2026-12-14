@@ -26,7 +26,7 @@ import type { PlanCheckTask } from '../supervisor/plan-check'
 import { planWaves } from '../supervisor/plan-waves'
 import type { PlanIssue, PlanOptions } from '../supervisor/plan-waves'
 import { buildFileIndex, preflightMission } from '../supervisor/preflight'
-import { buildSonnetCoderPrompt, loadInjectedFiles, preInjectedSpecs } from '../supervisor/prompts'
+import { buildSonnetCoderPrompt, loadInjectedFiles, preInjectedOf } from '../supervisor/prompts'
 import { reanchorEditSlices } from '../supervisor/seam-check'
 import { parseHunks } from '../supervisor/slice-drift'
 import { SpawnGate } from '../supervisor/spawn-gate'
@@ -203,7 +203,7 @@ describe('1. edit_slices admission: an 80k-token PHP class is admitted by its sl
     const block = text.slice(text.indexOf('<EDIT_SLICES>'), text.indexOf('</EDIT_SLICES>') + '</EDIT_SLICES>\n'.length)
     expect(charged).toBe(injected + Buffer.byteLength(block))
     // Only the injected windows are free re-reads.
-    expect(preInjectedSpecs(task, path => (path === SERVICE ? lines(service) : lines(serviceTest))).every(spec => /:\d+-\d+$/.test(spec))).toBe(true)
+    expect(preInjectedOf(files).every(spec => /:\d+-\d+$/.test(spec))).toBe(true)
   })
 })
 
@@ -289,7 +289,7 @@ describe('2. the worker never sees a monolith whole: MONOLITH_SLICE_GUARD, MONOL
       out.push(await call('write_target', { path: SERVICE, content: '<?php\n' }))
       out.push(await call('read_slice', { path: SERVICE, start_line: 1, end_line: 300 }))
     })
-    const request: AgentTransportRequest = { role: 'sonnet_coder', agentRunId: 'w1-T4150', ledgerRole: 'worker', missionId: MISSION_ID, wave: 1, taskId: 'T4150', taskTitle: task.title, prompt, repoRoot: repo.root, cwd: repo.root, task, preInjected: preInjectedSpecs(task), maxTurns: 8 }
+    const request: AgentTransportRequest = { role: 'sonnet_coder', agentRunId: 'w1-T4150', ledgerRole: 'worker', missionId: MISSION_ID, wave: 1, taskId: 'T4150', taskTitle: task.title, prompt, repoRoot: repo.root, cwd: repo.root, task, preInjected: preInjectedOf(files), maxTurns: 8 }
     await new SdkAgentTransport({ sdkQueryFn: fake.query, mcpServerFactory: fake.factory }).runAgent(request)
     expect(out[0]).toMatch(new RegExp(`^MONOLITH_SLICE_GUARD: ${SERVICE} is ${lines(service)} lines \\(~\\d+ tokens\\)\\. Pass start_line & end_line \\(<= 300 lines\\)`))
     expect(out[0]).toContain('(computeApplicationHealth)')

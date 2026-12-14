@@ -163,7 +163,7 @@ import {
   buildReviewRepairPrompt,
   buildSonnetCoderPrompt,
   loadInjectedFiles,
-  preInjectedSpecs,
+  preInjectedOf,
   reviewRepairCause,
   scopeFilesText,
 } from './prompts'
@@ -2211,7 +2211,7 @@ export class SwarmEngine {
         repoRoot: this.repoRoot,
         cwd: worktree.worktreePath,
         task: packet,
-        preInjected: preInjectedSpecs(packet, path => files.find(file => file.path === path)?.totalLines),
+        preInjected: preInjectedOf(files),
         maxTurns: lease.maxTurns,
         signal,
         onUsage: event => {
@@ -2511,6 +2511,19 @@ export class SwarmEngine {
     const code = failureCodeOf(first.reason)
     // FIX-LIVE-4b: a repair of an inherited seam check may also edit that check's model and upstream files.
     const scope = this.inheritedRepairScope(taskId, lease.packet)
+    if (scope !== undefined) {
+      // v0.1.18: the scoped files join this pass's edit targets, so the pass is measured with them at
+      // GATE_REPAIR_MAX_TURNS and held to the continuation's start cap. The prompt keeps the first
+      // pass's files (8bb769a); a read of a scoped file it did not inject is metered (preInjectedOf).
+      const refusal = await this.scopedRepairRefusal(taskId, scope.packet, lease.stagingHead, scope.files)
+      if (refusal !== undefined) {
+        await this.transact(draft => {
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`GATE_REPAIR ${runId}: refused: the repair scope (${scope.files.join(', ')}, inherited ${scope.failure.check} from ${scope.failure.from}) ${refusal}; no repair pass`, 600) })
+        })
+        await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${code} (repair scope too large)`)
+        return { kind: 'STOP', stop: new Stop('FAILED', `${first.reason} (no gate repair: the repair scope ${refusal})`, taskId, first.logPath) }
+      }
+    }
     const packet = scope?.packet ?? lease.packet
     const repairLease: SpawnLease = scope === undefined ? lease : (Object.create(lease, { packet: { value: packet }, editTargets: { value: packet.edit_targets } }) as SpawnLease)
     const watched = [...packet.edit_targets, ...(scope?.outputs ?? [])]
@@ -2551,7 +2564,7 @@ export class SwarmEngine {
         repoRoot: this.repoRoot,
         cwd: worktree,
         task: packet,
-        preInjected: preInjectedSpecs(packet, path => promptInput.files.find(file => file.path === path)?.totalLines),
+        preInjected: preInjectedOf(promptInput.files),
         maxTurns: Math.min(GATE_REPAIR_MAX_TURNS, lease.maxTurns),
         signal: input.signal,
         onUsage: event => this.emit(event),
@@ -2649,6 +2662,21 @@ export class SwarmEngine {
     const outputs = files.filter(file => isVerifyOutputPath(file))
     const extra = files.filter(file => !isVerifyOutputPath(file))
     return { packet: { ...packet, edit_targets: [...packet.edit_targets, ...extra] }, files, outputs, failure }
+  }
+
+  /** Why a scoped repair pass does not fit one worker's context window, or undefined when it does. */
+  private async scopedRepairRefusal(taskId: string, packet: TaskPacket, commit: string, files: readonly string[]): Promise<string | undefined> {
+    let result: BudgetMeasurement
+    try {
+      result = await this.measure({ ...manifestOf(packet), ...(packet.edit_slices === undefined ? {} : { edit_slices: packet.edit_slices }) }, commit, GATE_REPAIR_MAX_TURNS, this.isFixTask(taskId))
+    } catch (error) {
+      if (error instanceof CswarmError) return `cannot be measured (${error.code}: ${oneLine(error.message, 240)})`
+      throw error
+    }
+    await recordZeroTokenStep(this.repoRoot, { now: this.now() })
+    if (result.verdict !== 'ADMIT') return `does not fit one worker (MUST_SPLIT: measures ${result.measured_initial} of ${result.max_initial_allowed} tokens with ${files.join(', ')})`
+    if (result.measured_initial > CONTINUATION_MAX_START_TOKENS) return `measures ${result.measured_initial.toLocaleString('en-US')} tokens of starting context; a repair pass starts with at most ${CONTINUATION_MAX_START_TOKENS.toLocaleString('en-US')} so its context window keeps room`
+    return undefined
   }
 
   private liveProgress(live: TaskProgressRecord, patch: ProgressPatch): void {

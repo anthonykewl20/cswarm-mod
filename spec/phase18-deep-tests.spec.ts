@@ -8,7 +8,11 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
-import type { TaskPacket } from '../shared/schemas'
+import { isPreInjected } from '../supervisor/transport'
+import { LIVE, applyT1, decisionsOf, repairGood, replay } from './seam-live-replay'
+import type { BudgetReceipt, TaskPacket } from '../shared/schemas'
+import { measureTask } from '../supervisor/measure-task'
+import { loadInjectedFiles, preInjectedOf } from '../supervisor/prompts'
 import { calledSignatureWindows } from '../shared/edit-slices'
 import { buildSymbolMap } from '../shared/symbol-index'
 import { reanchorEditSlices } from '../supervisor/seam-check'
@@ -508,5 +512,70 @@ describe('13. a turn-limit continuation never starts above 65,000 tokens of cont
     const decisions = run.board.decisions.map(item => item.decision).join('\n')
     expect(inner.calls.some(call => call.agentRunId.endsWith('-gatefix')), `measured ${run.board.tasks.T1?.measured_initial_tokens}\n${decisions}`).toBe(false)
     expect(decisions).toMatch(/TURN_LIMIT_CONTINUATION w1-T1: .*do not fit one worker \(.*65,000/)
+  })
+})
+
+describe('14. an inherited seam-scope repair is measured, and its scoped files are not free reads', () => {
+  // runGateRepair's inheritedRepairScope added the seam check's upstream file (src/quota.ts) to the
+  // repair's edit_targets with no measure call, and preInjectedSpecs listed it as a bare path, so every
+  // read of it was free (isPreInjected). Here T2 does not list src/quota.ts as a read-only ref, so the
+  // first pass never injected it: the repair must meter its reads and count it against the 65,000 cap.
+  const t2NoQuotaRef = () => LIVE.packets.map(packet => (packet.task_id === 'T2' ? { ...packet, read_only_refs: (packet.read_only_refs as string[]).filter(ref => ref !== 'src/quota.ts') } : packet))
+
+  it('a scope that fits: the repair runs, and src/quota.ts (never injected) is a metered read', { timeout: SLOW * 6 }, async () => {
+    const { run, transport } = await replay({ packets: t2NoQuotaRef(), repair: repairGood })
+    const fix = transport.calls.find(call => call.agentRunId.endsWith('T2-gatefix'))
+    expect(fix, `${transport.ids().join(' ')}\n${decisionsOf(run).join('\n')}`).toBeDefined()
+    expect((fix?.task as TaskPacket).edit_targets).toContain('src/quota.ts')
+    expect(fix?.prompt.userMessage).not.toContain('<file path="src/quota.ts"')
+    expect(isPreInjected(fix?.preInjected ?? [], 'src/quota.ts', 1, 3)).toBe(false)
+    expect(run.result.status, run.result.reason).toBe('DONE')
+  })
+
+  it('a scope whose files push the repair past 65,000 tokens is refused with a reason, and no repair pass runs', { timeout: SLOW * 6 }, async () => {
+    // T1 leaves src/quota.ts at ~70,000 pessimistic tokens (a long header comment): T2 never reads it,
+    // so T2 fits; the scoped repair would start above the cap.
+    const pad = `// ${'quota policy notes, kept for the auditors who read this file line by line. '.repeat(25)}\n`.repeat(70)
+    const t1 = (req: AgentTransportRequest) => {
+      const done = applyT1(req)
+      const path = join(req.cwd, 'src/quota.ts')
+      writeText(path, `${pad}${readFileSync(path, 'utf8')}`)
+      return done
+    }
+    const { run, transport } = await replay({ packets: t2NoQuotaRef(), t1, repair: repairGood })
+    const decisions = decisionsOf(run)
+    expect(transport.ids().some(id => id.endsWith('T2-gatefix')), decisions.join('\n')).toBe(false)
+    expect(decisions.join('\n')).toMatch(/GATE_REPAIR w2-T2-gatefix: refused: the repair scope .*src\/quota\.ts.* (65,000|MUST_SPLIT)/)
+    expect(run.result.status).toBe('FAILED')
+  })
+})
+
+describe('15. the free-read list is exactly what turn 1 injected, as measure-task charged it', () => {
+  // preInjectedSpecs (prompts.ts) rebuilt the list from the packet: it dropped a ranged read-only ref on
+  // a sliced edit target (slicedReadRanges) and the called-signature windows (calledSignatureWindows),
+  // both injected and charged by measure-task, so a read_slice of them was metered again as unplanned.
+  const BIG = 'src/big.js'
+  const TESTS = 'test/big.test.js'
+  const fn = (index: number) => `/** Signal ${index}: a scaled reading. */\nexport function f${index}(x) {\n  return x + ${index}\n}\n`
+  const big = Array.from({ length: 900 }, (_, index) => fn(index + 1)).join('\n')
+  const lineOfFn = (name: string) => big.split('\n').findIndex(line => line.startsWith(`export function ${name}(`)) + 1
+  const tests = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport * as m from '../src/big.js'\n\ntest('f450', () => assert.equal(m.f450(1), 451))\ntest('f700', () => assert.equal(m.f700(1), 701))\n"
+
+  it('read ranges and signature windows on a sliced target are free reads; nothing else is', async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "big", "private": true, "type": "module" }\n', [BIG]: big, [TESTS]: tests })
+    const at = lineOfFn('f450')
+    const manifest = { ...cand('T1', { edit_targets: [BIG, TESTS], read_only_refs: [`${BIG}:100-110`], verify_cmd: 'node --test test/*.test.js' }), edit_slices: { [BIG]: [{ start_line: at - 1, end_line: at + 2, label: 'f450' }] } }
+    const receipt = (await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as BudgetReceipt
+    expect(receipt.verdict).toBe('ADMIT')
+    const charged = receipt.largest_first_breakdown.filter(piece => ['edit_target', 'edit_slice', 'read_only_ref'].includes(piece.kind) && !piece.spec.startsWith('(') && !piece.spec.startsWith('<')).map(piece => piece.spec).sort()
+    const files = loadInjectedFiles(repo.root, repo.git('rev-parse', 'HEAD'), manifest as never)
+    const free = preInjectedOf(files)
+    expect([...free].sort()).toEqual(charged)
+    // The signature window of f700 (called by the test, far from the slice) and the 100-110 read range.
+    const f700 = lineOfFn('f700')
+    expect(free.some(spec => spec.startsWith(`${BIG}:`) && Number(spec.split(':')[1]?.split('-')[0]) <= f700 && f700 <= Number(spec.split('-')[1]))).toBe(true)
+    expect(isPreInjected(free, BIG, 100, 110)).toBe(true)
+    expect(isPreInjected(free, BIG, f700, f700)).toBe(true)
+    expect(isPreInjected(free, BIG, 2_000, 2_010)).toBe(false)
   })
 })
