@@ -341,13 +341,41 @@ export function slicedReadRanges(path: string, refs: readonly string[], windows:
 /** v0.1.17 live run 25: at most this many signature windows per sliced source edit target. */
 export const SIGNATURE_WINDOWS_MAX = 12
 /** A declaration whose parameters run on: at most this many lines, up to its closing parenthesis. */
-const SIGNATURE_MAX_LINES = 6
+const SIGNATURE_MAX_LINES = 12
+
+/**
+ * v0.1.18: the callable declarations a test can reach: PHP public methods with their modifiers in any
+ * order (`final public static`, `static public`, `abstract public`), JS/TS `export [default] [async]
+ * function` and `export const f = (` / `= async (`, Python `def` / `async def` at any indent (methods).
+ */
+const SIGNATURE_DECLARATIONS: readonly RegExp[] = [
+  /^\s*(?:(?:final|abstract|static|readonly)\s+)*public\s+(?:(?:static|final)\s+)*function\s+&?([A-Za-z_]\w*)\s*\(/,
+  /^\s*export\s+(?:default\s+)?(?:async\s+)?function\*?\s*([A-Za-z_$][\w$]*)\s*[(<]/,
+  /^\s*export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\(|function\b)/,
+  /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/,
+]
+
+/** v0.1.18: the 0-based line where the parentheses opened on `from` close (a default `new Site()` no longer ends it). */
+function signatureEnd(lines: readonly string[], from: number): number {
+  let depth = 0
+  let opened = false
+  for (let end = from; end < lines.length && end - from < SIGNATURE_MAX_LINES; end++) {
+    for (const char of lines[end] as string) {
+      if (char === '(') {
+        depth++
+        opened = true
+      } else if (char === ')') depth--
+      if (opened && depth <= 0) return end
+    }
+  }
+  return Math.min(lines.length - 1, from + SIGNATURE_MAX_LINES - 1)
+}
 
 /**
  * v0.1.17 live run 25 (#4150 T1a: its tests called computeHealth($site, ['application_health']); the
  * second parameter is $disabledSignals, declared outside every slice, so every new test disabled the
  * signal it checked): the declarations of a sliced SOURCE edit target's public methods (PHP `public
- * function`, JS/TS `export function`, Python top-level `def`) that the task's test files call, outside
+ * function` in any modifier order, JS/TS exported functions and arrow constants, Python `def` / `async def`) that the task's test files call, outside
  * the injected windows. Read-only, charged by measure-task and injected by the prompt the same way.
  */
 export function calledSignatureWindows(path: string, text: string, windows: ReadonlyArray<{ start: number; end: number }>, callerTexts: readonly string[]): Array<{ start: number; end: number }> {
@@ -358,12 +386,10 @@ export function calledSignatureWindows(path: string, text: string, windows: Read
   const out: Array<{ start: number; end: number }> = []
   for (let index = 0; index < lines.length && out.length < SIGNATURE_WINDOWS_MAX; index++) {
     const line = lines[index] as string
-    const name = /^\s*public\s+(?:static\s+)?function\s+&?([A-Za-z_]\w*)\s*\(/.exec(line)?.[1] ?? /^\s*export\s+(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)\s*[(<]/.exec(line)?.[1] ?? /^def\s+([A-Za-z]\w*)\s*\(/.exec(line)?.[1]
+    const name = SIGNATURE_DECLARATIONS.map(pattern => pattern.exec(line)?.[1]).find(found => found !== undefined)
     if (name === undefined || inside(index + 1)) continue
     if (!new RegExp(`(?:->|::|\\.|\\b)${name.replace(/\$/g, '\\$')}\\s*\\(`).test(callers)) continue
-    let end = index
-    while (end < lines.length - 1 && end - index < SIGNATURE_MAX_LINES - 1 && !/\)/.test(lines[end] as string)) end++
-    out.push({ start: index + 1, end: end + 1 })
+    out.push({ start: index + 1, end: signatureEnd(lines, index) + 1 })
   }
   return out
 }
