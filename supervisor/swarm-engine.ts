@@ -2508,7 +2508,11 @@ export class SwarmEngine {
       if (scope !== undefined) draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(scopeExtendedDecision({ task_id: taskId, files: scope.files, check: scope.failure.check, from: scope.failure.from }), 600) })
     })
     const extended = scope === undefined ? {} : { scope: { files: scope.files, check: scope.failure.check, from: scope.failure.from } }
-    const prompt = buildGateRepairPrompt(buildSonnetCoderPrompt(input.input), { task_id: taskId, code, failure: first.reason, verify_cmd: packet.verify_cmd, checks, ...extended })
+    // v0.1.18: a turn-limit / slice continuation widened lease.packet's edit_slices and re-measured it
+    // at GATE_REPAIR_MAX_TURNS; the prompt injects and lists those windows (it reused the first pass's).
+    // An inherited seam scope keeps the first pass's files: its extra targets were never measured.
+    const promptInput = lease.packet === input.input.task ? input.input : { ...input.input, task: lease.packet, files: loadInjectedFiles(this.repoRoot, lease.stagingHead, lease.packet) }
+    const prompt = buildGateRepairPrompt(buildSonnetCoderPrompt(promptInput), { task_id: taskId, code, failure: first.reason, verify_cmd: packet.verify_cmd, checks, ...extended })
     const live = { ...input.live, status: 'FIXING' as const }
     let result: AgentTransportResult
     try {
@@ -2524,7 +2528,7 @@ export class SwarmEngine {
         repoRoot: this.repoRoot,
         cwd: worktree,
         task: packet,
-        preInjected: preInjectedSpecs(packet, path => input.input.files.find(file => file.path === path)?.totalLines),
+        preInjected: preInjectedSpecs(packet, path => promptInput.files.find(file => file.path === path)?.totalLines),
         maxTurns: Math.min(GATE_REPAIR_MAX_TURNS, lease.maxTurns),
         signal: input.signal,
         onUsage: event => this.emit(event),
