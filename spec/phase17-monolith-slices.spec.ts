@@ -246,12 +246,25 @@ describe('1b. $0 preflight and the Symbol & Slice Map', () => {
     const want = buildSymbolMap(SERVICE, service).symbols.find(symbol => symbol.name === 'consecutiveProbeRounds')
     expect(index.text).toContain(`L${want?.start}-${want?.end}: consecutiveProbeRounds (~${want?.tokens} tok) [MATCH]`)
     expect(index.text).toMatch(/header: L1-\d+ · eof_append: L\d+-\d+/)
-    // 200 methods: still well under 40 ms for the scan.
+    // 200+ methods: the scan is linear. v0.1.18: was `< 40 ms` wall time, which a loaded machine broke
+    // (49 ms). Measured solo: ~9 ms at 400 kB, ~16 ms at 800 kB (ratio 1.7-2.0); a quadratic scan is ~4x.
+    // The fastest of 7 interleaved runs per size, a generous absolute bound, and 2x the input < 2.5x the time.
     const big = phpServiceMonolith(400_000)
-    const started = performance.now()
+    const double = phpServiceMonolith(800_000)
     const map = buildSymbolMap(SERVICE, big)
-    expect(performance.now() - started).toBeLessThan(40)
     expect(map.symbols.length).toBeGreaterThan(200)
+    expect(buildSymbolMap(SERVICE, double).symbols.length).toBeGreaterThan(1.9 * map.symbols.length)
+    const fastest = { one: Infinity, two: Infinity }
+    for (let round = 0; round < 7; round++) {
+      let started = performance.now()
+      buildSymbolMap(SERVICE, big)
+      fastest.one = Math.min(fastest.one, performance.now() - started)
+      started = performance.now()
+      buildSymbolMap(SERVICE, double)
+      fastest.two = Math.min(fastest.two, performance.now() - started)
+    }
+    expect(fastest.one).toBeLessThan(1_000)
+    expect(fastest.two, `${fastest.one.toFixed(1)} ms -> ${fastest.two.toFixed(1)} ms`).toBeLessThan(2.5 * fastest.one)
     expect(Buffer.byteLength(formatSymbolMap(map, goal, 2_000))).toBeLessThanOrEqual(2_000)
     const scaffold = formatPlanScaffoldDigest(preparePlanScaffold(repo.root, { mission_id: 'health-flap', goal, files: [SERVICE] }))
     expect(scaffold).toContain('[MONOLITH_SLICE_REQUIRED]')

@@ -931,7 +931,15 @@ function lowerTier(a: VerifyTier, b: VerifyTier): VerifyTier {
  */
 type VerifyRunReport = { ok: boolean; lines: RunLine[]; errors: string[]; unsettled?: RowStatus[]; restored?: string[]; warnings?: string[] }
 /** lockWaitMs (W1-B r5): how long to wait for another run's lock before VERIFY_LOCKED (default VERIFY_LOCK_WAIT_MS). */
-export async function verifyRun(root: string, ids: readonly string[] = [], options: { write?: boolean; modelTimeoutMs?: number; lockWaitMs?: number } = {}): Promise<VerifyRunReport> {
+export type VerifyRunOptions = {
+  write?: boolean
+  modelTimeoutMs?: number
+  lockWaitMs?: number
+  /** Fixed micro-mutation cap in place of the adaptive one (a spec's seam: the measured baseline varies with machine load). */
+  mutantCap?: number
+}
+
+export async function verifyRun(root: string, ids: readonly string[] = [], options: VerifyRunOptions = {}): Promise<VerifyRunReport> {
   const held = await withVerifyLock(root, options.lockWaitMs, async warnings => {
     const report = await verifyRunLocked(root, ids, options)
     return warnings.length === 0 ? report : { ...report, warnings: [...warnings, ...(report.warnings ?? [])] }
@@ -939,7 +947,7 @@ export async function verifyRun(root: string, ids: readonly string[] = [], optio
   return held.locked === undefined ? held.value : { ok: false, lines: [], errors: [held.locked] }
 }
 
-async function verifyRunLocked(root: string, ids: readonly string[], options: { write?: boolean; modelTimeoutMs?: number }): Promise<VerifyRunReport> {
+async function verifyRunLocked(root: string, ids: readonly string[], options: VerifyRunOptions): Promise<VerifyRunReport> {
   const backup = restoreMutantBackup(root)
   const restored = { restored: backup.restored, warnings: backup.warnings }
   if (backup.error !== undefined) return { ok: false, lines: [], errors: [backup.error], ...restored }
@@ -988,7 +996,7 @@ async function verifyRunLocked(root: string, ids: readonly string[], options: { 
       out.push({ id: row.property_id, ok: false, line: `FAIL ${row.property_id}. ${result.code}: ${cx.replace(/^FAIL /, '')}`, counterexample: cx, code: result.code ?? 'MODEL_FAILED' })
       continue
     }
-    const tally = await plantMutants(root, row, result, elapsed)
+    const tally = await plantMutants(root, row, result, elapsed, options.mutantCap)
     const verdict = mutantVerdict(row, result, tally)
     Object.assign(row, {
       status: verdict.status,
@@ -1025,15 +1033,15 @@ async function verifyRunLocked(root: string, ids: readonly string[], options: { 
  * written: tier lowered, red_proven true -> false, status pass -> fail.
  */
 type VerifyMutateReport = { ok: boolean; lines: string[]; errors: string[]; restored?: string[]; warnings?: string[] }
-export async function verifyMutate(root: string, ids: readonly string[] = [], options: { lockWaitMs?: number } = {}): Promise<VerifyMutateReport> {
+export async function verifyMutate(root: string, ids: readonly string[] = [], options: { lockWaitMs?: number; mutantCap?: number } = {}): Promise<VerifyMutateReport> {
   const held = await withVerifyLock(root, options.lockWaitMs, async warnings => {
-    const report = await verifyMutateLocked(root, ids)
+    const report = await verifyMutateLocked(root, ids, options.mutantCap)
     return warnings.length === 0 ? report : { ...report, warnings: [...warnings, ...(report.warnings ?? [])] }
   })
   return held.locked === undefined ? held.value : { ok: false, lines: [], errors: [held.locked] }
 }
 
-async function verifyMutateLocked(root: string, ids: readonly string[]): Promise<VerifyMutateReport> {
+async function verifyMutateLocked(root: string, ids: readonly string[], mutantCap?: number): Promise<VerifyMutateReport> {
   const backup = restoreMutantBackup(root)
   const restored = { restored: backup.restored, warnings: backup.warnings }
   if (backup.error !== undefined) return { ok: false, lines: [], errors: [backup.error], ...restored }
@@ -1072,7 +1080,7 @@ async function verifyMutateLocked(root: string, ids: readonly string[]): Promise
       lines.push(`FAIL ${row.property_id}. the model fails unmutated${thrown}; run \`verify run\` first`)
       continue
     }
-    const tally = await plantMutants(root, row, baseline, Math.round(performance.now() - started))
+    const tally = await plantMutants(root, row, baseline, Math.round(performance.now() - started), mutantCap)
     if (tally.skipped !== undefined) {
       row.tier = lowerTier(row.tier, 'bounded')
       lines.push(`skip ${row.property_id}. ${tally.skipped} (baseline ${tally.baseline_ms}ms > 5000ms)`)

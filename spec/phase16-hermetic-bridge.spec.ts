@@ -38,7 +38,7 @@ import { SdkAgentTransport } from '../supervisor/transport'
 import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
 import { CLI, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, ofType, repoWith, runMission } from './engine-fixtures'
 import type { Cand, Handler, Partial_ } from './engine-fixtures'
-import { tempRepo } from './helpers'
+import { fastestOf, tempRepo } from './helpers'
 import { readBoard } from '../supervisor/board-store'
 
 // ---------------------------------------------------------------------------------------------
@@ -80,9 +80,9 @@ describe('1. $0 repo operational profile', () => {
     const repo = repoWith({ 'CLAUDE.md': CLAUDE_MD, 'package.json': JSON.stringify({ scripts: { test: 'vitest run', lint: 'eslint .' } }), 'composer.json': JSON.stringify({ scripts: { analyse: 'phpstan' } }), 'scripts/safe-merge': '#!/bin/sh\n', 'phpunit.xml': '<phpunit/>', '.gitignore': '.env\n' })
     repo.git('branch', 'development')
     writeFileSync(join(repo.root, '.env'), 'APP_KEY=secret\n')
-    const started = performance.now()
-    const profile = discoverRepoProfile(repo.root)
-    expect(performance.now() - started).toBeLessThan(50)
+    // v0.1.18: the fastest of 3 calls: the budget is the scan's own cost, not a loaded machine's noise.
+    const { value: profile, ms } = fastestOf(() => discoverRepoProfile(repo.root))
+    expect(ms).toBeLessThan(50)
     expect(profile.defaultGhUser).toBe('TonyGarces')
     expect(profile.integrationBranch).toBe('development')
     expect(profile.untrackedEnvFiles).toEqual({ rootEnvUntracked: true, testEnvFiles: ['phpunit.xml'] })

@@ -26,7 +26,7 @@ import { renderSpecCardBlock } from '../supervisor/spec-card'
 import { CswarmError, errorJson, formatErrorDetail, formatErrorDetails, messageOf } from '../supervisor/support'
 import { buildSessionTools } from '../supervisor/transport'
 import { anchorOf, missionOf, trimTortureLiterals } from './engine-fixtures'
-import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
+import { cleanupTemp, fastestOf, forbidNetwork, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -1166,11 +1166,8 @@ describe('W1-A r2 · plants P21 / P38', () => {
 // W1-A judge findings (round 3): F23..F30 and the five plant survivors.
 
 const READ = (path: string): string => readFileSync(join(import.meta.dirname, '..', path), 'utf8')
-const timed = <T>(run: () => T): { value: T; ms: number } => {
-  const started = performance.now()
-  const value = run()
-  return { value, ms: performance.now() - started }
-}
+// v0.1.18: the fastest of 3 calls: a budget is the scan's own cost, not a loaded machine's scheduling noise.
+const timed = <T>(run: () => T): { value: T; ms: number } => fastestOf(run)
 
 describe('F23 · SpawnGate refuses a two_way task that edits a money file', () => {
   it('F23: a task relabelled two_way over a.balanceCents -= fee is refused with DOWNGRADED_ONE_WAY_DOOR', { timeout: 60_000 }, async () => {

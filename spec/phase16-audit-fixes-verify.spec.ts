@@ -498,7 +498,8 @@ describe('W1-B r2 F1: every covered file is mutated on a fresh module graph and 
     expect(cover.out).not.toContain('COVERED')
   })
 
-  it('F1b/F2: a capped many-file row samples every covered file, so uncalled files h11..h13 fail the row', async () => {
+  // v0.1.18: 1317 ms solo, it hit or neared the 5 s default under the parallel suite; 30 s explicit.
+  it('F1b/F2: a capped many-file row samples every covered file, so uncalled files h11..h13 fail the row', { timeout: 30_000 }, async () => {
     const files: Record<string, string> = { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA }
     const names: string[] = []
     for (let i = 0; i < 14; i++) {
@@ -613,7 +614,8 @@ describe('W1-B r2 F6: spec gaps P1, P10, P11, P18', () => {
     expect((await cli(repo, 'cover', 'src/link/gate.mjs')).code).toBe(1)
   })
 
-  it('P10: verify mutate lowers a sampled full kill claimed exhaustive to bounded', async () => {
+  // v0.1.18: 779 ms solo, it hit or neared the 5 s default under the parallel suite; 30 s explicit.
+  it('P10: verify mutate lowers a sampled full kill claimed exhaustive to bounded', { timeout: 30_000 }, async () => {
     const many = Array.from({ length: 13 }, (_, i) => `export function f${i}(x) {\n  return x < ${i + 1}\n}\n`).join('')
     const step = 'for (let i = 0; i < 13; i++) { if (all[\'src/many.mjs\'][\'f\' + i](i + 1) !== false || all[\'src/many.mjs\'][\'f\' + i](i) !== true) return { used: 99 } }'
     const targets = `${T_DISP}, { modulePath: 'src/many.mjs', symbols: [${Array.from({ length: 13 }, (_, i) => `'f${i}'`).join(', ')}] }`
@@ -621,9 +623,13 @@ describe('W1-B r2 F6: spec gaps P1, P10, P11, P18', () => {
     const draft = gateRow({ covered_files: ['src/dispatcher.mjs', 'src/many.mjs', 'src/quota.mjs'], status: 'pass', tier: 'exhaustive', red_proven: true, mutants: '3/3/3' })
     repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...draft, files_sha256: filesSha256(repo.root, pinnedFiles(draft)) }]))
     const mutate = await cli(repo, 'mutate')
-    expect(mutate.out).toMatch(/^pass gate\. mutants 12\/12 killed \(12\/16 sites, cap 12\)/)
+    // v0.1.18: the CLI's cap is adaptive (12 under 500 ms of baseline, 6 under load): any full kill
+    // of fewer mutants than the 16 sites is sampled, so it is lowered to bounded.
+    const sampled = /^pass gate\. mutants (\d+)\/\1 killed \(\1\/16 sites, cap \1\)/.exec(mutate.out)
+    expect(sampled, mutate.out).not.toBeNull()
+    expect(Number(sampled?.[1])).toBeLessThan(16)
     expect(mutate.code).toBe(0)
-    expect(ledgerRow(repo)).toMatchObject({ status: 'pass', tier: 'bounded', mutants: '12/12/16' })
+    expect(ledgerRow(repo)).toMatchObject({ status: 'pass', tier: 'bounded', mutants: `${sampled?.[1]}/${sampled?.[1]}/16` })
   })
 
   it('P11/P18: cover on an unparsable ledger, with or without a file, is BROKEN (verdicts[].verdict), exit 1', async () => {

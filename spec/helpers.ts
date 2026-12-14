@@ -106,3 +106,20 @@ export function textOfBytes(bytes: number): string {
 export function stripClock(text: string): string {
   return text.replace(/\n\[clock: \d+s\/\d+s \| turn \d+\/(?:\d+|-)\]$/, '')
 }
+
+/**
+ * v0.1.18: a CPU budget measured as the fastest of `runs` calls, so it times the code's own cost and
+ * not the scheduling noise of a loaded machine (the full suite in parallel, review:check beside it).
+ * Returns the first call's value.
+ */
+export function fastestOf<T>(run: () => T, runs = 3): { value: T; ms: number } {
+  let value: T | undefined
+  let ms = Infinity
+  for (let round = 0; round < runs; round++) {
+    const started = performance.now()
+    const out = run()
+    ms = Math.min(ms, performance.now() - started)
+    if (round === 0) value = out
+  }
+  return { value: value as T, ms }
+}
