@@ -427,7 +427,8 @@ describe('FIX-LIVE-3e: no tab draws Approve without every warning visible', () =
   // showsPlanButtons(state) holds (hooks/pane-view.tsx, the `buttons` row).
   const drawsApprove = (frame: PaneLine[], state: Parameters<typeof showsPlanButtons>[0]) => showsPlanButtons(state) && frame.some(line => line.key === 'buttons')
 
-  it('every tab x plan state x flags x rows 0..30 x widths 24..64: Approve only with every warning in full', () => {
+  // v0.1.18: 1875 ms solo, it hit or neared the 5 s default under the parallel suite; 30 s explicit.
+  it('every tab x plan state x flags x rows 0..30 x widths 24..64: Approve only with every warning in full', { timeout: 30_000 }, () => {
     const counts: Record<string, { drawn: number; withheld: number }> = {}
     const failures: string[] = []
     let frames = 0

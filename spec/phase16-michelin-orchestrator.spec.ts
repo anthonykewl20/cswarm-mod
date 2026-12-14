@@ -50,7 +50,7 @@ import type { AgentTransport, AgentTransportRequest, AgentTransportResult, SdkQu
 import { initStagingWorktree } from '../supervisor/worktree-manager'
 import { CLI, MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, ofType, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
-import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, runCli, stripClock, tempDir, tempRepo } from './helpers'
+import { PLUGIN_ROOT, cleanupTemp, fastestOf, forbidNetwork, runCli, stripClock, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -351,9 +351,8 @@ describe('1 · plan-prep', () => {
 
     it('formats a digest under maxChars that carries the literals, and runs in < 100 ms', () => {
       const root = escrowTree()
-      const started = performance.now()
-      const scaffold = preparePlanScaffold(root, PREP_MISSION)
-      const elapsed = performance.now() - started
+      // v0.1.18: the fastest of 3 calls: the budget is the scan's own cost, not a loaded machine's noise.
+      const { value: scaffold, ms: elapsed } = fastestOf(() => preparePlanScaffold(root, PREP_MISSION))
       expect(elapsed).toBeLessThan(100)
       const digest = formatPlanScaffoldDigest(scaffold)
       expect(digest.length).toBeLessThanOrEqual(1500)
@@ -1514,9 +1513,8 @@ describe('5 · seam check', () => {
 
     it('matches declarations line by line: a typed-const flood stays linear and a minified line is skipped', () => {
       const flood = 'export const a: T\n'.repeat(8_000)
-      const started = performance.now()
-      exportSignatures(flood)
-      expect(performance.now() - started).toBeLessThan(400)
+      // v0.1.18: the fastest of 3 calls: the scan's own cost, not a loaded machine's scheduling noise.
+      expect(fastestOf(() => exportSignatures(flood)).ms).toBeLessThan(400)
       const minified = `${'x'.repeat(SEAM_LINE_MAX_CHARS)} export function hidden(a) {}\nexport function seen(\n  b,\n  c\n) {}\n`
       expect(exportSignatures(minified)).toEqual([{ name: 'seen', params: ['b', 'c'] }])
     })

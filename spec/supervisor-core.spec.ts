@@ -663,7 +663,8 @@ describe('deterministic-runner', () => {
     expect(result.exitCode).toBe(0)
   })
 
-  it('kills a TERM-ignoring shell and its grandchild sleep loop on timeout within the grace budget', async () => {
+  // v0.1.18: 1939 ms solo, it neared the 5 s default under the parallel suite; 30 s explicit.
+  it('kills a TERM-ignoring shell and its grandchild sleep loop on timeout within the grace budget', { timeout: 30_000 }, async () => {
     const repo = srcRepo()
     const cmd = `trap '' TERM; (trap '' TERM; while true; do sleep 1; done) & echo "GRANDCHILD $!"; while true; do sleep 1; done`
     const started = Date.now()
@@ -1127,7 +1128,8 @@ describe('scout-runner and supervisor-cli', () => {
     expect(checkScoutToolUse(repo.root, 'Read', { file_path: '.gitignore' })).toMatchObject({ allow: true })
   })
 
-  it('supervisor-cli validate-mission passes a valid mission and fails closed with exact errors', () => {
+  // v0.1.18: 680 ms solo, it neared the 5 s default under the parallel suite; 30 s explicit.
+  it('supervisor-cli validate-mission passes a valid mission and fails closed with exact errors', { timeout: 30_000 }, () => {
     const repo = srcRepo()
     const run = (args: string[], input?: string) => {
       const out = spawnSync(process.execPath, [CLI, ...args], { cwd: repo.root, env: offlineEnv(), encoding: 'utf8', input })

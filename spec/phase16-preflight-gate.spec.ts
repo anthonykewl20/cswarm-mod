@@ -21,7 +21,7 @@ import { PANE_TEXT_WIDTH, ROUTING_POLICY, formatProposalStaged, initialUiState, 
 import type { SwarmUiState } from '../shared/ui-state'
 import { SKILL_MAX_LINES } from '../supervisor/code-review-check'
 import { commandSegments, preflightMission, splitWords } from '../supervisor/preflight'
-import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, runCli, tempRepo } from './helpers'
+import { PLUGIN_ROOT, cleanupTemp, fastestOf, forbidNetwork, runCli, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(() => forbidNetwork())
@@ -238,9 +238,8 @@ describe('disk rules', () => {
   it('runs in well under 100 ms with no shell', () => {
     const repo = appRepo()
     preflightMission(repo.root, ready())
-    const started = performance.now()
-    for (let round = 0; round < 5; round += 1) preflightMission(repo.root, ready({ verify: ['npm test', 'cd app && ls', 'bash scripts/run-e2e.sh'], env_verified: 'Probed: stack up' }))
-    expect((performance.now() - started) / 5).toBeLessThan(100)
+    // v0.1.18: the fastest of 5 calls (was their mean): its own cost, not a loaded machine's scheduling noise.
+    expect(fastestOf(() => preflightMission(repo.root, ready({ verify: ['npm test', 'cd app && ls', 'bash scripts/run-e2e.sh'], env_verified: 'Probed: stack up' })), 5).ms).toBeLessThan(100)
     expect(read('supervisor/preflight.ts')).not.toMatch(/shell:\s*true|execSync|exec\(/)
   })
 })

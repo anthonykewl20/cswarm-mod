@@ -169,7 +169,8 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     expect(existsSync(join(repo.root, 'backend', 'vendor', 'acme', 'runner', 'bin', 'runner'))).toBe(true)
   })
 
-  it.skipIf(!HAS_COMPOSER)('real PHP: worktree vendor/autoload.php and a vendor/bin runner both load the worker-edited class from the worktree', () => {
+  // v0.1.18: 528 ms solo, it neared the 5 s default under the parallel suite; 30 s explicit.
+  it.skipIf(!HAS_COMPOSER)('real PHP: worktree vendor/autoload.php and a vendor/bin runner both load the worker-edited class from the worktree', { timeout: 30_000 }, () => {
     const repo = tempRepo()
     repo.write('backend/composer.json', JSON.stringify({ name: 'probe/backend', autoload: { 'psr-4': { 'App\\': 'app/' } } }, null, 2))
     repo.write('backend/.gitignore', '/vendor\n')

@@ -153,7 +153,8 @@ describe('scout_repo: 8 turns, a soft tool freeze, a partial report, and git_inf
     expect(validateScoutReport({ answer: 'm'.repeat(3_601), relevant_files: [], existing_patterns: [], unknowns: [] }).ok).toBe(false)
   })
 
-  it('git_info answers status, branch, recent_log (<= 40, optional grep) and diff_stat with execFile, read-only', async () => {
+  // v0.1.18: 609 ms solo, it neared the 5 s default under the parallel suite; 30 s explicit.
+  it('git_info answers status, branch, recent_log (<= 40, optional grep) and diff_stat with execFile, read-only', { timeout: 30_000 }, async () => {
     const repo = polyglotRepo()
     for (let index = 0; index < 45; index++) {
       repo.write(`notes/n${index}.md`, `${index}\n`)

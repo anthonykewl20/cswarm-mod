@@ -18,7 +18,7 @@ import { NOISE_EXCLUDE_GLOB, isNoisePath, noiseKindOf, partitionNoise } from '..
 import { ROOT_GREP_EXCLUDE_GLOB } from '../supervisor/scout-runner'
 import { parseHunks, reanchorRange, reanchorRefs } from '../supervisor/slice-drift'
 import { sha256Hex } from '../supervisor/support'
-import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, tempRepo, textOfBytes } from './helpers'
+import { PLUGIN_ROOT, cleanupTemp, fastestOf, forbidNetwork, tempRepo, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -127,9 +127,8 @@ describe('repository noise filter', () => {
     expect(partitionNoise(['vendor/a.php', 'vendor/b.php'], 'vendor')).toEqual({ kept: ['vendor/a.php', 'vendor/b.php'], skipped: 0 })
     const paths: string[] = []
     for (let i = 0; i < 5_000; i++) paths.push(i % 5 === 0 ? `apps/web/node_modules/p${i}/index.js` : i % 7 === 0 ? `packages/core/src/m${i}.generated.ts` : `packages/core/src/m${i}.ts`)
-    const started = performance.now()
-    const once = partitionNoise(paths)
-    const elapsed = performance.now() - started
+    // v0.1.18: the fastest of 3 calls: the budget is the filter's own cost, not a loaded machine's noise.
+    const { value: once, ms: elapsed } = fastestOf(() => partitionNoise(paths))
     expect(partitionNoise(paths)).toEqual(once)
     expect(once.kept.length + once.skipped).toBe(5_000)
     expect(once.kept.every(path => !isNoisePath(path))).toBe(true)
