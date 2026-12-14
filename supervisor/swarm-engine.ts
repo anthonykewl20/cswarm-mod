@@ -343,6 +343,8 @@ export type SwarmEngineOptions = {
   mutationBudgetMs?: number
   /** A one-way revert mutant's per-check timeout (tests shrink it); defaults to the runner's. */
   revertTimeoutMs?: number
+  /** v0.1.18: a fixed micro-mutation cap in place of the adaptive one (a spec seam: the measured baseline varies with load). */
+  mutantCap?: number
 }
 
 export type EngineResult = { status: BoardStatus; reason?: string; board: BoardState }
@@ -567,6 +569,7 @@ export class SwarmEngine {
   private readonly now: () => Date
   private readonly mutationBudgetMs: number
   private readonly revertTimeoutMs: number | undefined
+  private readonly fixedMutantCap: number | undefined
   private readonly controller = new AbortController()
   private readonly gate: SpawnGate
   private missionId = ''
@@ -628,6 +631,7 @@ export class SwarmEngine {
     this.now = options.now ?? (() => new Date())
     this.mutationBudgetMs = options.mutationBudgetMs ?? STRATIFIED_BUDGET_MS
     this.revertTimeoutMs = options.revertTimeoutMs
+    this.fixedMutantCap = options.mutantCap
     this.gate = new SpawnGate({ repoRoot: this.repoRoot, ...(options.policyPath === undefined ? {} : { policyPath: options.policyPath }) })
     if (options.signal?.aborted === true) this.controller.abort('ABORTED')
     else options.signal?.addEventListener('abort', () => this.abort(), { once: true })
@@ -3628,7 +3632,7 @@ export class SwarmEngine {
           ? 'non_test_verify_cmd'
           : input.baselineMs === undefined
             ? 'no_baseline_duration'
-            : mutantCapFor(packet, input.baselineMs, fixed !== undefined) === 0
+            : (this.fixedMutantCap ?? mutantCapFor(packet, input.baselineMs, fixed !== undefined)) === 0
               ? 'slow_verify_suite'
               : undefined
       if (waiver !== undefined) {
@@ -3642,7 +3646,7 @@ export class SwarmEngine {
         const candidates = findMutationSites(added, opaqueLinesOf(worktree, sources), { extended: true })
         // v0.1.16 (100x): the cap adapts to the baseline verify time (12 / 6 / 3 mutants);
         // a one-way door gets ONE_WAY_DOOR_MUTANT_FLOOR, inside the same time budget.
-        const cap = mutantCapFor(packet, input.baselineMs ?? 0, fixed !== undefined)
+        const cap = this.fixedMutantCap ?? mutantCapFor(packet, input.baselineMs ?? 0, fixed !== undefined)
         const sites = selectStratifiedMutants(candidates, added, cap)
         if (sites.length < 2) this.waive(taskId, 'micro_mutation', 'insufficient_mutable_operators')
         if (sites.length > 0) {

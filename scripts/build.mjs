@@ -1,5 +1,28 @@
 // Bundles the supervisor CLIs for Node 24. The Agent SDK stays external (resolved from node_modules).
-import { build } from 'esbuild'
+import { build as esbuild } from 'esbuild'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+
+// v0.1.18: every bundle is written atomically (a temp file renamed over it) and only when its bytes
+// change. esbuild wrote in place, so a spec or a second suite spawning dist/*.mjs while another
+// build ran (review:check beside `vitest run`) could execute a half-written bundle.
+async function build(options) {
+  const result = await esbuild({ ...options, write: false })
+  for (const file of result.outputFiles) {
+    let same = false
+    try {
+      same = Buffer.compare(readFileSync(file.path), Buffer.from(file.contents)) === 0
+    } catch {
+      // Not built yet.
+    }
+    if (same) continue
+    mkdirSync(dirname(file.path), { recursive: true })
+    const temp = `${file.path}.tmp-${process.pid}`
+    writeFileSync(temp, file.contents)
+    renameSync(temp, file.path)
+  }
+  return result
+}
 
 const entries = {
   'supervisor-cli': 'supervisor/cli.ts',
