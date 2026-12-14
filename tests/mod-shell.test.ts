@@ -556,7 +556,7 @@ describe('event pump and wake-ups', () => {
     const checks = { total: 5, passed: 5, exhaustive: 3, seam_exhaustive: 1, bounded: 0, sampled: 0, static_audit: 1, waived: 0, unverified: 0 }
     await h.feed({ ...doneEvent, proof_summary: { verified: 1, total: 1, red: 0, killed: 0, waivers: 0, tags: [], checks } } as SwarmEvent, { exit: { code: 0, signal: null } })
     const wake = h.prompts[1]?.text ?? ''
-    expect(wake.split('\n').join(' ')).toContain('Swarm finished csv-export: 5/5 checks verified (3 exhaustive, 1 seam exhaustive, 1 static_audit). Run: 1 wave, 1 commit.')
+    expect(wake.split('\n').join(' ')).toContain('Swarm finished csv-export: 5/5 gate checks verified (3 exhaustive, 1 seam exhaustive, 1 static_audit). Run: 1 wave, 1 commit.')
     expect(wake).not.toContain('outcomes proven')
     for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(98)
   })
@@ -567,8 +567,8 @@ describe('event pump and wake-ups', () => {
     const proof_summary = { verified: 1, total: 1, red: 0, killed: 14, mutants_tested: 14, mutant_sites: 18, self_healed: 2, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 }, checks }
     await h.feed({ ...doneEvent, proof_summary } as SwarmEvent, { exit: { code: 0, signal: null } })
     const wake = h.prompts[1]?.text ?? ''
-    expect(wake.split('\n').join(' ')).toContain('Swarm finished csv-export: 5/5 checks passed (2 exhaustive, 1 sampled, 1 static_audit, 1 waived · 0 waivers). Run: 1 wave, 1 commit.')
-    expect(wake).toContain('\nProof gates: mutants 14/14 killed (14/18 sites · 2 self-healed)\nWaivers 0\n')
+    expect(wake.split('\n').join(' ')).toContain('Swarm finished csv-export: 5/5 gate checks passed (2 exhaustive, 1 sampled, 1 static_audit, 1 waived · 0 waivers). Run: 1 wave, 1 commit.')
+    expect(wake).toContain('\nProof gates: mutants 14/14 killed (14/18 sites) · 2 gate repairs passed\nWaivers 0\n')
     expect(wake).not.toMatch(/outcomes proven|checks verified/)
     for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(98)
   })

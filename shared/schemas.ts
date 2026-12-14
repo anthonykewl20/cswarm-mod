@@ -2991,6 +2991,12 @@ export type ProofSummaryFacts = {
   mutant_sites?: number
   /** v0.1.16: tasks whose bounded gate repair (gatefix) succeeded. */
   self_healed?: number
+  /** v0.1.18 (run 27): tasks the proof gates checked; `red` of them have a red-on-base proof. */
+  gated_tasks?: number
+  /** v0.1.18 (run 27): gated tasks with no red-on-base proof (feature, or a waived red check). */
+  no_red_tasks?: string[]
+  /** v0.1.18 (run 27): integration gates the run SKIPPED, one phrase per gate and reason. */
+  skipped_gates?: string[]
 }
 
 export type ProofCheckTally = {
@@ -3011,7 +3017,7 @@ export type AssuranceLevel = 'exhaustive' | 'bounded' | 'sampled' | 'waived' | '
 export const ASSURANCE_LEVELS: readonly AssuranceLevel[] = ['exhaustive', 'bounded', 'sampled', 'waived', 'unverified']
 
 function checkProofSummary(value: unknown, path: string, errors: Errors): void {
-  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'], ['tiers', 'verification_disabled', 'mutants_tested', 'checks', 'mutant_sites', 'self_healed'])
+  const summary = readObject(value, path, errors, ['verified', 'total', 'red', 'killed', 'waivers', 'tags'], ['tiers', 'verification_disabled', 'mutants_tested', 'checks', 'mutant_sites', 'self_healed', 'gated_tasks', 'no_red_tasks', 'skipped_gates'])
   if (summary === undefined) return
   if (summary.checks !== undefined) {
     const checks = readObject(summary.checks, `${path}.checks`, errors, [...PROOF_CHECK_TALLY_KEYS])
@@ -3020,7 +3026,11 @@ function checkProofSummary(value: unknown, path: string, errors: Errors): void {
       if (n.passed !== undefined && n.total !== undefined && n.passed > n.total) errors.push(`${path}.checks.passed: ${n.passed} exceeds total ${n.total}`)
     }
   }
-  for (const key of ['mutant_sites', 'self_healed'] as const) if (summary[key] !== undefined) readInt(summary[key], `${path}.${key}`, errors, { min: 0 })
+  for (const key of ['mutant_sites', 'self_healed', 'gated_tasks'] as const) if (summary[key] !== undefined) readInt(summary[key], `${path}.${key}`, errors, { min: 0 })
+  for (const key of ['no_red_tasks', 'skipped_gates'] as const) {
+    const list = summary[key] === undefined ? undefined : readStringArray(summary[key], `${path}.${key}`, errors, { item: { maxLength: 300 } })
+    if (list !== undefined && list.length > 12) errors.push(`${path}.${key}: at most 12 items`)
+  }
   if (summary.tiers !== undefined) {
     const tiers = readObject(summary.tiers, `${path}.tiers`, errors, ['exhaustive', 'bounded', 'sampled'])
     if (tiers !== undefined) for (const key of ['exhaustive', 'bounded', 'sampled'] as const) readInt(tiers[key], `${path}.tiers.${key}`, errors, { min: 0 })

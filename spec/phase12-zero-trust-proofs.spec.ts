@@ -357,7 +357,7 @@ describe('red-on-base bugfix gate', () => {
     expect(ledger.entries[0]?.covered_tree_or_files_hash).toMatch(/^files:[0-9a-f]{64}$/)
     const done = ofType(run.events, 'DONE')[0]
     expect(done?.proof_summary).toMatchObject({ verified: 1, total: 1, red: 1, killed: 3, mutants_tested: 3, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 }, mutant_sites: 3, self_healed: 0 })
-    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 verified (1 sampled) · red-on-base 1 · mutants 3/3 killed (3/3 sites) · waivers 0')
+    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 verified (1 sampled) · red-on-base 1/1 task\nProof gates: mutants 3/3 killed (3/3 sites) · waivers 0')
     const html = readFileSync(reportPath(repo.root), 'utf8')
     expect(statSync(reportPath(repo.root)).mode & 0o777).toBe(0o600)
     expect(bytes(html)).toBeLessThan(REPORT_MAX_BYTES)
@@ -486,6 +486,9 @@ describe('proof ledger', () => {
       verified: 1, total: 2, red: 0, killed: 0, mutants_tested: 0, waivers: 1, tags: ['slow'], tiers: { exhaustive: 0, bounded: 0, sampled: 1 },
       checks: { total: 0, passed: 0, exhaustive: 0, seam_exhaustive: 0, bounded: 0, sampled: 0, static_audit: 0, waived: 0, unverified: 0 },
       mutant_sites: 0,
+      gated_tasks: 0,
+      no_red_tasks: [],
+      skipped_gates: [],
       self_healed: 0,
     })
   })
