@@ -2484,7 +2484,9 @@ export class SwarmEngine {
     const { wave, lease, role, first } = input
     const taskId = lease.taskId
     const pass = input.pass ?? 'gatefix'
-    const runId = `${lease.workerId}-${pass}`
+    // v0.1.18: named after the pass it repairs (`w1-T1-rerun1-gatefix`), so a re-run's or retry's
+    // repair never replaces the failed attempt's ledger entry, logs or results of the same name.
+    const runId = `${input.firstRunId}-${pass}`
     const code = failureCodeOf(first.reason)
     // FIX-LIVE-4b: a repair of an inherited seam check may also edit that check's model and upstream files.
     const scope = this.inheritedRepairScope(taskId, lease.packet)
