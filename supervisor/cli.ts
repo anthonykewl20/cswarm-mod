@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url'
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { validateBudgetPolicy } from '../shared/schemas'
 import { CSWARM_MOD_NAME, CSWARM_MOD_VERSION } from '../shared/version'
-import { archiveIfTerminal, archiveTerminalBoard } from './board-store'
+import { archiveIfTerminal, archiveTerminalBoard, saveTerminalEvent } from './board-store'
 import { formatDoctorLine, formatDoctorText, runDoctor } from './doctor'
 import { writeRunReport } from './html-report'
 import { normalizeMissionInput, validateMission } from './mission-validate'
@@ -361,7 +361,11 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
         ...(deps.cacheStaggerMs === undefined ? {} : { cacheStaggerMs: deps.cacheStaggerMs }),
         handleSignals: deps.handleSignals ?? true,
         measure: { offlineFallback: on.has('--offline-fallback'), ...(apiKey === undefined || apiKey === '' ? {} : { apiKey }) },
-        onEvent: event => write(event),
+        onEvent: event => {
+          write(event)
+          // v0.1.18: a session that restarted while this run went on reads its end from disk.
+          saveTerminalEvent(resolveRepoRoot(flags['--repo'] as string), event)
+        },
       })
       const result = rerun ? await engine.rerunFailed() : fromBoard ? await engine.runFromBoard() : await engine.runMission(unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
       write({ result: { status: result.status, ...(result.reason === undefined ? {} : { reason: result.reason }) } })

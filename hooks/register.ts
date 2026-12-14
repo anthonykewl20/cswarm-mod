@@ -202,6 +202,18 @@ type LiveRun = {
   stderrTail: string
 }
 let live: LiveRun | null = null
+
+/**
+ * v0.1.18: a run whose supervisor outlived the session that started it (a restart; the supervisor
+ * survives EPIPE). It is not our child: board.json is polled until the supervisor is gone, then the
+ * event it saved (.swarm/terminal-event.json) wakes Main Chat as a watched run would.
+ */
+type AttachedRun = { missionId: string; runId: string | null; cancel: () => void }
+let attached: AttachedRun | null = null
+/** How often a reattached session reads the board (`status --json`, 0 model tokens). */
+const REATTACH_POLL_MS = 5_000
+/** Board statuses a supervisor leaves when its run has ended. */
+const ENDED_BOARD: ReadonlySet<string> = new Set(['DONE', 'FAILED', 'BLOCKED', 'ABORTED', 'NEEDS_USER'])
 /** gh_read's account for this session: the last gh_user given, reused when a call omits it. */
 let stickyGhUser: string | undefined
 
@@ -557,13 +569,86 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
   } catch (error) {
     summary = `abort CLI failed: ${messageOf(error)}`
   }
-  // With a live child, ABORTED follows its exit; with none, nothing else will finish it.
-  if (run === null)
+  // With a live child, ABORTED follows its exit; a reattached run's poll sees it end; with neither, nothing else will finish it.
+  if (run === null && attached === null)
     await dispatch($, {
       type: 'ABORT_COMPLETED',
       at: new Date(await $.clock.now()).toISOString(),
     })
   return `Swarm aborted (${summary}). /swarm-tokens shows the final usage`
+}
+
+/** The UI phase of a board whose supervisor is still running it. */
+function runningPhaseOf(status: BoardState['status']): SwarmPhase {
+  return status === 'ABORTING' ? 'ABORTING' : phaseOfBoard(status)
+}
+
+/** v0.1.18: shows a live supervisor's run as running (the tool hold follows) and polls it to its end. */
+async function reattach($: Dollar, board: BoardState): Promise<SwarmUiState> {
+  attached?.cancel()
+  const run: AttachedRun = { missionId: board.mission.mission_id, runId: board.run_id ?? null, cancel: () => undefined }
+  attached = run
+  const timer = $.clock.every(REATTACH_POLL_MS, () => void pollAttached($, run).catch(() => undefined))
+  run.cancel = () => timer.cancel()
+  await update($, control, current => ({ ...current, terminalSeen: false, runningMissionId: run.missionId }))
+  return dispatch($, { type: 'RUN_REATTACHED', board, phase: runningPhaseOf(board.status) })
+}
+
+/** The terminal event the supervisor of `runId` saved, if it saved one. */
+async function savedTerminalEvent($: Dollar, cwd: string, runId: string | null): Promise<Extract<SwarmEvent, { type: 'DONE' | 'BLOCKED' | 'NEEDS_USER' }> | null> {
+  try {
+    const saved = JSON.parse(await $.fs.read(`${cwd}/.swarm/terminal-event.json`)) as { run_id?: unknown; event?: unknown }
+    if ((saved.run_id ?? null) !== runId) return null
+    const checked = validateSwarmEvent(saved.event)
+    if (!checked.ok) return null
+    const event = checked.value
+    return event.type === 'DONE' || event.type === 'BLOCKED' || event.type === 'NEEDS_USER' ? event : null
+  } catch {
+    return null
+  }
+}
+
+/** One poll of a reattached run: refresh the view while its supervisor lives; once it is gone, end it as a watched run ends. */
+async function pollAttached($: Dollar, run: AttachedRun): Promise<void> {
+  if (attached !== run) return
+  const cwd = await cwdOf($)
+  const out = await cli($, cwd, ['status', '--repo', cwd, '--json']).catch(() => null)
+  const json = out?.json ?? null
+  if (json === null || attached !== run) return
+  const checked = json.hasBoard === true ? validateBoardState(json.board) : null
+  const board = checked !== null && checked.ok ? checked.value : null
+  if (json.supervisorAlive === true) {
+    // Still running (or writing its report after a terminal status): refresh the view, wait for its exit.
+    if (board !== null && !ENDED_BOARD.has(board.status)) await dispatch($, { type: 'RUN_REATTACHED', board, phase: runningPhaseOf(board.status) })
+    return
+  }
+  run.cancel()
+  attached = null
+  await update($, control, current => ({ ...current, runningMissionId: null }))
+  const before = await read($, ui)
+  if (board === null || !ENDED_BOARD.has(board.status)) {
+    // It died mid-run: the orphan path (/swarm-abort cleans up), as a fresh session would see it.
+    if (board !== null) await dispatch($, { type: 'ORPHAN_DETECTED', missionId: board.mission.mission_id, board, detail: 'the supervisor of this run is gone: /swarm-abort cleans up' })
+    else await dispatch($, { type: 'RESET' })
+    return
+  }
+  // An abort the person asked for is reported by the abort itself, not by a wake-up.
+  if (before.phase === 'ABORTING' || board.status === 'ABORTED') {
+    await dispatch($, { type: 'ABORT_COMPLETED', at: new Date(await $.clock.now()).toISOString() })
+    await update($, control, current => ({ ...current, terminalSeen: true }))
+    return
+  }
+  const event = await savedTerminalEvent($, cwd, run.runId)
+  if (event !== null) {
+    const state = await dispatch($, { type: 'SWARM_EVENT', event })
+    await wakeMainChat($, event, state)
+    return
+  }
+  // No saved event (an older supervisor, or the write failed): the board's own stop, as a fresh session reads it.
+  const disk = await diskRun($, initialUiState(before.isInteractive))
+  const reset = await dispatch($, { type: 'RESET' })
+  const state = disk === null ? reset : await dispatch($, { type: 'DISK_RUN_LOADED', state: disk.state })
+  await wakeMainChat($, { type: 'SUPERVISOR_UNEXPECTED_EXIT', reason: `the run ended ${board.status} while this session restarted, and its final event was not saved: ${board.escalation?.reason ?? '/swarm-status shows the board'}` }, state)
 }
 
 /** The UI phase a board on disk reads as, for a zero-token snapshot of a run this session did not watch. */
@@ -926,9 +1011,13 @@ export const register: Register = on => {
       type: 'SESSION_STARTED',
       isInteractive: e.isInteractive,
     })
-    if (live === null && !isRunActive(state)) {
-      const out = await cli($, e.cwd, ['status', '--repo', e.cwd, '--json']).catch(() => null)
-      const status = out?.json ?? null
+    const out = live === null && attached === null ? await cli($, e.cwd, ['status', '--repo', e.cwd, '--json']).catch(() => null) : null
+    const status = out?.json ?? null
+    const running = status !== null && status.supervisorAlive === true && status.hasBoard === true ? validateBoardState(status.board) : null
+    if (running !== null && running.ok && !ENDED_BOARD.has(running.value.status)) {
+      // v0.1.18: this session restarted while its run went on: show it running and hold the tools.
+      state = await reattach($, running.value)
+    } else if (live === null && attached === null && !isRunActive(state)) {
       const board = status !== null && status.isOrphaned === true ? validateBoardState(status.board) : null
       if (board !== null && board.ok) {
         state = await dispatch($, {

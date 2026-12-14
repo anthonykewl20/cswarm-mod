@@ -39,7 +39,7 @@ import type {
   TaskProgressRecord,
   WaveProofGate,
 } from '../shared/schemas'
-import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, resolveRepoRoot, sha256Hex } from './support'
+import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000
@@ -524,7 +524,24 @@ export function finalizeActiveLedger(ledger: readonly AgentTokenLedgerEntry[], l
 /** Board statuses no supervisor resumes: such a board is archived before the next mission starts. */
 export const ARCHIVABLE_BOARD_STATUSES: readonly BoardStatus[] = ['DONE', 'BLOCKED', 'FAILED', 'ABORTED']
 /** The run files that move into `.swarm/history/<ts>-<mission_id>-<run_id>/` (telemetry, cache, lessons.jsonl and the key stay). */
-export const ARCHIVED_RUN_FILES = ['board.json', 'ledger.jsonl', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html', 'plan-binding.json'] as const
+/**
+ * v0.1.18: the run's terminal event (DONE / BLOCKED / NEEDS_USER) with the board's run_id, so a
+ * session restarted under a live supervisor wakes Main Chat with the real event once it ends.
+ */
+export const TERMINAL_EVENT_FILE = 'terminal-event.json'
+
+/** Saves a terminal event for a reattached session; best effort, never fails the run. */
+export function saveTerminalEvent(repoRoot: string, event: { type: string }): void {
+  if (event.type !== 'DONE' && event.type !== 'BLOCKED' && event.type !== 'NEEDS_USER') return
+  try {
+    const runId = readBoard(repoRoot).run_id ?? null
+    writeFileAtomic(join(ensureSwarmRoot(repoRoot), TERMINAL_EVENT_FILE), `${canonicalJson({ run_id: runId, event })}\n`)
+  } catch {
+    // The wake-up of a session that watched the run comes from the event pipe.
+  }
+}
+
+export const ARCHIVED_RUN_FILES = ['board.json', 'ledger.jsonl', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html', 'plan-binding.json', TERMINAL_EVENT_FILE] as const
 /** v0.1.17 audit: the run's directories that move with it, so the next run never overwrites its logs. */
 export const ARCHIVED_RUN_DIRS = ['logs', 'results'] as const
 

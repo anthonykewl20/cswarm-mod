@@ -1890,3 +1890,60 @@ describe('v0.1.17 monolith slices and partial-merge wake-ups', () => {
     expect(wake).not.toContain('0/1 checks · 0/1 guards · 0/1 verified')
   })
 })
+
+describe('v0.1.18 a session restarted under a live supervisor reattaches to its run', () => {
+  // hooks/register.ts kept the run in module state (`live`) only. After a restart with the supervisor
+  // still alive (it survives EPIPE since 043f924), session.start loaded a board only when its
+  // supervisor was dead: the UI stayed IDLE, Edit/Bash/Agent were not held, /swarm-abort said
+  // "Nothing to abort", and no wake-up ever came.
+  const reached = (on: On) => on('tool.call', () => ({ result: 'reached the engine' }))
+  const RUNNING = 'Swarm is running in the background. Wait for completion or run /swarm-abort first.'
+  const running = { ...ORPHAN_BOARD, run_id: 'run-7' }
+  const done = { ...ORPHAN_BOARD, run_id: 'run-7', status: 'DONE' as const }
+  const alive = { json: { hasBoard: true, isOrphaned: false, supervisorAlive: true, board: running } }
+
+  test('the run shows as running, Main Chat edits wait, and the saved DONE event wakes Main Chat once the board is terminal', async ($, on) => {
+    const answers: Partial<Record<string, CliAnswer>> = { status: alive }
+    const h = harness(on, answers)
+    reached(on)
+    let saved: string | null = null
+    on('fs.read', (_, e) => (e.path === `${CWD}/.swarm/terminal-event.json` && saved !== null ? { value: saved } : { deny: 'ENOENT' }))
+    await start($)
+    expect(h.statuses[h.statuses.length - 1]).toMatch(/^Swarm · /)
+    for (const tool of ['Edit', 'Write', 'Bash', 'Agent']) expect((await $.tool.call({ tool, command: 'ls', file_path: '/repo/a.ts' } as never)).deny, tool).toBe(RUNNING)
+    expect(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never))).not.toBe('')
+    // Still running at the next poll: no wake-up.
+    await h.clock.advance(5_000)
+    await h.clock.settle()
+    expect(h.prompts).toHaveLength(0)
+    answers.status = { json: { hasBoard: true, isOrphaned: false, supervisorAlive: false, board: done } }
+    saved = canonicalJson({ run_id: 'run-7', event: doneEvent })
+    await h.clock.advance(5_000)
+    await h.clock.settle()
+    await h.clock.settle()
+    expect(h.prompts).toHaveLength(1)
+    expect(h.prompts[0]?.text ?? '').toMatch(/^\[cswarm wake-up [a-z0-9]+\]/)
+    expect(h.prompts[0]?.text ?? '').toContain('Swarm finished')
+    expect((await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts' } as never)).result).toBe('reached the engine')
+    // The poll stopped: no second wake-up.
+    await h.clock.advance(20_000)
+    await h.clock.settle()
+    expect(h.prompts).toHaveLength(1)
+  })
+
+  test('/swarm-abort signals the live supervisor through the abort CLI instead of "Nothing to abort"; no wake-up follows', async ($, on) => {
+    const answers: Partial<Record<string, CliAnswer>> = { status: alive, abort: { json: { status: 'ABORTING', signalled: true } } }
+    const h = harness(on, answers)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    const text = (await slash($, 'swarm-abort')).text ?? ''
+    expect(text).not.toContain('Nothing to abort')
+    expect(cliOf(h.runs)).toContain('abort')
+    answers.status = { json: { hasBoard: true, isOrphaned: false, supervisorAlive: false, board: { ...done, status: 'ABORTED' as const } } }
+    await h.clock.advance(5_000)
+    await h.clock.settle()
+    await h.clock.settle()
+    expect(h.prompts).toHaveLength(0)
+    expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+  })
+})
