@@ -151,14 +151,28 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
 const FAILING_TESTS_MAX = 24
 
 /**
- * The failing tests a runner names: PHPUnit/Pest `1) Ns\\ClassTest::method` (the class), pytest
- * `FAILED path::name`, Jest/Vitest ` FAIL  path` (the file). Deduplicated, in output order.
+ * v0.1.18: PHPUnit numbers the entries of every result section ("There was 1 risky test:", warnings,
+ * skipped, incomplete, "1 test triggered 1 deprecation:") the same way as its failures and errors.
+ * Only error and failure entries are failing tests; before any section header every entry counts.
+ */
+const PHPUNIT_SECTION = /^(?:There (?:was|were) \d+ |\d+ tests? triggered \d+ )(.+?):$/
+function phpunitFailingSection(line: string, current: boolean): boolean {
+  const header = PHPUNIT_SECTION.exec(line)?.[1]
+  return header === undefined ? current : /\b(?:errors?|failures?)$/i.test(header) && !/warning|deprecation|notice|risky|skipped|incomplete/i.test(header)
+}
+
+/**
+ * The failing tests a runner names: PHPUnit/Pest `1) Ns\\ClassTest::method` (the class, error and
+ * failure sections only), pytest `FAILED path::name` / `ERROR path[::name]`, Jest/Vitest ` FAIL  path`
+ * (the file). Deduplicated, in output order.
  */
 export function failingTestsOf(output: string): string[] {
   const out = new Set<string>()
+  let failing = true
   for (const line of output.split('\n')) {
-    const php = /^\d+\) (?:[A-Za-z_][\w]*\\)*([A-Za-z_]\w*)::\w+/.exec(line)
-    const py = /^FAILED ([\w./-]+\.py)::/.exec(line)
+    failing = phpunitFailingSection(line, failing)
+    const php = failing ? /^\d+\) (?:[A-Za-z_][\w]*\\)*([A-Za-z_]\w*)::\w+/.exec(line) : null
+    const py = /^(?:FAILED|ERROR) ([\w./-]+\.py)(?:::| - |\s*$)/.exec(line)
     const js = /^\s*FAIL\s+([\w./-]+\.[cm]?[jt]sx?)\b/.exec(line)
     const name = php?.[1] ?? py?.[1] ?? js?.[1]
     if (name !== undefined) out.add(name)
@@ -168,18 +182,25 @@ export function failingTestsOf(output: string): string[] {
 }
 
 /**
- * v0.1.17 live run 26: the failing test CASES of a verify output (PHPUnit `Class::method`, its data-set
- * label kept, pytest node ids, node:test and vitest case lines), so progress inside one test class can
- * be counted. At most 200, first seen first.
+ * v0.1.17 live run 26: the failing test CASES of a verify output, so progress inside one test class
+ * can be counted: PHPUnit `Class::method` (error and failure sections, its `with data set` label
+ * kept), pytest FAILED / ERROR node ids, node:test spec `✖` and TAP `not ok` lines, vitest `×` lines,
+ * jest `●` headers, go `--- FAIL:` and cargo `test x ... FAILED`. At most 200, first seen first.
  */
 export function failingTestCasesOf(output: string): string[] {
   const out = new Set<string>()
+  let failing = true
   for (const line of output.split('\n')) {
-    const php = /^\d+\) ([A-Za-z_][\w\\]*::[\w@]+)/.exec(line)?.[1]
-    const py = /^FAILED ([\w./-]+\.py::[^\s]+)/.exec(line)?.[1]
+    failing = phpunitFailingSection(line, failing)
+    const php = failing ? /^\d+\) ([A-Za-z_][\w\\]*::[\w@]+(?: with data set (?:"(?:[^"\\]|\\.)*"|#\d+))?)/.exec(line)?.[1] : undefined
+    const py = /^(?:FAILED|ERROR) ([\w./-]+\.py(?:::.+?)?)(?: - .*)?$/.exec(line)?.[1]
     const node = /^\s*✖ (.+?)(?: \([\d.]+m?s\))?\s*$/.exec(line)?.[1]
+    const tap = /^\s*not ok \d+ - (.+?)\s*$/.exec(line)?.[1]
     const vitest = /^\s*[×✗] (.+?)(?: \d+m?s)?\s*$/.exec(line)?.[1]
-    const name = php ?? py ?? (node === 'failing tests:' ? undefined : node) ?? vitest
+    const jest = /^\s*● (.+?)\s*$/.exec(line)?.[1]
+    const go = /^\s*--- FAIL: (\S+) \(/.exec(line)?.[1]
+    const cargo = /^test (\S+) \.\.\. FAILED\s*$/.exec(line)?.[1]
+    const name = php ?? py ?? (node === 'failing tests:' ? undefined : node) ?? (tap === undefined || /\s#\s*(?:TODO|SKIP)\b/i.test(tap) ? undefined : tap) ?? vitest ?? jest ?? go ?? cargo
     if (name !== undefined) out.add(name)
     if (out.size >= 200) break
   }
