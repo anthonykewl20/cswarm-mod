@@ -12,7 +12,7 @@ import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPac
 import { truncateDeterministic } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
 import { decodeText, sliceLines } from './measure-task'
-import { EDIT_SLICE_PAD_LINES, injectedSliceWindows, renderEditSlicesBlock } from '../shared/edit-slices'
+import { EDIT_SLICE_PAD_LINES, calledSignatureWindows, injectedSliceWindows, isTestFile, renderEditSlicesBlock, slicedReadRanges } from '../shared/edit-slices'
 import { GitObjectReader } from './repo-reader'
 import { PINNED_TIERS } from './spawn-gate'
 import type { Effort } from './spawn-gate'
@@ -226,6 +226,19 @@ export function loadInjectedFiles(repoRoot: string, commit: string, task: Pick<T
       for (const window of injectedSliceWindows(slices, total)) {
         const slice = sliceLines(path, text, window.start, window.end)
         files.push({ spec: `${path}:${window.start}-${slice.endLine}`, path, mode: 'edit', lines: { start: window.start, end: slice.endLine }, content: slice.content, totalLines: total })
+      }
+      // v0.1.17 live run 25: the planner's ranged read_only_refs on this sliced target, read-only (charged by measure-task).
+      const windows = injectedSliceWindows(slices, total)
+      const readRanges = slicedReadRanges(path, task.read_only_refs, windows, total)
+      for (const range of readRanges) {
+        const slice = sliceLines(path, text, range.start, range.end)
+        files.push({ spec: `${path}:${range.start}-${slice.endLine}`, path, mode: 'read', lines: { start: range.start, end: slice.endLine }, content: slice.content, totalLines: total })
+      }
+      // v0.1.17 live run 25: read-only declarations of the public methods the task's tests call (charged by measure-task).
+      const callers = task.edit_targets.filter(other => other !== path && isTestFile(other) && reader.inspect(other) === 'file').map(other => decodeText(other, reader.read(other)))
+      for (const signature of calledSignatureWindows(path, text, [...windows, ...readRanges], callers)) {
+        const slice = sliceLines(path, text, signature.start, signature.end)
+        files.push({ spec: `${path}:${signature.start}-${slice.endLine}`, path, mode: 'read', lines: { start: signature.start, end: slice.endLine }, content: slice.content, totalLines: total })
       }
       continue
     }

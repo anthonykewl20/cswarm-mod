@@ -193,9 +193,13 @@ describe('1. edit_slices admission: an 80k-token PHP class is admitted by its sl
     expect(text).toContain('<EDIT_SLICES>')
     expect(text).toContain(`- ${SERVICE} (${lines(service)} lines): `)
     expect(text).toContain('(computeApplicationHealth)')
-    expect(text).not.toContain('collectSignal001(') // far outside every window
+    // v0.1.17 live run 25: the declarations of the public methods the test file calls (at most 12) are
+    // injected read-only; a method it never calls stays out, far outside every window.
+    expect(text).toContain('public function collectSignal001(')
+    expect(service).toContain('public function collectSignal120(')
+    expect(text).not.toContain('collectSignal120(')
     const charged = receipt.largest_first_breakdown.filter(piece => piece.kind === 'edit_slice').reduce((sum, piece) => sum + piece.bytes, 0)
-    const injected = files.reduce((sum, file) => sum + Buffer.byteLength(`<file path="${file.path}" mode="edit" lines="${file.lines?.start}-${file.lines?.end}">\n${file.content}${file.content.endsWith('\n') ? '' : '\n'}</file>\n`), 0)
+    const injected = files.reduce((sum, file) => sum + Buffer.byteLength(`<file path="${file.path}" mode="${file.mode}" lines="${file.lines?.start}-${file.lines?.end}">\n${file.content}${file.content.endsWith('\n') ? '' : '\n'}</file>\n`), 0)
     const block = text.slice(text.indexOf('<EDIT_SLICES>'), text.indexOf('</EDIT_SLICES>') + '</EDIT_SLICES>\n'.length)
     expect(charged).toBe(injected + Buffer.byteLength(block))
     // Only the injected windows are free re-reads.
@@ -425,7 +429,9 @@ describe('4. live run 1 (orch-w1 6/6 turns, PLAN_CHECK_MISSING_SEAM): each waste
     const receipt = (await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as BudgetReceipt
     expect(receipt.verdict).toBe('ADMIT')
     expect(receipt.warnings.join('\n')).not.toContain('injected whole')
-    expect(receipt.warnings).toContain(`read_only_ref ${SERVICE}:1-22 is dropped: ${SERVICE} is sliced (edit_slices); the worker read_slices other ranges on demand. Fine as is, no re-measure needed`)
+    // v0.1.17 live run 25: a ranged ref on a sliced target is injected read-only (it was dropped; the worker never saw it).
+    expect(receipt.warnings).toContain(`read_only_ref ${SERVICE}:1-22 is injected as a read-only window of the sliced ${SERVICE} (lines its edit_slices already hold are not counted twice)`)
+    expect(receipt.warnings.join('\n')).not.toContain('re-measure')
   })
 
   it('a task that only imports a file an earlier task edits is offered the one-turn fix: drop the depends_on edge', () => {

@@ -19,7 +19,8 @@ import { archiveTerminalBoard, newestArchivedBoard } from '../supervisor/board-s
 import { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, countOutcomeRules, TASK_TOO_CROWDED, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_MUCH_WORK, measureTask } from '../supervisor/measure-task'
 import { SLICE_WINDOW_MAX_LINES, SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
 import { FILE_INDEX_MONOLITH_MAX_BYTES, buildFileIndex } from '../supervisor/preflight'
-import { ORCHESTRATOR_SYSTEM_PROMPT, fileIndexBlock } from '../supervisor/prompts'
+import { ORCHESTRATOR_SYSTEM_PROMPT, fileIndexBlock, loadInjectedFiles } from '../supervisor/prompts'
+import { calledSignatureWindows, slicedReadRanges } from '../shared/edit-slices'
 import { CswarmError, git } from '../supervisor/support'
 import { ONE_WAY_DOOR_SLOW_MUTANTS, ONE_WAY_DOOR_SLOW_VERIFY_MAX_MS, describeSplit, mutantCapFor, mutationTimingFor } from '../supervisor/swarm-engine'
 import { REDCHECK_TIMEOUT_MS, findMutationSites, redCheckTimeoutMs, runMicroMutation } from '../supervisor/mutation-gate'
@@ -799,7 +800,9 @@ describe('17. live gate #4150/#4151 (T1 failed 3 times at 46,511 of 46,848): a t
       edit_slices: { [SVC]: windows(lines, 'svc'), [TEST]: windows(lines, 'tests') },
     })
     // Disjoint 250-line windows 150 lines apart (the per-window cap is 400; close windows merge).
-    const windows = (lines: number, label: string) => Array.from({ length: Math.ceil(lines / 250) }, (_, index) => ({ start_line: index * 400 + 1, end_line: index * 400 + 250, label: `${label}${index}` }))
+    // v0.1.17 live run 25: the last window is partial, so the context grows ~40 lines a step (signature
+    // windows of the called public methods add ~1k tokens; whole 250-line steps jumped past the 85% band).
+    const windows = (lines: number, label: string) => Array.from({ length: Math.ceil(lines / 250) }, (_, index) => ({ start_line: index * 400 + 1, end_line: index * 400 + Math.min(250, lines - index * 250), label: `${label}${index}` }))
     let admitted = 0
     let crowded: CswarmError | undefined
     for (let lines = 100; lines <= 4000 && crowded === undefined; lines += 40) {
@@ -1313,5 +1316,66 @@ describe('34. live run 24 (#4150 T1: 8/8 turns + 4/4 repair re-seeded existing t
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
     expect(transport.ids().filter(id => id.startsWith('w1-T1'))).toEqual(['w1-T1', 'w1-T1-gatefix'])
     expect(run.result.status).toBe('DONE')
+  })
+})
+
+describe('35. live run 25 (#4150 T1a: its tests called computeHealth($site, [\'application_health\']); the second parameter is $disabledSignals, declared outside every slice; all 10 new tests got \'disabled\')', () => {
+  const SVC = 'app/Services/HealthService.php'
+  const TEST = 'tests/Unit/Services/HealthServiceTest.php'
+  const filler = (n: number, from: number) => Array.from({ length: n }, (_, index) => `    // line ${from + index}`)
+  const service = [
+    '<?php', 'namespace App\\Services;', 'class HealthService', '{',
+    ...filler(40, 5),
+    '    public function computeHealth(Site $site, array $disabledSignals = []): array',
+    '    {', '        return [];', '    }',
+    ...filler(40, 49),
+    '    public function unusedByTests(Site $site): array', '    {', '        return [];', '    }',
+    ...filler(40, 93),
+    '    private function computeApplicationHealth(Site $site): array', '    {', "        return ['status' => 'ok'];", '    }',
+    '}', '',
+  ].join('\n')
+  const test = "<?php\nclass HealthServiceTest\n{\n    public function test_a(): void\n    {\n        $r = app(HealthService::class)->computeHealth($site);\n    }\n}\n"
+  const declLine = service.split('\n').findIndex(line => line.includes('public function computeHealth')) + 1
+
+  it('the declarations of the public methods the tests call, outside the windows, and nothing else', () => {
+    expect(calledSignatureWindows(SVC, service, [{ start: 130, end: 140 }], [test])).toEqual([{ start: declLine, end: declLine }])
+    expect(calledSignatureWindows(SVC, service, [{ start: declLine - 2, end: declLine + 2 }], [test])).toEqual([])
+    expect(calledSignatureWindows(TEST, service, [], [test])).toEqual([])
+    expect(calledSignatureWindows(SVC, service, [], [])).toEqual([])
+  })
+
+  it('measure-task charges the declaration as a read window and the worker gets it, byte for byte the same spec and content', async () => {
+    const repo = repoWith({ [SVC]: service, [TEST]: test })
+    const slices = { [SVC]: [{ start_line: 130, end_line: 136, label: 'computeApplicationHealth' }], [TEST]: [{ start_line: 1, end_line: 8, label: 'all' }] }
+    const manifest = { task_id: 'T1a', title: 't', tier: 'sonnet', edit_targets: [SVC, TEST], read_only_refs: [], depends_on: [], verify_cmd: 'true', contract: 'c', edit_slices: slices }
+    const measured = (await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as unknown as { largest_first_breakdown: { spec: string }[] }
+    const spec = `${SVC}:${declLine}-${declLine}`
+    expect(measured.largest_first_breakdown.map(piece => piece.spec)).toContain(spec)
+    const injected = loadInjectedFiles(repo.root, 'HEAD', { edit_targets: [SVC, TEST], read_only_refs: [], edit_slices: slices }).find(file => file.spec === spec)
+    expect(injected).toMatchObject({ mode: 'read', lines: { start: declLine, end: declLine } })
+    expect(injected?.content).toContain('array $disabledSignals = []')
+  })
+})
+
+describe('36. live run 25 (#4150 T1a: the planner\'s read_only_refs SiteHealthService.php:1060-1100 and :3228-3315 were dropped, the file being a sliced edit target; the worker never saw computeHealth\'s $disabledSignals or consecutiveProbeRounds)', () => {
+  const SVC = 'app/Services/HealthService.php'
+  const TEST = 'tests/Unit/Services/HealthServiceTest.php'
+  const service = ['<?php', 'class HealthService', '{', ...Array.from({ length: 200 }, (_, index) => `    // line ${index + 4}`), '}', ''].join('\n')
+
+  it('a ranged ref becomes the lines its slices do not already hold; a whole-file ref and other files are ignored', () => {
+    const refs = [`${SVC}:50-80`, `${SVC}:70-120`, SVC, 'other.php:1-9', `${SVC}:190-400`]
+    expect(slicedReadRanges(SVC, refs, [{ start: 60, end: 65 }, { start: 100, end: 110 }], 205)).toEqual([{ start: 50, end: 59 }, { start: 66, end: 99 }, { start: 111, end: 120 }, { start: 190, end: 205 }])
+  })
+
+  it('measure-task charges it and the worker gets it read-only, same spec and content', async () => {
+    const repo = repoWith({ [SVC]: service, [TEST]: '<?php\nclass HealthServiceTest {}\n' })
+    const slices = { [SVC]: [{ start_line: 10, end_line: 20, label: 'target' }] }
+    const manifest = { task_id: 'T1a', title: 't', tier: 'sonnet', edit_targets: [SVC, TEST], read_only_refs: [`${SVC}:150-160`], depends_on: [], verify_cmd: 'true', contract: 'c', edit_slices: slices }
+    const measured = (await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as unknown as { largest_first_breakdown: { spec: string; kind: string; bytes: number }[] }
+    expect(measured.largest_first_breakdown.find(piece => piece.spec === `${SVC}:150-160`)).toMatchObject({ kind: 'read_only_ref' })
+    expect(measured.largest_first_breakdown.find(piece => piece.spec === `${SVC}:150-160`)?.bytes).toBeGreaterThan(0)
+    const injected = loadInjectedFiles(repo.root, 'HEAD', { edit_targets: [SVC, TEST], read_only_refs: [`${SVC}:150-160`], edit_slices: slices }).find(file => file.spec === `${SVC}:150-160`)
+    expect(injected).toMatchObject({ mode: 'read', lines: { start: 150, end: 160 } })
+    expect(injected?.content).toContain('// line 150')
   })
 })

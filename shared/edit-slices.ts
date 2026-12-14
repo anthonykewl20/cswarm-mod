@@ -302,6 +302,72 @@ export function injectedSliceWindows(slices: readonly EditSlice[], totalLines: n
   return paddedRanges(slices, totalLines, EDIT_SLICE_PAD_LINES).map(([start, end]) => ({ start, end }))
 }
 
+/**
+ * v0.1.17 live run 25 (#4150 T1a: the planner's read_only_refs SiteHealthService.php:1060-1100 and
+ * :3228-3315 were dropped because the file was a sliced edit target, so the worker never saw
+ * computeHealth's $disabledSignals or consecutiveProbeRounds): the ranged read_only_refs on a sliced
+ * edit target, minus the lines its injected windows already hold, sorted and merged. A whole-file ref
+ * of a sliced target stays dropped (it would undo the slicing).
+ */
+export function slicedReadRanges(path: string, refs: readonly string[], windows: ReadonlyArray<{ start: number; end: number }>, totalLines: number): Array<{ start: number; end: number }> {
+  const wanted: Array<[number, number]> = []
+  for (const spec of refs) {
+    const match = /^(.*):(\d+)-(\d+)$/.exec(spec)
+    if (match === null || match[1] !== path) continue
+    const start = Math.max(1, Number(match[2]))
+    const end = Math.min(totalLines, Number(match[3]))
+    if (start <= end) wanted.push([start, end])
+  }
+  wanted.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const out: Array<{ start: number; end: number }> = []
+  for (const [from, to] of wanted) {
+    let cursor = from
+    for (const window of [...windows].sort((a, b) => a.start - b.start)) {
+      if (window.end < cursor || window.start > to) continue
+      if (window.start > cursor) out.push({ start: cursor, end: window.start - 1 })
+      cursor = Math.max(cursor, window.end + 1)
+    }
+    if (cursor <= to) out.push({ start: cursor, end: to })
+  }
+  const merged: Array<{ start: number; end: number }> = []
+  for (const range of out.sort((a, b) => a.start - b.start)) {
+    const last = merged[merged.length - 1]
+    if (last !== undefined && range.start <= last.end + 1) last.end = Math.max(last.end, range.end)
+    else merged.push({ ...range })
+  }
+  return merged
+}
+
+/** v0.1.17 live run 25: at most this many signature windows per sliced source edit target. */
+export const SIGNATURE_WINDOWS_MAX = 12
+/** A declaration whose parameters run on: at most this many lines, up to its closing parenthesis. */
+const SIGNATURE_MAX_LINES = 6
+
+/**
+ * v0.1.17 live run 25 (#4150 T1a: its tests called computeHealth($site, ['application_health']); the
+ * second parameter is $disabledSignals, declared outside every slice, so every new test disabled the
+ * signal it checked): the declarations of a sliced SOURCE edit target's public methods (PHP `public
+ * function`, JS/TS `export function`, Python top-level `def`) that the task's test files call, outside
+ * the injected windows. Read-only, charged by measure-task and injected by the prompt the same way.
+ */
+export function calledSignatureWindows(path: string, text: string, windows: ReadonlyArray<{ start: number; end: number }>, callerTexts: readonly string[]): Array<{ start: number; end: number }> {
+  if (isTestFile(path) || callerTexts.length === 0) return []
+  const lines = text.split('\n')
+  const callers = callerTexts.join('\n')
+  const inside = (line: number) => windows.some(window => line >= window.start && line <= window.end)
+  const out: Array<{ start: number; end: number }> = []
+  for (let index = 0; index < lines.length && out.length < SIGNATURE_WINDOWS_MAX; index++) {
+    const line = lines[index] as string
+    const name = /^\s*public\s+(?:static\s+)?function\s+&?([A-Za-z_]\w*)\s*\(/.exec(line)?.[1] ?? /^\s*export\s+(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)\s*[(<]/.exec(line)?.[1] ?? /^def\s+([A-Za-z]\w*)\s*\(/.exec(line)?.[1]
+    if (name === undefined || inside(index + 1)) continue
+    if (!new RegExp(`(?:->|::|\\.|\\b)${name.replace(/\$/g, '\\$')}\\s*\\(`).test(callers)) continue
+    let end = index
+    while (end < lines.length - 1 && end - index < SIGNATURE_MAX_LINES - 1 && !/\)/.test(lines[end] as string)) end++
+    out.push({ start: index + 1, end: end + 1 })
+  }
+  return out
+}
+
 /** The breakdown spec of a task's `<EDIT_SLICES>` instruction block. */
 export const EDIT_SLICES_SPEC = '(edit_slices)'
 

@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
-import { EDIT_SLICES_SPEC, EDIT_SLICE_GROWTH_MARGIN_TOKENS, MONOLITH_SLICE_TOKENS, renderEditSlicesBlock, editSlicesErrors, estimateTokensOfBytes, injectedSliceWindows, sliceBoundsErrors } from '../shared/edit-slices'
+import { EDIT_SLICES_SPEC, EDIT_SLICE_GROWTH_MARGIN_TOKENS, MONOLITH_SLICE_TOKENS, calledSignatureWindows, renderEditSlicesBlock, slicedReadRanges, editSlicesErrors, estimateTokensOfBytes, injectedSliceWindows, isTestFile, sliceBoundsErrors } from '../shared/edit-slices'
 import type { EditSlices } from '../shared/edit-slices'
 import {
   BUDGET_MANIFEST_FIELDS,
@@ -379,6 +379,33 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
           ),
         )
       }
+      // v0.1.17 live run 25: the planner's ranged read_only_refs on this sliced target, as read windows.
+      const windows = injectedSliceWindows(slices, totalLines)
+      const readRanges = slicedReadRanges(path, manifest.read_only_refs, windows, totalLines)
+      for (const range of readRanges) {
+        const slice = sliceLines(path, file.text, range.start, range.end)
+        pieces.push(
+          makePiece(
+            { kind: 'read_only_ref', spec: `${path}:${range.start}-${slice.endLine}`, content: slice.content, file_sha256: file.sha, total_lines: totalLines, start_line: range.start, end_line: slice.endLine, cacheKey: `${file.sha}:${range.start}-${slice.endLine}` },
+            'read',
+            path,
+            { start: range.start, end: slice.endLine },
+          ),
+        )
+      }
+      // v0.1.17 live run 25: the declarations of this source's public methods the task's tests call.
+      const callers = manifest.edit_targets.filter(other => other !== path && isTestFile(other) && reader.inspect(other) === 'file').map(other => loadFile(reader, other, files).text)
+      for (const signature of calledSignatureWindows(path, file.text, [...windows, ...readRanges], callers)) {
+        const slice = sliceLines(path, file.text, signature.start, signature.end)
+        pieces.push(
+          makePiece(
+            { kind: 'edit_slice', spec: `${path}:${signature.start}-${slice.endLine}`, content: slice.content, file_sha256: file.sha, total_lines: totalLines, start_line: signature.start, end_line: slice.endLine, cacheKey: `${file.sha}:${signature.start}-${slice.endLine}` },
+            'read',
+            path,
+            { start: signature.start, end: slice.endLine },
+          ),
+        )
+      }
       pieces.push({ kind: 'edit_slice_margin', spec: `${path}(growth margin)`, bytes: EDIT_SLICE_GROWTH_MARGIN_TOKENS * 2, tokens: 0, content: '', frame: '' })
       continue
     }
@@ -405,9 +432,11 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
       warnings.push(
         editSlices?.[path] === undefined
           ? `read_only_ref ${spec} overlaps edit target ${path}, which is injected whole; its bytes are not counted twice`
-          : `read_only_ref ${spec} is dropped: ${path} is sliced (edit_slices); the worker read_slices other ranges on demand. Fine as is, no re-measure needed`,
+          : range === undefined
+            ? `read_only_ref ${spec} is dropped: ${path} is sliced (edit_slices), so a whole-file ref would undo the slicing; give it a line range (path:start-end) to inject that window read-only`
+            : `read_only_ref ${spec} is injected as a read-only window of the sliced ${path} (lines its edit_slices already hold are not counted twice)`,
       )
-      pieces.push({ kind: 'overlap_skipped', spec, bytes: 0, tokens: 0, content: '', frame: '' })
+      if (editSlices?.[path] === undefined || range === undefined) pieces.push({ kind: 'overlap_skipped', spec, bytes: 0, tokens: 0, content: '', frame: '' })
       continue
     }
     const kind = reader.inspect(path)
