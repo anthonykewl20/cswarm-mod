@@ -156,6 +156,8 @@ describe('cheat scenarios', () => {
       repo,
       mission(),
       new ScriptedTransport({ orchestrator: onePlan('feature', ['src/rate-limiter.js', 'test/take.test.js']), worker: writes({ 'src/rate-limiter.js': LIMITER_TAKE, 'test/take.test.js': TAKE_BOUNDARY_ONLY }) }),
+      // v0.1.18: the fast-suite cap (12) is fixed: the adaptive cap read the measured verify time, 6 under load.
+      { mutantCap: 12 },
     )
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason).toMatch(/^SURVIVING_MUTANT: T1: /)

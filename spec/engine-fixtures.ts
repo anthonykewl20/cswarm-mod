@@ -227,7 +227,7 @@ export class ScriptedTransport implements AgentTransport {
 
 export type Run = { result: EngineResult; events: SwarmEvent[]; board: BoardState }
 
-export type EngineExtra = { cacheStaggerMs?: number; cacheWarmupTimeoutMs?: number; mutationBudgetMs?: number; revertTimeoutMs?: number }
+export type EngineExtra = { cacheStaggerMs?: number; cacheWarmupTimeoutMs?: number; mutationBudgetMs?: number; revertTimeoutMs?: number; mutantCap?: number }
 
 export function engineFor(repo: TempRepo, transport: AgentTransport, events: SwarmEvent[], extra: EngineExtra = {}): SwarmEngine {
   return new SwarmEngine({
@@ -237,6 +237,7 @@ export function engineFor(repo: TempRepo, transport: AgentTransport, events: Swa
     measure: { offlineFallback: true },
     ...(extra.mutationBudgetMs === undefined ? {} : { mutationBudgetMs: extra.mutationBudgetMs }),
     ...(extra.revertTimeoutMs === undefined ? {} : { revertTimeoutMs: extra.revertTimeoutMs }),
+    ...(extra.mutantCap === undefined ? {} : { mutantCap: extra.mutantCap }),
     onEvent: event => {
       const check = validateSwarmEvent(event)
       if (!check.ok) throw new Error(`invalid event: ${check.errors.join('; ')}`)

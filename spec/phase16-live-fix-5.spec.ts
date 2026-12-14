@@ -201,7 +201,8 @@ describe('FIX-LIVE-5: a gate repair that ends at max turns without a packet is j
   it('(a) the repair kills every mutant, then hits its turn limit with no packet: the gates re-run on its edits, the task merges, the note is recorded', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const transport = new RepairEnding('max_turns_error', { 'test/take.test.js': TAKE_ALL_BRANCHES })
-    const run = await runMission(repo, limiterMission(), transport)
+    // v0.1.18: the fast-suite cap (12) is fixed: the adaptive cap read the measured verify time, 6 under load.
+    const run = await runMission(repo, limiterMission(), transport, { mutantCap: 12 })
     expect(run.result.status, run.result.reason).toBe('DONE')
     // One repair pass, no more: the budget is unchanged.
     expect(transport.ids().filter(id => id.startsWith('w1-T1'))).toEqual(['w1-T1', 'w1-T1-gatefix'])

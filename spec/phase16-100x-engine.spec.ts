@@ -252,7 +252,8 @@ describe('fix 2: per-task mutant results replace, the summary is derived', () =>
       orchestrator: limiterPlan,
       worker: req => done(req, { 'src/rate-limiter.js': LIMITER_TAKE, 'test/take.test.js': isGatefix(req) ? TAKE_ALL_BRANCHES : TAKE_BOUNDARY_ONLY }),
     })
-    const run = await runMission(repo, limiterMission(), transport)
+    // v0.1.18: the fast-suite cap (12) is fixed: the adaptive cap read the measured verify time, 6 under load.
+    const run = await runMission(repo, limiterMission(), transport, { mutantCap: 12 })
     expect(run.result.status, run.result.reason).toBe('DONE')
     expect(transport.ids().filter(id => id.startsWith('w1-T1'))).toEqual(['w1-T1', 'w1-T1-gatefix'])
     const ledger = ledgerOf(repo.root)
