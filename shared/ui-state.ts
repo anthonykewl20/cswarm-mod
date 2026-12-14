@@ -162,6 +162,8 @@ export type SwarmUiAction =
   /** The supervisor confirmed every agent is stopped; agents still live keep their streamed tokens. */
   | { type: 'ABORT_COMPLETED'; at: string }
   | { type: 'ORPHAN_DETECTED'; missionId: string; board?: BoardState; detail?: string }
+  /** v0.1.18: a restarted session found this board's supervisor alive (and each poll while it lives); an abort under way stays ABORTING. */
+  | { type: 'RUN_REATTACHED'; board: BoardState; phase: SwarmPhase }
   | { type: 'RESET' }
 
 const ACTIVE_PHASES: readonly SwarmPhase[] = [
@@ -929,6 +931,10 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
     case 'ORPHAN_DETECTED': {
       const hydrated = action.board === undefined ? state : hydrateFromBoard(state, action.board)
       return { ...hydrated, phase: 'ORPHAN_RECOVERY', missionId: action.missionId, attention: action.detail ?? null, activeAgents: [], phaseBeforeScout: null }
+    }
+    case 'RUN_REATTACHED': {
+      const hydrated = hydrateFromBoard(state, action.board)
+      return { ...hydrated, phase: state.phase === 'ABORTING' ? 'ABORTING' : action.phase, attention: null, activeAgents: [], phaseBeforeScout: null }
     }
     case 'RESET':
       return { ...initialUiState(state.isInteractive), paneMode: state.paneMode }

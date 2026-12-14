@@ -5,13 +5,15 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import { isPreInjected } from '../supervisor/transport'
 import { LIVE, applyT1, decisionsOf, repairGood, replay } from './seam-live-replay'
 import type { BudgetReceipt, TaskPacket } from '../shared/schemas'
 import { measureTask } from '../supervisor/measure-task'
+import { main } from '../supervisor/cli'
+import { readBoard } from '../supervisor/board-store'
 import { loadInjectedFiles, preInjectedOf } from '../supervisor/prompts'
 import { calledSignatureWindows } from '../shared/edit-slices'
 import { buildSymbolMap } from '../shared/symbol-index'
@@ -577,5 +579,33 @@ describe('15. the free-read list is exactly what turn 1 injected, as measure-tas
     expect(isPreInjected(free, BIG, 100, 110)).toBe(true)
     expect(isPreInjected(free, BIG, f700, f700)).toBe(true)
     expect(isPreInjected(free, BIG, 2_000, 2_010)).toBe(false)
+  })
+})
+
+describe('16. a run saves its terminal event, so a session restarted under it wakes Main Chat with the real event', () => {
+  // A restarted session reattaches to a live supervisor (hooks/register.ts reattach, tests/mod-shell
+  // "v0.1.18 a session restarted ..."). The terminal event (proof summary, commits, staging line) only
+  // went down the event pipe of the session that died; the new one could only guess it from the board.
+  it('the CLI run writes .swarm/terminal-event.json with the board run_id and the DONE event it emitted', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q done src/a.ts' }]))
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]) })
+    const file = join(tempDir(), 'mission.json')
+    writeFileSync(file, JSON.stringify(mission))
+    const lines: string[] = []
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => (lines.push(String(chunk)), true))
+    let code: number
+    try {
+      code = await main(['run', '--repo', repo.root, '--mission', file, '--offline-fallback'], { transport, cacheStaggerMs: 0, handleSignals: false })
+    } finally {
+      out.mockRestore()
+    }
+    expect(code, lines.join('')).toBe(0)
+    const emitted = lines.join('').split('\n').filter(line => line.startsWith('{"')).map(line => JSON.parse(line) as { type?: string }).filter(event => event.type === 'DONE')
+    expect(emitted).toHaveLength(1)
+    const saved = JSON.parse(readFileSync(join(repo.root, '.swarm', 'terminal-event.json'), 'utf8')) as { run_id: string | null; event: unknown }
+    expect(saved.run_id).toBe(readBoard(repo.root).run_id)
+    expect(saved.run_id).not.toBeNull()
+    expect(saved.event).toEqual(emitted[0])
   })
 })
