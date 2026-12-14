@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import type { TaskPacket } from '../shared/schemas'
 import { calledSignatureWindows } from '../shared/edit-slices'
+import { buildSymbolMap } from '../shared/symbol-index'
 import { reanchorEditSlices } from '../supervisor/seam-check'
 import { parseHunks } from '../supervisor/slice-drift'
 import { formatChecksHeadline, formatProofsLine, proofGapLines, WAKE_PROSE_COLUMNS } from '../shared/ui-state'
@@ -461,5 +462,18 @@ describe('11. a supervisor whose session died finishes its run instead of crashi
     expect(guarded.stderr).toBe('')
     expect(guarded.survived).toBe(true)
     expect(guarded.code).toBe(0)
+  })
+})
+
+describe('12. Python symbol spans: a black-formatted signature and a column-0 comment do not end a function', () => {
+  // buildSymbolMap ended a Python symbol at the first non-blank line indented at or below its def:
+  // black puts a multi-line signature's `) -> int:` at the def's indent, so the body was lost, and a
+  // column-0 comment inside a top-level function cut it too. These spans size turn-limit windows and
+  // the Symbol Map.
+  it('def foo(\\n    a,\\n) -> int: keeps its body; a # comment at column 0 does not end it', () => {
+    const py = ['import os', '', 'def foo(', '    a,', '    b: int = len(""),', ') -> int:', '    x = a + b', '# a note at column 0', '    return x', '', '', 'def bar():', '    return 1', ''].join('\n')
+    const map = buildSymbolMap('app/calc.py', py)
+    expect(map.symbols.find(symbol => symbol.name === 'foo')).toMatchObject({ start: 3, end: 9 })
+    expect(map.symbols.find(symbol => symbol.name === 'bar')).toMatchObject({ start: 12, end: 13 })
   })
 })
