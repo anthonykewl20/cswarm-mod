@@ -7,13 +7,41 @@ import { join } from 'node:path'
 
 import { describe, expect, it, vi } from 'vitest'
 
+// Block 17 interleaves lock contenders between fs calls; every other block passes straight through.
+const fsHooks = vi.hoisted(() => ({
+  read: undefined as ((path: string) => string | undefined) | undefined,
+  beforeRemove: undefined as ((path: string) => void) | undefined,
+  afterRename: undefined as ((from: string) => void) | undefined,
+  original: undefined as ((path: string) => string) | undefined,
+}))
+vi.mock('node:fs', async importOriginal => {
+  const original = await importOriginal<typeof import('node:fs')>()
+  fsHooks.original = path => original.readFileSync(path, 'utf8')
+  return {
+    ...original,
+    readFileSync: ((path: unknown, ...rest: unknown[]) => {
+      const hooked = typeof path === 'string' ? fsHooks.read?.(path) : undefined
+      return hooked ?? (original.readFileSync as (...args: unknown[]) => unknown)(path, ...rest)
+    }) as typeof original.readFileSync,
+    renameSync: ((from: string, to: string) => {
+      fsHooks.beforeRemove?.(from)
+      original.renameSync(from, to)
+      fsHooks.afterRename?.(from)
+    }) as typeof original.renameSync,
+    unlinkSync: ((path: string) => {
+      fsHooks.beforeRemove?.(path)
+      original.unlinkSync(path)
+    }) as typeof original.unlinkSync,
+  }
+})
+
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import { isPreInjected } from '../supervisor/transport'
 import { LIVE, applyT1, decisionsOf, repairGood, replay } from './seam-live-replay'
 import type { BudgetReceipt, TaskPacket } from '../shared/schemas'
 import { measureTask } from '../supervisor/measure-task'
 import { main } from '../supervisor/cli'
-import { readBoard } from '../supervisor/board-store'
+import { acquireBoardLock, boardLockPath, readBoard } from '../supervisor/board-store'
 import { loadInjectedFiles, preInjectedOf } from '../supervisor/prompts'
 import { calledSignatureWindows } from '../shared/edit-slices'
 import { buildSymbolMap } from '../shared/symbol-index'
@@ -607,5 +635,70 @@ describe('16. a run saves its terminal event, so a session restarted under it wa
     expect(saved.run_id).toBe(readBoard(repo.root).run_id)
     expect(saved.run_id).not.toBeNull()
     expect(saved.event).toEqual(emitted[0])
+  })
+})
+
+describe('17. board lock liveness: a reused pid does not keep a dead lock held; a contender never removes a live lock', () => {
+  // board-store judgeLock was a bare kill(pid, 0): once a dead holder's pid is reused by another
+  // process, the lock reads "held" for ever (BOARD_LOCK_TIMEOUT on every write). breakStaleLock
+  // renamed the lock aside to check it: while it was aside, a third contender could create a fresh
+  // lock, the link-back then failed, and the live lock it had renamed was deleted.
+  const startTicksOf = (pid: number) => Number(readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.split(' ')[19])
+  const sleeper = async () => {
+    const proc = spawn('sleep', ['30'], { stdio: 'ignore' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    return proc
+  }
+  const deadPid = async () => {
+    const proc = spawn('true', [], { stdio: 'ignore' })
+    await new Promise(resolve => proc.on('exit', resolve))
+    return proc.pid as number
+  }
+  const lockText = (pid: number, token: string, extra: Record<string, unknown> = {}) => `${JSON.stringify({ pid, token, acquired_at_ms: Date.now(), ...extra })}\n`
+
+  it.runIf(existsSync('/proc/self/stat'))('a lock whose pid now runs another process (a different start time) is stale; the same process keeps it held', async () => {
+    const repo = repoWith()
+    const proc = await sleeper()
+    try {
+      const pid = proc.pid as number
+      mkdirSync(join(repo.root, '.swarm'), { recursive: true })
+      writeFileSync(boardLockPath(repo.root), lockText(pid, 'a'.repeat(32), { start_ticks: startTicksOf(pid) - 1 }))
+      const lock = await acquireBoardLock(repo.root, { lockTimeoutMs: 300 })
+      expect(lock.release()).toBe(true)
+      writeFileSync(boardLockPath(repo.root), lockText(pid, 'a'.repeat(32), { start_ticks: startTicksOf(pid) }))
+      await expect(acquireBoardLock(repo.root, { lockTimeoutMs: 300 })).rejects.toMatchObject({ code: 'BOARD_LOCK_TIMEOUT' })
+    } finally {
+      proc.kill()
+    }
+  })
+
+  it('three contenders: one that judged an older lock stale never deletes the live lock that replaced it', async () => {
+    const repo = repoWith()
+    mkdirSync(join(repo.root, '.swarm'), { recursive: true })
+    const path = boardLockPath(repo.root)
+    const stale = lockText(await deadPid(), 'b'.repeat(32))
+    const live = lockText(process.pid, 'c'.repeat(32))
+    const third = lockText(process.pid, 'd'.repeat(32))
+    writeFileSync(path, live)
+    // B read the dead holder's lock (stale) just before C replaced it with C's live lock.
+    let first = true
+    fsHooks.read = file => (file === path && first ? ((first = false), stale) : undefined)
+    const removed: string[] = []
+    fsHooks.beforeRemove = file => {
+      if (file === path) removed.push(fsHooks.original?.(path) ?? '')
+    }
+    // A third contender D creates the lock whenever the path is empty.
+    fsHooks.afterRename = from => {
+      if (from === path) writeFileSync(path, third, { flag: 'wx' })
+    }
+    try {
+      await expect(acquireBoardLock(repo.root, { lockTimeoutMs: 200 })).rejects.toMatchObject({ code: 'BOARD_LOCK_TIMEOUT' })
+    } finally {
+      fsHooks.read = undefined
+      fsHooks.beforeRemove = undefined
+      fsHooks.afterRename = undefined
+    }
+    expect(removed.filter(text => text !== stale)).toEqual([])
+    expect(readFileSync(path, 'utf8')).toBe(live)
   })
 })
