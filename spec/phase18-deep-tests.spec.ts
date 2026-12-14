@@ -1,7 +1,7 @@
 // v0.1.18 deep tests, failing-first. Each block reproduces a bug a user hits, from a real artifact
 // (the v0.1.17 run-27 .swarm/ of /tmp/mightybox-v0117-live) or from a spec, and goes red when its
 // fix is reverted.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -53,7 +53,7 @@ import { formatChecksHeadline, formatProofsLine, proofGapLines, WAKE_PROSE_COLUM
 import { summarizeProofLedger } from '../supervisor/proof-ledger'
 import { runDeterministicCommand, stripVerifyNoise, toolchainEnv } from '../supervisor/deterministic-runner'
 import { PLUGIN_ROOT, tempDir } from './helpers'
-import { failingTestCasesOf, failingTestsOf } from '../supervisor/verify-probe'
+import { failingTestCasesOf, failingTestsOf, probeVerifyCommands } from '../supervisor/verify-probe'
 import type { ProofLedger } from '../supervisor/proof-ledger'
 import { SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 
@@ -901,5 +901,40 @@ describe('22. doctor names Python venvs worktrees cannot borrow', () => {
     const clean = repoWith({ 'pyproject.toml': '[project]\nname = "ok"\n' })
     mkdirSync(join(clean.root, '.venv', 'lib'), { recursive: true })
     expect(pythonCheck(clean.root)).toBeUndefined()
+  })
+})
+
+describe('23. PLAN_VERIFY_CMD_PREEXISTING_RED names node:test and go failures it can tie to the task', () => {
+  // failingTestsOf named PHPUnit classes, pytest files and Jest/Vitest files only. A node:test or go
+  // verify already red on the base, on a test the task does not touch, failed open: no plan issue,
+  // and the worker spent its turns on a red it could never turn green. Cargo stays unnamed (a failing
+  // crate is named only by its "to rerun pass -p" hint, with no tie to a directory without its manifests).
+  const probe = (root: string, cmd: string, edit_targets: string[]) => probeVerifyCommands([{ task_id: 'T1', verify_cmd: cmd, contract: 'c', edit_targets }], { cwd: root, cache: new Map(), logDir: tempDir(), missionCorpus: 'Add mul() to the calculator' })
+
+  it('node --test: a red test file the task does not edit is PREEXISTING_RED; editing it is the work', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'package.json': '{ "name": "nt", "private": true, "type": "module" }\n', 'src/calc.js': 'export const add = (a, b) => a + b\n', 'test/legacy.test.js': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\ntest('legacy', () => assert.equal(1, 2))\n" })
+    const red = await probe(repo.root, 'node --test', ['src/calc.js', 'test/calc.test.js'])
+    expect(red.map(issue => issue.code)).toEqual(['PLAN_VERIFY_CMD_PREEXISTING_RED'])
+    expect(red[0]?.message).toContain('test/legacy.test.js')
+    expect(await probe(repo.root, 'node --test', ['src/calc.js', 'test/legacy.test.js'])).toEqual([])
+  })
+
+  it.runIf(spawnSync('go', ['version']).status === 0)('go test ./...: a red package the task does not edit is PREEXISTING_RED; a package it edits is the work', { timeout: SLOW }, async () => {
+    const repo = repoWith({
+      'go.mod': 'module example.com/m\n\ngo 1.21\n',
+      'pkg/calc/calc.go': 'package calc\n\nfunc Add(a, b int) int { return a + b }\n',
+      'pkg/legacy/legacy_test.go': 'package legacy\n\nimport "testing"\n\nfunc TestLegacy(t *testing.T) { t.Fatal("red on base") }\n',
+    })
+    const red = await probe(repo.root, 'go test ./...', ['pkg/calc/calc.go', 'pkg/calc/calc_test.go'])
+    expect(red.map(issue => issue.code)).toEqual(['PLAN_VERIFY_CMD_PREEXISTING_RED'])
+    expect(red[0]?.message).toContain('pkg/legacy/')
+    expect(await probe(repo.root, 'go test ./...', ['pkg/legacy/legacy.go', 'pkg/legacy/legacy_test.go'])).toEqual([])
+  })
+})
+
+describe('23b. the mission-proof check keeps allowing a node:test or go test written first (user decision)', () => {
+  it('nameNodeAndGo: false names no node:test file and no go package', () => {
+    expect(failingTestsOf('✖ failing tests:\n\ntest at test/a.test.js:3:1\n✖ a (1ms)\n', false)).toEqual([])
+    expect(failingTestsOf('✖ failing tests:\n\ntest at test/a.test.js:3:1\n✖ a (1ms)\n')).toEqual(['test/a.test.js'])
   })
 })
