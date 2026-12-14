@@ -986,3 +986,62 @@ describe('24. `uv run` in a worker worktree leaves the main checkout\'s venv alo
     expect(readFileSync(join(sitePackages, pth), 'utf8')).toBe(before)
   })
 })
+
+describe('25. resume and re-run refuse a staging branch holding a merge the board never recorded (A5c; user decision: refuse)', () => {
+  // A supervisor killed between mergeWorkerIntoStaging and the board write leaves a
+  // `cswarm(<id>): merge <task>` commit on swarm/<id> whose task is not DONE and whose commit is not
+  // in completed_commits. A resume or re-run ran that task again on top of its own unrecorded merge.
+  const plantUnrecordedMerge = (repo: ReturnType<typeof repoWith>, taskId: string): string => {
+    const board = readBoard(repo.root)
+    const ref = `refs/heads/${board.staging_branch}`
+    const tip = repo.git('rev-parse', ref)
+    const tree = repo.git('rev-parse', `${tip}^{tree}`)
+    const side = repo.git('commit-tree', tree, '-p', tip, '-m', 'worker edit')
+    const merge = repo.git('commit-tree', tree, '-p', tip, '-p', side, '-m', `cswarm(${board.mission.mission_id}): merge ${taskId} (w1-${taskId})`)
+    repo.git('update-ref', ref, merge)
+    return merge
+  }
+  const failedOnce = async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: () => ({ outcome: 'FAILED', finalText: 'verify still red' }) as never,
+    })
+    expect((await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)).result.status).toBe('FAILED')
+    return { repo, transport }
+  }
+
+  it('re-run: refused STAGING_UNRECORDED_MERGE, the board is not rewound', { timeout: SLOW }, async () => {
+    const { repo, transport } = await failedOnce()
+    const merge = plantUnrecordedMerge(repo, 'T1')
+    const refusal = engineFor(repo, transport, []).rerunFailed()
+    await expect(refusal).rejects.toMatchObject({ code: 'STAGING_UNRECORDED_MERGE' })
+    await expect(refusal).rejects.toThrow(new RegExp(`T1 at ${merge.slice(0, 12)}`))
+    const board = readBoard(repo.root)
+    expect(board.status).toBe('FAILED')
+    expect(board.decisions.some(item => item.decision.startsWith('RERUN '))).toBe(false)
+  })
+
+  it('resume: refused STAGING_UNRECORDED_MERGE before any agent; a recorded merge resumes as before', { timeout: SLOW }, async () => {
+    const { repo, transport } = await failedOnce()
+    const between = async () => updateBoard(repo.root, draft => {
+      draft.status = 'APPROVED'
+      draft.wave_number = 0
+      const wave = draft.waves[0]
+      if (wave !== undefined) wave.phase = 'QUEUED'
+      delete draft.escalation
+      delete draft.supervisor_pid
+      delete draft.supervisor_start_ticks
+    })
+    await between()
+    const merge = plantUnrecordedMerge(repo, 'T1')
+    const calls = transport.calls.length
+    await expect(engineFor(repo, transport, []).runFromBoard()).rejects.toMatchObject({ code: 'STAGING_UNRECORDED_MERGE' })
+    expect(transport.calls.length).toBe(calls)
+    // Recorded (the board write landed): no refusal on that account.
+    await updateBoard(repo.root, draft => {
+      draft.completed_commits.push(merge)
+    })
+    await expect(engineFor(repo, transport, []).runFromBoard()).resolves.toBeDefined()
+  })
+})
