@@ -43,20 +43,20 @@ const unwrapped = (text: string) => text.split('\n').join(' ')
 
 describe('the DONE wake-up names checks by tier, never "outcomes proven"', () => {
   it('every pass exhaustive / seam exhaustive / static_audit reads "verified", tiers in order', () => {
-    expect(formatChecksHeadline(VERIFIED_CHECKS, 0)).toBe('5/5 checks verified (3 exhaustive, 1 seam exhaustive, 1 static_audit)')
+    expect(formatChecksHeadline(VERIFIED_CHECKS, 0)).toBe('5/5 gate checks verified (3 exhaustive, 1 seam exhaustive, 1 static_audit)')
     const wake = formatWakePrompt(doneEvent(proofs({ checks: VERIFIED_CHECKS })), doneState(), 'n')
-    expect(unwrapped(wake)).toContain('Swarm finished strings-truncate: 5/5 checks verified (3 exhaustive, 1 seam exhaustive, 1 static_audit). Run: 2 waves, 2 commits.')
+    expect(unwrapped(wake)).toContain('Swarm finished strings-truncate: 5/5 gate checks verified (3 exhaustive, 1 seam exhaustive, 1 static_audit). Run: 2 waves, 2 commits.')
     expect(wake).not.toMatch(/outcomes proven/)
     for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(98)
   })
 
   it('a bounded or sampled pass reads "passed" with the waiver count, bounded labelled "not a proof"', () => {
-    expect(formatChecksHeadline(PASSED_CHECKS, 0)).toBe('5/5 checks passed (2 exhaustive, 1 bounded (not a proof), 1 sampled, 1 static_audit · 0 waivers)')
-    expect(formatChecksHeadline(tally({ total: 3, passed: 3, sampled: 3 }), 1)).toBe('3/3 checks passed (3 sampled · 1 waiver)')
+    expect(formatChecksHeadline(PASSED_CHECKS, 0)).toBe('5/5 gate checks passed (2 exhaustive, 1 bounded (not a proof), 1 sampled, 1 static_audit · 0 waivers)')
+    expect(formatChecksHeadline(tally({ total: 3, passed: 3, sampled: 3 }), 1)).toBe('3/3 gate checks passed (3 sampled · 1 waiver)')
     // A failed check never reads "verified", even when the passes were all exhaustive.
-    expect(formatChecksHeadline(tally({ total: 3, passed: 2, exhaustive: 2, unverified: 1 }), 0)).toBe('2/3 checks passed (2 exhaustive, 1 unverified · 0 waivers)')
+    expect(formatChecksHeadline(tally({ total: 3, passed: 2, exhaustive: 2, unverified: 1 }), 0)).toBe('2/3 gate checks passed (2 exhaustive, 1 unverified · 0 waivers)')
     const wake = formatWakePrompt(doneEvent(proofs({ checks: PASSED_CHECKS, waivers: 2, tags: ['few-ops'] })), doneState(), 'n')
-    expect(unwrapped(wake)).toContain('Swarm finished strings-truncate: 5/5 checks passed (2 exhaustive, 1 bounded (not a proof), 1 sampled, 1 static_audit · 2 waivers).')
+    expect(unwrapped(wake)).toContain('Swarm finished strings-truncate: 5/5 gate checks passed (2 exhaustive, 1 bounded (not a proof), 1 sampled, 1 static_audit · 2 waivers).')
     expect(wake).not.toMatch(/checks verified|proven/)
     for (const line of wake.split('\n')) expect(line.length, line).toBeLessThanOrEqual(98)
   })
@@ -69,17 +69,17 @@ describe('the DONE wake-up names checks by tier, never "outcomes proven"', () =>
 })
 
 describe('the proofs line: per-task mutants and "bounded (not a proof)"', () => {
-  it('mutants read killed/tested, then tested/sites, then self-healed only when > 0', () => {
-    expect(formatMutantsPhrase(14, 14, 18, 2)).toBe('mutants 14/14 killed (14/18 sites · 2 self-healed)')
+  it('mutants read killed/tested, then tested/sites, then gate repairs (outside the mutants phrase) only when > 0', () => {
+    expect(formatMutantsPhrase(14, 14, 18, 2)).toBe('mutants 14/14 killed (14/18 sites) · 2 gate repairs passed')
     expect(formatMutantsPhrase(14, 14, 18, 0)).toBe('mutants 14/14 killed (14/18 sites)')
     expect(formatMutantsPhrase(0, 0, 18, 0)).toBe('mutants none tested')
     const line = formatProofsLine(proofs({ killed: 14, mutants_tested: 14, mutant_sites: 18, self_healed: 2 }))
-    expect(line).toBe('Proofs: 1/1 verified (1 sampled) · mutants 14/14 killed (14/18 sites · 2 self-healed) · waivers 0')
+    expect(line).toBe('Proofs: 1/1 verified (1 sampled)\nProof gates: mutants 14/14 killed (14/18 sites) · 2 gate repairs passed · waivers 0')
   })
 
   it('a mutants phrase too long to share the gates line stays whole; the waivers move below it', () => {
     const lines = formatProofsLine(proofs({ killed: 14, mutants_tested: 14, mutant_sites: 18, self_healed: 2, waivers: 1, tags: ['few-ops'] }), 74).split('\n')
-    expect(lines).toEqual(['Proofs: 1/1 verified (1 sampled)', 'Proof gates: mutants 14/14 killed (14/18 sites · 2 self-healed)', 'Waivers 1 (few-ops)'])
+    expect(lines).toEqual(['Proofs: 1/1 verified (1 sampled)', 'Proof gates: mutants 14/14 killed (14/18 sites) · 2 gate repairs passed', 'Waivers 1 (few-ops)'])
   })
 
   it('a bounded PR row is never just "bounded"', () => {
@@ -150,13 +150,13 @@ describe('report.html tier rows and mutation line', () => {
     expect(rowOf(html, 'Unverified')?.slice(2, 4)).toEqual(['1', '-'])
   })
 
-  it('the micro-mutation line is per task: killed/tested, tested/sites, self-healed', () => {
+  it('the micro-mutation line is per task: killed/tested, tested/sites, gate repairs', () => {
     const ledger = emptyProofLedger('strings-truncate', anchor.anchor_hash)
     // The real ledger fields the engine writes: total_mutable_sites and gate_repairs_succeeded.
     ledger.mutation_summary = { ...ledger.mutation_summary, tasks_checked: 3, mutants_tested: 14, mutants_killed: 14, total_mutable_sites: 18 }
     ledger.gate_repairs_succeeded = 2
     const html = renderRunReport(board, [], ledger)
-    expect(html).toContain('micro-mutation: <b>mutants 14/14 killed (14/18 sites · 2 self-healed)</b> over <b>3</b> task(s)')
+    expect(html).toContain('micro-mutation: <b>mutants 14/14 killed (14/18 sites) · 2 gate repairs passed</b> over <b>3</b> task(s)')
   })
 })
 

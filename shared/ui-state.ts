@@ -2444,7 +2444,7 @@ export const CHECK_TIER_LABELS: readonly (readonly [Exclude<keyof ProofCheckTall
 export function formatChecksHeadline(checks: ProofCheckTally, waivers: number): string {
   const tiers = CHECK_TIER_LABELS.filter(([key]) => checks[key] > 0).map(([key, label]) => `${checks[key]} ${label}`)
   const proven = checks.total > 0 && checks.passed === checks.total && checks.bounded === 0 && checks.sampled === 0 && checks.waived === 0 && checks.unverified === 0
-  const head = `${checks.passed}/${checks.total} checks`
+  const head = `${checks.passed}/${checks.total} gate checks`
   if (proven) return `${head} verified (${tiers.join(', ')})`
   return `${head} passed (${[...(tiers.length > 0 ? [tiers.join(', ')] : []), pluralize(waivers, 'waiver')].join(' · ')})`
 }
@@ -2455,8 +2455,10 @@ export function formatChecksHeadline(checks: ProofCheckTally, waivers: number): 
  */
 export function formatMutantsPhrase(killed: number, tested: number | undefined, sites?: number, selfHealed?: number): string {
   const head = tested === undefined ? (killed > 0 ? `mutants ${killed} killed` : 'mutants none tested') : tested === 0 ? 'mutants none tested' : `mutants ${killed}/${tested} killed`
-  const detail = [...(tested !== undefined && tested > 0 && sites !== undefined && sites > 0 ? [`${tested}/${sites} sites`] : []), ...(selfHealed !== undefined && selfHealed > 0 ? [`${selfHealed} self-healed`] : [])]
-  return detail.length === 0 ? head : `${head} (${detail.join(' · ')})`
+  const detail = tested !== undefined && tested > 0 && sites !== undefined && sites > 0 ? ` (${tested}/${sites} sites)` : ''
+  // v0.1.18 (run 27): "(9/10 sites · 2 self-healed)" read as two mutants that needed a retry; it
+  // counts tasks whose gate repair (gatefix) passed, so it stands outside the mutants phrase.
+  return `${head}${detail}${selfHealed !== undefined && selfHealed > 0 ? ` · ${pluralize(selfHealed, 'gate repair')} passed` : ''}`
 }
 
 /**
@@ -2471,7 +2473,7 @@ export function formatProofsLine(summary: ProofSummaryFacts, width = WAKE_PROMPT
   const t = summary.tiers ?? { exhaustive: 0, bounded: 0, sampled: summary.verified }
   const tiers = ([['exhaustive', t.exhaustive], ['bounded (not a proof)', t.bounded], ['sampled', t.sampled]] as const).filter(([, n]) => n > 0).map(([name, n]) => `${n} ${name}`)
   const mutants = formatMutantsPhrase(summary.killed, summary.mutants_tested, summary.mutant_sites, summary.self_healed)
-  const verified = [`Proofs: ${summary.verified}/${summary.total} verified${tiers.length > 0 ? ` (${tiers.join(', ')})` : ''}`, ...(summary.red > 0 ? [`red-on-base ${summary.red}`] : [])].join(' · ')
+  const verified = [`Proofs: ${summary.verified}/${summary.total} verified${tiers.length > 0 ? ` (${tiers.join(', ')})` : ''}`, ...(summary.gated_tasks !== undefined && summary.gated_tasks > 0 ? [`red-on-base ${summary.red}/${pluralize(summary.gated_tasks, 'task')}`] : summary.red > 0 ? [`red-on-base ${summary.red}`] : [])].join(' · ')
   const tags = summary.waivers === 0 ? [] : summary.tags.filter(tag => /^[a-z0-9_-]{1,12}$/.test(tag))
   const waivers = (n: number, word = 'waivers') => `${word} ${summary.waivers}${n === 0 ? '' : ` (${tags.slice(0, n).join(', ')}${n < tags.length ? ', …' : ''})`}`
   const fit = (lead: string, word = 'waivers'): string | undefined => {
@@ -2544,7 +2546,9 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
       const checks = event.proof_summary?.checks
       const headline = checks === undefined ? `${event.outcomes_proven}/${event.outcomes_total} outcomes passed` : formatChecksHeadline(checks, event.proof_summary?.waivers ?? 0)
       const facts = [...(waves > 0 ? [pluralize(waves, 'wave')] : []), pluralize(event.commits.length, 'commit')]
-      lines.push(`Swarm finished ${mission}: ${headline}.`, `Run: ${facts.join(', ')}.`, formatStagingLine(staging, event.staging_branch))
+      // v0.1.18 (run 27): the panel's tally, labelled, so its "5/5 checks" (the plan's checks) and
+      // the headline's gate checks never read as two counts of one thing.
+      lines.push(`Swarm finished ${mission}: ${headline}.`, `Run: ${facts.join(', ')}.`, `Plan: ${anchors}.`, formatStagingLine(staging, event.staging_branch))
       const rows = matrixRowsOf(event.summary)
       if (rows.length > 0) lines.push('', 'Outcomes and proofs:', ...rows)
       break
@@ -2581,8 +2585,23 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
   if (doors !== undefined) lines.push('', doors)
   const proofs = event.type === 'SUPERVISOR_UNEXPECTED_EXIT' ? undefined : event.proof_summary
   if (proofs !== undefined) lines.push(...(event.type === 'DONE' ? [''] : []), formatProofsLine(proofs, WAKE_PROSE_COLUMNS))
+  if (proofs !== undefined && proofs.verification_disabled !== true) lines.push(...proofGapLines(proofs))
   lines.push('', formatWakeLedger(state))
   return wrapMarkdown(lines.join('\n'), WAKE_PROSE_COLUMNS)
+}
+
+/**
+ * v0.1.18 (run 27): what the proofs line's counts leave out, named. Run 27's wake-up said
+ * "red-on-base 1" and "waivers 0"; Main Chat then said the new proof failed on base for both
+ * tickets, and the BASE_REGRESSION_BROKEN replay it skipped in all 3 waves was never mentioned.
+ */
+export function proofGapLines(proofs: ProofSummaryFacts): string[] {
+  const out: string[] = []
+  const noRed = proofs.no_red_tasks ?? []
+  if (noRed.length > 0) out.push(`No red-on-base proof (tests never shown failing without the change): ${noRed.join(', ')}`)
+  const skipped = proofs.skipped_gates ?? []
+  if (skipped.length > 0) out.push(`Skipped gates: ${skipped.join('; ')}`)
+  return out
 }
 
 /** Well under 90 tokens: the turn's routing hint for Main Chat, by what the Mod knows now. */

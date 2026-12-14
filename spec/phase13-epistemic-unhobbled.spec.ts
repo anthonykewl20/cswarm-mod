@@ -254,7 +254,7 @@ describe('FEAT-39 assurance tiers', () => {
     expect(ledger.coverage).toEqual({ checked_files: 1, uncovered: [] })
     const done = ofType(run.events, 'DONE')[0]
     expect(done?.proof_summary?.tiers).toEqual({ exhaustive: 1, bounded: 0, sampled: 0 })
-    expect(formatProofsLine(done!.proof_summary!)).toMatch(/^Proofs: 1\/1 verified \(1 exhaustive\) · mutants [1-9]\d*\/[1-9]\d* killed \([1-9]\d*\/[1-9]\d* sites\) · waivers /)
+    expect(formatProofsLine(done!.proof_summary!)).toMatch(/^Proofs: 1\/1 verified \(1 exhaustive\) · red-on-base 0\/1 task\nProof gates: mutants [1-9]\d*\/[1-9]\d* killed \([1-9]\d*\/[1-9]\d* sites\) · waivers /)
     expect(run.board.decisions.some(item => item.decision.startsWith('PROPERTY_MUTANTS PR-1: 1 killed'))).toBe(true)
   })
 

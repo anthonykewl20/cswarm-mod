@@ -726,6 +726,11 @@ export type ProofSummary = ProofSummaryBase & {
   mutant_sites: number
   /** v0.1.16 (100x): worker gate failures a gatefix turned green. */
   self_healed: number
+  /** v0.1.18 (run 27): tasks the proof gates checked, and those of them with no red-on-base proof. */
+  gated_tasks: number
+  no_red_tasks: string[]
+  /** v0.1.18 (run 27): SKIPPED integration gates, e.g. `BASE_REGRESSION_BROKEN in waves 1, 2, 3 (…)`. */
+  skipped_gates: string[]
 }
 type ProofSummaryBase = { verified: number; total: number; red: number; killed: number; mutants_tested: number; waivers: number; tags: string[] }
 
@@ -777,5 +782,34 @@ export function summarizeProofLedger(ledger: ProofLedger, proofs: readonly Pick<
     checks: checkTally(ledger, verifyRows),
     mutant_sites: Math.max(summary.total_mutable_sites ?? 0, tested),
     self_healed: ledger.gate_repairs_succeeded ?? 0,
+    ...redCoverage(ledger),
+    skipped_gates: skippedGates(ledger),
   }
+}
+
+/**
+ * v0.1.18 (run 27): of the tasks the proof gates checked, those with no red-on-base proof. Run 27's
+ * wake-up said "red-on-base 1" and Main Chat told the user the new proof failed on base for both
+ * tickets; #4150's task was a feature and had none.
+ */
+function redCoverage(ledger: ProofLedger): { gated_tasks: number; no_red_tasks: string[] } {
+  const ids = [...new Set((ledger.task_checks ?? []).map(check => check.task_id))]
+  const red = new Set((ledger.mutant_results ?? []).filter(result => result.red_on_base).map(result => result.scope_id))
+  return { gated_tasks: ids.length, no_red_tasks: ids.filter(id => !red.has(id)).slice(0, 12) }
+}
+
+/** v0.1.18 (run 27): every SKIPPED integration gate, grouped by gate and reason, never hidden. */
+function skippedGates(ledger: ProofLedger): string[] {
+  const groups = new Map<string, { gate: string; detail: string; waves: Set<number> }>()
+  for (const item of ledger.integration_checks ?? []) {
+    if (item.status !== 'SKIPPED') continue
+    const key = `${item.gate}\0${item.detail}`
+    const group = groups.get(key) ?? { gate: item.gate, detail: item.detail, waves: new Set<number>() }
+    group.waves.add(item.wave)
+    groups.set(key, group)
+  }
+  return [...groups.values()].slice(0, 12).map(({ gate, detail, waves }) => {
+    const list = [...waves].sort((a, b) => a - b)
+    return `${gate} in ${list.length === 1 ? 'wave' : 'waves'} ${list.join(', ')} (${detail})`.slice(0, 300)
+  })
 }
