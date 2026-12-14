@@ -9,6 +9,8 @@ import { describe, expect, it } from 'vitest'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
 import { formatChecksHeadline, formatProofsLine, proofGapLines, WAKE_PROSE_COLUMNS } from '../shared/ui-state'
 import { summarizeProofLedger } from '../supervisor/proof-ledger'
+import { stripVerifyNoise } from '../supervisor/deterministic-runner'
+import { failingTestCasesOf, failingTestsOf } from '../supervisor/verify-probe'
 import type { ProofLedger } from '../supervisor/proof-ledger'
 import { SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 
@@ -69,5 +71,87 @@ describe('2. run 27 wake-up: every count says what it counts, and no gate gap is
   })
   it('a skipped gate is named with its waves and reason', () => {
     expect(text).toContain('Skipped gates: BASE_REGRESSION_BROKEN in waves 1, 2, 3 (the mission allows breaking test edits)')
+  })
+})
+
+describe('3. test-runner parsing: a risky test is not a failure, and each runner names its failing cases', () => {
+  // Real PHPUnit output (run 27, .swarm/logs/verify-w2-T2b-unit-tests-two-rounds-1.log) has a numbered
+  // "There was 1 risky test:" section after the failures; 15 run logs carry one. failingTestCasesOf
+  // counted every numbered "N) Class::method" line, so a risky (passing) test read as failing. The
+  // turn-limit progress check needs every failing case after the continuation to have failed before:
+  // a new risky test written by the worker vetoed real progress (5 -> 2 failing became "no progress").
+  const phpunit = [
+    'PHPUnit 11.5.1 by Sebastian Bergmann and contributors.',
+    '',
+    'F.R.FF                                                              6 / 6 (100%)',
+    '',
+    'There were 3 failures:',
+    '',
+    '1) Tests\\Unit\\FooTest::test_a',
+    'Failed asserting that false is true.',
+    '',
+    '2) Tests\\Unit\\FooTest::test_rounds with data set "standard" (false, true)',
+    'Failed asserting that two strings are identical.',
+    '',
+    '3) Tests\\Unit\\FooTest::test_rounds with data set "apex" (false, true)',
+    'Failed asserting that two strings are identical.',
+    '',
+    '--',
+    '',
+    'There was 1 risky test:',
+    '',
+    '1) Tests\\Unit\\BarTest::test_new_helper',
+    'This test did not perform any assertions',
+    '',
+    '/app/tests/Unit/BarTest.php:20',
+    '',
+    'FAILURES!',
+    'Tests: 6, Assertions: 5, Failures: 3, Risky: 1.',
+  ].join('\n')
+
+  it('PHPUnit: risky tests are not failing; data sets stay distinct cases, as the docstring promises', () => {
+    expect(failingTestCasesOf(phpunit)).toEqual(['Tests\\Unit\\FooTest::test_a', 'Tests\\Unit\\FooTest::test_rounds with data set "standard"', 'Tests\\Unit\\FooTest::test_rounds with data set "apex"'])
+    // PLAN_VERIFY_CMD_PREEXISTING_RED would name BarTest as red on the base.
+    expect(failingTestsOf(phpunit)).toEqual(['FooTest'])
+  })
+
+  it('PHPUnit errors count, warnings / deprecations / skipped / incomplete do not', () => {
+    const out = ['There was 1 error:', '', '1) Tests\\A\\ErrTest::test_boom', 'Error: boom', '', 'There was 1 warning:', '', '1) Tests\\A\\WarnTest::test_w', 'warn', '', 'There was 1 skipped test:', '', '1) Tests\\A\\SkipTest::test_s', '', 'There was 1 incomplete test:', '', '1) Tests\\A\\IncTest::test_i', '', '1 test triggered 1 deprecation:', '', '1) Tests\\A\\DepTest::test_d', ''].join('\n')
+    expect(failingTestCasesOf(out)).toEqual(['Tests\\A\\ErrTest::test_boom'])
+    expect(failingTestsOf(out)).toEqual(['ErrTest'])
+  })
+
+  it('pytest: FAILED and ERROR lines, parametrized ids with spaces, xfail not counted', () => {
+    const out = [
+      '=========================== short test summary info ============================',
+      'FAILED tests/test_calc.py::test_add[1 + 1] - assert 3 == 2',
+      'FAILED tests/test_calc.py::TestDiv::test_zero - ZeroDivisionError',
+      'ERROR tests/test_db.py::test_query - fixture \'db\' not found',
+      'ERROR tests/test_broken.py - ModuleNotFoundError: No module named \'x\'',
+      'XFAIL tests/test_calc.py::test_known - reason: bug 12',
+      '============ 2 failed, 5 passed, 1 xfailed, 2 errors in 0.12s =============',
+    ].join('\n')
+    expect(failingTestCasesOf(out)).toEqual(['tests/test_calc.py::test_add[1 + 1]', 'tests/test_calc.py::TestDiv::test_zero', 'tests/test_db.py::test_query', 'tests/test_broken.py'])
+    expect(failingTestsOf(out)).toEqual(['tests/test_calc.py', 'tests/test_db.py', 'tests/test_broken.py'])
+  })
+
+  it('go test, cargo test and node:test TAP name their failing cases', () => {
+    const go = ['=== RUN   TestParse', '--- FAIL: TestParse (0.00s)', '    --- FAIL: TestParse/empty_input (0.00s)', '        parse_test.go:12: got 1', '--- PASS: TestOk (0.00s)', 'FAIL', 'FAIL\texample.com/x/parse\t0.004s'].join('\n')
+    expect(failingTestCasesOf(go)).toEqual(['TestParse', 'TestParse/empty_input'])
+    const cargo = ['running 3 tests', 'test tests::adds ... ok', 'test tests::divides ... FAILED', 'test parser::tests::empty ... FAILED', '', 'failures:', '', 'failures:', '    tests::divides', '    parser::tests::empty', '', 'test result: FAILED. 1 passed; 2 failed; 0 ignored'].join('\n')
+    expect(failingTestCasesOf(cargo)).toEqual(['tests::divides', 'parser::tests::empty'])
+    const tap = ['TAP version 13', '# Subtest: adds', 'ok 1 - adds', '# Subtest: divides', 'not ok 2 - divides', '  ---', '  duration_ms: 0.4', '  ...', 'not ok 3 - parses # TODO later', '1..3'].join('\n')
+    expect(failingTestCasesOf(tap)).toEqual(['divides'])
+  })
+
+  it('jest names each failing case by its ● header', () => {
+    const jest = [' FAIL  src/sum.test.js', '  sum', '    ✕ adds (3 ms)', '    ✓ subtracts', '', '  ● sum › adds', '', '    expect(received).toBe(expected)', '', 'Tests:       1 failed, 1 passed, 2 total'].join('\n')
+    expect(failingTestCasesOf(jest)).toEqual(['sum › adds'])
+    expect(failingTestsOf(jest)).toEqual(['src/sum.test.js'])
+  })
+
+  it('the noise filter keeps every failing-case line of an ANSI-coloured PHPUnit log', () => {
+    const coloured = phpunit.replace('FAILURES!', '\u001b[37;41mFAILURES!\u001b[0m').replace('There were 3 failures:', '\u001b[1mThere were 3 failures:\u001b[22m')
+    expect(failingTestCasesOf(stripVerifyNoise(coloured))).toHaveLength(3)
   })
 })
