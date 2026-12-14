@@ -1,7 +1,8 @@
 // v0.1.18 deep tests, failing-first. Each block reproduces a bug a user hits, from a real artifact
 // (the v0.1.17 run-27 .swarm/ of /tmp/mightybox-v0117-live) or from a spec, and goes red when its
 // fix is reverted.
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { describe, expect, it } from 'vitest'
@@ -14,7 +15,7 @@ import { parseHunks } from '../supervisor/slice-drift'
 import { formatChecksHeadline, formatProofsLine, proofGapLines, WAKE_PROSE_COLUMNS } from '../shared/ui-state'
 import { summarizeProofLedger } from '../supervisor/proof-ledger'
 import { runDeterministicCommand, stripVerifyNoise, toolchainEnv } from '../supervisor/deterministic-runner'
-import { tempDir } from './helpers'
+import { PLUGIN_ROOT, tempDir } from './helpers'
 import { failingTestCasesOf, failingTestsOf } from '../supervisor/verify-probe'
 import type { ProofLedger } from '../supervisor/proof-ledger'
 import { SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
@@ -423,5 +424,42 @@ describe('10. Python editable installs: verify imports the worktree\'s source, n
     const run = await runDeterministicCommand({ cmd: 'printf %s "$PYTHONPATH"', cwd: wt, logPath, env: { ...process.env, PYTHONPATH: '/already/there' }, ...toolchainEnv(wt, repo) })
     expect(run.exitCode).toBe(0)
     expect(readFileSync(logPath, 'utf8')).toContain(`${join(wt, 'src')}:${join(wt, 'libs', 'shared')}:/already/there`)
+  })
+})
+
+describe('11. a supervisor whose session died finishes its run instead of crashing on the next event write', () => {
+  // supervisor/cli.ts write() is process.stdout.write with no 'error' handler. When Claude Code dies
+  // hard (no SIGTERM: a crash, a killed terminal) the event pipe's reader is gone and the next event
+  // raises an unhandled EPIPE: the supervisor exits wherever it is, e.g. between a staging merge and
+  // the board write that records it, leaving an orphaned board for /swarm-reset.
+  const BUNDLE = join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs')
+  async function child(guard: boolean): Promise<{ code: number | null; survived: boolean; stderr: string }> {
+    const marker = join(tempDir(), 'survived')
+    const script = `
+      const cli = await import(${JSON.stringify(BUNDLE)})
+      if (${guard}) cli.guardStdoutPipe()
+      const { writeFileSync } = await import('node:fs')
+      await new Promise(resolve => setTimeout(resolve, 300))
+      for (let i = 0; i < 50; i++) { process.stdout.write('{"type":"PROGRESS"}\\n'); await new Promise(resolve => setTimeout(resolve, 10)) }
+      writeFileSync(${JSON.stringify(marker)}, 'yes')`
+    const proc = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stderr = ''
+    proc.stderr.on('data', chunk => (stderr += String(chunk)))
+    proc.stdout.destroy()
+    const code = await new Promise<number | null>(resolve => proc.on('exit', resolve))
+    return { code, survived: existsSync(marker), stderr }
+  }
+
+  it('without the guard the child dies of EPIPE (the reproduction)', { timeout: SLOW }, async () => {
+    const bare = await child(false)
+    expect(bare.survived).toBe(false)
+    expect(bare.stderr).toMatch(/EPIPE/)
+  })
+
+  it('guardStdoutPipe: writes after the reader is gone are dropped and the process finishes', { timeout: SLOW }, async () => {
+    const guarded = await child(true)
+    expect(guarded.stderr).toBe('')
+    expect(guarded.survived).toBe(true)
+    expect(guarded.code).toBe(0)
   })
 })
