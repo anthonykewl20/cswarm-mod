@@ -824,3 +824,58 @@ describe('20. a terminal reset leaves no worker worktree or branch for the next 
     expect(repo.git('branch', '--list', 'swarm-wt/*').trim()).toBe('')
   })
 })
+
+describe('21. calledSignatureWindows: TS/JS class methods, and the class the test uses', () => {
+  // SIGNATURE_DECLARATIONS knew PHP `public function`, exported JS/TS functions and Python `def`, but
+  // no TS/JS class method, so a test calling `service.computeHealth(site, disabled)` saw no signature.
+  // And a method name declared in two classes of one file injected both, the wrong class's included.
+  const lineOf = (text: string, needle: string) => text.split('\n').findIndex(line => line.includes(needle)) + 1
+  const far = (n: number) => Array.from({ length: n }, (_, index) => `  // filler ${index}`).join('\n')
+
+  it('a TS class method: the implementation (parens closed, then `{` or `: Type {`), never an overload ending in `;`', () => {
+    const src = [
+      'export class HealthService {',
+      far(40),
+      '  computeHealth(site: Site): Health;',
+      '  computeHealth(site: Site, disabled: string[]): Health;',
+      '  async computeHealth(',
+      '    site: Site,',
+      '    disabled: string[] = [],',
+      '  ): Promise<Health> {',
+      '    if (disabled.length > 0) {',
+      '      return this.partial(site)',
+      '    }',
+      '    return this.full(site)',
+      '  }',
+      far(40),
+      '  private partial(site: Site) {',
+      '    return {}',
+      '  }',
+      '}',
+      '',
+    ].join('\n')
+    const test = "import { HealthService } from '../src/health'\ntest('x', () => { new HealthService().computeHealth(site, ['app']) })\n"
+    const windows = calledSignatureWindows('src/health.ts', src, [{ start: 1, end: 3 }], [test])
+    const impl = lineOf(src, 'async computeHealth(')
+    expect(windows).toEqual([{ start: impl, end: impl + 3 }])
+    // A method the test never calls, and the `if (` / `return this.` lines, are no declaration.
+    expect(calledSignatureWindows('src/health.ts', src, [{ start: 1, end: 3 }], ["test('y', () => partial())\n"])).toEqual([])
+  })
+
+  it('a JS class method ending `) {` is found; its body statements are not', () => {
+    const src = `export class Repo {\n${far(30)}\n  save(record, options = { force: false }) {\n    validate(record)\n    return this.store.put(record)\n  }\n}\n`
+    const windows = calledSignatureWindows('src/repo.js', src, [{ start: 1, end: 2 }], ["repo.save(row)\nvalidate(x)\n"])
+    expect(windows).toEqual([{ start: lineOf(src, 'save(record'), end: lineOf(src, 'save(record') }])
+  })
+
+  it('two classes declare run(): only the class the test uses is injected (PHP and TS)', () => {
+    const php = `<?php\nclass Alpha\n{\n${far(30)}\n    public function run($x)\n    {\n        return $x;\n    }\n}\n\nclass Beta\n{\n${far(30)}\n    public function run($y, $z = null)\n    {\n        return $y;\n    }\n}\n`
+    const phpTest = "<?php\n$beta = new Beta();\n$beta->run(1, 2);\n"
+    expect(calledSignatureWindows('src/Jobs.php', php, [{ start: 1, end: 1 }], [phpTest])).toEqual([{ start: lineOf(php, 'function run($y'), end: lineOf(php, 'function run($y') }])
+    const ts = `export class Alpha {\n${far(30)}\n  run(x: number): number {\n    return x\n  }\n}\n\nexport class Beta {\n${far(30)}\n  run(y: number, z?: number): number {\n    return y\n  }\n}\n`
+    const tsTest = "import { Beta } from '../src/jobs'\nnew Beta().run(1, 2)\n"
+    expect(calledSignatureWindows('src/jobs.ts', ts, [{ start: 1, end: 1 }], [tsTest])).toEqual([{ start: lineOf(ts, 'run(y'), end: lineOf(ts, 'run(y') }])
+    // A test that names neither class keeps every declaration (no guess).
+    expect(calledSignatureWindows('src/jobs.ts', ts, [{ start: 1, end: 1 }], ['factory().run(1)\n'])).toHaveLength(2)
+  })
+})
