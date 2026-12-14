@@ -43,6 +43,12 @@ export type VerifyProbeOptions = {
   missionCorpus?: string
   /** The mission's own verify and proof commands: narrowing a task cannot fix one of these. */
   missionCommands?: readonly string[]
+  /**
+   * v0.1.18 (user decision): node:test files and go packages are named for a task's plan check only.
+   * The mission-proof check passes `false`: a test written first, red on the base until the mission
+   * lands, stays allowed there for those runners.
+   */
+  nameNodeAndGo?: boolean
 }
 
 export type VerifyProbeIssue = { code: typeof PLAN_VERIFY_CMD_BROKEN_ON_BASE | typeof PLAN_VERIFY_CMD_PREEXISTING_RED; message: string; task_id: string }
@@ -119,7 +125,10 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
         // The excerpt stands in.
       }
       const verdict = classifyBaselineProbe({ exitCode: run.exitCode, timedOut: run.timedOut, output })
-      const failing = verdict.verdict === 'failing' ? failingTestsOf(output) : []
+      // v0.1.18: an absolute node:test path is named relative to the repo, as the task's edit targets are.
+      const root = `${options.cwd.replace(/\/+$/, '')}/`
+      const nodeGo = options.nameNodeAndGo !== false
+      const failing = verdict.verdict === 'failing' ? [...failingTestsOf(output, nodeGo).map(name => (name.startsWith(root) ? name.slice(root.length) : name)), ...(nodeGo ? goFailingPackageDirs(output, options.cwd) : [])] : []
       result = { verdict: verdict.verdict, exitCode: run.exitCode, durationMs: run.durationMs, ...(verdict.evidence === undefined ? {} : { evidence: verdict.evidence }), ...(failing.length === 0 ? {} : { failing }) }
       options.cache.set(key, result)
     }
@@ -167,9 +176,10 @@ function phpunitFailingSection(line: string, current: boolean): boolean {
 /**
  * The failing tests a runner names: PHPUnit/Pest `1) Ns\\ClassTest::method` (the class, error and
  * failure sections only), pytest `FAILED path::name` / `ERROR path[::name]`, Jest/Vitest ` FAIL  path`
- * (the file). Deduplicated, in output order.
+ * (the file), v0.1.18 node:test `test at path:line:col` (the file). Deduplicated, in output order.
+ * go packages need the repo's module path: goFailingPackageDirs.
  */
-export function failingTestsOf(output: string): string[] {
+export function failingTestsOf(output: string, nameNode = true): string[] {
   const out = new Set<string>()
   let failing = true
   for (const line of output.split('\n')) {
@@ -177,7 +187,8 @@ export function failingTestsOf(output: string): string[] {
     const php = failing ? /^\d+\) (?:[A-Za-z_][\w]*\\)*([A-Za-z_]\w*)::\w+/.exec(line) : null
     const py = /^(?:FAILED|ERROR) ([\w./-]+\.py)(?:::| - |\s*$)/.exec(line)
     const js = /^\s*FAIL\s+([\w./-]+\.[cm]?[jt]sx?)\b/.exec(line)
-    const name = php?.[1] ?? py?.[1] ?? js?.[1]
+    const node = nameNode && /^test at (?:file:\/\/)?(\S+?\.[cm]?[jt]sx?):\d+:\d+\s*$/.exec(line)
+    const name = php?.[1] ?? py?.[1] ?? js?.[1] ?? (node ? node[1] : undefined)
     if (name !== undefined) out.add(name)
     if (out.size >= FAILING_TESTS_MAX) break
   }
@@ -210,8 +221,36 @@ export function failingTestCasesOf(output: string): string[] {
   return [...out]
 }
 
-/** A red test is the task's work when the task edits its file or the mission names it. */
+/**
+ * v0.1.18: the repo directories (`pkg/calc/`, the root `./`) of the go packages `go test` reports
+ * `FAIL\t<import path>`, mapped through the root go.mod's module path. A package outside that module
+ * is left out: it cannot be tied to a task's files (the probe then fails open, as before).
+ */
+export function goFailingPackageDirs(output: string, repoRoot: string): string[] {
+  let module: string | undefined
+  try {
+    module = /^module\s+(\S+)/m.exec(readFileSync(join(repoRoot, 'go.mod'), 'utf8'))?.[1]
+  } catch {
+    return []
+  }
+  if (module === undefined) return []
+  const out = new Set<string>()
+  for (const hit of output.matchAll(/^FAIL\s+(\S+)\s+(?:[\d.]+s|\[[^\]\n]+\])\s*$/gm)) {
+    const path = hit[1] as string
+    if (path === module) out.add('./')
+    else if (path.startsWith(`${module}/`)) out.add(`${path.slice(module.length + 1)}/`)
+    if (out.size >= FAILING_TESTS_MAX) break
+  }
+  return [...out]
+}
+
+/** A red test is the task's work when the task edits its file (v0.1.18: or, for a go package dir, a file in it) or the mission names it. */
 function testIsTheWork(name: string, editTargets: readonly string[], corpus: string): boolean {
+  if (name.endsWith('/')) {
+    const dir = name === './' ? '' : name
+    if (editTargets.some(path => (dir === '' ? !path.includes('/') : path.startsWith(dir)))) return true
+    return dir !== '' && corpus.includes(dir.slice(0, -1))
+  }
   const stem = (name.split('/').pop() ?? name).replace(/\.[^.]+$/, '')
   if (editTargets.some(path => path === name || (path.split('/').pop() ?? '').replace(/\.[^.]+$/, '') === stem)) return true
   return corpus.includes(name) || new RegExp(`\\b${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(corpus)

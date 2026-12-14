@@ -43,11 +43,14 @@ const done = (req: AgentTransportRequest, files: Files): Partial_ => {
 }
 const plan = (targets: string[], verify = VERIFY, mode = 'feature') => (req: AgentTransportRequest) =>
   planVia(req, [{ ...cand('T1', { edit_targets: targets, verify_cmd: verify, produces_proofs: ['PR-1'] }), task_mode: mode, test_seam: 'the module', spec_card: CARD } as never])
-const mission = (pr = VERIFY) => missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: pr }]))
-const one = async (repo: ReturnType<typeof repoWith>, targets: string[], files: Files | ((req: AgentTransportRequest) => Files), options: { verify?: string; pr?: string; mode?: string } = {}) => {
+// v0.1.18: a node:test file red on the base that the task does not edit is now PLAN_VERIFY_CMD_PREEXISTING_RED
+// unless the mission names it; the fence specs below name theirs (`goal`), as a real test-first mission would.
+const PKG_GOAL = 'Bump the version so test/pkg.test.js passes'
+const mission = (pr = VERIFY, goal?: string) => missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: pr }]), goal === undefined ? {} : { goal })
+const one = async (repo: ReturnType<typeof repoWith>, targets: string[], files: Files | ((req: AgentTransportRequest) => Files), options: { verify?: string; pr?: string; mode?: string; goal?: string } = {}) => {
   const verify = options.verify ?? VERIFY
   const transport = new ScriptedTransport({ orchestrator: plan(targets, verify, options.mode), worker: req => done(req, typeof files === 'function' ? files(req) : files) })
-  return { run: await runMission(repo, mission(options.pr ?? verify), transport), transport }
+  return { run: await runMission(repo, mission(options.pr ?? verify, options.goal), transport), transport }
 }
 const gatefixes = (transport: ScriptedTransport) => transport.ids().filter(id => id === 'w1-T1-gatefix').length
 const decisions = (run: Awaited<ReturnType<typeof runMission>>) => run.board.decisions.map(item => item.decision).join('\n')
@@ -263,7 +266,7 @@ describe('P0-3 r3: waivers, the PR-* fence and the repair (F18-F20, P1, P2, P13)
       orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: ['package.json'], verify_cmd: VERIFY, produces_proofs: ['PR-1', 'PR-2'] }), task_mode: 'feature', test_seam: 'the module', spec_card: CARD } as never]),
       worker: req => done(req, { 'package.json': worker }),
     })
-    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: pr }, { id: 'PR-2', cmd: `cp package.json ${seen}` }])), transport)
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: pr }, { id: 'PR-2', cmd: `cp package.json ${seen}` }]), { goal: PKG_GOAL }), transport)
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: non-JS one-way door: PR-1 modified package\.json \(bytes restored\)/)
     expect(readFileSync(seen, 'utf8')).toBe(worker)
@@ -277,21 +280,21 @@ describe('P0-3 r3: waivers, the PR-* fence and the repair (F18-F20, P1, P2, P13)
       orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: ['package.json', 'src/gen.js'], verify_cmd: VERIFY, produces_proofs: ['PR-1', 'PR-2'] }), task_mode: 'feature', test_seam: 'the module', spec_card: CARD } as never]),
       worker: req => done(req, { 'package.json': PKG.replace('1.0.0', '1.1.0') }),
     })
-    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: `${VERIFY} && echo "export const g = 1" > src/gen.js` }, { id: 'PR-2', cmd: `test -f src/gen.js && touch ${seen} || true` }])), transport)
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: `${VERIFY} && echo "export const g = 1" > src/gen.js` }, { id: 'PR-2', cmd: `test -f src/gen.js && touch ${seen} || true` }]), { goal: PKG_GOAL }), transport)
     expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: non-JS one-way door: PR-1 modified src\/gen\.js \(bytes restored\)/)
     expect(existsSync(seen)).toBe(false)
   })
 
   it('P1: a PR-* that rewrites a tracked file outside the edit targets is refused and restored', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'package.json': PKG, 'README.md': '# shop\n', 'test/pkg.test.js': fileTest('package.json', '1\\.1\\.0') })
-    const { run } = await one(repo, ['package.json'], { 'package.json': PKG.replace('1.0.0', '1.1.0') }, { pr: `${VERIFY} && echo hacked > README.md` })
+    const { run } = await one(repo, ['package.json'], { 'package.json': PKG.replace('1.0.0', '1.1.0') }, { pr: `${VERIFY} && echo hacked > README.md`, goal: PKG_GOAL })
     expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: non-JS one-way door: PR-1 modified README\.md \(bytes restored\)/)
   })
 
   it('F19: a ~350-char verify_cmd does not lose the plan fault: still no gatefix', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'package.json': PKG, 'README.md': '# shop\n', 'test/pkg.test.js': fileTest('package.json', '1\\.1\\.0') })
     const verify = `${VERIFY} && echo ${'x'.repeat(340)}`
-    const { run, transport } = await one(repo, ['package.json'], { 'package.json': PKG.replace('1.0.0', '1.1.0') }, { verify, pr: `${VERIFY} && echo hacked > README.md` })
+    const { run, transport } = await one(repo, ['package.json'], { 'package.json': PKG.replace('1.0.0', '1.1.0') }, { verify, pr: `${VERIFY} && echo hacked > README.md`, goal: PKG_GOAL })
     expect(run.result.status).toBe('FAILED')
     expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: /)
     expect(gatefixes(transport)).toBe(0)

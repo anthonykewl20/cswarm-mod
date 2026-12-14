@@ -1705,7 +1705,7 @@ export class SwarmEngine {
     const scope = (mission.scope ?? []).filter((path): path is string => typeof path === 'string')
     const issues = await probeVerifyCommands(
       proofs.map(proof => ({ task_id: proof.id, verify_cmd: proof.cmd, contract: '', edit_targets: scope })),
-      { ...this.verifyProbeOptions(), missionCorpus: missionCorpusOf(this.repoRoot, mission as never) },
+      { ...this.verifyProbeOptions(), missionCorpus: missionCorpusOf(this.repoRoot, mission as never), nameNodeAndGo: false },
     )
     const red = issues.filter(issue => issue.code === PLAN_VERIFY_CMD_PREEXISTING_RED)
     if (red.length === 0) return undefined
