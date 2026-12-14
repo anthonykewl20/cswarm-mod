@@ -42,6 +42,7 @@ import type {
   FixDisposition,
   BoardState,
   BoardStatus,
+  BoardWave,
   BudgetMeasurement,
   LedgerRole,
   MatrixEntry,
@@ -382,7 +383,7 @@ export function reviewScopeOf(board: Pick<BoardState, 'waves' | 'tasks' | 'outco
 }
 
 /** v0.1.16: setup refusals where the run never started, so no mission row is written. */
-const NOT_STARTED_CODES: ReadonlySet<string> = new Set(['BOARD_EXISTS', 'BOARD_NOT_PLANNED', 'BOARD_NOT_RESUMABLE'])
+const NOT_STARTED_CODES: ReadonlySet<string> = new Set(['BOARD_EXISTS', 'BOARD_NOT_PLANNED', 'BOARD_NOT_RESUMABLE', 'ALREADY_RUNNING'])
 
 /** v0.1.16: the board's orchestrator tokens on the attempt rows' total_billed_tokens basis (fresh + cache read + cache write + output). */
 /** The failure code a stop reason leads with (`VERIFY_FAILED: ...` -> `VERIFY_FAILED`). */
@@ -688,17 +689,34 @@ export class SwarmEngine {
     const refuse = (why: string): never => {
       throw new CswarmError('RERUN_NOT_ALLOWED', `${why}; /swarm-reset and stage the mission again`)
     }
-    const code = failureCodeOf(board.escalation?.reason ?? '')
-    if (board.status !== 'FAILED' && !(board.status === 'BLOCKED' && code === 'RATE_LIMITED')) refuse(`the run is ${board.status}${code === '' ? '' : ` (${code})`}: only a FAILED run or a rate limit is re-run`)
-    if (board.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))) refuse('this mission was re-run once already')
-    const wave = board.wave_number
-    const entry = board.waves[wave - 1]
-    if (entry === undefined) return refuse('the run stopped before a wave ran')
-    if (entry.task_ids.some(id => board.tasks[id]?.status === 'DONE')) refuse(`wave ${wave} kept verified work (PARTIAL_WAVE_MERGE)`)
+    // v0.1.18: judged on the board under the lock too (two re-runs started together both passed a
+    // check made before it, and both rewound); this early read only refuses before any setup.
+    const judge = (current: BoardState): { code: string; wave: number; entry: BoardWave } => {
+      const code = failureCodeOf(current.escalation?.reason ?? '')
+      if (current.status !== 'FAILED' && !(current.status === 'BLOCKED' && code === 'RATE_LIMITED')) refuse(`the run is ${current.status}${code === '' ? '' : ` (${code})`}: only a FAILED run or a rate limit is re-run`)
+      if (current.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))) refuse('this mission was re-run once already')
+      const wave = current.wave_number
+      const entry = current.waves[wave - 1]
+      if (entry === undefined) return refuse('the run stopped before a wave ran')
+      if (entry.task_ids.some(id => current.tasks[id]?.status === 'DONE')) refuse(`wave ${wave} kept verified work (PARTIAL_WAVE_MERGE)`)
+      return { code, wave, entry }
+    }
+    judge(board)
+    let raced: unknown
     await this.guardSetup(async () => {
       await updateBoard(
         this.repoRoot,
         draft => {
+          let judged: ReturnType<typeof judge>
+          try {
+            judged = judge(draft)
+          } catch (error) {
+            // Refused like the early check: no setup ran, so no BLOCKED event and no outcome row.
+            raced = error
+            return
+          }
+          const { code, wave, entry } = judged
+          const stoppedAs = draft.status
           draft.status = wave === 1 ? 'APPROVED' : 'WAVE_ROLLOVER'
           draft.wave_number = wave - 1
           const rewound = draft.waves[wave - 1]
@@ -714,11 +732,12 @@ export class SwarmEngine {
             if (task !== undefined) Object.assign(task, { status: 'QUEUED', current_action: '', turn: 0, step_context_tokens: 0 })
           }
           delete draft.escalation
-          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${RERUN_DECISION} ${board.run_id ?? 'run'}: ${entry.task_ids.join(', ')} once more from ${board.staging_branch} after ${code || board.status}`, 600) })
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${RERUN_DECISION} ${draft.run_id ?? 'run'}: ${entry.task_ids.join(', ')} once more from ${draft.staging_branch} after ${code || stoppedAs}`, 600) })
         },
         { now: this.now() },
       )
     })
+    if (raced !== undefined) throw raced
     this.runSuffix = '-rerun1'
     return this.runFromBoard()
   }
@@ -732,6 +751,13 @@ export class SwarmEngine {
     this.loadRunBase()
     this.runId = newRunId(this.now())
     sweepRedCheckWorktrees(this.repoRoot)
+    // v0.1.18: never a second supervisor over a live one (another session resuming between waves).
+    const otherSupervisor = (current: BoardState): void => {
+      if (current.supervisor_pid !== undefined && current.supervisor_pid !== process.pid && isSupervisorAlive(current)) {
+        throw new CswarmError('ALREADY_RUNNING', `mission ${current.mission.mission_id} is ${current.status} under live supervisor pid ${current.supervisor_pid}; /swarm-abort it first`)
+      }
+    }
+    otherSupervisor(board)
     await this.guardSetup(async () => {
       if (board.total_waves < 1) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
       if (board.status !== 'APPROVED' && board.status !== 'WAVE_ROLLOVER') {
@@ -742,15 +768,20 @@ export class SwarmEngine {
       }
       loadVerifiedPackets(this.repoRoot, board)
       ensureSwarmDir(this.repoRoot)
+      // v0.1.18: the board is claimed under the lock before _staging is touched, so a refused resume
+      // (ALREADY_RUNNING) never owns, and never tears down, a live supervisor's staging worktree.
+      await this.transact(draft => {
+        otherSupervisor(draft)
+        draft.supervisor_pid = process.pid
+        delete draft.supervisor_start_ticks
+        Object.assign(draft, supervisorStartOf(process.pid))
+      })
       rmSync(abortSignalPath(this.repoRoot), { force: true })
       initStagingWorktree(this.repoRoot, this.missionId, board.base_commit, { reuseExisting: true })
       // v0.1.16 (100x): parallel workers' verify/ledger.tsv rows merge line-wise (merge=union).
       ensureLedgerUnionMerge(this.repoRoot)
       this.stagingOwned = true
       await this.transact(draft => {
-        draft.supervisor_pid = process.pid
-        delete draft.supervisor_start_ticks
-        Object.assign(draft, supervisorStartOf(process.pid))
         // v0.1.17 audit: a resume is a new run; the entries it starts carry this id, earlier ones keep theirs.
         draft.run_id = this.runId
       })
@@ -908,6 +939,8 @@ export class SwarmEngine {
         }
       }
       this.releaseStaging()
+      // v0.1.18: a setup that claimed the board for this process and stopped no longer names it.
+      if (!NOT_STARTED_CODES.has(code)) await this.releaseSupervisorPid()
       // v0.1.16: a setup stop after the mission has a board is a terminal BLOCKED run; one refused before it starts (BOARD_EXISTS, BOARD_NOT_*) is not.
       if (!NOT_STARTED_CODES.has(code) && boardStatus !== undefined) await this.recordMissionOutcome('BLOCKED', failureCodeOf(reason))
       this.emitTerminalBlocked({ reason, code: failureCodeOf(reason), ...(boardStatus === undefined ? {} : { board_status: boardStatus }) })
