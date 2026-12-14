@@ -2593,7 +2593,8 @@ export class SwarmEngine {
         return this.runGateRepair({ ...input, first: stop, live: { ...input.live, ...peak }, pass: 'gatefix2' })
       }
     }
-    if (healed.kind === 'STOP' && healed.stop.kind === 'FAILED' && pass !== 'testfix' && code !== 'BUGFIX_TEST_PASSED_ON_BASE' && failureCodeOf(healed.stop.reason) === 'BUGFIX_TEST_PASSED_ON_BASE' && !this.controller.signal.aborted && peak.peak_step_context_tokens < lease.softCap) {
+    // v0.1.18: only straight after the first repair pass; after gatefix2 a testfix was a third pass.
+    if (healed.kind === 'STOP' && healed.stop.kind === 'FAILED' && pass === 'gatefix' && code !== 'BUGFIX_TEST_PASSED_ON_BASE' && failureCodeOf(healed.stop.reason) === 'BUGFIX_TEST_PASSED_ON_BASE' && !this.controller.signal.aborted && peak.peak_step_context_tokens < lease.softCap) {
       return this.runGateRepair({ ...input, first: healed.stop, live: { ...input.live, ...peak }, pass: 'testfix' })
     }
     if (healed.kind === 'READY') {
