@@ -355,20 +355,49 @@ const SIGNATURE_DECLARATIONS: readonly RegExp[] = [
   /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/,
 ]
 
-/** v0.1.18: the 0-based line where the parentheses opened on `from` close (a default `new Site()` no longer ends it). */
-function signatureEnd(lines: readonly string[], from: number): number {
+/**
+ * v0.1.18: a TS/JS class method (indented, any public/static/async/get/set/override modifiers, never
+ * private/protected/#name). Accepted only when its parentheses close and the line then ends in `{` or
+ * `: Type {` (signatureClose), so an overload or abstract signature (`;`) and a call statement never are.
+ */
+const CLASS_METHOD_DECLARATION = /^\s+(?:(?:public|static|async|override|readonly|get|set)\s+)*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>()]*>)?\s*\(/
+const CLASS_METHOD_PATH = /\.(?:[cm]?[jt]sx?)$/
+/** Words CLASS_METHOD_DECLARATION would read as a method name: control flow and calls, never declarations. */
+const NOT_METHOD_NAMES: ReadonlySet<string> = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'return', 'function', 'await', 'typeof', 'new', 'super', 'this', 'do', 'else', 'yield', 'throw', 'delete', 'void'])
+/** A class declaration (PHP, TS/JS, Python): its name. */
+const CLASS_DECLARATION = /^\s*(?:export\s+)?(?:default\s+)?(?:(?:final|abstract|readonly|declare)\s+)*class\s+([A-Za-z_$][\w$]*)/
+
+/** v0.1.18: where the parentheses opened on `from` close: the 0-based line and the text after them on it. */
+function signatureClose(lines: readonly string[], from: number): { line: number; rest: string } | undefined {
   let depth = 0
   let opened = false
   for (let end = from; end < lines.length && end - from < SIGNATURE_MAX_LINES; end++) {
-    for (const char of lines[end] as string) {
+    const text = lines[end] as string
+    for (let column = 0; column < text.length; column++) {
+      const char = text[column]
       if (char === '(') {
         depth++
         opened = true
       } else if (char === ')') depth--
-      if (opened && depth <= 0) return end
+      if (opened && depth <= 0) return { line: end, rest: text.slice(column + 1) }
     }
   }
-  return Math.min(lines.length - 1, from + SIGNATURE_MAX_LINES - 1)
+  return undefined
+}
+
+/** v0.1.18: the 0-based line where the parentheses opened on `from` close (a default `new Site()` no longer ends it). */
+function signatureEnd(lines: readonly string[], from: number): number {
+  return signatureClose(lines, from)?.line ?? Math.min(lines.length - 1, from + SIGNATURE_MAX_LINES - 1)
+}
+
+/** The method name a TS/JS class-method line declares, or undefined (a call, a statement, an overload). */
+function classMethodName(lines: readonly string[], index: number): string | undefined {
+  const line = lines[index] as string
+  if (/^\s*(?:private|protected)\b/.test(line) || /^\s*#/.test(line)) return undefined
+  const name = CLASS_METHOD_DECLARATION.exec(line)?.[1]
+  if (name === undefined || NOT_METHOD_NAMES.has(name)) return undefined
+  const close = signatureClose(lines, index)
+  return close !== undefined && /^\s*(?::\s*[^;{}=]+?)?\s*\{\s*(?:\/\/.*)?$/.test(close.rest) ? name : undefined
 }
 
 /**
@@ -383,11 +412,27 @@ export function calledSignatureWindows(path: string, text: string, windows: Read
   const lines = text.split('\n')
   const callers = callerTexts.join('\n')
   const inside = (line: number) => windows.some(window => line >= window.start && line <= window.end)
+  // v0.1.18: with two or more classes in the file, an indented (member) declaration counts only in a
+  // class the callers name; callers that name none keep every declaration (no guess).
+  const classOf: (string | undefined)[] = []
+  let current: string | undefined
+  const classes = new Set<string>()
+  for (const line of lines) {
+    const declared = CLASS_DECLARATION.exec(line)?.[1]
+    if (declared !== undefined) {
+      current = declared
+      classes.add(declared)
+    }
+    classOf.push(current)
+  }
+  const named = new Set([...classes].filter(name => new RegExp(`(?<![\\w$])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(callers)))
+  const inScope = (index: number) => classes.size < 2 || named.size === 0 || !/^\s/.test(lines[index] as string) || named.has(classOf[index] ?? '')
+  const methods = CLASS_METHOD_PATH.test(path)
   const out: Array<{ start: number; end: number }> = []
   for (let index = 0; index < lines.length && out.length < SIGNATURE_WINDOWS_MAX; index++) {
     const line = lines[index] as string
-    const name = SIGNATURE_DECLARATIONS.map(pattern => pattern.exec(line)?.[1]).find(found => found !== undefined)
-    if (name === undefined || inside(index + 1)) continue
+    const name = SIGNATURE_DECLARATIONS.map(pattern => pattern.exec(line)?.[1]).find(found => found !== undefined) ?? (methods ? classMethodName(lines, index) : undefined)
+    if (name === undefined || inside(index + 1) || !inScope(index)) continue
     if (!new RegExp(`(?:->|::|\\.|\\b)${name.replace(/\$/g, '\\$')}\\s*\\(`).test(callers)) continue
     out.push({ start: index + 1, end: signatureEnd(lines, index) + 1 })
   }
