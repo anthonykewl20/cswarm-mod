@@ -195,6 +195,7 @@ import {
   partialDiffPath,
   restoreCleanWorktree,
   worktreeChangedPaths,
+  changedPathsIn,
   stagingWorktreePath,
   SUPERVISOR_COMMIT_CONFIG,
   sweepRedCheckWorktrees,
@@ -2318,8 +2319,8 @@ export class SwarmEngine {
   }
 
   private async supervisorVerifyClaim(worktree: string, packet: TaskPacket, runId: string): Promise<{ files: string[]; summary: string } | undefined> {
-    const touched = git(worktree, ['status', '--porcelain', '--untracked-files=all', '--', ...packet.edit_targets]).stdout.toString('utf8').trim()
-    if (touched === '') return undefined
+    const touched = changedPathsIn(worktree, packet.edit_targets)
+    if (touched.length === 0) return undefined
     const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-supervisor-verify.log`)
     const run = await runDeterministicCommand({
       cmd: packet.verify_cmd,
@@ -2331,7 +2332,7 @@ export class SwarmEngine {
     })
     if (run.aborted || this.controller.signal.aborted || run.exitCode !== 0) return undefined
     const output = stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
-    const files = touched.split('\n').map(line => line.slice(3).trim()).filter(line => line !== '').map(line => line.replace(/^"|"$/g, ''))
+    const files = touched
     return { files, summary: oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-2).join(' | '), 300) || 'exit 0' }
   }
 
@@ -2339,8 +2340,8 @@ export class SwarmEngine {
     const packet = lease.packet
     const taskId = lease.taskId
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
-    const touched = git(worktree, ['status', '--porcelain', '--untracked-files=all', '--', ...packet.edit_targets]).stdout.toString('utf8').trim()
-    if (touched === '') return undefined
+    const touched = changedPathsIn(worktree, packet.edit_targets)
+    if (touched.length === 0) return undefined
     const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-turn-limit-verify.log`)
     const run = await runDeterministicCommand({
       cmd: packet.verify_cmd,
@@ -2357,7 +2358,7 @@ export class SwarmEngine {
     // A worker that reported FAILED with a green verify keeps its report: it said the work is not done.
     if (run.exitCode === 0 && cause === 'reported_failed') return undefined
     if (run.exitCode === 0) {
-      const files = touched.split('\n').map(line => line.slice(3).trim()).filter(line => line !== '').map(line => line.replace(/^"|"$/g, ''))
+      const files = touched
       const summary = oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-2).join(' | '), 300) || 'exit 0'
       await this.transact(draft => {
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits 0 (${summary}); submitted to the gates as DONE`, 600) })

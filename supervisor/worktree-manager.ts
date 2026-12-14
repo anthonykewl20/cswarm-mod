@@ -109,7 +109,20 @@ function splitZ(text: string): string[] {
 
 /** Paths with uncommitted work (staged, unstaged or untracked), `.swarm/` excluded. */
 function dirtyPaths(worktree: string): string[] {
-  const out = mustGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none', '--', ...NOT_SWARM])
+  return porcelainZPaths(mustGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none', '--', ...NOT_SWARM]))
+}
+
+/**
+ * v0.1.18 (run 27): the changed paths under `pathspecs`, read from NUL-separated porcelain; [] when
+ * git fails (a worktree removed by an abort). The engine trimmed the whole text output, so the
+ * first " M path" lost its leading space and its path its first character ("ackend/app/...").
+ */
+export function changedPathsIn(worktree: string, pathspecs: readonly string[]): string[] {
+  const out = runGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none', '--', ...pathspecs])
+  return out.status === 0 ? porcelainZPaths(out.stdout) : []
+}
+
+function porcelainZPaths(out: string): string[] {
   const entries = splitZ(out)
   const paths: string[] = []
   for (let i = 0; i < entries.length; i++) {
