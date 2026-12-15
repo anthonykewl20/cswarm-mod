@@ -174,9 +174,19 @@ function phpunitFailingSection(line: string, current: boolean): boolean {
 }
 
 /**
+ * v0.1.18: Laravel `php artisan test` / Pest (Collision) name a failing class in a ` FAIL  Ns\\ClassTest`
+ * header (its cases follow as `⨯ case` lines) and again in the ` FAILED  Ns\\ClassTest > case` summary.
+ * The class is a PHP name: backslash-separated, no file extension, so a Jest ` FAIL  path.js` never matches.
+ */
+const COLLISION_HEADER = /^\s*(PASS|FAIL|WARN)\s+((?:[A-Za-z_]\w*\\)*([A-Za-z_]\w*))\s*$/
+const COLLISION_FAILED = /^\s*FAILED\s+(?:[A-Za-z_]\w*\\)*([A-Za-z_]\w*)\s+>/
+const COLLISION_CASE = /^\s*⨯ (.+?)(?:\s+[\d.]+m?s)?\s*$/
+
+/**
  * The failing tests a runner names: PHPUnit/Pest `1) Ns\\ClassTest::method` (the class, error and
- * failure sections only), pytest `FAILED path::name` / `ERROR path[::name]`, Jest/Vitest ` FAIL  path`
- * (the file), v0.1.18 node:test `test at path:line:col` (the file). Deduplicated, in output order.
+ * failure sections only), v0.1.18 Collision/Pest ` FAIL  Ns\\ClassTest` and ` FAILED  Ns\\ClassTest > case`
+ * (the class), pytest `FAILED path::name` / `ERROR path[::name]`, Jest/Vitest ` FAIL  path` (the file),
+ * v0.1.18 node:test `test at path:line:col` (the file). Deduplicated, in output order.
  * go packages need the repo's module path: goFailingPackageDirs.
  */
 export function failingTestsOf(output: string, nameNode = true): string[] {
@@ -185,10 +195,12 @@ export function failingTestsOf(output: string, nameNode = true): string[] {
   for (const line of output.split('\n')) {
     failing = phpunitFailingSection(line, failing)
     const php = failing ? /^\d+\) (?:[A-Za-z_][\w]*\\)*([A-Za-z_]\w*)::\w+/.exec(line) : null
+    const header = COLLISION_HEADER.exec(line)
+    const collision = header?.[1] === 'FAIL' ? header[3] : COLLISION_FAILED.exec(line)?.[1]
     const py = /^(?:FAILED|ERROR) ([\w./-]+\.py)(?:::| - |\s*$)/.exec(line)
     const js = /^\s*FAIL\s+([\w./-]+\.[cm]?[jt]sx?)\b/.exec(line)
     const node = nameNode && /^test at (?:file:\/\/)?(\S+?\.[cm]?[jt]sx?):\d+:\d+\s*$/.exec(line)
-    const name = php?.[1] ?? py?.[1] ?? js?.[1] ?? (node ? node[1] : undefined)
+    const name = php?.[1] ?? collision ?? py?.[1] ?? js?.[1] ?? (node ? node[1] : undefined)
     if (name !== undefined) out.add(name)
     if (out.size >= FAILING_TESTS_MAX) break
   }
@@ -199,13 +211,25 @@ export function failingTestsOf(output: string, nameNode = true): string[] {
  * v0.1.17 live run 26: the failing test CASES of a verify output, so progress inside one test class
  * can be counted: PHPUnit `Class::method` (error and failure sections, its `with data set` label
  * kept), pytest FAILED / ERROR node ids, node:test spec `✖` and TAP `not ok` lines, vitest `×` lines,
- * jest `●` headers, go `--- FAIL:` and cargo `test x ... FAILED`. At most 200, first seen first.
+ * jest `●` headers, go `--- FAIL:` and cargo `test x ... FAILED`; v0.1.18 Collision/Pest `⨯ case` lines
+ * under a ` FAIL  Ns\\ClassTest` header, as `Ns\\ClassTest > case`. At most 200, first seen first.
  */
 export function failingTestCasesOf(output: string): string[] {
   const out = new Set<string>()
   let failing = true
+  // The Collision class whose `⨯` case lines follow (a PASS / WARN header or a FAILED summary line ends it).
+  let collisionClass: string | undefined
   for (const line of output.split('\n')) {
     failing = phpunitFailingSection(line, failing)
+    const header = COLLISION_HEADER.exec(line)
+    if (header !== undefined && header !== null) collisionClass = header[1] === 'FAIL' ? header[2] : undefined
+    else if (COLLISION_FAILED.test(line)) collisionClass = undefined
+    const collision = collisionClass === undefined ? undefined : COLLISION_CASE.exec(line)?.[1]
+    if (collision !== undefined) {
+      out.add(`${collisionClass} > ${collision}`)
+      if (out.size >= 200) break
+      continue
+    }
     const php = failing ? /^\d+\) ([A-Za-z_][\w\\]*::[\w@]+(?: with data set (?:"(?:[^"\\]|\\.)*"|#\d+))?)/.exec(line)?.[1] : undefined
     const py = /^(?:FAILED|ERROR) ([\w./-]+\.py(?:::.+?)?)(?: - .*)?$/.exec(line)?.[1]
     const node = /^\s*✖ (.+?)(?: \([\d.]+m?s\))?\s*$/.exec(line)?.[1]

@@ -67,13 +67,13 @@ export const TOOL_DESCRIPTIONS = {
   list_files: 'List repo files under an optional prefix (at most 200).',
   surgical_edit: 'Replace a unique old_text with new_text in an edit target.',
   write_target: 'Create or overwrite an edit target.',
-  run_verify: 'Run verify_cmd: a pass receipt, or the exit code and a failure digest.',
+  run_verify: 'Run verify_cmd: a pass receipt or a failure digest.',
   diff_worktree: 'Your worktree changes: git status --short + git diff (<= 2,400 bytes).',
   report_blocker: 'Stop and report a blocker.',
 } as const
 
 /** report_blocker kinds: missing_slice retries with more context; the rest halt the wave for the user. */
-export const BLOCKER_KINDS = ['missing_slice', 'broken_toolchain', 'missing_env_or_cred', 'contradictory_spec'] as const
+export const BLOCKER_KINDS = ['missing_slice', 'broken_toolchain', 'missing_env_or_cred', 'contradictory_spec', 'out_of_scope'] as const
 
 const pathProp = { type: 'string' }
 

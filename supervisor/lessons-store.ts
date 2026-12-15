@@ -183,7 +183,7 @@ const NEED_SLOT: Readonly<Record<string, string>> = {
 }
 export const MUTATION_OPERATORS = ['equality', 'boundary', 'boolean', 'logical'] as const
 /** report_blocker kinds that halt a wave (v0.1.14), as lesson slot values. */
-const BLOCKER_SLOT = ['broken-toolchain', 'missing-env-or-cred', 'contradictory-spec'] as const
+const BLOCKER_SLOT = ['broken-toolchain', 'missing-env-or-cred', 'contradictory-spec', 'out-of-scope'] as const
 export type MutationOperatorName = (typeof MUTATION_OPERATORS)[number]
 
 type SlotSpec = { pattern: RegExp; max: number } | { values: readonly string[] }
@@ -526,7 +526,7 @@ export function gateStopLesson(
 }
 
 /** A worker's report_blocker that halted the wave (v0.1.14): the kind only, never the worker's summary. */
-export function workerBlockerLesson(input: { kind: 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'; edit_targets: readonly string[]; mission_id: string; offMissionVerify?: boolean }): LessonInput {
+export function workerBlockerLesson(input: { kind: 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec' | 'out_of_scope'; edit_targets: readonly string[]; mission_id: string; offMissionVerify?: boolean }): LessonInput {
   // v0.1.16: a toolchain that broke on a verify_cmd the planner wrote (not one of mission.verify) is
   // the planner's lesson: the repo is fine, the invented command was not.
   const planner = input.kind === 'broken_toolchain' && input.offMissionVerify === true

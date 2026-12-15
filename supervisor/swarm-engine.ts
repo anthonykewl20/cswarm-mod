@@ -149,7 +149,7 @@ import type { SeamPlanTask } from './seam-deferral'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
-import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
+import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
 import type { VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
 import { hunksByPath, reanchorRefs } from './slice-drift'
 import {
@@ -185,6 +185,8 @@ import type { AuditReport } from './workflow-audit'
 import { TelemetryRecorder, appendMissionOutcome, classifyNeedContext, estimateModeOf, failureCategoryOfCode, failureCategoryOfReview, fileExtensionsOf, outcomesPath, readTelemetryOutcomes, summarizeMissionFpy, taskQualityOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
 import { buildLedgerEntry, cleanTitle } from './transport'
+import { hoistableTestFiles, splitFailingTests, testOwnershipOf } from './test-ownership'
+import type { FailingOwner, FailingSplit, TestOwnership } from './test-ownership'
 import {
   abortAndCleanupWorker,
   commitWorkerEditTargets,
@@ -1192,7 +1194,12 @@ export class SwarmEngine {
    */
   private async runAgent(input: AgentTransportRequest): Promise<AgentTransportResult> {
     // v0.1.16: with verification on, a worker may also write verify/ledger.tsv and verify/models/*.model.mjs.
-    const request: AgentTransportRequest = input.task !== undefined && !this.verificationDisabled() ? { ...input, verifyOutputs: true } : input
+    let request: AgentTransportRequest = input.task !== undefined && !this.verificationDisabled() ? { ...input, verifyOutputs: true } : input
+    // v0.1.18: a coder's failing run_verify names whose each failing test is (its own, a later task's, nobody's).
+    if (request.task !== undefined && request.role === 'sonnet_coder' && request.testOwnership === undefined) {
+      const ownership = this.testOwnershipFor(request.task.task_id, request.task.edit_targets)
+      if (ownership !== undefined) request = { ...request, testOwnership: ownership }
+    }
     const caps = capsFor(loadPolicy(this.policyPath).policy, request.prompt.tier)
     const active = buildLedgerEntry({
       request,
@@ -2262,6 +2269,8 @@ export class SwarmEngine {
     let verdict: WorkerOutcome | undefined
     const startedMs = this.now().getTime()
     let firstUsage = onFirstUsage
+    // v0.1.18: a continuation may widen the task's edit targets (a hoisted test file); the partial diff keeps them.
+    let cleanupTargets = lease.editTargets
     try {
       const packet = lease.packet
       const worktree = createWorkerWorktree(this.repoRoot, this.missionId, lease.workerId)
@@ -2321,14 +2330,19 @@ export class SwarmEngine {
       const turnLimited = eligible && verdict.kind === 'STOP' && failureCodeOf(verdict.stop.reason) === 'WORKER_FAILED' && TURN_LIMIT_ERROR.test((result.error ?? '').trim())
       // v0.1.17 live run 18: a worker that reports FAILED because verify fails in a test outside its
       // edit_slices gets the same bounded window continuation; any other FAILED report stands.
-      const reportedOutside = eligible && verdict.kind === 'STOP' && failureCodeOf(verdict.stop.reason) === 'WORKER_REPORTED_FAILED' && lease.packet.edit_slices !== undefined
-      if ((turnLimited || reportedOutside) && verdict.kind === 'STOP') {
-        const next = await this.turnLimitContinuation(lease, runId, verdict.stop, turnLimited ? 'turn_limit' : 'reported_failed')
+      // v0.1.18 (billing run): so does a FAILED report (or a red verify claimed DONE) whose failing
+      // tests a later task owns: the continuation hands those test files to this task (hoist).
+      const stopCode = verdict.kind === 'STOP' ? failureCodeOf(verdict.stop.reason) : ''
+      const downstream = eligible && (stopCode === 'WORKER_REPORTED_FAILED' || stopCode === 'VERIFY_FAILED') && this.hasDownstreamEditors(taskId)
+      const reportedOutside = eligible && verdict.kind === 'STOP' && stopCode === 'WORKER_REPORTED_FAILED' && lease.packet.edit_slices !== undefined
+      if ((turnLimited || reportedOutside || downstream) && verdict.kind === 'STOP') {
+        const next = await this.turnLimitContinuation(lease, runId, verdict.stop, turnLimited ? 'turn_limit' : 'reported_failed', { slices: turnLimited || reportedOutside })
         if (next !== undefined && 'green' in next) {
           const claimed = { ...result, outcome: 'COMPLETED' as const, error: undefined, packet: { status: 'DONE', files_changed: next.files, verify: { cmd: lease.packet.verify_cmd, exit_code: 0, passed: true, summary: next.summary }, notes: `turn limit reached; the supervisor ran verify (exit 0) and submitted these bytes` } }
           verdict = await this.postWorkerGate(wave, lease, runId, claimed, peak, probe, role)
         } else if (next !== undefined) {
-          verdict = await this.runGateRepair({ wave, lease: next.lease, role, first: next.first, firstRunId: runId, firstResult: result, input, signal, live })
+          cleanupTargets = next.lease.editTargets
+          verdict = await this.runGateRepair({ wave, lease: next.lease, role, first: next.first, firstRunId: runId, firstResult: result, input, signal, live, ...(next.hoisted.length === 0 ? {} : { hoisted: next.hoisted }), windowsAdded: next.windowsAdded })
           keepWorktree = verdict.kind === 'READY'
           return verdict
         }
@@ -2361,7 +2375,7 @@ export class SwarmEngine {
       }
       if (!keepWorktree) {
         try {
-          abortAndCleanupWorker(this.repoRoot, this.missionId, taskId, lease.workerId, lease.stagingHead, lease.editTargets)
+          abortAndCleanupWorker(this.repoRoot, this.missionId, taskId, lease.workerId, lease.stagingHead, cleanupTargets)
         } catch {
           // Nothing left to clean.
         }
@@ -2421,7 +2435,14 @@ export class SwarmEngine {
     return { files, summary: oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-2).join(' | '), 300) || 'exit 0' }
   }
 
-  private async turnLimitContinuation(lease: SpawnLease, runId: string, first: Stop, cause: 'turn_limit' | 'reported_failed' = 'turn_limit'): Promise<{ lease: SpawnLease; first: Stop } | { green: true; files: string[]; summary: string } | undefined> {
+  private async turnLimitContinuation(
+    lease: SpawnLease,
+    runId: string,
+    first: Stop,
+    cause: 'turn_limit' | 'reported_failed' = 'turn_limit',
+    /** v0.1.18: `slices: false` (a downstream-only continuation) adds no edit_slices window, only hoisted test files. */
+    options: { slices: boolean } = { slices: true },
+  ): Promise<{ lease: SpawnLease; first: Stop; hoisted: FailingOwner[]; windowsAdded: boolean } | { green: true; files: string[]; summary: string } | undefined> {
     const packet = lease.packet
     const taskId = lease.taskId
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
@@ -2452,7 +2473,7 @@ export class SwarmEngine {
     }
     const slices: EditSlices = Object.fromEntries(Object.entries(packet.edit_slices ?? {}).map(([path, list]) => [path, [...list]]))
     const added: string[] = []
-    for (const [path, own] of Object.entries(slices)) {
+    for (const [path, own] of Object.entries(options.slices ? slices : {})) {
       const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const lines = [...new Set([...output.matchAll(new RegExp(`(?:^|[\\s/(])${escaped}:(\\d+)`, 'g'))].map(hit => Number(hit[1])))]
       if (lines.length === 0) continue
@@ -2470,21 +2491,30 @@ export class SwarmEngine {
       }
       own.sort((a, b) => a.start_line - b.start_line || a.end_line - b.end_line)
     }
+    // v0.1.18 (billing run): failing tests in an existing test file only this task's dependents edit
+    // (the plan gave the flipped expectation to a later task) join this task's edit_targets.
+    const placed = this.placeFailingTests(taskId, packet, output, lease.stagingHead)
+    const hoisted = placed.hoisted
     // v0.1.17 live run 18: a FAILED report continues only when its failure lies outside its slices.
-    if (cause === 'reported_failed' && added.length === 0) return undefined
+    if (cause === 'reported_failed' && added.length === 0 && hoisted.length === 0) return undefined
+    // v0.1.18: a downstream-only continuation (a red DONE claim, a FAILED report without slices) needs a hoist.
+    if (!options.slices && hoisted.length === 0) return undefined
     let next = packet
-    if (added.length > 0) {
+    if (added.length > 0 || hoisted.length > 0) {
       // v0.1.17 live re-run: a refused re-measure is recorded (it used to end the task without a reason).
       const refused = async (why: string): Promise<undefined> => {
+        const widening = [...(added.length > 0 ? [`windows ${added.join(', ')}`] : []), ...(hoisted.length > 0 ? [`test file(s) ${hoisted.map(item => item.file).join(', ')}`] : [])].join(' and ')
         await this.transact(draft => {
-          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits` : `SLICE_CONTINUATION ${runId}: reported FAILED`}; verify exits ${run.exitCode}; windows ${added.join(', ')} do not fit one worker (${why}); no continuation: the task needs a split plan`, 600) })
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits` : `SLICE_CONTINUATION ${runId}: reported FAILED`}; verify exits ${run.exitCode}; ${widening} do not fit one worker (${why}); no continuation: the task needs a split plan`, 600) })
         })
         return undefined
       }
+      const targets = [...packet.edit_targets, ...hoisted.map(item => item.file).filter(file => !packet.edit_targets.includes(file))]
+      const widened = { ...manifestOf(packet), edit_targets: targets, ...(packet.edit_slices === undefined && added.length === 0 ? {} : { edit_slices: slices }) }
       let result: BudgetMeasurement
       try {
         // v0.1.17 live run 19: the continuation is a GATE_REPAIR_MAX_TURNS pass, so it is measured for those turns.
-        result = await this.measure({ ...manifestOf(packet), edit_slices: slices }, lease.stagingHead, GATE_REPAIR_MAX_TURNS, this.isFixTask(lease.taskId))
+        result = await this.measure(widened, lease.stagingHead, GATE_REPAIR_MAX_TURNS, this.isFixTask(lease.taskId))
       } catch (error) {
         if (error instanceof CswarmError) return refused(`${error.code}: ${oneLine(error.message, 240)}`)
         throw error
@@ -2494,7 +2524,7 @@ export class SwarmEngine {
       // v0.1.18: the 4-turn admission allows up to 79,424 tokens of starting context; a continuation keeps
       // its context window under CONTINUATION_MAX_START_TOKENS at the start, as every observed pass did.
       if (result.measured_initial > CONTINUATION_MAX_START_TOKENS) return refused(`CONTINUATION_TOO_LARGE: measures ${result.measured_initial.toLocaleString('en-US')} tokens of starting context; a continuation starts with at most ${CONTINUATION_MAX_START_TOKENS.toLocaleString('en-US')} so its context window keeps room`)
-      next = { ...packet, edit_slices: slices, receipt_hash: (result as { receipt_hash: string }).receipt_hash }
+      next = { ...packet, edit_targets: targets, ...(widened.edit_slices === undefined ? {} : { edit_slices: slices }), receipt_hash: (result as { receipt_hash: string }).receipt_hash }
       await this.transact(
         (draft, list) => {
           const index = list.findIndex(entry => entry.task_id === taskId)
@@ -2511,17 +2541,23 @@ export class SwarmEngine {
     const failing = selectsNone
       ? `verify selects no test (${oneLine(NO_TESTS_SELECTED.exec(output)?.[0] ?? '', 60)}): write the tests your contract names so \`${packet.verify_cmd}\` selects and runs them`
       : oneLine(output.split('\n').filter(line => /fail|error|assert|expected|actual|not ok|exception/i.test(line)).slice(0, 12).join(' | '), 900) || oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-6).join(' | '), 600)
+    const handed = hoisted.map(item => `${item.file} (planned for ${item.owner}, which builds on ${taskId})`).join(', ')
     await this.transact(draft => {
-      const head = cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}${selectsNone ? ' (verify selects no test)' : ''}` : `SLICE_CONTINUATION ${runId}: reported FAILED; verify fails outside its edit_slices`
-      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${head}; ${added.length === 0 ? 'no new window' : `windows added: ${added.join(', ')}`}`, 600) })
+      const head = cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}${selectsNone ? ' (verify selects no test)' : ''}` : added.length > 0 ? `SLICE_CONTINUATION ${runId}: reported FAILED; verify fails outside its edit_slices` : `DOWNSTREAM_TEST_CONTINUATION ${runId}: ${failureCodeOf(first.reason)}; verify fails in a later task's test file`
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${head}; ${added.length === 0 ? 'no new window' : `windows added: ${added.join(', ')}`}${hoisted.length === 0 ? '' : `; TEST_OWNERSHIP_HOIST: ${handed} joined its edit_targets`}`, 600) })
     })
+    // v0.1.18: the stop names the failing tests no task may edit, so a final stop says what scope is missing.
+    const outsideNote = placed.split !== undefined && placed.split.outside.length > 0 ? `; failing outside every task's files: ${placed.split.outside.join(', ')} (a regression to fix, or a file the mission must add)` : ''
+    const hoistNote = hoisted.length === 0 ? '' : `; ${handed} now in its edit_targets: update only the assertions this task's change flips`
     const stop =
       cause === 'turn_limit'
-        ? new Stop('FAILED', `WORKER_TURN_LIMIT: ${taskId}: ${runId} used ${lease.maxTurns} turns before DONE; \`${packet.verify_cmd}\` exits ${run.exitCode}: ${failing || 'see the log'}`, taskId, relative(this.repoRoot, logPath))
-        : new Stop('FAILED', `WORKER_OUTSIDE_SLICES: ${taskId}: ${runId} reported FAILED; \`${packet.verify_cmd}\` exits ${run.exitCode} in ${added.join(', ')}, outside its edit_slices: ${failing || 'see the log'}`, taskId, relative(this.repoRoot, logPath))
+        ? new Stop('FAILED', `WORKER_TURN_LIMIT: ${taskId}: ${runId} used ${lease.maxTurns} turns before DONE; \`${packet.verify_cmd}\` exits ${run.exitCode}: ${failing || 'see the log'}${hoistNote}${outsideNote}`, taskId, relative(this.repoRoot, logPath))
+        : added.length > 0
+          ? new Stop('FAILED', `WORKER_OUTSIDE_SLICES: ${taskId}: ${runId} reported FAILED; \`${packet.verify_cmd}\` exits ${run.exitCode} in ${added.join(', ')}, outside its edit_slices: ${failing || 'see the log'}${hoistNote}${outsideNote}`, taskId, relative(this.repoRoot, logPath))
+          : new Stop('FAILED', `WORKER_DOWNSTREAM_TESTS: ${taskId}: \`${packet.verify_cmd}\` exits ${run.exitCode} in a later task's test file: ${failing || 'see the log'}${hoistNote}${outsideNote}`, taskId, relative(this.repoRoot, logPath))
     const widened = next === packet ? lease : (Object.create(lease, { packet: { value: next }, editTargets: { value: next.edit_targets } }) as SpawnLease)
     void first
-    return { lease: widened, first: stop }
+    return { lease: widened, first: stop, hoisted, windowsAdded: added.length > 0 }
   }
 
   /**
@@ -2568,6 +2604,10 @@ export class SwarmEngine {
      * test; live run 26: 'gatefix2' the one extra pass after a continuation that cut its failing tests.
      */
     pass?: 'gatefix' | 'testfix' | 'gatefix2'
+    /** v0.1.18: test files the continuation handed over from a later task (now edit targets). */
+    hoisted?: readonly FailingOwner[]
+    /** v0.1.18: did the continuation add edit_slices windows? (The prompt says so only then.) */
+    windowsAdded?: boolean
   }): Promise<WorkerOutcome> {
     const { wave, lease, role, first } = input
     const taskId = lease.taskId
@@ -2620,7 +2660,8 @@ export class SwarmEngine {
     // at GATE_REPAIR_MAX_TURNS; the prompt injects and lists those windows (it reused the first pass's).
     // An inherited seam scope keeps the first pass's files: its extra targets were never measured.
     const promptInput = lease.packet === input.input.task ? input.input : { ...input.input, task: lease.packet, files: loadInjectedFiles(this.repoRoot, lease.stagingHead, lease.packet) }
-    const prompt = buildGateRepairPrompt(buildSonnetCoderPrompt(promptInput), { task_id: taskId, code, failure: first.reason, verify_cmd: packet.verify_cmd, checks, ...extended })
+    const handed = input.hoisted === undefined || input.hoisted.length === 0 ? {} : { hoisted: input.hoisted.map(item => ({ file: item.file, owner: item.owner })) }
+    const prompt = buildGateRepairPrompt(buildSonnetCoderPrompt(promptInput), { task_id: taskId, code, failure: first.reason, verify_cmd: packet.verify_cmd, checks, ...extended, ...handed, ...(input.windowsAdded === undefined ? {} : { windows_added: input.windowsAdded }) })
     const live = { ...input.live, status: 'FIXING' as const }
     let result: AgentTransportResult
     try {
@@ -2818,7 +2859,9 @@ export class SwarmEngine {
       if (offMissionVerify) this.qualityOf(taskId).brokenToolchainOffMission = true
       await this.setTask(taskId, { status: 'FAILED', current_action: `blocked: ${blocker.kind}: ${blocker.summary}`, ...peak }, `${taskId}: ${code}`)
       await this.learn(workerBlockerLesson({ kind: blocker.kind, edit_targets: packet.edit_targets, mission_id: this.missionId, offMissionVerify }), packet.task_id)
-      return { kind: 'STOP', stop: new Stop('BLOCKED', `${code}: ${taskId}: ${clipAtWord(blocker.summary, BLOCKER_SUMMARY_MAX_CHARS)}`, taskId, logRef), blockerKind: blocker.kind }
+      // v0.1.18: an out-of-scope blocker leads with the file(s) the mission must add.
+      const needs = blocker.kind === 'out_of_scope' && blocker.requested_paths.length > 0 ? `needs ${blocker.requested_paths.join(', ')} (outside its edit_targets): ` : ''
+      return { kind: 'STOP', stop: new Stop('BLOCKED', `${code}: ${taskId}: ${needs}${clipAtWord(blocker.summary, BLOCKER_SUMMARY_MAX_CHARS)}`, taskId, logRef), blockerKind: blocker.kind }
     }
     const needContext = result.outcome === 'NEED_CONTEXT' || blocker?.kind === 'missing_slice' || (capped.ok && capped.packet.status === 'NEED_CONTEXT')
     if (needContext) {
@@ -3255,6 +3298,42 @@ export class SwarmEngine {
     const baseRows = before.status === 0 ? parseVerifyLedger(before.stdout.toString('utf8')).rows : []
     const same = (row: VerifyRow): boolean => baseRows.some(item => canonicalJson(item) === canonicalJson(row))
     return rows.filter(row => pinnedFiles(row).some(file => set.has(file)) || !same(row))
+  }
+
+  /**
+   * v0.1.18: `taskId`'s view of who edits what: its own targets, and every other planned packet's with
+   * whether it builds on `taskId`. undefined when the packets cannot be read (the note is advisory).
+   */
+  private testOwnershipFor(taskId: string, editTargets: readonly string[]): TestOwnership | undefined {
+    try {
+      const board = readBoard(this.repoRoot)
+      const packets = this.verifiedPackets(board).packets
+      const plan = packets.map(packet => ({ task_id: packet.task_id, edit_targets: packet.edit_targets, read_only_refs: packet.read_only_refs, depends_on: packet.depends_on }))
+      return testOwnershipOf(plan, taskId, editTargets, { hoistAllowed: breakingTestEditsAllowed(anchorTexts(board)) })
+    } catch {
+      return undefined
+    }
+  }
+
+  /** v0.1.18: does any planned task that builds on `taskId` edit a file? (Only then can a hoist apply.) */
+  private hasDownstreamEditors(taskId: string): boolean {
+    const ownership = this.testOwnershipFor(taskId, [])
+    return ownership !== undefined && ownership.others.some(other => other.downstream)
+  }
+
+  /**
+   * v0.1.18 (billing run): where the failing tests of a verify `output` belong, and the existing test
+   * files only this task's dependents edit that it may take over. Hoists only when the mission allows
+   * breaking test edits: otherwise a downstream test this change breaks is a regression, which the
+   * worker fixes in its own code (the base-regression replay would refuse an edited assertion anyway).
+   */
+  private placeFailingTests(taskId: string, packet: TaskPacket, output: string, stagingHead: string): { split?: FailingSplit; hoisted: FailingOwner[] } {
+    const ownership = this.testOwnershipFor(taskId, packet.edit_targets)
+    if (ownership === undefined) return { hoisted: [] }
+    const split = splitFailingTests(failingTestsOf(output), ownership)
+    if (split.downstream.length === 0 || ownership.hoist_allowed !== true) return { split, hoisted: [] }
+    const exists = (file: string): boolean => git(this.repoRoot, ['cat-file', '-e', `${stagingHead}:${file}`]).status === 0
+    return { split, hoisted: hoistableTestFiles(split, ownership, exists) }
   }
 
   /** FIX-LIVE-4: the plan as seam deferral sees it: every planned packet at its wave (fix tasks are not planned). */

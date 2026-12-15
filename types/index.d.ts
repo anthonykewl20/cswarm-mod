@@ -244,7 +244,7 @@ export type TelemetryOutcome = {
   /** Deduplicated lowercase extensions of edit_targets (max 8, no file names). */
   file_extensions?: string[]
   /** v0.1.14: the kind a worker's report_blocker named, when it ended the attempt. */
-  blocker_kind?: 'missing_slice' | 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'
+  blocker_kind?: 'missing_slice' | 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec' | 'out_of_scope'
   // v0.1.16 first-pass-yield ratchet. Optional: older rows carry none of them.
   /** DONE with no gatefix, no fix cycle and review PASS on cycle 1. */
   first_pass_yield?: boolean
