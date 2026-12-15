@@ -909,6 +909,10 @@ export type GateRepairFacts = {
   checks: readonly string[]
   /** FIX-LIVE-4b: the extra files this one pass may edit because an inherited seam check failed. */
   scope?: { files: readonly string[]; check: string; from: string }
+  /** v0.1.18: existing test files a later task owns that this pass now edits (this task's change flips them). */
+  hoisted?: readonly { file: string; owner: string }[]
+  /** v0.1.18: the continuation added edit_slices windows (undefined: unknown, the v0.1.17 wording). */
+  windows_added?: boolean
 }
 
 /**
@@ -924,12 +928,18 @@ export function buildGateRepairPrompt(prompt: BuiltPrompt, facts: GateRepairFact
   const head = [
     '<GATE_REPAIR>',
     facts.code === 'WORKER_TURN_LIMIT'
-      ? `Your previous pass for ${clean(facts.task_id)} ran out of turns before it reported DONE, and \`${clean(facts.verify_cmd)}\` does not pass yet (failure below). Your edits are still in this worktree: do not redo them; finish the task (the failing tests are now inside your edit_slices), keep every check below true, then call run_verify on the final bytes and report DONE.`
+      ? `Your previous pass for ${clean(facts.task_id)} ran out of turns before it reported DONE, and \`${clean(facts.verify_cmd)}\` does not pass yet (failure below). Your edits are still in this worktree: do not redo them; finish the task${facts.windows_added === false ? '' : ' (the failing tests are now inside your edit_slices)'}, keep every check below true, then call run_verify on the final bytes and report DONE.`
+      : facts.code === 'WORKER_DOWNSTREAM_TESTS'
+        ? `Your previous pass for ${clean(facts.task_id)} stopped because \`${clean(facts.verify_cmd)}\` fails in an existing test file a later task was planned to edit (failure below). Your edits are still in this worktree: do not redo them; finish the task, keep every check below true, then call run_verify on the final bytes and report DONE.`
       : facts.code === 'WORKER_OUTSIDE_SLICES'
         ? `Your previous pass for ${clean(facts.task_id)} reported FAILED because \`${clean(facts.verify_cmd)}\` fails in tests that were outside your edit_slices (failure below). Those tests are now inside your edit_slices. Your edits are still in this worktree: do not redo them; finish the task, update those tests only where the contract changes the behaviour they assert, keep every check below true, then call run_verify on the final bytes and report DONE.`
         : `Your edits for ${clean(facts.task_id)} passed \`${clean(facts.verify_cmd)}\` but a mechanical gate rejected them (${clean(facts.code)}). Your edits are still in this worktree: read them, fix the code and tests so the gate passes, keep every check below true, then call run_verify on the final bytes and report DONE.`,
     'Do not weaken, skip or focus tests, and do not edit outside your edit targets. The full gate pipeline runs again; a second failure fails the task.',
   ]
+  if (facts.hoisted !== undefined && facts.hoisted.length > 0) {
+    const files = facts.hoisted.map(item => `${clean(item.file)} (planned for ${clean(item.owner)})`).join(', ')
+    head.push(`Your change makes existing tests in ${files} fail; those files are now your edit targets for this pass. Update only the assertions your change flips, to what the checks below require; leave every other test in them as it is. If the checks do not change what such a test asserts, the test is right: fix your code instead. Never delete or skip a test.`)
+  }
   if (facts.scope !== undefined) {
     const files = facts.scope.files.map(clean).join(', ')
     head.push(`This repair may also edit ${files}: the inherited check ${clean(facts.scope.check)} (deferred to ${clean(facts.task_id)} by ${clean(facts.scope.from)}) failed here. A surviving model mutant on an upstream line may be a redundant guard no model can kill: drop it without changing behaviour (every gate runs again) and strengthen the model's initial states; usually both are needed. Never lower the row's tier, weaken the model or edit tests to pass; the reviewer sees the whole diff.`)

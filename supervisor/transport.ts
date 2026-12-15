@@ -37,7 +37,7 @@ import {
   truncateDeterministic,
 } from './circuit-breaker'
 import type { BreakerSnapshot, StepUsage, ToolKind } from './circuit-breaker'
-import { compactVerifyOutput, runDeterministicCommand, swarmRelativeLogPath, toolchainEnv } from './deterministic-runner'
+import { compactVerifyOutput, runDeterministicCommand, stripVerifyNoise, swarmRelativeLogPath, toolchainEnv } from './deterministic-runner'
 import { decodeText, sliceLines } from './measure-task'
 import { MONOLITH_SLICE_TOKENS, READ_SLICE_MAX_LINES, estimateTokensOfBytes, formatSliceRanges } from '../shared/edit-slices'
 import type { EditSlice } from '../shared/edit-slices'
@@ -48,6 +48,9 @@ import { buildSanitizedWorkerEnv, extractJsonObject } from './scout-runner'
 import { CswarmError, loadPolicy, messageOf } from './support'
 import { TOOL_DESCRIPTIONS, fileFooter, fileHeader } from './tier-prompts'
 import { editTargetsFingerprint } from './worktree-manager'
+import { failingOwnershipNote, splitFailingTests } from './test-ownership'
+import type { TestOwnership } from './test-ownership'
+import { failingTestsOf } from './verify-probe'
 
 export type SdkQueryFn = typeof sdkQuery
 
@@ -161,6 +164,8 @@ export type AgentTransportRequest = {
   preInjected?: readonly string[]
   /** v0.1.16: verification is on, so verify/ledger.tsv and verify/models/*.model.mjs are writable outputs too. */
   verifyOutputs?: boolean
+  /** v0.1.18: workers: every planned task's files, so a failing run_verify names whose each failing test is. */
+  testOwnership?: TestOwnership
   orchestrator?: OrchestratorTools
   /** Reviewer: register read_staging_slice (the inline diff was truncated). */
   allowStagingSlices?: boolean
@@ -462,7 +467,7 @@ function resolveForWrite(cwd: string, raw: unknown, editTargets: readonly string
   const path = parsed.filePath
   if (reservedPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside .swarm/ or .git/`)
   if (isDependencyPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside a dependency tree (node_modules/ or vendor/); dependencies are never edited`)
-  if (!editTargets.includes(path) && !(verifyOutputs && isVerifyOutputPath(path))) throw new CswarmError('UNAUTHORIZED_EDIT', `${path} is not one of this task's edit_targets (${editTargets.join(', ') || 'none'})`)
+  if (!editTargets.includes(path) && !(verifyOutputs && isVerifyOutputPath(path))) throw new CswarmError('UNAUTHORIZED_EDIT', `${path} is not one of this task's edit_targets (${editTargets.join(', ') || 'none'}); if the task cannot be done without changing it, report_blocker kind out_of_scope with requested_paths ["${path}"]`)
   const root = realpathSync(cwd)
   const abs = join(root, ...path.split('/'))
   try {
@@ -1019,7 +1024,10 @@ async function runVerify(session: Session): Promise<string> {
     lint.length === 0
       ? ''
       : `\n${formatAgentLintFindings(lint)}\n${configBroken ? `${AGENT_LINT_FILE} in the repo root is invalid: report_blocker kind broken_toolchain.` : "Fix every LINT line above (the spec card's literals verbatim, real assertions), then run_verify again."}`
-  return `${answer}${note}${auditNote}${lintNote}`
+  // v0.1.18 (billing run): a failing test in a file this worker cannot edit is named as such, so no
+  // turn goes to a file only a later task (or nobody) may change.
+  const ownership = run.exitCode !== 0 && !run.timedOut && session.request.testOwnership !== undefined ? failingOwnershipNote(splitFailingTests(failingTestsOf(stripVerifyNoise(raw)), session.request.testOwnership), session.request.testOwnership.hoist_allowed !== false) : ''
+  return `${answer}${note}${auditNote}${lintNote}${ownership === '' ? '' : `\n${ownership}`}`
 }
 
 /**
@@ -1061,6 +1069,20 @@ function reportBlocker(session: Session, args: { kind: string; summary: string; 
   for (const raw of (args.requested_paths ?? []).slice(0, BLOCKER_PATHS_MAX)) {
     const parsed = normalizeRepoPath(typeof raw === 'string' ? raw.trim() : raw, { allowLineRange: true, allowGlobs: false })
     if (parsed.ok && !reservedPath(parsed.filePath)) paths.push(parsed.canonicalSpec)
+  }
+  // v0.1.18: an out-of-scope blocker names the file(s) the user must add; an edit target is never one.
+  if (args.kind === 'out_of_scope') {
+    const targets = new Set(session.request.task?.edit_targets ?? [])
+    const outside = paths.filter(spec => !targets.has(spec.replace(/:\d+(?:-\d+)?$/, '')))
+    if (outside.length === 0) {
+      throw new CswarmError(
+        'INVALID_BLOCKER',
+        paths.length === 0
+          ? 'kind out_of_scope needs requested_paths: the file(s) outside your edit_targets the task must change'
+          : `${paths.join(', ')} ${paths.length === 1 ? 'is' : 'are'} already your edit target(s): edit ${paths.length === 1 ? 'it' : 'them'}; name only files outside your edit_targets`,
+      )
+    }
+    paths.splice(0, paths.length, ...outside)
   }
   if (session.blocker === undefined) {
     session.blocker = { kind: args.kind as WorkerBlockerKind, summary, requested_paths: [...new Set(paths)] }

@@ -4,6 +4,15 @@ All notable changes to cswarm-mod are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Billing run (2026-12-15, `billing-live-mode-and-hold`, BLOCKED `WORKER_TURN_LIMIT`, nothing merged).** T1 spent 8 turns and a 4-turn repair on two failures it could never fix. First, the mission's whole test filter was T1's `verify_cmd`, and T1's change flipped a test that the plan gave to T3, which builds on T1, so T1 could not edit it. Second, T1's own new test needed a log-context allowlist in a file outside the mission scope.
+  - **Collision / Pest output is read.** `failingTestsOf` and `failingTestCasesOf` now read Laravel `php artisan test` output: ` FAIL  Ns\ClassTest` headers, `⨯ case` lines and ` FAILED  Ns\ClassTest > case` summaries. Before, every failing-test feature (continuation progress, the base-red probe, replay names) named nothing on a Laravel repo.
+  - **Test ownership ($0).** The new `supervisor/test-ownership.ts` places each failing test in one of four groups: the worker's own, a later dependent task's (`downstream`), a non-dependent task's (`foreign`), or no task's (`outside`). After a failing `run_verify`, the worker is told `NOT_YOUR_FILE` / `OUTSIDE_SCOPE`, so it spends no turns on a file it cannot edit.
+  - **`TEST_OWNERSHIP_HOIST`.** The mission must allow breaking test edits. A worker may report FAILED, run out of turns, or claim DONE on a red verify while the failing tests are in an existing test file that only its dependents edit and no other task reads. In that case the continuation adds that file to the worker's `edit_targets`, re-measures and re-signs the packet, and runs one repair pass. That pass is told to update only the assertions its change flips. The new stop code `WORKER_DOWNSTREAM_TESTS` names this case.
+  - **`report_blocker` kind `out_of_scope`.** It takes `requested_paths`, which must not be edit targets. A worker uses it when the task needs a change in a file it may not edit. The run stops `WORKER_BLOCKER_OUT_OF_SCOPE: T1: needs <file> (outside its edit_targets): …`, with its own wake-up step: add the file to the scope and re-stage. A refused edit (`UNAUTHORIZED_EDIT`) and the `OUTSIDE_SCOPE` note both point to it. The Sonnet static prompt shrank by one token, keeping 352 spare tokens under the FEAT-41 guard.
+  - **Repair prompt and telemetry.** A turn-limit repair no longer claims "the failing tests are now inside your edit_slices" when no window was added. `WORKER_TURN_LIMIT`, `WORKER_OUTSIDE_SLICES`, `WORKER_DOWNSTREAM_TESTS` and `CONTINUATION_PROGRESS` now count as `VERIFY_FAIL` in telemetry, not `TRANSPORT_ERROR`. The partial diff keeps a hoisted file.
+
 ## [0.1.17] - 2026-12-14
 
 Monolith slices: a worker edits an 80,000-token file through admitted line windows and never sees it whole. This fixes the production mission `health-flap-missing-models` (two tickets), where `orch-w1` spent 5 of 6 turns and 130.4k tokens and stopped `NEEDS_USER` with 0 workers started, because `SiteHealthService.php` (79,077 tokens) and two `*Test.php` files (over 46,848 tokens each) could only be admitted whole.

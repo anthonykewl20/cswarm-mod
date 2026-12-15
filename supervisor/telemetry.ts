@@ -238,7 +238,10 @@ export function failureCategoryOfCode(code: string): TelemetryFailureCategory {
   // FIX-LIVE-7: a worker's report_blocker is the worker speaking, never a transport fault. A spec
   // that cannot be met as written misses its outcome (as FIX_OUT_OF_SCOPE does); a broken toolchain
   // or a missing credential leaves the task unverifiable.
-  if (code === 'WORKER_BLOCKER_CONTRADICTORY_SPEC') return 'OUTCOME_MISS'
+  if (code === 'WORKER_BLOCKER_CONTRADICTORY_SPEC' || code === 'WORKER_BLOCKER_OUT_OF_SCOPE') return 'OUTCOME_MISS'
+  // v0.1.18: a worker whose verify still failed when its turns ran out (or that reported the failure)
+  // is a verify failure, never a transport fault (the billing run's T1 was recorded TRANSPORT_ERROR).
+  if (code === 'WORKER_TURN_LIMIT' || code === 'WORKER_OUTSIDE_SLICES' || code === 'WORKER_DOWNSTREAM_TESTS' || code === 'CONTINUATION_PROGRESS') return 'VERIFY_FAIL'
   if (code === 'WORKER_BLOCKER_BROKEN_TOOLCHAIN' || code === 'WORKER_BLOCKER_MISSING_ENV_OR_CRED') return 'VERIFY_FAIL'
   return 'TRANSPORT_ERROR'
 }

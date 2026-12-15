@@ -3122,9 +3122,9 @@ const TELEMETRY_CALIBRATION_FIELDS = ['estimate_mode', 'admitted_initial_tokens'
 export type TelemetryFaultAttribution = 'NONE' | 'PLAN_OMISSION' | 'MODEL_DRIFT' | 'LINT_CAUGHT_IN_LOOP'
 export const TELEMETRY_FAULT_ATTRIBUTIONS: readonly TelemetryFaultAttribution[] = ['NONE', 'PLAN_OMISSION', 'MODEL_DRIFT', 'LINT_CAUGHT_IN_LOOP']
 
-/** What a worker's report_blocker named (v0.1.14). */
-export type WorkerBlockerKind = 'missing_slice' | 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec'
-export const WORKER_BLOCKER_KINDS: readonly WorkerBlockerKind[] = ['missing_slice', 'broken_toolchain', 'missing_env_or_cred', 'contradictory_spec']
+/** What a worker's report_blocker named (v0.1.14; v0.1.18: out_of_scope, a file the task must change but may not). */
+export type WorkerBlockerKind = 'missing_slice' | 'broken_toolchain' | 'missing_env_or_cred' | 'contradictory_spec' | 'out_of_scope'
+export const WORKER_BLOCKER_KINDS: readonly WorkerBlockerKind[] = ['missing_slice', 'broken_toolchain', 'missing_env_or_cred', 'contradictory_spec', 'out_of_scope']
 
 function checkTelemetry(value: unknown, errors: Errors): void {
   const row = readObject(value, '$', errors, [

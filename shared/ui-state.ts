@@ -2353,12 +2353,17 @@ export const WAKE_NEXT_STEP = 'Next: resolve the named prerequisite in Main Chat
 export const WAKE_NEXT_STEP_TOOLCHAIN =
   'Next: fix the verify command or its runner (use the probed mission.verify commands, run them from repo root), run /swarm-reset, then re-stage the batch.'
 
+/** v0.1.18: the Next step when a worker named a file its task must change but no task may edit. */
+export const WAKE_NEXT_STEP_SCOPE =
+  'Next: the task needs a file outside the mission scope (named in the reason above). Read it in Main Chat, confirm the change belongs to this mission, add it to the edit targets of the task that needs it, run /swarm-reset, then re-stage the batch.'
+
 /** v0.1.17 re-run: the wake-up line when /approve (no plan staged) would re-run the stopped tasks. */
 export const WAKE_RERUN_HINT = 'Or: /approve with no plan staged re-runs the failed and cancelled task(s) once, from the staging branch (one re-run per mission).'
 
 /** v0.1.16: the category-specific Next step for a stop code (toolchain, code gate / review, or env / credential prerequisite). */
 export function wakeNextStepFor(code: string | null | undefined): string {
   if (code !== null && code !== undefined && /^(?:WORKER_BLOCKER_BROKEN_TOOLCHAIN|PLAN_VERIFY_CMD_BROKEN_ON_BASE)$/.test(code)) return WAKE_NEXT_STEP_TOOLCHAIN
+  if (code === 'WORKER_BLOCKER_OUT_OF_SCOPE') return WAKE_NEXT_STEP_SCOPE
   if (needsFollowUpMission(code)) return WAKE_NEXT_STEP_FOLLOW_UP
   return WAKE_NEXT_STEP
 }
