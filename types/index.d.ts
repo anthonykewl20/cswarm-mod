@@ -307,6 +307,42 @@ export type EvalSuite = {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Event log (schema `cswarm-event/2`, validated by `shared/events.ts`)
+
+/** The event kinds this version knows; a reader keeps any other well-formed kind as an unknown kind. */
+export type CswarmEventKind =
+  | 'PROGRESS'
+  | 'WAVE_ROLLOVER'
+  | 'AGENT_USAGE'
+  | 'BLOCKED'
+  | 'NEEDS_USER'
+  | 'DONE'
+  | 'ACTIVITY_INTENT'
+  | 'ACTIVITY_DONE'
+  | 'ACTIVITY_FAILED'
+  | 'PAUSED_UNTIL'
+  | 'DECISION'
+
+/**
+ * One event of the append-only log. Writers stamp `v`; readers keep every field they do not know
+ * (top level and inside `data`) unchanged, and older versions are upgraded on read.
+ */
+export type CswarmEvent = {
+  /** Position in the log, monotonic per run; 0 for a v1 event upgraded without one. */
+  seq: number
+  /** ISO-8601 time the event was written. */
+  at: string
+  run_id: string
+  kind: string
+  /** Idempotency key, e.g. `task:T-12:attempt:2:merge`. */
+  key: string
+  /** The kind's payload (see EVENT_KINDS in shared/events.ts). */
+  data: Record<string, unknown>
+  v: 2
+  [field: string]: unknown
+}
+
+// ---------------------------------------------------------------------------------------------
 // UI state
 
 export type SwarmPhase =
