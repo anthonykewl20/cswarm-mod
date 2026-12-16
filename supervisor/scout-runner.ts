@@ -28,6 +28,8 @@ import type { AgentTokenLedgerEntry, LedgerTokenCounts, ScoutReport, SdkModelUsa
 import { boardExists, upsertLedgerEntry } from './board-store'
 import { CswarmError, loadPolicy, messageOf, resolveRepoRoot } from './support'
 import { NOISE_EXCLUDE_GLOB } from './repo-noise'
+import type { ActivityClock } from './runtime/activity'
+import { SCOUT_ACTIVITY_LIMITS, runAgentActivity, stopText, untilAborted } from './runtime/agent-activity'
 import { scrubSecrets } from './scrub'
 import { remoteSlug } from '../shared/gh-policy'
 
@@ -504,6 +506,8 @@ export type ScoutOptions = {
   mcpServerFactory?: (name: string, tools: SdkMcpToolDefinition[]) => McpServerConfig | Promise<McpServerConfig>
   policyPath?: string
   now?: () => Date
+  /** For offline tests: the clock of the scout's deadline and idle window (runtime/agent-activity). */
+  activityClock?: ActivityClock
 }
 
 export type ScoutFailureCode = 'SCOUT_HARD_CAPPED' | 'SCOUT_ABORTED' | 'SCOUT_FAILED' | 'SCOUT_INVALID_REPORT'
@@ -669,47 +673,56 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
   }
 
   const queryFn: SdkQueryFn = options.sdkQueryFn ?? (await import('@anthropic-ai/claude-agent-sdk')).query
-  try {
-    const stream = queryFn({ prompt: buildPrompt(question, hints, maxTurns), options: sdkOptions })
-    for await (const raw of stream as AsyncIterable<unknown>) {
-      if (abortController.signal.aborted) break
-      const message = raw as Record<string, unknown>
-      let step: number | undefined
-      if (message.type === 'stream_event' && message.parent_tool_use_id == null) {
-        const event = message.event as Record<string, unknown> | undefined
-        if (event?.type === 'message_start') {
-          const msg = event.message as { id?: unknown; usage?: Usage } | undefined
-          step = live.record(String(msg?.id ?? `req-${live.turns + 1}`), msg?.usage ?? {})
-        } else if (event?.type === 'message_delta') {
-          const usage = (event.usage ?? {}) as Usage
-          const lastId = live.lastId
-          if (lastId !== undefined) step = live.record(lastId, usage, usage.input_tokens === undefined)
+  // v0.2 (#18): the scout is an agent activity. Past its deadline or idle window the query is aborted
+  // and the stream abandoned; the run ends SCOUT_ABORTED with its PARTIAL_ON_ABORT record.
+  const activity = await runAgentActivity({ key: scoutRunId, ...SCOUT_ACTIVITY_LIMITS, ...(options.activityClock === undefined ? {} : { clock: options.activityClock }) }, async ctx => {
+    const onStop = (): void => abortController.abort(ctx.signal.reason)
+    ctx.signal.addEventListener('abort', onStop, { once: true })
+    try {
+      const stream = queryFn({ prompt: buildPrompt(question, hints, maxTurns), options: sdkOptions })
+      for await (const raw of untilAborted(stream as AsyncIterable<unknown>, abortController.signal)) {
+        ctx.heartbeat()
+        if (abortController.signal.aborted) break
+        const message = raw as Record<string, unknown>
+        let step: number | undefined
+        if (message.type === 'stream_event' && message.parent_tool_use_id == null) {
+          const event = message.event as Record<string, unknown> | undefined
+          if (event?.type === 'message_start') {
+            const msg = event.message as { id?: unknown; usage?: Usage } | undefined
+            step = live.record(String(msg?.id ?? `req-${live.turns + 1}`), msg?.usage ?? {})
+          } else if (event?.type === 'message_delta') {
+            const usage = (event.usage ?? {}) as Usage
+            const lastId = live.lastId
+            if (lastId !== undefined) step = live.record(lastId, usage, usage.input_tokens === undefined)
+          }
+        } else if (message.type === 'assistant' && message.parent_tool_use_id == null) {
+          const msg = message.message as { id?: unknown; usage?: Usage } | undefined
+          if (msg?.usage !== undefined) step = live.record(String(msg.id ?? `req-${live.turns + 1}`), msg.usage)
+        } else if (message.type === 'result') {
+          resultMessage = message
         }
-      } else if (message.type === 'assistant' && message.parent_tool_use_id == null) {
-        const msg = message.message as { id?: unknown; usage?: Usage } | undefined
-        if (msg?.usage !== undefined) step = live.record(String(msg.id ?? `req-${live.turns + 1}`), msg.usage)
-      } else if (message.type === 'result') {
-        resultMessage = message
+        if (step !== undefined && step > hardCap) {
+          capReason = `a request reached ${step} context tokens, over the scout hard cap of ${hardCap}`
+        } else if (live.turns > maxTurns) {
+          capReason = `the scout started turn ${live.turns}; it may take ${maxTurns}`
+        }
+        if (capReason !== undefined) {
+          abortController.abort()
+          break
+        }
       }
-      if (step !== undefined && step > hardCap) {
-        capReason = `a request reached ${step} context tokens, over the scout hard cap of ${hardCap}`
-      } else if (live.turns > maxTurns) {
-        capReason = `the scout started turn ${live.turns}; it may take ${maxTurns}`
+    } catch (error) {
+      if (!abortController.signal.aborted) {
+        // The SDK throws "Reached maximum number of turns (N)" at its turn limit: not a failure of the scout's work.
+        if (/maximum number of turns|max(?:imum)?[_ ]turns/i.test(messageOf(error))) turnLimited = true
+        else failure = messageOf(error)
       }
-      if (capReason !== undefined) {
-        abortController.abort()
-        break
-      }
+    } finally {
+      options.signal?.removeEventListener('abort', onOuterAbort)
+      ctx.signal.removeEventListener('abort', onStop)
     }
-  } catch (error) {
-    if (!abortController.signal.aborted) {
-      // The SDK throws "Reached maximum number of turns (N)" at its turn limit: not a failure of the scout's work.
-      if (/maximum number of turns|max(?:imum)?[_ ]turns/i.test(messageOf(error))) turnLimited = true
-      else failure = messageOf(error)
-    }
-  } finally {
-    options.signal?.removeEventListener('abort', onOuterAbort)
-  }
+  })
+  const stopped = activity.stopped
 
   const finishedAt = (() => {
     const at = now().toISOString()
@@ -775,7 +788,7 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
     const lifecycle = capReason !== undefined ? 'HARD_CAPPED' : failure !== undefined || !abortController.signal.aborted ? 'FAILED' : 'ABORTED'
     const code: ScoutFailureCode = capReason !== undefined ? 'SCOUT_HARD_CAPPED' : lifecycle === 'ABORTED' ? 'SCOUT_ABORTED' : 'SCOUT_FAILED'
     const ledgerEntry = entryOf(live.totals(), {}, 'PARTIAL_ON_ABORT', lifecycle, live.turns)
-    const message = capReason ?? failure ?? (lifecycle === 'ABORTED' ? 'the scout was aborted' : 'the scout ended without a result')
+    const message = capReason ?? failure ?? (lifecycle === 'ABORTED' ? (stopped === undefined ? 'the scout was aborted' : stopText(stopped)) : 'the scout ended without a result')
     return { ok: false, code, message, ledgerEntry, ...(await record(ledgerEntry)) }
   }
 
