@@ -234,7 +234,7 @@ describe('report.html tier rows and mutation line', () => {
     const html = renderRunReport(board, [], ledger)
     // prose-pin-ok: a ban on the retired bounded label; it pins no text the report must keep.
     expect(html).not.toContain('state search cut short')
-    // prose-pin-ok: the bounded tier's definition sentence is the documented meaning of "not a proof".
+    // prose-pin-ok: the bounded tier's definition sentence is the report legend copy (supervisor/html-report.ts) that defines "not a proof" to the reader.
     expect(rowOf(html, 'Bounded (not a proof)')?.[4]).toBe('BFS hit its state or depth bound before finishing: not a proof; liveness undecided')
     expect(rowOf(html, 'Sampled')?.[4]).toContain('no BFS')
     expect(rowOf(html, 'Sampled')?.[4]).toContain('micro-mutation / red-on-base')

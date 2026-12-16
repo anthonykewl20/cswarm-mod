@@ -640,7 +640,8 @@ describe('verify CLI', () => {
     expect(lines.map(runFailOf)).toEqual([{ id: 'escrow-conserves', code: 'INVARIANT_VIOLATED', counterexample: SHORTEST }])
     expect(await verifyMain(['status'], () => {}, bad.root)).toBe(1)
     const usage = await expectFailure(verifyMain(['frobnicate'], () => {}, bad.root), 'USAGE', 'PREREQUISITE')
-    expect(/^verify needs (.+?) \(/.exec(usage.message)?.[1]?.split(/, | or /)).toEqual(['status', 'cover', 'run', 'mutate'])
+    // The separators are part of the list: "a, b, c or d".
+    expect(/^verify needs (\w+), (\w+), (\w+) or (\w+) \(/.exec(usage.message)?.slice(1)).toEqual(['status', 'cover', 'run', 'mutate'])
   })
 
   // v0.1.18: 904 ms solo, it hit or neared the 5 s default under the parallel suite; 30 s explicit.
