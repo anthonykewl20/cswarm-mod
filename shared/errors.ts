@@ -344,6 +344,11 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'ACTIVITY_INTENT_UNRESOLVED',
     'INVALID_JOURNAL_KEY',
     'SUPERVISOR_UNEXPECTED_EXIT',
+    // Gate pipeline (supervisor/gates/pipeline.ts): a gate that threw an error whose code this table
+    // does not list, or returned a malformed result, is broken for every task; a bad or repeated gate id.
+    'GATE_INVALID_RESULT',
+    'GATE_THREW',
+    'INVALID_GATE_PIPELINE',
     'E2E_MUST_SPLIT',
     'E2E_NO_TOOLS',
     'E2E_UNEXPECTED_AGENT',
