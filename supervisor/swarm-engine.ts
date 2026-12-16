@@ -45,6 +45,7 @@ import type {
   BoardStatus,
   BoardWave,
   BudgetMeasurement,
+  MeasurementMode,
   LedgerRole,
   MatrixEntry,
   RestatedRepairRow,
@@ -106,8 +107,9 @@ import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchai
 import { writeRunReport } from './html-report'
 import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, repoLessonsBlock, specReviewLesson, standardsReviewLesson, workerBlockerLesson } from './lessons-store'
 import type { LessonInput } from './lessons-store'
-import { dynamicReserveOf, measureTask } from './measure-task'
+import { dynamicReserveOf, measureTask, pinMeasurementMode } from './measure-task'
 import type { FetchLike } from './measure-task'
+import type { ActivityClock } from './runtime/activity'
 import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
@@ -322,7 +324,8 @@ export function abortSignalPath(repoRoot: string): string {
   return join(repoRoot, '.swarm', ABORT_SIGNAL_FILE)
 }
 
-export type MeasureSettings = { offlineFallback?: boolean; apiKey?: string; fetchImpl?: FetchLike }
+/** `measurementMode`: the mode pinned for the run (#36); absent, it is pinned once from the other settings when the engine starts. */
+export type MeasureSettings = { offlineFallback?: boolean; apiKey?: string; fetchImpl?: FetchLike; measurementMode?: MeasurementMode; clock?: ActivityClock; random?: () => number }
 
 export type SwarmEngineOptions = {
   repoRoot: string
@@ -637,7 +640,9 @@ export class SwarmEngine {
     this.transport = options.transport
     this.warmupTimeoutMs = Math.max(0, options.cacheWarmupTimeoutMs ?? options.cacheStaggerMs ?? DEFAULT_CACHE_WARMUP_TIMEOUT_MS)
     this.onEvent = options.onEvent
-    this.measureSettings = options.measure ?? {}
+    // #36: the measurement mode is pinned once, at the start, so exact and fallback never mix in a run.
+    const measure = options.measure ?? {}
+    this.measureSettings = { ...measure, measurementMode: measure.measurementMode ?? pinMeasurementMode(measure) }
     this.policyPath = options.policyPath
     this.handleSignals = options.handleSignals === true
     this.now = options.now ?? (() => new Date())
@@ -678,7 +683,7 @@ export class SwarmEngine {
       if (boardExists(this.repoRoot)) throw new CswarmError('BOARD_EXISTS', 'a board already exists; resume it with --from-board or abort it first')
       ensureSwarmDir(this.repoRoot)
       rmSync(abortSignalPath(this.repoRoot), { force: true })
-      const board = await initBoard({ repoRoot: this.repoRoot, mission, supervisor_pid: process.pid, run_id: this.runId, now: this.now() })
+      const board = await initBoard({ repoRoot: this.repoRoot, mission, supervisor_pid: process.pid, run_id: this.runId, ...(this.measureSettings.measurementMode === undefined ? {} : { measurement_mode: this.measureSettings.measurementMode }), now: this.now() })
       initStagingWorktree(this.repoRoot, mission.mission_id, board.base_commit)
       // v0.1.16 (100x): parallel workers' verify/ledger.tsv rows merge line-wise (merge=union).
       ensureLedgerUnionMerge(this.repoRoot)
@@ -708,11 +713,13 @@ export class SwarmEngine {
     }
     // v0.1.18: judged on the board under the lock too (two re-runs started together both passed a
     // check made before it, and both rewound); this early read only refuses before any setup.
-    const judge = (current: BoardState): { code: string; wave: number; entry: BoardWave } => {
+    const judge = (current: BoardState): { code: string; wave: number; entry?: BoardWave } => {
       const code = failureCodeOf(current.escalation?.reason ?? '')
       if (current.status !== 'FAILED' && !(current.status === 'BLOCKED' && code === 'RATE_LIMITED')) refuse(`the run is ${current.status}${code === '' ? '' : ` (${code})`}: only a FAILED run or a rate limit is re-run`)
       if (current.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))) refuse('this mission was re-run once already')
       const wave = current.wave_number
+      // #36: a count_tokens outage at a wave boundary stopped before the next wave started: resume between waves.
+      if (code === 'UNKNOWN_RETRY' && current.total_waves > wave && (wave === 0 || current.waves[wave - 1]?.phase === 'MERGED')) return { code, wave }
       const entry = current.waves[wave - 1]
       if (entry === undefined) return refuse('the run stopped before a wave ran')
       if (entry.task_ids.some(id => current.tasks[id]?.status === 'DONE')) refuse(`wave ${wave} kept verified work (PARTIAL_WAVE_MERGE)`)
@@ -720,6 +727,7 @@ export class SwarmEngine {
     }
     judge(board)
     this.refuseUnrecordedStagingMerges(board)
+    this.adoptMeasurementMode(board)
     let raced: unknown
     await this.guardSetup(async () => {
       await updateBoard(
@@ -735,6 +743,12 @@ export class SwarmEngine {
           }
           const { code, wave, entry } = judged
           const stoppedAs = draft.status
+          if (entry === undefined) {
+            draft.status = wave === 0 ? 'APPROVED' : 'WAVE_ROLLOVER'
+            delete draft.escalation
+            draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${RERUN_DECISION} ${draft.run_id ?? 'run'}: from ${draft.staging_branch} before wave ${wave + 1} after ${code}`, 600) })
+            return
+          }
           draft.status = wave === 1 ? 'APPROVED' : 'WAVE_ROLLOVER'
           draft.wave_number = wave - 1
           const rewound = draft.waves[wave - 1]
@@ -771,6 +785,20 @@ export class SwarmEngine {
     throw new CswarmError('STAGING_UNRECORDED_MERGE', `${board.staging_branch} holds merge(s) the board never recorded (${found.join(', ')}): a supervisor stopped between a merge and its board write; /swarm-reset and stage the mission again`)
   }
 
+  /**
+   * #36: a resumed mission measures in the mode recorded when it started, never a mix. A mission
+   * pinned to exact counts is refused when this run cannot count (no key, or --offline-fallback).
+   */
+  private adoptMeasurementMode(board: BoardState): void {
+    const recorded = board.measurement_mode
+    if (recorded === undefined) return
+    if (recorded === 'exact_count_tokens' && pinMeasurementMode(this.measureSettings) !== 'exact_count_tokens') {
+      const why = this.measureSettings.offlineFallback === true ? '--offline-fallback is set' : 'ANTHROPIC_API_KEY is not set'
+      throw new CswarmError('EXACT_COUNT_UNAVAILABLE', `mission ${board.mission.mission_id} was measured with exact count_tokens, but ${why}: resume it with the key (its receipts are never mixed with the bytes/2 fallback)`)
+    }
+    this.measureSettings.measurementMode = recorded
+  }
+
   async runFromBoard(): Promise<EngineResult> {
     const board = readBoard(this.repoRoot)
     checkAnchorIntegrity(board)
@@ -787,6 +815,7 @@ export class SwarmEngine {
     }
     otherSupervisor(board)
     this.refuseUnrecordedStagingMerges(board)
+    this.adoptMeasurementMode(board)
     await this.guardSetup(async () => {
       if (board.total_waves < 1) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
       if (board.status !== 'APPROVED' && board.status !== 'WAVE_ROLLOVER') {
@@ -813,6 +842,8 @@ export class SwarmEngine {
       await this.transact(draft => {
         // v0.1.17 audit: a resume is a new run; the entries it starts carry this id, earlier ones keep theirs.
         draft.run_id = this.runId
+        // #36: a board from before the pin gets this run's mode, kept by every later resume.
+        if (draft.measurement_mode === undefined && this.measureSettings.measurementMode !== undefined) draft.measurement_mode = this.measureSettings.measurementMode
       })
     })
     for (const wave of board.waves.filter(item => item.phase === 'MERGED')) this.recordWaveMatrix(board, wave.wave_number)
@@ -1502,7 +1533,25 @@ export class SwarmEngine {
   }
 
   private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number, engineAuthored = false): Promise<BudgetMeasurement> {
-    const result = await measureTask({
+    let result: BudgetMeasurement
+    try {
+      result = await this.measureOnce(candidate, commit, maxTurns, engineAuthored)
+    } catch (error) {
+      // #36: count_tokens stayed down through its retries: a re-runnable FAILED stop that keeps the
+      // code (not an INTERNAL_ERROR block), so --rerun-failed resumes once the endpoint answers.
+      if (error instanceof CswarmError && error.code === 'UNKNOWN_RETRY') {
+        const id = typeof candidate.task_id === 'string' ? candidate.task_id : undefined
+        throw new Stop('FAILED', `UNKNOWN_RETRY: ${id ?? 'a task'}: ${oneLine(error.message, 300)}; re-run with --rerun-failed once count_tokens answers`, id)
+      }
+      throw error
+    }
+    const id = candidate.task_id
+    if (result.verdict === 'MUST_SPLIT' && typeof id === 'string') this.splits.set(id, (this.splits.get(id) ?? 0) + 1)
+    return result
+  }
+
+  private async measureOnce(candidate: Record<string, unknown>, commit: string, maxTurns: number | undefined, engineAuthored: boolean): Promise<BudgetMeasurement> {
+    return measureTask({
       manifest: candidate,
       repo: this.repoRoot,
       commit,
@@ -1512,12 +1561,13 @@ export class SwarmEngine {
       ...(this.measureSettings.offlineFallback === undefined ? {} : { offlineFallback: this.measureSettings.offlineFallback }),
       ...(this.measureSettings.apiKey === undefined ? {} : { apiKey: this.measureSettings.apiKey }),
       ...(this.measureSettings.fetchImpl === undefined ? {} : { fetchImpl: this.measureSettings.fetchImpl }),
+      ...(this.measureSettings.measurementMode === undefined ? {} : { measurementMode: this.measureSettings.measurementMode }),
+      ...(this.measureSettings.clock === undefined ? {} : { clock: this.measureSettings.clock }),
+      ...(this.measureSettings.random === undefined ? {} : { random: this.measureSettings.random }),
       ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
       verificationOn: !this.verificationDisabled(),
+      signal: this.controller.signal,
     })
-    const id = candidate.task_id
-    if (result.verdict === 'MUST_SPLIT' && typeof id === 'string') this.splits.set(id, (this.splits.get(id) ?? 0) + 1)
-    return result
   }
 
   // -------------------------------------------------------------------------------------------
@@ -1695,7 +1745,13 @@ export class SwarmEngine {
     const head = this.stagingHead()
     try {
       verdict = await directPlanTask({ repoRoot: this.repoRoot, mission, commit: head, measure: candidate => this.measure(candidate, head) })
-    } catch {
+    } catch (error) {
+      // #36: the fallback to the orchestrator is visible when count_tokens was down.
+      if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY') {
+        await this.transact(draft => {
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${DIRECT_PLANNER_DECISION} skipped: ${error.reason}`, 600) })
+        })
+      }
       return false
     }
     if (!verdict.ok) return false
@@ -2190,7 +2246,11 @@ export class SwarmEngine {
       if (attempt > MAX_NEED_CONTEXT_RETRIES) {
         return { kind: 'STOP', stop: new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} still needs ${outcome.missing.join(', ') || 'unnamed files'} after ${MAX_NEED_CONTEXT_RETRIES} re-measured retry`, taskId) }
       }
-      const resized = await this.remeasureWithMissing(taskId, outcome.missing)
+      // #36: a count outage while re-measuring is this worker's stop, so its siblings are cancelled as usual.
+      const resized = await this.remeasureWithMissing(taskId, outcome.missing).catch((error: unknown) => {
+        if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY') return error
+        throw error
+      })
       if (resized !== undefined) return { kind: 'STOP', stop: resized }
       outcome = await this.runWorker(wave, taskId, role, attempt, undefined, slot)
     }
@@ -2379,6 +2439,8 @@ export class SwarmEngine {
       keepWorktree = false
       const message = messageOf(error)
       if (this.controller.signal.aborted) verdict = { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+      // #36: a count_tokens outage (turn-limit continuation or gate-repair re-measure) keeps its re-runnable FAILED stop.
+      else if (error instanceof Stop) verdict = { kind: 'STOP', stop: error }
       else if (isRateLimitText(message)) verdict = { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, message), taskId) }
       else verdict = { kind: 'STOP', stop: new Stop('BLOCKED', `WORKER_ERROR: ${taskId}: ${oneLine(message, 300)}`, taskId) }
       // Never leave the faulting task ACTIVE / VERIFYING on the board.
@@ -4978,7 +5040,13 @@ export class SwarmEngine {
         const findingLines = new Map(group.map(item => [item, (byFile.get(item) ?? []).flatMap(fix => (fix.line === undefined ? [] : [fix.line]))]))
         const slices = fixSlicesOf(this.repoRoot, head, targets, groupOwners, path => findingLines.get(path) ?? [])
         const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: targets, contract, verify_cmd: verifyCmd, ...(slices === undefined ? {} : { edit_slices: slices }) }
-        const measured = await this.measure(manifest, head, undefined, true)
+        // #36: a review-phase fix cycle is not re-runnable yet: its outage stop says so instead of --rerun-failed.
+        const measured = await this.measure(manifest, head, undefined, true).catch((error: unknown) => {
+          if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY') {
+            throw new Stop('FAILED', `UNKNOWN_RETRY: the fix task for ${file}: count_tokens did not answer; the verified wave work is kept on the staging branch, but a review fix cycle cannot be re-run after a count outage yet`, error.taskId)
+          }
+          throw error
+        })
         await recordZeroTokenStep(this.repoRoot, { now: this.now() })
         if (measured.verdict !== 'ADMIT' || !('receipt_hash' in measured)) {
           throw new Stop('BLOCKED', `FIX_OVERSIZED: the fix task for ${file} measures ${measured.measured_initial} tokens, over the ${measured.max_initial_allowed} limit`)

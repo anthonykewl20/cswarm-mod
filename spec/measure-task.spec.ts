@@ -368,18 +368,18 @@ describe('exact count_tokens measurement (mocked fetch, cache)', () => {
     expect(Object.keys(healed.entries).length).toBeGreaterThan(0)
   })
 
-  it('degrades to pessimistic_fallback on non-200, timeout and network errors', async () => {
+  it('#36: never degrades to pessimistic_fallback on non-200, timeout or network errors (UNKNOWN_RETRY)', async () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
-    const http = await exact(repo, haiku(['src/a.ts']), mockFetch(() => ({ status: 529 })).fetch)
-    expect(http).toMatchObject({ measurement_mode: 'pessimistic_fallback', fallback_reason: 'count_tokens answered HTTP 529', base_prompt_tokens: 4_000 })
-    const slow = await exact(repo, haiku(['src/a.ts']), mockFetch(() => 'hang').fetch, { timeoutMs: 25 })
-    expect(slow).toMatchObject({ measurement_mode: 'pessimistic_fallback', fallback_reason: 'count_tokens timed out after 25ms' })
-    const net = await exact(repo, haiku(['src/a.ts']), mockFetch(() => 'throw').fetch)
-    expect(net.fallback_reason).toBe('count_tokens network error: fetch failed')
-    expect(net.measured_initial).toBe(4_000 + Math.ceil(net.injected_bytes / 2))
-    // The fallback receipt is the same as an explicitly offline one.
-    expect((net as BudgetReceipt).receipt_hash).toBe(((await offline(repo, haiku(['src/a.ts']))) as BudgetReceipt).receipt_hash)
+    // An injected clock: the retries' backoff and the attempt deadline settle at once.
+    const clock = { now: () => 0, sleep: (_ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+      const timer = setImmediate(resolve)
+      signal?.addEventListener('abort', () => (clearImmediate(timer), reject(signal.reason)), { once: true })
+    }) }
+    for (const answer of [() => ({ status: 529 }), () => 'hang' as const, () => 'throw' as const]) {
+      expect((await refusal(exact(repo, haiku(['src/a.ts']), mockFetch(answer).fetch, { timeoutMs: 25, clock }))).code).toBe('UNKNOWN_RETRY')
+    }
+    expect(receipts(repo)).toEqual([])
   })
 
   it('fails closed under --strict-exact, and without an API key', async () => {
