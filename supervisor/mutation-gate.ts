@@ -23,7 +23,7 @@ import { runDeterministicCommand, toolchainEnv } from './deterministic-runner'
 import type { DeterministicRunResult } from './deterministic-runner'
 import { CswarmError, git, sha256Hex } from './support'
 import { parsePropertyReceipts } from './property-checker'
-import { createRedCheckWorktree, redCheckWorktreePath, removeRedCheckWorktree } from './worktree-manager'
+import { createRedCheckWorktreeAsync, redCheckWorktreePath, removeRedCheckWorktreeAsync } from './worktree-manager'
 
 /** The red-on-base run gets at most this long (or the verify timeout, if shorter). */
 export const REDCHECK_TIMEOUT_MS = 15_000
@@ -160,7 +160,7 @@ export async function runRedOnBaseCheck(input: {
   let control: DeterministicRunResult | undefined
   let cleanedUp = false
   try {
-    createRedCheckWorktree(input.repoRoot, input.workerId, input.base)
+    await createRedCheckWorktreeAsync(input.repoRoot, input.workerId, input.base)
     for (const file of input.restoreFromBase?.files ?? []) {
       const to = join(path, ...file.split('/'))
       const shown = git(path, ['show', `${input.restoreFromBase?.commit}:${file}`])
@@ -200,8 +200,8 @@ export async function runRedOnBaseCheck(input: {
       ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
     })
   } finally {
-    // Also when createRedCheckWorktree threw after `git worktree add`: removal is a no-op otherwise.
-    removeRedCheckWorktree(input.repoRoot, input.workerId)
+    // Also when createRedCheckWorktreeAsync threw after `git worktree add`: removal is a no-op otherwise.
+    await removeRedCheckWorktreeAsync(input.repoRoot, input.workerId)
     cleanedUp = !existsSync(path)
   }
   return {

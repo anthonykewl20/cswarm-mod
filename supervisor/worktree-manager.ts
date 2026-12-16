@@ -730,15 +730,27 @@ export function redCheckWorktreePath(repoRoot: string, workerId: string): string
  */
 export function createRedCheckWorktree(repoRootInput: string, workerId: string, commit: string): string {
   checkWorkerId(workerId)
-  const repoRoot = resolveRepoRoot(repoRootInput)
-  const base = revParse(repoRoot, commit)
+  return runGitOpSync(createRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId, commit))
+}
+
+/**
+ * createRedCheckWorktree for a worker's gates mid-wave: its `git worktree` commands queue behind the
+ * siblings' async worktree setup and cleanup in the same repo instead of racing them.
+ */
+export function createRedCheckWorktreeAsync(repoRootInput: string, workerId: string, commit: string): Promise<string> {
+  checkWorkerId(workerId)
+  return runGitOp(createRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId, commit))
+}
+
+function* createRedCheckWorktreeOp(repoRoot: string, workerId: string, commit: string): GitOp<string> {
+  const base = yield* revParseOp(repoRoot, commit)
   if (base === undefined) throw new CswarmError('INVALID_GIT_COMMIT', `${commit} does not name a commit`)
   ensureLayout(repoRoot)
   const path = redCheckWorktreePath(repoRoot, workerId)
-  if (existsSync(path)) removeRedCheckWorktree(repoRoot, workerId)
-  pruneWorktrees(repoRoot)
-  mustGit(repoRoot, ['worktree', 'add', '--quiet', '--detach', path, base], 'REDCHECK_WORKTREE_FAILED')
-  linkWorktreeDependencies(repoRoot, path)
+  if (existsSync(path)) yield* removeRedCheckWorktreeOp(repoRoot, workerId)
+  yield* pruneWorktreesOp(repoRoot)
+  yield* mustGitOp(repoRoot, ['worktree', 'add', '--quiet', '--detach', path, base], 'REDCHECK_WORKTREE_FAILED')
+  yield* linkWorktreeDependenciesOp(repoRoot, path)
   return path
 }
 
@@ -746,17 +758,30 @@ export function createRedCheckWorktree(repoRootInput: string, workerId: string, 
 export function removeRedCheckWorktree(repoRootInput: string, workerId: string): boolean {
   try {
     checkWorkerId(workerId)
-    const repoRoot = resolveRepoRoot(repoRootInput)
-    const path = redCheckWorktreePath(repoRoot, workerId)
-    if (!existsSync(path)) return false
-    unlinkWorktreeDependencies(path)
-    const out = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
-    if (out.status !== 0 || existsSync(path)) rmSync(path, { recursive: true, force: true })
-    pruneWorktrees(repoRoot)
-    return true
+    return runGitOpSync(removeRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId))
   } catch {
     return false
   }
+}
+
+/** removeRedCheckWorktree for a worker's gates mid-wave (queued like createRedCheckWorktreeAsync). Never rejects. */
+export async function removeRedCheckWorktreeAsync(repoRootInput: string, workerId: string): Promise<boolean> {
+  try {
+    checkWorkerId(workerId)
+    return await runGitOp(removeRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId))
+  } catch {
+    return false
+  }
+}
+
+function* removeRedCheckWorktreeOp(repoRoot: string, workerId: string): GitOp<boolean> {
+  const path = redCheckWorktreePath(repoRoot, workerId)
+  if (!existsSync(path)) return false
+  unlinkWorktreeDependencies(path)
+  const out = yield* gitOp(repoRoot, ['worktree', 'remove', '--force', '--force', path])
+  if (out.status !== 0 || existsSync(path)) rmSync(path, { recursive: true, force: true })
+  yield* pruneWorktreesOp(repoRoot)
+  return true
 }
 
 /**

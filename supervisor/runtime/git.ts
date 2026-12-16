@@ -205,15 +205,13 @@ const worktreeQueues = new Map<string, Promise<unknown>>()
 function oneWorktreeOpAtATime<T>(cwd: string, run: () => Promise<T>): Promise<T> {
   const key = resolvePath(cwd)
   const previous = worktreeQueues.get(key) ?? Promise.resolve()
+  // The next command runs whether the previous one resolved or failed (a timeout, a spawn error).
   const next = previous.then(run, run)
-  const tail = next.then(
-    () => {},
-    () => {},
-  )
-  worktreeQueues.set(key, tail)
-  void tail.then(() => {
-    if (worktreeQueues.get(key) === tail) worktreeQueues.delete(key)
-  })
+  worktreeQueues.set(key, next)
+  const forget = (): void => {
+    if (worktreeQueues.get(key) === next) worktreeQueues.delete(key)
+  }
+  next.then(forget, forget)
   return next
 }
 

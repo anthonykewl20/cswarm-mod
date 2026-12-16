@@ -10,7 +10,11 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import type { TaskPacket } from '../shared/schemas'
 import type { ActivityEvent } from '../supervisor/runtime/activity'
 import { git, gitSync } from '../supervisor/runtime/git'
-import { abortAndCleanupWorker, capturePartialDiff, createWorkerWorktree, initStagingWorktree, mergeWorkerIntoStaging, restoreCleanWorktree, stagingWorktreePath, worktreeChangedPaths } from '../supervisor/worktree-manager'
+import { abortAndCleanupWorker, capturePartialDiff, createRedCheckWorktreeAsync, createWorkerWorktree, initStagingWorktree, mergeWorkerIntoStaging, redCheckWorktreePath, restoreCleanWorktree, stagingWorktreePath, worktreeChangedPaths } from '../supervisor/worktree-manager'
+import { readBoard } from '../supervisor/board-store'
+import { probeVerifyCommands } from '../supervisor/verify-probe'
+import type { SwarmEvent } from '../shared/schemas'
+import { ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith } from './engine-fixtures'
 import { cleanupTemp, expectEvent, expectFailure, tempDir, tempRepo } from './helpers'
 
 const MISSION_ID = 'git-activity'
@@ -103,6 +107,43 @@ function gatedGitOnPath(): { gate: string; restore: () => void } {
   return { gate, restore: () => void (process.env.PATH = path) }
 }
 
+/**
+ * A git on PATH that logs each `worktree` command's start and end, and holds the commands matching
+ * `hold` (a shell case pattern over " $* ") until the gate file exists (10 s at most).
+ */
+function loggingGitOnPath(hold: string): { log: string; gate: string; lines: () => string[]; restore: () => void } {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  const dir = tempDir()
+  const log = join(dir, 'log')
+  const gate = join(dir, 'open')
+  writeFileSync(log, '')
+  writeFileSync(
+    join(dir, 'git'),
+    [
+      '#!/bin/sh',
+      `case " $* " in *" worktree "*) echo "start $*" >> "${log}";; esac`,
+      `case " $* " in ${hold}) i=0; while [ ! -e "${gate}" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done;; esac`,
+      `"${realGit}" "$@"`,
+      'status=$?',
+      `case " $* " in *" worktree "*) echo "end $*" >> "${log}";; esac`,
+      'exit $status',
+      '',
+    ].join('\n'),
+  )
+  chmodSync(join(dir, 'git'), 0o755)
+  const path = process.env.PATH
+  process.env.PATH = `${dir}:${path ?? ''}`
+  return { log, gate, lines: () => readFileSync(log, 'utf8').split('\n').filter(line => line !== ''), restore: () => void (process.env.PATH = path) }
+}
+
+/** Polls until a line matches (bounded); false when none did in time. */
+async function lineAppears(lines: () => string[], match: (line: string) => boolean, timeoutMs: number): Promise<boolean> {
+  for (const end = Date.now() + timeoutMs; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 20))) {
+    if (lines().some(match)) return true
+  }
+  return lines().some(match)
+}
+
 /** A git that writes a half-merged file into the staging worktree on `merge --no-ff` and then hangs. */
 function hungMergeGit(): string {
   const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
@@ -174,6 +215,13 @@ describe('git activities (#21)', () => {
     expect(ticks).toBeGreaterThan(0)
     // A timeout is never retried: one attempt, which ends the activity.
     expect(events.map(event => event.type)).toEqual(['ACTIVITY_ATTEMPT', 'ACTIVITY_DONE'])
+    // The fake git writes the pid after it forks; under load that can land after the timeout fired.
+    await vi.waitFor(
+      () => {
+        if (!existsSync(pidFile)) throw new Error(`the hung git never wrote its grandchild pid to ${pidFile}`)
+      },
+      { timeout: 10_000, interval: 50 },
+    )
     const grandchild = Number(readFileSync(pidFile, 'utf8').trim())
     strays.push(grandchild)
     expect(grandchild).toBeGreaterThan(0)
@@ -262,5 +310,97 @@ describe('git activities (#21)', () => {
     const cwd = tempDir()
     await Promise.all([1, 2, 3].map(() => git({ cwd, args: ['worktree', 'list'] }, { binary })))
     expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['start', 'end', 'start', 'end', 'start', 'end'])
+  }, 60_000)
+
+  it('a red-check worktree waits behind a sibling worker worktree command in the same repo', async () => {
+    const repo = tempRepo()
+    repo.write('src/a.ts', 'export const a = 1\n')
+    const base = repo.commit('src')
+    initStagingWorktree(repo.root, MISSION_ID, base)
+    const wrapped = loggingGitOnPath(`*" worktree add --quiet -b "*`)
+    const isHeld = (line: string): boolean => line.includes(' worktree add --quiet -b ')
+    const isRedCheck = (line: string): boolean => line.includes('_redcheck') || line.includes(' worktree prune')
+    let heldStart: number
+    try {
+      const worker = createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
+      expect(await lineAppears(wrapped.lines, line => line.startsWith('start') && isHeld(line), 20_000)).toBe(true)
+      heldStart = wrapped.lines().findIndex(line => line.startsWith('start') && isHeld(line))
+      const redCheck = createRedCheckWorktreeAsync(repo.root, 'w1-t2', base)
+      // An unqueued red-check would run its worktree commands now, while the worker's add is held.
+      await lineAppears(() => wrapped.lines().slice(heldStart + 1), isRedCheck, 3_000)
+      writeFileSync(wrapped.gate, '')
+      await worker
+      await redCheck
+    } finally {
+      wrapped.restore()
+    }
+    const lines = wrapped.lines()
+    const heldEnd = lines.findIndex(line => line.startsWith('end') && isHeld(line))
+    expect(lines.slice(heldStart + 1, heldEnd)).toEqual([])
+    expect(lines.slice(heldEnd).some(isRedCheck)).toBe(true)
+    expect(existsSync(redCheckWorktreePath(repo.root, 'w1-t2'))).toBe(true)
+  }, 60_000)
+
+  it('the worktree queue runs the next command after one that failed', async () => {
+    const { binary } = hungGit()
+    const cwd = tempDir()
+    const failed = git({ cwd, args: ['worktree', 'list'] }, { binary, timeoutMs: 500 })
+    const next = git({ cwd, args: ['worktree', 'list'] })
+    await expectFailure(failed, 'ACTIVITY_TIMEOUT', 'TRANSIENT')
+    // Not a repo: git itself runs and answers (status 128), rather than inheriting the timeout.
+    expect(await next).toMatchObject({ status: 128 })
+  }, 60_000)
+
+  it('a sibling stopped while git creates the worktree never sends its agent request', async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n', 'src/b.ts': 'export const b = 0\n' })
+    const mission = missionOf(anchorOf(['OC-1', 'OC-2'], []))
+    const cands = [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.ts'], satisfies_outcomes: ['OC-2'] })]
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, cands) })
+    const events: SwarmEvent[] = []
+    const engine = engineFor(repo, transport, events, { cacheWarmupTimeoutMs: 0 })
+    type Slot = { controller: AbortController }
+    const internals = engine as unknown as { runWorkerWithRetry: (...args: unknown[]) => Promise<unknown> }
+    const runWorkerWithRetry = internals.runWorkerWithRetry.bind(engine)
+    let t2Slot: Slot | undefined
+    internals.runWorkerWithRetry = (...args: unknown[]) => {
+      if (args[1] === 'T2') t2Slot = args[4] as Slot
+      return runWorkerWithRetry(...args)
+    }
+    const wrapped = loggingGitOnPath(`*" -b "*"/w1-T2 "*`)
+    try {
+      const running = engine.runMission(mission)
+      expect(await lineAppears(wrapped.lines, line => line.startsWith('start') && line.includes('/w1-T2 '), 30_000)).toBe(true)
+      t2Slot?.controller.abort(new Error('a sibling stopped'))
+      writeFileSync(wrapped.gate, '')
+      await running
+    } finally {
+      wrapped.restore()
+    }
+    expect(t2Slot).toBeDefined()
+    expect(transport.ids()).not.toContain('w1-T2')
+    expect(readBoard(repo.root).tasks.T2?.status).toBe('ABORTED')
+  }, 60_000)
+
+  it('verify-probe awaits afterRun: the next probe starts only once the restore finished', async () => {
+    const repo = tempRepo()
+    repo.write('src/a.ts', 'export const a = 1\n')
+    const dir = tempDir()
+    const log = join(dir, 'log')
+    writeFileSync(log, '')
+    repo.write('bin/mark.sh', `echo "run $1" >> "${log}"\n`)
+    repo.commit('base')
+    const lines = (): string[] => readFileSync(log, 'utf8').split('\n').filter(line => line !== '')
+    const afterRun = async (): Promise<void> => {
+      // Holds the restore until another probe starts, 3 s at most: awaited, none can start meanwhile.
+      const before = lines().length
+      await lineAppears(lines, () => lines().length > before, 3_000)
+      writeFileSync(log, 'restored\n', { flag: 'a' })
+    }
+    const tasks = [
+      { task_id: 'T1', verify_cmd: 'sh bin/mark.sh one', contract: 'c', edit_targets: ['src/a.ts'] },
+      { task_id: 'T2', verify_cmd: 'sh bin/mark.sh two', contract: 'c', edit_targets: ['src/a.ts'] },
+    ]
+    await probeVerifyCommands(tasks, { cwd: repo.root, cache: new Map(), logDir: tempDir(), afterRun })
+    expect(lines()).toEqual(['run one', 'restored', 'run two', 'restored'])
   }, 60_000)
 })

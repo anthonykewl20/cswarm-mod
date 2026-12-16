@@ -19,7 +19,7 @@ import { runDeterministicCommand, toolchainEnv } from './deterministic-runner'
 import type { DeterministicRunResult } from './deterministic-runner'
 import { MUTABLE_CODE_EXTS, maskCode, opaqueLines, redCheckVerdict } from './mutation-gate'
 import { git } from './support'
-import { createRedCheckWorktree, redCheckWorktreePath, removeRedCheckWorktree } from './worktree-manager'
+import { createRedCheckWorktreeAsync, redCheckWorktreePath, removeRedCheckWorktreeAsync } from './worktree-manager'
 
 const extOf = (file: string): string => {
   const base = file.split('/').pop() ?? ''
@@ -230,7 +230,7 @@ export async function runBaseRegressionReplay(input: {
   let run: DeterministicRunResult | undefined
   let cleanedUp = false
   try {
-    createRedCheckWorktree(input.repoRoot, input.id, input.commit)
+    await createRedCheckWorktreeAsync(input.repoRoot, input.id, input.commit)
     if (input.worktree !== undefined) {
       for (const file of input.overlay ?? []) {
         if (input.legacyTests.includes(file)) continue
@@ -262,7 +262,7 @@ export async function runBaseRegressionReplay(input: {
       ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
     })
   } finally {
-    removeRedCheckWorktree(input.repoRoot, input.id)
+    await removeRedCheckWorktreeAsync(input.repoRoot, input.id)
     cleanedUp = !existsSync(path)
   }
   const red = redCheckVerdict(run)
