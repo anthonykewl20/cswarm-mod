@@ -139,6 +139,8 @@ export type SwarmUiAction =
   | { type: 'APPROVED_BY_COMMAND'; missionHash: string }
   /** The proposal no longer stands (a /clear, a new /swarm goal). */
   | { type: 'PROPOSAL_INVALIDATED' }
+  /** #84: the launch of the approved `missionHash` was refused: the approval is cleared and Main Chat unlocks. */
+  | { type: 'LAUNCH_REFUSED'; missionHash: string }
   /** The approved mission's supervisor started: the approval is spent. */
   | { type: 'LAUNCHED'; missionHash: string }
   | { type: 'RERUN_LAUNCHED' }
@@ -831,6 +833,13 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
       if (pending === null || pending.status === 'STALE_ON_EDIT') return state
       return { ...state, pendingApproval: { ...pending, status: 'STALE_ON_EDIT' } }
     }
+    case 'LAUNCH_REFUSED': {
+      // #84 (audit F7): an approval whose launch was refused never stays APPROVED, or Main Chat stays locked.
+      const pending = state.pendingApproval
+      if (pending?.status !== 'APPROVED' || pending.missionHash !== action.missionHash || isRunActive(state)) return state
+      if (state.phase !== 'MISSION_PROPOSED') return { ...state, pendingApproval: null, planPreview: null }
+      return { ...state, phase: 'IDLE', missionId: null, pendingApproval: null, planPreview: null, anchorProgress: emptyAnchorProgress() }
+    }
     case 'LAUNCHED':
       if (!canLaunch(state, action.missionHash)) return state
       // A new run always opens on Progress, never on a stale Token Ledger tab.
@@ -856,9 +865,12 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
     }
     case 'PANE_OPEN_RESULT':
       return { ...state, paneMode: action.isPlaced ? 'OPEN' : 'UNPLACED_FALLBACK' }
-    case 'DISK_RUN_LOADED':
-      if (state.phase !== 'IDLE' || state.pendingApproval !== null || state.agentLedger.length > 0) return state
-      return { ...action.state, isInteractive: state.isInteractive, paneMode: state.paneMode, activeTab: state.activeTab }
+    case 'DISK_RUN_LOADED': {
+      // #84: a Main Chat scout's rows are not a run: they never keep the stopped run on disk (and its re-run) away.
+      if (state.phase !== 'IDLE' || state.pendingApproval !== null || state.agentLedger.some(entry => !isScoutEntry(entry))) return state
+      const agentLedger = state.agentLedger.reduce((ledger, entry) => upsertLedgerEntry(ledger, entry), action.state.agentLedger)
+      return { ...action.state, agentLedger, isInteractive: state.isInteractive, paneMode: state.paneMode, activeTab: state.activeTab }
+    }
     case 'PANE_CLOSED':
       return { ...state, paneMode: 'HIDDEN', confirmingAbort: false }
     case 'TAB_SELECTED':
@@ -929,6 +941,11 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
 /** A new mission cycle: the finished run's view goes, the pane and tab stay. */
 function freshCycle(state: SwarmUiState): SwarmUiState {
   return { ...initialUiState(state.isInteractive), paneMode: state.paneMode, activeTab: state.activeTab }
+}
+
+/** #84: a row of Main Chat's read-only scout, not of a mission's agents. */
+export function isScoutEntry(entry: Pick<AgentTokenLedgerEntry, 'role'>): boolean {
+  return entry.role === 'scout'
 }
 
 /** Appends a ledger row, or replaces the one with the same agent_run_id; never removes any. */

@@ -117,7 +117,8 @@ const doneEvent: SwarmEvent = {
   outcomes_total: 1,
 }
 
-type CliAnswer = { exitCode?: number; json: unknown }
+/** `throws`: the CLI run itself fails (a timeout) with that reason instead of answering. */
+type CliAnswer = { exitCode?: number; json: unknown; throws?: string }
 type Piece = { stream: 'stdout' | 'stderr'; text: string } | { exit: { code: number | null; signal: string | null } }
 
 /**
@@ -157,7 +158,8 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
     runs.push([...e.argv])
     stdins.push(e.init?.stdin)
     const sub = e.argv[2] ?? ''
-    const answer = answers[sub] ?? (sub === 'status' ? { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false } } : { json: { ok: true } })
+    const answer: CliAnswer = answers[sub] ?? (sub === 'status' ? { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false } } : { json: { ok: true } })
+    if (answer.throws !== undefined) return { deny: answer.throws }
     const stdout = `${canonicalJson(answer.json)}\n`
     return { value: { exitCode: answer.exitCode ?? 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -358,7 +360,8 @@ describe('approval state machine', () => {
     const dispatched = $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never)
     await h.clock.settle()
     expect(cliOf(h.runs)).toContain('check-approval')
-    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--mission', `${CWD}/.swarm/proposed-mission.json`])
+    // #84: the run is bound to the approved hash; the supervisor refuses a proposal swapped since.
+    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--mission', `${CWD}/.swarm/proposed-mission.json`, '--approved-hash', MISSION_HASH])
     expect(h.opens).toContain('cswarm-dashboard')
     await h.feed(planEvent)
     const launched = await dispatched
@@ -2162,5 +2165,61 @@ describe('v0.1.18 a session restarted under a live supervisor reattaches to its 
     await h.clock.settle()
     expect(h.prompts).toHaveLength(0)
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
+  })
+})
+
+describe('approval safety (#84)', () => {
+  const reached = (on: On) => on('tool.call', () => ({ result: ENGINE }))
+  const staged = async ($: Engine) => {
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+  }
+
+  test('two approvals fired together launch exactly one supervisor, with the approved hash', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await staged($)
+    const [first, second] = await Promise.all([slash($, 'approve'), slash($, 'approve')])
+    expect(h.opened).toHaveLength(1)
+    expect(h.opened[0]?.slice(-2)).toEqual(['--approved-hash', MISSION_HASH])
+    // One answer launched; the other names the refusal and starts nothing.
+    expect([first.text, second.text].filter(text => (text ?? '').startsWith('Approved'))).toHaveLength(1)
+    expectNames([first.text, second.text].join(' '), 'ALREADY_RUNNING')
+  })
+
+  test('a launch check-approval refuses (ORPHANED_RUN) clears the approval and leaves Main Chat unlocked', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': { exitCode: 1, json: { ok: false, code: 'ORPHANED_RUN', message: 'left RUNNING' } } })
+    reached(on)
+    await staged($)
+    expectNames((await slash($, 'approve')).text, 'ORPHANED_RUN')
+    expect(h.opened).toHaveLength(0)
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).result).toBe(ENGINE)
+    expect((await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts' } as never)).result).toBe(ENGINE)
+    // The approval is gone: a second /approve has nothing to check, and dispatch has no proposal.
+    await slash($, 'approve')
+    expect(cliOf(h.runs).filter(sub => sub === 'check-approval')).toHaveLength(1)
+    expectNames(errText(await $.tool.call({ tool: TOOL('dispatch_swarm'), mission_hash: MISSION_HASH } as never)), 'NO_PROPOSAL')
+  })
+
+  test('a check-approval CLI that throws is a refusal too: the approval is cleared', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': { json: null, throws: 'CLI_TIMEOUT' } })
+    reached(on)
+    await staged($)
+    expectNames((await slash($, 'approve')).text, 'CLI_ERROR')
+    expect(h.opened).toHaveLength(0)
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).result).toBe(ENGINE)
+  })
+
+  test('a scout row in the ledger never blocks /approve from re-running the FAILED board on disk', async ($, on) => {
+    const failedBoard = { ...ORPHAN_BOARD, status: 'FAILED' as const, escalation: { at: '2026-12-13T09:00:00.000Z', reason: 'WORKER_TURN_LIMIT: T1: w1-T1 used 8 turns before DONE' } }
+    const entry = { ...ORPHAN_BOARD.agent_ledger[0], agent_run_id: 'scout-mxg5ottc-14eb43', role: 'scout', tier: 'scout', soft_cap: 40_000, hard_cap: 40_000, task_title: 'Scout: package name', wave: 0 }
+    const report = { answer: 'The package name is tui-doctor-live.', relevant_files: ['package.json'], existing_patterns: [], unknowns: [] }
+    const h = harness(on, { status: { json: { hasBoard: true, isOrphaned: false, supervisorAlive: false, board: failedBoard } }, scout: { json: { ok: true, report, ledgerEntry: entry } } }, { isPlaced: false })
+    await start($)
+    okText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What is the package name?' } as never))
+    expectNames((await slash($, 'approve')).text, 'Re-running', MISSION_ID)
+    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--rerun-failed'])
+    // The scout's row is kept beside the loaded run's rows.
+    expectNames((await slash($, 'swarm-tokens')).text, 'scout-1')
   })
 })

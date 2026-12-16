@@ -4,7 +4,7 @@
 //   propose --repo <path> (--stdin | --plan-json <json>)
 //   check-approval --repo <path> --mission-hash <sha256>
 //   scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]
-//   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--offline-fallback]
+//   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]
 //   status --repo <path> [--json]
 //   abort --repo <path> [--json]
 //   reset --repo <path> [--json]
@@ -41,7 +41,7 @@ import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './age
 import type { ChangedFile } from './agent-lint'
 import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support'
 import { thrownText } from '../shared/safe-json'
-import { checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
+import { approvedMission, checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
 import { SdkAgentTransport } from './transport'
 import type { AgentTransport } from './transport'
@@ -58,7 +58,7 @@ export const USAGE = [
   '       supervisor-cli propose --repo <path> (--stdin | --plan-json <json>)',
   '       supervisor-cli check-approval --repo <path> --mission-hash <sha256>',
   '       supervisor-cli scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]',
-  '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--offline-fallback]',
+  '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]',
   '       supervisor-cli status --repo <path> [--json]',
   '       supervisor-cli abort --repo <path> [--json]',
   '       supervisor-cli reset --repo <path> [--json]',
@@ -350,10 +350,13 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
     }
     if (command === 'run') {
       const { rest: valued, on } = takeSwitches(rest, ['--from-board', '--rerun-failed', '--offline-fallback'])
-      const flags = parseFlags(valued, ['--repo', '--mission'], ['--repo'])
+      const flags = parseFlags(valued, ['--repo', '--mission', '--approved-hash'], ['--repo'])
       const fromBoard = on.has('--from-board')
       const rerun = on.has('--rerun-failed')
       if ([fromBoard, rerun, flags['--mission'] !== undefined].filter(Boolean).length !== 1) throw new CswarmError('USAGE', 'run needs exactly one of --mission, --from-board or --rerun-failed')
+      if (flags['--approved-hash'] !== undefined && flags['--mission'] === undefined) throw new CswarmError('USAGE', '--approved-hash goes with --mission')
+      // #84 (audit F5): the approved plan is checked before the engine exists, so a swapped proposal starts nothing.
+      const approved = flags['--approved-hash'] === undefined ? undefined : approvedMission(flags['--repo'] as string, readMissionInput(flags['--mission'] as string), flags['--approved-hash'])
       const apiKey = process.env.ANTHROPIC_API_KEY
       const engine = new SwarmEngine({
         repoRoot: flags['--repo'] as string,
@@ -367,7 +370,7 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
           saveTerminalEvent(resolveRepoRoot(flags['--repo'] as string), event)
         },
       })
-      const result = rerun ? await engine.rerunFailed() : fromBoard ? await engine.runFromBoard() : await engine.runMission(unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
+      const result = rerun ? await engine.rerunFailed() : fromBoard ? await engine.runFromBoard() : await engine.runMission(approved ?? unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
       write({ result: { status: result.status, ...(result.reason === undefined ? {} : { reason: result.reason }) } })
       return result.status === 'DONE' || result.status === 'NEEDS_USER' ? 0 : 1
     }
