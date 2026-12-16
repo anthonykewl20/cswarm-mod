@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest'
 
 import { CURRENT_ACTION_MAX_CHARS, clampCurrentAction, validateBoardState } from '../shared/schemas'
 import type { AgentUsageEvent, TaskPacket } from '../shared/schemas'
-import { CswarmError, isRateLimitText, messageOf } from '../supervisor/support'
+import { CswarmError, isUsageWindowText, messageOf } from '../supervisor/support'
 import { agentCwdOf, buildAgentChildEnv } from '../supervisor/transport'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, ofType, planVia, repoWith, runMission } from './engine-fixtures'
@@ -98,9 +98,10 @@ describe('CswarmError and messageOf keep validation details', () => {
 })
 
 describe('rate-limit detection', () => {
-  it('recognizes subscription and API throttling texts only', () => {
-    for (const text of ['429 Too Many Requests', 'rate_limit_error', "You've hit your 5-hour limit", 'Overloaded', 'usage limit reached']) expect(isRateLimitText(text)).toBe(true)
-    for (const text of ['verify exited 1', 'ENOENT', undefined, '']) expect(isRateLimitText(text)).toBe(false)
+  // v0.2 (#19): only a usage window is terminal here; a 429, 529 or overloaded error is TRANSIENT and retried.
+  it('recognizes subscription usage windows only', () => {
+    for (const text of ["You've hit your 5-hour limit", 'usage limit reached']) expect(isUsageWindowText(text)).toBe(true)
+    for (const text of ['429 Too Many Requests', 'rate_limit_error', 'Overloaded', 'verify exited 1', 'ENOENT', undefined, '']) expect(isUsageWindowText(text)).toBe(false)
   })
 })
 
@@ -225,16 +226,21 @@ describe('per-tier prompt-cache warm-up barrier', () => {
   it('releases same-tier siblings on the leader turn-1 usage event, not after a blind timer or its whole run', { timeout: SLOW }, async () => {
     const { repo, mission, cands } = twoSonnet()
     const marks: Record<string, number> = {}
-    const t0 = Date.now()
+    let seq = 0 // marks hold the order of events, not wall-clock times
+    // T1 holds its run open until T2 starts (or 8 s, below the 10 s warm-up timeout), so the order is
+    // decided by the barrier alone and not by how fast a loaded machine schedules a 600 ms sleep.
+    let t2Started = () => {}
+    const t2Start = new Promise<void>(resolve => { t2Started = resolve })
     const worker = async (request: AgentTransportRequest): Promise<Partial_> => {
-      marks[`${request.agentRunId}:start`] = Date.now() - t0
+      marks[`${request.agentRunId}:start`] = seq++
+      if (request.agentRunId === 'w1-T2') t2Started()
       if (request.agentRunId === 'w1-T1') {
         await sleep(60)
-        marks['w1-T1:usage'] = Date.now() - t0
+        marks['w1-T1:usage'] = seq++
         request.onUsage?.(usageOf(request))
-        await sleep(600)
+        await Promise.race([t2Start, sleep(8_000)])
       }
-      marks[`${request.agentRunId}:end`] = Date.now() - t0
+      marks[`${request.agentRunId}:end`] = seq++
       return doneWorker(request)
     }
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, cands), worker })

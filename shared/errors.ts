@@ -71,6 +71,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'BLOCKED',
     'ERROR',
     'MODEL_FAILED',
+    // Every attempt of a model run failed TRANSIENT (429, 529, overloaded, network): the task's fault, never a mission stop (#19).
+    'MODEL_RETRIES_EXHAUSTED',
     'TOOL_ERROR',
     'EXTRA_READ_BUDGET_EXCEEDED',
     'HARD_CAP_BREACH',
