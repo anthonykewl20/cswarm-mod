@@ -35,7 +35,7 @@ v0.1.17 has about 326 distinct error codes and 72 `new Stop(` sites in the engin
 
 ## Evidence
 
-- Audit findings F21, F29 and F30, and audit §2.5 (load-dependent gate strength, regex false positives).
-- Audit §3: the "gate false positives" and "agents disagreeing on one contract" failure classes.
-- Audit §4: Carlini notes the verifier must be nearly perfect. Anthropic's harness-design post removes harness parts one at a time against a fixed eval to find what is load-bearing.
-- Design §2, principles 7 ("Heuristics advise; invariants refuse") and 8 ("Measure, then remove"), §3.6 (split refusals), §3.8 (rule registry, calibrated gate strength), and §4 decision D4.
+- Audit findings F21, F29 and F30, and [audit §2.5](../audit-2026-12-16-orchestration.md#25-verification-gates-that-make-runs-nondeterministic) (load-dependent gate strength, regex false positives).
+- [Audit §3](../audit-2026-12-16-orchestration.md#3-recurring-failure-classes-from-147-fix-commits-and-live-runs-126): the "gate false positives" and "agents disagreeing on one contract" failure classes.
+- [Audit §4](../audit-2026-12-16-orchestration.md#4-what-mature-systems-do-research-summary): Carlini notes the verifier must be nearly perfect. Anthropic's harness-design post removes harness parts one at a time against a fixed eval to find what is load-bearing.
+- [Design §2](../revamp-v0.2-design.md#2-principles), principles 7 ("Heuristics advise; invariants refuse") and 8 ("Measure, then remove"), [§3.6](../revamp-v0.2-design.md#36-planner-supervisorplanner) (split refusals), [§3.8](../revamp-v0.2-design.md#38-task-executor-and-gates-supervisorexec-supervisorgates) (rule registry, calibrated gate strength), and [§4](../revamp-v0.2-design.md#4-decisions) decision D4.

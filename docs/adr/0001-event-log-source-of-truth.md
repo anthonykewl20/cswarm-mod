@@ -33,5 +33,5 @@ A run of about 100 tickets lasts hours or days. Over that time a crash, reload o
 ## Evidence
 
 - Audit findings F12, F32, F33, F34 and F35.
-- Audit §4: OpenHands SDK keeps one JSON record per event, replays in 4 ms and reports 61% fewer system errors in production. Anthropic Managed Agents keeps a session log. LangGraph keeps pending writes, so successful siblings survive a failed node. Temporal and Restate journal each step.
-- Design §2, principle 2 ("The log is the truth"), and §3.1–3.2 for the data model and kernel.
+- [Audit §4](../audit-2026-12-16-orchestration.md#4-what-mature-systems-do-research-summary): OpenHands SDK keeps one JSON record per event, replays in 4 ms and reports 61% fewer system errors in production. Anthropic Managed Agents keeps a session log. LangGraph keeps pending writes, so successful siblings survive a failed node. Restate and Inngest journal each step.
+- [Design §2](../revamp-v0.2-design.md#2-principles), principle 2 ("The log is the truth"), and [§3.1](../revamp-v0.2-design.md#31-data-model)–[3.2](../revamp-v0.2-design.md#32-kernel-supervisorkernel) for the data model and kernel.

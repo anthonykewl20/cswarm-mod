@@ -22,7 +22,7 @@ A restart has no safe meaning in this loop, so it is refused.
 - Scheduling, state transitions, merging and gating are plain, deterministic code.
 - Every model call (plan, implement, review) and every side effect (git, verify) is an activity. An activity has a key, a timeout, an optional idle timeout and heartbeat, a retry policy and a typed result. Its output is validated before it changes state.
 - Errors have typed classes: `TRANSIENT`, `USAGE_WINDOW`, `TASK_FAULT`, `PREREQUISITE`, `SYSTEMIC` and `INVARIANT`. Control flow switches on the class, never on reason strings.
-- `TRANSIENT` errors retry with exponential backoff and jitter. A `USAGE_WINDOW` error writes `PAUSED_UNTIL <t>`, and admission resumes on its own after that time.
+- `TRANSIENT` errors retry with exponential backoff and jitter (the runtime row of the [design §3 diagram](../revamp-v0.2-design.md#3-architecture)). A `USAGE_WINDOW` error writes `PAUSED_UNTIL <t>`, and admission resumes on its own after that time.
 - A reconciler tick loads the projection (ADR-0001), reads git refs, computes what the milestone needs and what exists, and starts what is missing within the slot window. Then it sleeps until the next event or timer.
 - A tick is idempotent and keeps no state outside the log. `run` and `resume` are the same code path.
 
@@ -33,11 +33,11 @@ A restart has no safe meaning in this loop, so it is refused.
 - A usage window pauses the run instead of ending it.
 - A planner that runs out of turns resumes from its checkpoint in a fresh activity.
 - `failureCodeOf` and string-matched control flow are retired.
-- Every activity must declare a timeout and a retry policy. An activity without them does not type-check.
+- Every activity must declare a timeout and a retry policy.
 - The engine needs a fault-injecting (chaos) transport to test retries, timeouts and pauses at $0 (epic E12).
 
 ## Evidence
 
 - Audit findings F1, F3, F9, F11, F16 and F21.
-- Audit §4: Temporal separates workflow from activity and gives activities retry policies with backoff and non-retryable types. Restate and Inngest journal steps. Anthropic Managed Agents treats the harness as replaceable and wakes a session by id. Kubernetes controllers reconcile desired against actual state, so a restart is free.
-- Design §2, principles 1 ("Deterministic control, model activities") and 3 ("Level-triggered reconciliation"), and §3.3–3.4 for the runtime and reconciler.
+- [Audit §4](../audit-2026-12-16-orchestration.md#4-what-mature-systems-do-research-summary): Temporal separates workflow from activity and gives activities retry policies with backoff and non-retryable types. Restate and Inngest journal steps. Anthropic Managed Agents treats the harness as replaceable and wakes a session by id. Kubernetes controllers reconcile desired against actual state, so a restart is free.
+- [Design §2](../revamp-v0.2-design.md#2-principles), principles 1 ("Deterministic control, model activities") and 3 ("Level-triggered reconciliation"), and [§3.3](../revamp-v0.2-design.md#33-runtime-supervisorruntime)–[3.4](../revamp-v0.2-design.md#34-reconciler-supervisorreconcile) for the runtime and reconciler.
