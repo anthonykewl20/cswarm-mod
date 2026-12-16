@@ -28,6 +28,7 @@ import { join, relative } from 'node:path'
 
 import { BOARD_STATUSES, SWARM_PHASES } from '../shared/status'
 import { CSWARM_MOD_VERSION } from '../shared/version'
+import { RULES } from './gates/rules'
 import { PLUGIN_ROOT, isEntryPoint, messageOf } from './support'
 
 export const REVIEW_USAGE = 'usage: code-review-check [--static-only] [--root <path>]'
@@ -301,6 +302,27 @@ export function scanStatusLists(file: string, text: string): Finding[] {
   return findings
 }
 
+/** #24 (design §3.8): the one file a rule id may be defined in. */
+export const RULES_FILE = 'supervisor/gates/rules.ts'
+
+/**
+ * #24 (E10.1): each registry rule id is defined exactly once, in RULES_FILE: a `const X = 'ID'` or an
+ * `id: 'ID'` anywhere else is a second copy of the rule that can drift from the registry.
+ */
+export function scanRuleDefinitions(texts: ReadonlyMap<string, string>, ids: readonly string[]): Finding[] {
+  const findings: Finding[] = []
+  for (const id of ids) {
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const definition = new RegExp(`(?:\\bconst\\s+[A-Za-z_$][\\w$]*\\s*=|\\bid:)\\s*(['"\`])${escaped}\\1`, 'g')
+    const sites = [...texts].flatMap(([file, text]) => [...text.matchAll(definition)].map(match => ({ file, line: lineOf(text, match.index ?? 0) })))
+    if (sites.length === 1 && sites[0]?.file === RULES_FILE) continue
+    const first = sites.find(site => site.file !== RULES_FILE) ?? sites[0]
+    const where = sites.map(site => `${site.file}:${site.line}`).join(', ')
+    findings.push({ check: 'rule-registry', file: first?.file ?? RULES_FILE, line: first?.line ?? 1, message: sites.length === 0 ? `rule ${id} is not defined in ${RULES_FILE}` : `rule ${id} is defined at ${where}; define it once, in ${RULES_FILE}` })
+  }
+  return findings
+}
+
 /**
  * #97 (design §3.13): the test dirs scanned, the per-file baseline, how many a file with no baseline
  * entry may hold, and the comment that waives one assertion. The row is a ratchet on a heuristic
@@ -418,9 +440,10 @@ export function staticAudit(root: string): StaticAudit {
   const htmlReport = scanHtmlReport('supervisor/html-report.ts', read('supervisor/html-report.ts'))
   const skillBlock = scanSkillBlock('hooks/register.ts', read('hooks/register.ts'))
   const lessonTemplates = scanLessonsStore('supervisor/lessons-store.ts', read('supervisor/lessons-store.ts'))
-  const promptAudit = [...skills.flatMap(path => scanPromptAudit(rel(path), readFileSync(path, 'utf8'))), ...PROMPT_AUDIT_SOURCES.flatMap(name => scanPromptAudit(name, read(name)))]
+  const promptAudit = [...skills.flatMap(path => scanPromptAudit(rel(path), readFileSync(path, 'utf8'))), ...PROMPT_AUDIT_SOURCES.flatMap(name => scanPromptAudit(name, read(name))), ...scanPromptAudit(RULES_FILE, RULES.map(entry => entry.promptText ?? '').join('\n'))]
   const statusFiles = STATUS_LIST_DIRS.flatMap(dir => listFiles(join(root, dir), name => /\.(?:tsx?|mts|mjs|js)$/.test(name)))
   const statusLists = statusFiles.flatMap(path => scanStatusLists(rel(path), readFileSync(path, 'utf8')))
+  const ruleDefinitions = scanRuleDefinitions(new Map(statusFiles.map(path => [rel(path), readFileSync(path, 'utf8')])), RULES.map(entry => entry.id))
   const testFiles = PROSE_PIN_DIRS.flatMap(dir => listFiles(join(root, dir), name => /\.(?:tsx?|mts)$/.test(name)))
   const proseBaseline = proseBaselineOf(read(PROSE_PIN_BASELINE_FILE))
   const prosePins = [...proseBaseline.findings, ...scanProsePins(new Map(testFiles.map(path => [rel(path), readFileSync(path, 'utf8')])), proseBaseline.baseline)]
@@ -436,8 +459,9 @@ export function staticAudit(root: string): StaticAudit {
       { label: 'report.html escaped, no http(s)/assets', findings: htmlReport, detail: 'escapeHtml & < > " \'' },
       { label: 'All 9 slash commands Skill-blocked', findings: skillBlock, detail: 'PERSON_ONLY_COMMANDS' },
       { label: 'Lessons from closed templates only', findings: lessonTemplates, detail: 'no raw prose' },
-      { label: '#20 prompt-audit (caps/thinking/countdown)', findings: promptAudit, detail: `${skills.length + PROMPT_AUDIT_SOURCES.length} prompt files` },
+      { label: '#20 prompt-audit (caps/thinking/countdown)', findings: promptAudit, detail: `${skills.length + PROMPT_AUDIT_SOURCES.length} prompt files + rule fragments` },
       { label: 'Status lists only in shared/status.ts', findings: statusLists, detail: `${statusFiles.length} files` },
+      { label: 'Rule ids defined once (gates/rules.ts)', findings: ruleDefinitions, detail: `${RULES.length} rules` },
       { label: 'Prose-pinning asserts within baseline', findings: prosePins, detail: `${testFiles.length} test files` },
     ],
   }

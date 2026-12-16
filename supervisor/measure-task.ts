@@ -54,8 +54,8 @@ import {
 import { GITHUB_DEVOPS_SPEC, devopsBlockForTask } from './devops-skill'
 import { VERIFY_MODELS_SPEC, verifyModelBlockForTask } from './verify-model-skill'
 import { renderSpecCardBlock } from './spec-card'
-import { PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, SLICE_WINDOW_FILE_MIN_TOKENS, SLICE_WINDOW_TOO_WIDE, planCheckTask, sliceWindowTooWideMessage, tooWideSliceWindows } from './plan-check'
-import type { PlanCheckTask, SliceWindowFact } from './plan-check'
+import { DOWNGRADED_ONE_WAY_DOOR_RULE, SLICE_WINDOW_FILE_MIN_TOKENS, SLICE_WINDOW_TOO_WIDE, SLICE_WINDOW_TOO_WIDE_RULE, WORKLOAD_RULES, evaluateRule, isBlocking, sliceWindowTooWideMessage } from './gates/rules'
+import type { PlanCheckTask, RuleFinding, SliceWindowFact, WorkloadFacts } from './gates/rules'
 import { repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { buildSymbolMap } from '../shared/symbol-index'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, fileFooter, fileHeader, reservePlaceholder, taskFraming, workerHeaderMaxTokens } from './tier-prompts'
@@ -331,14 +331,14 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const gitHead = resolveCommit(root, options.commit ?? 'HEAD')
   // v0.1.17 live gate (run 3): the door rule plan_waves enforces is deterministic from the repo, so it
   // is refused here, while the planner still measures, never first on its last plan_waves turn.
+  // v0.2 E10.1: the registry's door rule, the one plan_waves and the spawn gate run.
+  const warnings: string[] = []
   if (specCard?.door_type === 'two_way') {
     const task = { task_id: typeof (raw as Record<string, unknown>).task_id === 'string' ? ((raw as Record<string, unknown>).task_id as string) : 'candidate', edit_targets: manifest.edit_targets, contract: manifest.contract, spec_card: specCard }
-    const door = planCheckTask(task as PlanCheckTask, { oneWaySignals: repoOneWaySignals(root), refactorDoorSignals: repoRefactorDoorSignals(root) }).find(issue => issue.code === PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR)
-    if (door !== undefined) throw new CswarmError(PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, `${door.message}, then measure again`)
+    enforce(evaluateRule(DOWNGRADED_ONE_WAY_DOOR_RULE, { task: task as PlanCheckTask, ctx: { oneWaySignals: repoOneWaySignals(root), refactorDoorSignals: repoRefactorDoorSignals(root) } }), warnings, ', then measure again')
   }
   const reader: RepoReader = options.commit === undefined ? new WorkingTreeReader(root) : new GitObjectReader(root, gitHead)
 
-  const warnings: string[] = []
   const files = new Map<string, Loaded>()
   const pieces: Piece[] = []
   const newEditTargets: string[] = []
@@ -493,8 +493,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const card = specCard === undefined ? '' : renderSpecCardBlock(specCard)
   if (card !== '') pieces.push({ kind: 'spec_card', spec: SPEC_CARD_SPEC, bytes: Buffer.byteLength(card, 'utf8'), tokens: 0, content: card, frame: '', cacheKey: sha256Hex(card) })
   // v0.1.17 audit: a half-file window is not a slice, whether or not it fits the budget.
-  const wide = tooWideSliceWindows(sliceWindows)
-  if (wide.length > 0) throw new CswarmError(SLICE_WINDOW_TOO_WIDE, sliceWindowTooWideMessage(taskId, wide))
+  enforce(evaluateRule(SLICE_WINDOW_TOO_WIDE_RULE, { taskId, windows: sliceWindows }), warnings)
 
   // v0.1.17: the <EDIT_SLICES> block workerMessage injects for a sliced task, byte for byte.
   const slicesBlock = renderEditSlicesBlock(editSlices, path => (files.has(path) ? lineStarts((files.get(path) as Loaded).text).length : 0))
@@ -628,29 +627,20 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   // monolith measured 46,511 of 46,848 and ran out of turns three times; tasks at or under ~78% finished.
   // v0.1.17 live gate (run 15): work, not size. Every sonnet task that finished had a contract of
   // <= 243 words; every one that ran out of its turns had >= 320 (T1 at 35,008 tokens: 401 words).
-  const plannerGates = options.engineAuthored !== true
-  const contractWords = manifest.contract.split(/\s+/).filter(word => word !== '').length
-  if (plannerGates && verdict === 'ADMIT' && manifest.tier === 'sonnet' && contractWords > CONTRACT_WORK_MAX_WORDS) {
-    throw new CswarmError(
-      TASK_TOO_MUCH_WORK,
-      `${taskId}'s contract is ${contractWords} words (over ${CONTRACT_WORK_MAX_WORDS}): more work than one ${tierPolicy.maxTurns}-turn worker finished in any live run; split the work into tasks of one behavior each (the later ones depends_on the earlier), do not shorten the contract by dropping detail, then measure each`,
-    )
-  }
-  const outcomeRules = countOutcomeRules(manifest.contract)
-  if (plannerGates && verdict === 'ADMIT' && manifest.tier === 'sonnet' && outcomeRules > CONTRACT_MAX_OUTCOME_RULES) {
-    throw new CswarmError(
-      TASK_TOO_MANY_BEHAVIOURS,
-      `${taskId}'s contract specifies ${outcomeRules} input->outcome rules (over ${CONTRACT_MAX_OUTCOME_RULES}): no ${tierPolicy.maxTurns}-turn worker finished that many in any live run; split it into tasks of at most ${CONTRACT_MAX_OUTCOME_RULES} rules each, one behaviour group per task with the tests that prove it (a refactor its own first task; each later task depends_on the one whose code it builds on), then measure each`,
-    )
-  }
   const sliced = Object.keys(editSlices ?? {}).filter(path => manifest.edit_targets.includes(path))
-  if (plannerGates && verdict === 'ADMIT' && sliced.length >= 2 && measuredInitial > Math.floor(maxInitialAllowed * CROWDED_SLICED_RATIO)) {
-    const cost = sliced.map(path => `${path} ~${sliceWindows.filter(window => window.path === path).reduce((sum, window) => sum + window.tokens, 0)} tokens`)
-    throw new CswarmError(
-      TASK_TOO_CROWDED,
-      `${taskId} edits ${sliced.length} sliced monoliths (${cost.join(', ')}) and its starting context measures ${measuredInitial} of the ${maxInitialAllowed}-token context window allowance (over ${Math.round(CROWDED_SLICED_RATIO * 100)}%), leaving a worker no room to work: split it by behavior, each task keeping its source slice and the test that proves it; put new tests in a new test file rather than the existing monolith test file (never split a bugfix from its test: the test must fail on the base without the fix), then measure each`,
-    )
+  const workload: WorkloadFacts = {
+    taskId,
+    tier: manifest.tier,
+    plannerGated: options.engineAuthored !== true && verdict === 'ADMIT',
+    maxTurns: tierPolicy.maxTurns,
+    contractWords: manifest.contract.split(/\s+/).filter(word => word !== '').length,
+    outcomeRules: countOutcomeRules(manifest.contract),
+    sliced: sliced.map(path => ({ path, tokens: sliceWindows.filter(window => window.path === path).reduce((sum, window) => sum + window.tokens, 0) })),
+    measuredInitial,
+    maxInitialAllowed,
+    crowdedSplitAdvice: CROWDED_SPLIT_ADVICE,
   }
+  for (const entry of WORKLOAD_RULES) enforce(evaluateRule(entry, workload), warnings)
   const breakdown: MeasuredPiece[] = pieces
     .map(({ content: _content, frame: _frame, cacheKey: _cacheKey, ...piece }) => piece)
     .sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes || compareCodeUnits(a.spec, b.spec))
@@ -743,19 +733,19 @@ export function splitSuggestion(taskId: string, editTargets: readonly string[], 
   return `[SPLIT_SUGGESTION] ${named.join('; ')}${alone.length > 0 ? `; too large even alone (slice it with edit_slices): ${alone.join(', ')}` : ''} (each with the read_only_refs it needs; a later task depends_on the one whose code it uses; measure each)`
 }
 
-/** v0.1.17: the share of max_initial_allowed a task over 2+ sliced monoliths may fill (TASK_TOO_CROWDED above it). */
-export const CROWDED_SLICED_RATIO = 0.85
-export const TASK_TOO_CROWDED = 'TASK_TOO_CROWDED'
-/** v0.1.17: the longest sonnet contract admitted (live: finished <= 243 words, out of turns >= 320). */
-export const CONTRACT_WORK_MAX_WORDS = 280
-export const TASK_TOO_MUCH_WORK = 'TASK_TOO_MUCH_WORK'
-/**
- * v0.1.17 live runs 13/15/19/21: the most "X -> Y" input->outcome rules a sonnet contract may
- * specify. Every finished sonnet task had <= 5; every #4150 task that ran out of turns had 8-10
- * (run 21's T1 at only 220 words had 8). A heuristic from 21 live tasks, between the two groups.
- */
-export const CONTRACT_MAX_OUTCOME_RULES = 6
-export const TASK_TOO_MANY_BEHAVIOURS = 'TASK_TOO_MANY_BEHAVIOURS'
+// v0.2 E10.1: measure's planner gates (and their limits) are declared in the rule registry.
+export { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_MUCH_WORK } from './gates/rules'
+
+/** v0.1.17 live run 17: TASK_TOO_CROWDED's split advice (a split by behaviour, never a fix apart from its test). */
+const CROWDED_SPLIT_ADVICE =
+  'split it by behavior, each task keeping its source slice and the test that proves it; put new tests in a new test file rather than the existing monolith test file (never split a bugfix from its test: the test must fail on the base without the fix), then measure each'
+
+/** A registry finding: an invariant refuses the measure (its id is the code); an advisory one is a warning. */
+function enforce(finding: RuleFinding | undefined, warnings: string[], suffix = ''): void {
+  if (finding === undefined) return
+  if (isBlocking(finding)) throw new CswarmError(finding.id, `${finding.message}${suffix}`)
+  warnings.push(`${finding.id}: ${finding.message}`)
+}
 
 /**
  * The "X -> Y" input->outcome rules a contract specifies. v0.1.17 live run 23: a member access written

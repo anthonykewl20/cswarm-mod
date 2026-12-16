@@ -1,0 +1,13 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`prompt fragments are generated from the registry > snapshot: the generated prompt lines (orchestrator rules 2 and 2c, reviewer line 2) 1`] = `
+{
+  "orchestrator": [
+    "2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations", "exclusive_resources" and "edit_slices" ({"<path>":[{start_line,end_line,label}]} from the Symbol & Slice Map; required for [MONOLITH_SLICE_REQUIRED] files, whose code never moves out; disjoint windows: header, [FIXTURE/SETUP] and target methods, eof_append, never a half-file block). task_id is a slug (letters, digits, - or _); title is 5..90 chars.",
+    "2c. Give every sonnet candidate a "spec_card" {why (<= 140 chars), playbook (bugfix|feature|refactor|migration|devops), door_type, data_shape (required for feature and migration), verbatim_literals, boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds, error_partition ending "otherwise: ...", seam_contract {"upstream_files":["<repo path>"],"invariant":"<one line>"} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one), allow_large_file to grow a big file}. verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way; a mission asking for a refactor (same results, new shape across callers) is playbook and task_mode refactor, two_way unless it touches settlement money (charges, escrow, balances; a [money-math] door is not), migrations, auth or prod deploy.",
+  ],
+  "reviewer": [
+    "2. Scope: only the wave's edit targets changed, with no unrelated changes (verify/ledger.tsv and verify/models/*.model.mjs are proof artifacts any worker may edit, never a scope violation; never ask to revert or weaken a model or hand-edit a ledger row). Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.",
+  ],
+}
+`;

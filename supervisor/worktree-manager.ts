@@ -10,9 +10,9 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { normalizeRepoPath } from '../shared/canonical'
 import type { TaskPacket } from '../shared/schemas'
-import { isVerifyOutputPath } from '../shared/verify-paths'
 import { CswarmError, ensureSwarmRoot, resolveRepoRoot } from './support'
 import { dependencyRelPath, discoverDependencyRoots } from './dependency-roots'
+import { proofArtifactGranted } from './gates/rules'
 import { thrownText } from '../shared/safe-json'
 
 const MISSION_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
@@ -945,7 +945,7 @@ function unauthorizedChanges(entries: readonly ChangedEntry[], editTargets: read
     const inSwarm = path === '.swarm' || path.startsWith('.swarm/')
     // 120000: a symlink; 160000: a gitlink (submodule). Neither may be introduced by a worker.
     const badMode = entry.mode === '120000' || entry.mode === '160000'
-    if (!parsed.ok || inSwarm || badMode || !(allowed.has(path) || (verifyOutputs && isVerifyOutputPath(path)))) offending.push(entry.path)
+    if (!parsed.ok || inSwarm || badMode || !(allowed.has(path) || proofArtifactGranted(path, verifyOutputs))) offending.push(entry.path)
   }
   return [...new Set(offending)].sort()
 }
@@ -1180,7 +1180,7 @@ export function commitWorkerEditTargets(repoRootInput: string, missionId: string
   const ignoredChanged = forced.filter(target => !dirty.includes(target) && runGit(path, ['diff', '--quiet', 'HEAD', '--', literalPathspec(target)]).status !== 0)
   const untrackedIgnored = forced.filter(target => runGit(path, ['ls-files', '--error-unmatch', '--', literalPathspec(target)]).status !== 0 && !dirty.includes(target))
   // v0.1.16: with verification on, the verify ledger and verify models are outputs too.
-  const output = (item: string): boolean => targets.has(item) || (options.verifyOutputs === true && isVerifyOutputPath(item))
+  const output = (item: string): boolean => targets.has(item) || proofArtifactGranted(item, options.verifyOutputs === true)
   const changedTargets = [...new Set([...dirty.filter(output), ...ignoredChanged, ...untrackedIgnored])].sort()
   const discardedPaths = dirty.filter(item => !output(item)).sort()
 
