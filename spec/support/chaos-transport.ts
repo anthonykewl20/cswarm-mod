@@ -14,7 +14,7 @@ import type { ActivityClock } from '../../supervisor/runtime/activity'
 import { agentActivityLimits, runAgentActivity, stopText, untilAborted } from '../../supervisor/runtime/agent-activity'
 import { buildLedgerEntry } from '../../supervisor/transport'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, VerifyRecord } from '../../supervisor/transport'
-import { ScriptedTransport, capsOf, writeText } from '../engine-fixtures'
+import { ScriptedTransport, capsOf, reviewPacket, writeText } from '../engine-fixtures'
 
 /** Every fault, in the fixed order the schedule draws them in. */
 export const CHAOS_FAULTS = [
@@ -43,16 +43,36 @@ export type ChaosTransportOptions = {
   seed: string | number
   /** Fault rates per role; a role left out never faults. */
   rates: Partial<Record<ChaosRoleKind, ChaosRates>>
-  /** The healthy behaviour of a call that draws no fault (and the work under a partial result or malformed JSON). */
+  /**
+   * The healthy behaviour of a call that draws no fault (and the work under a partial result or malformed
+   * JSON). Default: a ScriptedTransport whose orchestrator answers PLANNED, workers doneWorker, reviewers PASS.
+   */
   base?: AgentTransport
-  /** The clock the activity stops run on. Default: a VirtualClock (no real waiting). */
+  /** The clock the activity stops run on (stall detection only, never a result's times). Default: a VirtualClock. */
   clock?: ActivityClock
 }
 
 export type ChaosRecord = { agentRunId: string; role: ChaosRoleKind; nth: number; fault: ChaosFault | 'none' }
 
-/** Epoch of the default virtual clock, so ledger times and usage-window resets are reproducible. */
+/** Epoch of the default virtual clock and of every call's own timeline. */
 export const CHAOS_EPOCH_MS = Date.parse('2026-01-01T00:00:00.000Z')
+
+/** A call's start falls within this span after CHAOS_EPOCH_MS, by a seeded draw. */
+export const CHAOS_TIMELINE_SPAN_MS = 24 * 3600_000
+
+/** The virtual length of one streamed turn on a call's timeline. */
+const TURN_MS = 1_000
+
+/**
+ * A call's own seeded timeline: its start is drawn from (seed, role, agentRunId, nth), never read from
+ * a shared clock, so ledger times and usage-window resets do not depend on when other calls ran.
+ */
+export type ChaosTimeline = { startMs: number }
+
+export function chaosTimeline(seed: string | number, role: ChaosRoleKind, agentRunId: string, nth: number): ChaosTimeline {
+  // Whole seconds, as a usage-window reset is stated in epoch seconds.
+  return { startMs: CHAOS_EPOCH_MS + Math.floor(chaosDraw(seed, role, agentRunId, nth, 'start') * (CHAOS_TIMELINE_SPAN_MS / 1000)) * 1000 }
+}
 
 export function roleKindOf(request: Pick<AgentTransportRequest, 'role'>): ChaosRoleKind {
   return request.role === 'opus_orchestrator' ? 'orchestrator' : request.role === 'opus_reviewer' ? 'reviewer' : 'worker'
@@ -162,7 +182,12 @@ export class ChaosTransport implements AgentTransport {
 
   constructor(private readonly options: ChaosTransportOptions) {
     validateRates(options.rates)
-    this.base = options.base ?? new ScriptedTransport({})
+    this.base =
+      options.base ??
+      new ScriptedTransport({
+        orchestrator: () => ({ packet: { status: 'PLANNED', total_waves: 1, task_ids: [] }, planned: true }),
+        reviewer: request => ({ packet: reviewPacket(request, 'PASS') }),
+      })
     this.clock = options.clock ?? new VirtualClock()
   }
 
@@ -188,40 +213,55 @@ export class ChaosTransport implements AgentTransport {
     if (WORKER_ONLY.has(fault as ChaosFault) && (request.task === undefined || request.task.edit_targets.length === 0)) fault = 'none'
     this.records.push({ agentRunId: request.agentRunId, role, nth, fault })
     const turns = 1 + Math.floor(chaosDraw(this.options.seed, role, request.agentRunId, nth, 'turns') * 3)
+    const timeline = chaosTimeline(this.options.seed, role, request.agentRunId, nth)
     switch (fault) {
       case 'none':
-        return this.base.runAgent(request)
+        return this.restamp(await this.base.runAgent(request), timeline, turns)
       case 'stream_idle':
       case 'deadline':
-        return this.stopped(request, fault, turns)
+        return this.stopped(request, fault, turns, timeline)
       case 'rate_limit_429':
       case 'overloaded_529':
       case 'network_error':
       case 'turn_exhaustion':
-        return this.failed(request, CHAOS_ERROR_TEXT[fault], turns)
+        return this.failed(request, CHAOS_ERROR_TEXT[fault], turns, timeline)
       case 'usage_window': {
-        const reset = Math.floor((this.clock.now() + USAGE_WINDOW_MS) / 1000)
-        return this.failed(request, `Claude AI usage limit reached|${reset}`, turns)
+        const reset = Math.floor((timeline.startMs + turns * TURN_MS + USAGE_WINDOW_MS) / 1000)
+        return this.failed(request, `Claude AI usage limit reached|${reset}`, turns, timeline)
       }
       case 'partial_result': {
         // The work happened (edits land), but the stream broke before the final result.
         const done = await this.base.runAgent(request)
-        return { ...this.failed(request, CHAOS_ERROR_TEXT.partial_result, turns), finalText: done.finalText.slice(0, Math.floor(done.finalText.length / 2)) }
+        return { ...this.failed(request, CHAOS_ERROR_TEXT.partial_result, turns, timeline), finalText: done.finalText.slice(0, Math.floor(done.finalText.length / 2)) }
       }
       case 'malformed_json': {
-        const done = await this.base.runAgent(request)
+        const done = this.restamp(await this.base.runAgent(request), timeline, turns)
         const text = done.finalText === '' ? '{"status":' : done.finalText.slice(0, Math.max(1, done.finalText.length - 2)).replace(/"(\w+)":/, '$1:')
         const { packet: _dropped, ...rest } = done
         return { ...rest, finalText: text }
       }
       case 'wrong_file_edit':
-        return this.wrongFileEdit(request, request.task as TaskPacket, turns)
+        return this.wrongFileEdit(request, request.task as TaskPacket, turns, timeline)
       case 'failing_verify':
-        return this.failingVerify(request, request.task as TaskPacket, turns)
+        return this.failingVerify(request, request.task as TaskPacket, turns, timeline)
     }
   }
 
-  private ledger(request: AgentTransportRequest, turns: number, lifecycle: 'DONE' | 'FAILED' | 'ABORTED', startedMs: number) {
+  /** A base result's ledger times, moved onto the call's own timeline. */
+  private restamp(result: AgentTransportResult, timeline: ChaosTimeline, turns: number): AgentTransportResult {
+    const entry = result.ledgerEntry
+    return {
+      ...result,
+      ledgerEntry: {
+        ...entry,
+        started_at: new Date(timeline.startMs).toISOString(),
+        ...(entry.finished_at === undefined ? {} : { finished_at: new Date(timeline.startMs + turns * TURN_MS).toISOString() }),
+      },
+    }
+  }
+
+  /** `elapsedMs`: the call's virtual length (its turns, or the activity window that stopped it). */
+  private ledger(request: AgentTransportRequest, turns: number, lifecycle: 'DONE' | 'FAILED' | 'ABORTED', timeline: ChaosTimeline, elapsedMs = turns * TURN_MS) {
     const { softCap, hardCap } = capsOf(request.prompt.tier)
     return buildLedgerEntry({
       request,
@@ -233,8 +273,8 @@ export class ChaosTransport implements AgentTransport {
       softCap,
       hardCap,
       ...(request.maxTurns === undefined ? {} : { maxTurns: request.maxTurns }),
-      startedAt: new Date(startedMs).toISOString(),
-      finishedAt: new Date(this.clock.now()).toISOString(),
+      startedAt: new Date(timeline.startMs).toISOString(),
+      finishedAt: new Date(timeline.startMs + elapsedMs).toISOString(),
     })
   }
 
@@ -245,17 +285,15 @@ export class ChaosTransport implements AgentTransport {
     }
   }
 
-  private failed(request: AgentTransportRequest, error: string, turns: number): AgentTransportResult {
-    const now = this.clock.now()
-    return { outcome: 'FAILED', finalText: '', ledgerEntry: this.ledger(request, turns, 'FAILED', now), ...this.roleExtras(request), error }
+  private failed(request: AgentTransportRequest, error: string, turns: number, timeline: ChaosTimeline): AgentTransportResult {
+    return { outcome: 'FAILED', finalText: '', ledgerEntry: this.ledger(request, turns, 'FAILED', timeline), ...this.roleExtras(request), error }
   }
 
   /**
    * The stream yields `turns` messages, then stalls (stream_idle) or keeps beating forever (deadline).
    * The real #18 agent activity stops it on the role's idle window or deadline.
    */
-  private async stopped(request: AgentTransportRequest, fault: 'stream_idle' | 'deadline', turns: number): Promise<AgentTransportResult> {
-    const startedMs = this.clock.now()
+  private async stopped(request: AgentTransportRequest, fault: 'stream_idle' | 'deadline', turns: number, timeline: ChaosTimeline): Promise<AgentTransportResult> {
     const limits = agentActivityLimits(request.role)
     const clock = this.clock
     const gapMs = Math.max(1, Math.floor(limits.idleMs / 2))
@@ -285,7 +323,8 @@ export class ChaosTransport implements AgentTransport {
     return {
       outcome: 'ABORTED',
       finalText: '',
-      ledgerEntry: this.ledger(request, activity.value, 'ABORTED', startedMs),
+      // The stop's own window is the call's virtual length: the shared clock is never read for times.
+      ledgerEntry: this.ledger(request, activity.value, 'ABORTED', timeline, stop.code === 'ACTIVITY_IDLE' ? limits.idleMs : limits.deadlineMs),
       ...this.roleExtras(request),
       error: stopText(stop),
       activityStop: stop,
@@ -293,15 +332,15 @@ export class ChaosTransport implements AgentTransport {
   }
 
   /** Writes a stray file instead of the edit targets, then claims DONE on the targets. */
-  private wrongFileEdit(request: AgentTransportRequest, task: TaskPacket, turns: number): AgentTransportResult {
+  private wrongFileEdit(request: AgentTransportRequest, task: TaskPacket, turns: number, timeline: ChaosTimeline): AgentTransportResult {
     const stray = `chaos-stray-${task.task_id}.txt`
     writeText(join(request.cwd, stray), `chaos edit for ${task.task_id}\n`)
     const packet = { status: 'DONE', files_changed: task.edit_targets, verify: { cmd: task.verify_cmd, exit_code: task.verify_cmd === '' ? null : 0, passed: true, summary: 'ok' }, notes: 'implemented' }
-    return { outcome: 'COMPLETED', finalText: JSON.stringify(packet), packet, ledgerEntry: this.ledger(request, turns, 'DONE', this.clock.now()), ...this.roleExtras(request) }
+    return { outcome: 'COMPLETED', finalText: JSON.stringify(packet), packet, ledgerEntry: this.ledger(request, turns, 'DONE', timeline), ...this.roleExtras(request) }
   }
 
   /** Edits nothing, so the task's verify really fails; reports the failing run. */
-  private failingVerify(request: AgentTransportRequest, task: TaskPacket, turns: number): AgentTransportResult {
+  private failingVerify(request: AgentTransportRequest, task: TaskPacket, turns: number, timeline: ChaosTimeline): AgentTransportResult {
     const run: VerifyRecord = {
       cmd: task.verify_cmd,
       exitCode: 1,
@@ -315,7 +354,7 @@ export class ChaosTransport implements AgentTransport {
       outcome: 'COMPLETED',
       finalText: JSON.stringify(packet),
       packet,
-      ledgerEntry: this.ledger(request, turns, 'DONE', this.clock.now()),
+      ledgerEntry: this.ledger(request, turns, 'DONE', timeline),
       ...this.roleExtras(request),
       ...(request.role === 'sonnet_coder' ? { verifyRuns: [run] } : {}),
     }

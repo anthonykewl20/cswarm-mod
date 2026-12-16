@@ -24,8 +24,8 @@ afterAll(() => cleanupTemp())
 
 const TIER: Record<AgentRole, string> = { opus_orchestrator: 'opus_orchestrator', haiku_grunt: 'haiku', sonnet_coder: 'sonnet', opus_reviewer: 'opus_reviewer' }
 
-function taskOf(id: string): TaskPacket {
-  return { task_id: id, title: `task ${id}`, tier: 'sonnet', edit_targets: [`src/${id.toLowerCase()}.ts`], read_only_refs: [], verify_cmd: `grep -q done src/${id.toLowerCase()}.ts` } as unknown as TaskPacket
+function taskOf(id: string, edits = [`src/${id.toLowerCase()}.ts`]): TaskPacket {
+  return { task_id: id, title: `task ${id}`, tier: 'sonnet', edit_targets: edits, read_only_refs: [], verify_cmd: `grep -q done src/${id.toLowerCase()}.ts` } as unknown as TaskPacket
 }
 
 function requestOf(repo: TempRepo, role: AgentRole, agentRunId: string, taskId?: string): AgentTransportRequest {
@@ -51,9 +51,11 @@ function base(): ScriptedTransport {
 const ALL_WORKER: ChaosTransportOptions['rates']['worker'] = Object.fromEntries(CHAOS_FAULTS.map(fault => [fault, 1 / CHAOS_FAULTS.length]))
 const SHARED: ChaosTransportOptions['rates']['orchestrator'] = Object.fromEntries(CHAOS_FAULTS.filter(f => f !== 'wrong_file_edit' && f !== 'failing_verify').map(fault => [fault, 0.06]))
 
-/** A comparable digest of a result: no wall-clock fields. */
+/** A comparable digest of a result, its ledger times included. */
 function digest(result: AgentTransportResult) {
   return {
+    startedAt: result.ledgerEntry.started_at,
+    finishedAt: result.ledgerEntry.finished_at,
     outcome: result.outcome,
     finalText: result.finalText,
     error: result.error,
@@ -125,6 +127,8 @@ describe('E12.1 chaos transport: rates per role', () => {
     expect(count('none')).toBeLessThan(250)
     expect(() => new ChaosTransport({ seed: 1, rates: { worker: { network_error: 0.6, overloaded_529: 0.6 } } })).toThrow(/sum/)
     expect(() => new ChaosTransport({ seed: 1, rates: { reviewer: { wrong_file_edit: 0.1 } } })).toThrow(/worker-only/)
+    expect(() => new ChaosTransport({ seed: 1, rates: { planner: { network_error: 0.1 } } as never })).toThrow(/unknown role/)
+    expect(() => new ChaosTransport({ seed: 1, rates: { worker: { cosmic_ray: 0.1 } } as never })).toThrow(/unknown fault/)
   })
 })
 
@@ -168,9 +172,10 @@ describe('E12.1 chaos transport: each fault reaches the class the revamp handles
     expect(result.ledgerEntry.lifecycle_status).toBe('FAILED')
   })
 
-  it('a usage window names a reset time', async () => {
+  it('a usage window names a reset time, five hours after the call ends on its own timeline', async () => {
     const { result } = await forced('usage_window')
-    expect(classifyAgentResult(result)?.resetAt).toBe('2026-01-01T05:00:00.000Z')
+    const finished = Date.parse(result.ledgerEntry.finished_at as string)
+    expect(classifyAgentResult(result)?.resetAt).toBe(new Date(finished + 5 * 3600_000).toISOString())
   })
 
   it('a partial result keeps the work but loses the packet', async () => {
@@ -200,5 +205,45 @@ describe('E12.1 chaos transport: each fault reaches the class the revamp handles
     expect(existsSync(join(repo.root, 'src/t1.ts'))).toBe(false)
     expect(result.verifyRuns?.map(run => run.passed)).toEqual([false])
     expect((result.packet as { verify: { passed: boolean } }).verify.passed).toBe(false)
+  })
+})
+
+describe('E12.1 chaos transport: a call does not depend on when other calls ran', () => {
+  it('the same seed gives the same reset and ledger times, after other stalled calls and a real delay', async () => {
+    const repo = repoWith()
+    const rates: ChaosTransportOptions['rates'] = { worker: { usage_window: 1 }, reviewer: { deadline: 1 }, orchestrator: { stream_idle: 1 } }
+    const alone = new ChaosTransport({ seed: 'timeline', base: base(), rates })
+    const first = digest(await alone.runAgent(requestOf(repo, 'sonnet_coder', 'w1-T1', 'T1')))
+    const busy = new ChaosTransport({ seed: 'timeline', base: base(), rates })
+    // Other calls push the shared stall clock forward (a deadline, a concurrent idle stall), then real time passes.
+    await busy.runAgent(requestOf(repo, 'opus_reviewer', 'review-1'))
+    const stall = busy.runAgent(requestOf(repo, 'opus_orchestrator', 'orch-1'))
+    await new Promise(resolve => setTimeout(resolve, 30))
+    const second = digest(await busy.runAgent(requestOf(repo, 'sonnet_coder', 'w1-T1', 'T1')))
+    await stall
+    expect(busy.clock.now()).toBeGreaterThan(alone.clock.now())
+    expect(second).toEqual(first)
+    expect(second.error).toMatch(/\|\d{10}$/)
+  })
+})
+
+describe('E12.1 chaos transport: defaults and fallbacks', () => {
+  it('the default base plans: an orchestrator call with no faults completes PLANNED', async () => {
+    const repo = repoWith()
+    const chaos = new ChaosTransport({ seed: 1, rates: {} })
+    const result = await chaos.runAgent(requestOf(repo, 'opus_orchestrator', 'orch-1'))
+    expect(result.outcome).toBe('COMPLETED')
+    expect(result.planned).toBe(true)
+    expect((result.packet as { status: string }).status).toBe('PLANNED')
+  })
+
+  it('a worker-only fault on a run with no edit targets runs healthy', async () => {
+    const repo = repoWith()
+    const chaos = new ChaosTransport({ seed: 1, base: base(), rates: { worker: { wrong_file_edit: 1 } } })
+    const request = { ...requestOf(repo, 'sonnet_coder', 'w1-T1', 'T1'), task: taskOf('T1', []) }
+    const result = await chaos.runAgent(request)
+    expect(chaos.records.map(r => r.fault)).toEqual(['none'])
+    expect(result.outcome).toBe('COMPLETED')
+    expect(existsSync(join(repo.root, 'chaos-stray-T1.txt'))).toBe(false)
   })
 })
