@@ -82,7 +82,7 @@ const ISSUE_FORMS: [RegExp, (m: RegExpExecArray) => Issue][] = [
   [/^duplicate id "(.*)" \(also at (\S+)\)$/, m => ({ kind: 'duplicate-id', value: m[1], also: m[2] })],
   [/^"(.*)" is not a valid ([A-Z]+)-\* id$/, m => ({ kind: 'bad-id', value: m[1], prefix: m[2] })],
   [/^unknown field$/, () => ({ kind: 'unknown-field' })],
-  [/^expected one of (.+), got "(.*)"$/, m => ({ kind: 'enum', allowed: [...(m[1] as string).matchAll(/"([^"]*)"/g)].map(item => item[1]), got: m[2] })],
+  [/^expected one of ("[^"]*"(?: \| "[^"]*")*), got "(.*)"$/, m => ({ kind: 'enum', allowed: (m[1] as string).split(' | ').map(item => item.slice(1, -1)), got: m[2] })],
   [/^expected (\w+), got (\w+)$/, m => ({ kind: 'type', expected: m[1], got: m[2] })],
   [/^"(.*)" is not a valid mission slug \(lowercase letters, digits, single hyphens\)$/, m => ({ kind: 'bad-slug', value: m[1] })],
   [/^line range is not allowed here$/, () => ({ kind: 'line-range' })],
@@ -1350,6 +1350,10 @@ describe('whole-run token ledger', () => {
     expect(new Set(table.map(line => line.length)).size).toBe(1)
     expect(table[0]).toMatch(/\|$/)
     expect(cellsOf(table[0])).toEqual(['Agent', 'Tier', 'Trn', 'Peak/Cap', 'In', 'Hit', 'Wr', 'Out', 'Total'])
+    // The header is padded like the data: text columns (Agent, Tier) left-aligned, numeric columns right-aligned.
+    const widths = (table[2] ?? '').split('|').slice(1, -1).map(cell => cell.length - 2)
+    const header = ['Agent', 'Tier', 'Trn', 'Peak/Cap', 'In', 'Hit', 'Wr', 'Out', 'Total'].map((name, index) => (index < 2 ? name.padEnd(widths[index] ?? 0) : name.padStart(widths[index] ?? 0)))
+    expect(table[0]).toBe(`| ${header.join(' | ')} |`)
     expect(table[2]).toMatch(/^\| w1-T1 \| haiku \| 3\/4 \| 66\.0k\/80k! \|/)
     expect(table[2]).toMatch(/\| +81\.6k \|$/)
     // A peak at or past the soft cap is flagged.
