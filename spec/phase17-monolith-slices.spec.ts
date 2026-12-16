@@ -256,7 +256,7 @@ describe('1. edit_slices admission: an 80k-token PHP class is admitted by its sl
     const repo = monolithRepo()
     const head = repo.git('rev-parse', 'HEAD')
     await planWaves(await planInputs(repo, candidate(SLICES), candidate(SLICES)))
-    initStagingWorktree(repo.root, MISSION_ID, head)
+    await initStagingWorktree(repo.root, MISSION_ID, head)
     await updateBoard(repo.root, draft => {
       draft.wave_number = 1
     })

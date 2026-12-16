@@ -641,7 +641,7 @@ describe('2 · SpecCard', () => {
       // The label is the contract: it tells the reviewer why the door matters before the card's why.
       expect(plan.split('\n').filter(line => line.includes('[ONE-WAY DOOR]'))).toEqual([`  - [ONE-WAY DOOR] hard to reverse once merged: ${ONE.why}`])
 
-      initStagingWorktree(repo.root, MISSION_ID, head)
+      await initStagingWorktree(repo.root, MISSION_ID, head)
       await updateBoard(repo.root, draft => {
         draft.wave_number = 1
       })
@@ -1006,7 +1006,7 @@ describe('3 · plan-check', () => {
       const repo = srcRepo()
       const head = repo.git('rev-parse', 'HEAD')
       await planWaves(await feePlanInputs(repo, [candidate('T1', TWO), candidate('T2', undefined, `Implement the T2 part of the ${'X-Escrow-Fee-Cents'} header`)]))
-      initStagingWorktree(repo.root, MISSION_ID, head)
+      await initStagingWorktree(repo.root, MISSION_ID, head)
       await updateBoard(repo.root, draft => {
         draft.wave_number = 1
       })

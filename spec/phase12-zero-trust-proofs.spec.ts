@@ -50,7 +50,7 @@ import {
 import type { ProofLedger } from '../supervisor/proof-ledger'
 import { PLUGIN_ROOT, loadPolicy, sha256Hex } from '../supervisor/support'
 import { failureDigestOf, renderFixDispositions, verifyCitation } from '../supervisor/swarm-engine'
-import { createRedCheckWorktree, redCheckWorktreePath, sweepRedCheckWorktrees } from '../supervisor/worktree-manager'
+import { createRedCheckWorktreeAsync, redCheckWorktreePath, sweepRedCheckWorktrees } from '../supervisor/worktree-manager'
 import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, ofType, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
@@ -377,16 +377,16 @@ describe('mutation sites', () => {
     expect(repo.git('worktree', 'list')).not.toContain('_redcheck')
   })
 
-  it('orphaned _redcheck-* checkouts (a killed supervisor) are swept, dependency links first', () => {
+  it('orphaned _redcheck-* checkouts (a killed supervisor) are swept, dependency links first', async () => {
     const repo = voteRepo()
     const head = repo.git('rev-parse', 'HEAD')
-    createRedCheckWorktree(repo.root, 'w1-T7', head)
-    createRedCheckWorktree(repo.root, 'w2-T8', head)
+    await createRedCheckWorktreeAsync(repo.root, 'w1-T7', head)
+    await createRedCheckWorktreeAsync(repo.root, 'w2-T8', head)
     expect(redcheckDirs(repo.root)).toHaveLength(2)
-    expect(sweepRedCheckWorktrees(repo.root)).toEqual(['w1-T7', 'w2-T8'])
+    expect(await sweepRedCheckWorktrees(repo.root)).toEqual(['w1-T7', 'w2-T8'])
     expect(redcheckDirs(repo.root)).toEqual([])
     expect(repo.git('worktree', 'list')).not.toContain('_redcheck')
-    expect(sweepRedCheckWorktrees(repo.root)).toEqual([])
+    expect(await sweepRedCheckWorktrees(repo.root)).toEqual([])
   })
 })
 

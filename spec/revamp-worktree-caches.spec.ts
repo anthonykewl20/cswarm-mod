@@ -35,7 +35,7 @@ describe('per-worktree dependency caches (#31)', () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     const base = repo.commit('src')
-    initStagingWorktree(repo.root, MISSION_ID, base)
+    await initStagingWorktree(repo.root, MISSION_ID, base)
     const one = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
     const two = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t2')
     const shared = tempDir()
@@ -70,7 +70,7 @@ describe('per-worktree dependency caches (#31)', () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     const base = repo.commit('src')
-    const staging = initStagingWorktree(repo.root, MISSION_ID, base)
+    const staging = await initStagingWorktree(repo.root, MISSION_ID, base)
     const worker = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
     const redCheck = await createRedCheckWorktreeAsync(repo.root, 'w1-t1', base)
     const caches = [worker.worktreePath, redCheck, staging.worktreePath].map(path => worktreeCacheDir(path) as string)
@@ -82,7 +82,7 @@ describe('per-worktree dependency caches (#31)', () => {
 
     await abortAndCleanupWorker(repo.root, MISSION_ID, 'T-1', 'w1-t1', worker.baseCommit)
     expect(await removeRedCheckWorktreeAsync(repo.root, 'w1-t1')).toBe(true)
-    teardownStagingWorktree(repo.root, MISSION_ID)
+    await teardownStagingWorktree(repo.root, MISSION_ID)
 
     expect(caches.map(dir => existsSync(dir))).toEqual([false, false, false])
   })
@@ -90,7 +90,7 @@ describe('per-worktree dependency caches (#31)', () => {
   it('isolates exactly the per-project caches and leaves the global ones (XDG cache, npm/yarn/composer caches, HOME) as the parent has them', async () => {
     const repo = tempRepo()
     const base = repo.commit('base')
-    initStagingWorktree(repo.root, MISSION_ID, base)
+    await initStagingWorktree(repo.root, MISSION_ID, base)
     const worker = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
     const home = tempDir()
     const parent: NodeJS.ProcessEnv = {

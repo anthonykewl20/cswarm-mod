@@ -103,7 +103,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
   it('links frontend/node_modules and .venv, materializes backend/vendor, keeps status clean, and cleans up without touching the source', async () => {
     const repo = polyglotRepo()
     const base = repo.git('rev-parse', 'HEAD')
-    const staging = initStagingWorktree(repo.root, MISSION, base)
+    const staging = await initStagingWorktree(repo.root, MISSION, base)
     const worker = await createWorkerWorktree(repo.root, MISSION, 'w1-T1')
     for (const wt of [staging.worktreePath, worker.worktreePath]) {
       const nodeModules = join(wt, 'frontend', 'node_modules')
@@ -147,7 +147,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     expect(exclude).toContain('/frontend/node_modules\n')
 
     await abortAndCleanupWorker(repo.root, MISSION, 'T1', 'w1-T1', base)
-    teardownStagingWorktree(repo.root, MISSION)
+    await teardownStagingWorktree(repo.root, MISSION)
     expect(existsSync(worker.worktreePath)).toBe(false)
     expect(existsSync(staging.worktreePath)).toBe(false)
     // The source trees are untouched.
@@ -209,7 +209,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
 
     const base = repo.git('rev-parse', 'HEAD')
     const started = performance.now()
-    initStagingWorktree(repo.root, MISSION, base)
+    await initStagingWorktree(repo.root, MISSION, base)
     const worker = await createWorkerWorktree(repo.root, MISSION, 'w1-T1')
     const elapsed = performance.now() - started
     const wtBackend = join(worker.worktreePath, 'backend')
@@ -226,7 +226,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     expect(realBytes(join(wtBackend, 'vendor'))).toBeLessThan(1024 * 1024)
     expect(elapsed).toBeLessThan(5_000)
     await abortAndCleanupWorker(repo.root, MISSION, 'T1', 'w1-T1', base)
-    teardownStagingWorktree(repo.root, MISSION)
+    await teardownStagingWorktree(repo.root, MISSION)
     expect(spawnSync('php', ['probe.php'], { cwd: backend, encoding: 'utf8' }).stdout).toContain('base')
   })
 })

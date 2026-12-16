@@ -42,6 +42,7 @@ import type {
 } from '../shared/schemas'
 import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listWorkerBranchIds, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
+import { git as gitActivity } from './runtime/git'
 import { lastEventSeq, openEventLog, readEventLog } from './kernel/log'
 import { applyOps, BOARD_WRITE_KIND, boardFileText, boardWriteParts, emptyProjection, PROJECTION_CACHE_SCHEMA, project, ProjectionError, projectionCacheText, viewsOfBoard } from './kernel/project'
 import type { JsonObject, ProjectionState } from './kernel/project'
@@ -555,6 +556,7 @@ export function readBoard(repoRoot: string): BoardState {
 
 /** The primary checkout's branch, or DETACHED_HEAD; never fails on a detached HEAD. */
 export function resolveBaseBranch(repoRoot: string): string {
+  // Sync is safe: one read-only `symbolic-ref` when a board is initialised (startup); it takes no lock.
   const out = git(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
   const name = out.stdout.toString('utf8').trim()
   return out.status === 0 && name !== '' ? name : DETACHED_HEAD_BRANCH
@@ -591,10 +593,12 @@ export function newRunId(now: Date = new Date()): string {
  * hash recomputed. Refuses to overwrite an existing board (BOARD_EXISTS).
  */
 export async function initBoard(options: InitBoardOptions): Promise<BoardState> {
+  // Sync is safe: one read-only `rev-parse --show-toplevel` at entry; it takes no lock.
   const root = resolveRepoRoot(options.repoRoot)
   const missionCheck = validateMissionPacket(options.mission)
   if (!missionCheck.ok) throw new CswarmError('INVALID_MISSION', 'the mission packet is invalid', missionCheck.errors)
   const mission = missionCheck.value
+  // Sync is safe: one read-only `rev-parse --verify HEAD` when the board is initialised (startup); no lock.
   const baseCommit = resolveCommit(root, 'HEAD')
   const baseBranch = resolveBaseBranch(root)
   const now = (options.now ?? new Date()).toISOString()
@@ -876,6 +880,7 @@ function relativeTo(root: string, path: string): string {
  * ORPHANED_RUN. A proposal for another mission is left in place.
  */
 export async function archiveTerminalBoard(repoRootInput: string, options: ArchiveOptions = {}): Promise<ArchiveResult> {
+  // Sync is safe: one read-only `rev-parse --show-toplevel` at entry, before the board lock; no lock.
   const repoRoot = resolveRepoRoot(repoRootInput)
   if (!boardExists(repoRoot)) return { archived: false, reason: 'NO_BOARD' }
   const now = options.now ?? new Date()
@@ -897,7 +902,7 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     // their swarm-wt/<mission_id>/<worker> branches stopped the same mission's next run with
     // WORKER_BRANCH_EXISTS), and a branch whose worktree is already gone.
     const cleanWorkers = async (): Promise<void> => {
-      sweepRedCheckWorktrees(repoRoot)
+      await sweepRedCheckWorktrees(repoRoot)
       const byWorker = new Map(Object.values(board.tasks).map(task => [task.worker_id, task] as const))
       for (const workerId of [...new Set([...listWorkerWorktreeIds(repoRoot), ...listWorkerBranchIds(repoRoot, missionId)])].sort()) {
         const task = byWorker.get(workerId)
@@ -994,15 +999,15 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     }
     let removed = false
     try {
-      removed = teardownStagingWorktree(repoRoot, missionId).removedWorktree
+      removed = (await teardownStagingWorktree(repoRoot, missionId)).removedWorktree
     } catch {
       removed = false
     }
     // v0.1.17 audit: a swarm/<id> with 0 commits over its base is a leftover; one with commits stays.
     let branch: { deleted: boolean; ahead: number | undefined } = { deleted: false, ahead: undefined }
     try {
-      const baseRef = git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${board.base_branch}`]).status === 0 ? `refs/heads/${board.base_branch}` : board.base_commit
-      branch = deleteZeroAheadStagingBranch(repoRoot, missionId, baseRef)
+      const baseRef = (await gitActivity({ cwd: repoRoot, args: ['show-ref', '--verify', '--quiet', `refs/heads/${board.base_branch}`] })).status === 0 ? `refs/heads/${board.base_branch}` : board.base_commit
+      branch = await deleteZeroAheadStagingBranch(repoRoot, missionId, baseRef)
     } catch {
       branch = { deleted: false, ahead: undefined }
     }
@@ -1012,7 +1017,7 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     if (!branch.deleted && board.status !== 'DONE' && board.run_id !== undefined) {
       const from = `refs/heads/${board.staging_branch}`
       const to = `${board.staging_branch}-${board.run_id}`
-      if (git(repoRoot, ['show-ref', '--verify', '--quiet', from]).status === 0 && git(repoRoot, ['branch', '-m', '--', board.staging_branch, to]).status === 0) keptAs = to
+      if ((await gitActivity({ cwd: repoRoot, args: ['show-ref', '--verify', '--quiet', from] })).status === 0 && (await gitActivity({ cwd: repoRoot, args: ['branch', '-m', '--', board.staging_branch, to] })).status === 0) keptAs = to
     }
     const archiveDir = `.swarm/history/${name}`
     return {

@@ -128,7 +128,7 @@ const rowEdit = (card: SpecCard): SpecCard => ({ ...card, boundary_matrix: [card
 async function gateFor(repo: TempRepo, tasks: readonly Pair[]) {
   const head = repo.git('rev-parse', 'HEAD')
   await planWaves(await planInputs(repo, tasks))
-  initStagingWorktree(repo.root, MISSION_ID, head)
+  await initStagingWorktree(repo.root, MISSION_ID, head)
   await updateBoard(repo.root, draft => {
     draft.wave_number = 1
   })
