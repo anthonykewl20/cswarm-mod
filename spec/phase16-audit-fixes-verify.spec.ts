@@ -1383,7 +1383,10 @@ describe('W1-B r6 F9: a lock path that is not a readable lock file fails closed,
     vi.stubEnv('CSWARM_VERIFY_LOCK_WAIT_MS', '60000')
     const run = spawnVerify(repo, 'run')
     try {
-      await new Promise(resolve => setTimeout(resolve, 800))
+      // Ready when the run has reached the lock wait: it adds the lock to .git/info/exclude first, inside the
+      // signal cleanup it installs before any work. A fixed sleep raced Node's startup under load.
+      const exclude = join(repo.root, '.git', 'info', 'exclude')
+      for (let i = 0; i < 400 && !(existsSync(exclude) && readFileSync(exclude, 'utf8').includes(LOCK)); i++) await new Promise(resolve => setTimeout(resolve, 50))
       run.child.kill('SIGTERM')
       const end = await Promise.race([run.done, new Promise<'hung'>(resolve => setTimeout(() => resolve('hung'), 5_000))])
       expect(end, 'SIGTERM was ignored').toEqual({ code: 143, signal: null })
