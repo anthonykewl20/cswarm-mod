@@ -30,7 +30,7 @@ import {
   verifyStatus,
 } from '../supervisor/verify-ledger'
 import type { VerifyRow } from '../supervisor/verify-ledger'
-import { cleanupTemp, fastestOf, forbidNetwork, PLUGIN_ROOT, runCli, tempRepo } from './helpers'
+import { cleanupTemp, expectFailure, fastestOf, forbidNetwork, PLUGIN_ROOT, runCli, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeEach(() => forbidNetwork())
@@ -124,6 +124,64 @@ export const counterModel = {
 const MODEL_PATH = 'verify/models/escrow.model.mjs'
 const ESCROW_EXPORT = `${MODEL_PATH}#escrowModel`
 
+// #128 (design §3.13): ledger errors, status, counterexample and mutate lines are read into their
+// fields. Every reader is strict: a line of another shape reads as null, so the test still fails.
+
+/** A ledger parse error: the header refusal, or `line N: …` with a column count or a `row <id>: …` problem. */
+function ledgerErrorOf(error: string | undefined): Record<string, unknown> | null {
+  if (/^the first line must be the header: \S/.test(error ?? '')) return { kind: 'header' }
+  const head = /^line (\d+): (.*)$/.exec(error ?? '')
+  if (head === null) return null
+  const at = Number(head[1])
+  const body = head[2] as string
+  const columns = /^(\d+) columns, need (\d+)$/.exec(body)
+  if (columns !== null) return { line: at, kind: 'columns', got: Number(columns[1]), need: Number(columns[2]) }
+  const r = /^row (\S+): (.*)$/.exec(body)
+  if (r === null) return null
+  const problem = r[2] as string
+  const rowAt = { line: at, row: r[1] }
+  let m: RegExpExecArray | null
+  if ((m = /^model_export "(.*)" holds a shell metacharacter$/.exec(problem)) !== null) return { ...rowAt, kind: 'shell-meta', value: m[1] }
+  if ((m = /^model_export "(.*)" is a shell command; /.exec(problem)) !== null) return { ...rowAt, kind: 'shell-command', value: m[1] }
+  if (problem === 'duplicate property_id') return { ...rowAt, kind: 'duplicate' }
+  if ((m = /^a (\w+) row's tier is one of (.+) \(got (\w+)\)$/.exec(problem)) !== null) return { ...rowAt, kind: 'tier', rowKind: m[1], allowed: (m[2] as string).split(', '), got: m[3] }
+  if (/^exhaustive needs red_proven=true(?: \(.+\))?$/.test(problem)) return { ...rowAt, kind: 'exhaustive-needs-red' }
+  if (problem === 'red_proven is true or false') return { ...rowAt, kind: 'red-not-boolean' }
+  return null
+}
+/** A status line `<VERDICT> <id>. <detail>`. */
+function statusLineOf(line: string | undefined): { verdict: string; id: string; detail: string } | null {
+  const m = /^(\S+) (\S+)\. (.+)$/.exec(line ?? '')
+  return m === null ? null : { verdict: m[1] as string, id: m[2] as string, detail: m[3] as string }
+}
+/** The status footer `verify status: 2 NEVER_RUN, 1 pass · 17ms` as ordered [verdict, n] pairs and ms. */
+function statusFooterOf(line: string | undefined): { counts: [string, number][]; ms: number } | null {
+  const m = /^verify status: (.+) · (\d+)ms$/.exec(line ?? '')
+  if (m === null) return null
+  const counts = (m[1] as string).split(', ').map(part => /^(\d+) ([A-Za-z_]+)$/.exec(part))
+  return counts.some(count => count === null) ? null : { counts: counts.map(count => [count?.[2] as string, Number(count?.[1])]), ms: Number(m[2]) }
+}
+/** A counterexample `FAIL <kind>:<name> · Steps: a -> b` (steps in order) or `FAIL <kind>:<name> · <message>`. */
+function counterexampleOf(line: string | undefined): { prop: string; steps?: string[]; message?: string } | null {
+  const m = /^FAIL ((?:inv|post|live):\S+) · (.+)$/.exec(line ?? '')
+  if (m === null) return null
+  const steps = /^Steps: (.+)$/.exec(m[2] as string)
+  return steps === null ? { prop: m[1] as string, message: m[2] as string } : { prop: m[1] as string, steps: (steps[1] as string).split(' -> ') }
+}
+/** A failed run line `FAIL <id>. <CODE>: <counterexample>`. */
+function runFailOf(line: string | undefined): { id: string; code: string; counterexample: ReturnType<typeof counterexampleOf> } | null {
+  const m = /^FAIL (\S+)\. ([A-Z_]+): (.+)$/.exec(line ?? '')
+  if (m === null) return null
+  const counterexample = counterexampleOf(`FAIL ${m[3]}`)
+  return counterexample === null ? null : { id: m[1] as string, code: m[2] as string, counterexample }
+}
+/** A mutate line `pass <id>. mutants k/t killed (t/s sites, cap c); survived: a, b`. */
+function mutateLineOf(line: string | undefined): Record<string, unknown> | null {
+  const m = /^(pass|FAIL) (\S+)\. mutants (\d+)\/(\d+) killed \((\d+)\/(\d+) sites, cap (\d+)\)(?:; survived: (.+))?$/.exec(line ?? '')
+  if (m === null) return null
+  return { verdict: m[1], id: m[2], killed: Number(m[3]), tested: Number(m[4]), sitesTested: Number(m[5]), sites: Number(m[6]), cap: Number(m[7]), survived: m[8] === undefined ? [] : m[8].split(', ') }
+}
+
 function row(p: Partial<VerifyRow> & { property_id: string }): VerifyRow {
   return {
     kind: 'block',
@@ -139,6 +197,8 @@ function row(p: Partial<VerifyRow> & { property_id: string }): VerifyRow {
   }
 }
 
+/** The shortest BFS counterexample of BUGGY_ESCROW: two steps, in order. */
+const SHORTEST = { prop: 'inv:conserves-cents', steps: ['createEscrow(10000)', 'settleEscrow(refund=2500)'] }
 const line = (r: VerifyRow): string =>
   [r.property_id, r.kind, r.tier, r.status, r.covered_files.join(','), r.files_sha256, r.model_export, String(r.red_proven), r.mutants, r.updated_commit].join('\t')
 
@@ -197,20 +257,20 @@ describe('verify ledger: zero-RCE model_export and strict parsing', () => {
     ].join('\n')
     const parsed = parseVerifyLedger(text)
     expect(parsed.rows.map(r => r.property_id)).toEqual(['a-good', 'h-test-sampled'])
-    const joined = parsed.errors.join('\n')
-    expect(parsed.errors.find(e => e.startsWith('line 3:'))).toContain('holds a shell metacharacter')
-    expect(parsed.errors.find(e => e.startsWith('line 4:'))).toContain('is a shell command')
-    expect(joined).toContain('line 5: 3 columns, need 10')
-    expect(joined).toContain('line 6: row a-good: duplicate property_id')
-    expect(joined).toContain("line 7: row e-test-bounded: a test row's tier is one of sampled, waived, unverified (got bounded)")
-    expect(joined).toContain('line 8: row f-exh: exhaustive needs red_proven=true')
-    expect(joined).toContain('line 9: row g-red: red_proven is true or false')
+    const errors = parsed.errors.map(ledgerErrorOf)
+    expect(errors).toContainEqual({ line: 3, row: 'b-rce', kind: 'shell-meta', value: 'verify/models/a.model.mjs#x;rm -rf /' })
+    expect(errors).toContainEqual({ line: 4, row: 'c-sh', kind: 'shell-command', value: "sh -c 'x'" })
+    expect(errors).toContainEqual({ line: 5, kind: 'columns', got: 3, need: 10 })
+    expect(errors).toContainEqual({ line: 6, row: 'a-good', kind: 'duplicate' })
+    expect(errors).toContainEqual({ line: 7, row: 'e-test-bounded', kind: 'tier', rowKind: 'test', allowed: ['sampled', 'waived', 'unverified'], got: 'bounded' })
+    expect(errors).toContainEqual({ line: 8, row: 'f-exh', kind: 'exhaustive-needs-red' })
+    expect(errors).toContainEqual({ line: 9, row: 'g-red', kind: 'red-not-boolean' })
   })
 
   it('refuses a wrong header outright and caps the rows at 500', () => {
     const wrong = parseVerifyLedger(`${VERIFY_LEDGER_HEADER.replace('tier', 'level')}\n${line(row({ property_id: 'x' }))}\n`)
     expect(wrong.rows).toEqual([])
-    expect(wrong.errors[0]).toContain('the first line must be the header')
+    expect(ledgerErrorOf(wrong.errors[0])).toEqual({ kind: 'header' })
     const many = Array.from({ length: 501 }, (_, i) => line(row({ property_id: `p${String(i).padStart(3, '0')}` })))
     const capped = parseVerifyLedger([VERIFY_LEDGER_HEADER, ...many].join('\n'))
     expect(capped.rows).toHaveLength(500)
@@ -262,9 +322,10 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
     appendFileSync(join(repo.root, 'src/escrow.mjs'), ' ')
     const stale = verifyStatus(repo.root)
     expect(stale.rows).toEqual([{ id: 'escrow-conserves', verdict: 'STALE', detail: STALE_DETAIL }])
+    // prose-pin-ok: STALE_DETAIL is the documented status detail every STALE row shows; its wording is the contract.
     expect(STALE_DETAIL).toBe('the covered code changed after the last sync')
     expect(stale.ok).toBe(false)
-    expect(stale.lines[0]).toBe('STALE escrow-conserves. the covered code changed after the last sync')
+    expect(statusLineOf(stale.lines[0])).toEqual({ verdict: 'STALE', id: 'escrow-conserves', detail: STALE_DETAIL })
 
     // The model is gone: BROKEN.
     rmSync(join(repo.root, MODEL_PATH))
@@ -291,7 +352,7 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
     const ticks = [100, 117]
     const fake = verifyStatus(repo.root, () => ticks.shift() as number)
     expect(fake.elapsed_ms).toBe(17)
-    expect(fake.lines.at(-1)).toBe('verify status: 2 NEVER_RUN · 17ms')
+    expect(statusFooterOf(fake.lines.at(-1))).toEqual({ counts: [['NEVER_RUN', 2]], ms: 17 })
     // v0.1.18: the fastest of 3 calls: its own cost, not a loaded machine's scheduling noise.
     const { value: real, ms: wall } = fastestOf(() => verifyStatus(repo.root))
     expect(real.elapsed_ms).toBeGreaterThanOrEqual(0)
@@ -309,8 +370,8 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
     const run = await verifyRun(repo.root)
     expect(run.ok).toBe(false)
     const [fail] = run.lines
-    expect(fail?.counterexample).toBe('FAIL inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)')
-    expect(fail?.line).toBe('FAIL escrow-conserves. INVARIANT_VIOLATED: inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)')
+    expect(counterexampleOf(fail?.counterexample)).toEqual(SHORTEST)
+    expect(runFailOf(fail?.line)).toEqual({ id: 'escrow-conserves', code: 'INVARIANT_VIOLATED', counterexample: SHORTEST })
     expect(ledgerRow(repo, 'escrow-conserves')).toMatchObject({ status: 'fail', tier: 'unverified', red_proven: false })
     expect(verifyStatus(repo.root).rows[0]).toEqual({ id: 'escrow-conserves', verdict: 'FAIL', detail: 'the last run failed' })
 
@@ -328,23 +389,25 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
     // expands the 5000 branch first and reports the 3-step trace.
     const repo = escrowRepo({ 'src/escrow.mjs': FEE_BUG_ESCROW, [MODEL_PATH]: escrowModel({ createInputs: '[10000, 5000, 0]', countTopUps: true }) })
     const run = await verifyRun(repo.root)
-    expect(run.lines[0]?.counterexample).toBe('FAIL inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)')
+    expect(counterexampleOf(run.lines[0]?.counterexample)).toEqual(SHORTEST)
   })
 
   it('formats every failure kind as one line', () => {
     const base = { ok: false, counterexample: undefined }
-    expect(formatCounterexampleLine({ ...base, code: 'POSTCONDITION_FAILED', message: 'postcondition of settleEscrow({"refund":1}) is false; after = x' })).toBe('FAIL post:settleEscrow · postcondition of settleEscrow({"refund":1}) is false; after = x')
+    const message = 'postcondition of settleEscrow({"refund":1}) is false; after = x'
+    expect(counterexampleOf(formatCounterexampleLine({ ...base, code: 'POSTCONDITION_FAILED', message }))).toEqual({ prop: 'post:settleEscrow', message })
     expect(
-      formatCounterexampleLine({
+      counterexampleOf(formatCounterexampleLine({
         ok: false,
         code: 'LIVENESS_DEAD_END_OR_TRAP_SCC',
         message: 'liveness settles (weak): a reachable dead end that is not a goal',
         counterexample: { initial: '0', trace: [{ action: 'createEscrow', input: '[1,"a"]' }], state: 's', dead_end: true },
-      }),
-    ).toBe('FAIL live:settles · Steps: createEscrow(1, "a") -> dead end')
-    expect(formatCounterexampleLine({ ok: false, code: 'INVARIANT_VIOLATED', message: 'invariant x is false on an initial state', counterexample: { initial: '0', trace: [], state: '0' } })).toBe(
-      'FAIL inv:x · Steps: (initial state)',
-    )
+      })),
+    ).toEqual({ prop: 'live:settles', steps: ['createEscrow(1, "a")', 'dead end'] })
+    expect(counterexampleOf(formatCounterexampleLine({ ok: false, code: 'INVARIANT_VIOLATED', message: 'invariant x is false on an initial state', counterexample: { initial: '0', trace: [], state: '0' } }))).toEqual({
+      prop: 'inv:x',
+      steps: ['(initial state)'],
+    })
     expect(formatCounterexampleLine({ ok: true, code: null, message: '', counterexample: undefined })).toBeUndefined()
   })
 
@@ -357,6 +420,7 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
     const run = await verifyRun(repo.root)
     expect(run.lines.map(l => l.line)).toEqual(['pass counter. block, bounded (not a proof) (31 states, liveness undecided_on_bounded)'])
     expect(ledgerRow(repo, 'counter')?.tier).toBe('bounded')
+    // prose-pin-ok: the bounded tier's label is the documented "not a proof" wording users read.
     expect(tierLabel('bounded')).toBe('bounded (not a proof)')
 
     // A truncated BFS never earns exhaustive, even with a killed mutant.
@@ -396,7 +460,7 @@ describe('property checker v0.1.16 options', () => {
     writeFileSync(join(repo.root, MODEL_PATH), escrowModel({ liveness: '' }))
     const block = await runRowModel(repo.root, row({ property_id: 'b' }))
     expect(block.code).toBe('MODEL_SIX_QUESTIONS_INCOMPLETE')
-    expect(block.message).toContain('leaves liveness unanswered')
+    expect(/^the block model leaves (.+) unanswered \(/.exec(block.message ?? '')?.[1]?.split(', ')).toEqual(['liveness'])
     // A seam row is not held to the six questions.
     expect((await runRowModel(repo.root, row({ property_id: 's', kind: 'seam' }))).ok).toBe(true)
 
@@ -428,7 +492,7 @@ describe('property checker v0.1.16 options', () => {
     expect(named.ok).toBe(true)
     const missing = await checkPropertyModel({ modelPath: join(repo.root, MODEL_PATH), repo: repo.root, exportName: 'nope' })
     expect(missing.code).toBe('MODEL_INVALID')
-    expect(missing.message).toBe('the model file has no export named nope')
+    expect(/^the model file has no export named (\S+)$/.exec(missing.message ?? '')?.[1]).toBe('nope')
   })
 
   it('each model run is its own process (W1-B r3), so a file mutated on disk is seen, and so is its restore', async () => {
@@ -478,7 +542,7 @@ describe('verify mutate and the adaptive cap', () => {
     expect(r?.mutants).toBe('3/12/15')
     expect(r?.red_proven).toBe(true)
     // W1-B r2 F3: was FAIL + ok false while the row stayed pass; a bounded partial kill with a kill in every covered file is a pass now, as in `verify run`.
-    expect(mutate.lines[0]).toBe('pass escrow-conserves. mutants 3/12 killed (12/15 sites, cap 12); survived: src/escrow.mjs:6 <=-><, src/escrow.mjs:11 <-><=, src/escrow.mjs:16 >->>=')
+    expect(mutateLineOf(mutate.lines[0])).toEqual({ verdict: 'pass', id: 'escrow-conserves', killed: 3, tested: 12, sitesTested: 12, sites: 15, cap: 12, survived: ['src/escrow.mjs:6 <=-><', 'src/escrow.mjs:11 <-><=', 'src/escrow.mjs:16 >->>='] })
     expect(mutate.ok).toBe(true)
     expect(r?.tier).not.toBe('exhaustive')
     expect(readFileSync(join(repo.root, 'src/escrow.mjs'), 'utf8')).toBe(ESCROW)
@@ -536,7 +600,7 @@ describe('the swarm gate, union merge and unknown ids', () => {
     writeFileSync(attributes, '*.png binary')
     ensureLedgerUnionMerge(repo.root)
     ensureLedgerUnionMerge(repo.root)
-    expect(readFileSync(attributes, 'utf8')).toBe('*.png binary\nverify/ledger.tsv merge=union\n')
+    expect(readFileSync(attributes, 'utf8').split('\n')).toEqual(['*.png binary', 'verify/ledger.tsv merge=union', ''])
 
     const bare = tempRepo()
     rmSync(join(bare.root, '.git', 'info'), { recursive: true, force: true })
@@ -573,9 +637,10 @@ describe('verify CLI', () => {
     const bad = escrowRepo({ 'src/escrow.mjs': BUGGY_ESCROW })
     const lines: string[] = []
     expect(await verifyMain(['run', '--repo', bad.root], text => lines.push(text), good.root)).toBe(1)
-    expect(lines).toEqual(['FAIL escrow-conserves. INVARIANT_VIOLATED: inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)'])
+    expect(lines.map(runFailOf)).toEqual([{ id: 'escrow-conserves', code: 'INVARIANT_VIOLATED', counterexample: SHORTEST }])
     expect(await verifyMain(['status'], () => {}, bad.root)).toBe(1)
-    await expect(verifyMain(['frobnicate'], () => {}, bad.root)).rejects.toThrow('verify needs status, cover, run or mutate')
+    const usage = await expectFailure(verifyMain(['frobnicate'], () => {}, bad.root), 'USAGE', 'PREREQUISITE')
+    expect(/^verify needs (.+?) \(/.exec(usage.message)?.[1]?.split(/, | or /)).toEqual(['status', 'cover', 'run', 'mutate'])
   })
 
   // v0.1.18: 904 ms solo, it hit or neared the 5 s default under the parallel suite; 30 s explicit.
@@ -591,7 +656,7 @@ describe('verify CLI', () => {
     const bad = escrowRepo({ 'src/escrow.mjs': BUGGY_ESCROW })
     const run = await runCli(cli, ['verify', 'run', '--repo', bad.root], bad.root)
     expect(run.code).toBe(1)
-    expect(run.stdout).toContain('FAIL escrow-conserves. INVARIANT_VIOLATED: inv:conserves-cents · Steps: createEscrow(10000) -> settleEscrow(refund=2500)')
+    expect(run.stdout.split('\n').map(runFailOf)).toContainEqual({ id: 'escrow-conserves', code: 'INVARIANT_VIOLATED', counterexample: SHORTEST })
     const usage = await runCli(cli, ['verify'], bad.root)
     expect(usage.code).toBe(2)
   })

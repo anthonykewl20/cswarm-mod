@@ -62,6 +62,79 @@ afterAll(() => cleanupTemp())
 const POLICY_HASH = '9da97320032cdeca5d3bd4b0a820c2ee6f2247651d3f4832966cfbce65651a5b'
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8')
 
+/** The closed lesson templates these tests render, each as its slot values; null for any other sentence. */
+const RULE_SHAPES = {
+  bugfix_missing_test: /^Bugfix tasks on (?<ext>\S+) files must add a regression test to edit_targets that fails before the fix\.$/,
+  bugfix_passed_on_base: /^The (?<ext>\S+) bugfix test passed without the fix: assert the buggy behavior so the test fails on base\.$/,
+  weak_tests: /^Tests on (?<ext>\S+) code survived (?<op>\S+) mutants: assert exact results and boundaries, not only that code runs\.$/,
+} as const
+function ruleOf(rule: string | undefined): { template: keyof typeof RULE_SHAPES; slots: Record<string, string> } | null {
+  for (const [template, shape] of Object.entries(RULE_SHAPES) as [keyof typeof RULE_SHAPES, RegExp][]) {
+    const match = shape.exec(rule ?? '')
+    if (match) return { template, slots: { ...match.groups } }
+  }
+  return null
+}
+
+/**
+ * A gate stop reason `CODE: …` read by its code's shape into fields (digit runs as numbers, `*List`
+ * groups split on `, `); null for an unknown code or a reason of the wrong shape. Prefix-anchored,
+ * like the regexes it replaces.
+ */
+const STOP_SHAPES: Record<string, RegExp> = {
+  BUGFIX_MISSING_REGRESSION_TEST: /^BUGFIX_MISSING_REGRESSION_TEST: (?<task>T\d+): the bugfix changed or added no test file/,
+  BUGFIX_TEST_PASSED_ON_BASE: /^BUGFIX_TEST_PASSED_ON_BASE: (?<task>T\d+): `(?<cmd>[^`]+)` exited (?<exit>\d+) on the staging base with only (?<testList>.+?) overlaid/,
+  BUGFIX_RED_CHECK_INCONCLUSIVE: /^BUGFIX_RED_CHECK_INCONCLUSIVE: (?<task>T\d+): `(?<cmd>[^`]+)` exited (?<exit>\d+) \(the command could not run\) on the staging base/,
+  WEAK_TESTS_SURVIVED_ALL_MUTANTS: /^WEAK_TESTS_SURVIVED_ALL_MUTANTS: (?<task>T\d+): `(?<cmd>[^`]+)` still passed with each of (?<tested>\d+) single-token mutants: (?<survivorList>.+?)(?: \(.*)?$/,
+  REVIEW_STALLED_NO_DIFF: /^REVIEW_STALLED_NO_DIFF: wave (?<wave>\d+) fix cycle (?<cycle>\d+) left _staging unchanged and (?<open>\d+) of (?<findings>\d+) finding\(s\) have no verified DISPUTED citation \((?<openList>[^)]*)\)/,
+  REVIEW_STALLED_IDENTICAL_PROOF_FAILURE: /^REVIEW_STALLED_IDENTICAL_PROOF_FAILURE: after wave (?<wave>\d+) fix cycle (?<cycle>\d+), (?<failed>.+?) failed exactly as before/,
+}
+function stopOf(reason: string | undefined): Record<string, unknown> | null {
+  const code = /^([A-Z_]+): /.exec(reason ?? '')?.[1]
+  const match = code === undefined ? null : STOP_SHAPES[code]?.exec(reason ?? '')
+  if (!match) return null
+  const fields = Object.entries(match.groups ?? {}).map(([key, value]) => [key, key.endsWith('List') ? value.split(', ') : /^\d+$/.test(value) ? Number(value) : value])
+  return { code, ...Object.fromEntries(fields) }
+}
+
+/** `n/t verified (tiers)`, `red-on-base r[/n task(s)]`, `mutants k/t killed (s/n sites)`, `waivers n`. */
+const PROOF_SEGMENTS: [RegExp, (m: RegExpExecArray) => Record<string, unknown>][] = [
+  [/^(\d+)\/(\d+) verified(?: \((\d+) (exhaustive|bounded \(not a proof\)|sampled)\))?$/, m => ({ verified: Number(m[1]), of: Number(m[2]), ...(m[3] === undefined ? {} : { tier: [m[4], Number(m[3])] }) })],
+  [/^red-on-base (\d+)(?:\/(\d+) (tasks?))?$/, m => ({ red: Number(m[1]), ...(m[2] === undefined ? {} : { gated: [Number(m[2]), m[3]] }) })],
+  [/^mutants (\d+)\/(\d+) killed \((\d+)\/(\d+) sites\)$/, m => ({ killed: Number(m[1]), tested: Number(m[2]), sitesTested: Number(m[3]), sites: Number(m[4]) })],
+  [/^waivers (\d+)$/, m => ({ waivers: Number(m[1]) })],
+]
+/** Each proofs line as its prefix and ordered ` · ` segments; null when a line or a segment is of another shape. */
+function proofLinesOf(text: string): { prefix: string; segments: Record<string, unknown>[] }[] | null {
+  const lines = text.split('\n').map(line => {
+    const head = /^(Proofs|Proof gates): (.+)$/.exec(line)
+    if (head === null) return null
+    const segments = head[2]!.split(' · ').map(part => {
+      for (const [form, read] of PROOF_SEGMENTS) {
+        const m = form.exec(part)
+        if (m) return read(m)
+      }
+      return null
+    })
+    return segments.includes(null) ? null : { prefix: head[1]!, segments: segments as Record<string, unknown>[] }
+  })
+  return lines.includes(null) ? null : (lines as { prefix: string; segments: Record<string, unknown>[] }[])
+}
+
+/** The `<FIX_DISPOSITIONS>` block inside a prompt: its header line and its ordered `- ID ACTION [ref] [summary]` items. */
+function dispositionsIn(text: string): { header: string; items: { finding: string; action: string; ref?: string; summary?: string }[] } | null {
+  const lines = text.split('\n')
+  const open = lines.indexOf('<FIX_DISPOSITIONS>')
+  const close = lines.indexOf('</FIX_DISPOSITIONS>', open)
+  if (open < 0 || close < open + 2) return null
+  const items = lines.slice(open + 2, close).map(line => /^- ([A-Z]+-\d+) ([A-Z_]+)(?: (\S+:\d+))?(?: (.+))?$/.exec(line))
+  if (items.includes(null)) return null
+  return {
+    header: lines[open + 1]!,
+    items: items.map(m => ({ finding: m![1]!, action: m![2]!, ...(m![3] === undefined ? {} : { ref: m![3] }), ...(m![4] === undefined ? {} : { summary: m![4] }) })),
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // A tiny offline test runner and a canVote module: `sh bin/vitest run` runs every test/*.test.mjs
 // with node and prints a vitest-style summary, so the gates see a real test runner.
@@ -199,15 +272,17 @@ describe('mutation sites', () => {
   it('puts back any edit target a mutant run regenerated, byte for byte', { timeout: SLOW }, async () => {
     const dir = tempDir()
     mkdirSync(join(dir, 'src'), { recursive: true })
-    writeFileSync(join(dir, 'src/a.ts'), 'export const f = (a: number, b: number) => a === b && a >= 1\n')
-    writeFileSync(join(dir, 'src/gen.ts'), 'export const gen = 1\n')
+    const source = 'export const f = (a: number, b: number) => a === b && a >= 1\n'
+    const generated = 'export const gen = 1\n'
+    writeFileSync(join(dir, 'src/a.ts'), source)
+    writeFileSync(join(dir, 'src/gen.ts'), generated)
     const sites = findMutationSites([line('src/a.ts', 1, 'export const f = (a: number, b: number) => a === b && a >= 1')])
     const report = await runMicroMutation({ repoRoot: dir, worktree: dir, sites, verifyCmd: 'echo regenerated >> src/gen.ts; touch src/new.ts', baselineMs: 10, logPathOf: n => join(dir, `m${n}.log`), restoreTargets: ['src/a.ts', 'src/gen.ts', 'src/new.ts'] })
     expect([report.tested, report.killed, report.weak]).toEqual([3, 0, true])
     expect(report.restored).toEqual(['src/gen.ts', 'src/new.ts'])
-    expect(readFileSync(join(dir, 'src/gen.ts'), 'utf8')).toBe('export const gen = 1\n')
+    expect(readFileSync(join(dir, 'src/gen.ts'), 'utf8')).toBe(generated)
     expect(existsSync(join(dir, 'src/new.ts'))).toBe(false)
-    expect(readFileSync(join(dir, 'src/a.ts'), 'utf8')).toBe('export const f = (a: number, b: number) => a === b && a >= 1\n')
+    expect(readFileSync(join(dir, 'src/a.ts'), 'utf8')).toBe(source)
     const snap = snapshotFiles(dir, ['src/gen.ts'])
     writeFileSync(join(dir, 'src/gen.ts'), 'x')
     expect(restoreFiles(dir, snap)).toEqual(['src/gen.ts'])
@@ -222,11 +297,12 @@ describe('mutation sites', () => {
   it('withMutant restores the exact bytes, and throws MUTATION_RESTORE_FAILED on a SHA mismatch', async () => {
     const dir = tempDir()
     mkdirSync(join(dir, 'src'), { recursive: true })
-    writeFileSync(join(dir, 'src/a.ts'), 'export const ok = (a: number) => a === 1\n')
+    const original = 'export const ok = (a: number) => a === 1\n'
+    writeFileSync(join(dir, 'src/a.ts'), original)
     const site = findMutationSites([line('src/a.ts', 1, 'export const ok = (a: number) => a === 1')])[0] as MutationSite
     const seen = await withMutant(dir, site, async () => readFileSync(join(dir, 'src/a.ts'), 'utf8'))
     expect(seen).toContain('a !== 1')
-    expect(readFileSync(join(dir, 'src/a.ts'), 'utf8')).toBe('export const ok = (a: number) => a === 1\n')
+    expect(readFileSync(join(dir, 'src/a.ts'), 'utf8')).toBe(original)
     // A stale site (the line changed since the diff) is never applied.
     expect(await withMutant(dir, { ...site, lineText: 'other' }, async () => 'ran')).toBeUndefined()
     // A restore that does not round-trip is a hard error.
@@ -264,10 +340,11 @@ describe('mutation sites', () => {
 
   it('new gate stops teach closed-template lessons', () => {
     const lessonOf = (code: string, operator?: string) => synthesizeLesson(gateStopLesson(code, { verify_cmd: VERIFY, edit_targets: ['src/vote.mjs'], mission_id: 'm', ...(operator === undefined ? {} : { operator }) })!, text => text)?.rule
-    expect(lessonOf('BUGFIX_MISSING_REGRESSION_TEST')).toBe('Bugfix tasks on .mjs files must add a regression test to edit_targets that fails before the fix.')
-    expect(lessonOf('BUGFIX_TEST_PASSED_ON_BASE')).toBe('The .mjs bugfix test passed without the fix: assert the buggy behavior so the test fails on base.')
-    expect(lessonOf('WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'boundary')).toBe('Tests on .mjs code survived boundary mutants: assert exact results and boundaries, not only that code runs.')
-    expect(lessonOf('WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'rm -rf /')).toContain('survived equality mutants')
+    expect(ruleOf(lessonOf('BUGFIX_MISSING_REGRESSION_TEST'))).toEqual({ template: 'bugfix_missing_test', slots: { ext: '.mjs' } })
+    expect(ruleOf(lessonOf('BUGFIX_TEST_PASSED_ON_BASE'))).toEqual({ template: 'bugfix_passed_on_base', slots: { ext: '.mjs' } })
+    expect(ruleOf(lessonOf('WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'boundary'))).toEqual({ template: 'weak_tests', slots: { ext: '.mjs', op: 'boundary' } })
+    // An operator outside the closed set falls back to `equality`.
+    expect(ruleOf(lessonOf('WEAK_TESTS_SURVIVED_ALL_MUTANTS', 'rm -rf /'))?.slots.op).toBe('equality')
   })
 
   it('red-on-base is fail-closed: only a completed non-zero run is RED', { timeout: SLOW }, async () => {
@@ -320,7 +397,7 @@ describe('red-on-base bugfix gate', () => {
   it('BUGFIX_MISSING_REGRESSION_TEST: a bugfix that touches no test file fails, and teaches the lesson', { timeout: SLOW }, async () => {
     const repo = voteRepo()
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('bugfix', ['src/vote.mjs', 'test/vote.test.mjs']), worker: writes({ 'src/vote.mjs': FIXED }) }))
-    expect(run.result.reason).toMatch(/^BUGFIX_MISSING_REGRESSION_TEST: T1: the bugfix changed or added no test file/)
+    expect(stopOf(run.result.reason)).toEqual({ code: 'BUGFIX_MISSING_REGRESSION_TEST', task: 'T1' })
     expect(readLessons(repo.root).lessons.map(item => item.trigger_code)).toContain('BUGFIX_MISSING_REGRESSION_TEST')
     expect(ofType(run.events, 'BLOCKED')[0]?.proof_summary).toBeDefined()
   })
@@ -332,7 +409,7 @@ describe('red-on-base bugfix gate', () => {
       missionOf(anchorOf(['OC-1'], [])),
       new ScriptedTransport({ orchestrator: votePlan('bugfix', ['src/vote.mjs', 'test/vote.test.mjs']), worker: writes({ 'src/vote.mjs': FIXED, 'test/vote.test.mjs': BASE_PASSING_TEST }) }),
     )
-    expect(run.result.reason).toMatch(/^BUGFIX_TEST_PASSED_ON_BASE: T1: `sh bin\/vitest run` exited 0 on the staging base with only test\/vote\.test\.mjs overlaid/)
+    expect(stopOf(run.result.reason)).toEqual({ code: 'BUGFIX_TEST_PASSED_ON_BASE', task: 'T1', cmd: VERIFY, exit: 0, testList: ['test/vote.test.mjs'] })
     expect(redcheckDirs(repo.root)).toEqual([])
     expect(repo.git('worktree', 'list')).not.toContain('_redcheck')
   })
@@ -357,7 +434,10 @@ describe('red-on-base bugfix gate', () => {
     expect(ledger.entries[0]?.covered_tree_or_files_hash).toMatch(/^files:[0-9a-f]{64}$/)
     const done = ofType(run.events, 'DONE')[0]
     expect(done?.proof_summary).toMatchObject({ verified: 1, total: 1, red: 1, killed: 3, mutants_tested: 3, waivers: 0, tags: [], tiers: { exhaustive: 0, bounded: 0, sampled: 1 }, mutant_sites: 3, self_healed: 0 })
-    expect(formatProofsLine(done!.proof_summary!)).toBe('Proofs: 1/1 verified (1 sampled) · red-on-base 1/1 task\nProof gates: mutants 3/3 killed (3/3 sites) · waivers 0')
+    expect(proofLinesOf(formatProofsLine(done!.proof_summary!))).toEqual([
+      { prefix: 'Proofs', segments: [{ verified: 1, of: 1, tier: ['sampled', 1] }, { red: 1, gated: [1, 'task'] }] },
+      { prefix: 'Proof gates', segments: [{ killed: 3, tested: 3, sitesTested: 3, sites: 3 }, { waivers: 0 }] },
+    ])
     const html = readFileSync(reportPath(repo.root), 'utf8')
     expect(statSync(reportPath(repo.root)).mode & 0o777).toBe(0o600)
     expect(bytes(html)).toBeLessThan(REPORT_MAX_BYTES)
@@ -377,7 +457,7 @@ describe('red-on-base bugfix gate', () => {
         worker: writes({ 'src/vote.mjs': FIXED, 'test/vote.test.mjs': STRONG_TEST, 'src/marker.txt': 'm\n' }),
       }),
     )
-    expect(run.result.reason).toMatch(/^BUGFIX_RED_CHECK_INCONCLUSIVE: T1: `test -f src\/marker\.txt \|\| exit 127; sh bin\/vitest run` exited 127 \(the command could not run\) on the staging base/)
+    expect(stopOf(run.result.reason)).toEqual({ code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', task: 'T1', cmd: verify, exit: 127 })
     expect(ledgerOf(repo.root).mutation_summary.red_on_base_verified).toBe(0)
     expect(redcheckDirs(repo.root)).toEqual([])
   })
@@ -407,11 +487,9 @@ describe('micro-mutator', () => {
   it('WEAK_TESTS_SURVIVED_ALL_MUTANTS: every mutant survived, listing relPath:line flips; the worktree file is restored', { timeout: SLOW }, async () => {
     const repo = voteRepo()
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: votePlan('feature'), worker: writes({ 'src/vote.mjs': FIXED }) }))
-    expect(run.result.reason).toMatch(/^WEAK_TESTS_SURVIVED_ALL_MUTANTS: T1: `sh bin\/vitest run` still passed with each of 3 single-token mutants: src\/vote\.mjs:2 >=->>, src\/vote\.mjs:2 ===->!==, src\/vote\.mjs:2 &&->\|\|/)
+    expect(stopOf(run.result.reason)).toEqual({ code: 'WEAK_TESTS_SURVIVED_ALL_MUTANTS', task: 'T1', cmd: VERIFY, tested: 3, survivorList: ['src/vote.mjs:2 >=->>', 'src/vote.mjs:2 ===->!==', 'src/vote.mjs:2 &&->||'] })
     expect(ledgerOf(repo.root).mutation_summary).toMatchObject({ tasks_checked: 1, mutants_tested: 3, mutants_killed: 0 })
-    expect(readLessons(repo.root).lessons.find(item => item.trigger_code === 'WEAK_TESTS_SURVIVED_ALL_MUTANTS')?.rule).toBe(
-      'Tests on .mjs code survived boundary mutants: assert exact results and boundaries, not only that code runs.',
-    )
+    expect(ruleOf(readLessons(repo.root).lessons.find(item => item.trigger_code === 'WEAK_TESTS_SURVIVED_ALL_MUTANTS')?.rule)).toEqual({ template: 'weak_tests', slots: { ext: '.mjs', op: 'boundary' } })
   })
 
   it('fewer than 2 sites: waived insufficient_mutable_operators, merges once its one mutant is killed', { timeout: SLOW }, async () => {
@@ -525,7 +603,7 @@ describe('proof ledger', () => {
     const lines = formatProofsLine({ verified: 12, total: 12, red: 10, killed: 40, waivers: 120, tags }).split('\n')
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(WAKE_PROMPT_MAX_COLUMNS)
     expect(WAKE_PROMPT_MAX_COLUMNS).toBe(97)
-    expect(lines[0]).toBe('Proofs: 12/12 verified (12 sampled) · red-on-base 10')
+    expect(proofLinesOf(lines[0]!)).toEqual([{ prefix: 'Proofs', segments: [{ verified: 12, of: 12, tier: ['sampled', 12] }, { red: 10 }] }])
     expect(lines[1]?.startsWith('Proof gates: mutants 40 killed · waivers 120 (constraint, few-ops, ')).toBe(true)
   })
 
@@ -651,7 +729,7 @@ describe('fixer dispositions', () => {
     })
     const text = prompt.userMessage
     expect(text.indexOf('<FIX_DISPOSITIONS>')).toBeGreaterThan(text.indexOf('</REPO_LESSONS>'))
-    expect(text).toContain('- OC-1 DISPUTED src/a.ts:1 already emitted')
+    expect(dispositionsIn(text)?.items).toEqual([{ finding: 'OC-1', action: 'DISPUTED', ref: 'src/a.ts:1', summary: 'already emitted' }])
   })
 
   it('failure digests ignore durations, timestamps and addresses, and tell real changes apart', () => {
@@ -684,7 +762,7 @@ describe('stalled-review triage in the engine', () => {
       const repo = repoWith()
       const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { produces_proofs: ['PR-1'] })]), reviewer: failOnce('src/t1.ts'), worker: fixer(dispositions) })
       const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
-      expect(run.result.reason).toMatch(/^REVIEW_STALLED_NO_DIFF: wave 1 fix cycle 1 left _staging unchanged and 1 of 1 finding\(s\) have no verified DISPUTED citation \(OC-1\)/)
+      expect(stopOf(run.result.reason)).toEqual({ code: 'REVIEW_STALLED_NO_DIFF', wave: 1, cycle: 1, open: 1, findings: 1, openList: ['OC-1'] })
       expect(transport.ids().filter(id => id.startsWith('reviewer-'))).toHaveLength(1)
       expect(ofType(run.events, 'BLOCKED')[0]).toMatchObject({ code: 'REVIEW_STALLED_NO_DIFF' })
       expect(existsSync(reportPath(repo.root))).toBe(true)
@@ -699,17 +777,21 @@ describe('stalled-review triage in the engine', () => {
       worker: fixer([{ finding_id: 'OC-1', action: 'FIXED', ref: 'src/t1.ts:2', summary: 'tried' }], req => writeText(join(req.cwd, 'src/t1.ts'), `${readFileSync(join(req.cwd, 'src/t1.ts'), 'utf8')}// still no header\n`)),
     })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q header-row src/t1.ts' }])), transport)
-    expect(run.result.reason).toMatch(/^REVIEW_STALLED_IDENTICAL_PROOF_FAILURE: after wave 1 fix cycle 1, PR-1 \(exit 1, digest [0-9a-f]{12}\) failed exactly as before/)
+    const stalled = stopOf(run.result.reason)
+    expect(stalled).toMatchObject({ code: 'REVIEW_STALLED_IDENTICAL_PROOF_FAILURE', wave: 1, cycle: 1 })
+    // Exactly one failed proof: the whole field is one `id (exit n, digest hex12)` entry.
+    expect(/^(\S+) \(exit (\S+), digest ([0-9a-f]{12})\)$/.exec(String(stalled?.failed))?.slice(1)).toEqual(['PR-1', '1', expect.stringMatching(/^[0-9a-f]{12}$/)])
     expect(transport.ids().filter(id => id.startsWith('reviewer-'))).toHaveLength(1)
     expect(ledgerOf(repo.root).entries[0]).toMatchObject({ proof_id: 'PR-1', status: 'FAILED', exit_code: 1 })
   })
 
   it('verified disputes reach the cycle-2 reviewer as <FIX_DISPOSITIONS>; unchanged proofs are reused on a non-final wave', { timeout: SLOW }, async () => {
+    const claim = 'the header row is emitted at line 1'
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [cand('T1', { produces_proofs: ['PR-1'] }), cand('T2', { depends_on: ['T1'] })]),
       reviewer: failOnce('src/t1.ts'),
-      worker: fixer([{ finding_id: 'OC-1', action: 'DISPUTED', ref: 'src/t1.ts:1', summary: 'the header row is emitted at line 1' }]),
+      worker: fixer([{ finding_id: 'OC-1', action: 'DISPUTED', ref: 'src/t1.ts:1', summary: claim }]),
     })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
     expect(run.result.status).toBe('DONE')
@@ -717,12 +799,12 @@ describe('stalled-review triage in the engine', () => {
     const fixCall = transport.calls.find(isFix)
     expect(fixCall?.prompt.userMessage).toContain('FINDINGS: OC-1.')
     const second = transport.calls.find(call => call.agentRunId === 'reviewer-w1-c2')?.prompt.userMessage ?? ''
-    expect(second).toContain('<FIX_DISPOSITIONS>\nCheck each claim against the diff; DISPUTED_UNVERIFIED cites nothing real.\n- OC-1 DISPUTED src/t1.ts:1 the header row is emitted at line 1\n</FIX_DISPOSITIONS>')
+    expect(dispositionsIn(second)).toEqual({ header: 'Check each claim against the diff; DISPUTED_UNVERIFIED cites nothing real.', items: [{ finding: 'OC-1', action: 'DISPUTED', ref: 'src/t1.ts:1', summary: claim }] })
     const ledger = ledgerOf(repo.root)
     expect(ledger.cached_reuse_count).toBeGreaterThanOrEqual(1)
-    expect(ledger.dispositions).toEqual([{ wave: 1, cycle: 1, finding_id: 'OC-1', action: 'DISPUTED', ref: 'src/t1.ts:1', summary: 'the header row is emitted at line 1', verified: true }])
+    expect(ledger.dispositions).toEqual([{ wave: 1, cycle: 1, finding_id: 'OC-1', action: 'DISPUTED', ref: 'src/t1.ts:1', summary: claim, verified: true }])
     expect(ledger.entries[0]).toMatchObject({ proof_id: 'PR-1', status: 'VERIFIED', last_verified_wave: 2 })
-    expect(readFileSync(reportPath(repo.root), 'utf8')).toContain('the header row is emitted at line 1')
+    expect(readFileSync(reportPath(repo.root), 'utf8')).toContain(claim)
   })
 })
 
@@ -800,11 +882,14 @@ describe('swarm-doctor', () => {
     mkdirSync(join(root, 'dist'), { recursive: true })
     writeFileSync(join(root, 'supervisor', 'cli.ts'), '')
     expect(checkDist(root)).toMatchObject({ status: 'FAIL' })
-    expect(checkDist(root).detail).toContain(`Run npm run build in ${root}`)
+    const buildHint = (detail: string | undefined) => /\. Run (npm run build) in (\S+)$/.exec(detail ?? '')?.slice(1)
+    expect(buildHint(checkDist(root).detail)).toEqual(['npm run build', root])
     for (const name of ['supervisor-cli', 'measure-task', 'plan-waves', 'analyze-telemetry', 'promote-failure-to-eval', 'e2e-smoke', 'harvest-telemetry', 'property-check', 'verify-row-runner']) writeFileSync(join(root, 'dist', `${name}.mjs`), '')
     const old = new Date('2020-01-01T00:00:00Z')
     for (const name of readdirSync(join(root, 'dist'))) utimesSync(join(root, 'dist', name), old, old)
-    expect(checkDist(root)).toMatchObject({ status: 'WARN', detail: expect.stringContaining('Run npm run build in') })
+    const stale = checkDist(root)
+    expect(stale.status).toBe('WARN')
+    expect(buildHint(stale.detail)).toEqual(['npm run build', root])
     const now = new Date()
     for (const name of readdirSync(join(root, 'dist'))) utimesSync(join(root, 'dist', name), now, now)
     utimesSync(join(root, 'supervisor', 'cli.ts'), old, old)
@@ -834,7 +919,7 @@ describe('swarm-doctor', () => {
     expect(byId.board_lock).toMatchObject({ status: 'WARN', detail: expect.stringContaining('stale board.json.lock') })
     expect(byId.board).toMatchObject({ status: 'PASS', detail: 'no board (idle)' })
     expect(byId.lessons?.status).toBe('WARN')
-    expect(byId.toolchains?.detail).toBe('node (no node_modules), go')
+    expect(byId.toolchains?.detail.split(', ').map(item => /^(\w+)(?: \((.+)\))?$/.exec(item)?.slice(1))).toEqual([['node', 'no node_modules'], ['go', undefined]])
     expect(byId.policy?.status).toBe('PASS')
     expect(byId.version?.status).toBe('PASS')
     // v0.1.18: the fastest of 3 doctor runs: its own cost, not a loaded machine's scheduling noise.
@@ -842,7 +927,10 @@ describe('swarm-doctor', () => {
     // v0.1.16: WARN / FAIL lists every issue, one wrapped line block each, under a one-line head.
     const lines = formatDoctorLine(report).split('\n')
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(95)
-    expect(lines[0]).toMatch(/^Swarm doctor found \d+ issues? \(\d+\/\d+ passed, \d+ ms\)$/)
+    const head = /^Swarm doctor found (\d+) (issues?) \((\d+)\/(\d+) passed, (\d+) ms\)$/.exec(lines[0] ?? '')
+    const bad = report.checks.filter(check => check.status !== 'PASS')
+    const issues = bad.reduce((sum, check) => sum + 1 + (check.issues?.length ?? 0), 0)
+    expect(head?.slice(1).map((part, n) => (n === 1 ? part : Number(part)))).toEqual([issues, issues === 1 ? 'issue' : 'issues', report.checks.length - bad.length, report.checks.length, report.elapsed_ms])
     expect(lines.some(line => line.startsWith('  ⚠ board_lock: '))).toBe(true)
     expect(lines.some(line => line.startsWith('  ⚠ lessons: '))).toBe(true)
     expect(runDoctor({ repo: tempDir() }).checks.find(check => check.id === 'repo')?.status).toBe('FAIL')
@@ -876,6 +964,7 @@ describe('report.html', () => {
     const html = renderRunReport(board, [], null)
     expect(html).not.toContain('<script>')
     expect(html).not.toContain('<img')
+    // prose-pin-ok: the exact entity-escaped bytes of the hostile value are the security contract under test.
     expect(html).toContain('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;')
     expect(html).not.toMatch(/https?:\/\//)
     expect(html).toContain("default-src 'none'")

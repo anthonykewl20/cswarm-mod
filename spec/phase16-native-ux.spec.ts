@@ -151,6 +151,82 @@ function formatDoctorLineFor(total: number, bad: { id: string; status: 'WARN' | 
 
 const widthOk = (lines: readonly string[]) => lines.every(line => line.length <= PANE_TEXT_WIDTH && !line.includes('[[') && !line.includes('�'))
 
+// #128 (design §3.13): the slash, status, pane and wake-up lines are asserted by the fields they carry.
+// Each reader is strict: a line of another shape reads as null (or throws), so the test still fails.
+
+/** `Swarm mode set to <mode> (<summary>)` or `Swarm mode is <mode> (<summary>)`. */
+function modeTextOf(line: string): { changed: boolean; mode: string; summary: string } | null {
+  const m = /^Swarm mode (set to|is) (auto|strict|off) \((.+)\)$/.exec(line)
+  return m === null ? null : { changed: m[1] === 'set to', mode: m[2] as string, summary: m[3] as string }
+}
+/** A ` · `-separated line (`Swarm · Wave 1/2 · Coding`) as its fields. */
+const fieldsOf = (line: string | undefined) => (line ?? '').split(' · ')
+/** The run status line `Swarm · Wave w/W · Step · d/t tasks · 12.3k tokens`. */
+function statusOf(line: string | undefined): { wave: number; waves: number; step: string; done: number; total: number; tokens: string } | null {
+  const m = /^Swarm · Wave (\d+)\/(\d+) · (\w+) · (\d+)\/(\d+) tasks · ([\d.]+k) tokens$/.exec(line ?? '')
+  return m === null ? null : { wave: Number(m[1]), waves: Number(m[2]), step: m[3] as string, done: Number(m[4]), total: Number(m[5]), tokens: m[6] as string }
+}
+/** `Swarm doctor passed (n/n checks, t ms)` or `Swarm doctor found k issue(s) (p/n passed, t ms)`, the noun kept. */
+function doctorHeadOf(line: string | undefined): { verdict: string; issues: number; noun: string | null; passed: number; total: number; ms: number } | null {
+  const m = /^Swarm doctor (?:passed \((\d+)\/(\d+) checks|found (\d+) (issues?) \((\d+)\/(\d+) passed), (\d+) ms\)$/.exec(line ?? '')
+  if (m === null) return null
+  if (m[1] !== undefined) return { verdict: 'passed', issues: 0, noun: null, passed: Number(m[1]), total: Number(m[2]), ms: Number(m[7]) }
+  return { verdict: 'found', issues: Number(m[3]), noun: m[4] as string, passed: Number(m[5]), total: Number(m[6]), ms: Number(m[7]) }
+}
+/** A doctor issue item `  ✗ id: detail` as its mark and id. */
+function doctorItemOf(line: string | undefined): { mark: string; id: string } | null {
+  const m = /^ {2}([✗⚠]) ([a-z_]+): \S/.exec(line ?? '')
+  return m === null ? null : { mark: m[1] as string, id: m[2] as string }
+}
+/** `Branch: <b> (<n> commit(s) ahead of <base>; <base> untouched|moved since launch)`. */
+function stagingOf(line: string | undefined): { branch: string; ahead: number; noun: string; base: string; state: string } | null {
+  const m = /^Branch: (\S+) \((\d+) (commits?) ahead of (\S+); (\S+) (untouched|moved since launch)\)$/.exec(line ?? '')
+  if (m === null || m[4] !== m[5]) return null
+  return { branch: m[1] as string, ahead: Number(m[2]), noun: m[3] as string, base: m[4] as string, state: m[6] as string }
+}
+/** An outcome-matrix line `- OC-1: PASS - evidence`. */
+function matrixRowOf(line: string): { id: string; status: string; evidence: string } | null {
+  const m = /^- ((?:OC|INV|PR)-\d+): ([A-Z_]+) - (.+)$/.exec(line)
+  return m === null ? null : { id: m[1] as string, status: m[2] as string, evidence: m[3] as string }
+}
+/** The plan size footer `2 files · 2 checks · 1 guard · 1 verify cmd`, counts and nouns. */
+function planSizeOf(line: string | undefined): { files: number; checks: number; guards: number; verify: number; nouns: string[] } | null {
+  const m = /^(\d+) (files?) · (\d+) (checks?) · (\d+) (guards?) · (\d+) verify (cmds?)$/.exec(line ?? '')
+  return m === null ? null : { files: Number(m[1]), checks: Number(m[3]), guards: Number(m[5]), verify: Number(m[7]), nouns: [m[2], m[4], m[6], m[8]] as string[] }
+}
+/** The anchors tally `a/b checks · c/d guards · e/f verified` of a whole line. */
+function tallyOf(line: string | undefined): { checks: string; guards: string; verified: string } | null {
+  const m = /^(\d+\/\d+) checks · (\d+\/\d+) guards · (\d+\/\d+) verified$/.exec(line ?? '')
+  return m === null ? null : { checks: m[1] as string, guards: m[2] as string, verified: m[3] as string }
+}
+/** The button row `[ A ]  [ B ]` as its labels (two spaces between buttons). */
+function buttonsOf(line: string | undefined): string[] | null {
+  const labels = (line ?? '').split('  ').map(part => /^\[ (.+) \]$/.exec(part)?.[1])
+  return labels.some(label => label === undefined) ? null : (labels as string[])
+}
+/** The wave stepper `✓ Plan  ▸ Code  · Verify  · Review  · Merge` as ordered [step, mark] pairs. */
+function stepsOf(line: string | undefined): [string, string][] | null {
+  const parts = (line ?? '').split('  ')
+  const steps = parts.map(part => /^([✓▸·✗]) (Plan|Code|Verify|Review|Merge)$/.exec(part))
+  if (parts.length !== 5 || steps.some(step => step === null)) return null
+  return steps.map(step => [step?.[2] as string, step?.[1] as string])
+}
+/** The Usage totals line `32.2k tokens · 98.6% warm cache · 66.0% net`. */
+function usageTotalsOf(line: string | undefined): { tokens: string; warm: string; net: string } | null {
+  const m = /^([\d.]+k) tokens · ([\d.]+)% warm cache · ([\d.]+)% net$/.exec(line ?? '')
+  return m === null ? null : { tokens: m[1] as string, warm: m[2] as string, net: m[3] as string }
+}
+/** A table header's column names, split on runs of 2+ spaces; null when it has edge spaces. */
+function columnsOf(line: string | undefined): string[] | null {
+  return line === undefined || line !== line.trim() ? null : line.split(/ {2,}/)
+}
+/** scout_repo's plain answer: the answer line, then `Files: a, b`, and nothing else. */
+function scoutOf(text: string): { answer: string; files: string[] } | null {
+  const lines = text.split('\n')
+  const files = /^Files: (.+)$/.exec(lines[1] ?? '')
+  return lines.length !== 2 || files === null ? null : { answer: lines[0] as string, files: (files[1] as string).split(', ') }
+}
+
 // ---------------------------------------------------------------------------------------------
 // 1. governance and routing
 
@@ -161,17 +237,19 @@ describe('/swarm-mode: auto (default) | strict | off, with backward-compatible a
   })
 
   it('answers in native one-line copy: no plugin or command prefix', () => {
+    // prose-pin-ok: the auto summary is the native copy the user reads verbatim; its wording is the contract.
     expect(formatSwarmModeText('auto', true)).toBe('Swarm mode set to auto (native tools for quick tasks, swarm for multi-file changes)')
-    expect(formatSwarmModeText('strict', true)).toMatch(/^Swarm mode set to strict \(.+\)$/)
-    expect(formatSwarmModeText('off', true)).toMatch(/^Swarm mode set to off \(.+\)$/)
-    expect(formatSwarmModeText('auto', false)).toMatch(/^Swarm mode is auto \(/)
+    expect(modeTextOf(formatSwarmModeText('strict', true))).toMatchObject({ changed: true, mode: 'strict' })
+    expect(modeTextOf(formatSwarmModeText('off', true))).toMatchObject({ changed: true, mode: 'off' })
+    expect(modeTextOf(formatSwarmModeText('auto', false))).toMatchObject({ changed: false, mode: 'auto' })
     for (const mode of ['auto', 'strict', 'off'] as const) expect(formatSwarmModeText(mode, true)).not.toMatch(/cswarm-mod|swarm-mode:/)
   })
 
   it('the Mod defaults to auto, and every deny reason is a clean native line of at most 90 characters', () => {
     const register = read('hooks/register.ts')
-    expect(register).toMatch(/\{ mode: 'auto' \} as SwarmGovernance/)
+    expect(/\{ mode: '(\w+)' \} as SwarmGovernance/.exec(register)?.[1]).toBe('auto')
     expect(register).not.toMatch(/mode: 'locked'/)
+    // prose-pin-ok: the busy deny reason is native copy the user reads verbatim; its wording is the contract.
     expect(register).toContain("export const RUNNING_MESSAGE = 'Swarm is running in the background. Wait for completion or run /swarm-abort first.'")
     for (const name of ['RUNNING_MESSAGE', 'LOCKDOWN_MESSAGE', 'HOST_LOCKDOWN_MESSAGE', 'GH_LOCKDOWN_MESSAGE']) {
       const text = new RegExp(`export const ${name} = '([^']*)'`).exec(register)?.[1] ?? ''
@@ -204,6 +282,7 @@ describe('routing: no visible Skill call, no unsolicited or re-proposed plans', 
     expect(formatStatusLine(aside)).toBeUndefined()
     const hint = formatRoutingHint(aside, 'auto')
     expect(hint).toContain('set aside')
+    // prose-pin-ok: a ban list of re-proposal wording; it pins no text the hint must keep.
     expect(hint).not.toMatch(/call propose_mission again|re-propose|Apply the edit/)
     expect(paneAsciiFrame(aside)[0]).toBe('Swarm · Ready')
   })
@@ -280,11 +359,13 @@ describe('propose_mission: a short flat plan normalized to OC-/INV-/PR- ids', ()
     const plan = staged().planPreview
     expect(plan).not.toBeNull()
     if (plan === null) return
+    // prose-pin-ok: the two-line reply is the documented native copy, the subject of this test.
     expect(formatProposalStaged(plan)).toBe('Staged plan "csv-export".\nReview in the Swarm panel, then /approve or reply to adjust.')
     expect(formatProposalStaged(plan)).not.toMatch(/[#*{}`]|[0-9a-f]{64}/)
   })
 
-  it('v0.1.17: every reply line fits PROPOSAL_REPLY_MAX_COLUMNS, so an 80-column result preview never cuts a word', () => {
+  // v0.1.17.
+  it('every reply line fits PROPOSAL_REPLY_MAX_COLUMNS, so an 80-column result preview never cuts a word', () => {
     const plan = staged().planPreview
     expect(plan).not.toBeNull()
     if (plan === null) return
@@ -298,7 +379,7 @@ describe('propose_mission: a short flat plan normalized to OC-/INV-/PR- ids', ()
 
   it('scout_repo answers plain text: the answer, then Files', () => {
     const text = formatScoutAnswer({ answer: 'The todo CLI lives in todo.mjs\nand keeps todos in memory.', relevant_files: ['todo.mjs', 'test/todo.test.mjs'], existing_patterns: [], unknowns: [] })
-    expect(text).toBe('The todo CLI lives in todo.mjs and keeps todos in memory.\nFiles: todo.mjs, test/todo.test.mjs')
+    expect(scoutOf(text)).toEqual({ answer: 'The todo CLI lives in todo.mjs and keeps todos in memory.', files: ['todo.mjs', 'test/todo.test.mjs'] })
     expect(text).not.toMatch(/[{}"]/)
   })
 })
@@ -323,20 +404,22 @@ describe('the status line: only while background work runs', () => {
   })
 
   it('reads `Swarm · Wave 1/2 · Coding ...` during a run and `Scout · scanning repo` during a scout', () => {
-    expect(formatStatusLine(running())).toMatch(/^Swarm · Wave 1\/2 · Coding · 0\/3 tasks · [\d.]+k tokens$/)
+    expect(statusOf(formatStatusLine(running()))).toMatchObject({ wave: 1, waves: 2, step: 'Coding', done: 0, total: 3 })
     expect(formatStatusLine({ ...running(), phase: 'STARTING' })).toBe('Swarm · Planning')
-    expect(SCOUTING_STATUS).toBe('Scout · scanning repo')
-    expect(formatStatusLine(reduceUiState(initialUiState(), { type: 'SCOUT_STARTED' }))).toBe('Scout · scanning repo')
+    expect(fieldsOf(SCOUTING_STATUS)).toEqual(['Scout', 'scanning repo'])
+    expect(fieldsOf(formatStatusLine(reduceUiState(initialUiState(), { type: 'SCOUT_STARTED' })))).toEqual(['Scout', 'scanning repo'])
   })
 })
 
 describe('/swarm-doctor native copy', () => {
   it('PASS is one line; WARN / FAIL say how many issues, then indented items within 88 columns', () => {
-    expect(formatDoctorLineFor(12, [], 11)).toBe('Swarm doctor passed (12/12 checks, 11 ms)')
+    const pass = formatDoctorLineFor(12, [], 11)
+    expect(pass.split('\n')).toHaveLength(1)
+    expect(doctorHeadOf(pass)).toEqual({ verdict: 'passed', issues: 0, noun: null, passed: 12, total: 12, ms: 11 })
     const lines = formatDoctorLineFor(12, [{ id: 'lessons', status: 'WARN', detail: 'no repo lessons yet' }, { id: 'node', status: 'FAIL', detail: 'node 20.1.0; cswarm needs >= 24' }], 12).split('\n')
-    expect(lines[0]).toBe('Swarm doctor found 2 issues (10/12 passed, 12 ms)')
-    expect(lines[1]).toMatch(/^ {2}✗ node: /)
-    expect(lines[2]).toMatch(/^ {2}⚠ lessons: /)
+    expect(doctorHeadOf(lines[0])).toEqual({ verdict: 'found', issues: 2, noun: 'issues', passed: 10, total: 12, ms: 12 })
+    expect(doctorItemOf(lines[1])).toEqual({ mark: '✗', id: 'node' })
+    expect(doctorItemOf(lines[2])).toEqual({ mark: '⚠', id: 'lessons' })
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(88)
   })
 })
@@ -344,15 +427,16 @@ describe('/swarm-doctor native copy', () => {
 describe('the calm Main Chat wake-up', () => {
   it('states the staging branch in plain words, with no ## headings, every line within 97 columns', () => {
     const facts: StagingFacts = { branch: `swarm/${ID}`, base_branch: 'main', base_commit: 'c'.repeat(40), head_commit: 'd'.repeat(40), commits_ahead: 1, staged: ['T1'], base_untouched: true }
-    expect(formatStagingLine(facts)).toBe(`Branch: swarm/${ID} (1 commit ahead of main; main untouched)`)
-    expect(formatStagingLine({ ...facts, commits_ahead: 2, base_untouched: false })).toBe(`Branch: swarm/${ID} (2 commits ahead of main; main moved since launch)`)
+    expect(stagingOf(formatStagingLine(facts))).toEqual({ branch: `swarm/${ID}`, ahead: 1, noun: 'commit', base: 'main', state: 'untouched' })
+    expect(stagingOf(formatStagingLine({ ...facts, commits_ahead: 2, base_untouched: false }))).toEqual({ branch: `swarm/${ID}`, ahead: 2, noun: 'commits', base: 'main', state: 'moved since launch' })
     const state = { ...running(), phase: 'DONE' as const }
     const wake = formatWakePrompt({ type: 'DONE', at: AT, mission_id: ID, staging_branch: `swarm/${ID}`, commits: ['d'.repeat(40)], summary: '## Outcome matrix\n- OC-1: PASS - csv export', outcomes_proven: 1, outcomes_total: 2, staging: facts }, state, 'n0nce')
-    expect(wake).toContain(`Branch: swarm/${ID} (1 commit ahead of main; main untouched)`)
-    expect(wake).toContain('- OC-1: PASS - csv export')
+    const wakeLines = wake.split('\n')
+    expect(wakeLines.map(stagingOf).filter(line => line !== null)).toEqual([{ branch: `swarm/${ID}`, ahead: 1, noun: 'commit', base: 'main', state: 'untouched' }])
+    expect(wakeLines.map(matrixRowOf).filter(line => line !== null)).toEqual([{ id: 'OC-1', status: 'PASS', evidence: 'csv export' }])
     expect(wake.split('\n').filter(line => /^#{1,6} /.test(line))).toEqual([])
     for (const line of wake.split('\n')) expect(line.length).toBeLessThanOrEqual(97)
-    expect(formatTokenLedgerReport(state).split('\n')[0]).toMatch(/^Token usage · csv-export/)
+    expect(fieldsOf(formatTokenLedgerReport(state).split('\n')[0])).toEqual(['Token usage', 'csv-export', 'DONE'])
   })
 })
 
@@ -370,12 +454,12 @@ describe('the restyled 72x22 pane (64x20 inside)', () => {
     const lines = paneFrameLines(staged())
     const frame = lines.map(line => line.text)
     expect(frame).toHaveLength(PANE_INNER_ROWS)
-    expect(frame[0]).toBe('Swarm · Plan ready')
-    expect(frame[1]).toBe('csv-export · awaiting /approve')
+    expect(fieldsOf(frame[0])).toEqual(['Swarm', 'Plan ready'])
+    expect(fieldsOf(frame[1])).toEqual(['csv-export', 'awaiting /approve'])
     const body = frame.join('\n')
     for (const needle of ['Add CSV export to every report', 'Files    src/report.ts', '         src/csv.ts', 'Checks   1  Every report exports as CSV', 'Verify   npm test', 'Guards   Existing JSON export output is unchanged']) expect(body, needle).toContain(needle)
-    expect(frame[frame.length - 2]).toBe('2 files · 2 checks · 1 guard · 1 verify cmd')
-    expect(frame[frame.length - 1]).toBe('[ Approve ]  [ Dismiss ]  [ Hide (Esc) ]')
+    expect(planSizeOf(frame[frame.length - 2])).toEqual({ files: 2, checks: 2, guards: 1, verify: 1, nouns: ['files', 'checks', 'guard', 'cmd'] })
+    expect(buttonsOf(frame[frame.length - 1])).toEqual(['Approve', 'Dismiss', 'Hide (Esc)'])
     expect(widthOk(frame)).toBe(true)
     const dismissed = reduceUiState(staged(), { type: 'PROPOSAL_DISMISSED' })
     expect(dismissed.phase).toBe('IDLE')
@@ -386,25 +470,24 @@ describe('the restyled 72x22 pane (64x20 inside)', () => {
   it('Running: wave header, slim bar, a prefix-free stepper, the Active slot, Waves, plain footer', () => {
     const frame = paneAsciiFrame(running())
     expect(frame).toHaveLength(PANE_INNER_ROWS)
-    expect(frame[0]).toBe('Swarm · Wave 1/2 · Coding')
+    expect(fieldsOf(frame[0])).toEqual(['Swarm', 'Wave 1/2', 'Coding'])
     expect(frame[1]).toBe('swarm/csv-export · 0/3 tasks')
     expect(frame[3]).toMatch(/^\[ ▸ Progress \] {2}\[ Usage · [\d.]+k \]$/)
     expect(frame[4]).toMatch(/^━*─+ {3}0%$/)
-    expect(frame[5]).toBe('✓ Plan  ▸ Code  · Verify  · Review  · Merge')
+    expect(stepsOf(frame[5])).toEqual([['Plan', '✓'], ['Code', '▸'], ['Verify', '·'], ['Review', '·'], ['Merge', '·']])
     expect(frame).toContain('Active')
     expect(frame).toContain('Waves')
-    expect(frame[frame.length - 2]).toBe('0/2 checks · 0/1 guards · 0/1 verified')
-    expect(frame[frame.length - 1]).toBe('[ Hide (Esc) ]  [ Abort ]')
-    expect(frame.join('\n')).not.toMatch(/W1\/\d|OC \d|INV \d|PR \d|review ✓|cyc\)/)
+    expect(tallyOf(frame[frame.length - 2])).toEqual({ checks: '0/2', guards: '0/1', verified: '0/1' })
+    expect(buttonsOf(frame[frame.length - 1])).toEqual(['Hide (Esc)', 'Abort'])
+    for (const legacy of [/W1\/\d/, /OC \d/, /INV \d/, /PR \d/, /review ✓/, /cyc\)/]) expect(frame.join('\n'), String(legacy)).not.toMatch(legacy)
     expect(widthOk(frame)).toBe(true)
   })
 
   it('Usage: one totals line, an aligned per-agent table, and a one-line model split (no stacked tier bars)', () => {
     const frame = paneAsciiFrame({ ...running(), activeTab: 'TOKENS' })
     expect(frame[3]).toMatch(/^\[ Progress \] {2}\[ ▸ Usage · [\d.]+k \]$/)
-    expect(frame[4]).toMatch(/^[\d.]+k tokens · [\d.]+% warm cache · [\d.]+% net$/)
-    const head = frame.find(line => line.startsWith('Agent')) ?? ''
-    expect(head).toMatch(/^Agent +Model +Turns +Peak \/ cap +Tokens +Warm$/)
+    expect(usageTotalsOf(frame[4])).not.toBeNull()
+    expect(columnsOf(frame.find(line => line.startsWith('Agent')))).toEqual(['Agent', 'Model', 'Turns', 'Peak / cap', 'Tokens', 'Warm'])
     expect(frame.some(line => /^Opus \d+% · Sonnet \d+% · Haiku \d+%$/.test(line))).toBe(true)
     expect(frame.join('\n')).not.toMatch(/░|Tiers|Per agent/)
     expect(widthOk(frame)).toBe(true)
