@@ -1,5 +1,5 @@
 // v0.2 E1.2 (#5) · typed error classes (design §3.3). The code inventory is read from
-// supervisor/*.ts, so a newly emitted code that the table does not class fails here.
+// supervisor/**/*.ts and shared/**/*.ts (subdirectories such as supervisor/runtime included), so a newly emitted code that the table does not class fails here.
 // Pure, offline: no git, no model, no network.
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -19,7 +19,8 @@ const CODE = '([A-Z][A-Z0-9_]+)'
 function codeSources(): Map<string, string> {
   const out = new Map<string, string>()
   for (const dir of SOURCE_DIRS) {
-    for (const name of readdirSync(join(ROOT, dir)).filter(n => n.endsWith('.ts')).sort()) {
+    // Recursive (#17): supervisor/runtime/, and later kernel/ and the rest, emit codes too.
+    for (const name of readdirSync(join(ROOT, dir), { recursive: true, encoding: 'utf8' }).filter(n => n.endsWith('.ts')).map(n => n.split('\\').join('/')).sort()) {
       if (dir === 'shared' && name === 'errors.ts') continue
       const text = readFileSync(join(ROOT, dir, name), 'utf8')
       out.set(`${dir}/${name}`, text.split('\n').filter(line => !/^\s*(\/\/|\*|\/\*)/.test(line)).join('\n'))
@@ -97,6 +98,12 @@ describe('every supervisor code maps to exactly one class', () => {
       'PREFLIGHT_UNRESOLVED_REQUIREMENTS', 'PREFLIGHT_HEDGED_PLAN', 'PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX',
       'GH_WRITE_VERB', 'GH_GRAPHQL_MUTATION', 'MODEL_FAILED', 'TOOL_ERROR', 'BROKEN', 'STALE', 'FAIL',
     ]))
+  })
+
+  it('the scan reaches supervisor subdirectories (supervisor/runtime/activity.ts, #17)', () => {
+    const runtime = codeSources().get('supervisor/runtime/activity.ts')
+    expect(runtime).toBeDefined()
+    expect(emitted).toEqual(expect.arrayContaining(['ACTIVITY_IDLE', 'ACTIVITY_TIMEOUT']))
   })
 
   it('reviewed classes: a stale approval and preflight refusals are PREREQUISITE, a broken ledger row is a task fault', () => {

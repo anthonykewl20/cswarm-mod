@@ -47,6 +47,9 @@ export const DEFAULT_ERROR_CLASS: ErrorClass = ErrorClass.TASK_FAULT
 export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> = {
   TRANSIENT: [
     'ABORTED',
+    // A runtime activity attempt aborted past its wall-clock deadline or its heartbeat idle window (§3.3).
+    'ACTIVITY_IDLE',
+    'ACTIVITY_TIMEOUT',
     'ALREADY_RUNNING',
     'BOARD_LOCK_TIMEOUT',
     'EXACT_COUNT_FAILED',
