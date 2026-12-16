@@ -45,6 +45,7 @@ import type {
   BoardStatus,
   BoardWave,
   BudgetMeasurement,
+  MeasurementMode,
   LedgerRole,
   MatrixEntry,
   RestatedRepairRow,
@@ -106,7 +107,7 @@ import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchai
 import { writeRunReport } from './html-report'
 import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, repoLessonsBlock, specReviewLesson, standardsReviewLesson, workerBlockerLesson } from './lessons-store'
 import type { LessonInput } from './lessons-store'
-import { dynamicReserveOf, measureTask } from './measure-task'
+import { dynamicReserveOf, measureTask, pinMeasurementMode } from './measure-task'
 import type { FetchLike } from './measure-task'
 import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
@@ -322,7 +323,8 @@ export function abortSignalPath(repoRoot: string): string {
   return join(repoRoot, '.swarm', ABORT_SIGNAL_FILE)
 }
 
-export type MeasureSettings = { offlineFallback?: boolean; apiKey?: string; fetchImpl?: FetchLike }
+/** `measurementMode`: the mode pinned for the run (#36); absent, it is pinned once from the other settings when the engine starts. */
+export type MeasureSettings = { offlineFallback?: boolean; apiKey?: string; fetchImpl?: FetchLike; measurementMode?: MeasurementMode }
 
 export type SwarmEngineOptions = {
   repoRoot: string
@@ -637,7 +639,9 @@ export class SwarmEngine {
     this.transport = options.transport
     this.warmupTimeoutMs = Math.max(0, options.cacheWarmupTimeoutMs ?? options.cacheStaggerMs ?? DEFAULT_CACHE_WARMUP_TIMEOUT_MS)
     this.onEvent = options.onEvent
-    this.measureSettings = options.measure ?? {}
+    // #36: the measurement mode is pinned once, at the start, so exact and fallback never mix in a run.
+    const measure = options.measure ?? {}
+    this.measureSettings = { ...measure, measurementMode: measure.measurementMode ?? pinMeasurementMode(measure) }
     this.policyPath = options.policyPath
     this.handleSignals = options.handleSignals === true
     this.now = options.now ?? (() => new Date())
@@ -1512,6 +1516,7 @@ export class SwarmEngine {
       ...(this.measureSettings.offlineFallback === undefined ? {} : { offlineFallback: this.measureSettings.offlineFallback }),
       ...(this.measureSettings.apiKey === undefined ? {} : { apiKey: this.measureSettings.apiKey }),
       ...(this.measureSettings.fetchImpl === undefined ? {} : { fetchImpl: this.measureSettings.fetchImpl }),
+      ...(this.measureSettings.measurementMode === undefined ? {} : { measurementMode: this.measureSettings.measurementMode }),
       ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
       verificationOn: !this.verificationDisabled(),
     })

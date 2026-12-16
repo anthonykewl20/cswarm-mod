@@ -59,6 +59,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'SUPERVISOR_FINISHING',
     'SWARM_ALREADY_RUNNING',
     'TELEMETRY_LOCK_TIMEOUT',
+    // measure-task in exact mode: count_tokens still failed after its retries; measure again (#36).
+    'UNKNOWN_RETRY',
     'VERIFY_LOCKED',
   ],
   USAGE_WINDOW: [

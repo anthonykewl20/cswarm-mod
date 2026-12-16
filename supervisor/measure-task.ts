@@ -1,6 +1,9 @@
 // Deterministic task budgeter: measures a worker's exact turn-1 context (T_initial) for a candidate
 // manifest and admits it with an HMAC-signed receipt, or says MUST_SPLIT with a largest-first
 // breakdown. Never guesses: exact counts from count_tokens, or a pessimistic bytes/2 bound.
+// v0.2 E11.3 (#36): the mode is pinned per milestone and never mixed. count_tokens is retried on
+// the TRANSIENT policy (runtime activity); a count still failing in exact mode answers UNKNOWN_RETRY,
+// never a bytes/2 fallback that could flip the verdict to MUST_SPLIT.
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -54,6 +57,8 @@ import {
 import { GITHUB_DEVOPS_SPEC, devopsBlockForTask } from './devops-skill'
 import { VERIFY_MODELS_SPEC, verifyModelBlockForTask } from './verify-model-skill'
 import { renderSpecCardBlock } from './spec-card'
+import { DEFAULT_NON_RETRYABLE, runActivity } from './runtime/activity'
+import type { ActivityClock, RetryPolicy } from './runtime/activity'
 import { DOWNGRADED_ONE_WAY_DOOR_RULE, SLICE_WINDOW_FILE_MIN_TOKENS, SLICE_WINDOW_TOO_WIDE, SLICE_WINDOW_TOO_WIDE_RULE, WORKLOAD_RULES, evaluateRule, isBlocking, sliceWindowTooWideMessage } from './gates/rules'
 import type { PlanCheckTask, RuleFinding, SliceWindowFact, WorkloadFacts } from './gates/rules'
 import { repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
@@ -64,6 +69,8 @@ import type { FileMode } from './tier-prompts'
 export const COUNT_TOKENS_URL = 'https://api.anthropic.com/v1/messages/count_tokens'
 export const ANTHROPIC_VERSION = '2023-06-01'
 export const COUNT_TOKENS_TIMEOUT_MS = 5_000
+/** count_tokens retry (#36): TRANSIENT failures only (429/5xx, network, timeout), with backoff and full jitter. */
+export const COUNT_TOKENS_RETRY: RetryPolicy = { initialMs: 500, factor: 2, maxMs: 4_000, maxAttempts: 3, nonRetryable: DEFAULT_NON_RETRYABLE }
 
 
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{
@@ -99,6 +106,22 @@ export type MeasureOptions = {
   policyPath?: string
   /** v0.1.16: false when the mission's verification_mode is disabled (no verify-models block is sent). Default true. */
   verificationOn?: boolean
+  /**
+   * v0.2 #36: the measurement mode the milestone pinned at its start (`pinMeasurementMode`). Absent:
+   * pinned from this call's own settings. Exact never degrades to fallback; fallback never calls count_tokens.
+   */
+  measurementMode?: MeasurementMode
+  /** Injected time and jitter for the count_tokens retries (tests); default the system clock. */
+  clock?: ActivityClock
+  random?: () => number
+}
+
+/**
+ * v0.2 #36: the measurement mode a milestone pins at its start, from configuration only (never from a
+ * count_tokens outcome): exact with an API key, the bytes/2 fallback offline or without a key.
+ */
+export function pinMeasurementMode(settings: { offlineFallback?: boolean; apiKey?: string }): MeasurementMode {
+  return settings.offlineFallback === true || settings.apiKey === undefined || settings.apiKey === '' ? 'pessimistic_fallback' : 'exact_count_tokens'
 }
 
 export type MeasureResult = BudgetMeasurement | BudgetReceipt
@@ -244,44 +267,51 @@ function saveCache(cache: TokenCache): void {
 // ---------------------------------------------------------------------------------------------
 // count_tokens
 
-class CountError extends Error {}
+class CountError extends Error {
+  /** The HTTP status of a non-200 answer: `classify` reads it (429/5xx are TRANSIENT, other statuses are not retried). */
+  readonly status: number | undefined
+  constructor(message: string, status?: number) {
+    super(message)
+    this.status = status
+  }
+}
 
+async function countOnce(fetchImpl: FetchLike, apiKey: string, body: Record<string, unknown>, signal: AbortSignal): Promise<number> {
+  let response: Awaited<ReturnType<FetchLike>>
+  let json: { input_tokens?: unknown }
+  try {
+    response = await fetchImpl(COUNT_TOKENS_URL, {
+      method: 'POST',
+      headers: { 'x-api-key': apiKey, 'anthropic-version': ANTHROPIC_VERSION, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })
+    if (response.status !== 200) throw new CountError(`count_tokens answered HTTP ${response.status}`, response.status)
+    json = (await response.json()) as { input_tokens?: unknown }
+  } catch (error) {
+    if (error instanceof CountError) throw error
+    throw new CountError(`count_tokens network error: ${messageOf(error)}`)
+  }
+  if (typeof json.input_tokens !== 'number' || !Number.isSafeInteger(json.input_tokens) || json.input_tokens < 0) {
+    throw new CountError('count_tokens answered without a valid input_tokens')
+  }
+  return json.input_tokens
+}
+
+/** One count, retried on the TRANSIENT policy; each attempt has its own `timeoutMs` deadline. */
 async function countTokens(
   fetchImpl: FetchLike,
   apiKey: string,
   body: Record<string, unknown>,
   timeoutMs: number,
+  run: { clock?: ActivityClock; random?: () => number },
 ): Promise<number> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const controller = new AbortController()
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller.abort()
-      reject(new CountError(`count_tokens timed out after ${timeoutMs}ms`))
-    }, timeoutMs)
-  })
-  try {
-    const response = await Promise.race([
-      fetchImpl(COUNT_TOKENS_URL, {
-        method: 'POST',
-        headers: { 'x-api-key': apiKey, 'anthropic-version': ANTHROPIC_VERSION, 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      }),
-      timeout,
-    ])
-    if (response.status !== 200) throw new CountError(`count_tokens answered HTTP ${response.status}`)
-    const json = (await Promise.race([response.json(), timeout])) as { input_tokens?: unknown }
-    if (typeof json.input_tokens !== 'number' || !Number.isSafeInteger(json.input_tokens) || json.input_tokens < 0) {
-      throw new CountError('count_tokens answered without a valid input_tokens')
-    }
-    return json.input_tokens
-  } catch (error) {
-    if (error instanceof CountError) throw error
-    throw new CountError(`count_tokens network error: ${messageOf(error)}`)
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
+  const result = await runActivity(
+    { key: 'count_tokens', timeoutMs, retry: COUNT_TOKENS_RETRY, run: ctx => countOnce(fetchImpl, apiKey, body, ctx.signal) },
+    { ...(run.clock === undefined ? {} : { clock: run.clock }), ...(run.random === undefined ? {} : { random: run.random }) },
+  )
+  if (result.ok) return result.value
+  throw new CountError(result.attempts > 1 ? `${result.message} (after ${result.attempts} attempts)` : result.message)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -541,12 +571,17 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   let fallbackReason: string | undefined
   let basePromptTokens = tierPolicy.basePromptFallbackTokens
   const apiKey = options.apiKey !== undefined && options.apiKey !== '' ? options.apiKey : undefined
+  const pinned = options.measurementMode ?? pinMeasurementMode(options)
 
   if (options.offlineFallback === true) {
     fallbackReason = '--offline-fallback was passed'
   } else if (apiKey === undefined) {
     if (options.strictExact === true) throw new CswarmError('EXACT_COUNT_UNAVAILABLE', '--strict-exact needs ANTHROPIC_API_KEY for count_tokens')
+    if (pinned === 'exact_count_tokens') throw new CswarmError('EXACT_COUNT_UNAVAILABLE', 'the milestone pinned exact_count_tokens but ANTHROPIC_API_KEY is not set')
     fallbackReason = 'ANTHROPIC_API_KEY is not set'
+  } else if (pinned === 'pessimistic_fallback') {
+    if (options.strictExact === true) throw new CswarmError('USAGE', '--strict-exact contradicts the milestone\'s pinned pessimistic_fallback mode')
+    fallbackReason = 'the milestone pinned pessimistic_fallback'
   } else {
     const cache = loadCache(swarmDir)
     if (cache.reset) warnings.push('the token-count cache was unreadable and was reset')
@@ -556,7 +591,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     const counted = async (key: string, body: Record<string, unknown>): Promise<number> => {
       const hit = cache.entries[key]
       if (hit !== undefined) return hit
-      const count = await countTokens(fetchImpl, apiKey, { model, ...body }, timeoutMs)
+      const count = await countTokens(fetchImpl, apiKey, { model, ...body }, timeoutMs, { ...(options.clock === undefined ? {} : { clock: options.clock }), ...(options.random === undefined ? {} : { random: options.random }) })
       cache.entries[key] = count
       cache.dirty = true
       return count
@@ -589,11 +624,10 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
       mode = 'exact_count_tokens'
     } catch (error) {
       if (!(error instanceof CountError)) throw error
-      if (options.strictExact === true) {
-        saveCache(cache)
-        throw new CswarmError('EXACT_COUNT_FAILED', `${error.message} (--strict-exact)`)
-      }
-      fallbackReason = error.message
+      saveCache(cache)
+      if (options.strictExact === true) throw new CswarmError('EXACT_COUNT_FAILED', `${error.message} (--strict-exact)`)
+      // #36: exact mode never degrades to bytes/2 (a ~2x overstatement that flips verdicts to MUST_SPLIT).
+      throw new CswarmError('UNKNOWN_RETRY', `${error.message}: the exact count is unknown, retry the measurement`)
     }
     saveCache(cache)
   }
@@ -776,10 +810,12 @@ export async function measureBatch(options: Omit<MeasureOptions, 'manifestPath' 
   if (options.manifests.length === 0) throw new CswarmError('USAGE', '--batch needs a non-empty JSON array of manifests')
   if (options.manifests.length > MEASURE_BATCH_MAX) throw new CswarmError('USAGE', `--batch takes at most ${MEASURE_BATCH_MAX} manifests, got ${options.manifests.length}`)
   const out: BatchItem[] = []
+  // #36: one mode for every item of the batch, pinned before the first is measured.
+  const measurementMode = options.measurementMode ?? pinMeasurementMode(options)
   for (const manifest of options.manifests) {
     const { manifests: _all, ...rest } = options
     try {
-      out.push({ ok: true, result: await measureTask({ ...rest, manifest }) })
+      out.push({ ok: true, result: await measureTask({ ...rest, manifest, measurementMode }) })
     } catch (error) {
       out.push({ ok: false, error: { code: error instanceof CswarmError ? error.code : 'INTERNAL_ERROR', message: messageOf(error) } })
     }
