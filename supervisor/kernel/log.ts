@@ -14,16 +14,21 @@
 // completion and fsyncs it before returning. A segment past `rotateBytes` is sealed (renamed) and a
 // snapshot written before the next record goes to a fresh active segment.
 //
+// A failed write or fsync poisons the writer: it closes, releases the lock, and refuses every later
+// append (EVENT_LOG_CLOSED), so the next open runs recovery instead of appending past an unknown
+// state. A failed snapshot is not fatal: the snapshot is only a cache.
+//
 // Reader: `readEventLog(dir, { since })` streams every event with seq > since, in order, across
 // sealed segments and the active one. It needs no lock: a torn last line (a write in progress or a
 // crash) is skipped, an unreadable line is skipped and counted, and sealed segments wholly at or
 // before `since` are never opened.
 
-import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 import { parseEventLine, serializeEvent, stampEvent } from '../../shared/events'
 import type { CswarmEvent } from '../../shared/events'
+import { thrownText } from '../../shared/safe-json'
 import { CswarmError, errnoOf, messageOf, writeFileAtomic } from '../support'
 import { acquireWriterLock } from './lock'
 import type { WriterLock } from './lock'
@@ -40,15 +45,18 @@ const NEWLINE = 0x0a
 /** Consecutive zero-byte writes tolerated before the disk is judged stuck. */
 const MAX_ZERO_WRITES = 3
 
-/** The fs calls the writer makes per record; injectable so a spec can count them or force short writes. */
+/** The fs calls the writer makes for durability; injectable so a spec can count them or force failures. */
 export type LogIo = {
   writeSync: (fd: number, buffer: Uint8Array, offset: number, length: number) => number
   fsyncSync: (fd: number) => void
+  /** Makes a directory entry (a created or renamed file) durable. Best effort. */
+  fsyncDir: (dir: string) => void
 }
 
 const NODE_IO: LogIo = {
   writeSync: (fd, buffer, offset, length) => writeSync(fd, buffer, offset, length),
   fsyncSync: fd => fsyncSync(fd),
+  fsyncDir: dir => fsyncDir(dir),
 }
 
 export type EventLogOptions = {
@@ -61,6 +69,8 @@ export type EventLogOptions = {
   /** ISO time of each event; default the wall clock. */
   now?: () => Date
   io?: Partial<LogIo>
+  /** A non-fatal problem (a snapshot that could not be written). Default: one line on stderr. */
+  onWarning?: (warning: CswarmError) => void
 }
 
 /** What `append` takes: the writer stamps `seq`, `at` (unless given) and `v`. */
@@ -140,6 +150,12 @@ type Line = { text: string; end: number }
  * when the file does not exist.
  */
 function* fileLines(path: string, stats?: ReadStats): Generator<Line, number | undefined> {
+  const fd = openForRead(path, stats)
+  if (fd === undefined) return undefined
+  return yield* fdLines(fd, stats)
+}
+
+function openForRead(path: string, stats?: ReadStats): number | undefined {
   let fd: number
   try {
     fd = openSync(path, 'r')
@@ -148,6 +164,11 @@ function* fileLines(path: string, stats?: ReadStats): Generator<Line, number | u
     throw ioError('open', path, error)
   }
   if (stats) stats.filesOpened += 1
+  return fd
+}
+
+/** fileLines over an open fd, which it closes. */
+function* fdLines(fd: number, stats?: ReadStats): Generator<Line, number> {
   try {
     const chunk = Buffer.allocUnsafe(READ_CHUNK)
     let pending: Buffer = Buffer.alloc(0)
@@ -186,37 +207,61 @@ export type ReadOptions = {
   stats?: ReadStats
 }
 
+function inodeOf(path: string): number | undefined {
+  try {
+    return statSync(path).ino
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Every readable event with seq > `since`, in seq order. A sealed segment whose successor starts at
- * or before `since + 1` holds nothing newer and is skipped unopened. If the writer rotates while the
- * read is under way, the new segment list is read again and the read goes on past the last seq it
- * yielded, so no event is lost or repeated.
+ * or before `since + 1` holds nothing newer and is skipped unopened.
+ *
+ * Each pass opens the active segment first and lists the sealed segments after: whatever the writer
+ * seals in between is then in the listing, and the open fd still reads the file it opened even once
+ * that file is renamed, so no seq is skipped. A pass is repeated, from the last seq yielded, while
+ * the writer has rotated since it began (the listing or the active file changed).
  */
 export function* readEventLog(dir: string, options: ReadOptions = {}): Generator<CswarmEvent> {
   let cursor = options.since ?? 0
   const stats = options.stats
-  let listed: string | undefined
+  const activePath = join(dir, ACTIVE_SEGMENT)
   for (;;) {
+    const activeFd = openForRead(activePath, stats)
+    const activeIno = activeFd === undefined ? undefined : fstatSync(activeFd).ino
     const sealed = sealedSegments(dir)
     const listing = sealed.map(segment => segment.file).join(',')
-    if (listing === listed) return
-    listed = listing
     const files = sealed.filter((segment, i) => {
       const next = sealed[i + 1]
       return next === undefined || next.firstSeq > cursor + 1
     })
-    for (const path of [...files.map(segment => join(dir, segment.file)), join(dir, ACTIVE_SEGMENT)]) {
-      for (const line of fileLines(path, stats)) {
-        const read = parseEventLine(line.text)
-        if (!read.ok) {
-          if (stats) stats.skipped += 1
-          continue
+    const sources: (() => Generator<Line, unknown>)[] = [
+      ...files.map(segment => () => fileLines(join(dir, segment.file), stats)),
+      ...(activeFd === undefined ? [] : [() => fdLines(activeFd, stats)]),
+    ]
+    let activeRead = activeFd === undefined
+    try {
+      for (const [index, source] of sources.entries()) {
+        if (index === sources.length - 1 && activeFd !== undefined) activeRead = true
+        for (const line of source()) {
+          const read = parseEventLine(line.text)
+          if (!read.ok) {
+            if (stats) stats.skipped += 1
+            continue
+          }
+          if (read.event.seq <= cursor) continue
+          cursor = read.event.seq
+          yield read.event
         }
-        if (read.event.seq <= cursor) continue
-        cursor = read.event.seq
-        yield read.event
       }
+    } finally {
+      // An early return from the caller leaves the active fd unread: close it here.
+      if (!activeRead && activeFd !== undefined) closeSync(activeFd)
     }
+    const relisted = sealedSegments(dir).map(segment => segment.file).join(',')
+    if (relisted === listing && inodeOf(activePath) === activeIno) return
   }
 }
 
@@ -278,17 +323,21 @@ export function openEventLog(dir: string, options: EventLogOptions): EventLog {
   if (!(Number.isSafeInteger(rotateBytes) && rotateBytes > 0)) throw new CswarmError('INVALID_EVENT_LOG_OPTIONS', `rotateBytes must be a positive integer, got ${rotateBytes}`)
   const io: LogIo = { ...NODE_IO, ...options.io }
   const now = options.now ?? (() => new Date())
+  let created: string | undefined
   try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    created = mkdirSync(dir, { recursive: true, mode: 0o700 })
   } catch (error) {
     throw ioError('create', dir, error)
   }
+  if (created !== undefined) io.fsyncDir(dirname(created))
   const lock: WriterLock = acquireWriterLock(join(dir, WRITER_LOCK_FILE))
   const activePath = join(dir, ACTIVE_SEGMENT)
   let fd: number | undefined
   try {
     const tail = scanSegment(activePath)
+    const existed = existsSync(activePath)
     fd = openSync(activePath, 'a', 0o600)
+    if (!existed) io.fsyncDir(dir)
     if (tail.size > tail.validEnd) {
       ftruncateSync(fd, tail.validEnd)
       io.fsyncSync(fd)
@@ -306,10 +355,17 @@ export function openEventLog(dir: string, options: EventLogOptions): EventLog {
       truncated: tail.size - tail.validEnd,
     })
   } catch (error) {
-    if (fd !== undefined) closeSync(fd)
-    lock.release()
+    try {
+      if (fd !== undefined) closeSync(fd)
+    } finally {
+      lock.release()
+    }
     throw error instanceof CswarmError ? error : ioError('open', activePath, error)
   }
+}
+
+function asIoError(action: string, path: string, error: unknown): CswarmError {
+  return error instanceof CswarmError ? error : ioError(action, path, error)
 }
 
 class Writer implements EventLog {
@@ -352,18 +408,21 @@ class Writer implements EventLog {
     const serialized = serializeEvent(stamped.value)
     if (!serialized.ok) throw new CswarmError('INVALID_EVENT', `event ${input.kind} ${input.key} refused: ${serialized.errors.join('; ')}`, { errors: serialized.errors })
     const line = Buffer.from(`${serialized.line}\n`, 'utf8')
-    if (this.bytes > 0 && this.bytes + line.length > this.rotateBytes) this.rotate()
+    // A segment holding no readable record yet has no first seq to be named by: it grows until it does.
+    if (this.firstSeq !== undefined && this.bytes + line.length > this.rotateBytes) this.rotate(this.firstSeq)
     try {
       writeAll(this.io, this.fd, line, this.activePath)
       this.io.fsyncSync(this.fd)
     } catch (error) {
-      // Cut any part of the line that landed, so the next record never joins a torn one.
+      // Cut any part of the line that landed, then stop: after a failed write or fsync the file's
+      // state is unknown, so only the next open (its recovery) may append again.
       try {
         ftruncateSync(this.fd, this.bytes)
       } catch {
-        // The open-time recovery truncates it instead.
+        // The open-time recovery truncates a torn line instead.
       }
-      throw error instanceof CswarmError ? error : ioError('append to', this.activePath, error)
+      this.poison()
+      throw asIoError('append to', this.activePath, error)
     }
     this.bytes += line.length
     this.lastSeq = seq
@@ -371,31 +430,42 @@ class Writer implements EventLog {
     return stamped.value
   }
 
-  /** Seals the active segment under its first seq, writes snapshot.json, starts a fresh segment. */
-  private rotate(): void {
-    const firstSeq = this.firstSeq as number
+  /** Closes the fd (ignoring errors) and releases the lock: every later append is refused. */
+  private poison(): void {
+    this.open = false
+    try {
+      if (this.fd >= 0) closeSync(this.fd)
+    } catch {
+      // Already unusable.
+    } finally {
+      this.fd = -1
+      this.lock.release()
+    }
+  }
+
+  /** Seals the active segment under its first seq, starts a fresh segment, then writes snapshot.json. */
+  private rotate(firstSeq: number): void {
     const sealedPath = join(this.dir, segmentName(firstSeq))
     try {
+      if (existsSync(sealedPath)) throw new CswarmError('IO_ERROR', `cannot seal ${this.activePath}: ${sealedPath} already exists`)
       this.io.fsyncSync(this.fd)
       closeSync(this.fd)
+      this.fd = -1
       renameSync(this.activePath, sealedPath)
-      fsyncDir(this.dir)
-    } catch (error) {
-      this.open = false
-      this.lock.release()
-      throw ioError('seal', this.activePath, error)
-    }
-    this.writeSnapshot()
-    try {
       this.fd = openSync(this.activePath, 'a', 0o600)
+      this.io.fsyncDir(this.dir)
     } catch (error) {
-      this.open = false
-      this.lock.release()
-      throw ioError('open', this.activePath, error)
+      this.poison()
+      throw asIoError('seal', this.activePath, error)
     }
-    fsyncDir(this.dir)
     this.firstSeq = undefined
     this.bytes = 0
+    try {
+      this.writeSnapshot()
+    } catch (error) {
+      const warning = new CswarmError('IO_ERROR', `snapshot not written in ${this.dir} (a cache; the log is intact): ${thrownText(error)}`)
+      ;(this.options.onWarning ?? (w => process.stderr.write(`cswarm event log: ${w.message}\n`)))(warning)
+    }
   }
 
   private writeSnapshot(): void {
@@ -414,16 +484,24 @@ class Writer implements EventLog {
       ...(this.options.snapshot ? { state: this.options.snapshot() } : {}),
     }
     writeFileAtomic(join(this.dir, SNAPSHOT_FILE), `${JSON.stringify(snapshot)}\n`)
-    fsyncDir(this.dir)
+    this.io.fsyncDir(this.dir)
   }
 
   close(): void {
     if (!this.open) return
     this.open = false
+    const fd = this.fd
+    this.fd = -1
     try {
-      this.io.fsyncSync(this.fd)
+      try {
+        this.io.fsyncSync(fd)
+      } finally {
+        // Closed once whatever the fsync did: a second close could hit a reused fd number.
+        closeSync(fd)
+      }
+    } catch (error) {
+      throw asIoError('close', this.activePath, error)
     } finally {
-      closeSync(this.fd)
       this.lock.release()
     }
   }

@@ -20,7 +20,9 @@ export const CORRUPT_WRITER_LOCK_STALE_MS = 30_000
 /** A breaker's mutex older than this was left by a crashed breaker. */
 const BREAK_MUTEX_STALE_MS = 30_000
 /** Stale-lock breaks tried before the contender gives up (each one lost to another contender). */
-const MAX_BREAK_ROUNDS = 8
+export const MAX_BREAK_ROUNDS = 8
+/** The pause after a lost break round grows 2, 4, 8 ... ms up to this cap. */
+export const MAX_BREAK_PAUSE_MS = 50
 
 export type WriterLockRecord = {
   pid: number
@@ -40,6 +42,12 @@ export type WriterLock = {
 export type WriterLockOptions = {
   /** Epoch ms; default Date.now. */
   now?: () => number
+  /** Blocks for `ms` between break rounds; default a synchronous sleep. */
+  pause?: (ms: number) => void
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
 export function parseWriterLock(text: string): WriterLockRecord | undefined {
@@ -93,8 +101,11 @@ function judge(path: string, text: string, now: number): 'held' | 'stale' {
   return isProcessAlive(record.pid, record.start_ticks) ? 'held' : 'stale'
 }
 
-/** Deletes the lock only if it still holds `judged`, one breaker at a time. False: not broken now. */
-function breakStale(path: string, judged: string, now: number): boolean {
+/**
+ * Deletes the lock only if it still holds `judged` (the bytes judged stale), one breaker at a time.
+ * A lock another contender has meanwhile broken and re-taken is left alone. False: not broken now.
+ */
+export function breakStaleWriterLock(path: string, judged: string, now: number = Date.now()): boolean {
   const mutex = `${path}.break`
   try {
     writeFileSync(mutex, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
@@ -155,6 +166,7 @@ export function acquireWriterLock(path: string, options: WriterLockOptions = {})
     acquired_at: new Date(now()).toISOString(),
   }
   const text = `${JSON.stringify(record)}\n`
+  const pause = options.pause ?? sleepSync
   for (let round = 0; round < MAX_BREAK_ROUNDS; round++) {
     if (publish(path, text)) {
       return { path, record, release: () => releaseWriterLock(path, record.token) }
@@ -162,7 +174,7 @@ export function acquireWriterLock(path: string, options: WriterLockOptions = {})
     const existing = readText(path)
     if (existing === undefined) continue
     if (judge(path, existing, now()) === 'held') throw alreadyRunning(path, existing)
-    breakStale(path, existing, now())
+    if (!breakStaleWriterLock(path, existing, now())) pause(Math.min(2 ** (round + 1), MAX_BREAK_PAUSE_MS))
   }
   throw alreadyRunning(path, readText(path))
 }

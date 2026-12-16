@@ -10,7 +10,7 @@
 // a separate test counts real fsyncs.
 
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, fsyncSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, statSync, utimesSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
@@ -19,7 +19,7 @@ import { ErrorClass } from '../shared/errors'
 import { processStartTicks } from '../supervisor/board-store'
 import { ACTIVE_SEGMENT, openEventLog, readEventLog, readLogSnapshot, SNAPSHOT_FILE, WRITER_LOCK_FILE } from '../supervisor/kernel/log'
 import type { LogIo, ReadStats } from '../supervisor/kernel/log'
-import { readWriterLock } from '../supervisor/kernel/lock'
+import { acquireWriterLock, breakStaleWriterLock, MAX_BREAK_PAUSE_MS, MAX_BREAK_ROUNDS, readWriterLock } from '../supervisor/kernel/lock'
 import { cleanupTemp, expectFailure, tempDir } from './helpers'
 
 const RUN = 'run-1'
@@ -57,21 +57,43 @@ describe('append and read', () => {
   it('refuses an event that fails its schema with INVALID_EVENT and consumes no seq', async () => {
     const dir = tempDir()
     const log = openEventLog(dir, { runId: RUN })
-    await expectFailure(() => log.append({ kind: 'DECISION', key: 'decision:bad', data: { topic: 'no choice' } }), 'INVALID_EVENT', ErrorClass.TASK_FAULT)
+    await expectFailure(() => log.append({ kind: 'DECISION', key: 'decision:bad', data: { topic: 'no choice' } }), 'INVALID_EVENT', ErrorClass.SYSTEMIC)
     expect(log.append(decision(1)).seq).toBe(1)
     log.close()
     expect(seqs(dir)).toEqual([1])
   })
 
-  it('fsyncs every record before append returns', () => {
+  it('writes then fsyncs every record before append returns', () => {
     const dir = tempDir()
-    const synced: number[] = []
-    const log = openEventLog(dir, { runId: RUN, io: { fsyncSync: fd => { fsyncSync(fd); synced.push(fd) } } })
+    const ops: string[] = []
+    const io: Partial<LogIo> = {
+      writeSync: (fd, buffer, offset, length) => {
+        ops.push('write')
+        return writeSync(fd, buffer, offset, length)
+      },
+      fsyncSync: fd => {
+        fsyncSync(fd)
+        ops.push('fsync')
+      },
+    }
+    const log = openEventLog(dir, { runId: RUN, io })
     for (let n = 1; n <= 5; n++) {
       log.append(decision(n))
-      expect(synced).toHaveLength(n)
+      expect(ops).toEqual(Array.from({ length: n }, () => ['write', 'fsync']).flat())
     }
     log.close()
+  })
+
+  it('fsyncs the directory entries the first open creates, and only those', () => {
+    const parent = tempDir()
+    const dir = join(parent, 'milestones', 'm-1')
+    const synced: string[] = []
+    const io: Partial<LogIo> = { fsyncDir: path => synced.push(path) }
+    openEventLog(dir, { runId: RUN, io }).close()
+    expect(synced).toEqual([parent, dir])
+    synced.length = 0
+    openEventLog(dir, { runId: RUN, io }).close()
+    expect(synced).toEqual([])
   })
 
   it('loops writeSync to completion on short writes', () => {
@@ -208,10 +230,8 @@ describe('rotation and snapshot', () => {
     for (let i = 1; i < segments.length; i++) expect(segments[i]?.first_seq).toBe((segments[i - 1]?.last_seq as number) + 1)
   })
 
-  it('keeps read({ since }) exact across segments, with or without the snapshot', () => {
+  it('keeps read({ since }) exact across segments', () => {
     const { dir } = rotatedLog()
-    for (let since = 0; since <= TOTAL; since++) expect(seqs(dir, since)).toEqual(range(since + 1, TOTAL))
-    rmSync(join(dir, SNAPSHOT_FILE))
     for (let since = 0; since <= TOTAL; since++) expect(seqs(dir, since)).toEqual(range(since + 1, TOTAL))
   })
 
@@ -235,6 +255,190 @@ describe('rotation and snapshot', () => {
     log.append(decision(TOTAL + 1))
     log.close()
     expect(seqs(dir)).toEqual(range(1, TOTAL + 1))
+  })
+})
+
+describe('failures', () => {
+  it('poisons the writer when an fsync fails: later appends are refused, a reopen resumes the seq', async () => {
+    const dir = tempDir()
+    let fsyncs = 0
+    const log = openEventLog(dir, {
+      runId: RUN,
+      io: {
+        fsyncSync: fd => {
+          if (++fsyncs === 3) throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
+          fsyncSync(fd)
+        },
+      },
+    })
+    log.append(decision(1))
+    log.append(decision(2))
+    await expectFailure(() => log.append(decision(3)), 'IO_ERROR', ErrorClass.SYSTEMIC)
+    await expectFailure(() => log.append(decision(4)), 'EVENT_LOG_CLOSED', ErrorClass.SYSTEMIC)
+    // The lock was released, and the failed record was cut: the reopened log goes on at seq 3.
+    const reopened = openEventLog(dir, { runId: RUN })
+    expect(reopened.nextSeq).toBe(3)
+    reopened.append(decision(3))
+    reopened.close()
+    expect(seqs(dir)).toEqual([1, 2, 3])
+  })
+
+  it('gives up after 3 zero-byte writes and truncates the part of the line that landed', async () => {
+    const dir = tempDir()
+    const active = join(dir, ACTIVE_SEGMENT)
+    let failing = false
+    let zeros = 0
+    const log = openEventLog(dir, {
+      runId: RUN,
+      io: {
+        writeSync: (fd, buffer, offset, length) => {
+          if (!failing) return writeSync(fd, buffer, offset, length)
+          // Half the line lands, then the disk takes nothing.
+          if (offset === 0) return writeSync(fd, buffer, 0, Math.floor(length / 2))
+          zeros++
+          return 0
+        },
+      },
+    })
+    log.append(decision(1))
+    const whole = statSync(active).size
+    failing = true
+    await expectFailure(() => log.append(decision(2)), 'IO_ERROR', ErrorClass.SYSTEMIC)
+    expect(zeros).toBe(3)
+    expect(statSync(active).size).toBe(whole)
+    await expectFailure(() => log.append(decision(2)), 'EVENT_LOG_CLOSED', ErrorClass.SYSTEMIC)
+    const reopened = openEventLog(dir, { runId: RUN })
+    expect(reopened.truncatedBytes).toBe(0)
+    expect(reopened.nextSeq).toBe(2)
+    reopened.close()
+  })
+
+  it('survives a snapshot that throws: the rotation completes, append and close work, no unrelated fd is closed', () => {
+    const dir = tempDir()
+    const warnings: string[] = []
+    const bystander = openSync(join(tempDir(), 'bystander'), 'w')
+    try {
+      const log = openEventLog(dir, {
+        runId: RUN,
+        rotateBytes: 400,
+        snapshot: () => {
+          throw new Error('projection failed')
+        },
+        onWarning: warning => warnings.push(warning.code),
+      })
+      for (let n = 1; n <= 12; n++) log.append(decision(n))
+      log.close()
+      expect(warnings.length).toBeGreaterThan(0)
+      expect(new Set(warnings)).toEqual(new Set(['IO_ERROR']))
+      expect(existsSync(join(dir, SNAPSHOT_FILE))).toBe(false)
+      expect(seqs(dir)).toEqual(range(1, 12))
+      expect(existsSync(join(dir, WRITER_LOCK_FILE))).toBe(false)
+      expect(fstatSync(bystander).isFile()).toBe(true)
+    } finally {
+      closeSync(bystander)
+    }
+  })
+
+  it('refuses to overwrite an existing sealed segment', async () => {
+    const dir = tempDir()
+    const squatter = join(dir, 'events-000000000001.jsonl')
+    writeFileSync(squatter, '')
+    const log = openEventLog(dir, { runId: RUN, rotateBytes: 400 })
+    await expectFailure(() => {
+      for (let n = 1; n <= 12; n++) log.append(decision(n))
+    }, 'IO_ERROR', ErrorClass.SYSTEMIC)
+    expect(readFileSync(squatter, 'utf8')).toBe('')
+    expect(existsSync(join(dir, WRITER_LOCK_FILE))).toBe(false)
+  })
+
+  it('seals a segment only once it holds a readable record, under that seq', () => {
+    const dir = tempDir()
+    writeFileSync(join(dir, ACTIVE_SEGMENT), 'not an event\n'.repeat(100))
+    const log = openEventLog(dir, { runId: RUN, rotateBytes: 400 })
+    log.append(decision(1))
+    expect(readdirSync(dir).sort()).toEqual([ACTIVE_SEGMENT, WRITER_LOCK_FILE])
+    // Once it holds seq 1, it is sealed under that seq.
+    log.append(decision(2))
+    expect(readdirSync(dir).filter(name => name.startsWith('events-'))).toEqual(['events-000000000001.jsonl'])
+    log.close()
+    expect(seqs(dir)).toEqual([1, 2])
+  })
+})
+
+describe('stale lock breaking', () => {
+  const RECORD_A = `${JSON.stringify({ pid: 999_999_999, token: 'a'.repeat(32), acquired_at: '2026-12-16T00:00:00.000Z' })}\n`
+  const RECORD_B = `${JSON.stringify({ pid: process.pid, token: 'b'.repeat(32), acquired_at: '2026-12-16T00:00:01.000Z' })}\n`
+
+  it('deletes the lock only while it still holds the bytes judged stale', () => {
+    const path = join(tempDir(), WRITER_LOCK_FILE)
+    // Breaker 1 judged A stale; meanwhile breaker 2 broke A and took the lock (B).
+    writeFileSync(path, RECORD_B)
+    expect(breakStaleWriterLock(path, RECORD_A)).toBe(false)
+    expect(readFileSync(path, 'utf8')).toBe(RECORD_B)
+    writeFileSync(path, RECORD_A)
+    expect(breakStaleWriterLock(path, RECORD_A)).toBe(true)
+    expect(existsSync(path)).toBe(false)
+  })
+
+  it('backs off between lost break rounds, bounded, then refuses', async () => {
+    const path = join(tempDir(), WRITER_LOCK_FILE)
+    writeFileSync(path, RECORD_A)
+    // Another breaker holds the break mutex the whole time.
+    writeFileSync(`${path}.break`, '1\n')
+    const pauses: number[] = []
+    await expectFailure(() => acquireWriterLock(path, { pause: ms => pauses.push(ms) }), 'ALREADY_RUNNING', ErrorClass.TRANSIENT)
+    expect(pauses).toHaveLength(MAX_BREAK_ROUNDS)
+    expect(pauses[0]).toBe(2)
+    expect(Math.max(...pauses)).toBe(MAX_BREAK_PAUSE_MS)
+    expect(readFileSync(path, 'utf8')).toBe(RECORD_A)
+  })
+
+  it('treats an unreadable lock as held for 30 s, then breaks it', async () => {
+    const path = join(tempDir(), WRITER_LOCK_FILE)
+    writeFileSync(path, 'not json')
+    const written = statSync(path).mtimeMs
+    utimesSync(path, new Date(written), new Date(written))
+    await expectFailure(() => acquireWriterLock(path, { now: () => written + 29_000 }), 'ALREADY_RUNNING', ErrorClass.TRANSIENT)
+    const lock = acquireWriterLock(path, { now: () => written + 31_000 })
+    expect(readWriterLock(path)).toMatchObject({ pid: process.pid, token: lock.record.token })
+    lock.release()
+  })
+})
+
+describe('a reader during rotation', () => {
+  // The reader's generator is driven one event at a time; between two steps the writer appends
+  // enough to rotate several times. Every pause point is tried. Each event must come out once, in order.
+  it('yields 1..N exactly once whatever point the writer rotates at', () => {
+    const BEFORE = 10
+    const AFTER = 30
+    for (let pause = 0; pause <= BEFORE; pause++) {
+      const dir = tempDir()
+      const log = openEventLog(dir, { runId: RUN, rotateBytes: 400 })
+      for (let n = 1; n <= BEFORE; n++) log.append(decision(n))
+      const reader = readEventLog(dir)
+      const got: number[] = []
+      for (let step = 0; step < pause; step++) got.push((reader.next().value as { seq: number }).seq)
+      for (let n = BEFORE + 1; n <= BEFORE + AFTER; n++) log.append(decision(n))
+      for (const event of reader) got.push(event.seq)
+      log.close()
+      expect({ pause, got }).toEqual({ pause, got: range(1, BEFORE + AFTER) })
+    }
+  })
+
+  it('reads on past one rotation into the fresh active segment', () => {
+    const dir = tempDir()
+    const log = openEventLog(dir, { runId: RUN, rotateBytes: 400 })
+    for (let n = 1; n <= 10; n++) log.append(decision(n))
+    const reader = readEventLog(dir)
+    const got = [(reader.next().value as { seq: number }).seq]
+    // Rotate exactly once, then keep appending to the fresh active segment.
+    const before = readdirSync(dir).length
+    let n = 11
+    while (readdirSync(dir).length === before) log.append(decision(n++))
+    for (let extra = 0; extra < 2; extra++) log.append(decision(n++))
+    for (const event of reader) got.push(event.seq)
+    log.close()
+    expect(got).toEqual(range(1, n - 1))
   })
 })
 

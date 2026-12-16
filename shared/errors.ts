@@ -107,8 +107,6 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'FILE_NOT_FOUND',
     'GIT_SUBMODULE_UNSUPPORTED',
     'GIT_SYMLINK_UNSUPPORTED',
-    // The event log refused an event that fails its v2 schema or size cap (supervisor/kernel/log.ts).
-    'INVALID_EVENT',
     'INVALID_ACTION',
     'INVALID_EDIT',
     'INVALID_PATTERN',
@@ -332,8 +330,10 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
   ],
   SYSTEMIC: [
     'BUILD_MISSING',
-    // Event log misuse (supervisor/kernel/log.ts): an append after close, bad writer options.
+    // Event log (supervisor/kernel/log.ts): an append after close or a failed write, bad writer
+    // options, an event the supervisor built that fails its v2 schema or size cap (no task's fault).
     'EVENT_LOG_CLOSED',
+    'INVALID_EVENT',
     'INVALID_EVENT_LOG_OPTIONS',
     'SUPERVISOR_UNEXPECTED_EXIT',
     'E2E_MUST_SPLIT',
