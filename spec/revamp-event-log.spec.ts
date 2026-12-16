@@ -411,9 +411,12 @@ describe('a reader during rotation', () => {
   it('yields 1..N exactly once whatever point the writer rotates at', () => {
     const BEFORE = 10
     const AFTER = 30
+    // Durability is not under test here (the fsync tests above prove it): skipping the disk flush keeps
+    // the 11-pass sweep from timing out on a loaded machine. Write, rename and read are the real ones.
+    const io: Partial<LogIo> = { fsyncSync: () => undefined, fsyncDir: () => undefined }
     for (let pause = 0; pause <= BEFORE; pause++) {
       const dir = tempDir()
-      const log = openEventLog(dir, { runId: RUN, rotateBytes: 400 })
+      const log = openEventLog(dir, { runId: RUN, rotateBytes: 400, io })
       for (let n = 1; n <= BEFORE; n++) log.append(decision(n))
       const reader = readEventLog(dir)
       const got: number[] = []
