@@ -220,7 +220,7 @@ describe('a BLOCKED or NEEDS_USER board is no orphan and refuses abort', () => {
       const refused = await expectFailure(requestAbort(repo.root), 'ABORT_REFUSED', ErrorClass.PREREQUISITE)
       // The refusal is the hint /swarm-abort shows, and it names the command that archives the run.
       expect(refused).toMatchObject({ headline: heldAbortHint(status, before.mission.mission_id) })
-      expectNames(refused.message, '/swarm-reset', status)
+      expectNames(refused.message, before.mission.mission_id, status, '/swarm-reset')
       expect(readBoard(repo.root)).toEqual(before)
     })
   }

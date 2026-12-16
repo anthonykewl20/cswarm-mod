@@ -181,6 +181,10 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
 }
 
 const cliOf = (runs: string[][]) => runs.map(argv => argv[2])
+/** #97: a reply names each identifier (a mission id, status, command): behaviour, not a pinned sentence. */
+const expectNames = (text: string, ...names: string[]) => {
+  for (const name of names) expect(text).toContain(name)
+}
 const start = ($: Engine, isInteractive = true) => $.session.start({ cwd: CWD, surface: 'terminal', isInteractive })
 const proposeOk = { json: { ok: true, mission_id: MISSION_ID, mission_hash: MISSION_HASH, anchor_hash: ANCHOR_HASH, base_branch: 'main', base_commit: BASE_COMMIT, proposal_path: '.swarm/proposed-mission.json' } }
 const approvalOk = { json: { ok: true, mission_id: MISSION_ID, mission_hash: MISSION_HASH, base_commit: BASE_COMMIT, base_branch: 'main', proposal_path: '.swarm/proposed-mission.json' } }
@@ -657,7 +661,8 @@ describe('zero-token commands and pane controls', () => {
     expect(ledger).toContain('1 partial on abort')
   })
 
-  test('#4 (audit F17): /swarm-abort on a stopped BLOCKED run is refused with a hint and runs no abort', async ($, on) => {
+  // #4, audit F17.
+  test('/swarm-abort on a stopped BLOCKED run is refused with a hint and runs no abort', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: [] } } })
     await start($)
     await say($, 'add csv export')
@@ -666,13 +671,15 @@ describe('zero-token commands and pane controls', () => {
     await h.feed(planEvent, progressEvent)
     await h.feed({ ...blockedEvent, board_status: 'BLOCKED' }, { exit: { code: 1, signal: null } })
     const refused = (await slash($, 'swarm-abort')).text ?? ''
-    // #97: the refusal is the shared hint (it names /swarm-reset), not a pinned sentence.
+    // #97: the refusal is the shared hint, and names the mission, its status and the way out.
     expect(refused).toBe(heldAbortHint('BLOCKED', 'csv-export'))
+    expectNames(refused, 'csv-export', 'BLOCKED', '/swarm-reset')
     expect(cliOf(h.runs)).not.toContain('abort')
     expect(h.signals).toEqual([])
   })
 
-  test('#4: a BLOCKED event while its supervisor still finishes: /swarm-abort is refused, nothing is signalled', async ($, on) => {
+  // #4.
+  test('a BLOCKED event while its supervisor still finishes: /swarm-abort is refused, nothing is signalled', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: [] } } })
     await start($)
     await say($, 'add csv export')
@@ -681,13 +688,16 @@ describe('zero-token commands and pane controls', () => {
     await h.feed(planEvent, progressEvent)
     // The terminal event is out; the child has not exited yet (ledger, report, staging teardown).
     await h.feed({ ...blockedEvent, board_status: 'BLOCKED' })
-    expect((await slash($, 'swarm-abort')).text).toBe(heldAbortHint('BLOCKED', 'csv-export'))
+    const refused = (await slash($, 'swarm-abort')).text ?? ''
+    expect(refused).toBe(heldAbortHint('BLOCKED', 'csv-export'))
+    expectNames(refused, 'csv-export', 'BLOCKED', '/swarm-reset')
     expect(h.signals).toEqual([])
     expect(cliOf(h.runs)).not.toContain('abort')
     expect(h.statuses[h.statuses.length - 1]).not.toBe('Swarm · Aborting')
   })
 
-  test('#4: a BLOCKED event whose board FAILED keeps the old abort (it clears the screen)', async ($, on) => {
+  // #4.
+  test('a BLOCKED event whose board FAILED still aborts through the CLI (it clears the screen)', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'FAILED', partial_diffs: [] } } })
     await start($)
     await say($, 'add csv export')
@@ -695,7 +705,10 @@ describe('zero-token commands and pane controls', () => {
     await slash($, 'approve')
     await h.feed(planEvent, progressEvent)
     await h.feed(blockedEvent, { exit: { code: 1, signal: null } })
-    expect((await slash($, 'swarm-abort')).text).toMatch(/^Swarm aborted \(board failed\)/)
+    const reply = (await slash($, 'swarm-abort')).text ?? ''
+    // #97: the abort ran and reports the board's status; it is not the held-run refusal.
+    expect(reply).not.toBe(heldAbortHint('BLOCKED', 'csv-export'))
+    expectNames(reply, 'board', 'failed', '/swarm-tokens')
     expect(cliOf(h.runs)).toContain('abort')
   })
 
@@ -1974,7 +1987,8 @@ describe('v0.1.18 a session restarted under a live supervisor reattaches to its 
     expect(h.prompts).toHaveLength(1)
   })
 
-  test('#4: an attached supervisor finishing a BLOCKED board: the CLI refuses the abort and the run is not left ABORTING', async ($, on) => {
+  // #4.
+  test('an attached supervisor finishing a BLOCKED board: the CLI refuses the abort and the run is not left ABORTING', async ($, on) => {
     const refusal = heldAbortHint('BLOCKED', 'csv-export')
     const answers: Partial<Record<string, CliAnswer>> = { status: alive, abort: { exitCode: 1, json: { ok: false, error: { code: 'ABORT_REFUSED', message: refusal } } } }
     const h = harness(on, answers)

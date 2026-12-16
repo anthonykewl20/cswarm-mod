@@ -58,6 +58,6 @@
   "spec/supervisor-core.spec.ts": 11,
   "spec/swarm-engine.spec.ts": 18,
   "spec/telemetry-evals.spec.ts": 6,
-  "tests/mod-shell.test.ts": 133,
+  "tests/mod-shell.test.ts": 132,
   "tests/scaffold.test.ts": 3
 }

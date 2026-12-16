@@ -11,6 +11,7 @@ import { ErrorClass } from '../shared/errors'
 import {
   PROSE_PIN_BASELINE_FILE,
   PROSE_PIN_THRESHOLD,
+  PROSE_PIN_WAIVER,
   isProseLiteral,
   proseAssertionsOf,
   proseBaselineOf,
@@ -49,11 +50,16 @@ describe('a prose literal is three or more words; codes, paths and identifiers a
       `// ${call('toContain', "'a comment is not an assertion'")}`,
       call('toContain', 'hint'),
       call('toEqual', `expect.${'string'}Containing("answer its question")`),
+      `${call('toContain', "'the waived user-facing line'")} // ${PROSE_PIN_WAIVER} the exact wording is the contract`,
+      `// ${PROSE_PIN_WAIVER} the line below is waived too`,
+      call('toContain', "'the line after a waiver'"),
+      call('toContain', "'the line two below a waiver'"),
     ].join('\n')
     expect(proseAssertionsOf(text)).toEqual([
       { line: 1, literal: "'the run was refused'" },
       { line: 4, literal: '/never shown to anyone/' },
       { line: 7, literal: '"answer its question"' },
+      { line: 11, literal: "'the line two below a waiver'" },
     ])
   })
 })
@@ -61,18 +67,30 @@ describe('a prose literal is three or more words; codes, paths and identifiers a
 describe('review:check flags a test file whose prose pins grow past its baseline', () => {
   const pins = (count: number) => Array.from({ length: count }, (_, index) => call('toContain', `'pinned prose line ${index}'`)).join('\n')
 
-  it('a baselined file may keep its count but not grow; a new file may hold up to the threshold', () => {
+  it('a baselined file holds exactly its count; a new file may hold up to the threshold; a stale entry is flagged', () => {
     const files = new Map([
       ['spec/old.spec.ts', pins(5)],
       ['spec/grown.spec.ts', pins(6)],
+      ['spec/shrunk.spec.ts', pins(3)],
+      ['spec/cleared.spec.ts', pins(0)],
+      ['spec/small.spec.ts', pins(1)],
       ['spec/new.spec.ts', pins(PROSE_PIN_THRESHOLD)],
       ['spec/new-over.spec.ts', pins(PROSE_PIN_THRESHOLD + 1)],
     ])
-    const findings = scanProsePins(files, { 'spec/old.spec.ts': 5, 'spec/grown.spec.ts': 5 })
+    const baseline = { 'spec/old.spec.ts': 5, 'spec/grown.spec.ts': 5, 'spec/shrunk.spec.ts': 5, 'spec/cleared.spec.ts': 2, 'spec/small.spec.ts': 0, 'spec/gone.spec.ts': 4 }
+    const findings = scanProsePins(files, baseline)
     expect(findings.map(item => [item.check, item.file, item.line])).toEqual([
       ['prose-pins', 'spec/grown.spec.ts', 6],
+      ['prose-pins', 'spec/shrunk.spec.ts', 1],
+      ['prose-pins', 'spec/cleared.spec.ts', 1],
+      ['prose-pins', 'spec/small.spec.ts', 1],
       ['prose-pins', 'spec/new-over.spec.ts', PROSE_PIN_THRESHOLD + 1],
+      ['prose-pins', PROSE_PIN_BASELINE_FILE, 1],
     ])
+    // The fix each finding names: lower the entry, remove it, or drop the stale one.
+    expectNames(findings[1]?.message ?? '', PROSE_PIN_BASELINE_FILE, 'spec/shrunk.spec.ts', '3')
+    expectNames(findings[2]?.message ?? '', PROSE_PIN_BASELINE_FILE, 'spec/cleared.spec.ts')
+    expectNames(findings[5]?.message ?? '', 'spec/gone.spec.ts')
   })
 
   it('a malformed baseline is a finding, and a valid one is read as file -> count', () => {
@@ -87,11 +105,6 @@ describe('review:check flags a test file whose prose pins grow past its baseline
     for (const file of ['spec/status-table.spec.ts', 'spec/test-hygiene.spec.ts']) {
       expect(proseAssertionsOf(readFileSync(join(PLUGIN_ROOT, file), 'utf8')), file).toEqual([])
     }
-  })
-
-  it('the migrated Mod abort tests pin no refusal sentence', () => {
-    const shell = readFileSync(join(PLUGIN_ROOT, 'tests/mod-shell.test.ts'), 'utf8')
-    expect(proseAssertionsOf(shell).filter(pin => pin.literal.includes('Not aborted') || pin.literal.includes('archives it'))).toEqual([])
   })
 })
 

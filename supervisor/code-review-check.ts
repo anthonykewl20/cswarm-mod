@@ -12,8 +12,9 @@
 //      booster, no <thinking> tag and no anxious remaining-token countdown. (#4, v0.2) No module
 //      in hooks/, shared/ or supervisor/ but shared/status.ts declares a list of board statuses or
 //      UI phases: they import status.ts's predicates instead. (#97, v0.2) No file under spec/ or
-//      tests/ holds more prose-pinning assertions (a matcher against a 3+ word literal) than its
-//      count in spec/prose-assertion-baseline.json, or than PROSE_PIN_THRESHOLD for a new file.
+//      tests/ holds a prose-pinning assertion count (a matcher against a 3+ word literal) other
+//      than its count in spec/prose-assertion-baseline.json (up to PROSE_PIN_THRESHOLD for a new
+//      file): a ratchet on a heuristic, escaped by a `prose-pin-ok:` waiver or a baseline edit.
 //   2. Build, validator and double-pass test gate: npm run build, both tsc --noEmit, claude plugin
 //      validate --strict (0 errors / 0 warnings / 0 advice) for the plugin and the standalone
 //      marketplace.json, the Vitest suite, claude plugin test, the E2E dry run twice with digest
@@ -300,10 +301,17 @@ export function scanStatusLists(file: string, text: string): Finding[] {
   return findings
 }
 
-/** #97 (design §3.13): the test dirs scanned, the per-file baseline, and how many a file may hold beyond none. */
+/**
+ * #97 (design §3.13): the test dirs scanned, the per-file baseline, how many a file with no baseline
+ * entry may hold, and the comment that waives one assertion. The row is a ratchet on a heuristic
+ * (design principle 7, ADR-0005: heuristics advise): "prose" is a word count, not a proof, so it has
+ * two visible escapes, a `prose-pin-ok: <why>` comment on the assertion's line (or the line above)
+ * and an edit to the baseline file that a reviewer sees in the diff.
+ */
 export const PROSE_PIN_DIRS = ['spec', 'tests'] as const
 export const PROSE_PIN_BASELINE_FILE = 'spec/prose-assertion-baseline.json'
 export const PROSE_PIN_THRESHOLD = 2
+export const PROSE_PIN_WAIVER = 'prose-pin-ok:'
 /** A matcher whose first argument, when it is a literal, pins the text it is compared with. */
 const PINNING_MATCHER = /\b(?:toContain|toMatch|toThrow|toThrowError|toBe|toEqual|toStrictEqual|stringContaining|stringMatching)\(\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`|\/(?:[^/\\\n]|\\.)+\/[a-z]*)/g
 
@@ -317,7 +325,7 @@ export function isProseLiteral(literal: string): boolean {
   return body.split(/\s+/).filter(token => /[A-Za-z]{2}/.test(token)).length >= 3
 }
 
-/** #97: the prose-pinning assertions of one test file (a matcher compared with a prose literal), comment lines skipped. */
+/** #97: the prose-pinning assertions of one test file (a matcher compared with a prose literal); comment lines and waived lines skipped. */
 export function proseAssertionsOf(text: string): { line: number; literal: string }[] {
   const lines = text.split('\n')
   const out: { line: number; literal: string }[] = []
@@ -325,24 +333,34 @@ export function proseAssertionsOf(text: string): { line: number; literal: string
     const literal = match[1] as string
     const line = lineOf(text, match.index ?? 0)
     if (/^\s*(?:\/\/|\*|\/\*)/.test(lines[line - 1] ?? '') || !isProseLiteral(literal)) continue
+    if ([lines[line - 1], lines[line - 2]].some(near => near?.includes(PROSE_PIN_WAIVER) === true)) continue
     out.push({ line, literal })
   }
   return out
 }
 
 /**
- * #97: a test file may hold no more prose-pinning assertions than its recorded baseline, or than
- * PROSE_PIN_THRESHOLD when that is higher (a file with no baseline entry, a new spec). New and
- * migrated tests assert a code, class or event instead (spec/helpers.ts).
+ * #97: the ratchet. A baselined test file holds exactly its baseline count: more is a new prose pin
+ * (assert a code, class or event instead, spec/helpers.ts), fewer means the baseline must come down
+ * so the gain is kept. A file with no entry may hold up to PROSE_PIN_THRESHOLD. An entry for a file
+ * that no longer exists is stale.
  */
 export function scanProsePins(files: ReadonlyMap<string, string>, baseline: Readonly<Record<string, number>>): Finding[] {
   const findings: Finding[] = []
   for (const [file, text] of files) {
     const pins = proseAssertionsOf(text)
-    const allowed = Math.max(baseline[file] ?? 0, PROSE_PIN_THRESHOLD)
-    if (pins.length <= allowed) continue
-    const first = pins[allowed] as { line: number; literal: string }
-    findings.push({ check: 'prose-pins', file, line: first.line, message: `${pins.length} prose-pinning assertions (allowed ${allowed}), e.g. ${first.literal.slice(0, 60)}: assert a code, class or event (spec/helpers.ts)` })
+    const recorded = baseline[file]
+    const allowed = recorded ?? PROSE_PIN_THRESHOLD
+    if (pins.length > allowed) {
+      const first = pins[allowed] as { line: number; literal: string }
+      findings.push({ check: 'prose-pins', file, line: first.line, message: `${pins.length} prose-pinning assertions (allowed ${allowed}), e.g. ${first.literal.slice(0, 60)}: assert a code, class or event (spec/helpers.ts)` })
+    } else if (recorded !== undefined && pins.length < recorded) {
+      const action = pins.length === 0 ? `remove ${file} from ${PROSE_PIN_BASELINE_FILE}` : `lower ${PROSE_PIN_BASELINE_FILE} for ${file} to ${pins.length}`
+      findings.push({ check: 'prose-pins', file, line: 1, message: `${pins.length} prose-pinning assertions, below the baseline ${recorded}: ${action}` })
+    }
+  }
+  for (const file of Object.keys(baseline)) {
+    if (!files.has(file)) findings.push({ check: 'prose-pins', file: PROSE_PIN_BASELINE_FILE, line: 1, message: `baseline entry for ${file}, which is not a test file: remove it` })
   }
   return findings
 }
