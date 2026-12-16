@@ -70,6 +70,45 @@ function errorsOf<T>(verdict: ValidationResult<T>): string[] {
   return verdict.ok ? [] : verdict.errors
 }
 
+// ---------------------------------------------------------------------------------------------
+// Readers (#126): a validator error is `<$.path>: <message>`. Each message form is read once here
+// into a kind and its values; null for any other shape. The tests assert path, kind and values.
+type Issue = Record<string, unknown>
+const ISSUE_FORMS: [RegExp, (m: RegExpExecArray) => Issue][] = [
+  [/^must not be empty$/, () => ({ kind: 'empty' })],
+  [/^"(.*)" is not a valid 64-char lowercase hex hash$/, m => ({ kind: 'bad-hash', value: m[1] })],
+  [/^generic placeholder "(.*)" is not allowed$/, m => ({ kind: 'placeholder', value: m[1] })],
+  [/^needs at least (\d+) non-whitespace characters$/, m => ({ kind: 'too-short', min: Number(m[1]) })],
+  [/^duplicate id "(.*)" \(also at (\S+)\)$/, m => ({ kind: 'duplicate-id', value: m[1], also: m[2] })],
+  [/^"(.*)" is not a valid ([A-Z]+)-\* id$/, m => ({ kind: 'bad-id', value: m[1], prefix: m[2] })],
+  [/^unknown field$/, () => ({ kind: 'unknown-field' })],
+  [/^expected one of (.+), got "(.*)"$/, m => ({ kind: 'enum', allowed: [...(m[1] as string).matchAll(/"([^"]*)"/g)].map(item => item[1]), got: m[2] })],
+  [/^expected (\w+), got (\w+)$/, m => ({ kind: 'type', expected: m[1], got: m[2] })],
+  [/^"(.*)" is not a valid mission slug \(lowercase letters, digits, single hyphens\)$/, m => ({ kind: 'bad-slug', value: m[1] })],
+  [/^line range is not allowed here$/, () => ({ kind: 'line-range' })],
+  [/^path contains a parent traversal \(\.\.\)$/, () => ({ kind: 'parent-traversal' })],
+  [/^path contains a glob character$/, () => ({ kind: 'glob' })],
+  [/^not canonical, expected "(.*)"$/, m => ({ kind: 'not-canonical', expected: m[1] })],
+  [/^path is absolute$/, () => ({ kind: 'absolute' })],
+  [/^duplicate "(.*)" \(also at (\S+)\)$/, m => ({ kind: 'duplicate', value: m[1], also: m[2] })],
+  [/^scout report is (\d+) chars \(~(\d+) tokens\), over the (\d+)-char \/ (\d+)-token budget$/, m => ({ kind: 'over-budget', chars: Number(m[1]), tokens: Number(m[2]), capChars: Number(m[3]), capTokens: Number(m[4]) })],
+  [/^must not contain the task's own id "(.*)"$/, m => ({ kind: 'self-dependency', value: m[1] })],
+  [/^verdict "(.*)" requires at least one fix$/, m => ({ kind: 'fix-required', verdict: m[1] })],
+  [/^must be >= (-?\d+), got (-?\d+)$/, m => ({ kind: 'min', min: Number(m[1]), got: Number(m[2]) })],
+  [/^"(.*)" is not a tier for role "(.*)"$/, m => ({ kind: 'tier-role', tier: m[1], role: m[2] })],
+]
+/** `$.a[0].b: <message>` as { path, kind, ...values }, or null. */
+function issueOf(error: string | undefined): Issue | null {
+  const head = /^(\$\S*): (.*)$/s.exec(error ?? '')
+  if (head === null) return null
+  for (const [form, read] of ISSUE_FORMS) {
+    const m = form.exec(head[2] as string)
+    if (m !== null) return { path: head[1], ...read(m) }
+  }
+  return null
+}
+const issuesOf = (errors: string[]): (Issue | null)[] => errors.map(issueOf)
+
 const anchor = {
   anchor_hash: HASH,
   final_outcome_summary: 'Users can export invoices as CSV from the billing page.',
@@ -265,6 +304,36 @@ const running = (): SwarmUiState =>
     approved(),
   )
 
+// Readers (#126) for the status line and the token ledger report: fields, or null on another shape.
+/** `Swarm · Wave 2/3 · Coding · 3/5 tasks · 314.2k tokens`, or the abort latch line. */
+function statusOf(line: string | undefined): Record<string, unknown> | null {
+  if (line === 'Swarm · press Abort again to stop') return { kind: 'abort-confirm' }
+  const m = /^Swarm · Wave (\d+)\/(\d+) · (\w+) · (\d+)\/(\d+) tasks · (\S+) tokens$/.exec(line ?? '')
+  return m === null ? null : { kind: 'run', wave: Number(m[1]), waves: Number(m[2]), step: m[3], done: Number(m[4]), total: Number(m[5]), tokens: m[6] }
+}
+const tierOf = (m: RegExpExecArray, at: number) => ({ tokens: m[at], share: m[at + 1], agents: Number(m[at + 2]) })
+const LEDGER_LINES: [string, RegExp, (m: RegExpExecArray) => unknown][] = [
+  ['head', /^Token usage · (\S+) · (\w+)$/, m => ({ mission: m[1], phase: m[2] })],
+  ['empty', /^No agent has run yet\.$/, () => true],
+  ['whole', /^Whole run: (\S+) tok · in (\S+) · hit (\S+) · wr (\S+) · out (\S+)$/, m => ({ total: m[1], in: m[2], hit: m[3], wr: m[4], out: m[5] })],
+  ['cache', /^Cache: warm (\S+)% · net (\S+)% · cap breaches (\d+) · zero-token steps (\d+)$/, m => ({ warm: m[1], net: m[2], capBreaches: Number(m[3]), zeroTokenSteps: Number(m[4]) })],
+  ['tiers', /^Tiers: Opus (\S+) \((\S+)%, (\d+)\) · Sonnet (\S+) \((\S+)%, (\d+)\) · Haiku (\S+) \((\S+)%, (\d+)\)$/, m => ({ opus: tierOf(m, 1), sonnet: tierOf(m, 4), haiku: tierOf(m, 7) })],
+  ['accounting', /^Accounting: (\d+) reconciled · (\d+) live estimate · (\d+) partial on abort$/, m => ({ reconciled: Number(m[1]), live: Number(m[2]), partial: Number(m[3]) })],
+]
+/** The ledger report's summary lines, by key (a key appears once its line is in the report). */
+function ledgerOf(report: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const line of report.split('\n')) {
+    for (const [key, form, read] of LEDGER_LINES) {
+      const m = form.exec(line)
+      if (m !== null) out[key] = read(m)
+    }
+  }
+  return out
+}
+/** A `| a | b |` table row's trimmed cells. */
+const cellsOf = (row: string | undefined): string[] => (row ?? '').split('|').slice(1, -1).map(cell => cell.trim())
+
 // ---------------------------------------------------------------------------------------------
 
 describe('canonicalJson', () => {
@@ -317,7 +386,15 @@ describe('canonicalJson', () => {
   it('rejects circular references', () => {
     const loop: Record<string, unknown> = { a: 1 }
     loop.self = loop
-    expect(() => canonicalJson(loop)).toThrow(/\$\.self: circular reference/)
+    let caught: unknown
+    try {
+      canonicalJson(loop)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(CanonicalJsonError)
+    expect((caught as CanonicalJsonError).path).toBe('$.self')
+    expect((caught as Error).message).toMatch(/circular reference/)
     const arr: unknown[] = []
     arr.push({ back: arr })
     expect(() => canonicalJson(arr)).toThrow(/circular reference/)
@@ -468,12 +545,12 @@ describe('OutcomeAnchor', () => {
   it('rejects a bad hash, a short or generic summary, and empty lists', () => {
     const bad = { ...clone(anchor), anchor_hash: 'ABC', final_outcome_summary: 'TODO', must_be_true: [], must_not_break: [], proof_contract: [] }
     const errors = errorsOf(validateOutcomeAnchor(bad))
-    expect(errors).toContain('$.anchor_hash: "ABC" is not a valid 64-char lowercase hex hash')
-    expect(errors).toContain('$.final_outcome_summary: generic placeholder "TODO" is not allowed')
-    expect(errors).toContain('$.final_outcome_summary: needs at least 15 non-whitespace characters')
-    expect(errors).toContain('$.must_be_true: must not be empty')
-    expect(errors).toContain('$.must_not_break: must not be empty')
-    expect(errors).toContain('$.proof_contract: must not be empty')
+    expect(issuesOf(errors)).toContainEqual({ path: '$.anchor_hash', kind: 'bad-hash', value: 'ABC' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.final_outcome_summary', kind: 'placeholder', value: 'TODO' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.final_outcome_summary', kind: 'too-short', min: 15 })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.must_be_true', kind: 'empty' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.must_not_break', kind: 'empty' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.proof_contract', kind: 'empty' })
   })
 
   it('detects generic placeholders loosely', () => {
@@ -486,8 +563,8 @@ describe('OutcomeAnchor', () => {
     bad.must_be_true[1]!.id = 'OC-1'
     bad.must_not_break[0]!.id = 'OC-9'
     const errors = errorsOf(validateOutcomeAnchor(bad))
-    expect(errors).toContain('$.must_be_true[1].id: duplicate id "OC-1" (also at $.must_be_true[0].id)')
-    expect(errors).toContain('$.must_not_break[0].id: "OC-9" is not a valid INV-* id')
+    expect(issuesOf(errors)).toContainEqual({ path: '$.must_be_true[1].id', kind: 'duplicate-id', value: 'OC-1', also: '$.must_be_true[0].id' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.must_not_break[0].id', kind: 'bad-id', value: 'OC-9', prefix: 'INV' })
   })
 
   it('requires cmd for every proof type but manual_check', () => {
@@ -499,8 +576,8 @@ describe('OutcomeAnchor', () => {
 
   it('rejects unknown fields and wrong types', () => {
     const errors = errorsOf(validateOutcomeAnchor({ ...clone(anchor), extra: 1, must_be_true: 'x' }))
-    expect(errors).toContain('$.extra: unknown field')
-    expect(errors).toContain('$.must_be_true: expected array, got string')
+    expect(issuesOf(errors)).toContainEqual({ path: '$.extra', kind: 'unknown-field' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.must_be_true', kind: 'type', expected: 'array', got: 'string' })
     expect(errorsOf(validateOutcomeAnchor(null))).toEqual(['$: expected object, got null'])
   })
 })
@@ -525,29 +602,27 @@ describe('MissionPacket', () => {
       non_goals: [],
     }
     const errors = errorsOf(validateMissionForProposal(bad))
-    expect(errors).toContain('$.mission_id: "CSV Export" is not a valid mission slug (lowercase letters, digits, single hyphens)')
-    expect(errors).toContain('$.goal: generic placeholder "fix it" is not allowed')
-    expect(errors).toContain('$.scope[0]: line range is not allowed here')
-    expect(errors).toContain('$.scope[1]: path contains a parent traversal (..)')
-    expect(errors).toContain('$.scope[2]: path contains a glob character')
-    expect(errors).toContain('$.scope[3]: not canonical, expected "src/x.ts"')
-    expect(errors).toContain('$.non_goals: must not be empty')
+    expect(issuesOf(errors)).toContainEqual({ path: '$.mission_id', kind: 'bad-slug', value: 'CSV Export' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.goal', kind: 'placeholder', value: 'fix it' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.scope[0]', kind: 'line-range' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.scope[1]', kind: 'parent-traversal' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.scope[2]', kind: 'glob' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.scope[3]', kind: 'not-canonical', expected: 'src/x.ts' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.non_goals', kind: 'empty' })
   })
 
   it('rejects an empty goal and empty scope', () => {
     const errors = errorsOf(validateMissionForProposal({ ...clone(mission), goal: '', scope: [] }))
-    expect(errors).toContain('$.goal: must not be empty')
-    expect(errors).toContain('$.scope: must not be empty')
+    expect(issuesOf(errors)).toContainEqual({ path: '$.goal', kind: 'empty' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.scope', kind: 'empty' })
   })
 
   it('rejects duplicate ids across OC/INV/PR', () => {
     const bad = clone(mission)
     bad.outcome_anchor.proof_contract[1]!.id = 'pr-1'
-    expect(errorsOf(validateMissionForProposal(bad))).toContain('$.outcome_anchor.proof_contract[1].id: "pr-1" is not a valid PR-* id')
+    expect(issuesOf(errorsOf(validateMissionForProposal(bad)))).toContainEqual({ path: '$.outcome_anchor.proof_contract[1].id', kind: 'bad-id', value: 'pr-1', prefix: 'PR' })
     bad.outcome_anchor.proof_contract[1]!.id = 'PR-1'
-    expect(errorsOf(validateMissionForProposal(bad))).toContain(
-      '$.outcome_anchor.proof_contract[1].id: duplicate id "PR-1" (also at $.outcome_anchor.proof_contract[0].id)',
-    )
+    expect(issuesOf(errorsOf(validateMissionForProposal(bad)))).toContainEqual({ path: '$.outcome_anchor.proof_contract[1].id', kind: 'duplicate-id', value: 'PR-1', also: '$.outcome_anchor.proof_contract[0].id' })
   })
 })
 
@@ -565,14 +640,15 @@ describe('ScoutReport', () => {
 
   it('enforces normalized relevant_files', () => {
     const errors = errorsOf(validateScoutReport({ ...report, relevant_files: ['./src//a.ts', '/abs', 'src/a.ts', 'src/a.ts'] }))
-    expect(errors).toContain('$.relevant_files[0]: not canonical, expected "src/a.ts"')
-    expect(errors).toContain('$.relevant_files[1]: path is absolute')
-    expect(errors).toContain('$.relevant_files[3]: duplicate "src/a.ts" (also at $.relevant_files[2])')
+    expect(issuesOf(errors)).toContainEqual({ path: '$.relevant_files[0]', kind: 'not-canonical', expected: 'src/a.ts' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.relevant_files[1]', kind: 'absolute' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.relevant_files[3]', kind: 'duplicate', value: 'src/a.ts', also: '$.relevant_files[2]' })
   })
 
   it('enforces the 3,600-char / 900-token budget (v0.1.16)', () => {
     const errors = errorsOf(validateScoutReport({ ...report, answer: 'x'.repeat(3_600) }))
-    expect(errors[0]).toMatch(/^\$: scout report is \d+ chars \(~\d+ tokens\), over the 3600-char \/ 900-token budget$/)
+    expect(issueOf(errors[0])).toEqual({ path: '$', kind: 'over-budget', chars: expect.any(Number), tokens: expect.any(Number), capChars: 3600, capTokens: 900 })
+    expect(issueOf(errors[0])?.chars).toBeGreaterThan(3600)
   })
 })
 
@@ -621,10 +697,10 @@ describe('TaskPacket', () => {
     const errors = errorsOf(
       validateTaskPacket({ ...sonnetTask, depends_on: ['T1'], satisfies_outcomes: ['INV-1'], tier: 'opus', receipt_hash: 'x' }),
     )
-    expect(errors).toContain('$.depends_on: must not contain the task\'s own id "T1"')
-    expect(errors).toContain('$.satisfies_outcomes[0]: "INV-1" is not a valid OC-* id')
-    expect(errors).toContain('$.tier: expected one of "haiku" | "sonnet", got "opus"')
-    expect(errors).toContain('$.receipt_hash: "x" is not a valid 64-char lowercase hex hash')
+    expect(issuesOf(errors)).toContainEqual({ path: '$.depends_on', kind: 'self-dependency', value: 'T1' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.satisfies_outcomes[0]', kind: 'bad-id', value: 'INV-1', prefix: 'OC' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.tier', kind: 'enum', allowed: ['haiku', 'sonnet'], got: 'opus' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.receipt_hash', kind: 'bad-hash', value: 'x' })
   })
 })
 
@@ -700,10 +776,10 @@ describe('ReviewPacket and computeEffectiveReviewVerdict', () => {
     const errors = errorsOf(
       validateReviewPacket({ ...passingReview, verdict: 'FAIL', outcome_matrix: [{ id: 'INV-1', status: 'MAYBE', evidence: '' }], fixes: [] }),
     )
-    expect(errors).toContain('$.outcome_matrix[0].id: "INV-1" is not a valid OC-* id')
-    expect(errors).toContain('$.outcome_matrix[0].status: expected one of "PASS" | "FAIL" | "UNPROVEN", got "MAYBE"')
-    expect(errors).toContain('$.outcome_matrix[0].evidence: must not be empty')
-    expect(errors).toContain('$.fixes: verdict "FAIL" requires at least one fix')
+    expect(issuesOf(errors)).toContainEqual({ path: '$.outcome_matrix[0].id', kind: 'bad-id', value: 'INV-1', prefix: 'OC' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.outcome_matrix[0].status', kind: 'enum', allowed: ['PASS', 'FAIL', 'UNPROVEN'], got: 'MAYBE' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.outcome_matrix[0].evidence', kind: 'empty' })
+    expect(issuesOf(errors)).toContainEqual({ path: '$.fixes', kind: 'fix-required', verdict: 'FAIL' })
     expect(
       errorsOf(validateReviewPacket({ ...passingReview, fixes: [{ outcome_id: 'OC-1', file: '../x.ts', line: 0, issue: 'quoting', required_fix: 'todo' }] })),
     ).toEqual([
@@ -757,20 +833,16 @@ describe('AgentTokenLedgerEntry', () => {
   })
 
   it('rejects negative, fractional and unsafe token counts', () => {
-    expect(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), output_tokens: -1 }))).toContain('$.output_tokens: must be >= 0, got -1')
-    expect(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), output_tokens: 1.5 }))).toContain('$.output_tokens: expected integer, got number')
-    expect(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), total_tokens: Number.MAX_SAFE_INTEGER + 2 }))).toContain(
-      '$.total_tokens: expected integer, got number',
-    )
+    expect(issuesOf(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), output_tokens: -1 })))).toContainEqual({ path: '$.output_tokens', kind: 'min', min: 0, got: -1 })
+    expect(issuesOf(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), output_tokens: 1.5 })))).toContainEqual({ path: '$.output_tokens', kind: 'type', expected: 'integer', got: 'number' })
+    expect(issuesOf(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), total_tokens: Number.MAX_SAFE_INTEGER + 2 })))).toContainEqual({ path: '$.total_tokens', kind: 'type', expected: 'integer', got: 'number' })
   })
 
   it('rejects inconsistent cap status, role/tier, accounting and lifecycle', () => {
     expect(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), cap_status: 'OK' }))).toEqual([
       '$.cap_status: "OK" contradicts peak 66000 (expected "WARN")',
     ])
-    expect(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), tier: 'opus_reviewer' }))).toContain(
-      '$.tier: "opus_reviewer" is not a tier for role "worker"',
-    )
+    expect(issuesOf(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), tier: 'opus_reviewer' })))).toContainEqual({ path: '$.tier', kind: 'tier-role', tier: 'opus_reviewer', role: 'worker' })
     expect(errorsOf(validateAgentTokenLedgerEntry({ ...entry(), accounting_source: 'LIVE_STREAM_ESTIMATE' }))).toEqual([
       '$.accounting_source: "LIVE_STREAM_ESTIMATE" cannot carry lifecycle_status "DONE"',
     ])
@@ -1254,10 +1326,8 @@ describe('whole-run token ledger', () => {
     expect(zeroed.byTier.haiku.sharePercent).toBe(0)
 
     const report = formatTokenLedgerReport(initialUiState())
-    expect(report).toContain('No agent has run yet.')
-    expect(report).toContain('Whole run: 0 tok · in 0 · hit 0 · wr 0 · out 0')
-    expect(report).toContain('Cache: warm 0.0% · net 0.0% · cap breaches 0 · zero-token steps 0')
-    expect(report).toContain('Tiers: Opus 0 (0.0%, 0) · Sonnet 0 (0.0%, 0) · Haiku 0 (0.0%, 0)')
+    const none = { tokens: '0', share: '0.0', agents: 0 }
+    expect(ledgerOf(report)).toMatchObject({ empty: true, whole: { total: '0', in: '0', hit: '0', wr: '0', out: '0' }, cache: { warm: '0.0', net: '0.0', capBreaches: 0, zeroTokenSteps: 0 }, tiers: { opus: none, sonnet: none, haiku: none } })
     expect(report).not.toMatch(/NaN|Infinity/)
     expect(formatStatusLine(approved())).toBe('Swarm · Planning')
   })
@@ -1274,20 +1344,24 @@ describe('whole-run token ledger', () => {
     const report = formatTokenLedgerReport(state)
     expect(report).toBe(formatTokenLedgerReport(clone(state)))
     const lines = report.split('\n')
-    expect(lines[0]).toBe('Token usage · csv-export · RUNNING')
+    expect(ledgerOf(lines[0] as string)).toEqual({ head: { mission: 'csv-export', phase: 'RUNNING' } })
     const table = lines.filter(line => line.startsWith('|'))
     expect(table).toHaveLength(4)
     expect(new Set(table.map(line => line.length)).size).toBe(1)
-    expect(table[0]).toMatch(/^\| Agent +\| Tier +\| Trn \| +Peak\/Cap \| +In \| +Hit \| +Wr \| +Out \| +Total \|$/)
+    expect(table[0]).toMatch(/\|$/)
+    expect(cellsOf(table[0])).toEqual(['Agent', 'Tier', 'Trn', 'Peak/Cap', 'In', 'Hit', 'Wr', 'Out', 'Total'])
     expect(table[2]).toMatch(/^\| w1-T1 \| haiku \| 3\/4 \| 66\.0k\/80k! \|/)
     expect(table[2]).toMatch(/\| +81\.6k \|$/)
     // A peak at or past the soft cap is flagged.
     expect(table[3]).toContain('82.0k/80k!')
-    expect(report).toContain('Tiers: Opus 0 (0.0%, 0) · Sonnet 0 (0.0%, 0) · Haiku 163.7k (100.0%, 2)')
-    expect(report).toContain('Whole run: 163.7k tok · in 2.6k · hit 39.0k · wr 121.5k · out 0.6k')
-    expect(report).toContain('Cache: warm 93.8% · net 23.9% · cap breaches 1 · zero-token steps 7')
+    const none = { tokens: '0', share: '0.0', agents: 0 }
+    expect(ledgerOf(report)).toMatchObject({
+      tiers: { opus: none, sonnet: none, haiku: { tokens: '163.7k', share: '100.0', agents: 2 } },
+      whole: { total: '163.7k', in: '2.6k', hit: '39.0k', wr: '121.5k', out: '0.6k' },
+      cache: { warm: '93.8', net: '23.9', capBreaches: 1, zeroTokenSteps: 7 },
+      accounting: { reconciled: 1, live: 1, partial: 0 },
+    })
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(97)
-    expect(report).toContain('Accounting: 1 reconciled · 1 live estimate · 0 partial on abort')
   })
 })
 
@@ -1319,7 +1393,7 @@ describe('ui-state', () => {
       approved(),
     )
     expect(state.overallProgress).toEqual({ completedTasks: 3, totalTasks: 5, percent: 60 })
-    expect(formatStatusLine(state)).toBe('Swarm · Wave 2/3 · Coding · 3/5 tasks · 314.2k tokens')
+    expect(statusOf(formatStatusLine(state))).toEqual({ kind: 'run', wave: 2, waves: 3, step: 'Coding', done: 3, total: 5, tokens: '314.2k' })
     expect(formatTokens(314_200)).toBe('314.2k')
     expect(formatTokens(1_250_000)).toBe('1.25M')
     expect(formatTokens(Number.NaN)).toBe('?')
@@ -1328,7 +1402,7 @@ describe('ui-state', () => {
   it('falls back to UNPLACED_FALLBACK when the pane cannot be placed, and Esc keeps the run going', () => {
     const unplaced = run([{ type: 'PANE_OPEN_RESULT', isPlaced: false }], running())
     expect(unplaced.paneMode).toBe('UNPLACED_FALLBACK')
-    expect(formatStatusLine(unplaced)).toBe('Swarm · Wave 1/2 · Coding · 0/3 tasks · 0 tokens')
+    expect(statusOf(formatStatusLine(unplaced))).toEqual({ kind: 'run', wave: 1, waves: 2, step: 'Coding', done: 0, total: 3, tokens: '0' })
     const open = run([{ type: 'PANE_OPEN_RESULT', isPlaced: true }, { type: 'ABORT_PRESSED', atMs: 1_000 }], running())
     expect(open).toMatchObject({ paneMode: 'OPEN', confirmingAbort: true })
     const closed = reduceUiState(open, { type: 'PANE_CLOSED', origin: 'person' })
@@ -1392,13 +1466,13 @@ describe('ui-state', () => {
     expect(state.tasksByWave['1']?.[0]).toMatchObject({ status: 'VERIFYING', step_context_tokens: 0, peak_step_context_tokens: 40_000 })
     state = run([progress({ wave_number: 1, wave_phase: 'FIXING' }), progress({ wave_number: 1, wave_phase: 'MERGING' })], state)
     expect(state.phase).toBe('RUNNING')
-    expect(formatStatusLine(state)).toBe('Swarm · Wave 1/2 · Merging · 0/3 tasks · 40.2k tokens')
+    expect(statusOf(formatStatusLine(state))).toEqual({ kind: 'run', wave: 1, waves: 2, step: 'Merging', done: 0, total: 3, tokens: '40.2k' })
   })
 
   it('needs two presses of the UI Abort, but /swarm-abort aborts at once', () => {
     const once = reduceUiState(running(), { type: 'ABORT_PRESSED', atMs: 1_000 })
     expect(once).toMatchObject({ phase: 'RUNNING', confirmingAbort: true })
-    expect(formatStatusLine(once)).toBe('Swarm · press Abort again to stop')
+    expect(statusOf(formatStatusLine(once))).toEqual({ kind: 'abort-confirm' })
     expect(reduceUiState(once, { type: 'ABORT_CANCELLED' })).toMatchObject({ phase: 'RUNNING', confirmingAbort: false })
     expect(reduceUiState(once, { type: 'USER_MESSAGE', verdict: 'INVALIDATE_ON_EDIT', turn: 2 }).confirmingAbort).toBe(false)
     expect(reduceUiState(once, { type: 'ABORT_PRESSED', atMs: 1_000 })).toMatchObject({ phase: 'ABORTING', confirmingAbort: false })
