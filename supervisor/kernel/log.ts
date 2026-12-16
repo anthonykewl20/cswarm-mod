@@ -265,6 +265,49 @@ export function* readEventLog(dir: string, options: ReadOptions = {}): Generator
   }
 }
 
+/** The seq of the last readable complete line of a segment, read from its tail; undefined when it has none. */
+function tailSeq(path: string): number | undefined {
+  const fd = openForRead(path)
+  if (fd === undefined) return undefined
+  try {
+    const size = fstatSync(fd).size
+    for (let window = Math.min(size, READ_CHUNK); ; window = Math.min(size, window * 2)) {
+      const buffer = Buffer.allocUnsafe(window)
+      let got = 0
+      while (got < window) {
+        const read = readSync(fd, buffer, got, window - got, size - window + got)
+        if (read === 0) break
+        got += read
+      }
+      const data = buffer.subarray(0, got)
+      // Bytes after the last newline are a torn line; before the first one, a line cut by the window.
+      let end = data.lastIndexOf(NEWLINE)
+      while (end !== -1) {
+        const start = data.lastIndexOf(NEWLINE, end - 1)
+        if (start === -1 && window < size) break
+        const read = parseEventLine(data.toString('utf8', start + 1, end))
+        if (read.ok) return read.event.seq
+        end = start
+      }
+      if (window >= size) return undefined
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/**
+ * The seq of the newest readable event without reading the whole log: the active segment's tail,
+ * else the newest sealed segment's, else the snapshot's; 0 for an empty or missing log. Lock-free.
+ */
+export function lastEventSeq(dir: string): number {
+  const active = tailSeq(join(dir, ACTIVE_SEGMENT))
+  if (active !== undefined) return active
+  const last = sealedSegments(dir).at(-1)
+  const sealed = last === undefined ? undefined : tailSeq(join(dir, last.file))
+  return sealed ?? readLogSnapshot(dir)?.seq ?? 0
+}
+
 /** The snapshot written at the last rotation, or undefined when there is none or it is unreadable. */
 export function readLogSnapshot(dir: string): LogSnapshot | undefined {
   let value: unknown
