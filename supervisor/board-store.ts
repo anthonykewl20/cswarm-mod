@@ -42,6 +42,9 @@ import type {
 } from '../shared/schemas'
 import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listWorkerBranchIds, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
+import { lastEventSeq, openEventLog, readEventLog } from './kernel/log'
+import { applyOps, BOARD_WRITE_KIND, boardFileText, boardWriteParts, emptyProjection, PROJECTION_CACHE_SCHEMA, project, ProjectionError, projectionCacheText, viewsOfBoard } from './kernel/project'
+import type { JsonObject, ProjectionState } from './kernel/project'
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000
 /** A lockfile nobody can parse is broken only once it is this old (its writer may still be mid-write). */
@@ -249,6 +252,20 @@ function releaseBoardLock(path: string, token: string): boolean {
   return true
 }
 
+/** One try for the board lock, without waiting or breaking a stale lock: undefined when it is held. */
+function tryBoardLockSync(repoRoot: string): BoardLock | undefined {
+  const path = boardLockPath(repoRoot)
+  const token = randomBytes(16).toString('hex')
+  const ticks = ownProcessStartTicks()
+  const record: LockRecord = { pid: process.pid, token, acquired_at_ms: Date.now(), ...(ticks === undefined ? {} : { start_ticks: ticks }) }
+  try {
+    writeFileSync(path, `${JSON.stringify(record)}\n`, { flag: 'wx', mode: 0o600 })
+  } catch {
+    return undefined
+  }
+  return { token, path, release: () => releaseBoardLock(path, token) }
+}
+
 export async function withBoardLock<T>(repoRoot: string, fn: () => Promise<T> | T, options: LockOptions = {}): Promise<T> {
   ensureSwarmRoot(repoRoot)
   const lock = await acquireBoardLock(repoRoot, options)
@@ -289,11 +306,22 @@ export function assertBoardValid(board: BoardState): void {
   if (!verdict.ok) throw new CswarmError('INVALID_BOARD_STATE', 'refusing to write an invalid board', verdict.errors)
 }
 
+/**
+ * v0.2 #10: logs the write to the board's event log (fsynced) first, then writes board.json and the
+ * projection cache from the same bytes. The caller must hold the board lock (`withBoardLock`).
+ */
 export function writeBoardAtomic(repoRoot: string, board: BoardState): void {
   assertBoardValid(board)
+  const data = boardFileText(board as unknown as JsonObject)
+  const seq = logBoardWrite(repoRoot, board, data)
+  writeBoardFile(repoRoot, data)
+  writeProjectionCache(repoRoot, seq, data)
+}
+
+/** board.json (the legacy view's cache): temp file, fsync, rename. */
+function writeBoardFile(repoRoot: string, data: string): void {
   const target = boardPath(repoRoot)
   const temp = `${target}.tmp.${process.pid}.${++writeSeq}`
-  const data = `${JSON.stringify(board, null, 2)}\n`
   let fd: number | undefined
   try {
     fd = openSync(temp, 'wx', 0o600)
@@ -324,6 +352,177 @@ export function checkAnchorIntegrity(board: BoardState): void {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// v0.2 #10: the board's event log and its projection caches
+//
+// Every board write is a BOARD_WRITE group in `.swarm/milestones/_board/` (supervisor/kernel/log.ts).
+// board.json and milestone.json (the views and the seq they were built at) are caches: when
+// milestone.json names the log's last seq, board.json is read as it always was (a hand edit is
+// still judged by the same validation); otherwise the board is replayed from the log. With no log
+// (a board from before v0.2, or a fixture), board.json alone is the board.
+
+/** The log of the one live legacy board (a single-mission run is a one-batch milestone). */
+export const BOARD_LOG_NAME = '_board'
+export const PROJECTION_CACHE_FILE = 'milestone.json'
+const BOARD_LOG_ROTATE_BYTES = 1024 * 1024
+
+export function boardLogDir(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'milestones', BOARD_LOG_NAME)
+}
+
+export function projectionCachePath(repoRoot: string): string {
+  return join(boardLogDir(repoRoot), PROJECTION_CACHE_FILE)
+}
+
+type CacheRecord = { seq: number; board_sha256: string }
+
+function readCacheRecord(repoRoot: string): CacheRecord | undefined {
+  try {
+    const value = JSON.parse(readFileSync(projectionCachePath(repoRoot), 'utf8')) as Record<string, unknown>
+    if (value?.schema !== PROJECTION_CACHE_SCHEMA || !Number.isSafeInteger(value.seq) || typeof value.board_sha256 !== 'string') return undefined
+    return { seq: value.seq as number, board_sha256: value.board_sha256 }
+  } catch {
+    return undefined
+  }
+}
+
+/** Replays the whole board log. A malformed BOARD_WRITE fails closed as INVALID_BOARD. */
+export function projectBoardLog(repoRoot: string): ProjectionState {
+  const dir = boardLogDir(repoRoot)
+  if (!existsSync(dir)) return emptyProjection()
+  try {
+    return project(readEventLog(dir))
+  } catch (error) {
+    if (error instanceof ProjectionError) throw new CswarmError('INVALID_BOARD', `the board log ${dir} cannot be replayed: ${error.message}`)
+    throw error
+  }
+}
+
+/**
+ * The board's text: board.json while its cache is current (or there is no log), else the log's
+ * projection. With `heal`, a stale pair of cache files is rewritten from that projection when the
+ * board lock is free right now; otherwise the next locked write rewrites them.
+ */
+function currentBoardText(repoRoot: string, heal = false): string | undefined {
+  const fileText = readText(boardPath(repoRoot))
+  const dir = boardLogDir(repoRoot)
+  if (!existsSync(dir)) return fileText
+  if (fileText !== undefined && readCacheRecord(repoRoot)?.seq === lastEventSeq(dir)) return fileText
+  const state = projectBoardLog(repoRoot)
+  if (state.board === null) return fileText
+  const data = boardFileText(state.board)
+  if (heal) healCacheFromRead(repoRoot, state.seq, data)
+  return data
+}
+
+function healCacheFromRead(repoRoot: string, seq: number, data: string): void {
+  const lock = tryBoardLockSync(repoRoot)
+  if (lock === undefined) return
+  try {
+    // A write between the replay and the lock makes this replay stale: that write's files stand.
+    if (lastEventSeq(boardLogDir(repoRoot)) !== seq) return
+    writeBoardFile(repoRoot, data)
+    writeProjectionCache(repoRoot, seq, data)
+  } catch (error) {
+    warnBoardCache(boardPath(repoRoot), error)
+  } finally {
+    lock.release()
+  }
+}
+
+const warnedCachePaths = new Set<string>()
+
+/** A cache file that cannot be written is said once per path on stderr (stdout stays the command's). */
+function warnBoardCache(path: string, error: unknown): void {
+  if (warnedCachePaths.has(path)) return
+  warnedCachePaths.add(path)
+  process.stderr.write(`cswarm board: cannot write ${path} (a cache; the board log is intact, so reads replay it): ${messageOf(error)}\n`)
+}
+
+/**
+ * Makes board.json and milestone.json the log's current pair again (after a crash between a logged
+ * write and its files, or a deleted cache). A valid hand edit of board.json under a current cache
+ * is logged whole, so the log and board.json agree. The caller must hold the board lock.
+ */
+function syncBoardFiles(repoRoot: string): void {
+  const dir = boardLogDir(repoRoot)
+  if (!existsSync(dir)) return
+  const fileText = readText(boardPath(repoRoot))
+  const cache = readCacheRecord(repoRoot)
+  if (fileText !== undefined && cache?.seq === lastEventSeq(dir)) {
+    if (sha256Hex(fileText) !== cache.board_sha256) writeBoardAtomic(repoRoot, parseBoard(repoRoot, fileText))
+    return
+  }
+  const state = projectBoardLog(repoRoot)
+  if (state.board === null) return
+  const data = boardFileText(state.board)
+  writeBoardFile(repoRoot, data)
+  writeProjectionCache(repoRoot, state.seq, data)
+}
+
+/** The board the next write is diffed against: board.json when the cache says it is the log's board at `seq`. */
+function syncedBase(repoRoot: string, seq: number): JsonObject | null {
+  const cache = readCacheRecord(repoRoot)
+  if (cache?.seq !== seq) return null
+  const text = readText(boardPath(repoRoot))
+  if (text === undefined || sha256Hex(text) !== cache.board_sha256) return null
+  try {
+    const parsed = JSON.parse(text) as unknown
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as JsonObject) : null
+  } catch {
+    return null
+  }
+}
+
+/** Appends the write's BOARD_WRITE group; returns the log's last seq after it. */
+function logBoardWrite(repoRoot: string, board: BoardState, data: string): number {
+  const next = JSON.parse(data) as JsonObject
+  const log = openEventLog(boardLogDir(repoRoot), { runId: board.run_id ?? board.mission.mission_id, rotateBytes: BOARD_LOG_ROTATE_BYTES })
+  try {
+    const base = syncedBase(repoRoot, log.nextSeq - 1)
+    let parts = boardWriteParts(base, next)
+    // The ops must rebuild these very bytes; if they ever do not, the board is logged whole.
+    if (base !== null && parts.length > 0 && boardFileText(applyOps(base, parts.flat())) !== data) parts = boardWriteParts(null, next)
+    const write = log.nextSeq
+    parts.forEach((ops, part) => log.append({ kind: BOARD_WRITE_KIND, key: `board:${write}:${part}`, data: { write, part, parts: parts.length, ops } }))
+    return log.nextSeq - 1
+  } catch (error) {
+    if (error instanceof ProjectionError) throw new CswarmError('INVALID_EVENT', `the board write cannot be logged: ${error.message}`)
+    throw error
+  } finally {
+    log.close()
+  }
+}
+
+/** milestone.json: best effort, since a missing or stale cache only makes reads replay the log; a failure is warned. */
+function writeProjectionCache(repoRoot: string, seq: number, data: string): void {
+  const path = projectionCachePath(repoRoot)
+  try {
+    writeFileAtomic(path, projectionCacheText(seq, sha256Hex(data), viewsOfBoard(JSON.parse(data) as JsonObject)))
+  } catch (error) {
+    warnBoardCache(path, error)
+  }
+}
+
+/**
+ * Under the board lock, rewrites board.json and milestone.json from the log when they are not its
+ * current pair (after they were deleted, or after a crash between a logged write and its files).
+ * The supervisor calls it when it starts or resumes a run. Returns the board, or undefined when
+ * there is no board log or no board.
+ */
+export async function rebuildBoardCache(repoRoot: string, options: LockOptions = {}): Promise<BoardState | undefined> {
+  if (!existsSync(boardLogDir(repoRoot))) return undefined
+  return withBoardLock(
+    repoRoot,
+    () => {
+      syncBoardFiles(repoRoot)
+      const text = currentBoardText(repoRoot)
+      return text === undefined ? undefined : parseBoard(repoRoot, text)
+    },
+    options,
+  )
+}
+
 function parseBoard(repoRoot: string, text: string): BoardState {
   let parsed: unknown
   try {
@@ -338,12 +537,15 @@ function parseBoard(repoRoot: string, text: string): BoardState {
 }
 
 export function boardExists(repoRoot: string): boolean {
-  return readText(boardPath(repoRoot)) !== undefined
+  return currentBoardText(repoRoot) !== undefined
 }
 
-/** The validated board, its anchor hash recomputed. Fails closed (BOARD_MISSING / INVALID_BOARD / ANCHOR_HASH_TAMPERED). */
+/**
+ * The validated board, its anchor hash recomputed. Fails closed (BOARD_MISSING / INVALID_BOARD / ANCHOR_HASH_TAMPERED).
+ * v0.2 #10: served by the log's projection whenever board.json is not its current cache.
+ */
 export function readBoard(repoRoot: string): BoardState {
-  const text = readText(boardPath(repoRoot))
+  const text = currentBoardText(repoRoot, true)
   if (text === undefined) throw new CswarmError('BOARD_MISSING', `${boardPath(repoRoot)} does not exist`)
   return parseBoard(repoRoot, text)
 }
@@ -742,6 +944,8 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
       }
     }
 
+    // v0.2 #10: after a crash board.json may trail the log; the archived pair must agree.
+    syncBoardFiles(repoRoot)
     // v0.1.17 audit: the whole run (board, ledger, proof ledger, logs/, results/) moves together, never overwritten.
     const root = historyRoot(repoRoot)
     mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -753,6 +957,17 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     chmodSync(dir, 0o700)
     const swarm = join(repoRoot, '.swarm')
     const moved: string[] = []
+    // v0.2 #10: the board's log goes first: a board.json left behind is then read as a pre-log board, never re-projected.
+    const log = boardLogDir(repoRoot)
+    if (existsSync(log)) {
+      try {
+        mkdirSync(join(dir, 'milestones'), { mode: 0o700 })
+        renameSync(log, join(dir, 'milestones', BOARD_LOG_NAME))
+        moved.push(`milestones/${BOARD_LOG_NAME}/`)
+      } catch (error) {
+        throw new CswarmError('IO_ERROR', `cannot archive .swarm/milestones/${BOARD_LOG_NAME}/: ${messageOf(error)}`)
+      }
+    }
     for (const file of ARCHIVED_RUN_FILES) {
       const from = join(swarm, file)
       if (!existsSync(from)) continue
