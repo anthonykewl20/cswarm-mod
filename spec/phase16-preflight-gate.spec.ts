@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { flatMissionToPacket } from '../shared/flat-mission'
-import { ENV_VERIFIED_MAX, PREFLIGHT_MAX_FILES, UNTRACKED_ENV_NOTE, formatPreflightRefusal, preflightPlanOf, preflightText } from '../shared/preflight'
+import { ENV_VERIFIED_MAX, PREFLIGHT_MAX_FILES, UNTRACKED_ENV_NOTE, formatPreflightRefusal, preflightAdvisories, preflightPlanOf, preflightText } from '../shared/preflight'
 import { outOfSandbox } from '../shared/task-audit'
 import { PANE_TEXT_WIDTH, ROUTING_POLICY, formatProposalStaged, initialUiState, paneFrameLines, planPreviewOf, reduceUiState } from '../shared/ui-state'
 import type { SwarmUiState } from '../shared/ui-state'
@@ -65,7 +65,8 @@ const ready = (extra: Record<string, unknown> = {}) => ({
 // The four Milestone-26 failure modes
 
 describe('the four dry-run failure modes are refused before anything is staged', () => {
-  it('hedged: "starting point" scope guesses and an "if unavailable ... report as unvalidated" fallback', () => {
+  // v0.2 #30 (D4): hedging is a heuristic, so it is staged with advisory notes, not refused.
+  it('hedged: "starting point" scope guesses and an "if unavailable ... report as unvalidated" fallback are advisories', () => {
     const repo = appRepo()
     const result = preflightMission(
       repo.root,
@@ -74,9 +75,10 @@ describe('the four dry-run failure modes are refused before anything is staged',
         checks: ['Health checks pass on the local target; if unavailable, report the ticket as unvalidated'],
       }),
     )
-    expect(result.ok).toBe(false)
-    expect(codesOf(result)).toEqual(['PREFLIGHT_HEDGED_PLAN'])
-    const details = result.failures.map(failure => failure.detail).join('\n')
+    expect(result.ok).toBe(true)
+    expect(codesOf(result)).toEqual([])
+    expect(result.summary.notes.map(note => note.split(':')[0])).toEqual(['Advisory PREFLIGHT_HEDGED_PLAN', 'Advisory PREFLIGHT_HEDGED_PLAN'])
+    const details = result.summary.notes.join('\n')
     for (const label of ['starting point', 'if unavailable']) expect(details).toContain(label)
   })
 
@@ -160,14 +162,16 @@ describe('text rules: open questions and hedging', () => {
     ['checks', 'Mark as unvalidated when the stack is down'],
     ['guards', 'Skip verification if the stack is down'],
     ['checks', 'Live check passes; if either is unavailable, workers report it'],
-  ])('%s %j is hedged', (field, text) => {
-    const failures = preflightText({ ...plan, [field]: field === 'goal' ? text : [text] } as typeof plan)
-    expect(failures.map(failure => failure.code)).toContain('PREFLIGHT_HEDGED_PLAN')
+  ])('%s %j is hedged (an advisory since v0.2 #30, not a refusal)', (field, text) => {
+    const hedged = { ...plan, [field]: field === 'goal' ? text : [text] } as typeof plan
+    expect(preflightAdvisories(hedged).map(failure => failure.code)).toContain('PREFLIGHT_HEDGED_PLAN')
+    expect(preflightText(hedged).map(failure => failure.code)).not.toContain('PREFLIGHT_HEDGED_PLAN')
   })
 
   it('plain words that only look similar are not hedging', () => {
     for (const check of ['Remove the TODO comments in Registry.php', 'Health checks report unavailable services as down', 'GET /health is available without auth', 'Errors are logged as needed by ops']) {
       expect(preflightText({ ...plan, checks: [check] }), check).toEqual([])
+      expect(preflightAdvisories({ ...plan, checks: [check] }), check).toEqual([])
     }
   })
 
@@ -248,13 +252,13 @@ describe('disk rules', () => {
 // The CLI: the gate runs before .swarm/proposed-mission.json is written
 
 describe('supervisor-cli propose / validate-mission --stdin run the gate first', () => {
-  it('a hedged plan is refused with PREFLIGHT_* codes and nothing is written', async () => {
+  // v0.2 #30 (D4): a hedge is an advisory note on the staged plan, no longer a refusal.
+  it('a hedged plan is staged, with the hedge as an advisory note', async () => {
     const repo = appRepo()
     const run = await runCli(CLI, ['propose', '--repo', repo.root, '--plan-json', JSON.stringify(ready({ goal: 'Wire health checks (a starting point)' }))], repo.root)
-    expect(run.code).toBe(1)
-    expect(run.json.code).toBe('PREFLIGHT_HEDGED_PLAN')
-    expect(run.json.errors).toEqual(['PREFLIGHT_HEDGED_PLAN: goal says "starting point": "Wire health checks (a starting point)"'])
-    expect(existsSync(join(repo.root, '.swarm', 'proposed-mission.json'))).toBe(false)
+    expect(run.code, run.stdout).toBe(0)
+    expect(run.json.preflight).toMatchObject({ notes: ['Advisory PREFLIGHT_HEDGED_PLAN: goal says "starting point": "Wire health checks (a starting point)"'] })
+    expect(existsSync(join(repo.root, '.swarm', 'proposed-mission.json'))).toBe(true)
   })
 
   it('a ready plan is staged, with the preflight summary (greenfield files, .env note, env_verified)', async () => {

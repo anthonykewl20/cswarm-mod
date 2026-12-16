@@ -6,11 +6,12 @@
 // this module runs them over a plan. An advisory rule's finding never refuses (planCheckAdvisories).
 import { literalCandidatesOf, nearMissOf } from './agent-lint'
 import { extractLiterals } from './plan-prep'
-import { DROPPED_LITERAL_RULE, PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PLAN_CHECK_ONE_WAY_NEEDS_CHECK, PLAN_CHECK_SPRAYED_LITERALS, SPRAYED_LITERALS_RULE, cardFindings, evaluateRule, isBlocking } from './gates/rules'
+import { DROPPED_HEURISTIC_LITERAL_RULE, DROPPED_LITERAL_RULE, PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_HEURISTIC_LITERAL, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PLAN_CHECK_ONE_WAY_NEEDS_CHECK, PLAN_CHECK_SPRAYED_LITERALS, SPRAYED_LITERALS_RULE, cardFindings, evaluateRule, isBlocking } from './gates/rules'
 import type { PlanCheckContext, PlanCheckTask, RuleKind } from './gates/rules'
 
 export {
   PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR,
+  PLAN_CHECK_DROPPED_HEURISTIC_LITERAL,
   PLAN_CHECK_DROPPED_LITERAL,
   PLAN_CHECK_INCOMPLETE_ERROR_PARTITION,
   PLAN_CHECK_MISSING_BOUNDARIES,
@@ -31,6 +32,7 @@ export type { PlanCheckContext, PlanCheckTask, SliceWindowFact } from './gates/r
 
 export type PlanCheckCode =
   | typeof PLAN_CHECK_DROPPED_LITERAL
+  | typeof PLAN_CHECK_DROPPED_HEURISTIC_LITERAL
   | typeof PLAN_CHECK_MISSING_BOUNDARIES
   | typeof PLAN_CHECK_INCOMPLETE_ERROR_PARTITION
   | typeof PLAN_CHECK_MISSING_SEAM
@@ -41,7 +43,12 @@ export type PlanCheckCode =
 export type PlanIssue = { code: PlanCheckCode; message: string; task_id?: string }
 /** F8 + D4: a finding that never blocks (literal spray, or a rule the registry marks advisory); plan_waves returns it beside the written plan. */
 export type PlanWarning = { code: PlanCheckCode; message: string; task_id?: string }
-export type PlanCheckInput = { tasks: PlanCheckTask[]; missionLiterals: string[] } & Omit<PlanCheckContext, 'tasks'>
+/**
+ * `missionLiterals` are the literals the mission quotes (a dropped one refuses); `heuristicLiterals`
+ * (v0.2 E10.7, #30) are the ones guessed from unquoted prose or the ticket context (a dropped one is
+ * an advisory). A literal in both is held as a mission literal.
+ */
+export type PlanCheckInput = { tasks: PlanCheckTask[]; missionLiterals: string[]; heuristicLiterals?: string[] } & Omit<PlanCheckContext, 'tasks'>
 
 const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
 
@@ -75,7 +82,7 @@ export function planCheckTask(task: PlanCheckTask, ctx: PlanCheckContext = {}): 
 function planFindings(input: PlanCheckInput): KindedIssue[] {
   const carded = input.tasks.filter(task => task.spec_card !== undefined)
   if (carded.length === 0) return []
-  const { missionLiterals: _literals, ...rest } = input
+  const { missionLiterals: _literals, heuristicLiterals: _guessed, ...rest } = input
   const ctx: PlanCheckContext = { ...rest, tasks: input.tasks }
   const out: KindedIssue[] = input.tasks.flatMap(task => cardIssues(task, ctx))
 
@@ -92,9 +99,14 @@ function planFindings(input: PlanCheckInput): KindedIssue[] {
     }
     return nearMissOf(literal, candidates)
   }
-  for (const literal of [...new Set(input.missionLiterals)]) {
+  const required = new Set(input.missionLiterals)
+  for (const literal of required) {
     const finding = evaluateRule(DROPPED_LITERAL_RULE, { literal, carried, nearMissOf: nearMiss })
     if (finding !== undefined) out.push({ code: PLAN_CHECK_DROPPED_LITERAL, message: finding.message, kind: finding.kind })
+  }
+  for (const literal of new Set((input.heuristicLiterals ?? []).filter(item => !required.has(item)))) {
+    const finding = evaluateRule(DROPPED_HEURISTIC_LITERAL_RULE, { literal, carried, nearMissOf: nearMiss })
+    if (finding !== undefined) out.push({ code: PLAN_CHECK_DROPPED_HEURISTIC_LITERAL, message: finding.message, kind: finding.kind })
   }
   return out
 }

@@ -23,7 +23,7 @@ import { scanPromptAudit } from '../supervisor/code-review-check'
 import { renderRunReport, reportPath, writeRunReport } from '../supervisor/html-report'
 import { SPEC_CARD_SPEC, measureBatch, measureTask } from '../supervisor/measure-task'
 import { mineLintProposals } from '../supervisor/mine-lints'
-import { planCheck, planCheckTask } from '../supervisor/plan-check'
+import { planCheck, planCheckAdvisories, planCheckTask } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { formatPlanScaffoldDigest, oneWaySignalsOf, preparePlanScaffold } from '../supervisor/plan-prep'
 import { writeBoundPackets } from '../supervisor/packet-store'
@@ -889,15 +889,17 @@ describe('3 · plan-check', () => {
 
     it('release proof (b): PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR fires when a money file is edited under a two_way card', () => {
       // W1-A r2 (F15): no path-only default; the caller supplies content signals (as plan_waves / SpawnGate do).
+      // v0.2 E10.7 (#30, D4): the door classifier is a heuristic, so its finding is an advisory, never a refusal.
       const money = (path: string) => oneWaySignalsOf(path, 'export const settle = a => { a.balanceCents -= a.feeCents }\n')
       const bad = checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], spec_card: cardOf({ door_type: 'two_way' }) })
-      expect(planCheck({ tasks: [bad], missionLiterals: [] })).toEqual([])
-      const issues = planCheck({ tasks: [bad], missionLiterals: [], oneWaySignals: money })
+      expect(planCheckAdvisories({ tasks: [bad], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [bad], missionLiterals: [], oneWaySignals: money })).toEqual([])
+      const issues = planCheckAdvisories({ tasks: [bad], missionLiterals: [], oneWaySignals: money })
       expect(codesOf(issues)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
       expect(issues[0]?.message).toContain('src/ledger/escrow.js')
       const good = checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], verify_cmd: 'node --test', spec_card: cardOf({ door_type: 'one_way' }) })
-      expect(planCheck({ tasks: [good], missionLiterals: [], oneWaySignals: money })).toEqual([])
-      const custom = planCheck({ tasks: [checkTask('t2', { spec_card: cardOf() })], missionLiterals: [], oneWaySignals: path => (path === 'src/api/t2.js' ? ['custom'] : []) })
+      expect(planCheckAdvisories({ tasks: [good], missionLiterals: [], oneWaySignals: money })).toEqual([])
+      const custom = planCheckAdvisories({ tasks: [checkTask('t2', { spec_card: cardOf() })], missionLiterals: [], oneWaySignals: path => (path === 'src/api/t2.js' ? ['custom'] : []) })
       expect(codesOf(custom)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
     })
 
@@ -936,6 +938,21 @@ describe('3 · plan-check', () => {
   })
 
   describe('plan-waves runs the plan check', () => {
+    // v0.2 #30 (F29): plan_waves passes only quoted mission literals as required.
+    it('a dropped literal guessed from the ticket context is an advisory warning; quoted in the goal, the same drop is refused', async () => {
+      const repo = srcRepo()
+      writeTree(repo.root, { [`.swarm/context/${MISSION_ID}-context.md`]: 'Ticket prose: payouts read FEE_LEDGER_MODE at boot.\n' })
+      const keepsFee = candidate('T1', TWO, 'Send the X-Escrow-Fee-Cents header on payouts')
+      const planned = await planWaves(await feePlanInputs(repo, [keepsFee]))
+      expect(planned.total_waves).toBe(1)
+      const advisories = (planned.warnings ?? []).filter(warning => warning.code === 'PLAN_CHECK_DROPPED_HEURISTIC_LITERAL')
+      expect(advisories.map(warning => fieldsOf(/^literal "([^"]+)"/, warning.message)[0])).toEqual(['FEE_LEDGER_MODE'])
+      const quoted = `${FEE_GOAL} and read \`FEE_LEDGER_MODE\``
+      const refused = await refusal(planWaves(await planInputs(repo, [{ measured: keepsFee, planned: keepsFee }], quoted)))
+      expect(refused.code).toBe('PLAN_CHECK_DROPPED_LITERAL')
+      expect(codesOf(refused.details as PlanIssue[])).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
+    })
+
     it('refuses a carded plan that paraphrases a mission literal, naming the paraphrase; the fixed plan passes', async () => {
       const repo = srcRepo()
       const paraphrased: SpecCard = { ...TWO, verbatim_literals: ['X-Fee-Cents'] }

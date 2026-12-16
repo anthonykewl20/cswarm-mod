@@ -895,7 +895,7 @@ const SHORT_LINES = (description: string, minItems: number, maxItems: number, ma
  */
 const PROPOSE_TOOL = {
   description:
-    'Stage a swarm plan for the user to approve. Use it only for changes across 2+ files, cross-module features or refactors, risky stateful bugfixes, parallel ticket batches, or when the user asks for /swarm. Do not use it for questions, model tests, showing the panel (open_swarm_panel) or a small one-file edit (do that natively). /approve runs it unattended in isolated worktrees (no gh, SSH, VPN or host scripts), so inspect every file and probe verify first; cited tickets are fetched for the workers, and a hedged, out-of-sandbox, unresolved or oversized plan is refused (PREFLIGHT_*). Answers two plain lines; then stop: the user runs /approve or replies.',
+    'Stage a swarm plan for the user to approve. Use it only for changes across 2+ files, cross-module features or refactors, risky stateful bugfixes, parallel ticket batches, or when the user asks for /swarm. Do not use it for questions, model tests, showing the panel (open_swarm_panel) or a small one-file edit (do that natively). /approve runs it unattended in isolated worktrees (no gh, SSH, VPN or host scripts), so inspect every file and probe verify first; cited tickets are fetched for the workers, an out-of-sandbox, unresolved or oversized plan is refused (PREFLIGHT_*); a hedge is only flagged as an advisory. A quoted or backticked literal is mandatory. Answers two plain lines; then stop: the user runs /approve or replies.',
   inputSchema: {
     type: 'object',
     properties: {

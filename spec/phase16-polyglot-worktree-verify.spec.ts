@@ -17,7 +17,7 @@ import { WAKE_NEXT_STEP, WAKE_NEXT_STEP_FOLLOW_UP, WAKE_NEXT_STEP_TOOLCHAIN, wak
 import { blockerReceipt } from '../supervisor/circuit-breaker'
 import { verifyCmdEnvOf } from '../supervisor/dependency-roots'
 import { LESSON_TEMPLATES, renderLessonTemplate, workerBlockerLesson } from '../supervisor/lessons-store'
-import { planCheckTask } from '../supervisor/plan-check'
+import { planCheckAdvisories, planCheckTask } from '../supervisor/plan-check'
 import { MONEY_MATH_LABEL, formatPlanScaffoldDigest, oneWaySignalsOf, preparePlanScaffold, refactorDoorSignalsOf } from '../supervisor/plan-prep'
 import { planWaves } from '../supervisor/plan-waves'
 import { ORCHESTRATOR_SYSTEM_PROMPT, ORCHESTRATOR_VERIFY_CMD_TURN_ONE, SCOPE_INLINE_MAX_BYTES, buildOrchestratorPrompt, scopeFilesInline } from '../supervisor/prompts'
@@ -422,7 +422,11 @@ describe('P2-5 · orchestrator turns: refactor door, inlined scope, mission.veri
     const files: Record<string, string> = { 'src/pricing.ts': pricing, 'src/settle.ts': escrow }
     const ctx = { oneWaySignals: (path: string) => oneWaySignalsOf(path, files[path] ?? ''), refactorDoorSignals: (path: string) => refactorDoorSignalsOf(path, files[path] ?? '') }
     const task = (target: string, playbook: string) => ({ task_id: 'T1', contract: 'keep behavior', edit_targets: [target], spec_card: card(playbook) })
-    const codes = (target: string, playbook: string) => planCheckTask(task(target, playbook) as never, ctx).map(issue => issue.code)
+    // v0.2 #30 (D4): the downgraded door is an advisory; planCheckTask (the refusing subset) never holds it.
+    const codes = (target: string, playbook: string) => {
+      expect(planCheckTask(task(target, playbook) as never, ctx)).toEqual([])
+      return planCheckAdvisories({ tasks: [task(target, playbook) as never], missionLiterals: [], ...ctx }).map(issue => issue.code)
+    }
     expect(codes('src/pricing.ts', 'refactor')).not.toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
     expect(codes('src/pricing.ts', 'feature')).toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
     expect(codes('src/settle.ts', 'refactor')).toContain('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')

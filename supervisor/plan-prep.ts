@@ -168,6 +168,24 @@ export function missionLiteralsOf(repoRoot: string, mission: PlanScaffoldMission
   return [...out].slice(0, LITERALS_MAX)
 }
 
+/** The quoted or backticked spans of one text, trimmed and bounded as extractLiterals bounds them. */
+function quotedLiteralsOf(text: string): string[] {
+  return [...text.matchAll(QUOTED)].map(hit => (hit[2] as string).trim()).filter(value => value.length >= 2 && value.length <= LITERAL_MAX_CHARS)
+}
+
+/**
+ * v0.2 E10.7 (#30, F29, D4): missionLiteralsOf split by how each literal was found. `required` are
+ * the ones the mission's own fields quote or backtick (the user asked for them verbatim; a plan
+ * that drops one is refused). `heuristic` are the rest, guessed by pattern from unquoted text
+ * (ALL_CAPS words, headers, statuses, export names) or from the hydrated ticket context; a plan
+ * that drops one gets an advisory. Both keep missionLiteralsOf's order and LITERALS_MAX cap.
+ */
+export function missionLiteralSetsOf(repoRoot: string, mission: PlanScaffoldMission): { required: string[]; heuristic: string[] } {
+  const quoted = new Set(missionTexts(unwrapMission(mission)).flatMap(quotedLiteralsOf))
+  const all = missionLiteralsOf(repoRoot, mission)
+  return { required: all.filter(literal => quoted.has(literal)), heuristic: all.filter(literal => !quoted.has(literal)) }
+}
+
 /**
  * v0.1.17 live gate (run 8): the mission's own words as one text (its texts, its proof commands and
  * the hydrated context file), for the verify probe to tell a red test the mission asks for from one

@@ -2187,6 +2187,9 @@ export function formatMissionBrief(mission: MissionPacket, facts: ProposalFacts,
  * 36-character id it still fits an 80-column terminal's result preview (5 columns of `  ⎿  `).
  */
 export const PROPOSAL_REPLY_MAX_COLUMNS = 64
+/** The most preflight notes propose_mission's reply shows (the rest are counted), and lines per note. */
+export const PROPOSAL_NOTES_MAX = 3
+export const PROPOSAL_NOTE_LINES = 3
 
 export function formatProposalStaged(
   preview: Pick<SwarmPlanPreview, 'missionId' | 'files' | 'checks' | 'verify' | 'verificationDisabled' | 'breakingTestEdits'> & { notes?: readonly string[] },
@@ -2197,8 +2200,16 @@ export function formatProposalStaged(
   const lines = [`Staged plan "${preview.missionId}".`]
   if (preview.verificationDisabled) lines.push(VERIFICATION_DISABLED_BRIEF_LINE)
   if (preview.breakingTestEdits === true) lines.push(BREAKING_TEST_EDITS_LINE)
-  // The preflight's one-line notes (an untracked root .env), so Main Chat checks worktree test isolation.
-  for (const note of preview.notes ?? []) lines.push(note.replace(/\s+/g, ' ').trim())
+  // The preflight's notes (an untracked root .env, so Main Chat checks worktree test isolation; v0.2
+  // #30 advisories, e.g. a hedge). Each is word-wrapped to the reply width (continuations indented),
+  // at most PROPOSAL_NOTE_LINES lines, and at most PROPOSAL_NOTES_MAX notes are shown (as the pane's Env rows).
+  const notes = (preview.notes ?? []).map(note => note.replace(/\s+/g, ' ').trim()).filter(note => note !== '')
+  for (const note of notes.slice(0, PROPOSAL_NOTES_MAX)) {
+    const first = wrapLine(note, PROPOSAL_REPLY_MAX_COLUMNS, Number.MAX_SAFE_INTEGER)[0] ?? ''
+    const rest = note.startsWith(first) ? note.slice(first.length).trim() : ''
+    lines.push(first, ...(rest === '' ? [] : wrapLine(rest, PROPOSAL_REPLY_MAX_COLUMNS - 2, PROPOSAL_NOTE_LINES - 1, true).map(line => `  ${line}`)))
+  }
+  if (notes.length > PROPOSAL_NOTES_MAX) lines.push(`+${notes.length - PROPOSAL_NOTES_MAX} more preflight notes`)
   lines.push(
     fastTrack === null
       ? 'Review in the Swarm panel, then /approve or reply to adjust.'
@@ -2655,7 +2666,8 @@ export const ROUTING_POLICY = [
   '- "Show the TUI", "open swarm status" or "show the panel": call mcp__cswarm-mod__open_swarm_panel. Do not stage a plan for it.',
   '- Stay native for one-file lookups and small one-file edits (under ~30 changed lines: a typo, doc, config or small helper), unless the user asks for /swarm.',
   '- Stage a plan with mcp__cswarm-mod__propose_mission only for changes across 2+ files, cross-module features or refactors, bugfixes with real regression risk, parallel ticket batches, or when the user says /swarm or "use swarm". Then stop: the user approves with /approve.',
-  '- Before propose_mission, treat /approve as immediate, unattended worktree execution: a missing prerequisite halts it, and the gate refuses hedged or guessed plans (PREFLIGHT_*).',
+  '- Before propose_mission, treat /approve as immediate, unattended worktree execution: a missing prerequisite halts it, and the gate refuses unready plans (PREFLIGHT_*); hedges are flagged as advisories.',
+  '- A literal you quote or backtick in a mission field (goal, checks, guards) is mandatory: the plan must carry it verbatim.',
   '  1. Gather and probe first: Read/Grep/Glob (or scout_repo) every target file; read the scripts verify will run (scripts/run-e2e.sh, package.json, composer.json); probe any stack, service, VPN or env with read-only Bash.',
   '  2. Stop and ask on any gap: if a requirement, credential, stack health, target environment (local Docker vs live DEV) or product rule is missing or uncertain, ask with AskUserQuestion first. Do not stage a plan with caveats ("if unavailable", "starting point").',
   '  3. Batch and separate concerns: investigate log-only tickets here first; split milestones into 1-5 tickets (12 files at most) per plan; gh pr create, scripts/safe-merge and live-DEV checks are Main Chat steps after DONE, never worker verify. A verify that needs Docker, E2E or the network takes env_verified: one line on what you probed.',

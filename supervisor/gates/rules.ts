@@ -68,6 +68,7 @@ export const isBlocking = (finding: { kind: RuleKind }): boolean => finding.kind
 // Rule ids (each defined here only)
 
 export const PLAN_CHECK_DROPPED_LITERAL = 'PLAN_CHECK_DROPPED_LITERAL'
+export const PLAN_CHECK_DROPPED_HEURISTIC_LITERAL = 'PLAN_CHECK_DROPPED_HEURISTIC_LITERAL'
 export const PLAN_CHECK_MISSING_BOUNDARIES = 'PLAN_CHECK_MISSING_BOUNDARIES'
 export const PLAN_CHECK_INCOMPLETE_ERROR_PARTITION = 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION'
 export const PLAN_CHECK_MISSING_SEAM = 'PLAN_CHECK_MISSING_SEAM'
@@ -291,9 +292,12 @@ export const MISSING_SEAM_RULE = rule<CardFacts, string>({
   promptText: `seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one)`,
 })
 
+// v0.2 E10.7 (#30, D4): door signals come from regex classifiers over file content (audit: ~30
+// false-positive fixes), so a two_way card on a flagged file is an advisory, never a refusal. A card
+// the planner marks one_way is still held to ONE_WAY_NEEDS_CHECK and the run-time one-way proof.
 export const DOWNGRADED_ONE_WAY_DOOR_RULE = rule<CardFacts, { target: string; signals: string[] }>({
   id: PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR,
-  kind: 'invariant',
+  kind: 'advisory',
   sites: [...CARD_SITES, 'measure', 'planner-prompt'],
   applies: ({ task, ctx }) => task.spec_card?.door_type === 'two_way' && ctx.oneWaySignals !== undefined,
   check: ({ task, ctx }) => {
@@ -385,6 +389,22 @@ export const DROPPED_LITERAL_RULE = rule<LiteralFacts, { near: string | undefine
       ? `mission literal ${JSON.stringify(literal)} is in no task's spec_card.verbatim_literals or contract`
       : `mission literal ${JSON.stringify(literal)} is in no task's spec_card.verbatim_literals or contract; ${JSON.stringify(near)} looks like a paraphrase of it`,
   promptText: 'verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly',
+})
+
+/**
+ * v0.2 E10.7 (#30, F29, D4): a literal the extractor guessed from unquoted prose (an ALL_CAPS word,
+ * a header, a status, an export name, anything from the hydrated ticket context) that no task
+ * carries. Live run 2: 8 of 9 literal refusals were such guesses (env and log names from ticket
+ * prose), so it is reported, never refused. A literal the mission quotes stays DROPPED_LITERAL_RULE.
+ */
+export const DROPPED_HEURISTIC_LITERAL_RULE = rule<LiteralFacts, { near: string | undefined }>({
+  id: PLAN_CHECK_DROPPED_HEURISTIC_LITERAL,
+  kind: 'advisory',
+  sites: ['plan-check'],
+  applies: DROPPED_LITERAL_RULE.applies,
+  check: DROPPED_LITERAL_RULE.check,
+  message: ({ literal }, { near }) =>
+    `literal ${JSON.stringify(literal)} (guessed from unquoted mission or ticket text) is in no task's spec_card.verbatim_literals or contract${near === undefined ? '' : `; ${JSON.stringify(near)} looks like a paraphrase of it`}; carry it only if a task's files must contain it`,
 })
 
 /**
@@ -553,6 +573,7 @@ export type RegistryEntry = Rule<never, never> | Grant<never>
 export const RULES: readonly RegistryEntry[] = [
   ...CARD_RULES,
   DROPPED_LITERAL_RULE,
+  DROPPED_HEURISTIC_LITERAL_RULE,
   SPRAYED_LITERALS_RULE,
   SLICE_WINDOW_TOO_WIDE_RULE,
   ...WORKLOAD_RULES,
