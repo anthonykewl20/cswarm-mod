@@ -83,17 +83,19 @@ export const WORKTREE_CACHE_DIR = 'cswarm-cache'
 
 /**
  * v0.2 (#31, design §3.8): the cache variables a command in a cswarm worktree gets, each pointing
- * at a subdirectory of that worktree's cache dir. Every worktree shares the primary checkout's
- * `node_modules` through a link, so a tool's default cache (`node_modules/.cache` via find-cache-dir,
- * `~/.cache`, the npm/yarn/composer caches) would be written by parallel verifies and mutants at
- * once. Vite's own `node_modules/.vite` has no env override; it follows its config's `cacheDir`.
+ * at a subdirectory of that worktree's cache dir. Only caches that per-project tools write, and
+ * that the shared `node_modules` link would otherwise put in one place for every worktree:
+ * - `CACHE_DIR`: find-cache-dir's override for `node_modules/.cache/<name>` (babel-loader,
+ *   @babel/register, ava, nyc, terser-webpack-plugin...), written by parallel verifies and mutants
+ *   through the link into the primary checkout.
+ * - `VITEST_FS_MODULE_CACHE_PATH`: Vitest's file-system module cache, which otherwise lives in the
+ *   shared Vite cache dir.
+ * Global, read-mostly caches stay as they are (XDG_CACHE_HOME, npm/yarn/composer caches, HOME):
+ * they hold installed data verifies depend on (Playwright browsers, npx packages, Go/Deno/HF
+ * caches) and are built for concurrent use. Vite's own `node_modules/.vite` has no env override.
  */
 export const WORKTREE_CACHE_ENV: readonly (readonly [name: string, subdir: string])[] = [
-  ['XDG_CACHE_HOME', 'xdg'],
   ['CACHE_DIR', 'find-cache-dir'],
-  ['npm_config_cache', 'npm'],
-  ['YARN_CACHE_FOLDER', 'yarn'],
-  ['COMPOSER_CACHE_DIR', 'composer'],
   ['VITEST_FS_MODULE_CACHE_PATH', 'vitest-fs-module'],
 ]
 

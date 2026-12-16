@@ -2,7 +2,7 @@
 // checkout's node_modules, so a tool's default cache would be shared by parallel verifies. A command
 // run in `.swarm/wt/<name>` gets its own cache dirs, kept in that worktree's git dir (outside the
 // working tree) and removed with the worktree.
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 
@@ -58,7 +58,7 @@ describe('per-worktree dependency caches (#31)', () => {
 
     // A subdirectory of a worktree maps to that worktree's caches.
     const sub = join(one.worktreePath, 'src')
-    expect(buildRunnerEnv(env, sub).XDG_CACHE_HOME).toBe(join(cacheOne, 'xdg'))
+    expect(buildRunnerEnv(env, sub).CACHE_DIR).toBe(join(cacheOne, 'find-cache-dir'))
     // The main checkout is no cswarm worktree: its env passes through.
     expect(await runWriter(repo.root, env)).toEqual(WORKTREE_CACHE_ENV.map(([name]) => join(shared, name)))
 
@@ -78,12 +78,57 @@ describe('per-worktree dependency caches (#31)', () => {
       mkdirSync(join(path, 'src', 'deep'), { recursive: true })
       await runWriter(join(path, 'src', 'deep'), sharedCacheEnv(tempDir()))
     }
-    expect(caches.map(dir => existsSync(join(dir, 'xdg', 'owner')))).toEqual([true, true, true])
+    expect(caches.map(dir => existsSync(join(dir, 'find-cache-dir', 'owner')))).toEqual([true, true, true])
 
     await abortAndCleanupWorker(repo.root, MISSION_ID, 'T-1', 'w1-t1', worker.baseCommit)
     expect(await removeRedCheckWorktreeAsync(repo.root, 'w1-t1')).toBe(true)
     teardownStagingWorktree(repo.root, MISSION_ID)
 
     expect(caches.map(dir => existsSync(dir))).toEqual([false, false, false])
+  })
+
+  it('isolates exactly the per-project caches and leaves the global ones (XDG cache, npm/yarn/composer caches, HOME) as the parent has them', async () => {
+    const repo = tempRepo()
+    const base = repo.commit('base')
+    initStagingWorktree(repo.root, MISSION_ID, base)
+    const worker = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
+    const home = tempDir()
+    const parent: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: home,
+      XDG_CACHE_HOME: join(home, '.cache'),
+      npm_config_cache: join(home, '.npm'),
+      YARN_CACHE_FOLDER: join(home, '.yarn-cache'),
+      COMPOSER_CACHE_DIR: join(home, '.composer-cache'),
+      CACHE_DIR: join(home, 'shared-find-cache'),
+      VITEST_FS_MODULE_CACHE_PATH: join(home, 'shared-vitest'),
+    }
+    const run = await runDeterministicCommand({
+      cmd: 'printf \'%s\\n\' "$HOME" "$XDG_CACHE_HOME" "$npm_config_cache" "$YARN_CACHE_FOLDER" "$COMPOSER_CACHE_DIR"',
+      cwd: worker.worktreePath,
+      logPath: join(tempDir(), 'globals.log'),
+      env: parent,
+    })
+    expect(run.excerpt.trim().split('\n')).toEqual([home, join(home, '.cache'), join(home, '.npm'), join(home, '.yarn-cache'), join(home, '.composer-cache')])
+    // The exact set a worktree command gets that the main checkout does not.
+    const inWorktree = buildRunnerEnv(parent, worker.worktreePath)
+    const inMain = buildRunnerEnv(parent, repo.root)
+    const isolated = Object.keys(inWorktree).filter(name => inWorktree[name] !== inMain[name]).sort()
+    expect(isolated).toEqual(['CACHE_DIR', 'VITEST_FS_MODULE_CACHE_PATH'])
+  })
+
+  it('resolves a relative gitdir in the worktree .git file against the worktree and creates the cache dirs 0700', () => {
+    const root = tempDir()
+    const worktree = join(root, '.swarm', 'wt', 'w1-rel')
+    const gitdir = join(root, 'admin', 'worktrees', 'w1-rel')
+    mkdirSync(worktree, { recursive: true })
+    mkdirSync(gitdir, { recursive: true })
+    writeFileSync(join(worktree, '.git'), 'gitdir: ../../../admin/worktrees/w1-rel\n')
+    const cache = join(gitdir, 'cswarm-cache')
+    expect(worktreeCacheDir(worktree)).toBe(cache)
+    const env = buildRunnerEnv({ PATH: '/bin' }, worktree)
+    expect(env.CACHE_DIR).toBe(join(cache, 'find-cache-dir'))
+    const modes = [cache, join(cache, 'find-cache-dir'), join(cache, 'vitest-fs-module')].map(dir => statSync(dir).mode & 0o777)
+    expect(modes).toEqual([0o700, 0o700, 0o700])
   })
 })
