@@ -5,7 +5,7 @@ import { ErrorClass } from '../shared/errors'
 import { stampEvent } from '../shared/events'
 import { digestBytes, fail, GATE_DIGEST_MAX_BYTES, pass, waive } from '../supervisor/gates/gate'
 import type { Gate, GateResult } from '../supervisor/gates/gate'
-import { GATE_RESULT_EVENT, runGates } from '../supervisor/gates/pipeline'
+import { runGates } from '../supervisor/gates/pipeline'
 import type { GateEvent } from '../supervisor/gates/pipeline'
 import { CswarmError } from '../supervisor/support'
 
@@ -14,6 +14,7 @@ type Facts = { changed: string[] }
 
 const TASK: Task = { task_id: 'T-12', kind: 'bugfix' }
 const FACTS: Facts = { changed: ['src/a.ts'] }
+const KEY = 'task:T-12:attempt:1'
 
 /** A fake gate that logs each call to `calls` and returns `result`. */
 function fake(id: string, result: GateResult | (() => GateResult), calls: string[], applies: (task: Task, facts: Facts) => boolean = () => true): Gate<Task, Facts> {
@@ -69,15 +70,15 @@ describe('gate pipeline: ordering', () => {
     const log = journal()
     const seenBySecond: number[] = []
     const second: Gate<Task, Facts> = { id: 'second', applies: () => true, run: () => (seenBySecond.push(log.events.length), pass()) }
-    await runGates([fake('first', pass(), []), second], { task: TASK, facts: FACTS, journal: log })
+    await runGates([fake('first', pass(), []), second], { task: TASK, facts: FACTS, journal: log, keyPrefix: KEY })
     expect(seenBySecond).toEqual([1])
-    expect(log.events.map(event => event.key)).toEqual(['task:T-12:gate:first', 'task:T-12:gate:second'])
+    expect(log.events.map(event => event.key)).toEqual(['task:T-12:attempt:1:gate:first', 'task:T-12:attempt:1:gate:second'])
   })
 
   it('refuses malformed or repeated gate ids before any gate runs', async () => {
     const calls: string[] = []
     for (const gates of [[fake('lint', pass(), calls), fake('lint', pass(), calls)], [fake('Bad_Id', pass(), calls)]]) {
-      const refused = await runGates(gates, { task: TASK, facts: FACTS, journal: journal() }).catch((error: unknown) => error)
+      const refused = await runGates(gates, { task: TASK, facts: FACTS, journal: journal(), keyPrefix: KEY }).catch((error: unknown) => error)
       expect(refused).toBeInstanceOf(CswarmError)
       expect((refused as CswarmError).code).toBe('INVALID_GATE_PIPELINE')
       expect((refused as CswarmError).class).toBe(ErrorClass.SYSTEMIC)
@@ -96,7 +97,7 @@ describe('gate pipeline: short-circuit', () => {
       fake('tamper', pass(), calls),
       fake('coverage', fail('UNCOVERED_CODE_NO_RULE', 'never reached'), calls),
     ]
-    const result = await runGates(gates, { task: TASK, facts: FACTS, journal: log })
+    const result = await runGates(gates, { task: TASK, facts: FACTS, journal: log, keyPrefix: KEY })
 
     expect(calls).toEqual(['lint.applies', 'lint.run:T-12:1', 'mutants.applies', 'mutants.run:T-12:1'])
     expect(result).toMatchObject({ ok: false, failed: 'mutants', not_run: ['tamper', 'coverage'], ran: [{ gate: 'lint', outcome: 'pass' }, { gate: 'mutants', outcome: 'fail' }] })
@@ -107,9 +108,9 @@ describe('gate pipeline: short-circuit', () => {
   })
 
   it('a Fail takes its class from the shared class table unless the gate names one', async () => {
-    const tampered = await runGates([fake('tamper', fail('RECEIPT_EDIT_SLICES_TAMPERED', 'slices changed'), [])], { task: TASK, facts: FACTS, journal: journal() })
+    const tampered = await runGates([fake('tamper', fail('RECEIPT_EDIT_SLICES_TAMPERED', 'slices changed'), [])], { task: TASK, facts: FACTS, journal: journal(), keyPrefix: KEY })
     expect(tampered.ok ? null : tampered.digest.class).toBe(ErrorClass.INVARIANT)
-    const named = await runGates([fake('verify', fail('VERIFY_FAILED', 'red', [], ErrorClass.SYSTEMIC), [])], { task: TASK, facts: FACTS, journal: journal() })
+    const named = await runGates([fake('verify', fail('VERIFY_FAILED', 'red', [], ErrorClass.SYSTEMIC), [])], { task: TASK, facts: FACTS, journal: journal(), keyPrefix: KEY })
     expect(named.ok ? null : named.digest.class).toBe(ErrorClass.SYSTEMIC)
   })
 
@@ -121,14 +122,24 @@ describe('gate pipeline: short-circuit', () => {
       { gate: { id: 'garbage', applies: () => true, run: () => ({ outcome: 'ok' }) as unknown as GateResult }, code: 'GATE_INVALID_RESULT', klass: ErrorClass.SYSTEMIC },
       { gate: { id: 'bad-class', applies: () => true, run: () => ({ ...fail('VERIFY_FAILED', 'red'), class: 'FLAKY' }) as unknown as GateResult }, code: 'GATE_INVALID_RESULT', klass: ErrorClass.SYSTEMIC },
       { gate: { id: 'empty-waive', applies: () => true, run: () => waive(' ') }, code: 'GATE_INVALID_RESULT', klass: ErrorClass.SYSTEMIC },
+      { gate: { id: 'lowercase-code', applies: () => true, run: () => ({ ...fail('VERIFY_FAILED', 'red'), code: 'verify_failed' }) }, code: 'GATE_INVALID_RESULT', klass: ErrorClass.SYSTEMIC },
+      { gate: { id: 'files-not-array', applies: () => true, run: () => ({ ...fail('VERIFY_FAILED', 'red'), files: 'src/a.ts' }) as unknown as GateResult }, code: 'GATE_INVALID_RESULT', klass: ErrorClass.SYSTEMIC },
+      { gate: { id: 'applies-undefined', applies: () => undefined as unknown as boolean, run: () => pass() }, code: 'GATE_INVALID_RESULT', klass: ErrorClass.SYSTEMIC },
+      { gate: { id: 'applies-promise', applies: () => Promise.resolve(false) as unknown as boolean, run: () => pass() }, code: 'GATE_INVALID_RESULT', klass: ErrorClass.SYSTEMIC },
+      { gate: { id: 'bad-thrown-code', applies: () => true, run: () => { throw Object.assign(new Error('boom'), { code: 'not a code' }) } }, code: 'GATE_THREW', klass: ErrorClass.SYSTEMIC },
+      { gate: { id: 'unlisted-code', applies: () => true, run: () => { throw new CswarmError('MY_GATE_OOPS', 'boom') } }, code: 'GATE_THREW', klass: ErrorClass.SYSTEMIC },
     ]
     for (const { gate, code, klass } of cases) {
       const calls: string[] = []
       const log = journal()
-      const result = await runGates([gate, fake('after', pass(), calls)], { task: TASK, facts: FACTS, journal: log })
+      const ranOwn: string[] = []
+      const watched: Gate<Task, Facts> = { ...gate, run: ctx => (ranOwn.push(gate.id), gate.run(ctx)) }
+      const result = await runGates([watched, fake('after', pass(), calls)], { task: TASK, facts: FACTS, journal: log, keyPrefix: KEY })
       expect([gate.id, result.ok, result.ok ? null : result.digest.code, result.ok ? null : result.digest.class]).toEqual([gate.id, false, code, klass])
       expect(calls).toEqual([])
       expect(log.events.map(event => [event.data.gate, event.data.outcome])).toEqual([[gate.id, 'fail']])
+      // A gate whose applies() is broken never runs.
+      expect(ranOwn.length).toBe(gate.id.startsWith('applies-') ? 0 : 1)
     }
   })
 })
@@ -137,7 +148,7 @@ describe('gate pipeline: the failure digest', () => {
   it('is at most GATE_DIGEST_MAX_BYTES of JSON however large the gate output, and counts dropped files', async () => {
     const files = Array.from({ length: 200 }, (_, i) => `src/module-${i}/very/deep/path/file-${i}.ts`)
     const detail = `${'é漢🙂"\\\n'.repeat(5_000)}tail`
-    const result = await runGates([fake('lint', fail('LINT_TSC', detail, files), [])], { task: TASK, facts: FACTS, journal: journal() })
+    const result = await runGates([fake('lint', fail('LINT_TSC', detail, files), [])], { task: TASK, facts: FACTS, journal: journal(), keyPrefix: KEY })
     if (result.ok) throw new Error('the pipeline must fail')
     const { digest } = result
     expect(digestBytes(digest)).toBeLessThanOrEqual(GATE_DIGEST_MAX_BYTES)
@@ -154,13 +165,13 @@ describe('gate pipeline: the failure digest', () => {
   it('a gate output that fits is kept whole', async () => {
     const files = ['a.ts', 'b.ts']
     const detail = 'x'.repeat(700)
-    const result = await runGates([fake('lint', fail('LINT_TSC', detail, files), [])], { task: TASK, facts: FACTS, journal: journal() })
+    const result = await runGates([fake('lint', fail('LINT_TSC', detail, files), [])], { task: TASK, facts: FACTS, journal: journal(), keyPrefix: KEY })
     expect(result.ok ? null : [result.digest.detail, result.digest.files, result.digest.files_omitted]).toEqual([detail, files, 0])
   })
 
   it('a waive reason in the event is bounded too', async () => {
     const log = journal()
-    await runGates([fake('one-way', waive('y'.repeat(5_000)), [])], { task: TASK, facts: FACTS, journal: log })
+    await runGates([fake('one-way', waive('y'.repeat(5_000)), [])], { task: TASK, facts: FACTS, journal: log, keyPrefix: KEY })
     const reason = log.events[0]?.data.reason ?? ''
     expect(new TextEncoder().encode(reason).length).toBeLessThanOrEqual(GATE_DIGEST_MAX_BYTES)
     expect(reason.startsWith('yyyy')).toBe(true)
@@ -173,9 +184,9 @@ describe('gate pipeline: every result is an event', () => {
     const gates = [fake('lint', pass(), []), fake('one-way', waive('advisory'), []), fake('mutants', fail('SURVIVING_MUTANT', 'survived', ['src/a.ts']), [])]
     await runGates(gates, { task: TASK, facts: FACTS, journal: log, keyPrefix: 'task:T-12:attempt:1' })
     expect(log.events.map(event => [event.kind, event.data.outcome])).toEqual([
-      [GATE_RESULT_EVENT, 'pass'],
-      [GATE_RESULT_EVENT, 'waive'],
-      [GATE_RESULT_EVENT, 'fail'],
+      ['GATE_RESULT', 'pass'],
+      ['GATE_RESULT', 'waive'],
+      ['GATE_RESULT', 'fail'],
     ])
     for (const [seq, event] of log.events.entries()) {
       const stamped = stampEvent({ seq, at: '2026-12-17T10:00:00Z', run_id: 'run-1', ...event, data: { ...event.data } })
@@ -187,8 +198,25 @@ describe('gate pipeline: every result is an event', () => {
   it('a journal that cannot record stops the pipeline', async () => {
     const calls: string[] = []
     const broken = { record: () => { throw new CswarmError('EVENT_LOG_CLOSED', 'closed') } }
-    const refused = await runGates([fake('lint', pass(), calls), fake('tamper', pass(), calls)], { task: TASK, facts: FACTS, journal: broken }).catch((error: unknown) => error)
+    const refused = await runGates([fake('lint', pass(), calls), fake('tamper', pass(), calls)], { task: TASK, facts: FACTS, journal: broken, keyPrefix: KEY }).catch((error: unknown) => error)
     expect((refused as CswarmError).code).toBe('EVENT_LOG_CLOSED')
     expect(calls).toEqual(['lint.applies', 'lint.run:T-12:1'])
+  })
+
+  it('an async journal is awaited: a rejection stops the pipeline with the journal error unchanged', async () => {
+    const calls: string[] = []
+    const closed = new CswarmError('EVENT_LOG_CLOSED', 'closed')
+    const rejecting = { record: async () => { await Promise.resolve(); throw closed } }
+    const refused = await runGates([fake('lint', pass(), calls), fake('tamper', pass(), calls)], { task: TASK, facts: FACTS, journal: rejecting, keyPrefix: KEY }).catch((error: unknown) => error)
+    expect(refused).toBe(closed)
+    expect(calls).toEqual(['lint.applies', 'lint.run:T-12:1'])
+  })
+
+  it('each attempt keys its events by attempt number', async () => {
+    const first = journal()
+    const second = journal()
+    await runGates([fake('lint', pass(), [])], { task: TASK, facts: FACTS, journal: first, keyPrefix: 'task:T-12:attempt:1' })
+    await runGates([fake('lint', pass(), [])], { task: TASK, facts: FACTS, journal: second, keyPrefix: 'task:T-12:attempt:2' })
+    expect([first.events[0]?.key, second.events[0]?.key]).toEqual(['task:T-12:attempt:1:gate:lint', 'task:T-12:attempt:2:gate:lint'])
   })
 })

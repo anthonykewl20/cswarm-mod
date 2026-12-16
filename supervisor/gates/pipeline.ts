@@ -3,14 +3,15 @@
 // `GATE_RESULT` event through an injected journal (the kernel event log implements it), before the
 // next gate runs. The result carries one bounded digest (≤ GATE_DIGEST_MAX_BYTES) for the retry ladder.
 //
-// Zero trust: a gate whose `applies` or `run` throws, or that returns a malformed result, FAILS: it is
-// never read as a skip or a pass. A known thrown failure keeps its class and code (a held git lock
-// stays TRANSIENT); anything else is GATE_THREW / GATE_INVALID_RESULT, a broken gate (SYSTEMIC).
+// Zero trust: a gate whose `applies` or `run` throws, or returns a malformed result (`applies` anything
+// but a boolean), FAILS: it is never read as a skip or a pass. A thrown failure whose code the class
+// table lists keeps its class and code (a held git lock stays TRANSIENT); anything else is GATE_THREW /
+// GATE_INVALID_RESULT, a broken gate (SYSTEMIC).
 
-import { classify, classOfCode } from '../../shared/errors'
+import { classify, classOfCode, CODE_CLASSES } from '../../shared/errors'
 import { thrownText } from '../../shared/safe-json'
 import { CswarmError } from '../support'
-import { failureDigest, FAILURE_CODE, GATE_DIGEST_MAX_BYTES, GATE_ID, gateResultProblem, longestFitting, utf8Bytes } from './gate'
+import { failureDigest, GATE_DIGEST_MAX_BYTES, GATE_ID, gateResultProblem, longestFitting, utf8Bytes } from './gate'
 import type { Fail, Gate, GateDigest, GateResult, GateTask } from './gate'
 
 export const GATE_RESULT_EVENT = 'GATE_RESULT'
@@ -35,15 +36,18 @@ export type GateEventData = {
   reason?: string
 }
 
-/** Where gate results are recorded. A throw here is not caught: a result that cannot be recorded stops the pipeline. */
-export type GateJournal = { record(event: GateEvent): void }
+/**
+ * Where gate results are recorded; an async journal is awaited. A throw or rejection here is not
+ * caught: a result that cannot be recorded stops the pipeline with the journal's own error.
+ */
+export type GateJournal = { record(event: GateEvent): void | Promise<void> }
 
 export type PipelineOptions<T extends GateTask, F> = {
   task: T
   facts: F
   journal: GateJournal
-  /** Prefix of every event key, e.g. `task:T-12:attempt:2`. Default `task:<task_id>`. */
-  keyPrefix?: string
+  /** Prefix of every event key: `task:<task_id>:attempt:<n>`, so each attempt's results keep their own keys. */
+  keyPrefix: string
 }
 
 export type GateRun = { gate: string; outcome: GateResult['outcome'] }
@@ -73,23 +77,31 @@ export function checkGates(gates: readonly Gate<never, never>[]): void {
   }
 }
 
-/** A thrown value as a Fail: a known failure keeps its class and code; anything else is a broken gate. */
+/**
+ * A thrown value as a Fail. Its own code and class are kept only when the class table in
+ * shared/errors.ts lists that code (a held git lock stays TRANSIENT); anything else is a broken gate.
+ */
 function thrownFailure(error: unknown, where: string): Fail {
   const known = classify(error)
-  const code = known.rule !== 'default' && known.code !== undefined && FAILURE_CODE.test(known.code) ? known.code : 'GATE_THREW'
-  const klass = code === 'GATE_THREW' && known.rule === 'default' ? classOfCode('GATE_THREW') : known.class
-  return { outcome: 'fail', class: klass, code, digest: `${where} threw: ${thrownText(error)}`, files: [] }
+  const listed = known.code !== undefined && CODE_CLASSES.has(known.code)
+  const code = listed ? (known.code as string) : 'GATE_THREW'
+  return { outcome: 'fail', class: listed ? known.class : classOfCode(code), code, digest: `${where} threw: ${thrownText(error)}`, files: [] }
 }
 
-function invalidResult(problem: string): Fail {
-  return { outcome: 'fail', class: classOfCode('GATE_INVALID_RESULT'), code: 'GATE_INVALID_RESULT', digest: `run() returned no valid gate result: ${problem}`, files: [] }
+function invalidResult(where: string, problem: string): Fail {
+  return { outcome: 'fail', class: classOfCode('GATE_INVALID_RESULT'), code: 'GATE_INVALID_RESULT', digest: `${where} returned no valid result: ${problem}`, files: [] }
+}
+
+function describe(value: unknown): string {
+  if (value === null) return 'null'
+  if (typeof value === 'object' && typeof (value as { then?: unknown }).then === 'function') return 'a Promise'
+  return typeof value
 }
 
 /** Runs the applicable gates in order, records each result, and stops at the first Fail. */
 export async function runGates<T extends GateTask, F>(gates: readonly Gate<T, F>[], options: PipelineOptions<T, F>): Promise<PipelineResult> {
   checkGates(gates as readonly Gate<never, never>[])
-  const { task, facts, journal } = options
-  const keyPrefix = options.keyPrefix ?? `task:${task.task_id}`
+  const { task, facts, journal, keyPrefix } = options
   const ran: GateRun[] = []
   const skipped: string[] = []
   const waived: { gate: string; reason: string }[] = []
@@ -98,7 +110,13 @@ export async function runGates<T extends GateTask, F>(gates: readonly Gate<T, F>
     let result: GateResult | undefined
     let applies: boolean
     try {
-      applies = gate.applies(task, facts) === true
+      const answer: unknown = gate.applies(task, facts)
+      // Only a real `false` skips a gate; undefined, a Promise or anything else fails it.
+      if (typeof answer === 'boolean') applies = answer
+      else {
+        applies = true
+        result = invalidResult(`${gate.id}.applies()`, `expected a boolean, got ${describe(answer)}`)
+      }
     } catch (error) {
       applies = true
       result = thrownFailure(error, `${gate.id}.applies()`)
@@ -119,7 +137,7 @@ export async function runGates<T extends GateTask, F>(gates: readonly Gate<T, F>
       data.reason = reason
       waived.push({ gate: gate.id, reason })
     }
-    journal.record({ kind: GATE_RESULT_EVENT, key: `${keyPrefix}:gate:${gate.id}`, data })
+    await journal.record({ kind: GATE_RESULT_EVENT, key: `${keyPrefix}:gate:${gate.id}`, data })
     ran.push({ gate: gate.id, outcome: result.outcome })
 
     if (digest !== undefined) {
@@ -137,5 +155,5 @@ async function runOne<T extends GateTask, F>(gate: Gate<T, F>, task: T, facts: F
     return thrownFailure(error, `${gate.id}.run()`)
   }
   const problem = gateResultProblem(value)
-  return problem === undefined ? (value as GateResult) : invalidResult(problem)
+  return problem === undefined ? (value as GateResult) : invalidResult(`${gate.id}.run()`, problem)
 }
