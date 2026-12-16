@@ -2439,6 +2439,8 @@ export class SwarmEngine {
       keepWorktree = false
       const message = messageOf(error)
       if (this.controller.signal.aborted) verdict = { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+      // #36: a count_tokens outage (turn-limit continuation or gate-repair re-measure) keeps its re-runnable FAILED stop.
+      else if (error instanceof Stop) verdict = { kind: 'STOP', stop: error }
       else if (isRateLimitText(message)) verdict = { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, message), taskId) }
       else verdict = { kind: 'STOP', stop: new Stop('BLOCKED', `WORKER_ERROR: ${taskId}: ${oneLine(message, 300)}`, taskId) }
       // Never leave the faulting task ACTIVE / VERIFYING on the board.
@@ -5038,7 +5040,13 @@ export class SwarmEngine {
         const findingLines = new Map(group.map(item => [item, (byFile.get(item) ?? []).flatMap(fix => (fix.line === undefined ? [] : [fix.line]))]))
         const slices = fixSlicesOf(this.repoRoot, head, targets, groupOwners, path => findingLines.get(path) ?? [])
         const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: targets, contract, verify_cmd: verifyCmd, ...(slices === undefined ? {} : { edit_slices: slices }) }
-        const measured = await this.measure(manifest, head, undefined, true)
+        // #36: a review-phase fix cycle is not re-runnable yet: its outage stop says so instead of --rerun-failed.
+        const measured = await this.measure(manifest, head, undefined, true).catch((error: unknown) => {
+          if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY') {
+            throw new Stop('FAILED', `UNKNOWN_RETRY: the fix task for ${file}: count_tokens did not answer; the verified wave work is kept on the staging branch, but a review fix cycle cannot be re-run after a count outage yet`, error.taskId)
+          }
+          throw error
+        })
         await recordZeroTokenStep(this.repoRoot, { now: this.now() })
         if (measured.verdict !== 'ADMIT' || !('receipt_hash' in measured)) {
           throw new Stop('BLOCKED', `FIX_OVERSIZED: the fix task for ${file} measures ${measured.measured_initial} tokens, over the ${measured.max_initial_allowed} limit`)

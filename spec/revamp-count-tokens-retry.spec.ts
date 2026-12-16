@@ -15,7 +15,8 @@ import { readBoard } from '../supervisor/board-store'
 import { DIRECT_PLANNER_DECISION } from '../supervisor/direct-planner'
 import { SwarmEngine } from '../supervisor/swarm-engine'
 import type { MeasureSettings } from '../supervisor/swarm-engine'
-import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith } from './engine-fixtures'
+import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
+import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, reviewPacket, writeText } from './engine-fixtures'
 import { cleanupTemp, expectFailure, forbidNetwork, tempRepo, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -210,7 +211,7 @@ describe('#36 a count_tokens outage in the engine', () => {
     return { fetch, set: value => { up = value }, failed: () => failed }
   }
 
-  const engineOf = (root: string, transport: ScriptedTransport, measure: MeasureSettings) => new SwarmEngine({ repoRoot: root, transport, cacheWarmupTimeoutMs: 0, measure })
+  const engineOf = (root: string, transport: AgentTransport, measure: MeasureSettings) => new SwarmEngine({ repoRoot: root, transport, cacheWarmupTimeoutMs: 0, measure })
 
   it('ends a run stopped at a wave boundary FAILED with UNKNOWN_RETRY, and a re-run with count_tokens back proceeds', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
@@ -244,6 +245,112 @@ describe('#36 a count_tokens outage in the engine', () => {
     const second = await engineOf(repo.root, transport, exactSettings).rerunFailed()
     expect(second.status, second.reason).toBe('DONE')
     expect(readBoard(repo.root).measurement_mode).toBe('exact_count_tokens')
+  })
+
+  /** Down from now on, with no cached count to fall back on. */
+  const goDown = (root: string, counts: ReturnType<typeof switchable>) => {
+    counts.set(false)
+    rmSync(join(root, '.swarm', 'cache'), { recursive: true, force: true })
+  }
+
+  it('an outage in a turn-limit continuation re-measure ends the run FAILED with UNKNOWN_RETRY, not a worker error', { timeout: SLOW }, async () => {
+    const A = 'src/a.js'
+    const repo = repoWith({ [A]: 'export function one(x) {\n  return x + 1\n}\n\nexport function two(x) {\n  return x + 2\n}\n' })
+    const counts = switchable()
+    // Verify fails pointing into two(), outside the task's one() slice: the continuation widens it and re-measures.
+    const verify = `echo "failure at ${A}:6"; grep -q done ${A}`
+    const inner = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [A], verify_cmd: verify, produces_proofs: ['PR-1'] }), edit_slices: { [A]: [{ start_line: 1, end_line: 3, label: 'one' }] } } as never]),
+      worker: req => {
+        writeText(join(req.cwd, A), `export function one(x) {\n  return x + 10\n}\n\nexport function two(x) {\n  return x + 2\n}\n`)
+        goDown(repo.root, counts)
+        return { outcome: 'FAILED', finalText: 'Now let me run verify.' }
+      },
+    })
+    const transport: AgentTransport = {
+      runAgent: async (request: AgentTransportRequest) => {
+        const result = await inner.runAgent(request)
+        return request.role === 'sonnet_coder' ? { ...result, error: 'Claude Code returned an error result: Reached maximum number of turns (8)' } : result
+      },
+    }
+    const result = await engineOf(repo.root, transport, { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock: fakeClock(), random: () => 0.5 }).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(counts.failed(), result.reason).toBe(COUNT_TOKENS_RETRY.maxAttempts)
+    expect(result.status, result.reason).toBe('FAILED')
+    expect(result.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(readBoard(repo.root).status).toBe('FAILED')
+  })
+
+  it('an outage in a NEED_CONTEXT re-measure stops that worker: its running sibling is cancelled, the run ends FAILED UNKNOWN_RETRY', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n', 'src/c.js': 'export const c = 1\n' })
+    const counts = switchable()
+    let siblingStarted: () => void = () => undefined
+    const started = new Promise<void>(resolve => { siblingStarted = resolve })
+    let siblingAborted = false
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.js'], produces_proofs: ['PR-1'] })]),
+      worker: async req => {
+        if ((req.task as { task_id: string }).task_id === 'T2') {
+          siblingStarted()
+          // Runs until the engine cancels it.
+          await new Promise<void>(resolve => {
+            if (req.signal?.aborted === true) return resolve()
+            req.signal?.addEventListener('abort', () => resolve(), { once: true })
+          })
+          siblingAborted = true
+          return { outcome: 'ABORTED' }
+        }
+        await started
+        goDown(repo.root, counts)
+        return { outcome: 'NEED_CONTEXT', missingFiles: ['src/c.js'] }
+      },
+    })
+    const result = await engineOf(repo.root, transport, { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock: fakeClock(), random: () => 0.5 }).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(result.status, result.reason).toBe('FAILED')
+    expect(result.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(siblingAborted).toBe(true)
+    expect(readBoard(repo.root).tasks.T2?.status).toBe('ABORTED')
+  })
+
+  it('aborting the run while a count is retrying stops the retries', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    let engine: SwarmEngine | undefined
+    const clock = fakeClock()
+    const sleep = clock.sleep
+    // The user stops the run during the first backoff of the wave-1 re-measure.
+    clock.sleep = (ms, signal) => {
+      if (ms === Math.floor(0.5 * COUNT_TOKENS_RETRY.initialMs)) engine?.abort()
+      return sleep(ms, signal)
+    }
+    const transport = new ScriptedTransport({
+      orchestrator: async req => {
+        const planned = await planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })])
+        goDown(repo.root, counts)
+        return planned
+      },
+      worker: req => doneWorker(req),
+    })
+    engine = engineOf(repo.root, transport, { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock, random: () => 0.5 })
+    const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(result.status).toBe('ABORTED')
+    expect(counts.failed()).toBe(1)
+  })
+
+  it('an outage in a review fix cycle does not advise --rerun-failed, which cannot resume it', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: req => doneWorker(req),
+      reviewer: req => {
+        goDown(repo.root, counts)
+        return { packet: reviewPacket(req, 'FAIL', [{ outcome_id: 'OC-1', file: 'src/a.js', issue: 'header row missing', required_fix: 'emit the header row' }]) }
+      },
+    })
+    const result = await engineOf(repo.root, transport, { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock: fakeClock(), random: () => 0.5 }).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(counts.failed(), result.reason).toBe(COUNT_TOKENS_RETRY.maxAttempts)
+    expect(result.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(result.reason).not.toContain('--rerun-failed')
   })
 
   it('the direct planner falling back to the orchestrator over an outage records why', { timeout: SLOW }, async () => {
