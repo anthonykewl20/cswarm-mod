@@ -14,7 +14,10 @@ import { cleanupTemp, tempRepo } from './helpers'
 afterAll(cleanupTemp)
 
 describe('capturePartialDiff and racily-clean index entries', () => {
-  it('keeps a same-size edit made in the second the index was written', async () => {
+  it.each([
+    ['at the start of a second', 0],
+    ['in the last half-millisecond of a second', 0.9998],
+  ])('keeps a same-size edit made in the second the index was written (%s)', async (_, fraction) => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     const base = repo.commit('src')
@@ -28,7 +31,8 @@ describe('capturePartialDiff and racily-clean index entries', () => {
     repo.git('update-index', '--refresh')
     writeFileSync(path, 'export const a = 3\n')
     utimesSync(path, past, past)
-    utimesSync(join(repo.root, '.git', 'index'), past, past)
+    // A Date carries only milliseconds: a fraction past .9995 must not round into the next second.
+    utimesSync(join(repo.root, '.git', 'index'), past.getTime() / 1000 + fraction, past.getTime() / 1000 + fraction)
 
     // Git itself sees the edit through the racy check on the original index.
     expect(repo.git('--no-optional-locks', 'status', '--porcelain', '--', 'src/a.ts')).toBe('M src/a.ts')

@@ -844,8 +844,10 @@ function* capturePartialDiffOp(repoRoot: string, taskId: string, worktreePath: s
       copyFileSync(sourceIndex, tempIndex)
       // Keep the index's own mtime: git trusts a cached stat only for entries older than the index
       // file, so a fresh mtime would hide an edit made in the second the index was last written.
-      const { atime, mtime } = statSync(sourceIndex)
-      utimesSync(tempIndex, atime, mtime)
+      // Floored to the second: a Date rounds to the millisecond, which can carry .9995s into the next
+      // second; an earlier index mtime only makes more entries racy (content-compared), never fewer.
+      const { atimeMs, mtimeMs } = statSync(sourceIndex)
+      utimesSync(tempIndex, atimeMs / 1000, Math.floor(mtimeMs / 1000))
     } else yield* mustGitOp(worktreePath, ['read-tree', 'HEAD'], 'GIT_FAILED', env)
     yield* mustGitOp(worktreePath, ['add', '-A', '--', ...NOT_SWARM], 'GIT_FAILED', env)
     // A broad .gitignore rule in the target repo must never drop an assigned edit target.
