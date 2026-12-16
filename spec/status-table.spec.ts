@@ -12,6 +12,7 @@ import {
   TASK_STATUSES,
   TICKET_STATUSES,
   canTransition,
+  heldAbortHint,
   heldBoardOfPhase,
   isActive,
   isArchivable,
@@ -22,13 +23,14 @@ import {
   transition,
 } from '../shared/status'
 import type { StatusDomain, StatusOf } from '../shared/status'
+import { ErrorClass } from '../shared/errors'
 import type { BoardStatus } from '../shared/schemas'
 import { archiveIfTerminal, initBoard, readBoard, updateBoard } from '../supervisor/board-store'
 import { scanStatusLists, staticAudit } from '../supervisor/code-review-check'
 import { modStatus } from '../supervisor/mod-bridge'
 import { requestAbort } from '../supervisor/swarm-engine'
 import { anchorOf, missionOf, repoWith } from './engine-fixtures'
-import { PLUGIN_ROOT, cleanupTemp, forbidNetwork } from './helpers'
+import { PLUGIN_ROOT, cleanupTemp, expectFailure, expectNames, forbidNetwork } from './helpers'
 
 beforeAll(forbidNetwork)
 afterAll(cleanupTemp)
@@ -112,7 +114,8 @@ const LISTS: { [D in StatusDomain]: readonly string[] } = {
 
 const DOMAINS = Object.keys(EXPECTED) as StatusDomain[]
 
-describe('#4 the shared transition table, every (from, to) pair', () => {
+// #4 (E1.1); named by behaviour and asserted by code and class since #97.
+describe('the transition table allows exactly the documented (from, to) pairs', () => {
   for (const domain of DOMAINS) {
     it(`${domain}: the table names exactly the documented statuses`, () => {
       expect([...statusesOf(domain)].sort()).toEqual(Object.keys(EXPECTED[domain]).sort())
@@ -123,21 +126,16 @@ describe('#4 the shared transition table, every (from, to) pair', () => {
     for (const from of statuses) {
       for (const to of statuses) {
         const legal = from === to || (EXPECTED[domain][from] as string[]).includes(to)
-        it(`${domain}: ${from} -> ${to} is ${legal ? 'legal' : 'an INVARIANT'}`, () => {
+        it(`${domain}: ${from} -> ${to} is ${legal ? 'legal' : 'an INVARIANT'}`, async () => {
           const f = from as StatusOf<typeof domain>
           const t = to as StatusOf<typeof domain>
           expect(canTransition(domain, f, t)).toBe(legal)
           if (legal) {
             expect(transition(domain, f, t)).toBe(to)
           } else {
-            let thrown: unknown
-            try {
-              transition(domain, f, t)
-            } catch (error) {
-              thrown = error
-            }
+            const thrown = await expectFailure(() => transition(domain, f, t), 'INVARIANT', ErrorClass.INVARIANT)
             expect(thrown).toBeInstanceOf(StatusTransitionError)
-            expect(thrown).toMatchObject({ code: 'INVARIANT', domain, from, to })
+            expect(thrown).toMatchObject({ domain, from, to })
           }
         })
       }
@@ -160,7 +158,7 @@ describe('#4 the shared transition table, every (from, to) pair', () => {
   })
 })
 
-describe('#4 which stopped run on screen is held for the person', () => {
+describe('a stopped run on screen is held for the person only when its board waits on them', () => {
   it('NEEDS_USER always; BLOCKED only when its board is BLOCKED or NEEDS_USER', () => {
     expect(heldBoardOfPhase('NEEDS_USER', null)).toBe('NEEDS_USER')
     expect(heldBoardOfPhase('BLOCKED', 'BLOCKED')).toBe('BLOCKED')
@@ -180,17 +178,19 @@ const boardAt = async (status: BoardStatus) => {
   return repo
 }
 
-describe('#4 the board writer enforces the table', () => {
+describe('the board writer refuses an illegal status move', () => {
   it('DONE -> RUNNING is rejected with INVARIANT and the board stays DONE', async () => {
     const repo = await boardAt('RUNNING')
     await updateBoard(repo.root, draft => {
       draft.status = 'DONE'
     })
-    await expect(
+    await expectFailure(
       updateBoard(repo.root, draft => {
         draft.status = 'RUNNING'
       }),
-    ).rejects.toMatchObject({ code: 'INVARIANT' })
+      'INVARIANT',
+      ErrorClass.INVARIANT,
+    )
     expect(readBoard(repo.root).status).toBe('DONE')
   })
 
@@ -206,7 +206,8 @@ describe('#4 the board writer enforces the table', () => {
   })
 })
 
-describe('#4 (audit F17) a BLOCKED or NEEDS_USER board is no orphan and refuses abort', () => {
+// Audit F17.
+describe('a BLOCKED or NEEDS_USER board is no orphan and refuses abort', () => {
   for (const status of ['BLOCKED', 'NEEDS_USER'] as const) {
     it(`${status}, no supervisor: status is not orphaned (no ORPHAN_RECOVERY on session start)`, async () => {
       const repo = await boardAt(status)
@@ -216,7 +217,10 @@ describe('#4 (audit F17) a BLOCKED or NEEDS_USER board is no orphan and refuses 
     it(`${status}: requestAbort is refused with a hint and the board keeps its status`, async () => {
       const repo = await boardAt(status)
       const before = readBoard(repo.root)
-      await expect(requestAbort(repo.root)).rejects.toMatchObject({ code: 'ABORT_REFUSED', message: expect.stringContaining('/swarm-reset archives it') })
+      const refused = await expectFailure(requestAbort(repo.root), 'ABORT_REFUSED', ErrorClass.PREREQUISITE)
+      // The refusal is the hint /swarm-abort shows, and it names the command that archives the run.
+      expect(refused).toMatchObject({ headline: heldAbortHint(status, before.mission.mission_id) })
+      expectNames(refused.message, before.mission.mission_id, status, '/swarm-reset')
       expect(readBoard(repo.root)).toEqual(before)
     })
   }
@@ -232,7 +236,7 @@ describe('#4 (audit F17) a BLOCKED or NEEDS_USER board is no orphan and refuses 
   })
 })
 
-describe('#4 review:check: status lists live only in shared/status.ts', () => {
+describe('review:check keeps status lists in shared/status.ts', () => {
   it('flags a literal board-status list elsewhere, waives a marked one, and ignores lists of other names', () => {
     const text = [
       "const ENDED = ['DONE', 'FAILED', 'ABORTED']",

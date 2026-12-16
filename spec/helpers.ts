@@ -5,6 +5,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { expect } from 'vitest'
+
+import { classify } from '../shared/errors'
+import type { ErrorClass } from '../shared/errors'
+
 export const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 const made: string[] = []
@@ -122,4 +127,54 @@ export function fastestOf<T>(run: () => T, runs = 3): { value: T; ms: number } {
     if (round === 0) value = out
   }
   return { value: value as T, ms }
+}
+
+// ---------------------------------------------------------------------------------------------
+// #97 (design §3.13): assert behaviour, not prose. A failure is asserted by its code and class, a
+// run by its events, a CLI by its JSON error code; wording is asserted only as identifiers it names.
+// review:check (spec/prose-assertion-baseline.json) flags new prose-pinning assertions.
+
+/** What a call throws or a promise rejects with; the test fails when it returns or resolves instead. */
+export async function failureOf(run: Promise<unknown> | (() => unknown)): Promise<unknown> {
+  try {
+    await (typeof run === 'function' ? run() : run)
+  } catch (error) {
+    return error
+  }
+  return expect.fail('expected a failure, but it succeeded')
+}
+
+/**
+ * A failure with this `code`, classed `errorClass` (shared/errors `classify`: the class it carries,
+ * else its table class). Returns it for structured checks on its other fields.
+ */
+export async function expectFailure(run: Promise<unknown> | (() => unknown), code: string, errorClass: ErrorClass): Promise<Error & { code: string }> {
+  const error = await failureOf(run)
+  expect(error, `failure ${code}`).toMatchObject({ code })
+  expect(classify(error).class, `class of ${code}`).toBe(errorClass)
+  return error as Error & { code: string }
+}
+
+/** A CLI run that exited non-zero with `{ ok: false, error: { code } }` on stdout. */
+export function expectCliFailure(run: CliRun, code: string): void {
+  expect(run.code, run.stderr).not.toBe(0)
+  expect(run.json).toMatchObject({ ok: false, error: { code } })
+}
+
+/** The first event of `type` whose fields match `fields`; the test fails when there is none. */
+export function expectEvent<E extends { type: string }>(events: readonly E[], type: E['type'], fields: Record<string, unknown> = {}): E {
+  const match = events.find(event => event.type === type && expect.objectContaining(fields).asymmetricMatch(event))
+  expect(match, `no ${type} event matching ${JSON.stringify(fields)} among ${events.map(event => event.type).join(', ') || 'no events'}`).toBeDefined()
+  return match as E
+}
+
+/**
+ * A user-facing text names each identifier (a command, code, status or path). An identifier is one
+ * token: a name with whitespace is prose and is refused, so wording stays free to change.
+ */
+export function expectNames(text: string, ...names: string[]): void {
+  for (const name of names) {
+    if (name === '' || /\s/.test(name)) throw new Error(`expectNames takes identifiers, not prose: ${JSON.stringify(name)}`)
+    expect(text, `names ${name}`).toContain(name)
+  }
 }
