@@ -292,6 +292,8 @@ describe('Main Chat lockdown (/swarm-mode strict)', () => {
       // #115: the deny names the very command the model tried, whatever its spelling.
       expect(deniedCommand((await $.tool.call({ tool: 'Skill', skill } as never)).deny), skill).toBe(bareCommand(skill))
     }
+    // prose-pin-ok: this exact line is what stops the model retrying a person-only command, so its wording is the contract.
+    expect((await $.tool.call({ tool: 'Skill', skill: 'cswarm-mod:approve' } as never)).deny).toBe("/approve is the user's to run; Claude may not run it.")
     expect((await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'a1' } as never)).deny ?? '').toBe(READ_REFUSAL)
   })
 
@@ -1973,7 +1975,8 @@ describe('v0.1.16 audit fix W1-C: blocked-scope guard hardening (F1 F2 F7 F8)', 
     expect(id.length).toBe(64)
   })
 
-  test('INTEG-2 (INTEG-1 F2): DEL and C1 controls (U+007F, U+0085 NEL, U+009B CSI) are stripped from the mission id too', async ($, on) => {
+  // INTEG-2 (INTEG-1 F2).
+  test('DEL and C1 controls (U+007F, U+0085 NEL, U+009B CSI) are stripped from the mission id too', async ($, on) => {
     stopped(on, {}, { mission_id: 'm\u007fi\u0085s\u009bsion-7' })
     harness(on)
     reached(on)
