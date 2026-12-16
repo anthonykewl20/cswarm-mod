@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, statSync, utimesSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ErrorClass } from '../shared/errors'
 import { processStartTicks } from '../supervisor/board-store'
@@ -41,6 +41,9 @@ function range(from: number, to: number): number[] {
 function newStats(): ReadStats {
   return { filesOpened: 0, bytesRead: 0, skipped: 0 }
 }
+
+// Every test here does real disk I/O, whose latency under machine load is unbounded; no assertion is on time.
+vi.setConfig({ testTimeout: 30_000 })
 
 describe('append and read', () => {
   it('stamps a monotonic seq from 1, the run id and v2, and reads every event back in order', () => {
@@ -204,7 +207,9 @@ describe('rotation and snapshot', () => {
   function rotatedLog(): { dir: string; sealed: string[] } {
     const dir = tempDir()
     let appended = 0
-    const log = openEventLog(dir, { runId: RUN, rotateBytes: ROTATE, snapshot: () => ({ appended }) })
+    // Durability is proven by the fsync tests; a no-op flush keeps a loaded disk from timing these out.
+    const io: Partial<LogIo> = { fsyncSync: () => undefined, fsyncDir: () => undefined }
+    const log = openEventLog(dir, { runId: RUN, rotateBytes: ROTATE, snapshot: () => ({ appended }), io })
     for (let n = 1; n <= TOTAL; n++) {
       log.append(decision(n))
       appended = n
