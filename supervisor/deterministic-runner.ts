@@ -6,11 +6,11 @@
 // that always points at the raw 0600 log.
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { constants as osConstants } from 'node:os'
 
-import { editableSourceDirs } from './dependency-roots'
+import { dependencyRelPath, discoverDependencyRoots, editableSourceDirs } from './dependency-roots'
 import { CswarmError } from './support'
 import { thrownText } from '../shared/safe-json'
 
@@ -58,6 +58,10 @@ export type DeterministicRunResult = {
   excerpt: string
   /** Set when onZeroTokenStep threw; the run's own result stands. */
   zeroTokenStepError?: string
+  /** v0.2 (#140): the run changed a linked dependency dir of the primary checkout; its exit is never 0. */
+  dependencyWrite?: DependencyWrite
+  /** v0.2 (#140): linked dependency dirs the guard could not snapshot, so this run did not protect them. */
+  dependencyGuardUnavailable?: string[]
 }
 
 const STRIPPED_PREFIXES = ['CLAUDE_CODE_']
@@ -303,6 +307,156 @@ export function withWorktreeViteCache(cmd: string, cwd: string): string {
   } catch {
     return cmd
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.2 (#140, design §3.8): linked dependency dirs are guarded by detect-and-refuse.
+//
+// A worker worktree borrows the primary checkout's node_modules / .venv by symlink (and a Composer
+// vendor/ through per-package links), so a verify or a mutant can write through the link into the
+// user's real tree. The unprivileged routes cannot stop that: Linux has no lchmod, a chmod of the
+// target would change the user's own dir, and a read-only bind mount or overlay needs root or a
+// user namespace that many hosts disable. So every command run inside `.swarm/wt/*` snapshots the
+// linked trees before and after, and a run that changed one is refused with DEPENDENCY_DIR_WRITE
+// (a passing exit becomes 1, the log and excerpt name the changed paths; gate callers throw via
+// refuseDependencyWrite so a refused run is never read as a red or a killed mutant). The guard only
+// ever lstats and lists: it never changes a mode, owner or file of the user's dirs.
+//
+// What the snapshot covers, cheaply (one lstat per entry, no hashing, no recursive walk):
+// - the entry list of the tree's root and, for each entry, its inode, mode, size, mtime and ctime
+//   (ns): adding, removing, renaming or rewriting a top-level package or file, and adding, removing
+//   or renaming any file directly inside a package dir (that changes the package dir's mtime);
+// - one level deeper under `@scope` dirs (scoped npm packages) and under every vendor dir of a
+//   Composer vendor/ (`vendor/<vendor>/<package>`);
+// - a venv's `lib/python<N>/site-packages` entry list (a package or dist-info added, removed or
+//   renamed; a file there rewritten), its package dirs by presence only: CPython writes
+//   `__pycache__` into a package on its first import, which is no install.
+// Not detected: a file rewritten in place deeper than that (`node_modules/x/lib/a.js` truncated and
+// rewritten), files created in a package's nested subdirectory, and in a venv any write inside an
+// existing package dir. Not refused on purpose, at any level: the DEPENDENCY_GUARD_EXEMPT names.
+// Those are tool caches every run writes through the link by design: `.cache` and `.vite` (#31,
+// #139 leave them shared outside the recognised vitest / vite forms), `.vite-temp` (Vite's bundled
+// config, the #139 wrapper's included), `.vitest-cache` (Vitest's fs module cache, also written by
+// any Vitest the user runs meanwhile) and `__pycache__` (bytecode). Any other concurrent writer
+// (another worker, the user's own `npm install`) makes every run that overlaps it refused too.
+// A linked tree the guard cannot read is not silently skipped: the log gets a
+// DEPENDENCY_GUARD_UNAVAILABLE_TAG line and the result `dependencyGuardUnavailable`.
+
+/** The failure code of a run that wrote into a linked dependency dir of the primary checkout. */
+export const DEPENDENCY_DIR_WRITE = 'DEPENDENCY_DIR_WRITE'
+/** The log tag of a linked dependency dir the guard could not snapshot (the run is not protected). */
+export const DEPENDENCY_GUARD_UNAVAILABLE_TAG = '[dependency guard unavailable]'
+/** Root entries of a linked tree the guard ignores: tool caches verify commands share by design. */
+export const DEPENDENCY_GUARD_EXEMPT: ReadonlySet<string> = new Set(['.cache', '.vite', '.vite-temp', '.vitest-cache', '__pycache__'])
+/** worktree-manager's MATERIALIZED_VENDOR_MARKER (importing it would close an import cycle through gates/rules -> anti-slack). */
+const MATERIALIZED_VENDOR_MARKER_NAME = '.cswarm-materialized'
+/** The root dependency dirs every worktree may borrow (worktree-manager DEPENDENCY_LINK_DIRS). */
+const ROOT_DEPENDENCY_DIRS = ['node_modules', 'vendor'] as const
+
+export type DependencyWrite = { code: typeof DEPENDENCY_DIR_WRITE; changed: string[] }
+/** Each linked tree (its worktree-relative path) -> entry path -> its stat fingerprint. */
+export type DependencySnapshot = { trees: Map<string, Map<string, string>>; unavailable: string[] }
+
+function entryFingerprint(path: string): string {
+  const stat = lstatSync(path, { bigint: true })
+  return `${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+}
+
+/** Records `dir`'s entries but the exempt ones under `prefix` (fingerprinted, or dirs by presence); the dir itself by presence. */
+function recordEntries(dir: string, prefix: string, out: Map<string, string>, dirsByPresence = false): string[] {
+  const names = readdirSync(dir).filter(name => !DEPENDENCY_GUARD_EXEMPT.has(name))
+  out.set(prefix === '' ? '.' : prefix, 'dir')
+  for (const name of names) {
+    const path = join(dir, name)
+    out.set(prefix === '' ? name : `${prefix}/${name}`, dirsByPresence && isRealDir(path) ? 'dir' : entryFingerprint(path))
+  }
+  return names
+}
+
+function isRealDir(path: string): boolean {
+  try {
+    const stat = lstatSync(path)
+    return stat.isDirectory() && !stat.isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
+/** The fingerprint map of one linked tree (`source`, a real path in the primary checkout); see the block comment. */
+export function snapshotDependencyTree(source: string, kind: string): Map<string, string> {
+  const out = new Map<string, string>()
+  const names = recordEntries(source, '', out)
+  for (const name of names) {
+    const deeper = kind === 'vendor' ? !name.startsWith('.') : name.startsWith('@')
+    if (deeper && isRealDir(join(source, name))) recordEntries(join(source, name), name, out)
+  }
+  if (kind === '.venv' || kind === 'venv') {
+    for (const py of names.includes('lib') ? readdirSync(join(source, 'lib')).filter(name => /^python\d/.test(name)) : []) {
+      const site = join(source, 'lib', py, 'site-packages')
+      if (isRealDir(site)) recordEntries(site, `lib/${py}/site-packages`, out, true)
+    }
+  }
+  return out
+}
+
+/**
+ * The linked dependency trees of the cswarm worktree `cwd` is in, snapshotted: each root
+ * node_modules / vendor and each discovered sub-package tree that is a symlink (followed to its
+ * real path) or a materialized Composer vendor/ (its marker names the source). Undefined outside
+ * `.swarm/wt/*`. A tree the guard cannot read is listed in `unavailable`, never dropped silently.
+ */
+export function snapshotLinkedDependencies(cwd: string): DependencySnapshot | undefined {
+  const worktree = swarmWorktreeRoot(cwd)
+  if (worktree === undefined) return undefined
+  const rels = new Set<string>(ROOT_DEPENDENCY_DIRS)
+  try {
+    for (const root of discoverDependencyRoots(worktree)) rels.add(dependencyRelPath(root))
+  } catch {
+    // Discovery is best effort: the root trees are still checked.
+  }
+  const snapshot: DependencySnapshot = { trees: new Map(), unavailable: [] }
+  for (const rel of [...rels].sort()) {
+    const at = join(worktree, ...rel.split('/'))
+    let source: string | undefined
+    try {
+      const stat = lstatSync(at)
+      if (stat.isSymbolicLink()) source = realpathSync(at)
+      else if (stat.isDirectory() && existsSync(join(at, MATERIALIZED_VENDOR_MARKER_NAME))) source = readFileSync(join(at, MATERIALIZED_VENDOR_MARKER_NAME), 'utf8').trim()
+    } catch (error) {
+      // A dangling or unreadable link: nothing of the user's can be reached through it, unless it is unreadable.
+      if ((error as { code?: string }).code !== 'ENOENT') snapshot.unavailable.push(`${rel}: ${thrownText(error)}`)
+      continue
+    }
+    if (source === undefined) continue
+    try {
+      snapshot.trees.set(rel, snapshotDependencyTree(source, rel.split('/').pop() ?? rel))
+    } catch (error) {
+      snapshot.unavailable.push(`${rel}: ${thrownText(error)}`)
+    }
+  }
+  return snapshot
+}
+
+/** The worktree-relative paths whose entry was added, removed or changed between two snapshots. */
+export function dependencyTreeChanges(before: DependencySnapshot, after: DependencySnapshot): string[] {
+  const changed: string[] = []
+  for (const [rel, was] of before.trees) {
+    const now = after.trees.get(rel)
+    if (now === undefined) {
+      changed.push(rel)
+      continue
+    }
+    for (const key of new Set([...was.keys(), ...now.keys()])) {
+      if (was.get(key) !== now.get(key)) changed.push(key === '.' ? rel : `${rel}/${key}`)
+    }
+  }
+  return changed.sort()
+}
+
+/** Throws DEPENDENCY_DIR_WRITE when the run wrote into a linked dependency dir (gate callers: never a red or a kill). */
+export function refuseDependencyWrite(run: Pick<DeterministicRunResult, 'dependencyWrite' | 'logPath'>): void {
+  if (run.dependencyWrite === undefined) return
+  throw new CswarmError(DEPENDENCY_DIR_WRITE, `the run changed the primary checkout's linked dependency dir(s): ${run.dependencyWrite.changed.slice(0, 10).join(', ')} (log ${run.logPath})`, { changed: run.dependencyWrite.changed })
 }
 
 /**
@@ -647,6 +801,11 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   const maxLogBytes = options.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES
   mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 })
   const fd = openSync(logPath, 'w', 0o600)
+  // #140: the linked dependency trees before the command (undefined outside a cswarm worktree).
+  const depsBefore = snapshotLinkedDependencies(cwd)
+  if (depsBefore !== undefined && depsBefore.unavailable.length > 0) {
+    writeSync(fd, `${depsBefore.unavailable.map(line => `${DEPENDENCY_GUARD_UNAVAILABLE_TAG} ${line}`).join('\n')}\n`)
+  }
 
   const started = Date.now()
   let bytesWritten = 0
@@ -754,6 +913,11 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   if (exit.spawnError !== undefined && fdOpen) {
     writeSync(fd, `\n[SPAWN_ERROR] ${exit.spawnError.message}\n`)
   }
+  // #140: the whole group is gone; a run that changed a linked tree is refused (see the guard block).
+  const depsAfter = depsBefore === undefined ? undefined : snapshotLinkedDependencies(cwd)
+  const depsChanged = depsBefore === undefined || depsAfter === undefined ? [] : dependencyTreeChanges(depsBefore, depsAfter)
+  const depsLine = depsChanged.length === 0 ? '' : `\n[${DEPENDENCY_DIR_WRITE}] refused: the run changed the primary checkout's linked dependency dir(s): ${depsChanged.slice(0, 10).join(', ')}${depsChanged.length > 10 ? ` (+${depsChanged.length - 10} more)` : ''}\n`
+  if (depsLine !== '') writeSync(fd, depsLine)
   closeSync(fd)
   fdOpen = false
 
@@ -763,9 +927,10 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   if (aborted && exitCode === 0) exitCode = 130
   if (logCapExceeded && exitCode === 0) exitCode = 1
   if (exit.spawnError !== undefined) exitCode = 127
+  if (depsChanged.length > 0 && exitCode === 0) exitCode = 1
 
   // A truncated capture joins head and tail; the excerpt only ever shows their outer ends.
-  const captured = full !== undefined ? Buffer.concat(full).toString('utf8') : `${head.toString('utf8')}${tail.toString('utf8')}`
+  const captured = `${full !== undefined ? Buffer.concat(full).toString('utf8') : `${head.toString('utf8')}${tail.toString('utf8')}`}${depsLine}`
   const excerpt = buildExcerpt(stripAnsi(captured), displayLogPath(logPath, cwd))
 
   const result: DeterministicRunResult = {
@@ -778,6 +943,8 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
     logPath,
     bytesWritten,
     excerpt,
+    ...(depsChanged.length === 0 ? {} : { dependencyWrite: { code: DEPENDENCY_DIR_WRITE, changed: depsChanged } }),
+    ...(depsBefore === undefined || depsBefore.unavailable.length === 0 ? {} : { dependencyGuardUnavailable: depsBefore.unavailable }),
   }
   if (options.onZeroTokenStep !== undefined) {
     try {

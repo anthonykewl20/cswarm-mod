@@ -252,6 +252,7 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'SEAM_DEFERRED_UNVERIFIED',
     'SPAWN_REFUSED',
     'UNAUTHORIZED_FILE_MODIFICATION',
+    'DEPENDENCY_DIR_WRITE',
     'WORKER_BRANCH_MISMATCH',
     'WORKER_WORKTREE_MISSING',
     // Verify-ledger and model-check rows used as codes (verify-ledger.ts, swarm-engine.ts).
