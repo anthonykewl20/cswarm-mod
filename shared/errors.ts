@@ -330,6 +330,11 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
   ],
   SYSTEMIC: [
     'BUILD_MISSING',
+    // Event log (supervisor/kernel/log.ts): an append after close or a failed write, bad writer
+    // options, an event the supervisor built that fails its v2 schema or size cap (no task's fault).
+    'EVENT_LOG_CLOSED',
+    'INVALID_EVENT',
+    'INVALID_EVENT_LOG_OPTIONS',
     'SUPERVISOR_UNEXPECTED_EXIT',
     'E2E_MUST_SPLIT',
     'E2E_NO_TOOLS',
