@@ -1345,7 +1345,8 @@ export function workerForkPoint(repoRootInput: string, missionId: string, worker
  * whatever build artifacts verify_cmd left beside them.
  */
 export function editTargetsFingerprint(worktreePath: string, editTargets: readonly string[]): string {
-  // Sync is safe: one read-only `rev-parse HEAD` (no lock); the rest is file reads.
+  // Hot path (once per worker turn). It stays sync because it is a single read-only `rev-parse HEAD`
+  // that takes no lock; the rest is file reads. Its transport.ts caller moves under #150.
   const head = revParse(worktreePath, 'HEAD') ?? 'unborn'
   const hash = createHash('sha256').update(`head ${head}\0`)
   const paths = [

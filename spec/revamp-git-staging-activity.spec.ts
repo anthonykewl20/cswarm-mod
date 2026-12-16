@@ -2,17 +2,21 @@
 // commitsAhead, the tree hash and the red-check sweep run git as async activities. A held lock is
 // retried; a hung git is killed once the (fake) clock passes its timeout.
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import { ErrorClass } from '../shared/errors'
+import { archiveTerminalBoard, initBoard, updateBoard } from '../supervisor/board-store'
 import type { ActivityClock, ActivityEvent } from '../supervisor/runtime/activity'
 import { GIT_TIMEOUT_MS } from '../supervisor/runtime/git'
 import type { GitOptions } from '../supervisor/runtime/git'
+import { requestAbort } from '../supervisor/swarm-engine'
+import type { SwarmEvent } from '../shared/schemas'
 import {
   commitsAhead,
   createRedCheckWorktreeAsync,
+  createWorkerWorktree,
   deleteZeroAheadStagingBranch,
   initStagingWorktree,
   redCheckWorktreePath,
@@ -22,6 +26,7 @@ import {
   teardownStagingWorktree,
   worktreeTreeHash,
 } from '../supervisor/worktree-manager'
+import { anchorOf, cand, engineFor, missionOf, planVia, ScriptedTransport } from './engine-fixtures'
 import { cleanupTemp, expectEvent, expectFailure, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -188,5 +193,95 @@ describe('staging and red-check git activities (#135)', () => {
     expect(settled).toBe(false)
     clock.advance(1)
     await expectFailure(running, 'ACTIVITY_TIMEOUT', ErrorClass.TRANSIENT)
+  }, 60_000)
+})
+
+/** A git on PATH that logs `start <args>` and `end <args>` around every command, async or sync. */
+function loggingGitOnPath(): { lines: () => string[]; restore: () => void } {
+  const dir = tempDir()
+  const log = join(dir, 'log')
+  writeFileSync(log, '')
+  writeFileSync(join(dir, 'git'), `#!/bin/sh\necho "start $*" >> "${log}"\n"${REAL_GIT}" "$@"\nstatus=$?\necho "end $*" >> "${log}"\nexit $status\n`)
+  chmodSync(join(dir, 'git'), 0o755)
+  const path = process.env.PATH
+  process.env.PATH = `${dir}:${path ?? ''}`
+  return { lines: () => readFileSync(log, 'utf8').split('\n').filter(line => line !== ''), restore: () => void (process.env.PATH = path) }
+}
+
+/** Runs `body` under the logging git; returns the log. */
+async function logged(body: () => Promise<unknown>): Promise<string[]> {
+  const wrapped = loggingGitOnPath()
+  try {
+    await body()
+  } finally {
+    wrapped.restore()
+  }
+  return wrapped.lines()
+}
+
+/** The red-check `worktree remove` ends before the first `start` line matching `next` (both must be logged). */
+function expectSweepEndsBefore(lines: readonly string[], next: (line: string) => boolean): void {
+  const sweepEnd = lines.findIndex(line => line.startsWith('end ') && line.includes(' worktree remove ') && line.includes('_redcheck-w1-t1'))
+  const nextStart = lines.findIndex(line => line.startsWith('start ') && next(line))
+  expect(sweepEnd).toBeGreaterThanOrEqual(0)
+  expect(nextStart).toBeGreaterThanOrEqual(0)
+  expect(sweepEnd).toBeLessThan(nextStart)
+}
+
+describe('callers wait for the async staging and sweep steps (#135)', () => {
+  it('a run removes _staging before it releases the supervisor pid', async () => {
+    const { repo } = srcRepo()
+    const stagingDuringRun: boolean[] = []
+    const needs = { status: 'NEED_CONTEXT', files_changed: [], verify: { cmd: '', exit_code: null, passed: false, summary: '' }, notes: 'need more', missing_files: ['src/b.ts'] }
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]),
+      worker: () => {
+        stagingDuringRun.push(existsSync(stagingWorktreePath(repo.root)))
+        return { packet: needs }
+      },
+    })
+    const events: SwarmEvent[] = []
+    const engine = engineFor(repo, transport, events)
+    const seam = engine as unknown as { releaseSupervisorPid: () => Promise<void> }
+    const release = seam.releaseSupervisorPid.bind(engine)
+    const stagingAtRelease: boolean[] = []
+    seam.releaseSupervisorPid = async () => {
+      stagingAtRelease.push(existsSync(stagingWorktreePath(repo.root)))
+      await release()
+    }
+    const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [])))
+    expect(result.status).toBe('BLOCKED')
+    expect(stagingDuringRun[0]).toBe(true)
+    expect(stagingAtRelease).toEqual([false])
+  }, 60_000)
+
+  it('archiveTerminalBoard finishes the red-check sweep before it lists worker branches', async () => {
+    const { repo, base } = srcRepo()
+    await initBoard({ repoRoot: repo.root, mission: missionOf(anchorOf(['OC-1'], [])) })
+    await updateBoard(repo.root, draft => void (draft.status = 'ABORTED'))
+    await createRedCheckWorktreeAsync(repo.root, 'w1-t1', base)
+    const lines = await logged(() => archiveTerminalBoard(repo.root))
+    expectSweepEndsBefore(lines, line => line.includes(' for-each-ref '))
+    expect(existsSync(redCheckWorktreePath(repo.root, 'w1-t1'))).toBe(false)
+  }, 60_000)
+
+  it('runFromBoard finishes the red-check sweep before it reads the staging merges', async () => {
+    const { repo, base } = srcRepo()
+    await initBoard({ repoRoot: repo.root, mission: missionOf(anchorOf(['OC-1'], [])) })
+    await createRedCheckWorktreeAsync(repo.root, 'w1-t1', base)
+    const engine = engineFor(repo, new ScriptedTransport({}), [])
+    const lines = await logged(() => engine.runFromBoard().catch(() => undefined))
+    expectSweepEndsBefore(lines, line => line.includes(' log --merges '))
+  }, 60_000)
+
+  it('requestAbort on an orphaned run finishes the red-check sweep before it cleans the workers', async () => {
+    const { repo, base } = srcRepo()
+    await initBoard({ repoRoot: repo.root, mission: missionOf(anchorOf(['OC-1'], [])) })
+    await updateBoard(repo.root, draft => void (draft.status = 'RUNNING'))
+    await initStagingWorktree(repo.root, 'csv-export', base)
+    await createWorkerWorktree(repo.root, 'csv-export', 'w1-t2')
+    await createRedCheckWorktreeAsync(repo.root, 'w1-t1', base)
+    const lines = await logged(() => requestAbort(repo.root))
+    expectSweepEndsBefore(lines, line => line.includes('w1-t2'))
   }, 60_000)
 })

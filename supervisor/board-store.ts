@@ -593,10 +593,12 @@ export function newRunId(now: Date = new Date()): string {
  * hash recomputed. Refuses to overwrite an existing board (BOARD_EXISTS).
  */
 export async function initBoard(options: InitBoardOptions): Promise<BoardState> {
+  // Sync is safe: one read-only `rev-parse --show-toplevel` at entry; it takes no lock.
   const root = resolveRepoRoot(options.repoRoot)
   const missionCheck = validateMissionPacket(options.mission)
   if (!missionCheck.ok) throw new CswarmError('INVALID_MISSION', 'the mission packet is invalid', missionCheck.errors)
   const mission = missionCheck.value
+  // Sync is safe: one read-only `rev-parse --verify HEAD` when the board is initialised (startup); no lock.
   const baseCommit = resolveCommit(root, 'HEAD')
   const baseBranch = resolveBaseBranch(root)
   const now = (options.now ?? new Date()).toISOString()
@@ -878,6 +880,7 @@ function relativeTo(root: string, path: string): string {
  * ORPHANED_RUN. A proposal for another mission is left in place.
  */
 export async function archiveTerminalBoard(repoRootInput: string, options: ArchiveOptions = {}): Promise<ArchiveResult> {
+  // Sync is safe: one read-only `rev-parse --show-toplevel` at entry, before the board lock; no lock.
   const repoRoot = resolveRepoRoot(repoRootInput)
   if (!boardExists(repoRoot)) return { archived: false, reason: 'NO_BOARD' }
   const now = options.now ?? new Date()
