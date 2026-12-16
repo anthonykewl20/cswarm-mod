@@ -20,7 +20,6 @@ import { ErrorClass, classOfCode, classify } from '../shared/errors'
 import type { ClassifyOptions, ErrorClassification } from '../shared/errors'
 import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS, PLAN_BLOCKER_CODES, clipAtWord } from '../shared/task-audit'
 import type { PlanBlocker, PlanBlockerCode } from '../shared/task-audit'
-import { isVerifyOutputPath } from '../shared/verify-paths'
 import { BUDGET_MANIFEST_FIELDS, TASK_MODES, TASK_TITLE_MAX_CHARS, TEST_SEAM_MAX_CHARS, WORKER_BLOCKER_KINDS, clampCurrentAction, ledgerCountsFromModelUsage, sumTokenCounts, taskModeOf, validateAgentTokenLedgerEntry, zeroTokenCounts } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, AgentUsageEvent, BudgetPolicy, LedgerLifecycleStatus, LedgerAccountingSource, LedgerRole, LedgerTokenCounts, SdkModelUsage, TaskPacket, WorkerBlockerKind } from '../shared/schemas'
 import { AGENT_LINT_FILE, fastTscCheck, formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
@@ -50,6 +49,7 @@ import type { ActivityClock } from './runtime/activity'
 import { AGENT_CLOCK_BUDGET_SEC, agentActivityLimits, runAgentActivity, stopText, untilAborted } from './runtime/agent-activity'
 import type { AgentActivityStop } from './runtime/agent-activity'
 import { buildSanitizedWorkerEnv, extractJsonObject } from './scout-runner'
+import { proofArtifactGranted } from './gates/rules'
 import { CswarmError, loadPolicy, messageOf } from './support'
 import { TOOL_DESCRIPTIONS, fileFooter, fileHeader } from './tier-prompts'
 import { editTargetsFingerprint } from './worktree-manager'
@@ -505,7 +505,7 @@ function resolveForWrite(cwd: string, raw: unknown, editTargets: readonly string
   const path = parsed.filePath
   if (reservedPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside .swarm/ or .git/`)
   if (isDependencyPath(path)) throw new CswarmError('PATH_REFUSED', `${path} is inside a dependency tree (node_modules/ or vendor/); dependencies are never edited`)
-  if (!editTargets.includes(path) && !(verifyOutputs && isVerifyOutputPath(path))) throw new CswarmError('UNAUTHORIZED_EDIT', `${path} is not one of this task's edit_targets (${editTargets.join(', ') || 'none'}); if the task cannot be done without changing it, report_blocker kind out_of_scope with requested_paths ["${path}"]`)
+  if (!editTargets.includes(path) && !proofArtifactGranted(path, verifyOutputs)) throw new CswarmError('UNAUTHORIZED_EDIT', `${path} is not one of this task's edit_targets (${editTargets.join(', ') || 'none'}); if the task cannot be done without changing it, report_blocker kind out_of_scope with requested_paths ["${path}"]`)
   const root = realpathSync(cwd)
   const abs = join(root, ...path.split('/'))
   try {

@@ -15,11 +15,13 @@ import { planCheck, planCheckAdvisories, planCheckTask, planCheckWarnings } from
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { planWaves } from '../supervisor/plan-waves'
 import type { PlanOptions } from '../supervisor/plan-waves'
-import { ORCHESTRATOR_SYSTEM_PROMPT, REVIEWER_SYSTEM_PROMPT } from '../supervisor/prompts'
+import { ORCHESTRATOR_SYSTEM_PROMPT, REVIEWER_SYSTEM_PROMPT, buildSonnetCoderPrompt, loadInjectedFiles } from '../supervisor/prompts'
 import { SpawnGate } from '../supervisor/spawn-gate'
 import { CswarmError } from '../supervisor/support'
+import { SdkAgentTransport } from '../supervisor/transport'
+import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
 import { commitWorkerEditTargets, createWorkerWorktree, initStagingWorktree } from '../supervisor/worktree-manager'
-import { MISSION_ID, anchorOf, missionOf } from './engine-fixtures'
+import { MISSION_ID, anchorOf, cand, missionOf, repoWith } from './engine-fixtures'
 import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -246,6 +248,51 @@ describe('the proof-artifact grant is the executor scope check', () => {
       expect(commitWith('g2', 'verify/ledger.tsv')).toEqual([['src/a.ts'], ['verify/ledger.tsv']])
       narrowed.mockImplementation(({ file }) => file === 'docs/proof.md')
       expect(commitWith('g3', 'docs/proof.md')).toEqual([['docs/proof.md', 'src/a.ts'], []])
+    } finally {
+      narrowed.mockRestore()
+    }
+  })
+
+  type FakeTool = { name: string; handler: (args: Record<string, unknown>) => Promise<{ content: { text: string }[] }> }
+
+  /** Runs one sonnet worker (verifyOutputs on) through SdkAgentTransport on a fake SDK; returns each tool answer. */
+  async function workerWrites(calls: readonly [string, Record<string, unknown>][]): Promise<{ answers: string[]; ledger: string }> {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 1\n', 'verify/ledger.tsv': 'old\n' })
+    let tools: FakeTool[] = []
+    const answers: string[] = []
+    const factory = (_name: string, list: unknown[]) => {
+      tools = list as FakeTool[]
+      return { type: 'sdk', name: 'cswarm-tools', instance: {} } as never
+    }
+    const query = ((args: { prompt: AsyncIterable<unknown> }) =>
+      (async function* () {
+        await args.prompt[Symbol.asyncIterator]().next()
+        for (const [name, input] of calls) answers.push((await (tools.find(item => item.name === name) as FakeTool).handler(input)).content.map(part => part.text).join(''))
+        yield { type: 'result', subtype: 'success', is_error: false, result: '{"status":"DONE","files_changed":[],"verify":{"cmd":"x","exit_code":0,"passed":true,"summary":"ok"},"notes":"n"}', modelUsage: {} }
+      })()) as unknown as SdkQueryFn
+    const task = { ...cand('T1', { edit_targets: ['src/a.ts'], verify_cmd: 'true' }), worker_id: 'w1-T1', worktree: '.swarm/wt/w1-T1', receipt_hash: 'f'.repeat(64) } as TaskPacket
+    const head = repo.git('rev-parse', 'HEAD')
+    const prompt = buildSonnetCoderPrompt({ mission: missionOf(anchorOf(['OC-1'], [])), task, files: loadInjectedFiles(repo.root, head, task) })
+    const request: AgentTransportRequest = { role: 'sonnet_coder', agentRunId: 'w1-T1', ledgerRole: 'worker', missionId: MISSION_ID, wave: 1, taskId: 'T1', taskTitle: task.title, prompt, repoRoot: repo.root, cwd: repo.root, task, preInjected: task.edit_targets, maxTurns: 8, verifyOutputs: true }
+    await new SdkAgentTransport({ sdkQueryFn: query, mcpServerFactory: factory }).runAgent(request)
+    return { answers, ledger: readFileSync(join(repo.root, 'verify/ledger.tsv'), 'utf8') }
+  }
+
+  const LEDGER_WRITES: [string, Record<string, unknown>][] = [
+    ['write_target', { path: 'verify/ledger.tsv', content: 'written\n' }],
+    ['surgical_edit', { path: 'verify/ledger.tsv', old_text: 'written', new_text: 'edited' }],
+  ]
+  const refusedEach = (answers: readonly string[]) => answers.map(answer => answer.includes('UNAUTHORIZED_EDIT'))
+
+  it('the in-session write check (write_target, surgical_edit) allows a ledger write only while the registry grants it', { timeout: 60_000 }, async () => {
+    const granted = await workerWrites(LEDGER_WRITES)
+    expect(refusedEach(granted.answers)).toEqual([false, false])
+    expect(granted.ledger).toBe('edited\n')
+    const narrowed = vi.spyOn(PROOF_ARTIFACT_GRANT_RULE, 'grants').mockReturnValue(false)
+    try {
+      const refused = await workerWrites([LEDGER_WRITES[0] as [string, Record<string, unknown>], ['surgical_edit', { path: 'verify/ledger.tsv', old_text: 'old', new_text: 'edited' }]])
+      expect(refusedEach(refused.answers)).toEqual([true, true])
+      expect(refused.ledger).toBe('old\n')
     } finally {
       narrowed.mockRestore()
     }
