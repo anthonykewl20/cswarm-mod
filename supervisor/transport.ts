@@ -46,6 +46,9 @@ import type { EditSlice } from '../shared/edit-slices'
 import type { AgentRole, BuiltPrompt } from './prompts'
 import { ROLE_TIER } from './prompts'
 import { partitionNoise } from './repo-noise'
+import type { ActivityClock } from './runtime/activity'
+import { AGENT_CLOCK_BUDGET_SEC, agentActivityLimits, runAgentActivity, stopText, untilAborted } from './runtime/agent-activity'
+import type { AgentActivityStop } from './runtime/agent-activity'
 import { buildSanitizedWorkerEnv, extractJsonObject } from './scout-runner'
 import { CswarmError, loadPolicy, messageOf } from './support'
 import { TOOL_DESCRIPTIONS, fileFooter, fileHeader } from './tier-prompts'
@@ -201,6 +204,8 @@ export type AgentTransportResult = {
   /** Orchestrator (v0.1.16): report_plan_blocker ended planning; no worker may start. */
   planBlocker?: PlanBlocker
   error?: string
+  /** v0.2 (#18): the run passed its deadline or idle window and was aborted (outcome ABORTED, TRANSIENT). */
+  activityStop?: AgentActivityStop
 }
 
 export type WorkerBlocker = { kind: WorkerBlockerKind; summary: string; requested_paths: string[] }
@@ -237,10 +242,10 @@ export function classifyAgentResult(result: Pick<AgentTransportResult, 'outcome'
 }
 
 /**
- * The wall-clock pacing budget each role is shown in the `[clock: ...]` tool footer, in seconds.
- * A pace reference for the model only: the supervisor's hard limits stay the token caps and turns.
+ * The wall-clock budget each role is shown in the `[clock: ...]` tool footer, in seconds. v0.2 (#18):
+ * the same constant is the run's enforced deadline (runtime/agent-activity).
  */
-export const AGENT_CLOCK_BUDGET_SEC: Readonly<Record<AgentRole, number>> = { haiku_grunt: 300, sonnet_coder: 900, opus_orchestrator: 900, opus_reviewer: 600 }
+export { AGENT_CLOCK_BUDGET_SEC }
 export const DIFF_WORKTREE_MAX_BYTES = 2_400
 export const BLOCKER_SUMMARY_MAX_CHARS = 500
 export const PLAN_BLOCKER_REASON_MAX_CHARS = 500
@@ -648,6 +653,8 @@ type Session = {
   planBlocker?: PlanBlocker
   /** For specs: the clock the footer reads. */
   nowMs?: () => number
+  /** v0.2 (#18): keeps the agent activity's idle window open while a tool call runs. */
+  keepAlive?: <T>(work: () => Promise<T>) => Promise<T>
 }
 
 /** The footer of one executed tool call: elapsed and budget seconds, turn and turn limit. */
@@ -680,7 +687,7 @@ async function guarded(session: Session, name: ToolName, run: () => Promise<stri
   if (!gate.allow) return text(gate.reason, true)
   let body: string
   try {
-    body = await run()
+    body = session.keepAlive === undefined ? await run() : await session.keepAlive(async () => run())
   } catch (error) {
     const code = error instanceof CswarmError ? error.code : 'TOOL_ERROR'
     const bounded = session.breaker.boundToolOutput(`${code}: ${messageOf(error)}`)
@@ -1347,6 +1354,8 @@ export type SdkAgentTransportOptions = {
   policyPath?: string
   policy?: BudgetPolicy
   now?: () => Date
+  /** For offline tests: the clock of the run's deadline and idle window (runtime/agent-activity). */
+  activityClock?: ActivityClock
 }
 
 /** Allows a call only when it names one of this run's registered `mcp__cswarm-tools__*` tools. */
@@ -1509,57 +1518,69 @@ export class SdkAgentTransport implements AgentTransport {
     }
 
     const queryFn: SdkQueryFn = this.options.sdkQueryFn ?? (await import('@anthropic-ai/claude-agent-sdk')).query
-    try {
-      const stream = queryFn({ prompt, options: sdkOptions })
-      for await (const raw of stream as AsyncIterable<unknown>) {
-        if (abortController.signal.aborted) break
-        const message = raw as Record<string, unknown>
-        if (message.type === 'stream_event' && message.parent_tool_use_id == null) {
-          const event = message.event as Record<string, unknown> | undefined
-          if (event?.type === 'message_start') {
-            const msg = event.message as { id?: unknown; usage?: StepUsage } | undefined
-            const id = String(msg?.id ?? `req-${breaker.currentTurn + 1}`)
-            if (breaker.beginStep(id) === 'TERMINATE') {
-              wrapUpExceeded = true
-              abortController.abort(WRAP_UP_EXCEEDED_ABORT_REASON)
-              break
+    // v0.2 (#18): the run is an agent activity. Past its role's deadline or idle window the query is
+    // aborted and the stream abandoned; what streamed so far becomes the PARTIAL_ON_ABORT record.
+    const limits = agentActivityLimits(request.role)
+    const activity = await runAgentActivity({ key: request.agentRunId, ...limits, ...(this.options.activityClock === undefined ? {} : { clock: this.options.activityClock }) }, async ctx => {
+      const onStop = (): void => abortController.abort(ctx.signal.reason)
+      ctx.signal.addEventListener('abort', onStop, { once: true })
+      session.keepAlive = ctx.keepAlive
+      try {
+        const stream = queryFn({ prompt, options: sdkOptions })
+        for await (const raw of untilAborted(stream as AsyncIterable<unknown>, abortController.signal)) {
+          ctx.heartbeat()
+          if (abortController.signal.aborted) break
+          const message = raw as Record<string, unknown>
+          if (message.type === 'stream_event' && message.parent_tool_use_id == null) {
+            const event = message.event as Record<string, unknown> | undefined
+            if (event?.type === 'message_start') {
+              const msg = event.message as { id?: unknown; usage?: StepUsage } | undefined
+              const id = String(msg?.id ?? `req-${breaker.currentTurn + 1}`)
+              if (breaker.beginStep(id) === 'TERMINATE') {
+                wrapUpExceeded = true
+                abortController.abort(WRAP_UP_EXCEEDED_ABORT_REASON)
+                break
+              }
+              onStepUsage(id, msg?.usage ?? {}, false)
+            } else if (event?.type === 'message_delta') {
+              const usage = (event.usage ?? {}) as StepUsage & { output_tokens?: unknown }
+              const id = meter.lastId
+              if (id !== undefined) onStepUsage(id, usage, usage.input_tokens === undefined)
             }
-            onStepUsage(id, msg?.usage ?? {}, false)
-          } else if (event?.type === 'message_delta') {
-            const usage = (event.usage ?? {}) as StepUsage & { output_tokens?: unknown }
-            const id = meter.lastId
-            if (id !== undefined) onStepUsage(id, usage, usage.input_tokens === undefined)
-          }
-        } else if (message.type === 'assistant' && message.parent_tool_use_id == null) {
-          const msg = message.message as { id?: unknown; usage?: StepUsage & { output_tokens?: unknown } } | undefined
-          if (msg?.usage !== undefined) {
-            const id = String(msg.id ?? `req-${breaker.currentTurn + 1}`)
-            if (breaker.beginStep(id) === 'TERMINATE') {
-              wrapUpExceeded = true
-              abortController.abort(WRAP_UP_EXCEEDED_ABORT_REASON)
-              break
+          } else if (message.type === 'assistant' && message.parent_tool_use_id == null) {
+            const msg = message.message as { id?: unknown; usage?: StepUsage & { output_tokens?: unknown } } | undefined
+            if (msg?.usage !== undefined) {
+              const id = String(msg.id ?? `req-${breaker.currentTurn + 1}`)
+              if (breaker.beginStep(id) === 'TERMINATE') {
+                wrapUpExceeded = true
+                abortController.abort(WRAP_UP_EXCEEDED_ABORT_REASON)
+                break
+              }
+              onStepUsage(id, msg.usage, false)
             }
-            onStepUsage(id, msg.usage, false)
+          } else if (message.type === 'result') {
+            lastResult = message
+            finalText = typeof message.result === 'string' ? message.result : ''
+            const needsWrapUp = breaker.isSoftCapped && !breaker.isHardCapped && !wrapUpSent && !hasFinalPacket(request.role, finalText, request.taskId)
+            if (needsWrapUp) {
+              wrapUpSent = true
+              prompt.push(SOFT_CAP_WRAP_UP_MESSAGE)
+            } else {
+              prompt.close()
+            }
           }
-        } else if (message.type === 'result') {
-          lastResult = message
-          finalText = typeof message.result === 'string' ? message.result : ''
-          const needsWrapUp = breaker.isSoftCapped && !breaker.isHardCapped && !wrapUpSent && !hasFinalPacket(request.role, finalText, request.taskId)
-          if (needsWrapUp) {
-            wrapUpSent = true
-            prompt.push(SOFT_CAP_WRAP_UP_MESSAGE)
-          } else {
-            prompt.close()
-          }
+          if (breaker.isHardCapped || breaker.isFastFailed) break
         }
-        if (breaker.isHardCapped || breaker.isFastFailed) break
+      } catch (error) {
+        if (!abortController.signal.aborted) failure = messageOf(error)
+      } finally {
+        prompt.close()
+        request.signal?.removeEventListener('abort', onOuterAbort)
+        ctx.signal.removeEventListener('abort', onStop)
+        delete session.keepAlive
       }
-    } catch (error) {
-      if (!abortController.signal.aborted) failure = messageOf(error)
-    } finally {
-      prompt.close()
-      request.signal?.removeEventListener('abort', onOuterAbort)
-    }
+    })
+    const stopped = activity.stopped
 
     const reason = abortController.signal.aborted ? String(abortController.signal.reason ?? '') : ''
     let outcome: AgentOutcome
@@ -1614,7 +1635,7 @@ export class SdkAgentTransport implements AgentTransport {
       ...(session.blocker === undefined ? {} : { blocker: session.blocker }),
       ...(session.planBlocker === undefined ? {} : { planBlocker: session.planBlocker }),
       ...(request.role === 'opus_orchestrator' ? { admitted: [...session.admitted.values()], planned: session.planned } : {}),
-      ...(failure === undefined ? {} : { error: failure }),
+      ...(failure !== undefined ? { error: failure } : stopped !== undefined && outcome === 'ABORTED' ? { error: stopText(stopped), activityStop: stopped } : {}),
     }
   }
 }
