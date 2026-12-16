@@ -1,6 +1,7 @@
 // Pure TypeScript: no Node built-ins, no npm imports. Runs in the Mod engine and in Node.
 // Every validator fails closed: unknown fields, wrong types and broken invariants are errors,
-// each reported as `<path>: <reason>` with a JSONPath-like path rooted at `$`.
+// each reported as `<path>: <reason>` with a JSONPath-like path rooted at `$`. The one exception is a
+// tolerant event read (`validateSwarmEvent(value, { tolerant: true })`), which keeps unknown fields.
 
 import type {
   AgentTokenLedgerEntry,
@@ -169,6 +170,7 @@ function readObject(
       errors.push(`${child(path, key)}: required field missing`)
     }
   }
+  if (keepUnknownFields) return record
   const allowed = new Set([...required, ...optional])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
@@ -177,6 +179,13 @@ function readObject(
   }
   return record
 }
+
+/**
+ * Set only while a tolerant event read runs (`validateSwarmEvent(value, { tolerant: true })`):
+ * fields a newer writer added, at any depth, are kept instead of refused. Validation is synchronous,
+ * so the flag never leaks into another validator.
+ */
+let keepUnknownFields = false
 
 type StringRules = {
   nonEmpty?: boolean
@@ -3630,7 +3639,60 @@ function checkProgress(event: Record<string, unknown>, errors: Errors): void {
   }
 }
 
-export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent> {
+/** Fields every v1 run-stream event carries. */
+export const SWARM_EVENT_BASE_FIELDS: readonly string[] = ['type', 'at', 'mission_id']
+
+/**
+ * Each v1 run-stream event type's own fields: [required, optional]. The documented schema of the
+ * PROGRESS / WAVE_ROLLOVER / AGENT_USAGE / BLOCKED / NEEDS_USER / DONE event kinds (shared/events.ts).
+ */
+export const SWARM_EVENT_SHAPES: Readonly<Record<SwarmEventType, readonly [readonly string[], readonly string[]]>> = {
+  PROGRESS: [
+    ['wave_number', 'message'],
+    ['wave_phase', 'task', 'plan', 'anchor_progress', 'review_cycle', 'deterministic_steps'],
+  ],
+  WAVE_ROLLOVER: [['from_wave', 'to_wave', 'total_waves'], []],
+  AGENT_USAGE: [
+    [
+      'agent_run_id',
+      'role',
+      'tier',
+      'primary_model',
+      'wave',
+      'task_title',
+      'turn',
+      'step_context_tokens',
+      'soft_cap',
+      'hard_cap',
+      'accounting_source',
+      'lifecycle_status',
+    ],
+    ['task_id', 'max_turns', 'delta', 'model_usage', 'current_action', 'current_file'],
+  ],
+  BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path', 'proof_summary', 'staging', 'anchor_progress']],
+  NEEDS_USER: [['question'], ['proof_summary', 'staging', 'anchor_progress']],
+  DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], ['proof_summary', 'staging', 'anchor_progress']],
+}
+
+export type SwarmEventReadOptions = {
+  /**
+   * Keep fields this version does not know (a newer supervisor's), at any depth, instead of
+   * refusing the event; they stay on the returned value unchanged. Known fields are still checked.
+   */
+  tolerant?: boolean
+}
+
+export function validateSwarmEvent(value: unknown, options: SwarmEventReadOptions = {}): ValidationResult<SwarmEvent> {
+  if (options.tolerant !== true) return checkSwarmEvent(value)
+  keepUnknownFields = true
+  try {
+    return checkSwarmEvent(value)
+  } finally {
+    keepUnknownFields = false
+  }
+}
+
+function checkSwarmEvent(value: unknown): ValidationResult<SwarmEvent> {
   const errors: Errors = []
   if (!isRecord(value)) {
     errors.push(`$: expected object, got ${describe(value)}`)
@@ -3642,35 +3704,8 @@ export function validateSwarmEvent(value: unknown): ValidationResult<SwarmEvent>
   }
   if (type === undefined) return result(value, errors)
 
-  const base = ['type', 'at', 'mission_id']
-  const shapes: Record<SwarmEventType, [string[], string[]]> = {
-    PROGRESS: [
-      ['wave_number', 'message'],
-      ['wave_phase', 'task', 'plan', 'anchor_progress', 'review_cycle', 'deterministic_steps'],
-    ],
-    WAVE_ROLLOVER: [['from_wave', 'to_wave', 'total_waves'], []],
-    AGENT_USAGE: [
-      [
-        'agent_run_id',
-        'role',
-        'tier',
-        'primary_model',
-        'wave',
-        'task_title',
-        'turn',
-        'step_context_tokens',
-        'soft_cap',
-        'hard_cap',
-        'accounting_source',
-        'lifecycle_status',
-      ],
-      ['task_id', 'max_turns', 'delta', 'model_usage', 'current_action', 'current_file'],
-    ],
-    BLOCKED: [['reason'], ['task_id', 'code', 'board_status', 'log_path', 'partial_diff_path', 'proof_summary', 'staging', 'anchor_progress']],
-    NEEDS_USER: [['question'], ['proof_summary', 'staging', 'anchor_progress']],
-    DONE: [['staging_branch', 'commits', 'summary', 'outcomes_proven', 'outcomes_total'], ['proof_summary', 'staging', 'anchor_progress']],
-  }
-  const [required, optional] = shapes[type]
+  const base = SWARM_EVENT_BASE_FIELDS
+  const [required, optional] = SWARM_EVENT_SHAPES[type]
   const event = readObject(value, '$', errors, [...base, ...required], optional)
   if (event === undefined) return result(value, errors)
   readIsoTime(event.at, '$.at', errors)

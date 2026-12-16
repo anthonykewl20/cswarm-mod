@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { thrownText } from '../shared/safe-json'
+import { guardSwarmEvent } from '../shared/events'
 import { heldAbortHint, isHeldForUser, isStatus, isTerminal } from '../shared/status'
 import {
   clampCurrentAction,
@@ -34,7 +35,6 @@ import {
   telemetryArtifactDir,
   telemetryRecordId,
   validateMissionPacket,
-  validateSwarmEvent,
   verificationModeOf,
 } from '../shared/schemas'
 import type {
@@ -1046,18 +1046,10 @@ export class SwarmEngine {
     return { status: board.status, reason: stop.reason, board }
   }
 
-  /** One BLOCKED per run; a detail the schema refuses (an odd log path) is dropped, never the event. */
+  /** One BLOCKED per run; a detail the schema refuses (an odd log path) is dropped by emit, never the event. */
   private emitTerminalBlocked(fields: { reason: string; code: string } & Record<string, unknown>): void {
     if (this.terminalEmitted || this.missionId === '') return
-    try {
-      this.emit({ type: 'BLOCKED', ...fields })
-    } catch {
-      try {
-        this.emit({ type: 'BLOCKED', reason: fields.reason, code: fields.code, ...(typeof fields.task_id === 'string' ? { task_id: fields.task_id } : {}) })
-      } catch {
-        this.emit({ type: 'BLOCKED', reason: oneLine(fields.reason, 2_000) })
-      }
-    }
+    this.emit({ type: 'BLOCKED', ...fields })
   }
 
   private throwIfAborted(): void {
@@ -1221,13 +1213,33 @@ export class SwarmEngine {
   // -------------------------------------------------------------------------------------------
   // Events
 
+  /**
+   * Never fatal: an event that fails validation (or the size cap) is logged to stderr and replaced
+   * by a minimal valid one, so the run goes on and a terminal event still reaches the wire. Only
+   * when not even a minimal event can be built (an invalid mission id) does a terminal event throw.
+   */
   private emit(event: Record<string, unknown> & { type: SwarmEvent['type'] }): void {
     const full = { at: this.now().toISOString(), mission_id: this.missionId, ...event }
-    const check = validateSwarmEvent(full)
-    if (!check.ok) throw new CswarmError('INTERNAL_ERROR', `the engine built an invalid ${event.type} event`, check.errors)
-    if (event.type === 'DONE' || event.type === 'NEEDS_USER' || event.type === 'BLOCKED') this.terminalEmitted = true
+    const guarded = guardSwarmEvent(full)
+    if (guarded.degraded) {
+      const outcome = guarded.event === null ? 'dropped it' : `emitted a minimal ${guarded.event.type} instead`
+      try {
+        process.stderr.write(`cswarm: the engine built an invalid ${event.type} event (${guarded.errors.slice(0, 5).join('; ')}); ${outcome}\n`)
+      } catch {
+        // Logging never breaks the run.
+      }
+    }
+    if (guarded.event === null) {
+      // Only a non-terminal event may be dropped: a run never ends without its terminal event.
+      if (event.type === 'DONE' || event.type === 'NEEDS_USER' || event.type === 'BLOCKED') {
+        throw new CswarmError('INTERNAL_ERROR', `the engine built an invalid ${event.type} event`, guarded.errors)
+      }
+      return
+    }
+    const sent = guarded.event
+    if (sent.type === 'DONE' || sent.type === 'NEEDS_USER' || sent.type === 'BLOCKED') this.terminalEmitted = true
     try {
-      this.onEvent?.(check.value)
+      this.onEvent?.(sent)
     } catch {
       // An event sink never breaks the run.
     }
