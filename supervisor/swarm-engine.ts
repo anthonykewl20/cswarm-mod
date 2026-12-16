@@ -416,8 +416,9 @@ function restoreWorktree(worktree: string, snapshot: WorktreeSnapshot): void {
 }
 
 /**
- * v0.2 (#18): a run its agent activity stopped (past its deadline or idle window) failed; it was not
- * a user abort. The stop names ACTIVITY_TIMEOUT or ACTIVITY_IDLE, so the run ends FAILED and re-runs.
+ * v0.2 (#18, #34): a run its agent activity stopped failed; it was not a user abort. The stop names
+ * ACTIVITY_TIMEOUT or ACTIVITY_IDLE (re-runnable FAILED) or ACTIVITY_TOKEN_BUDGET (a worker's token
+ * budget: until the in-task handoff, #35, its first pass takes the turn-limit continuation instead).
  */
 function activityStopReason(runId: string, result: AgentTransportResult): string {
   const stop = result.activityStop
@@ -2521,7 +2522,8 @@ export class SwarmEngine {
       const spent = Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0)
       // v0.1.17 live gate (run 5): a first pass that hit its turn limit with edits gets one bounded continuation.
       const eligible = verdict.kind === 'STOP' && !this.controller.signal.aborted && role === 'worker' && lease.packet.tier === 'sonnet' && spent < lease.softCap
-      const turnLimited = eligible && verdict.kind === 'STOP' && failureCodeOf(verdict.stop.reason) === 'WORKER_FAILED' && TURN_LIMIT_ERROR.test((result.error ?? '').trim())
+      // v0.2 (#34): a first pass stopped at its token budget takes the same continuation until #35 lands.
+      const turnLimited = eligible && verdict.kind === 'STOP' && failureCodeOf(verdict.stop.reason) === 'WORKER_FAILED' && (TURN_LIMIT_ERROR.test((result.error ?? '').trim()) || result.activityStop?.code === 'ACTIVITY_TOKEN_BUDGET')
       // v0.1.17 live run 18: a worker that reports FAILED because verify fails in a test outside its
       // edit_slices gets the same bounded window continuation; any other FAILED report stands.
       // v0.1.18 (billing run): so does a FAILED report (or a red verify claimed DONE) whose failing
@@ -3038,7 +3040,9 @@ export class SwarmEngine {
 
     if (result.activityStop !== undefined && !this.controller.signal.aborted) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${result.activityStop.code}`)
-      return { kind: 'STOP', stop: new Stop('FAILED', activityStopReason(runId, result), taskId, logRef) }
+      // #34: a token-budget stop is a WORKER_FAILED, like a turn-limit stop, so the first pass gets its continuation.
+      const reason = result.activityStop.code === 'ACTIVITY_TOKEN_BUDGET' ? `WORKER_FAILED: ${activityStopReason(runId, result)}` : activityStopReason(runId, result)
+      return { kind: 'STOP', stop: new Stop('FAILED', reason, taskId, logRef) }
     }
     if (result.outcome === 'ABORTED' || this.controller.signal.aborted) {
       await this.setTask(taskId, { status: 'ABORTED', current_action: '', ...peak }, `${taskId}: aborted`)

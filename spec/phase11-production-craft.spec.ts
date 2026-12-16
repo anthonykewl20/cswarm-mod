@@ -59,7 +59,7 @@ import type { TempRepo } from './helpers'
 beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
 
-/** The v0.1.10 / v0.1.11 policy hash: every ADMIT receipt issued since then stays valid. */
+/** The v0.2.0 policy hash (#34): receipts measured under an earlier policy must be re-measured; any change to the policy must update this pin. */
 const POLICY_HASH = '372f43c77f2d7339356be1037625679cc065a9afba9cc49451fe06cc9a1a8081'
 
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8')
@@ -106,7 +106,7 @@ function lessonsBlockOf(block: string): { category: string; occurrences: number;
 // Invariants
 
 describe('invariants', () => {
-  it('the budget policy and its hash are unchanged; skill_version is 0.2.0 (#34)', () => {
+  it('the budget policy is pinned to its v0.2.0 hash and skill_version 0.2.0 (#34)', () => {
     const { policy, policyHash } = loadPolicy()
     expect(policyHash).toBe(POLICY_HASH)
     expect(policy.skill_version).toBe('0.2.0')

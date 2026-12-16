@@ -197,7 +197,7 @@ const redcheckDirs = (root: string): string[] => (existsSync(join(root, '.swarm'
 // Invariants
 
 describe('invariants', () => {
-  it('the budget policy and its hash are unchanged; skill_version is 0.2.0 (#34)', () => {
+  it('the budget policy is pinned to its v0.2.0 hash and skill_version 0.2.0 (#34)', () => {
     const { policy, policyHash } = loadPolicy()
     expect(policyHash).toBe(POLICY_HASH)
     expect(policy.skill_version).toBe('0.2.0')
