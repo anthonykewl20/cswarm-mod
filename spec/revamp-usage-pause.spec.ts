@@ -6,9 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ErrorClass } from '../shared/errors'
 import { openEventLog, readEventLog } from '../supervisor/kernel/log'
 import type { EventLog } from '../supervisor/kernel/log'
-import { DEFAULT_NON_RETRYABLE, runActivity } from '../supervisor/runtime/activity'
+import { DEFAULT_MAX_PAUSES, DEFAULT_NON_RETRYABLE, runActivity } from '../supervisor/runtime/activity'
 import type { Activity, ActivityClock, ActivityEvent, RetryPolicy } from '../supervisor/runtime/activity'
-import { openPauseGate, PROBE_INITIAL_MS } from '../supervisor/runtime/pause'
+import { MAX_RESET_AHEAD_MS, openPauseGate, PROBE_INITIAL_MS } from '../supervisor/runtime/pause'
 import { cleanupTemp, tempDir } from './helpers'
 
 afterEach(() => cleanupTemp())
@@ -176,8 +176,8 @@ describe('E3.4 usage-window pause', () => {
     const steps: number[] = []
     for (let i = 0; i < 6; i++) {
       const start = clock.now()
-      const until = gate.pause(window, 'limit')
-      expect(gate.pause(window, 'limit')).toBe(until)
+      const { until } = gate.pause(window, 'limit')
+      expect(gate.pause(window, 'limit').until).toBe(until)
       steps.push(until - start)
       await clock.advance(until - start)
     }
@@ -209,5 +209,132 @@ describe('E3.4 usage-window pause', () => {
     expect(await resumed).toMatchObject({ ok: true, value: 'resumed', attempts: 1 })
     expect(resumedRuns).toEqual([T0 + 2 * HOUR])
     reopened.close()
+  })
+})
+
+const DAY = 24 * HOUR
+const WINDOW = { class: ErrorClass.USAGE_WINDOW, rule: 'usage_limit' }
+const resetAt = (at: number) => ({ ...WINDOW, resetAt: new Date(at).toISOString() })
+
+describe('E3.4 usage-window pause: bounds and edge cases', () => {
+  it('a pause the closed log refuses still holds in memory, and runActivity resolves with the coded error', async () => {
+    const dir = tempDir()
+    const clock = new FakeClock(T0)
+    const log = openLog(dir, clock)
+    const gate = openPauseGate({ clock, log })
+    log.close()
+    const events: ActivityEvent[] = []
+    const runs: number[] = []
+    const result = await runActivity(scripted('unlogged', [T0 + 2 * HOUR], runs, clock), { clock, admission: gate, journal: { record: event => void events.push(event) } })
+    expect(result).toMatchObject({ ok: false, code: 'EVENT_LOG_CLOSED', class: ErrorClass.SYSTEMIC, attempts: 1, exhausted: false })
+    expect(gate.current()?.until).toBe(T0 + 2 * HOUR)
+    expect(events.map(event => event.type)).toEqual(['ACTIVITY_ATTEMPT', 'ACTIVITY_ATTEMPT_FAILED', 'ACTIVITY_DONE'])
+    expect(events[1]).toMatchObject({ pausedUntil: T0 + 2 * HOUR })
+  })
+
+  it('a reset time more than MAX_RESET_AHEAD_MS ahead falls back to the 5-minute probe; one at the bound is kept', () => {
+    const clock = new FakeClock(T0)
+    const gate = openPauseGate({ clock })
+    expect(gate.pause(resetAt(T0 + MAX_RESET_AHEAD_MS + 1), 'limit').until).toBe(T0 + PROBE_INITIAL_MS)
+    expect(gate.current()).toMatchObject({ probeMs: PROBE_INITIAL_MS })
+    expect(gate.pause(resetAt(T0 + MAX_RESET_AHEAD_MS), 'limit').until).toBe(T0 + MAX_RESET_AHEAD_MS)
+  })
+
+  it('a logged pause further than MAX_RESET_AHEAD_MS past its own event time is not restored', () => {
+    const dir = tempDir()
+    const clock = new FakeClock(T0)
+    const log = openLog(dir, clock)
+    log.append({ kind: 'PAUSED_UNTIL', key: 'pause:near', data: { until: new Date(T0 + HOUR).toISOString(), reason: 'limit' } })
+    log.append({ kind: 'PAUSED_UNTIL', key: 'pause:far', data: { until: '2099-01-01T00:00:00.000Z', reason: 'limit' } })
+    log.close()
+    const reopened = openLog(dir, clock)
+    expect(openPauseGate({ clock, log: reopened }).current()?.until).toBe(T0 + HOUR)
+    reopened.close()
+  })
+
+  it('a reset time already past probes from now instead of pausing in the past', () => {
+    const clock = new FakeClock(T0)
+    const gate = openPauseGate({ clock })
+    expect(gate.pause(resetAt(T0 - HOUR), 'limit').until).toBe(T0 + PROBE_INITIAL_MS)
+    expect(gate.current()).toMatchObject({ until: T0 + PROBE_INITIAL_MS, probeMs: PROBE_INITIAL_MS })
+  })
+
+  it('a pause only moves later: a reset at +60 min then one at +30 min keeps +60, recorded once', () => {
+    const dir = tempDir()
+    const clock = new FakeClock(T0)
+    const log = openLog(dir, clock)
+    const gate = openPauseGate({ clock, log })
+    expect(gate.pause(resetAt(T0 + 60 * MIN), 'limit').until).toBe(T0 + 60 * MIN)
+    expect(gate.pause(resetAt(T0 + 30 * MIN), 'limit').until).toBe(T0 + 60 * MIN)
+    expect(gate.current()?.until).toBe(T0 + 60 * MIN)
+    expect(pauses(dir)).toEqual([{ until: T0 + 60 * MIN, probe: undefined }])
+    log.close()
+  })
+
+  it('a waiter re-checks after the pause is extended: waking at the old until it keeps waiting', async () => {
+    const clock = new FakeClock(T0)
+    const gate = openPauseGate({ clock })
+    gate.pause(WINDOW, 'limit')
+    let admittedAt: number | undefined
+    void gate.admit().then(() => (admittedAt = clock.now()))
+    await clock.advance(4 * MIN)
+    gate.pause(resetAt(T0 + 60 * MIN), 'limit')
+    await clock.advance(MIN)
+    expect(admittedAt).toBeUndefined()
+    await clock.advance(55 * MIN)
+    expect(admittedAt).toBe(T0 + 60 * MIN)
+  })
+
+  it('a restart restores the latest of several logged pauses with its probe_ms, so the next probe doubles it', async () => {
+    const dir = tempDir()
+    const clock = new FakeClock(T0)
+    const log = openLog(dir, clock)
+    const before = openPauseGate({ clock, log })
+    before.pause(WINDOW, 'limit')
+    await clock.advance(PROBE_INITIAL_MS)
+    expect(before.pause(WINDOW, 'limit').until).toBe(T0 + 15 * MIN)
+    log.close()
+
+    await clock.advance(MIN)
+    const reopened = openLog(dir, clock)
+    const after = openPauseGate({ clock, log: reopened })
+    expect(after.current()).toMatchObject({ until: T0 + 15 * MIN, probeMs: 2 * PROBE_INITIAL_MS })
+    await clock.advance(9 * MIN)
+    expect(after.pause(WINDOW, 'limit').until).toBe(T0 + 35 * MIN)
+    reopened.close()
+  })
+
+  it('a restart after the logged pause ended starts the probe ladder over at 5 minutes', async () => {
+    const dir = tempDir()
+    const clock = new FakeClock(T0)
+    const log = openLog(dir, clock)
+    const before = openPauseGate({ clock, log })
+    for (let i = 0; i < 4; i++) await clock.advance(before.pause(WINDOW, 'limit').until - clock.now())
+    expect(pauses(dir).at(-1)?.probe).toBe(8 * PROBE_INITIAL_MS)
+    log.close()
+
+    await clock.advance(3 * DAY)
+    const reopened = openLog(dir, clock)
+    const after = openPauseGate({ clock, log: reopened })
+    expect(after.pause(WINDOW, 'limit').until - clock.now()).toBe(PROBE_INITIAL_MS)
+    reopened.close()
+  })
+
+  it('stops at DEFAULT_MAX_PAUSES consecutive pauses and returns the window, without spending the attempt', async () => {
+    const clock = new FakeClock(T0)
+    const gate = openPauseGate({ clock })
+    const runs: number[] = []
+    let result: unknown
+    void runActivity(scripted('daily', Array<undefined>(100).fill(undefined), runs, clock), { clock, admission: gate }).then(value => (result = value))
+    await clock.advance(2 * DAY)
+    expect(runs).toHaveLength(DEFAULT_MAX_PAUSES + 1)
+    expect(result).toMatchObject({ ok: false, class: ErrorClass.USAGE_WINDOW, attempts: 1, exhausted: false })
+
+    const capped: number[] = []
+    let short: unknown
+    void runActivity(scripted('capped', Array<undefined>(100).fill(undefined), capped, clock), { clock, admission: gate, maxPauses: 1 }).then(value => (short = value))
+    await clock.advance(2 * DAY)
+    expect(capped).toHaveLength(2)
+    expect(short).toMatchObject({ ok: false, class: ErrorClass.USAGE_WINDOW, attempts: 1 })
   })
 })

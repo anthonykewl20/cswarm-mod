@@ -165,6 +165,11 @@ describe('every event kind has a documented schema', () => {
     expect(pathsOf(read)).toEqual(['$.data.class'])
     expect(readEvent(v2('ACTIVITY_FAILED', { ...SAMPLES.ACTIVITY_FAILED, class: 'USAGE_WINDOW' })).ok).toBe(true)
   })
+
+  it('PAUSED_UNTIL takes an optional probe_ms, an integer >= 1', () => {
+    for (const probe of [0, -300_000, 1.5, '300000']) expect(pathsOf(readEvent(v2('PAUSED_UNTIL', { ...SAMPLES.PAUSED_UNTIL, probe_ms: probe })))).toEqual(['$.data.probe_ms'])
+    expect(readEvent(v2('PAUSED_UNTIL', { ...SAMPLES.PAUSED_UNTIL, probe_ms: 300_000 })).ok).toBe(true)
+  })
 })
 
 describe('emit never fatal (v1 run stream)', () => {

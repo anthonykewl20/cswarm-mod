@@ -78,11 +78,17 @@ export type ActivityJournal = { record(event: ActivityEvent): void }
  * only once `admit` resolves, and a USAGE_WINDOW failure pauses the gate and runs the same attempt
  * again after the pause: a usage window never uses up an attempt.
  */
+/** A pause in force: admission resumes at `until` (epoch ms). `error`: the pause holds in memory but was not recorded. */
+export type AdmissionPause = { until: number; error?: unknown }
+
+/** Consecutive usage-window pauses one runActivity call waits out before it returns the window as its result. */
+export const DEFAULT_MAX_PAUSES = 6
+
 export type ActivityAdmission = {
   /** Resolves once admission is open; rejects when `signal` aborts first. */
   admit(signal?: AbortSignal): Promise<void>
-  /** Pauses admission for a usage-window failure; returns the epoch ms at which it resumes. */
-  pause(failure: ErrorClassification, message: string): number
+  /** Pauses admission for a usage-window failure. Never throws: a pause it could not record comes back as `error`. */
+  pause(failure: ErrorClassification, message: string): AdmissionPause
   /** An admitted attempt ended in anything but a usage window. */
   resumed(): void
 }
@@ -96,6 +102,11 @@ export type RunOptions = {
   signal?: AbortSignal
   /** Waits out usage windows instead of returning them (see ActivityAdmission). */
   admission?: ActivityAdmission
+  /**
+   * With `admission`: consecutive usage-window pauses waited out before the window is returned as the
+   * result (a task fault quoting limit wording is classed USAGE_WINDOW). Default DEFAULT_MAX_PAUSES.
+   */
+  maxPauses?: number
 }
 
 export type ActivityResult<T> =
@@ -190,6 +201,8 @@ export async function runActivity<T>(activity: Activity<T>, options: RunOptions 
   const journal = options.journal
   const parent = options.signal
   const admission = options.admission
+  const maxPauses = Math.max(0, Math.floor(options.maxPauses ?? DEFAULT_MAX_PAUSES))
+  let pauses = 0
   const maxAttempts = Math.max(1, Math.floor(activity.retry.maxAttempts))
   // A function, not a narrowed property read: the signal can abort while an attempt is awaited.
   const cancelled = (): boolean => parent?.aborted === true
@@ -212,14 +225,26 @@ export async function runActivity<T>(activity: Activity<T>, options: RunOptions 
     const outcome = await attemptOnce(activity, attempt, clock, parent)
     const usageWindow = !outcome.ok && admission !== undefined && !cancelled() ? classify(outcome.error, { now: new Date(clock.now()) }) : undefined
     if (usageWindow?.class === ErrorClass.USAGE_WINDOW && admission !== undefined && !outcome.ok) {
-      // Paused, not failed: the same attempt runs again once admission reopens.
+      // Paused, not failed: the same attempt runs again once admission reopens (up to maxPauses in a row).
       const message = thrownText(outcome.error)
-      const pausedUntil = admission.pause(usageWindow, message)
-      journal?.record({ type: 'ACTIVITY_ATTEMPT_FAILED', key: activity.key, attempt, at: clock.now(), failure: usageWindow, message, pausedUntil })
+      const paused = admission.pause(usageWindow, message)
+      journal?.record({ type: 'ACTIVITY_ATTEMPT_FAILED', key: activity.key, attempt, at: clock.now(), failure: usageWindow, message, pausedUntil: paused.until })
+      // Ends without spending the attempt: `attempts` counts it once, and nothing is exhausted.
+      const end = (error: unknown, failure: ErrorClassification): ActivityResult<T> => {
+        journal?.record({ type: 'ACTIVITY_DONE', key: activity.key, attempts: attempt, at: clock.now(), ok: false })
+        return { ok: false, key: activity.key, ...failure, attempts: attempt, message: thrownText(error), exhausted: false, error }
+      }
+      // The pause holds in memory, but the log refused it: a broken log stops the run with its own code.
+      if (paused.error !== undefined) return end(paused.error, classify(paused.error, { now: new Date(clock.now()) }))
+      if (pauses >= maxPauses) return end(outcome.error, usageWindow)
+      pauses++
       attempt--
       continue
     }
-    if (!cancelled()) admission?.resumed()
+    if (!cancelled()) {
+      pauses = 0
+      admission?.resumed()
+    }
     if (outcome.ok) {
       journal?.record({ type: 'ACTIVITY_DONE', key: activity.key, attempts: attempt, at: clock.now(), ok: true })
       return { ok: true, key: activity.key, value: outcome.value, attempts: attempt }
