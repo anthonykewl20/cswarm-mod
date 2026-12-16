@@ -4,6 +4,7 @@ import type { Engine, MockClock } from 'claude-code/testing'
 
 import { canonicalJson } from '../shared/canonical'
 import type { MissionPacket, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
+import { heldAbortHint } from '../shared/status'
 import { classifyBaselineProbe, verifyCmdPitfalls } from '../shared/task-audit'
 import { PANE_TEXT_WIDTH, SCOUTING_STATUS, WAKE_NEXT_STEP, WAKE_NEXT_STEP_FOLLOW_UP, WAKE_NEXT_STEP_TOOLCHAIN, classifyApprovalReply, formatStatusLine, initialUiState, panePlanLines, wakeNextStepFor } from '../shared/ui-state'
 import { ORPHAN_BOARD } from './fixtures/orphan-board'
@@ -665,8 +666,8 @@ describe('zero-token commands and pane controls', () => {
     await h.feed(planEvent, progressEvent)
     await h.feed({ ...blockedEvent, board_status: 'BLOCKED' }, { exit: { code: 1, signal: null } })
     const refused = (await slash($, 'swarm-abort')).text ?? ''
-    expect(refused).toMatch(/^Not aborted: mission csv-export already stopped BLOCKED/)
-    expect(refused).toContain('/swarm-reset archives it')
+    // #97: the refusal is the shared hint (it names /swarm-reset), not a pinned sentence.
+    expect(refused).toBe(heldAbortHint('BLOCKED', 'csv-export'))
     expect(cliOf(h.runs)).not.toContain('abort')
     expect(h.signals).toEqual([])
   })
@@ -680,7 +681,7 @@ describe('zero-token commands and pane controls', () => {
     await h.feed(planEvent, progressEvent)
     // The terminal event is out; the child has not exited yet (ledger, report, staging teardown).
     await h.feed({ ...blockedEvent, board_status: 'BLOCKED' })
-    expect((await slash($, 'swarm-abort')).text ?? '').toMatch(/^Not aborted: mission csv-export already stopped BLOCKED/)
+    expect((await slash($, 'swarm-abort')).text).toBe(heldAbortHint('BLOCKED', 'csv-export'))
     expect(h.signals).toEqual([])
     expect(cliOf(h.runs)).not.toContain('abort')
     expect(h.statuses[h.statuses.length - 1]).not.toBe('Swarm · Aborting')
@@ -1974,7 +1975,7 @@ describe('v0.1.18 a session restarted under a live supervisor reattaches to its 
   })
 
   test('#4: an attached supervisor finishing a BLOCKED board: the CLI refuses the abort and the run is not left ABORTING', async ($, on) => {
-    const refusal = 'Not aborted: mission csv-export already stopped BLOCKED. Aborting would erase its reason and re-run eligibility; /swarm-reset archives it'
+    const refusal = heldAbortHint('BLOCKED', 'csv-export')
     const answers: Partial<Record<string, CliAnswer>> = { status: alive, abort: { exitCode: 1, json: { ok: false, error: { code: 'ABORT_REFUSED', message: refusal } } } }
     const h = harness(on, answers)
     on('fs.read', () => ({ deny: 'ENOENT' }))

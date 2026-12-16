@@ -11,7 +11,9 @@
 //      base prompts (supervisor/prompts.ts, supervisor/tier-prompts.ts) hold no ALL-CAPS prose
 //      booster, no <thinking> tag and no anxious remaining-token countdown. (#4, v0.2) No module
 //      in hooks/, shared/ or supervisor/ but shared/status.ts declares a list of board statuses or
-//      UI phases: they import status.ts's predicates instead.
+//      UI phases: they import status.ts's predicates instead. (#97, v0.2) No file under spec/ or
+//      tests/ holds more prose-pinning assertions (a matcher against a 3+ word literal) than its
+//      count in spec/prose-assertion-baseline.json, or than PROSE_PIN_THRESHOLD for a new file.
 //   2. Build, validator and double-pass test gate: npm run build, both tsc --noEmit, claude plugin
 //      validate --strict (0 errors / 0 warnings / 0 advice) for the plugin and the standalone
 //      marketplace.json, the Vitest suite, claude plugin test, the E2E dry run twice with digest
@@ -298,6 +300,71 @@ export function scanStatusLists(file: string, text: string): Finding[] {
   return findings
 }
 
+/** #97 (design §3.13): the test dirs scanned, the per-file baseline, and how many a file may hold beyond none. */
+export const PROSE_PIN_DIRS = ['spec', 'tests'] as const
+export const PROSE_PIN_BASELINE_FILE = 'spec/prose-assertion-baseline.json'
+export const PROSE_PIN_THRESHOLD = 2
+/** A matcher whose first argument, when it is a literal, pins the text it is compared with. */
+const PINNING_MATCHER = /\b(?:toContain|toMatch|toThrow|toThrowError|toBe|toEqual|toStrictEqual|stringContaining|stringMatching)\(\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`|\/(?:[^/\\\n]|\\.)+\/[a-z]*)/g
+
+/**
+ * #97: a literal is prose when it holds three or more words (a whitespace-separated token with two
+ * letters in a row). A code, status, path, command or single identifier is not prose; a sentence of
+ * a refusal, prompt or report is. In a regex, `\s`, `\s+` and `\s*` count as spaces.
+ */
+export function isProseLiteral(literal: string): boolean {
+  const body = literal.startsWith('/') ? literal.slice(1, literal.lastIndexOf('/')).replace(/\\s[+*?]?/g, ' ') : literal.slice(1, -1)
+  return body.split(/\s+/).filter(token => /[A-Za-z]{2}/.test(token)).length >= 3
+}
+
+/** #97: the prose-pinning assertions of one test file (a matcher compared with a prose literal), comment lines skipped. */
+export function proseAssertionsOf(text: string): { line: number; literal: string }[] {
+  const lines = text.split('\n')
+  const out: { line: number; literal: string }[] = []
+  for (const match of text.matchAll(PINNING_MATCHER)) {
+    const literal = match[1] as string
+    const line = lineOf(text, match.index ?? 0)
+    if (/^\s*(?:\/\/|\*|\/\*)/.test(lines[line - 1] ?? '') || !isProseLiteral(literal)) continue
+    out.push({ line, literal })
+  }
+  return out
+}
+
+/**
+ * #97: a test file may hold no more prose-pinning assertions than its recorded baseline, or than
+ * PROSE_PIN_THRESHOLD when that is higher (a file with no baseline entry, a new spec). New and
+ * migrated tests assert a code, class or event instead (spec/helpers.ts).
+ */
+export function scanProsePins(files: ReadonlyMap<string, string>, baseline: Readonly<Record<string, number>>): Finding[] {
+  const findings: Finding[] = []
+  for (const [file, text] of files) {
+    const pins = proseAssertionsOf(text)
+    const allowed = Math.max(baseline[file] ?? 0, PROSE_PIN_THRESHOLD)
+    if (pins.length <= allowed) continue
+    const first = pins[allowed] as { line: number; literal: string }
+    findings.push({ check: 'prose-pins', file, line: first.line, message: `${pins.length} prose-pinning assertions (allowed ${allowed}), e.g. ${first.literal.slice(0, 60)}: assert a code, class or event (spec/helpers.ts)` })
+  }
+  return findings
+}
+
+/** #97: the baseline JSON (file -> count); an unreadable or malformed one is itself a finding. */
+export function proseBaselineOf(text: string): { baseline: Record<string, number>; findings: Finding[] } {
+  const bad = (message: string) => ({ baseline: {}, findings: [{ check: 'prose-pins', file: PROSE_PIN_BASELINE_FILE, line: 1, message }] })
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    return bad(`baseline does not parse: ${messageOf(error)}`)
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return bad('baseline must be an object of file -> count')
+  const baseline: Record<string, number> = {}
+  for (const [file, count] of Object.entries(parsed)) {
+    if (!Number.isInteger(count) || (count as number) < 0) return bad(`baseline count for ${file} is not a whole number`)
+    baseline[file] = count as number
+  }
+  return { baseline, findings: [] }
+}
+
 function listFiles(dir: string, filter: (name: string) => boolean): string[] {
   if (!existsSync(dir)) return []
   const out: string[] = []
@@ -336,6 +403,9 @@ export function staticAudit(root: string): StaticAudit {
   const promptAudit = [...skills.flatMap(path => scanPromptAudit(rel(path), readFileSync(path, 'utf8'))), ...PROMPT_AUDIT_SOURCES.flatMap(name => scanPromptAudit(name, read(name)))]
   const statusFiles = STATUS_LIST_DIRS.flatMap(dir => listFiles(join(root, dir), name => /\.(?:tsx?|mts|mjs|js)$/.test(name)))
   const statusLists = statusFiles.flatMap(path => scanStatusLists(rel(path), readFileSync(path, 'utf8')))
+  const testFiles = PROSE_PIN_DIRS.flatMap(dir => listFiles(join(root, dir), name => /\.(?:tsx?|mts)$/.test(name)))
+  const proseBaseline = proseBaselineOf(read(PROSE_PIN_BASELINE_FILE))
+  const prosePins = [...proseBaseline.findings, ...scanProsePins(new Map(testFiles.map(path => [rel(path), readFileSync(path, 'utf8')])), proseBaseline.baseline)]
   const byCheck = (ids: string[]) => modFindings.filter(item => ids.includes(item.check))
   return {
     rows: [
@@ -350,6 +420,7 @@ export function staticAudit(root: string): StaticAudit {
       { label: 'Lessons from closed templates only', findings: lessonTemplates, detail: 'no raw prose' },
       { label: '#20 prompt-audit (caps/thinking/countdown)', findings: promptAudit, detail: `${skills.length + PROMPT_AUDIT_SOURCES.length} prompt files` },
       { label: 'Status lists only in shared/status.ts', findings: statusLists, detail: `${statusFiles.length} files` },
+      { label: 'Prose-pinning asserts within baseline', findings: prosePins, detail: `${testFiles.length} test files` },
     ],
   }
 }
