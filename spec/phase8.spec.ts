@@ -146,7 +146,21 @@ describe('a gate error mid-wave', () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n', 'src/b.ts': 'export const b = 0\n' })
     const mission = missionOf(anchorOf(['OC-1', 'OC-2'], []))
     const cands = [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.ts'], satisfies_outcomes: ['OC-2'] })]
-    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, cands) })
+    // #21: git no longer blocks the event loop, so an instant T2 could pass its own gates before T1's
+    // stop lands. T2 stays in flight until it is cancelled (8 s cap), so the race is not left to timing.
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, cands),
+      worker: async req => {
+        if ((req.task as TaskPacket).task_id === 'T2') {
+          await new Promise<void>(resolve => {
+            if (req.signal?.aborted === true) return resolve()
+            const timer = setTimeout(resolve, 8_000)
+            req.signal?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true })
+          })
+        }
+        return doneWorker(req)
+      },
+    })
     const events: SwarmEvent[] = []
     const engine = engineFor(repo, transport, events)
     const detail = '$.tasks["T1"].current_action: 326 chars exceeds the 120-char limit'

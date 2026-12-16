@@ -177,7 +177,8 @@ describe('FIX-LIVE-7: a failed review\'s dependent fixes run as one fix task', (
     })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
     expect(run.result.status).toBe('DONE')
-    const fixes = fixCalls(transport)
+    // The two fixes run in parallel: which starts first is not part of the contract (#21: worktree setup is async).
+    const fixes = [...fixCalls(transport)].sort((x, y) => String(x.taskId).localeCompare(String(y.taskId)))
     expect(fixes.map(call => [call.taskId, (call.task as TaskPacket).edit_targets])).toEqual([
       ['fix-w1-c1-1', ['src/a.ts']],
       ['fix-w1-c1-2', ['src/b.ts']],

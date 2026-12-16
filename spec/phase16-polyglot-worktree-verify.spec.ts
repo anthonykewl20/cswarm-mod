@@ -100,11 +100,11 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     expect(detectToolchains(repo.root).join('\n')).toContain('backend/vendor (backend/composer.json)')
   })
 
-  it('links frontend/node_modules and .venv, materializes backend/vendor, keeps status clean, and cleans up without touching the source', () => {
+  it('links frontend/node_modules and .venv, materializes backend/vendor, keeps status clean, and cleans up without touching the source', async () => {
     const repo = polyglotRepo()
     const base = repo.git('rev-parse', 'HEAD')
     const staging = initStagingWorktree(repo.root, MISSION, base)
-    const worker = createWorkerWorktree(repo.root, MISSION, 'w1-T1')
+    const worker = await createWorkerWorktree(repo.root, MISSION, 'w1-T1')
     for (const wt of [staging.worktreePath, worker.worktreePath]) {
       const nodeModules = join(wt, 'frontend', 'node_modules')
       expect(lstatSync(nodeModules).isSymbolicLink()).toBe(true)
@@ -170,7 +170,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
   })
 
   // v0.1.18: 528 ms solo, it neared the 5 s default under the parallel suite; 30 s explicit.
-  it.skipIf(!HAS_COMPOSER)('real PHP: worktree vendor/autoload.php and a vendor/bin runner both load the worker-edited class from the worktree', { timeout: 30_000 }, () => {
+  it.skipIf(!HAS_COMPOSER)('real PHP: worktree vendor/autoload.php and a vendor/bin runner both load the worker-edited class from the worktree', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('backend/composer.json', JSON.stringify({ name: 'probe/backend', autoload: { 'psr-4': { 'App\\': 'app/' } } }, null, 2))
     repo.write('backend/.gitignore', '/vendor\n')
@@ -210,7 +210,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     const base = repo.git('rev-parse', 'HEAD')
     const started = performance.now()
     initStagingWorktree(repo.root, MISSION, base)
-    const worker = createWorkerWorktree(repo.root, MISSION, 'w1-T1')
+    const worker = await createWorkerWorktree(repo.root, MISSION, 'w1-T1')
     const elapsed = performance.now() - started
     const wtBackend = join(worker.worktreePath, 'backend')
     writeFileSync(join(wtBackend, 'app', 'Probe.php'), "<?php\nnamespace App;\nfinal class Probe { public const VALUE = 'worktree-edit'; }\n")

@@ -1995,7 +1995,7 @@ export class SwarmEngine {
     // MERGING -> MERGED
     await this.setWavePhase(wave, 'MERGING')
     this.emitWave(wave, 'MERGING', `wave ${wave}: merging`)
-    const merged = finalizeWaveStagingHead(this.repoRoot, this.missionId)
+    const merged = await finalizeWaveStagingHead(this.repoRoot, this.missionId)
     // v0.1.16: the wave's VERIFIED PR-* rows are checkpointed at its swarm/<id> commit on disk now.
     stampVerifiedCommit(this.ledger(), merged)
     this.saveLedger()
@@ -2135,7 +2135,7 @@ export class SwarmEngine {
       this.throwIfAborted()
       const item = ready.find(entry => entry.taskId === id)
       if (item === undefined) continue
-      const result = mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet, { verifyOutputs: !this.verificationDisabled() })
+      const result = await mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet, { verifyOutputs: !this.verificationDisabled() })
       if (!result.ok) {
         await this.setTask(id, { status: 'FAILED', current_action: '' }, `${id}: ${result.code}`)
         for (const rest of ready.filter(entry => order.indexOf(entry.taskId) > order.indexOf(id))) await this.discardWorker(rest.lease, 'not merged: an earlier merge failed')
@@ -2176,7 +2176,7 @@ export class SwarmEngine {
         await this.discardWorker(item.lease, 'not merged: the wave stopped')
         continue
       }
-      const result = mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet, { verifyOutputs: !this.verificationDisabled() })
+      const result = await mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet, { verifyOutputs: !this.verificationDisabled() })
       if (!result.ok) {
         failed = true
         await this.discardWorker(item.lease, `not merged: ${result.code}`)
@@ -2356,7 +2356,13 @@ export class SwarmEngine {
     let cleanupTargets = lease.editTargets
     try {
       const packet = lease.packet
-      const worktree = createWorkerWorktree(this.repoRoot, this.missionId, lease.workerId)
+      const worktree = await createWorkerWorktree(this.repoRoot, this.missionId, lease.workerId)
+      // Fail-fast again: a sibling may stop while git sets up the worktree (the finally cleans it).
+      if (isCancelled(slot)) {
+        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first' }, `${taskId}: cancelled before it started`)
+        verdict = { kind: 'CANCELLED', taskId }
+        return verdict
+      }
       await this.setTask(taskId, { status: 'ACTIVE', current_action: 'starting', turn: 0, step_context_tokens: 0 }, `${taskId}: started (${runId})`)
       const board = readBoard(this.repoRoot)
       const files = loadInjectedFiles(this.repoRoot, lease.stagingHead, packet)
@@ -2503,7 +2509,7 @@ export class SwarmEngine {
   }
 
   private async supervisorVerifyClaim(worktree: string, packet: TaskPacket, runId: string): Promise<{ files: string[]; summary: string } | undefined> {
-    const touched = changedPathsIn(worktree, packet.edit_targets)
+    const touched = await changedPathsIn(worktree, packet.edit_targets)
     if (touched.length === 0) return undefined
     const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-supervisor-verify.log`)
     const run = await runDeterministicCommand({
@@ -2531,7 +2537,7 @@ export class SwarmEngine {
     const packet = lease.packet
     const taskId = lease.taskId
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
-    const touched = changedPathsIn(worktree, packet.edit_targets)
+    const touched = await changedPathsIn(worktree, packet.edit_targets)
     if (touched.length === 0) return undefined
     const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-turn-limit-verify.log`)
     const run = await runDeterministicCommand({
@@ -3100,7 +3106,7 @@ export class SwarmEngine {
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`UNVERIFIED_FINAL_EDIT: ${runId} edited after its last passing run_verify; the gate verified the final bytes itself (exit 0)`, 600) })
       })
     }
-    const commit = commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`, { verifyOutputs: !disabled })
+    const commit = await commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`, { verifyOutputs: !disabled })
     await this.setTask(taskId, { status: 'VERIFYING', current_action: commit.committed ? 'verified; awaiting merge' : 'verified; no changes' }, `${taskId}: verified`)
     return { kind: 'READY', taskId, lease }
   }

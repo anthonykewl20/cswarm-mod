@@ -336,7 +336,7 @@ describe('board-store', () => {
 // worktree-manager
 
 describe('worktree-manager', () => {
-  it('merges two workers into swarm/<id> via _staging while the dirty primary checkout on feat/local-wip stays untouched', () => {
+  it('merges two workers into swarm/<id> via _staging while the dirty primary checkout on feat/local-wip stays untouched', async () => {
     const repo = srcRepo()
     repo.git('checkout', '-q', '-b', 'feat/local-wip')
     repo.write('src/a.ts', 'export const a = "my uncommitted wip"\n')
@@ -361,8 +361,8 @@ describe('worktree-manager', () => {
 
     const t1 = packetOf({ id: 't1', edits: ['src/a.ts'] })
     const t2 = packetOf({ id: 't2', edits: ['src/b.ts', 'src/new.ts'] })
-    const w1 = createWorkerWorktree(repo.root, MISSION_ID, t1.worker_id)
-    const w2 = createWorkerWorktree(repo.root, MISSION_ID, t2.worker_id)
+    const w1 = await createWorkerWorktree(repo.root, MISSION_ID, t1.worker_id)
+    const w2 = await createWorkerWorktree(repo.root, MISSION_ID, t2.worker_id)
     expect([w1.branchName, w2.branchName]).toEqual([`swarm-wt/${MISSION_ID}/w1-t1`, `swarm-wt/${MISSION_ID}/w1-t2`])
     expect([w1.baseCommit, w2.baseCommit]).toEqual([before.head, before.head])
     // Both namespaces coexist: no refs/heads/swarm/<id> file-vs-directory collision.
@@ -379,9 +379,9 @@ describe('worktree-manager', () => {
     gitIn(w2.worktreePath, 'add', '-A')
     gitIn(w2.worktreePath, 'commit', '-qm', 'w2: csv b')
 
-    const m1 = mergeWorkerIntoStaging(repo.root, MISSION_ID, t1)
+    const m1 = await mergeWorkerIntoStaging(repo.root, MISSION_ID, t1)
     expect(m1).toMatchObject({ ok: true, merged: true, noOp: false })
-    const m2 = mergeWorkerIntoStaging(repo.root, MISSION_ID, t2)
+    const m2 = await mergeWorkerIntoStaging(repo.root, MISSION_ID, t2)
     expect(m2).toMatchObject({ ok: true, merged: true, noOp: false })
     if (!m2.ok) throw new Error('unreachable')
 
@@ -395,17 +395,17 @@ describe('worktree-manager', () => {
     // Worker worktrees and branches are gone; only the staging branch remains.
     expect(existsSync(w1.worktreePath) || existsSync(w2.worktreePath)).toBe(false)
     expect(repo.git('for-each-ref', '--format=%(refname)', 'refs/heads/swarm', 'refs/heads/swarm-wt')).toBe(`refs/heads/${STAGING}`)
-    expect(finalizeWaveStagingHead(repo.root, MISSION_ID)).toBe(m2.mergedCommit)
+    expect(await finalizeWaveStagingHead(repo.root, MISSION_ID)).toBe(m2.mergedCommit)
 
     expect(snapshot()).toEqual(before)
     expect(repo.git('status', '--porcelain=v1', '--untracked-files=all')).not.toContain('.swarm')
   })
 
-  it('capturePartialDiff keeps committed, unstaged and untracked work without touching the worker index; abort cleans up', () => {
+  it('capturePartialDiff keeps committed, unstaged and untracked work without touching the worker index; abort cleans up', async () => {
     const repo = srcRepo()
     const base = repo.git('rev-parse', 'HEAD')
     initStagingWorktree(repo.root, MISSION_ID, base)
-    const w = createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
+    const w = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
     writeFileSync(join(w.worktreePath, 'src/a.ts'), 'export const a = "committed"\n')
     gitIn(w.worktreePath, 'commit', '-qam', 'committed but unmerged')
     writeFileSync(join(w.worktreePath, 'src/b.ts'), 'export const b = "unstaged"\n')
@@ -432,40 +432,40 @@ describe('worktree-manager', () => {
     expect(repo.git('rev-parse', `refs/heads/${STAGING}`)).toBe(stagingHead)
 
     // A clean worker writes the deterministic no-changes marker.
-    const clean = createWorkerWorktree(repo.root, MISSION_ID, 'w1-t9')
+    const clean = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t9')
     const none = capturePartialDiff(repo.root, 't9', clean.worktreePath, clean.baseCommit)
     expect(none.hasChanges).toBe(false)
     expect(readFileSync(none.diffPath, 'utf8')).toBe(`# no changes (task t9, base ${clean.baseCommit})\n`)
   })
 
-  it('fails closed on edits outside edit_targets, symlinks, and a dirty worktree, preserving the partial diff', () => {
+  it('fails closed on edits outside edit_targets, symlinks, and a dirty worktree, preserving the partial diff', async () => {
     const repo = srcRepo()
     const base = repo.git('rev-parse', 'HEAD')
     initStagingWorktree(repo.root, MISSION_ID, base)
     const stagingHead = () => repo.git('rev-parse', `refs/heads/${STAGING}`)
 
     const rogue = packetOf({ id: 'rogue', edits: ['src/a.ts'] })
-    const wr = createWorkerWorktree(repo.root, MISSION_ID, rogue.worker_id)
+    const wr = await createWorkerWorktree(repo.root, MISSION_ID, rogue.worker_id)
     writeFileSync(join(wr.worktreePath, 'src/a.ts'), 'export const a = "ok"\n')
     writeFileSync(join(wr.worktreePath, 'src/b.ts'), 'export const b = "not mine"\n')
     gitIn(wr.worktreePath, 'commit', '-qam', 'touches b too')
-    const r1 = mergeWorkerIntoStaging(repo.root, MISSION_ID, rogue)
+    const r1 = await mergeWorkerIntoStaging(repo.root, MISSION_ID, rogue)
     expect(r1).toMatchObject({ ok: false, code: 'UNAUTHORIZED_FILE_MODIFICATION', offendingFiles: ['src/b.ts'] })
     expect(readFileSync(join(repo.root, '.swarm', 'logs', 'rogue.partial.diff'), 'utf8')).toContain('not mine')
     expect(stagingHead()).toBe(base)
 
     const linker = packetOf({ id: 'linker', edits: ['src/link.ts'] })
-    const wl = createWorkerWorktree(repo.root, MISSION_ID, linker.worker_id)
+    const wl = await createWorkerWorktree(repo.root, MISSION_ID, linker.worker_id)
     symlinkSync('/etc/passwd', join(wl.worktreePath, 'src/link.ts'))
     gitIn(wl.worktreePath, 'add', '-A')
     gitIn(wl.worktreePath, 'commit', '-qm', 'symlink')
-    expect(mergeWorkerIntoStaging(repo.root, MISSION_ID, linker)).toMatchObject({ ok: false, code: 'UNAUTHORIZED_FILE_MODIFICATION', offendingFiles: ['src/link.ts'] })
+    expect(await mergeWorkerIntoStaging(repo.root, MISSION_ID, linker)).toMatchObject({ ok: false, code: 'UNAUTHORIZED_FILE_MODIFICATION', offendingFiles: ['src/link.ts'] })
 
     const sloppy = packetOf({ id: 'sloppy', edits: ['src/a.ts'] })
-    const ws = createWorkerWorktree(repo.root, MISSION_ID, sloppy.worker_id)
+    const ws = await createWorkerWorktree(repo.root, MISSION_ID, sloppy.worker_id)
     writeFileSync(join(ws.worktreePath, 'src/a.ts'), 'export const a = "forgot to commit"\n')
     writeFileSync(join(ws.worktreePath, 'src/stray.ts'), 'stray\n')
-    const r3 = mergeWorkerIntoStaging(repo.root, MISSION_ID, sloppy)
+    const r3 = await mergeWorkerIntoStaging(repo.root, MISSION_ID, sloppy)
     expect(r3).toMatchObject({ ok: false, code: 'DIRTY_WORKER_WORKTREE', offendingFiles: ['src/a.ts', 'src/stray.ts'] })
     const sloppyDiff = readFileSync(join(repo.root, '.swarm', 'logs', 'sloppy.partial.diff'), 'utf8')
     expect(sloppyDiff).toContain('forgot to commit')
@@ -474,21 +474,21 @@ describe('worktree-manager', () => {
     expect(gitIn(stagingWorktreePath(repo.root), 'status', '--porcelain')).toBe('')
   })
 
-  it('aborts a conflicting merge, leaves _staging clean at its previous HEAD, and reports the conflicting files', () => {
+  it('aborts a conflicting merge, leaves _staging clean at its previous HEAD, and reports the conflicting files', async () => {
     const repo = srcRepo()
     initStagingWorktree(repo.root, MISSION_ID, repo.git('rev-parse', 'HEAD'))
     const first = packetOf({ id: 'first', edits: ['src/shared.ts'] })
     const second = packetOf({ id: 'second', edits: ['src/shared.ts'] })
-    const w1 = createWorkerWorktree(repo.root, MISSION_ID, first.worker_id)
-    const w2 = createWorkerWorktree(repo.root, MISSION_ID, second.worker_id)
+    const w1 = await createWorkerWorktree(repo.root, MISSION_ID, first.worker_id)
+    const w2 = await createWorkerWorktree(repo.root, MISSION_ID, second.worker_id)
     writeFileSync(join(w1.worktreePath, 'src/shared.ts'), 'export const shared = "first"\n')
     gitIn(w1.worktreePath, 'commit', '-qam', 'first')
     writeFileSync(join(w2.worktreePath, 'src/shared.ts'), 'export const shared = "second"\n')
     gitIn(w2.worktreePath, 'commit', '-qam', 'second')
 
-    const ok = mergeWorkerIntoStaging(repo.root, MISSION_ID, first)
+    const ok = await mergeWorkerIntoStaging(repo.root, MISSION_ID, first)
     if (!ok.ok) throw new Error(`first merge failed: ${ok.message}`)
-    const conflict = mergeWorkerIntoStaging(repo.root, MISSION_ID, second)
+    const conflict = await mergeWorkerIntoStaging(repo.root, MISSION_ID, second)
     expect(conflict).toMatchObject({ ok: false, code: 'MERGE_CONFLICT', conflictingFiles: ['src/shared.ts'], stagingHead: ok.mergedCommit })
     const staging = stagingWorktreePath(repo.root)
     expect(gitIn(staging, 'status', '--porcelain', '--untracked-files=all')).toBe('')
@@ -499,7 +499,7 @@ describe('worktree-manager', () => {
     expect(existsSync(w2.worktreePath)).toBe(true)
   })
 
-  it('target-repo hooks (Husky core.hooksPath, pre-merge-commit, commit-msg) never block supervisor commits and merges', () => {
+  it('target-repo hooks (Husky core.hooksPath, pre-merge-commit, commit-msg) never block supervisor commits and merges', async () => {
     const repo = srcRepo()
     repo.write('.husky/pre-commit', '#!/bin/sh\necho husky-blocked >&2\nexit 1\n')
     repo.write('.husky/commit-msg', '#!/bin/sh\nexit 1\n')
@@ -509,22 +509,22 @@ describe('worktree-manager', () => {
     repo.git('config', 'core.hooksPath', '.husky')
     initStagingWorktree(repo.root, MISSION_ID, repo.git('rev-parse', 'HEAD'))
     const task = packetOf({ id: 'hooked', edits: ['src/a.ts'] })
-    const w = createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
+    const w = await createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
     writeFileSync(join(w.worktreePath, 'src/a.ts'), 'export const a = "hooked"\n')
     writeFileSync(join(w.worktreePath, 'build-artifact.log'), 'left by verify_cmd\n')
-    const commit = commitWorkerEditTargets(repo.root, MISSION_ID, task)
+    const commit = await commitWorkerEditTargets(repo.root, MISSION_ID, task)
     expect(commit).toMatchObject({ committed: true, committedPaths: ['src/a.ts'], discardedPaths: ['build-artifact.log'] })
     expect(existsSync(join(w.worktreePath, 'build-artifact.log'))).toBe(false)
-    const merged = mergeWorkerIntoStaging(repo.root, MISSION_ID, task)
+    const merged = await mergeWorkerIntoStaging(repo.root, MISSION_ID, task)
     expect(merged).toMatchObject({ ok: true, merged: true })
     expect(gitIn(stagingWorktreePath(repo.root), 'show', 'HEAD:src/a.ts')).toBe('export const a = "hooked"')
   })
 
-  it('reports MERGE_FAILED (not MERGE_CONFLICT) when git merge fails without unmerged entries, leaving _staging intact', () => {
+  it('reports MERGE_FAILED (not MERGE_CONFLICT) when git merge fails without unmerged entries, leaving _staging intact', async () => {
     const repo = srcRepo()
     initStagingWorktree(repo.root, MISSION_ID, repo.git('rev-parse', 'HEAD'))
     const task = packetOf({ id: 'locked', edits: ['src/a.ts'] })
-    const w = createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
+    const w = await createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
     writeFileSync(join(w.worktreePath, 'src/a.ts'), 'export const a = "locked"\n')
     gitIn(w.worktreePath, 'commit', '-qam', 'locked')
     const staging = stagingWorktreePath(repo.root)
@@ -532,7 +532,8 @@ describe('worktree-manager', () => {
     const indexPath = gitIn(staging, 'rev-parse', '--path-format=absolute', '--git-path', 'index')
     writeFileSync(`${indexPath}.lock`, '')
     try {
-      const failed = mergeWorkerIntoStaging(repo.root, MISSION_ID, task)
+      // A lock that is never released: every retry is refused (zero backoff keeps the test quick).
+      const failed = await mergeWorkerIntoStaging(repo.root, MISSION_ID, task, { git: { random: () => 0 } })
       expect(failed).toMatchObject({ ok: false, code: 'MERGE_FAILED', stagingHead: head })
       if (failed.ok) throw new Error('unreachable')
       expect(failed.conflictingFiles).toBeUndefined()
@@ -542,16 +543,16 @@ describe('worktree-manager', () => {
     }
     expect(gitIn(staging, 'rev-parse', 'HEAD')).toBe(head)
     // The next merge first clears the MERGE_HEAD git left behind, then succeeds.
-    expect(mergeWorkerIntoStaging(repo.root, MISSION_ID, task)).toMatchObject({ ok: true, merged: true })
+    expect(await mergeWorkerIntoStaging(repo.root, MISSION_ID, task)).toMatchObject({ ok: true, merged: true })
     expect(gitIn(staging, 'status', '--porcelain', '--untracked-files=all')).toBe('')
   })
 
-  it('capturePartialDiff force-stages an assigned edit target that a broad .gitignore rule hides', () => {
+  it('capturePartialDiff force-stages an assigned edit target that a broad .gitignore rule hides', async () => {
     const repo = srcRepo()
     repo.write('.gitignore', 'generated/\n*.gen.ts\n')
     repo.commit('ignore generated')
     initStagingWorktree(repo.root, MISSION_ID, repo.git('rev-parse', 'HEAD'))
-    const w = createWorkerWorktree(repo.root, MISSION_ID, 'w1-gen')
+    const w = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-gen')
     writeFileSync(join(w.worktreePath, 'src/out.gen.ts'), 'export const generated = 1\n')
     writeFileSync(join(w.worktreePath, 'src/other.gen.ts'), 'not assigned\n')
     const without = capturePartialDiff(repo.root, 'gen0', w.worktreePath, w.baseCommit)
@@ -581,14 +582,14 @@ describe('worktree-manager', () => {
       tasks: { H1: recordOf(scout, 1), H2: recordOf(snooper, 1) },
     })
     initStagingWorktree(repo.root, MISSION_ID, base)
-    createWorkerWorktree(repo.root, MISSION_ID, scout.worker_id)
-    expect(mergeWorkerIntoStaging(repo.root, MISSION_ID, scout)).toEqual({ ok: true, merged: false, noOp: true, mergedCommit: base, stagingHead: base })
+    await createWorkerWorktree(repo.root, MISSION_ID, scout.worker_id)
+    expect(await mergeWorkerIntoStaging(repo.root, MISSION_ID, scout)).toEqual({ ok: true, merged: false, noOp: true, mergedCommit: base, stagingHead: base })
 
-    const ws = createWorkerWorktree(repo.root, MISSION_ID, snooper.worker_id)
+    const ws = await createWorkerWorktree(repo.root, MISSION_ID, snooper.worker_id)
     writeFileSync(join(ws.worktreePath, 'src/a.ts'), 'haiku must not write\n')
-    expect(mergeWorkerIntoStaging(repo.root, MISSION_ID, snooper)).toMatchObject({ ok: false, code: 'UNAUTHORIZED_FILE_MODIFICATION', offendingFiles: ['src/a.ts'] })
+    expect(await mergeWorkerIntoStaging(repo.root, MISSION_ID, snooper)).toMatchObject({ ok: false, code: 'UNAUTHORIZED_FILE_MODIFICATION', offendingFiles: ['src/a.ts'] })
 
-    const merged = finalizeWaveStagingHead(repo.root, MISSION_ID)
+    const merged = await finalizeWaveStagingHead(repo.root, MISSION_ID)
     expect(merged).toBe(base)
     const board = await updateBoard(repo.root, draft => {
       draft.wave_number = 1
@@ -816,11 +817,11 @@ describe('spawn-gate', () => {
     const fx = await gateFixture()
     const gate = new SpawnGate({ repoRoot: fx.root })
     const lease = await gate.admit({ taskId: 'T1', waveNumber: 1 })
-    const worker = createWorkerWorktree(fx.root, MISSION_ID, lease.workerId)
+    const worker = await createWorkerWorktree(fx.root, MISSION_ID, lease.workerId)
     writeFileSync(join(worker.worktreePath, 'src/t1.ts'), 'export const t1 = true\n')
     gitIn(worker.worktreePath, 'add', '-A')
     gitIn(worker.worktreePath, 'commit', '-qm', 't1')
-    const merge = mergeWorkerIntoStaging(fx.root, MISSION_ID, lease.packet)
+    const merge = await mergeWorkerIntoStaging(fx.root, MISSION_ID, lease.packet)
     expect(merge).toMatchObject({ ok: true, merged: true })
     lease.release()
     expect(await rejectionCode(gate.admit({ taskId: 'T2', waveNumber: 1 }))).toBe('STALE_RECEIPT_COMMIT')

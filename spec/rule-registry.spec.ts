@@ -227,27 +227,27 @@ describe('a rule toggled in the registry changes plan-check and spawn-gate toget
 
 describe('the proof-artifact grant is the executor scope check', () => {
   /** Commits a worker that edited its target plus `extra`, with verify outputs on; returns [committed, discarded]. */
-  function commitWith(id: string, extra: string): [string[], string[]] {
+  async function commitWith(id: string, extra: string): Promise<[string[], string[]]> {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     repo.commit('src')
     initStagingWorktree(repo.root, MISSION_ID, repo.git('rev-parse', 'HEAD'))
     const task = { task_id: id, worker_id: `w1-${id}`, edit_targets: ['src/a.ts'] } as TaskPacket
-    const worker = createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
+    const worker = await createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
     writeFileSync(join(worker.worktreePath, 'src/a.ts'), 'export const a = 2\n')
     mkdirSync(join(worker.worktreePath, extra, '..'), { recursive: true })
     writeFileSync(join(worker.worktreePath, extra), 'row\n')
-    const commit = commitWorkerEditTargets(repo.root, MISSION_ID, task, undefined, { verifyOutputs: true })
+    const commit = await commitWorkerEditTargets(repo.root, MISSION_ID, task, undefined, { verifyOutputs: true })
     return [commit.committedPaths, commit.discardedPaths]
   }
 
-  it('the executor keeps what the registry grant allows and discards what it does not', () => {
-    expect(commitWith('g1', 'verify/ledger.tsv')).toEqual([['src/a.ts', 'verify/ledger.tsv'], []])
+  it('the executor keeps what the registry grant allows and discards what it does not', async () => {
+    expect(await commitWith('g1', 'verify/ledger.tsv')).toEqual([['src/a.ts', 'verify/ledger.tsv'], []])
     const narrowed = vi.spyOn(PROOF_ARTIFACT_GRANT_RULE, 'grants').mockReturnValue(false)
     try {
-      expect(commitWith('g2', 'verify/ledger.tsv')).toEqual([['src/a.ts'], ['verify/ledger.tsv']])
+      expect(await commitWith('g2', 'verify/ledger.tsv')).toEqual([['src/a.ts'], ['verify/ledger.tsv']])
       narrowed.mockImplementation(({ file }) => file === 'docs/proof.md')
-      expect(commitWith('g3', 'docs/proof.md')).toEqual([['docs/proof.md', 'src/a.ts'], []])
+      expect(await commitWith('g3', 'docs/proof.md')).toEqual([['docs/proof.md', 'src/a.ts'], []])
     } finally {
       narrowed.mockRestore()
     }
