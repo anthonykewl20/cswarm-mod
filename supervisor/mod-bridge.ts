@@ -12,16 +12,15 @@ import { join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
 import { validateMissionPacket } from '../shared/schemas'
-import type { BoardState, BoardStatus, MissionPacket } from '../shared/schemas'
+import type { BoardState, MissionPacket } from '../shared/schemas'
+import { isActive, isArchivable, isTerminal } from '../shared/status'
 import { formatTokenLedgerReport, initialUiState } from '../shared/ui-state'
-import { ARCHIVABLE_BOARD_STATUSES, boardExists, isSupervisorAlive, newestArchivedBoard, readBoard } from './board-store'
+import { boardExists, isSupervisorAlive, newestArchivedBoard, readBoard } from './board-store'
 import { validateMission } from './mission-validate'
 import { CswarmError, ensureSwarmRoot, messageOf, resolveCommit, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 
 export const PROPOSED_MISSION_FILE = 'proposed-mission.json'
 export const PROPOSAL_SCHEMA = 'cswarm-proposal/1'
-/** Board statuses after which no supervisor will touch the board again. */
-export const TERMINAL_BOARD_STATUSES: readonly BoardStatus[] = ['ABORTED', 'DONE', 'FAILED']
 
 export function proposedMissionPath(repoRoot: string): string {
   return join(repoRoot, '.swarm', PROPOSED_MISSION_FILE)
@@ -136,7 +135,8 @@ function assertNoDrift(repoRoot: string, baseCommit: string): void {
 
 /**
  * A board that blocks a new run: a live supervisor or an orphaned run. A finished board (DONE,
- * BLOCKED, FAILED, ABORTED) does not: the launch archives it before the new board is made.
+ * BLOCKED, FAILED, NEEDS_USER, ABORTED: isArchivable) does not: the launch archives it before
+ * the new board is made. Since #4 a NEEDS_USER board is archived as it is, not as an orphan.
  */
 function assertNoActiveRun(repoRoot: string): void {
   if (!boardExists(repoRoot)) return
@@ -147,7 +147,7 @@ function assertNoActiveRun(repoRoot: string): void {
     throw new CswarmError('BOARD_EXISTS', `.swarm/board.json exists but is unreadable: ${messageOf(error)}`)
   }
   const alive = board.supervisor_pid !== undefined && board.supervisor_pid !== process.pid && isSupervisorAlive(board)
-  if (ARCHIVABLE_BOARD_STATUSES.includes(board.status)) return
+  if (isArchivable('board', board.status)) return
   if (alive) {
     throw new CswarmError('ALREADY_RUNNING', `mission ${board.mission.mission_id} is ${board.status} under supervisor pid ${board.supervisor_pid ?? '?'}`)
   }
@@ -244,7 +244,7 @@ export function modStatus(repo: string): ModStatus {
   const ui = {
     ...initialUiState(false),
     missionId: board.mission.mission_id,
-    phase: TERMINAL_BOARD_STATUSES.includes(board.status) ? ('DONE' as const) : ('ORPHAN_RECOVERY' as const),
+    phase: isTerminal('board', board.status) ? ('DONE' as const) : ('ORPHAN_RECOVERY' as const),
     agentLedger: board.agent_ledger,
     deterministicSteps: board.deterministic_zero_token_steps,
   }
@@ -257,7 +257,8 @@ export function modStatus(repo: string): ModStatus {
   }
   return {
     hasBoard: true,
-    isOrphaned: !TERMINAL_BOARD_STATUSES.includes(board.status) && !supervisorAlive,
+    // #4 (audit F17): only an active board can be orphaned; a BLOCKED / NEEDS_USER run ended on its own.
+    isOrphaned: isActive('board', board.status) && !supervisorAlive,
     supervisorAlive,
     board,
     formattedLedger: formatTokenLedgerReport(ui),

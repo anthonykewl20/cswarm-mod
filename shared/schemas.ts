@@ -35,6 +35,9 @@ import type { RepoPathOptions } from './canonical'
 import { deriveCapStatus } from './context-zone'
 import { editSlicesErrors } from './edit-slices'
 import type { EditSlices } from './edit-slices'
+import { BOARD_STATUSES, TASK_PROGRESS_STATUSES, TERMINAL_BOARD_STATUSES } from './status'
+
+export { BOARD_STATUSES, TASK_PROGRESS_STATUSES } from './status'
 
 export type {
   AgentTokenLedgerEntry,
@@ -1483,18 +1486,6 @@ export const WAVE_PHASES: readonly WavePhase[] = [
   'MERGED',
   'BLOCKED',
 ]
-export const TASK_PROGRESS_STATUSES: readonly TaskProgressStatus[] = [
-  'QUEUED',
-  'ACTIVE',
-  'VERIFYING',
-  'DONE',
-  'FIXING',
-  'SOFT_CAPPED',
-  'HARD_CAPPED',
-  'NEED_CONTEXT',
-  'FAILED',
-  'ABORTED',
-]
 export const LEDGER_ROLES: readonly LedgerRole[] = ['scout', 'orchestrator', 'worker', 'fix_worker', 'reviewer']
 export const LEDGER_TIERS: readonly LedgerTier[] = ['scout', 'haiku', 'sonnet', 'opus_orchestrator', 'opus_reviewer']
 export const LEDGER_CAP_STATUSES: readonly LedgerCapStatus[] = ['OK', 'WARN', 'SOFT_CAPPED', 'HARD_CAPPED']
@@ -1905,19 +1896,6 @@ export type BoardState = {
   plan_generation?: number
 }
 
-export const BOARD_STATUSES: readonly BoardStatus[] = [
-  'PROPOSED',
-  'APPROVED',
-  'RUNNING',
-  'REVIEWING',
-  'WAVE_ROLLOVER',
-  'BLOCKED',
-  'NEEDS_USER',
-  'ABORTING',
-  'ABORTED',
-  'DONE',
-  'FAILED',
-]
 const DECIDERS = ['user', 'orchestrator', 'reviewer', 'supervisor'] as const
 const REVIEW_VERDICTS = ['PASS', 'FAIL'] as const
 const GIT_REF = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._/-]+(?<![./])$/
@@ -3271,7 +3249,8 @@ export function validateTelemetryOutcome(value: unknown): ValidationResult<Telem
 }
 
 /** v0.1.16: one mission-level terminal row of outcomes.jsonl (distinct from the per-attempt rows). */
-export const MISSION_OUTCOME_STATUSES = ['DONE', 'FAILED', 'BLOCKED', 'NEEDS_USER', 'ABORTED'] as const
+/** A mission row's terminal status: the board's terminal statuses (shared/status.ts). */
+export const MISSION_OUTCOME_STATUSES = TERMINAL_BOARD_STATUSES
 export type MissionOutcome = {
   record_kind: 'mission'
   mission_id: string

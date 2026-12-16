@@ -15,7 +15,7 @@ import { proposeMission } from '../supervisor/mod-bridge'
 import { requestAbort } from '../supervisor/swarm-engine'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, WORKER_HEADER_MAX_CHARS } from '../supervisor/tier-prompts'
 import type { AgentTransportRequest } from '../supervisor/transport'
-import { CLI, MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, ofType, planVia, policy, repoWith, runMission, writeText } from './engine-fixtures'
+import { CLI, MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, forgeBoard, missionOf, ofType, planVia, policy, repoWith, runMission, writeText } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork, runCli, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -215,7 +215,8 @@ describe('0.4 proposal, approval gate and CLI JSON modes', () => {
     const facts = proposeMission(repo.root, mission())
     expect(facts.ok).toBe(true)
     const hash = facts.mission_hash as string
-    await updateBoard(repo.root, draft => {
+    // #4: a DONE board never runs again through updateBoard, so the live run is forged.
+    forgeBoard(repo.root, draft => {
       draft.status = 'RUNNING'
       draft.supervisor_pid = process.pid
     })

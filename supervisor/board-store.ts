@@ -20,6 +20,7 @@ import {
 import { join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
+import { canTransition, isArchivable, isStatus } from '../shared/status'
 import {
   anchorHashPreimage,
   clampCurrentAction,
@@ -443,7 +444,7 @@ const IMMUTABLE_FIELDS: readonly { name: string; get: (board: BoardState) => unk
   { name: 'started_at', get: board => board.started_at },
 ]
 
-/** Throws if `next` changed a field that is fixed at init, the anchor, or dropped a ledger entry. */
+/** Throws if `next` changed a field that is fixed at init, the anchor, dropped a ledger entry, or made an illegal status move. */
 export function assertBoardTransition(previous: BoardState, next: BoardState): void {
   for (const field of IMMUTABLE_FIELDS) {
     const before = field.get(previous)
@@ -478,6 +479,11 @@ export function assertBoardTransition(previous: BoardState, next: BoardState): v
   const missing = previous.agent_ledger.map(entry => entry.agent_run_id).filter(id => !nextIds.has(id))
   if (missing.length > 0) {
     throw new CswarmError('LEDGER_ENTRY_DELETED', `agent_ledger is append-only; the update removes ${missing.join(', ')}`, missing)
+  }
+  // #4 (audit F35): the status moves only along shared/status.ts's table (a DONE board never runs again).
+  // An unknown status is left to the schema check, which names it.
+  if (isStatus('board', previous.status) && isStatus('board', next.status) && !canTransition('board', previous.status, next.status)) {
+    throw new CswarmError('INVARIANT', `illegal board status transition ${previous.status} -> ${next.status} (mission ${previous.mission.mission_id})`)
   }
 }
 
@@ -568,8 +574,6 @@ export function finalizeActiveLedger(ledger: readonly AgentTokenLedgerEntry[], l
   })
 }
 
-/** Board statuses no supervisor resumes: such a board is archived before the next mission starts. */
-export const ARCHIVABLE_BOARD_STATUSES: readonly BoardStatus[] = ['DONE', 'BLOCKED', 'FAILED', 'ABORTED']
 /** The run files that move into `.swarm/history/<ts>-<mission_id>-<run_id>/` (telemetry, cache, lessons.jsonl and the key stay). */
 /**
  * v0.1.18: the run's terminal event (DONE / BLOCKED / NEEDS_USER) with the board's run_id, so a
@@ -674,7 +678,7 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     const missionId = board.mission.mission_id
     const pid = board.supervisor_pid
     const alive = isSupervisorAlive(board)
-    const terminal = ARCHIVABLE_BOARD_STATUSES.includes(board.status)
+    const terminal = isArchivable('board', board.status)
     // v0.1.18: a terminal status is written before the supervisor saves its ledger and report and
     // removes _staging; it clears supervisor_pid as its very last step. Archiving under it let its
     // teardown remove the next run's _staging. (This process's own pid is never "another" supervisor.)
@@ -821,7 +825,7 @@ export async function archiveIfTerminal(repoRoot: string, options: { now?: Date 
   } catch {
     return undefined
   }
-  if (!ARCHIVABLE_BOARD_STATUSES.includes(board.status)) return undefined
+  if (!isArchivable('board', board.status)) return undefined
   return archiveTerminalBoard(repoRoot, options)
 }
 

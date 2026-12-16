@@ -3,6 +3,7 @@
 // still hold, and the model, effort and tools the policy pins for its tier. Nothing here asks a
 // model anything.
 import { auditTaskPacket } from '../shared/task-audit'
+import { acceptsWork } from '../shared/status'
 import { validateBudgetReceipt } from '../shared/schemas'
 import type { BudgetPolicy, BudgetReceipt, TaskPacket, WorkerTier } from '../shared/schemas'
 import { readBoard } from './board-store'
@@ -139,7 +140,7 @@ export class SpawnGate {
     }
     this.active.set(taskId, task.worker_id)
 
-    if (['ABORTING', 'ABORTED', 'DONE', 'FAILED'].includes(board.status)) {
+    if (!acceptsWork(board.status)) {
       fail('BOARD_NOT_RUNNING', `the board is ${board.status}; no worker may start`)
     }
     if (progress.status === 'DONE') fail('TASK_ALREADY_COMPLETED', `task ${taskId} is already DONE`)

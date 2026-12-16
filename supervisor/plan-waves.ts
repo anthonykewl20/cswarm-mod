@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
+import { acceptsWork } from '../shared/status'
 import {
   CANDIDATE_EXTRA_FIELDS,
   DEFAULT_TASK_MODE,
@@ -1118,7 +1119,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     if (previous.wave_number !== from - 1) {
       fail([{ code: 'BOARD_NOT_PLANNABLE', message: `the board is at wave ${previous.wave_number}; waves from ${from} can be re-planned only between waves ${from - 1} and ${from}` }])
     }
-    if (['ABORTING', 'ABORTED', 'DONE', 'FAILED', 'BLOCKED'].includes(previous.status)) {
+    if (!acceptsWork(previous.status)) {
       fail([{ code: 'BOARD_NOT_PLANNABLE', message: `the board is ${previous.status}` }])
     }
     const kept = previous.waves.slice(0, from - 1)

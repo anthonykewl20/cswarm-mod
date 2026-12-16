@@ -254,6 +254,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
   PREREQUISITE: [
     // A stale approval: the plan changed after the user approved it, so the user re-approves.
     'MISSION_HASH_MISMATCH',
+    // /swarm-abort on a held (BLOCKED/NEEDS_USER) board: the user answers or resets instead (#4).
+    'ABORT_REFUSED',
     // Plan blockers as report_plan_blocker records them (bare) and the task audit's sandbox refusal.
     'AMBIGUOUS_REQUIREMENT',
     'MISSING_TICKET_SPEC',
@@ -370,6 +372,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PLAN_GENERATION_ROLLBACK',
     'RECEIPT_EDIT_SLICES_TAMPERED',
     'RECEIPT_SPEC_CARD_TAMPERED',
+    // An illegal status transition refused by shared/status.ts (#4).
+    'INVARIANT',
   ],
 }
 

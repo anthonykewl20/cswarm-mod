@@ -25,6 +25,7 @@ import { breakingTestEditsAllowed, missionAnchorTexts } from './breaking-edits'
 import { computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
 import { addTokenCounts, estimateTokens, ledgerCountsFromModelUsage, sumTokenCounts, zeroTokenCounts } from './schemas'
 import type { AgentUsageEvent, BoardState, MissionPacket, ProgressEvent, ProofCheckTally, ProofSummaryFacts, StagingFacts, SwarmEvent, SwarmEventType } from './schemas'
+import { isAbortablePhase, isRunActivePhase, isStoppedPhase, isUnfinishedTaskProgress } from './status'
 
 export { WARN_AT, computeContextZone, deriveCapStatus, gaugeFamily } from './context-zone'
 export type {
@@ -166,21 +167,9 @@ export type SwarmUiAction =
   | { type: 'RUN_REATTACHED'; board: BoardState; phase: SwarmPhase }
   | { type: 'RESET' }
 
-const ACTIVE_PHASES: readonly SwarmPhase[] = [
-  'SCOUTING',
-  'MISSION_PROPOSED',
-  'STARTING',
-  'RUNNING',
-  'REVIEWING',
-  'WAVE_ROLLOVER',
-  'BLOCKED',
-  'NEEDS_USER',
-  'ORPHAN_RECOVERY',
-]
-
 /** Phases with something an abort can stop. */
 export function isAbortable(state: SwarmUiState): boolean {
-  return ACTIVE_PHASES.includes(state.phase)
+  return isAbortablePhase(state.phase)
 }
 
 /** Phases where events no longer move the phase (aborting or finished). */
@@ -189,10 +178,8 @@ function isSettled(phase: SwarmPhase): boolean {
 }
 
 /** Phases in which a swarm is under way: no new proposal and no second dispatch. */
-const RUN_ACTIVE_PHASES: readonly SwarmPhase[] = ['STARTING', 'RUNNING', 'REVIEWING', 'WAVE_ROLLOVER', 'ABORTING']
-
 export function isRunActive(state: Pick<SwarmUiState, 'phase'>): boolean {
-  return RUN_ACTIVE_PHASES.includes(state.phase)
+  return isRunActivePhase(state.phase)
 }
 
 /** The pending proposal can still be approved (by /approve, or a later unambiguous reply). */
@@ -744,8 +731,6 @@ function applyEvent(state: SwarmUiState, event: SwarmEvent): SwarmUiState {
   }
 }
 
-const UNFINISHED_TASK_STATUSES: readonly TaskProgressRecord['status'][] = ['QUEUED', 'ACTIVE', 'VERIFYING', 'FIXING']
-
 export function reduceUiState(state: SwarmUiState, action: SwarmUiAction): SwarmUiState {
   const next = reduceUiStateOnce(state, action)
   return next === state ? state : latchVerifying(next)
@@ -913,7 +898,7 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
       const tasksByWave: Record<string, TaskProgressRecord[]> = {}
       for (const [wave, tasks] of Object.entries(state.tasksByWave)) {
         tasksByWave[wave] = tasks.map(task =>
-          UNFINISHED_TASK_STATUSES.includes(task.status) ? { ...task, status: 'ABORTED' as const } : task,
+          isUnfinishedTaskProgress(task.status) ? { ...task, status: 'ABORTED' as const } : task,
         )
       }
       return {
@@ -1660,7 +1645,7 @@ export function paneNoticeLines(state: SwarmUiState): PaneLine[] {
   if (state.scouting && !isRunActive(state)) lines.push({ key: 'scout', text: fitLine(SCOUT_PANE_LINE), dim: true })
   const pending = state.pendingApproval
   if (pending?.status === 'STALE_ON_EDIT') lines.push({ key: 'set-aside', text: fitLine(`Draft set aside · ${pending.missionId}`), dim: true })
-  const blocked = state.phase === 'BLOCKED' || state.phase === 'ABORTED' || state.phase === 'NEEDS_USER' || state.phase === 'ORPHAN_RECOVERY'
+  const blocked = isStoppedPhase(state.phase)
   const why = state.attention ?? state.blocker?.reason ?? null
   if (why !== null && state.phase !== 'MISSION_PROPOSED') {
     const tone: PaneTone = state.phase === 'BLOCKED' || state.phase === 'ABORTED' ? 'error' : 'warning'
@@ -2124,6 +2109,7 @@ export function paneTokenLines(state: SwarmUiState, maxLines = Number.POSITIVE_I
   )
 }
 
+// status-list-ok: these are SwarmEvent types (the run's terminal events), not statuses.
 const WAKING_EVENTS: readonly SwarmEventType[] = ['BLOCKED', 'NEEDS_USER', 'DONE']
 
 /** Only events the person must act on, or the final result, start a Main Chat turn. */

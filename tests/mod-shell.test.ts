@@ -656,6 +656,48 @@ describe('zero-token commands and pane controls', () => {
     expect(ledger).toContain('1 partial on abort')
   })
 
+  test('#4 (audit F17): /swarm-abort on a stopped BLOCKED run is refused with a hint and runs no abort', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: [] } } })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    await h.feed({ ...blockedEvent, board_status: 'BLOCKED' }, { exit: { code: 1, signal: null } })
+    const refused = (await slash($, 'swarm-abort')).text ?? ''
+    expect(refused).toMatch(/^Not aborted: mission csv-export already stopped BLOCKED/)
+    expect(refused).toContain('/swarm-reset archives it')
+    expect(cliOf(h.runs)).not.toContain('abort')
+    expect(h.signals).toEqual([])
+  })
+
+  test('#4: a BLOCKED event while its supervisor still finishes: /swarm-abort is refused, nothing is signalled', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: [] } } })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    // The terminal event is out; the child has not exited yet (ledger, report, staging teardown).
+    await h.feed({ ...blockedEvent, board_status: 'BLOCKED' })
+    expect((await slash($, 'swarm-abort')).text ?? '').toMatch(/^Not aborted: mission csv-export already stopped BLOCKED/)
+    expect(h.signals).toEqual([])
+    expect(cliOf(h.runs)).not.toContain('abort')
+    expect(h.statuses[h.statuses.length - 1]).not.toBe('Swarm · Aborting')
+  })
+
+  test('#4: a BLOCKED event whose board FAILED keeps the old abort (it clears the screen)', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'FAILED', partial_diffs: [] } } })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    await h.feed(blockedEvent, { exit: { code: 1, signal: null } })
+    expect((await slash($, 'swarm-abort')).text).toMatch(/^Swarm aborted \(board failed\)/)
+    expect(cliOf(h.runs)).toContain('abort')
+  })
+
   test('the pane abort needs a confirming press within 4 s, then runs the same abort', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: [] } } })
     await start($)
@@ -1929,6 +1971,23 @@ describe('v0.1.18 a session restarted under a live supervisor reattaches to its 
     await h.clock.advance(20_000)
     await h.clock.settle()
     expect(h.prompts).toHaveLength(1)
+  })
+
+  test('#4: an attached supervisor finishing a BLOCKED board: the CLI refuses the abort and the run is not left ABORTING', async ($, on) => {
+    const refusal = 'Not aborted: mission csv-export already stopped BLOCKED. Aborting would erase its reason and re-run eligibility; /swarm-reset archives it'
+    const answers: Partial<Record<string, CliAnswer>> = { status: alive, abort: { exitCode: 1, json: { ok: false, error: { code: 'ABORT_REFUSED', message: refusal } } } }
+    const h = harness(on, answers)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    const shown = h.statuses[h.statuses.length - 1]
+    expect(shown).toMatch(/^Swarm · /)
+    // The board went BLOCKED; its supervisor is still finishing, so the poll keeps the run on screen.
+    answers.status = { json: { hasBoard: true, isOrphaned: false, supervisorAlive: true, board: { ...running, status: 'BLOCKED' as const } } }
+    await h.clock.advance(5_000)
+    await h.clock.settle()
+    expect((await slash($, 'swarm-abort')).text).toBe(refusal)
+    expect(h.signals).toEqual([])
+    expect(h.statuses[h.statuses.length - 1]).toBe(shown)
   })
 
   test('/swarm-abort signals the live supervisor through the abort CLI instead of "Nothing to abort"; no wake-up follows', async ($, on) => {

@@ -859,7 +859,7 @@ describe('swarm engine', () => {
     expect(existsSync(join(repo.root, '.swarm/wt/w1-T1'))).toBe(false)
   })
 
-  it('repeated NEED_CONTEXT: one re-measured retry, then BLOCKED; an orphaned board aborts cleanly', { timeout: SLOW }, async () => {
+  it('repeated NEED_CONTEXT: one re-measured retry, then BLOCKED; abort refuses the stopped board', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n', 'src/extra.ts': 'export const extra = 1\n' })
     const needs = { status: 'NEED_CONTEXT', files_changed: [], verify: { cmd: '', exit_code: null, passed: false, summary: '' }, notes: 'need extra', missing_files: ['src/extra.ts'] }
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]), worker: () => ({ packet: needs }) })
@@ -875,10 +875,9 @@ describe('swarm engine', () => {
     expect(board.decisions.some(decision => decision.decision.startsWith('NEED_CONTEXT T1: re-measured with src/extra.ts'))).toBe(true)
     expect(ofType(events, 'BLOCKED')[0]).toMatchObject({ task_id: 'T1' })
 
-    // No live supervisor (the pid is this process, not a separate one): abort ends the run here.
-    const aborted = await requestAbort(repo.root)
-    expect(aborted).toMatchObject({ status: 'ABORTED', signalled: false })
-    expect(readBoard(repo.root).status).toBe('ABORTED')
+    // #4 (audit F17): a BLOCKED board is no orphan. Abort is refused with a hint and the board keeps its reason.
+    await expect(requestAbort(repo.root)).rejects.toMatchObject({ code: 'ABORT_REFUSED' })
+    expect(readBoard(repo.root).status).toBe('BLOCKED')
   })
 
   it('a NEED_CONTEXT whose files do not fit is BLOCKED as OVERSIZED_NEED_CONTEXT', { timeout: SLOW }, async () => {
