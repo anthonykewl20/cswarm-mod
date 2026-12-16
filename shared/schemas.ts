@@ -1888,6 +1888,8 @@ export type BoardState = {
   tasks: Record<string, TaskProgressRecord>
   /** v0.1.17 audit: this supervisor run's id (a new one on every runMission / runFromBoard); ledger entries carry it. */
   run_id?: string
+  /** v0.2 #36: the budget measurement mode pinned when the mission started; every resume reuses it (absent on older boards). */
+  measurement_mode?: MeasurementMode
   /** Append-only for the whole run. */
   agent_ledger: AgentTokenLedgerEntry[]
   deterministic_zero_token_steps: number
@@ -1969,11 +1971,12 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
       'decisions',
       'review_cycles',
     ],
-    ['supervisor_pid', 'supervisor_start_ticks', 'escalation', 'wave_proof_gates', 'anchor_progress', 'plan_generation', 'run_id'],
+    ['supervisor_pid', 'supervisor_start_ticks', 'escalation', 'wave_proof_gates', 'anchor_progress', 'plan_generation', 'run_id', 'measurement_mode'],
   )
   if (board === undefined) return result(value, errors)
   readInt(board.plan_generation, '$.plan_generation', errors, { min: 1 })
   readString(board.run_id, '$.run_id', errors, { pattern: TOKEN_ID, patternName: 'run id' })
+  if (board.measurement_mode !== undefined) readEnum(board.measurement_mode, '$.measurement_mode', errors, MEASUREMENT_MODES)
 
   if (board.schema_version !== undefined && board.schema_version !== 1) {
     errors.push(`$.schema_version: expected 1, got ${JSON.stringify(board.schema_version) ?? describe(board.schema_version)}`)

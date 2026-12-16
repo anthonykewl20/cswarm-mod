@@ -300,6 +300,8 @@ const BOARD_FIELDS = new Set([
   'plan_generation',
   // v0.1.17 audit: the supervisor run whose ledger entries the mission row sums.
   'run_id',
+  // v0.2 #36: the measurement mode the mission is pinned to.
+  'measurement_mode',
 ])
 
 type Draft = Record<string, unknown> & { mission: BoardState['mission']; outcome_anchor: OutcomeAnchor }
@@ -1023,6 +1025,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
     ...(typeof draft.supervisor_pid === 'number' ? { supervisor_pid: draft.supervisor_pid } : {}),
     ...(typeof draft.supervisor_start_ticks === 'number' ? { supervisor_start_ticks: draft.supervisor_start_ticks } : {}),
     ...(typeof draft.run_id === 'string' ? { run_id: draft.run_id } : {}),
+    ...(draft.measurement_mode === 'exact_count_tokens' || draft.measurement_mode === 'pessimistic_fallback' ? { measurement_mode: draft.measurement_mode } : {}),
     started_at: startedAt,
     updated_at: now,
     outcome_anchor: draft.outcome_anchor,

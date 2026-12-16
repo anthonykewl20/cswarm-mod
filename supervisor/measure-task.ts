@@ -59,6 +59,7 @@ import { VERIFY_MODELS_SPEC, verifyModelBlockForTask } from './verify-model-skil
 import { renderSpecCardBlock } from './spec-card'
 import { DEFAULT_NON_RETRYABLE, runActivity } from './runtime/activity'
 import type { ActivityClock, RetryPolicy } from './runtime/activity'
+import { ErrorClass } from '../shared/errors'
 import { DOWNGRADED_ONE_WAY_DOOR_RULE, SLICE_WINDOW_FILE_MIN_TOKENS, SLICE_WINDOW_TOO_WIDE, SLICE_WINDOW_TOO_WIDE_RULE, WORKLOAD_RULES, evaluateRule, isBlocking, sliceWindowTooWideMessage } from './gates/rules'
 import type { PlanCheckTask, RuleFinding, SliceWindowFact, WorkloadFacts } from './gates/rules'
 import { repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
@@ -114,6 +115,8 @@ export type MeasureOptions = {
   /** Injected time and jitter for the count_tokens retries (tests); default the system clock. */
   clock?: ActivityClock
   random?: () => number
+  /** Cancels the count_tokens retries (the engine's run signal): an aborted run stops retrying. */
+  signal?: AbortSignal
 }
 
 /**
@@ -270,9 +273,12 @@ function saveCache(cache: TokenCache): void {
 class CountError extends Error {
   /** The HTTP status of a non-200 answer: `classify` reads it (429/5xx are TRANSIENT, other statuses are not retried). */
   readonly status: number | undefined
-  constructor(message: string, status?: number) {
+  /** A rejected key (401/403) is PREREQUISITE; otherwise `classify` decides. After the retries: the final class. */
+  readonly class: ErrorClass | undefined
+  constructor(message: string, status?: number, errorClass?: ErrorClass) {
     super(message)
     this.status = status
+    this.class = errorClass ?? (status === 401 || status === 403 ? ErrorClass.PREREQUISITE : undefined)
   }
 }
 
@@ -304,14 +310,14 @@ async function countTokens(
   apiKey: string,
   body: Record<string, unknown>,
   timeoutMs: number,
-  run: { clock?: ActivityClock; random?: () => number },
+  run: { clock?: ActivityClock; random?: () => number; signal?: AbortSignal },
 ): Promise<number> {
   const result = await runActivity(
     { key: 'count_tokens', timeoutMs, retry: COUNT_TOKENS_RETRY, run: ctx => countOnce(fetchImpl, apiKey, body, ctx.signal) },
-    { ...(run.clock === undefined ? {} : { clock: run.clock }), ...(run.random === undefined ? {} : { random: run.random }) },
+    { ...(run.clock === undefined ? {} : { clock: run.clock }), ...(run.random === undefined ? {} : { random: run.random }), ...(run.signal === undefined ? {} : { signal: run.signal }) },
   )
   if (result.ok) return result.value
-  throw new CountError(result.attempts > 1 ? `${result.message} (after ${result.attempts} attempts)` : result.message)
+  throw new CountError(result.attempts > 1 ? `${result.message} (after ${result.attempts} attempts)` : result.message, undefined, result.class)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -572,6 +578,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   let basePromptTokens = tierPolicy.basePromptFallbackTokens
   const apiKey = options.apiKey !== undefined && options.apiKey !== '' ? options.apiKey : undefined
   const pinned = options.measurementMode ?? pinMeasurementMode(options)
+  if (pinned === 'exact_count_tokens' && options.offlineFallback === true) throw new CswarmError('USAGE', '--offline-fallback contradicts the milestone\'s pinned exact_count_tokens mode')
 
   if (options.offlineFallback === true) {
     fallbackReason = '--offline-fallback was passed'
@@ -591,7 +598,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     const counted = async (key: string, body: Record<string, unknown>): Promise<number> => {
       const hit = cache.entries[key]
       if (hit !== undefined) return hit
-      const count = await countTokens(fetchImpl, apiKey, { model, ...body }, timeoutMs, { ...(options.clock === undefined ? {} : { clock: options.clock }), ...(options.random === undefined ? {} : { random: options.random }) })
+      const count = await countTokens(fetchImpl, apiKey, { model, ...body }, timeoutMs, { ...(options.clock === undefined ? {} : { clock: options.clock }), ...(options.random === undefined ? {} : { random: options.random }), ...(options.signal === undefined ? {} : { signal: options.signal }) })
       cache.entries[key] = count
       cache.dirty = true
       return count
@@ -625,8 +632,11 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     } catch (error) {
       if (!(error instanceof CountError)) throw error
       saveCache(cache)
-      if (options.strictExact === true) throw new CswarmError('EXACT_COUNT_FAILED', `${error.message} (--strict-exact)`)
       // #36: exact mode never degrades to bytes/2 (a ~2x overstatement that flips verdicts to MUST_SPLIT).
+      // Only a TRANSIENT failure is worth measuring again; a rejected key or request is not.
+      if (error.class === ErrorClass.PREREQUISITE) throw new CswarmError('EXACT_COUNT_UNAVAILABLE', `${error.message}: count_tokens refused the API key`)
+      if (error.class !== ErrorClass.TRANSIENT) throw new CswarmError('EXACT_COUNT_REJECTED', error.message)
+      if (options.strictExact === true) throw new CswarmError('EXACT_COUNT_FAILED', `${error.message} (--strict-exact)`)
       throw new CswarmError('UNKNOWN_RETRY', `${error.message}: the exact count is unknown, retry the measurement`)
     }
     saveCache(cache)

@@ -9,6 +9,13 @@ import type { BudgetMeasurement } from '../shared/schemas'
 import { COUNT_TOKENS_RETRY, measureBatch, measureTask, pinMeasurementMode } from '../supervisor/measure-task'
 import type { FetchLike, MeasureOptions } from '../supervisor/measure-task'
 import type { ActivityClock } from '../supervisor/runtime/activity'
+import { rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { readBoard } from '../supervisor/board-store'
+import { DIRECT_PLANNER_DECISION } from '../supervisor/direct-planner'
+import { SwarmEngine } from '../supervisor/swarm-engine'
+import type { MeasureSettings } from '../supervisor/swarm-engine'
+import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith } from './engine-fixtures'
 import { cleanupTemp, expectFailure, forbidNetwork, tempRepo, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -105,10 +112,42 @@ describe('#36 count_tokens retry (TRANSIENT policy)', () => {
       await expectFailure(exact(repo, haiku(['src/big.ts']), down.fetch), 'UNKNOWN_RETRY', ErrorClass.TRANSIENT)
       expect(down.calls(), JSON.stringify(fault)).toBe(COUNT_TOKENS_RETRY.maxAttempts)
     }
-    // A failure that is not transient is not retried, and still never falls back.
-    const refused = endpoint(() => ({ status: 400 }))
-    await expectFailure(exact(repo, haiku(['src/big.ts']), refused.fetch), 'UNKNOWN_RETRY', ErrorClass.TRANSIENT)
-    expect(refused.calls()).toBe(1)
+  })
+
+  it('only a transient failure answers UNKNOWN_RETRY: a rejected request, key or answer is classified and not retried', async () => {
+    const repo = await borderlineRepo()
+    const cases: [string, FetchLike, string, ErrorClass][] = [
+      ['400', () => Promise.resolve({ status: 400, json: async () => ({}) }), 'EXACT_COUNT_REJECTED', ErrorClass.TASK_FAULT],
+      ['401', () => Promise.resolve({ status: 401, json: async () => ({}) }), 'EXACT_COUNT_UNAVAILABLE', ErrorClass.PREREQUISITE],
+      ['403', () => Promise.resolve({ status: 403, json: async () => ({}) }), 'EXACT_COUNT_UNAVAILABLE', ErrorClass.PREREQUISITE],
+      ['malformed', () => Promise.resolve({ status: 200, json: async () => ({ input_tokens: 'many' }) }), 'EXACT_COUNT_REJECTED', ErrorClass.TASK_FAULT],
+    ]
+    for (const [name, answer, code, errorClass] of cases) {
+      let calls = 0
+      const fetch: FetchLike = (url, init) => {
+        calls++
+        return answer(url, init)
+      }
+      await expectFailure(exact(repo, haiku(['src/big.ts']), fetch), code, errorClass)
+      expect(calls, name).toBe(1)
+      // --strict-exact does not turn a rejection into a transient EXACT_COUNT_FAILED either.
+      await expectFailure(exact(repo, haiku(['src/big.ts']), fetch, { strictExact: true }), code, errorClass)
+    }
+  })
+
+  it('the run signal stops the retries: an aborted run does not keep counting', async () => {
+    const repo = await borderlineRepo()
+    const down = endpoint(() => ({ status: 529 }))
+    const controller = new AbortController()
+    const clock = fakeClock()
+    const sleep = clock.sleep
+    // The run is cancelled during the first backoff (not the per-call timeout sleep).
+    clock.sleep = (ms, signal) => {
+      if (ms === Math.floor(0.5 * COUNT_TOKENS_RETRY.initialMs)) controller.abort(new Error('run cancelled'))
+      return sleep(ms, signal)
+    }
+    await expectFailure(exact(repo, haiku(['src/big.ts']), down.fetch, { clock, signal: controller.signal }), 'UNKNOWN_RETRY', ErrorClass.TRANSIENT)
+    expect(down.calls()).toBe(1)
   })
 })
 
@@ -150,5 +189,79 @@ describe('#36 measurement mode pinned per milestone', () => {
     expect(counter.calls()).toBe(0)
     // An exact pin with no key to count with refuses instead of measuring on the fallback bound.
     await expectFailure(measureTask({ manifest: haiku(['src/a.ts']), repo: repo.root, measurementMode: 'exact_count_tokens' }), 'EXACT_COUNT_UNAVAILABLE', ErrorClass.PREREQUISITE)
+    // An exact pin with --offline-fallback is a contradiction, refused like the reverse case.
+    await expectFailure(exact(repo, haiku(['src/a.ts']), counter.fetch, { measurementMode: 'exact_count_tokens', offlineFallback: true }), 'USAGE', ErrorClass.PREREQUISITE)
+    expect(counter.calls()).toBe(0)
+  })
+})
+
+describe('#36 a count_tokens outage in the engine', () => {
+  /** count_tokens answers ceil(chars / 4) while `up`; down, it answers 529 forever. */
+  function switchable(): { fetch: FetchLike; set: (up: boolean) => void; failed: () => number } {
+    let up = true
+    let failed = 0
+    const fetch: FetchLike = (_url, init) => {
+      if (!up) {
+        failed++
+        return Promise.resolve({ status: 529, json: async () => ({}) })
+      }
+      return Promise.resolve({ status: 200, json: async () => ({ input_tokens: Math.ceil(init.body.length / 4) }) })
+    }
+    return { fetch, set: value => { up = value }, failed: () => failed }
+  }
+
+  const engineOf = (root: string, transport: ScriptedTransport, measure: MeasureSettings) => new SwarmEngine({ repoRoot: root, transport, cacheWarmupTimeoutMs: 0, measure })
+
+  it('ends a run stopped at a wave boundary FAILED with UNKNOWN_RETRY, and a re-run with count_tokens back proceeds', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    const transport = new ScriptedTransport({
+      orchestrator: async req => {
+        const planned = await planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })])
+        // count_tokens goes down once the plan is admitted; the wave-1 re-measure cannot reuse a cached count.
+        counts.set(false)
+        rmSync(join(repo.root, '.swarm', 'cache'), { recursive: true, force: true })
+        return planned
+      },
+      worker: req => doneWorker(req),
+    })
+    const exactSettings = { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock: fakeClock(), random: () => 0.5 }
+    const first = await engineOf(repo.root, transport, exactSettings).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(first.status, first.reason).toBe('FAILED')
+    expect(first.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(counts.failed()).toBe(COUNT_TOKENS_RETRY.maxAttempts)
+    const stopped = readBoard(repo.root)
+    expect(stopped.status).toBe('FAILED')
+    expect(stopped.measurement_mode).toBe('exact_count_tokens')
+    expect(stopped.tasks.T1?.status).not.toBe('DONE')
+
+    // The pinned exact mode is never resumed on the fallback bound: refused, and the board is untouched.
+    await expectFailure(engineOf(repo.root, transport, { offlineFallback: true }).rerunFailed(), 'EXACT_COUNT_UNAVAILABLE', ErrorClass.PREREQUISITE)
+    await expectFailure(engineOf(repo.root, transport, {}).runFromBoard(), 'EXACT_COUNT_UNAVAILABLE', ErrorClass.PREREQUISITE)
+    expect(readBoard(repo.root).status).toBe('FAILED')
+
+    counts.set(true)
+    const second = await engineOf(repo.root, transport, exactSettings).rerunFailed()
+    expect(second.status, second.reason).toBe('DONE')
+    expect(readBoard(repo.root).measurement_mode).toBe('exact_count_tokens')
+  })
+
+  it('the direct planner falling back to the orchestrator over an outage records why', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    counts.set(false)
+    const transport = new ScriptedTransport({
+      orchestrator: req => {
+        counts.set(true)
+        return planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })])
+      },
+      worker: req => doneWorker(req),
+    })
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', type: 'automated_test', cmd: 'true' }]), { scope: ['src/a.js'] })
+    const result = await engineOf(repo.root, transport, { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock: fakeClock(), random: () => 0.5 }).runMission(mission)
+    expect(result.status, result.reason).toBe('DONE')
+    const skipped = readBoard(repo.root).decisions.filter(item => item.decision.startsWith(DIRECT_PLANNER_DECISION))
+    expect(skipped).toHaveLength(1)
+    expect(skipped[0]?.decision).toContain('UNKNOWN_RETRY')
   })
 })

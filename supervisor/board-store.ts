@@ -31,6 +31,7 @@ import {
 import type {
   AgentTokenLedgerEntry,
   BoardState,
+  MeasurementMode,
   LedgerLifecycleStatus,
   BoardStatus,
   BoardWave,
@@ -371,6 +372,8 @@ export type InitBoardOptions = {
   supervisor_pid?: number
   /** v0.1.17 audit: the supervisor run that creates the board (stamped on its ledger entries). */
   run_id?: string
+  /** v0.2 #36: the measurement mode the mission is pinned to. */
+  measurement_mode?: MeasurementMode
   now?: Date
   lockTimeoutMs?: number
 }
@@ -402,6 +405,7 @@ export async function initBoard(options: InitBoardOptions): Promise<BoardState> 
     staging_branch: stagingBranchOf(mission.mission_id),
     ...(options.supervisor_pid === undefined ? {} : { supervisor_pid: options.supervisor_pid, ...supervisorStartOf(options.supervisor_pid) }),
     ...(options.run_id === undefined ? {} : { run_id: options.run_id }),
+    ...(options.measurement_mode === undefined ? {} : { measurement_mode: options.measurement_mode }),
     started_at: now,
     updated_at: now,
     outcome_anchor: mission.outcome_anchor,

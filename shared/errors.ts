@@ -87,6 +87,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'SCOUT_HARD_CAPPED',
     'SCOUT_INVALID_REPORT',
     'SOFT_CAP_LOCKOUT',
+    // measure-task in exact mode: count_tokens rejected the request or answered malformed; never retried (#36).
+    'EXACT_COUNT_REJECTED',
     'WORKER_BLOCKER_MISSING_SLICE',
     'WORKER_BLOCKER_OUT_OF_SCOPE',
     'WORKER_DOWNSTREAM_TESTS',
