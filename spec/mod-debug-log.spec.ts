@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { main } from '../supervisor/cli'
-import { checkModDebug, runDoctor } from '../supervisor/doctor'
+import { MOD_DEBUG_WARN_WINDOW_MS, checkModDebug, runDoctor } from '../supervisor/doctor'
 import { MOD_DEBUG_LOG_MAX_LINES, appendModDebugLog, modDebugLogPath, parseModDebugBatch, readModDebugLog } from '../supervisor/mod-debug-log'
 import { cleanupTemp, expectFailure, expectNames, tempRepo } from './helpers'
 
@@ -77,8 +77,21 @@ describe('/swarm-doctor shows the Mod counters (#103)', () => {
     appendModDebugLog(repo.root, { counts: { failed_wakeup: 1, dropped_event: 3 }, lines: [{ kind: 'failed_wakeup', text: 'PROMPT_FAULT' }] })
     const check = runDoctor({ repo: repo.root }).checks.find(c => c.id === 'mod_debug')
     expect(check?.status).toBe('WARN')
-    expect(check?.detail.match(/\d+/g)).toEqual(['3', '1', '0', '0'])
+    expect(check?.detail.match(/\d+(?= )/g)).toEqual(['3', '1', '0', '0'])
     expectNames(check?.issues?.[0] ?? '', 'failed_wakeup', 'PROMPT_FAULT')
+  })
+
+  it('an error older than the warn window no longer WARNs; its counters stay in the detail', () => {
+    const repo = tempRepo()
+    const at = Date.parse('2026-01-01T00:00:00.000Z')
+    appendModDebugLog(repo.root, { counts: { reattach_error: 2 }, lines: [{ kind: 'reattach_error', text: 'STATUS_FAULT' }] }, new Date(at))
+    expect(checkModDebug(repo.root, at + MOD_DEBUG_WARN_WINDOW_MS - 1)?.status).toBe('WARN')
+    const old = checkModDebug(repo.root, at + MOD_DEBUG_WARN_WINDOW_MS)
+    expect(old?.status).toBe('PASS')
+    expect(old?.issues).toBeUndefined()
+    expect(old?.detail.match(/\d+(?= )/g)).toEqual(['0', '0', '2', '0'])
+    // The doctor runs on the wall clock: a 2026-01-01 error is long past.
+    expect(runDoctor({ repo: repo.root }).checks.find(c => c.id === 'mod_debug')?.status).toBe('PASS')
   })
 
   it('a log with every counter at zero passes', () => {

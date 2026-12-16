@@ -1700,7 +1700,9 @@ export const register: Register = on => {
                   type: 'ABORT_EXPIRED',
                   armedAtMs: atMs,
                 }),
-              ).then(after => $.ui.status(formatStatusLine(after)))
+              )
+                .then(after => $.ui.status(formatStatusLine(after)))
+                .catch(swallow($, 'mod_error', 'the abort latch expiry failed'))
             })
           }
         },

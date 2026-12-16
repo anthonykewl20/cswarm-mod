@@ -789,6 +789,27 @@ describe('mod debug log and counters (#103)', () => {
     expect(batches.flatMap(batch => batch.lines).filter(line => line.text.includes('STATUS_FAULT')).map(line => line.kind)).toContain('reattach_error')
   })
 
+  test('a reattach poll whose status check throws is counted by the poll itself as a reattach error', async ($, on) => {
+    const alive = { json: { hasBoard: true, isOrphaned: false, supervisorAlive: true, board: { ...ORPHAN_BOARD, run_id: 'run-7' } } }
+    const answers: Partial<Record<string, CliAnswer>> = { status: alive }
+    const h = harness(on, answers)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    await h.clock.settle()
+    expect(h.statuses[h.statuses.length - 1]).toMatch(/^Swarm · /)
+    expect(modLogs(h.runs)).toEqual([])
+    answers.status = { throws: 'STATUS_FAULT', json: null }
+    await h.clock.advance(5_000)
+    await h.clock.settle()
+    await h.clock.settle()
+    const batches = modLogs(h.runs)
+    expect(total(batches, 'reattach_error')).toBe(1)
+    const lines = batches.flatMap(batch => batch.lines)
+    expect(lines.map(line => line.kind)).toEqual(['reattach_error'])
+    // pollAttached's own catch names the status check; the poll timer's fallback would not.
+    expect(lines[0]?.text).toMatch(/\bstatus failed:/)
+  })
+
   test('a mod-log send that fails is only debug-logged: it is not counted again, so it cannot loop', async ($, on) => {
     const h = await launched($, on, { 'mod-log': { throws: 'MOD_LOG_FAULT', json: null } })
     h.faults.promptDenials = 1
