@@ -169,7 +169,8 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   on('state.set', (_, e, next) => {
     if (faults.uiWriteDenials > 0 && e.key === 'ui') {
       faults.uiWriteDenials -= 1
-      return { deny: 'UI_WRITE_FAULT' }
+      // A reason with a line break proves the debug log flattens it.
+      return { deny: 'UI_WRITE_FAULT\nrefused' }
     }
     return next(e)
   })
@@ -661,6 +662,14 @@ describe('event intake (#81)', () => {
     expect(h.prompts[1]?.text).toMatch(/^\[cswarm wake-up [a-z0-9]+\]/)
     expect(dropNumbers(h.debugLogs)).toEqual(['1'])
     expect(h.debugLogs[0]).toContain('UI_WRITE_FAULT')
+    expect(h.debugLogs[0]).not.toMatch(/[\r\n]/)
+  })
+
+  test('a repeated terminal event is ignored, not counted as a drop', async ($, on) => {
+    const h = await launched($, on)
+    await h.feed(doneEvent, doneEvent)
+    expect(h.prompts).toHaveLength(2)
+    expect(h.debugLogs).toEqual([])
   })
 
   test('every dropped line is counted and logged to the debug log, never the transcript', async ($, on) => {
@@ -673,7 +682,6 @@ describe('event intake (#81)', () => {
     // A final line cut short by the exit is a drop too.
     await h.feed({ stream: 'stdout', text: '{"type":"DO' }, { exit: { code: 0, signal: null } })
     expect(dropNumbers(h.debugLogs)).toEqual(['1', '2', '3'])
-    expect(h.debugLogs.every(line => !/[\n\r]/.test(line))).toBe(true)
     expect(h.logs).toEqual(logsBefore)
   })
 })
