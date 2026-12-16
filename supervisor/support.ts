@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { canonicalJson } from '../shared/canonical'
 import { canonicalEditSlices } from '../shared/edit-slices'
+import { classifyCode } from '../shared/errors'
+import type { ErrorClass } from '../shared/errors'
 import type { EditSlices } from '../shared/edit-slices'
 import { plainCopy, safeStringify, thrownText } from '../shared/safe-json'
 import { validateBudgetPolicy } from '../shared/schemas'
@@ -100,6 +102,8 @@ export class CswarmError extends Error {
   readonly details: unknown
   /** The message without the appended details. */
   readonly headline: string
+  /** v0.2 (§3.3): the failure class of `code` (shared/errors), refined by the message for wrapper codes such as GIT_FAILED. */
+  readonly class: ErrorClass
 
   constructor(code: string, message: string, details?: unknown) {
     super(withDetails(message, details))
@@ -107,6 +111,7 @@ export class CswarmError extends Error {
     this.code = code
     this.details = details
     this.headline = message
+    this.class = classifyCode(code, message).class
   }
 }
 

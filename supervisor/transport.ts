@@ -16,6 +16,8 @@ import { z } from 'zod'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { deriveCapStatus } from '../shared/context-zone'
+import { ErrorClass, classOfCode, classify } from '../shared/errors'
+import type { ClassifyOptions, ErrorClassification } from '../shared/errors'
 import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS, PLAN_BLOCKER_CODES, clipAtWord } from '../shared/task-audit'
 import type { PlanBlocker, PlanBlockerCode } from '../shared/task-audit'
 import { isVerifyOutputPath } from '../shared/verify-paths'
@@ -202,6 +204,37 @@ export type AgentTransportResult = {
 }
 
 export type WorkerBlocker = { kind: WorkerBlockerKind; summary: string; requested_paths: string[] }
+
+/**
+ * v0.2 (§3.3): the failure class of an agent run's ending, or undefined for a run that ended well
+ * (COMPLETED, or SOFT_CAPPED with its wrap-up). Classification only: nothing branches on it yet.
+ * An abort is TRANSIENT; a hard cap or an unplanned-read stop spent a budget (TASK_FAULT); a
+ * blocker is classed by its code; any other failure by its error text (shared/errors `classify`).
+ */
+export function classifyAgentResult(result: Pick<AgentTransportResult, 'outcome' | 'error' | 'blocker' | 'planBlocker'>, options: ClassifyOptions = {}): ErrorClassification | undefined {
+  switch (result.outcome) {
+    case 'COMPLETED':
+    case 'SOFT_CAPPED':
+      return undefined
+    case 'ABORTED':
+      return { class: ErrorClass.TRANSIENT, rule: 'aborted' }
+    case 'HARD_CAPPED':
+      return { class: ErrorClass.TASK_FAULT, rule: 'hard_cap', code: 'HARD_CAP_BREACH' }
+    case 'NEED_CONTEXT':
+    case 'FAILED': {
+      if (result.blocker !== undefined) {
+        const code = `WORKER_BLOCKER_${result.blocker.kind.toUpperCase()}`
+        return { class: classOfCode(code), rule: 'blocker', code }
+      }
+      if (result.planBlocker !== undefined) {
+        const code = `PLAN_BLOCKER_${result.planBlocker.code}`
+        return { class: classOfCode(code), rule: 'plan_blocker', code }
+      }
+      if (result.outcome === 'NEED_CONTEXT') return { class: ErrorClass.TASK_FAULT, rule: 'need_context', code: 'NEED_CONTEXT_FAST_FAIL' }
+      return classify(result.error ?? '', options)
+    }
+  }
+}
 
 /**
  * The wall-clock pacing budget each role is shown in the `[clock: ...]` tool footer, in seconds.
