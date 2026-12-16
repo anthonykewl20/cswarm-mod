@@ -36,6 +36,11 @@ export const DEFAULT_ERROR_CLASS: ErrorClass = ErrorClass.TASK_FAULT
  * `PLAN_BLOCKER_<CODE>`, `WORKER_REPORTED_<STATUS>`. The open families `LINT_RULE_<id>` (user rule
  * ids) and `GH_EXIT_<n>` are not listed and take the default class.
  *
+ * Decision (#5 review): MISSION_HASH_MISMATCH is PREREQUISITE, a stale approval the user re-approves.
+ * RECEIPT_*_TAMPERED and INVALID_ANCHOR_HASH stay INVARIANT: where they appear in plan-check issue
+ * lists they are not thrown errors, and planner refusals are always retried by the planner whatever
+ * their class (design §3.6); the class governs only a thrown stop at runtime.
+ *
  * Note: the property checker's `INVARIANT_VIOLATED` is a model invariant the changed code breaks, a
  * TASK_FAULT; it is not the INVARIANT class.
  */
@@ -58,7 +63,10 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
   ],
   TASK_FAULT: [
     // Agent runs, budgets and worker reports.
+    'BLOCKED',
     'ERROR',
+    'MODEL_FAILED',
+    'TOOL_ERROR',
     'EXTRA_READ_BUDGET_EXCEEDED',
     'HARD_CAP_BREACH',
     'INVALID_BLOCKER',
@@ -234,8 +242,47 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'UNAUTHORIZED_FILE_MODIFICATION',
     'WORKER_BRANCH_MISMATCH',
     'WORKER_WORKTREE_MISSING',
+    // Verify-ledger and model-check rows used as codes (verify-ledger.ts, swarm-engine.ts).
+    'BROKEN',
+    'FAIL',
+    'STALE',
+    // Task packet audit (shared/task-audit.ts): the planner fixes these.
+    'TASK_PACKET_UNEXPANDED_TICKET_REF',
+    'TASK_VERIFY_NPX_NETWORK_INSTALL',
+    'TASK_VERIFY_TSC_FILE_WITH_TSCONFIG',
   ],
   PREREQUISITE: [
+    // A stale approval: the plan changed after the user approved it, so the user re-approves.
+    'MISSION_HASH_MISMATCH',
+    // Plan blockers as report_plan_blocker records them (bare) and the task audit's sandbox refusal.
+    'AMBIGUOUS_REQUIREMENT',
+    'MISSING_TICKET_SPEC',
+    'NEEDS_HOST_OR_LIVE_ENV',
+    'SCOPE_TOO_BROAD',
+    'TASK_PACKET_OUT_OF_SANDBOX',
+    // gh_read refusals (shared/gh-policy.ts): the request must change, a retry is refused again.
+    'GH_API_ARGS',
+    'GH_API_BODY',
+    'GH_API_FLAG',
+    'GH_API_METHOD',
+    'GH_BLOCKED_COMMAND',
+    'GH_EMPTY_ARGS',
+    'GH_GRAPHQL_AMBIGUOUS',
+    'GH_GRAPHQL_INVALID',
+    'GH_GRAPHQL_MUTATION',
+    'GH_GRAPHQL_NO_QUERY',
+    'GH_INTERACTIVE_FLAG',
+    'GH_INVALID_ARGS',
+    'GH_INVALID_REPO',
+    'GH_INVALID_USER',
+    'GH_RUN_LOG_ARCHIVE',
+    'GH_UNSUPPORTED_COMMAND',
+    'GH_WRITE_VERB',
+    // Preflight refusals (shared/preflight.ts), like PREFLIGHT_SCOPE_INVALID below.
+    'PREFLIGHT_BATCH_TOO_LARGE',
+    'PREFLIGHT_HEDGED_PLAN',
+    'PREFLIGHT_OUT_OF_SANDBOX',
+    'PREFLIGHT_UNRESOLVED_REQUIREMENTS',
     'BASE_COMMIT_DRIFT',
     'BOARD_EXISTS',
     'BOARD_MISSING',
@@ -278,6 +325,7 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
   ],
   SYSTEMIC: [
     'BUILD_MISSING',
+    'SUPERVISOR_UNEXPECTED_EXIT',
     'E2E_MUST_SPLIT',
     'E2E_NO_TOOLS',
     'E2E_UNEXPECTED_AGENT',
@@ -319,7 +367,6 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'INVALID_RECEIPT_SIGNATURE',
     'LEDGER_ENTRY_DELETED',
     'MANIFEST_RECEIPT_MISMATCH',
-    'MISSION_HASH_MISMATCH',
     'PLAN_GENERATION_ROLLBACK',
     'RECEIPT_EDIT_SLICES_TAMPERED',
     'RECEIPT_SPEC_CARD_TAMPERED',
@@ -431,15 +478,15 @@ const HTTP = (codes: string): string => `(?:\\b(?:api error|status(?: code)?|htt
  * reset and is waited out, a 429 / 529 is retried. Nothing here yields INVARIANT.
  */
 const TEXT_RULES: readonly TextRule[] = [
-  { id: 'usage_limit', class: ErrorClass.USAGE_WINDOW, pattern: /usage limit|\b\d+-hour limit\b|\b(?:session|weekly|daily|opus|sonnet|monthly) limit reached|you(?:'|’)ve hit your (?:usage )?limit|limit (?:will )?resets?\b|out of extra usage|spending (?:cap|limit) reached/i },
-  { id: 'overloaded', class: ErrorClass.TRANSIENT, pattern: new RegExp(`overloaded|${HTTP('529')}`, 'i') },
+  { id: 'usage_limit', class: ErrorClass.USAGE_WINDOW, pattern: /usage limit|\b\d+-hour limit\b|\b(?:session|weekly|daily|opus|sonnet|monthly) limit reached|you(?:'|’)ve hit your (?:usage )?limit|out of extra usage|spending (?:cap|limit) reached/i },
+  { id: 'overloaded', class: ErrorClass.TRANSIENT, pattern: new RegExp(`overloaded_error|(?<![\\w./-])overloaded(?!\\.?[\\w/-])|${HTTP('529')}`, 'i') },
   { id: 'rate_limit', class: ErrorClass.TRANSIENT, pattern: new RegExp(`rate[ _-]?limit|too many requests|${HTTP('429')}`, 'i') },
   { id: 'stream_idle', class: ErrorClass.TRANSIENT, pattern: /stream idle|idle timeout|stream (?:closed|ended) (?:unexpectedly|prematurely)|premature close/i },
   { id: 'git_lock', class: ErrorClass.TRANSIENT, pattern: /index\.lock|cannot lock ref|unable to create '[^']*\.lock'|another git process seems to be running|shallow file has changed/i },
   { id: 'network', class: ErrorClass.TRANSIENT, pattern: /\b(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH)\b|socket hang up|fetch failed|network error|connection error|connection (?:reset|refused|timed out)|request timed out|could not resolve host|temporary failure in name resolution|the remote end hung up unexpectedly|TLS handshake timeout|\bapi_error\b|internal server error|bad gateway|service unavailable|gateway timeout/i },
   { id: 'server_error', class: ErrorClass.TRANSIENT, pattern: new RegExp(HTTP('500|502|503|504|408'), 'i') },
-  { id: 'credential', class: ErrorClass.PREREQUISITE, pattern: /invalid api key|authentication_error|\b(?:api error|status(?: code)?|error)[:\s]+401\b|\b401 unauthorized\b|please run \/login|not logged in|oauth token (?:has )?expired|credit balance is too low|permission denied \(publickey\)|could not read username|authentication failed|ANTHROPIC_API_KEY/i },
-  { id: 'toolchain', class: ErrorClass.SYSTEMIC, pattern: /\b(?:ENOSPC|EMFILE|ENFILE|ENOMEM)\b|no space left on device|too many open files|out of memory|heap out of memory|command not found|: not found\b|spawn \S+ ENOENT|not a git repository|is not recognized as an internal or external command/i },
+  { id: 'credential', class: ErrorClass.PREREQUISITE, pattern: /invalid api key|authentication_error|\b(?:api error|status(?: code)?|error)[:\s]+401\b|\b401 unauthorized\b|please run \/login|not logged in|oauth token (?:has )?expired|credit balance is too low|permission denied \(publickey\)|could not read username|authentication failed|ANTHROPIC_API_KEY\b[^\n]{0,24}?\b(?:is )?(?:missing|not set|not found|invalid|unset|empty|required)\b|\b(?:missing|invalid|no|unset) ANTHROPIC_API_KEY\b/i },
+  { id: 'toolchain', class: ErrorClass.SYSTEMIC, pattern: /\b(?:ENOSPC|EMFILE|ENFILE|ENOMEM)\b|no space left on device|too many open files|out of memory|heap out of memory|command not found|(?:^|[\s/])(?:ba|z|da|k)?sh: (?:line )?(?:\d+: )?[^\s:]+: not found\b|spawn \S+ ENOENT|not a git repository|is not recognized as an internal or external command/i },
   { id: 'turn_limit', class: ErrorClass.TASK_FAULT, pattern: /reached maximum number of turns/i },
   { id: 'context_budget', class: ErrorClass.TASK_FAULT, pattern: /prompt is too long|context (?:length|window) exceeded|maximum context length/i },
 ]
@@ -481,13 +528,22 @@ function textOf(error: unknown): string {
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
 const EPOCH_RESET = /\|\s*(\d{10}|\d{13})\b/
-const ISO_RESET = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2}))/
+const ISO_TIME = '(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:?\\d{2}))'
+/** An ISO time the reset wording names ("resets at 2026-03-04T05:06:07Z"): preferred over a stray timestamp. */
+const ISO_AFTER_RESET = new RegExp(`\\breset(?:s|ting)?(?:\\s+(?:at|on))?:?\\s+${ISO_TIME}`, 'i')
+const ISO_RESET = new RegExp(`\\b${ISO_TIME}`)
 const CLOCK_RESET = /\breset(?:s|ting)?(?:\s+at|\s+on)?\s+(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*)\))?/i
 
 /**
  * When a usage window resets, as ISO-8601 UTC, or undefined when the text names no reset time (or
  * names a zone this runtime does not know). Reads `limit reached|<epoch>`, an ISO timestamp, or a
  * wall clock ("resets 3pm", "resets Oct 9, 10am (Europe/Berlin)") taken as its next occurrence.
+ * Precedence: `|<epoch>`, an ISO time after "resets", the "resets <clock>" phrase, then any ISO
+ * time. An impossible date (Feb 31) gives undefined.
+ *
+ * Known limitation: a wall clock that falls in a DST gap or overlap (e.g. 2:30am on a spring-forward
+ * night) resolves to one of the candidate instants, not a defined one; reset times are on the hour
+ * in practice, so this is left as is.
  */
 export function usageResetOf(text: string, options: ClassifyOptions = {}): string | undefined {
   const epoch = EPOCH_RESET.exec(text)
@@ -495,13 +551,10 @@ export function usageResetOf(text: string, options: ClassifyOptions = {}): strin
     const n = Number(epoch[1])
     return new Date(epoch[1].length === 13 ? n : n * 1000).toISOString()
   }
-  const iso = ISO_RESET.exec(text)
-  if (iso?.[1] !== undefined) {
-    const at = Date.parse(iso[1])
-    if (Number.isFinite(at)) return new Date(at).toISOString()
-  }
+  const named = isoInstant(ISO_AFTER_RESET.exec(text)?.[1])
+  if (named !== undefined) return named
   const clock = CLOCK_RESET.exec(text)
-  if (clock === null) return undefined
+  if (clock === null) return isoInstant(ISO_RESET.exec(text)?.[1])
   const [, monthName, dayText, hourText, minuteText, meridiem, zoneText] = clock
   const hour12 = Number(hourText)
   const minute = minuteText === undefined ? 0 : Number(minuteText)
@@ -514,9 +567,10 @@ export function usageResetOf(text: string, options: ClassifyOptions = {}): strin
     if (monthName !== undefined && dayText !== undefined) {
       const month = MONTHS.indexOf(monthName.toLowerCase().slice(0, 3))
       const day = Number(dayText)
-      let at = instantOf(today.year, month, day, hour, minute, zone)
-      if (at < now.getTime() - 24 * 3600_000) at = instantOf(today.year + 1, month, day, hour, minute, zone)
-      return new Date(at).toISOString()
+      let year = today.year
+      if (instantOf(year, month, day, hour, minute, zone) < now.getTime() - 24 * 3600_000) year += 1
+      if (day < 1 || day > daysIn(year, month)) return undefined
+      return new Date(instantOf(year, month, day, hour, minute, zone)).toISOString()
     }
     let at = instantOf(today.year, today.month, today.day, hour, minute, zone)
     if (at <= now.getTime()) at = instantOf(today.year, today.month, today.day + 1, hour, minute, zone)
@@ -524,6 +578,16 @@ export function usageResetOf(text: string, options: ClassifyOptions = {}): strin
   } catch {
     return undefined
   }
+}
+
+function isoInstant(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined
+  const at = Date.parse(text)
+  return Number.isFinite(at) ? new Date(at).toISOString() : undefined
+}
+
+function daysIn(year: number, month: number): number {
+  return new Date(Date.UTC(year, month + 1, 0)).getUTCDate()
 }
 
 type WallClock = { year: number; month: number; day: number; hour: number; minute: number; second: number }

@@ -4,21 +4,26 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { CODE_CLASSES, ERROR_CLASS_CODES, ERROR_CLASSES, ErrorClass, buildCodeClasses, classify, classifyCode, usageResetOf } from '../shared/errors'
+import { CODE_CLASSES, ERROR_CLASS_CODES, ERROR_CLASSES, ErrorClass, buildCodeClasses, classOfCode, classify, classifyCode, usageResetOf } from '../shared/errors'
 import { RESULT_STATUSES, WORKER_BLOCKER_KINDS } from '../shared/schemas'
 import { PLAN_BLOCKER_CODES } from '../shared/task-audit'
 import { CswarmError } from '../supervisor/support'
 import { classifyAgentResult } from '../supervisor/transport'
 
-const SUPERVISOR = join(import.meta.dirname, '..', 'supervisor')
+const ROOT = join(import.meta.dirname, '..')
+/** Where codes are emitted: the supervisor, and the shared modules whose codes it throws or reports. */
+const SOURCE_DIRS = ['supervisor', 'shared']
 const CODE = '([A-Z][A-Z0-9_]+)'
 
-/** Source of every supervisor module, comment lines dropped. */
-function supervisorSources(): Map<string, string> {
+/** Source of every supervisor and shared module (but the table itself), comment lines dropped. */
+function codeSources(): Map<string, string> {
   const out = new Map<string, string>()
-  for (const name of readdirSync(SUPERVISOR).filter(n => n.endsWith('.ts')).sort()) {
-    const text = readFileSync(join(SUPERVISOR, name), 'utf8')
-    out.set(name, text.split('\n').filter(line => !/^\s*(\/\/|\*|\/\*)/.test(line)).join('\n'))
+  for (const dir of SOURCE_DIRS) {
+    for (const name of readdirSync(join(ROOT, dir)).filter(n => n.endsWith('.ts')).sort()) {
+      if (dir === 'shared' && name === 'errors.ts') continue
+      const text = readFileSync(join(ROOT, dir, name), 'utf8')
+      out.set(`${dir}/${name}`, text.split('\n').filter(line => !/^\s*(\/\/|\*|\/\*)/.test(line)).join('\n'))
+    }
   }
   return out
 }
@@ -34,12 +39,16 @@ function inventory(): Inventory {
   const codes = new Set<string>()
   const reasonPrefixes = new Set<string>()
   const families = new Set<string>()
-  for (const text of supervisorSources().values()) {
+  for (const text of codeSources().values()) {
     const add = (re: RegExp, set: Set<string>): void => { for (const m of text.matchAll(re)) set.add(m[1] as string) }
     add(new RegExp(`(?:\\bnew CswarmError|\\bnew CheckFailure|\\bfail|\\bstop|\\brefuse)\\(\\s*'${CODE}'`, 'g'), codes)
     add(new RegExp(`\\b(?:readJsonFile|parseJsonFlag|mustGit)\\([^()]*'${CODE}'`, 'g'), codes)
     add(new RegExp(`\\bcode:\\s*'${CODE}'`, 'g'), codes)
     add(new RegExp(`\\bconst ${CODE}\\s*=\\s*'\\1'`, 'g'), codes)
+    // A `code` field or variable set by an expression: `code: x ?? 'A'`, `const code = c ? y : 'B'`.
+    for (const m of text.matchAll(/\bcode\s*(?::|=(?!=))\s*([^,;\n]*)/g)) for (const q of (m[1] as string).matchAll(/'([A-Z][A-Z0-9_]+)'/g)) codes.add(q[1] as string)
+    // A verdict used as a code: `.filter(s => s.verdict === 'FAIL' || ...).map(s => ({ code: s.verdict }))`.
+    for (const line of text.split('\n').filter(l => /\bcode:\s*\w+\.verdict\b/.test(l))) for (const q of line.matchAll(/verdict === '([A-Z][A-Z0-9_]+)'/g)) codes.add(q[1] as string)
     for (const m of text.matchAll(/\btype \w+Code\s*=((?:\s*\|?\s*'[A-Z][A-Z0-9_]+')+)/g)) for (const q of (m[1] as string).matchAll(/'([A-Z][A-Z0-9_]+)'/g)) codes.add(q[1] as string)
     for (const m of text.matchAll(/\b[A-Z_]*_CODES\b[^=\n]*=\s*(?:new Set\(\s*)?\[([^\]]*)\]/g)) for (const q of (m[1] as string).matchAll(/'([A-Z][A-Z0-9_]+)'/g)) codes.add(q[1] as string)
     add(new RegExp(`['"\`]${CODE}: `, 'g'), reasonPrefixes)
@@ -50,11 +59,11 @@ function inventory(): Inventory {
 
 /**
  * Upper-case labels the patterns above also match that are not failure codes: prompt and report
- * section labels (`GOAL: `, `SCOPE: `), and two `code:` fields of non-failure records. Each must
+ * section labels (`GOAL: `, `SCOPE: `), and the `code: 'ADMITTED'` sentinel of the monolith audit scenario. Each must
  * still be found, so this list cannot hide a real code by going stale.
  */
 const NOT_FAILURE_CODES = [
-  'ADMITTED', 'ADMITTED_CANDIDATES', 'ALREADY_IN_CONTEXT', 'BASE_COMMIT', 'BFS', 'BLOCKER_RECORDED', 'BOARD_DECISIONS', 'BROKEN',
+  'ADMITTED', 'ADMITTED_CANDIDATES', 'ALREADY_IN_CONTEXT', 'BASE_COMMIT', 'BFS', 'BLOCKER_RECORDED', 'BOARD_DECISIONS',
   'CHECKPOINT_DECISIONS', 'DATA_SHAPE', 'DEFERRED_OUTCOMES', 'ENGINE_WRITTEN', 'ENTERPRISE_SOAK', 'FINDINGS', 'GOAL', 'LIVE',
   'MISSION', 'MODE', 'NOT_YOUR_FILE', 'OUTCOMES', 'OUTCOME_ANCHOR', 'OUTSIDE_SCOPE', 'OVERSIZED', 'PLAN_BLOCKER_RECORDED',
   'REMAINING_TASKS', 'RESULT', 'SCOPE', 'SCOPE_EXTENDED_RULE', 'SEAM', 'SEAM_DEFERRED', 'SOFT_CAP_REACHED', 'STAGING_HEAD',
@@ -79,6 +88,23 @@ describe('every supervisor code maps to exactly one class', () => {
     // A broken scanner (or a moved directory) must not pass vacuously.
     expect(emitted.length).toBeGreaterThan(200)
     expect(emitted).toEqual(expect.arrayContaining(['USAGE', 'GIT_FAILED', 'RATE_LIMITED', 'BOARD_LOCK_TIMEOUT', 'MISSION_HASH_MISMATCH']))
+  })
+
+  it('the scan reaches codes set through variables and shared modules', () => {
+    // shared/task-audit.ts, shared/preflight.ts, shared/gh-policy.ts; `code: x ?? 'CODE'`; `c ? y : 'CODE'`; a verdict used as a code.
+    expect(emitted).toEqual(expect.arrayContaining([
+      'TASK_PACKET_OUT_OF_SANDBOX', 'TASK_PACKET_UNEXPANDED_TICKET_REF', 'TASK_VERIFY_NPX_NETWORK_INSTALL', 'TASK_VERIFY_TSC_FILE_WITH_TSCONFIG',
+      'PREFLIGHT_UNRESOLVED_REQUIREMENTS', 'PREFLIGHT_HEDGED_PLAN', 'PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX',
+      'GH_WRITE_VERB', 'GH_GRAPHQL_MUTATION', 'MODEL_FAILED', 'TOOL_ERROR', 'BROKEN', 'STALE', 'FAIL',
+    ]))
+  })
+
+  it('reviewed classes: a stale approval and preflight refusals are PREREQUISITE, a broken ledger row is a task fault', () => {
+    expect(classOfCode('MISSION_HASH_MISMATCH')).toBe(ErrorClass.PREREQUISITE)
+    expect(['PREFLIGHT_UNRESOLVED_REQUIREMENTS', 'PREFLIGHT_HEDGED_PLAN', 'PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX', 'PREFLIGHT_SCOPE_INVALID'].map(classOfCode)).toEqual(Array(5).fill(ErrorClass.PREREQUISITE))
+    expect(classOfCode('BROKEN')).toBe(ErrorClass.TASK_FAULT)
+    expect(CODE_CLASSES.get('BROKEN')).toBe(ErrorClass.TASK_FAULT)
+    expect(['INVALID_ANCHOR_HASH', 'RECEIPT_SPEC_CARD_TAMPERED', 'RECEIPT_EDIT_SLICES_TAMPERED'].map(classOfCode)).toEqual(Array(3).fill(ErrorClass.INVARIANT))
   })
 
   it('every emitted code is in the table', () => {
@@ -124,6 +150,20 @@ describe('classifier fixtures: SDK / API error text', () => {
   ]
   it.each(cases)('%s', (text, cls, rule) => {
     expect(classify(text)).toEqual({ class: cls, rule })
+  })
+
+  it('near misses are not over-matched (review #5)', () => {
+    expect(classify('HTTP 404: Not Found').class).toBe(ErrorClass.TASK_FAULT)
+    expect(classify('bash: vitest: command not found').class).toBe(ErrorClass.SYSTEMIC)
+    expect(classify('/bin/sh: tsc: not found').class).toBe(ErrorClass.SYSTEMIC)
+    expect(classify('Rate limit resets in 60 seconds')).toEqual({ class: ErrorClass.TRANSIENT, rule: 'rate_limit' })
+    expect(classify('FAIL spec/overloaded.spec.ts > handles a burst').class).toBe(ErrorClass.TASK_FAULT)
+    expect(classify('error in src/overloaded/queue.ts:12').class).toBe(ErrorClass.TASK_FAULT)
+    expect(classify('Overloaded').class).toBe(ErrorClass.TRANSIENT)
+    expect(classify('The API is overloaded.').class).toBe(ErrorClass.TRANSIENT)
+    expect(classify('read ANTHROPIC_API_KEY from the environment and pass it to the client').class).toBe(ErrorClass.TASK_FAULT)
+    expect(classify('ANTHROPIC_API_KEY is not set').class).toBe(ErrorClass.PREREQUISITE)
+    expect(classify('Error: missing ANTHROPIC_API_KEY').class).toBe(ErrorClass.PREREQUISITE)
   })
 
   it('a Node errno object is classed by its code', () => {
@@ -181,6 +221,19 @@ describe('usage-limit messages are USAGE_WINDOW with the reset time', () => {
     expect(classify('You have hit your usage limit. Your limit will reset at 2026-03-04T05:06:07Z').resetAt).toBe('2026-03-04T05:06:07.000Z')
   })
 
+  it('the reset phrase and epoch outrank a stray ISO timestamp', () => {
+    const now = new Date('2026-01-15T12:00:00Z')
+    expect(usageResetOf('[2026-01-15T11:59:00Z] Session limit reached ∙ resets 3pm (America/New_York)', { now })).toBe('2026-01-15T20:00:00.000Z')
+    expect(usageResetOf('[2026-01-15T11:59:00Z] Claude AI usage limit reached|1760000000', { now })).toBe('2025-10-09T08:53:20.000Z')
+    expect(usageResetOf('logged 2026-01-15T11:59:00Z: usage limit, resets at 2026-01-15T18:00:00Z', { now })).toBe('2026-01-15T18:00:00.000Z')
+  })
+
+  it('an impossible date gives no reset', () => {
+    expect(usageResetOf('Weekly limit reached ∙ resets Feb 31, 10am (Europe/Berlin)', { now: new Date('2026-01-15T12:00:00Z') })).toBeUndefined()
+    expect(usageResetOf('Weekly limit reached ∙ resets Apr 31, 10am (Europe/Berlin)', { now: new Date('2026-01-15T12:00:00Z') })).toBeUndefined()
+    expect(usageResetOf('Weekly limit reached ∙ resets Feb 28, 10am (Europe/Berlin)', { now: new Date('2026-01-15T12:00:00Z') })).toBe('2026-02-28T09:00:00.000Z')
+  })
+
   it('a usage limit with no time is still USAGE_WINDOW, with no reset', () => {
     expect(classify('Claude usage limit reached. Try again later.')).toEqual({ class: ErrorClass.USAGE_WINDOW, rule: 'usage_limit' })
     expect(usageResetOf('resets 3pm (Not/AZone)')).toBeUndefined()
@@ -218,7 +271,8 @@ describe('CswarmError carries its class', () => {
   })
 
   it('classify() keeps the class a CswarmError carries', () => {
-    expect(classify(new CswarmError('MISSION_HASH_MISMATCH', 'x'))).toEqual({ class: ErrorClass.INVARIANT, rule: 'carried', code: 'MISSION_HASH_MISMATCH' })
+    expect(classify(new CswarmError('ANCHOR_HASH_TAMPERED', 'x'))).toEqual({ class: ErrorClass.INVARIANT, rule: 'carried', code: 'ANCHOR_HASH_TAMPERED' })
+    expect(classify(new CswarmError('MISSION_HASH_MISMATCH', 'x'))).toEqual({ class: ErrorClass.PREREQUISITE, rule: 'carried', code: 'MISSION_HASH_MISMATCH' })
   })
 })
 
