@@ -22,6 +22,37 @@ beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
 
 const INHERITED_ADVICE = /may be a redundant guard no model can kill/
+
+// #130 (design §3.13): prompt lines, stops and decisions are asserted by the fields they carry. Each
+// reader is anchored: text of another shape reads as null (or no match), so the test fails.
+
+/** The inherited-repair scope line `This repair may also edit <files>: the inherited check <check> (deferred to <task> by <from>) failed here.`. */
+function inheritedScopeOf(text: string | undefined): { files: string; check: string; task: string; from: string } | null {
+  const m = /^This repair may also edit (.+?): the inherited check (\S+) \(deferred to (\S+) by (\S+)\) failed here\. /m.exec(text ?? '')
+  return m === null ? null : { files: m[1] as string, check: m[2] as string, task: m[3] as string, from: m[4] as string }
+}
+/** The head of a GATE_REPAIR `failure:` line for a model row: `failure: <CODE>: <task>: model <row> failed`. */
+function modelFailureOf(block: string): { code: string; task: string; row: string } | null {
+  const m = /^failure: ([A-Z_]+): (\S+): model (\S+) failed\b/m.exec(block)
+  return m === null ? null : { code: m[1] as string, task: m[2] as string, row: m[3] as string }
+}
+/** A whole PROPERTY_VIOLATED `failure:` line: `... failed on the changed code: <body> until \`verify run <row>\` passes`. */
+function modelFailureTailOf(block: string): { body: string; rerun: string } | null {
+  const m = /^failure: [A-Z_]+: \S+: model \S+ failed on the changed code: (.+) until `verify run (\S+)` passes$/m.exec(block)
+  return m === null ? null : { body: m[1] as string, rerun: m[2] as string }
+}
+/** The stop `ONE_WAY_DOOR_UNPROVEN: <task>: the one-way door on <file> (deferred by <from>) needs ...; <row> is <status> <tier>, ...`. */
+function doorUnprovenOf(reason: string | undefined): { task: string; file: string; from: string; rows: string[][] } | null {
+  const m = /^ONE_WAY_DOOR_UNPROVEN: (\S+): the one-way door on (\S+) \(deferred by (\S+)\) needs .*?; ((?:\S+ is \w+ \w+)(?:, \S+ is \w+ \w+)*)$/.exec(reason ?? '')
+  return m === null ? null : { task: m[1] as string, file: m[2] as string, from: m[3] as string, rows: (m[4] as string).split(', ').map(row => row.split(' is ').flatMap(part => part.split(' '))) }
+}
+/** The decision `SEAM_DEFERRED <task>: one-way door on <file> (deferred by <from>) deferred again with <by> to <to>`. */
+function doorRedeferredOf(decision: string): { task: string; file: string; from: string; by: string; to: string } | null {
+  const m = /^SEAM_DEFERRED (\S+): one-way door on (\S+) \(deferred by (\S+)\) deferred again with (\S+) to (\S+)$/.exec(decision)
+  return m === null ? null : { task: m[1] as string, file: m[2] as string, from: m[3] as string, by: m[4] as string, to: m[5] as string }
+}
+/** The advice modelRepairAdvice gives a real violation (not a weak-model line). */
+const FIX_ADVICE = modelRepairAdvice('FAIL q. INVARIANT_VIOLATED: x')
 /** A repair that does what its prompt advises: simplify the upstream guard, else strengthen the model only. */
 const repairFollowsAdvice: Repair = req => (INHERITED_ADVICE.test(req.prompt.userMessage) ? repairGood(req) : repairModelOnly(req))
 /** A repair that lowers the row's tier (the advice verify prints for a non-door model row). */
@@ -30,17 +61,21 @@ const repairBounded: Repair = req => {
   writeText(path, readFileSync(path, 'utf8').replace(/\tblock\t\w+\t/, '\tblock\tbounded\t'))
   return packetDone(req, ['verify/ledger.tsv'])
 }
-describe('FIX-LIVE-4c MJ1: the inherited model failure gets honest repair advice', () => {
+// FIX-LIVE-4c MJ1.
+describe('the inherited model failure gets honest repair advice', () => {
   it('the T2 repair prompt says a surviving upstream mutant may be a redundant guard to simplify; never "not the code" or "tier to bounded"', { timeout: SLOW * 6 }, async () => {
     const { run, transport } = await replay({ repair: repairFollowsAdvice })
     const fix = transport.calls.find(call => call.agentRunId === 'w2-T2-gatefix')
     const text = fix?.prompt.userMessage ?? ''
     expect(text).toMatch(INHERITED_ADVICE)
-    expect(text).toContain('drop it without changing behaviour'); expect(text).toContain('usually both are needed'); expect(text).not.toContain('and/or')
-    expect(text).toContain("strengthen the model's initial states")
-    expect(text).toMatch(/Never lower the row's tier, weaken the model or edit tests to pass/)
+    expect(inheritedScopeOf(text)).toMatchObject({ check: 'model:quota-block', task: 'T2', from: 'T1' })
+    // The advice sentences are the repair prompt's wording (a model reads them), so they are pinned.
+    expect(text).toContain('drop it without changing behaviour'); expect(text).toContain('usually both are needed'); expect(text).not.toContain('and/or') // prose-pin-ok: repair prompt wording
+    expect(text).toContain("strengthen the model's initial states") // prose-pin-ok: repair prompt wording
+    expect(text).toMatch(/Never lower the row's tier, weaken the model or edit tests to pass/) // prose-pin-ok: repair prompt wording
+    // prose-pin-ok: bans the non-inherited advice (it would send the repair to the model only).
     expect(text).not.toContain('Strengthen the model, not the code')
-    expect(text).not.toContain("set the row's tier to bounded")
+    expect(text).not.toContain("set the row's tier to bounded") // prose-pin-ok: bans verify's lower-the-tier advice
     // A repair that follows that advice reaches DONE (the old advice, model-only, ends FAILED).
     expect(run.result.status, run.result.reason).toBe('DONE')
   })
@@ -50,26 +85,31 @@ describe('FIX-LIVE-4c MJ1: the inherited model failure gets honest repair advice
     const text = transport.calls.find(call => call.agentRunId === 'w2-T2-gatefix')?.prompt.userMessage ?? ''
     const block = text.slice(text.indexOf('<GATE_REPAIR>'))
     expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(GATE_REPAIR_MAX_BYTES)
-    expect(block).toMatch(/\nfailure: PROPERTY_VIOLATED: T2: model quota-block failed/)
+    expect(modelFailureOf(block)).toEqual({ code: 'PROPERTY_VIOLATED', task: 'T2', row: 'quota-block' })
   })
 
   it('a non-inherited model failure keeps its advice and gets no inherited line (no seam: T1 alone)', { timeout: SLOW * 6 }, async () => {
     const t1 = { ...(LIVE.packets[0] as TaskPacket), satisfies_outcomes: ['OC-1', 'OC-2', 'OC-3', 'OC-4'], produces_proofs: ['PR-1', 'PR-2'] }
     const { transport } = await replay({ packets: [t1] })
     const text = transport.calls.find(call => call.agentRunId === 'w1-T1-gatefix')?.prompt.userMessage ?? ''
-    expect(text).toMatch(/\nfailure: PROPERTY_VIOLATED: T1: model quota-block failed .* Fix the code \(never weaken the model\) until `verify run quota-block` passes\n/)
+    expect(modelFailureOf(text)).toEqual({ code: 'PROPERTY_VIOLATED', task: 'T1', row: 'quota-block' })
+    const tail = modelFailureTailOf(text)
+    expect(tail?.rerun).toBe('quota-block')
+    expect(tail?.body.slice(-FIX_ADVICE.length - 1)).toBe(` ${FIX_ADVICE}`)
     expect(text).not.toMatch(INHERITED_ADVICE)
   })
 
-  it('MJ3 (modelProves at door resolution): lowering the tier to bounded leaves the deferred door unproven', { timeout: SLOW * 6 }, async () => {
+  // MJ3 (modelProves at door resolution).
+  it('lowering the tier to bounded leaves the deferred door unproven', { timeout: SLOW * 6 }, async () => {
     const { repo, run } = await replay({ repair: repairBounded })
     expect(run.result.status, run.result.reason).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T2: the one-way door on src\/quota\.ts \(deferred by T1\) .*quota-block is pass bounded/)
+    expect(doorUnprovenOf(run.result.reason)).toEqual({ task: 'T2', file: 'src/quota.ts', from: 'T1', rows: [['quota-block', 'pass', 'bounded']] })
     expect(unresolvedSeamDeferrals(ledgerOf(repo.root)).map(item => item.check)).toContain('one-way:src/quota.ts')
   })
 })
 
-describe('FIX-LIVE-4c MJ2: a deferred door resolves only on a row that ran', () => {
+// FIX-LIVE-4c MJ2.
+describe('a deferred door resolves only on a row that ran', () => {
   const base = LIVE.packets[0] as { spec_card: Record<string, unknown> }
   const t3 = { ...(base as Record<string, unknown>), task_id: 'T3', depends_on: ['T2'], edit_targets: ['src/quota.ts', 'test/quota.test.ts'], satisfies_outcomes: [], produces_proofs: [], spec_card: { ...base.spec_card, seam_contract: { upstream_files: ['src/dispatcher.ts'], invariant: 'dispatch(used, limit) returns Dispatch' } } }
 
@@ -80,7 +120,7 @@ describe('FIX-LIVE-4c MJ2: a deferred door resolves only on a row that ran', () 
     expect(rows.filter(item => item.scope_id === 'T2' && item.check === 'one-way:src/quota.ts')).toEqual([
       expect.objectContaining({ wave: 2, status: 'DEFERRED', deferred_to: 'T3', detail: 'one-way door on src/quota.ts (deferred by T1) deferred again with model:quota-block to T3' }),
     ])
-    expect(decisionsOf(run)).toContain('SEAM_DEFERRED T2: one-way door on src/quota.ts (deferred by T1) deferred again with model:quota-block to T3')
+    expect(decisionsOf(run).map(doorRedeferredOf)).toContainEqual({ task: 'T2', file: 'src/quota.ts', from: 'T1', by: 'model:quota-block', to: 'T3' })
     expect(rows).toEqual(expect.arrayContaining([expect.objectContaining({ wave: 3, scope_id: 'T3', check: 'one-way:src/quota.ts', status: 'PASS' })]))
     expect(run.result.status, run.result.reason).toBe('DONE')
     expect(unresolvedSeamDeferrals(ledgerOf(repo.root))).toEqual([])
@@ -95,14 +135,15 @@ describe('FIX-LIVE-4c MJ2: a deferred door resolves only on a row that ran', () 
   })
 })
 
-describe('FIX-LIVE-4c MJ3: the scope-extension and door-deferral guards are pinned', () => {
+// FIX-LIVE-4c MJ3.
+describe('the scope-extension and door-deferral guards are pinned', () => {
   it('the unmerged-owner guard: another unmerged task owning src/quota.ts means no widening', { timeout: SLOW * 6 }, async () => {
     const t3 = { ...(LIVE.packets[0] as Record<string, unknown>), task_id: 'T3', depends_on: [], satisfies_outcomes: [], produces_proofs: [] }
     const { run, transport } = await replay({ packets: [...LIVE.packets, t3], repair: repairGood })
     const fix = transport.calls.find(call => call.agentRunId === 'w2-T2-gatefix')
     expect(fix, transport.ids().join(' ')).toBeDefined()
     expect((fix?.task as TaskPacket).edit_targets).toEqual((LIVE.packets[1] as TaskPacket).edit_targets)
-    expect(fix?.prompt.userMessage).not.toContain('This repair may also edit')
+    expect(inheritedScopeOf(fix?.prompt.userMessage)).toBeNull()
     expect(decisionsOf(run).filter(d => d.startsWith('GATE_SCOPE_EXTENDED'))).toEqual([])
     expect(run.result.status).toBe('FAILED')
   })
@@ -170,7 +211,8 @@ export const quotaOnly = {
   })
 })
 
-describe('FIX-LIVE-4c M3: a member call exempts a seam name only in code', () => {
+// FIX-LIVE-4c M3.
+describe('a member call exempts a seam name only in code', () => {
   const INVARIANT = 'clamp(x) returns max(x, 0)'
   const check = (text: string) => checkSeams({ readFile: () => text, mergedResults: [], nextWaveTasks: [{ task_id: 'T2', spec_card: { seam_contract: { invariant: INVARIANT, upstream_files: ['src/a.ts'] } } } as never] }).drift.map(item => item.reason)
   const MISSING = /max is not exported by src\/a\.ts/
@@ -195,11 +237,14 @@ describe('FIX-LIVE-4c M3: a member call exempts a seam name only in code', () =>
   })
 })
 
-describe('FIX-LIVE-4c MJ1: modelRepairAdvice', () => {
+// FIX-LIVE-4c MJ1.
+describe('modelRepairAdvice', () => {
   it('an inherited model-weakness line gets the upstream-guard advice; a non-inherited one and a real violation are unchanged', () => {
     const line = 'FAIL q. SURVIVING_MODEL_MUTANT: 2/6 mutants killed; survived: src/quota.ts:5 <-><='
-    expect(modelRepairAdvice(line)).toMatch(/^Strengthen the model, not the code: /)
+    // The advice is the stop's repair instruction (a model reads it), so its wording is pinned.
+    expect(modelRepairAdvice(line)).toMatch(/^Strengthen the model, not the code: /) // prose-pin-ok: repair advice wording
+    // prose-pin-ok: repair advice wording (the inherited variant).
     expect(modelRepairAdvice(line, true)).toBe("Its mutants may survive on a redundant upstream guard: drop it (behaviour-preserving) and strengthen the model's initial states, usually both; never lower the row's tier")
-    expect(modelRepairAdvice('FAIL q. INVARIANT_VIOLATED: x', true)).toBe('Fix the code (never weaken the model)')
+    expect(modelRepairAdvice('FAIL q. INVARIANT_VIOLATED: x', true)).toBe('Fix the code (never weaken the model)') // prose-pin-ok: repair advice wording
   })
 })

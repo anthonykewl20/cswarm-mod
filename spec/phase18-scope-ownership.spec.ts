@@ -29,6 +29,48 @@ import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 beforeAll(forbidNetwork)
 afterAll(cleanupTemp)
 
+// #130 (design §3.13): notes, refusals and stops are asserted by the fields they carry. Each reader is
+// anchored: text of another shape reads as null (or no row), so the test fails.
+
+/** One row per line of a run_verify ownership note: its code, the files it names, and the way out it gives. */
+function ownershipNoteOf(note: string): { code: string; files: string[]; status: string | null; notes: string | null; blocker: string | null }[] {
+  return note.split('\n').map(line => {
+    const m = /^(NOT_YOUR_FILE|OUTSIDE_SCOPE): (.+?) fail\(s\)/.exec(line)
+    if (m === null) return { code: `UNPARSED: ${line}`, files: [], status: null, notes: null, blocker: null }
+    return {
+      code: m[1] as string,
+      files: (m[2] as string).split(', '),
+      status: /\bwith status ([A-Z_]+)\b/.exec(line)?.[1] ?? null,
+      notes: /\bnotes "([^"]+)"/.exec(line)?.[1] ?? null,
+      blocker: /\breport_blocker kind (\w+)\b/.exec(line)?.[1] ?? null,
+    }
+  })
+}
+/** The out_of_scope refusal (first line of the tool answer) for paths that are already edit targets: the paths it names. */
+function alreadyTargetsOf(text: string): string[] | null {
+  const m = /^INVALID_BLOCKER: (\S+(?:, \S+)*) (?:is|are) already your edit target\(s\): edit (?:it|them); name only files outside your edit_targets$/m.exec(text)
+  return m === null ? null : (m[1] as string).split(', ')
+}
+/** An UNAUTHORIZED_EDIT refusal (first line of the tool answer): the file, and the way out `report_blocker kind <kind> with requested_paths <json>`. */
+function wayOutOf(text: string): { file: string; kind: string; requested_paths: unknown } | null {
+  const m = /^UNAUTHORIZED_EDIT: (\S+) is not one of this task's edit_targets \([^)]*\); if the task cannot be done without changing it, report_blocker kind (\w+) with requested_paths (\[.*\])$/m.exec(text)
+  return m === null ? null : { file: m[1] as string, kind: m[2] as string, requested_paths: JSON.parse(m[3] as string) }
+}
+/** The files a repair prompt hands over: `existing tests in <file> (planned for <owner>), ... fail; those files are now your edit targets`. */
+function hoistedOf(text: string | undefined): { file: string; owner: string }[] | null {
+  const m = /existing tests in (.+?) fail; those files are now your edit targets for this pass\./.exec(text ?? '')
+  if (m === null) return null
+  return (m[1] as string).split(', ').map(item => {
+    const parts = /^(\S+) \(planned for (\S+)\)$/.exec(item)
+    return { file: parts?.[1] ?? `UNPARSED: ${item}`, owner: parts?.[2] ?? '' }
+  })
+}
+/** The stop `WORKER_BLOCKER_OUT_OF_SCOPE: <task>: needs <paths> (outside its edit_targets): <summary>`. */
+function outOfScopeStopOf(reason: string | undefined): { task: string; paths: string[]; summary: string } | null {
+  const m = /^WORKER_BLOCKER_OUT_OF_SCOPE: (\S+): needs (.+?) \(outside its edit_targets\): (.+)$/.exec(reason ?? '')
+  return m === null ? null : { task: m[1] as string, paths: (m[2] as string).split(', '), summary: m[3] as string }
+}
+
 // A Collision log in the billing run's shape (ANSI colours included), with neutral names.
 const E = '\u001b['
 const COLLISION_LOG = [
@@ -133,13 +175,18 @@ describe('2. test ownership: own, downstream, foreign, outside', () => {
     expect(failingOwnershipNote(splitFailingTests(['PaymentBindingGuardTest'], ownership))).toBe('')
     const note = failingOwnershipNote(splitFailingTests(['HealthPaymentsTest', 'LiveModeTest', 'AccountLifecycleTest'], ownership))
     expect(note).toContain('NOT_YOUR_FILE: backend/tests/Feature/Health/HealthPaymentsTest.php (T3)')
-    expect(note).toContain('status FAILED and notes "downstream: <file>"')
     expect(note).toContain('NOT_YOUR_FILE: backend/tests/Feature/Billing/LiveModeTest.php (T2)')
     expect(note).toContain('OUTSIDE_SCOPE: AccountLifecycleTest')
-    expect(note).toContain('report_blocker kind out_of_scope')
+    // The downstream file is handed over on a FAILED packet noting it; the others name their blocker kind.
+    expect(ownershipNoteOf(note)).toEqual([
+      { code: 'NOT_YOUR_FILE', files: ['backend/tests/Feature/Health/HealthPaymentsTest.php (T3)'], status: 'FAILED', notes: 'downstream: <file>', blocker: null },
+      { code: 'NOT_YOUR_FILE', files: ['backend/tests/Feature/Billing/LiveModeTest.php (T2)'], status: null, notes: null, blocker: 'contradictory_spec' },
+      { code: 'OUTSIDE_SCOPE', files: ['AccountLifecycleTest'], status: null, notes: null, blocker: 'out_of_scope' },
+    ])
     // Without allow_breaking_test_edits nothing is handed over, so the worker is not told to wait for it.
     const strict = failingOwnershipNote(splitFailingTests(['HealthPaymentsTest'], ownership), false)
-    expect(strict).toContain('does not allow breaking existing tests')
+    expect(ownershipNoteOf(strict)).toEqual([{ code: 'NOT_YOUR_FILE', files: ['backend/tests/Feature/Health/HealthPaymentsTest.php (T3)'], status: null, notes: null, blocker: 'contradictory_spec' }])
+    expect(strict).toContain('does not allow breaking existing tests') // prose-pin-ok: the strict note's reason is wording the worker reads
     expect(strict).not.toContain('downstream: <file>')
   })
 })
@@ -190,7 +237,7 @@ describe('3. report_blocker kind out_of_scope, and the worker is told about it',
     expect(none.text).toContain('needs requested_paths')
     const own = await call('report_blocker', { kind: 'out_of_scope', summary: 'x', requested_paths: [TARGET] })
     expect(own.isError).toBe(true)
-    expect(own.text).toContain('already your edit target')
+    expect(alreadyTargetsOf(own.text)).toEqual([TARGET])
     expect(session.blocker).toBeUndefined()
     const ok = await call('report_blocker', { kind: 'out_of_scope', summary: 'ServerErrorEventPolicy projects billing.stripe.unavailable to environment and role only, so reason_code never reaches the log', requested_paths: [TARGET, POLICY] })
     expect(ok.isError).toBe(false)
@@ -206,7 +253,7 @@ describe('3. report_blocker kind out_of_scope, and the worker is told about it',
     const { call } = sessionTools(repo.root, repo.root)
     const out = await call('surgical_edit', { path: POLICY, old_text: '<?php', new_text: '<?php // x' })
     expect(out.isError).toBe(true)
-    expect(out.text).toContain(`report_blocker kind out_of_scope with requested_paths ["${POLICY}"]`)
+    expect(wayOutOf(out.text)).toEqual({ file: POLICY, kind: 'out_of_scope', requested_paths: [POLICY] })
   })
 
   it('a failing run_verify names a later task\'s file and an unplanned one, so no turn goes to them', { timeout: SLOW }, async () => {
@@ -240,16 +287,18 @@ describe('4. the repair prompt says what was handed over, and claims no slices i
   const facts = { task_id: 'T1', code: 'WORKER_TURN_LIMIT', failure: 'f', verify_cmd: 'v', checks: [] }
 
   it('a turn-limit repair with no new window does not say the tests are inside its edit_slices', () => {
-    expect(buildGateRepairPrompt(base, facts).userMessage).toContain('now inside your edit_slices')
-    expect(buildGateRepairPrompt(base, { ...facts, windows_added: false }).userMessage).not.toContain('now inside your edit_slices')
+    // The edit_slices claim is repair prompt wording (a model reads it), so it is pinned.
+    expect(buildGateRepairPrompt(base, facts).userMessage).toContain('now inside your edit_slices') // prose-pin-ok: repair prompt wording
+    expect(buildGateRepairPrompt(base, { ...facts, windows_added: false }).userMessage).not.toContain('now inside your edit_slices') // prose-pin-ok: repair prompt wording
   })
 
   it('a hoisted file is named with its planned owner and the update-only-what-flips rule', () => {
     const text = buildGateRepairPrompt(base, { ...facts, code: 'WORKER_DOWNSTREAM_TESTS', hoisted: [{ file: 'backend/tests/Feature/Health/HealthPaymentsTest.php', owner: 'T3' }] }).userMessage
-    expect(text).toContain('fails in an existing test file a later task was planned to edit')
-    expect(text).toContain('backend/tests/Feature/Health/HealthPaymentsTest.php (planned for T3)')
-    expect(text).toContain('Update only the assertions your change flips')
-    expect(text).toContain('Never delete or skip a test.')
+    expect(hoistedOf(text)).toEqual([{ file: 'backend/tests/Feature/Health/HealthPaymentsTest.php', owner: 'T3' }])
+    // The head and the update-only-what-flips rule are repair prompt wording (a model reads them).
+    expect(text).toContain('fails in an existing test file a later task was planned to edit') // prose-pin-ok: repair prompt wording
+    expect(text).toContain('Update only the assertions your change flips') // prose-pin-ok: repair prompt wording
+    expect(text).toContain('Never delete or skip a test.') // prose-pin-ok: repair prompt wording
   })
 })
 
@@ -311,7 +360,7 @@ describe('5. engine: a change that flips a later task\'s existing test hands tha
     expect(decisions.some(item => item.startsWith('DOWNSTREAM_TEST_CONTINUATION w1-T1') && item.includes(`TEST_OWNERSHIP_HOIST: ${LEGACY} (planned for T3, which builds on T1) joined its edit_targets`))).toBe(true)
     const fix = inner.calls.find(call => call.agentRunId === 'w1-T1-gatefix')
     expect(fix?.task?.edit_targets).toEqual([SRC, OWN, LEGACY])
-    expect(fix?.prompt.userMessage).toContain(`${LEGACY} (planned for T3)`)
+    expect(hoistedOf(fix?.prompt.userMessage)).toEqual([{ file: LEGACY, owner: 'T3' }])
     expect(fix?.prompt.userMessage).toContain("assert.equal(price(5), 10)")
     // T1's commit carries the updated legacy test; T3 builds on it.
     const commits = repo.git('log', '--format=%H%x09%s', `swarm/${mission.mission_id}`).split('\n').map(line => line.split('\t'))
@@ -350,7 +399,7 @@ describe('5. engine: a change that flips a later task\'s existing test hands tha
       const fix = inner.calls.find(call => call.agentRunId === 'w1-T1-gatefix')
       expect(fix?.task?.edit_targets).toContain(LEGACY)
       // No edit_slices window was added, so the prompt does not claim one.
-      expect(fix?.prompt.userMessage).not.toContain('now inside your edit_slices')
+      expect(fix?.prompt.userMessage).not.toContain('now inside your edit_slices') // prose-pin-ok: repair prompt wording
     })
   }
 
@@ -365,17 +414,18 @@ describe('5. engine: a change that flips a later task\'s existing test hands tha
 
   it('a worker that names an out-of-scope file stops the run with that file in the reason and the scope step', { timeout: SLOW }, async () => {
     const POLICY = 'src/log-policy.js'
+    const summary = 'the log policy keeps only environment and role, so reason_code never reaches the log'
     const inner = new ScriptedTransport({
       orchestrator: plan,
       worker: req =>
         req.task?.task_id === 'T1'
-          ? { outcome: 'FAILED', finalText: '', blocker: { kind: 'out_of_scope', summary: 'the log policy keeps only environment and role, so reason_code never reaches the log', requested_paths: [POLICY] } }
+          ? { outcome: 'FAILED', finalText: '', blocker: { kind: 'out_of_scope', summary, requested_paths: [POLICY] } }
           : doneWorker(req),
     })
     const repo = repoWith(files)
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), inner)
     expect(run.result.status).toBe('BLOCKED')
-    expect(run.result.reason).toContain(`WORKER_BLOCKER_OUT_OF_SCOPE: T1: needs ${POLICY} (outside its edit_targets): the log policy keeps only`)
+    expect(outOfScopeStopOf(run.result.reason)).toEqual({ task: 'T1', paths: [POLICY], summary })
     expect(inner.ids()).not.toContain('w1-T1-gatefix')
   })
 })
