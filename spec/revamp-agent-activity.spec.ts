@@ -2,15 +2,18 @@
 // its role's idle window, a run past its role's deadline is aborted, and both settle as ABORTED with a
 // partial-result record, classed TRANSIENT. Every timer runs on a fake clock; no real CLI is spawned.
 
+import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { ErrorClass } from '../shared/errors'
 import type { ActivityClock } from '../supervisor/runtime/activity'
 import { AGENT_CLOCK_BUDGET_SEC, AGENT_STREAM_IDLE_SEC, SCOUT_STREAM_IDLE_SEC, runAgentActivity, untilAborted } from '../supervisor/runtime/agent-activity'
 import { runScout } from '../supervisor/scout-runner'
 import type { ScoutResult } from '../supervisor/scout-runner'
-import { SdkAgentTransport, classifyAgentResult, clockFooter } from '../supervisor/transport'
-import type { AgentTransportResult } from '../supervisor/transport'
-import { repoWith } from './engine-fixtures'
+import { SdkAgentTransport, classifyAgentResult } from '../supervisor/transport'
+import type { AgentTransportRequest, AgentTransportResult } from '../supervisor/transport'
+import type { SwarmEngine } from '../supervisor/swarm-engine'
+import type { TaskPacket } from '../shared/schemas'
+import { SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork } from './helpers'
 
 forbidNetwork()
@@ -129,7 +132,7 @@ describe('E3.2 SdkAgentTransport: stream idle timeout', () => {
 })
 
 describe('E3.2 SdkAgentTransport: hard wall-clock deadline', () => {
-  it('a stream that never idles is aborted at the role deadline, the clock footer budget, as TRANSIENT', async () => {
+  it('a stream that never idles is aborted at the role deadline (AGENT_CLOCK_BUDGET_SEC) as TRANSIENT', async () => {
     const clock = new FakeClock()
     const deadlineMs = AGENT_CLOCK_BUDGET_SEC.haiku_grunt * 1000
     const gapMs = (AGENT_STREAM_IDLE_SEC.haiku_grunt * 1000) / 2
@@ -149,8 +152,6 @@ describe('E3.2 SdkAgentTransport: hard wall-clock deadline', () => {
     expect(result.activityStop?.code).toBe('ACTIVITY_TIMEOUT')
     expect(classifyAgentResult(result)?.class).toBe(ErrorClass.TRANSIENT)
     expect(result.ledgerEntry.accounting_source).toBe('PARTIAL_ON_ABORT')
-    // The model is shown the same budget the supervisor enforces.
-    expect(clockFooter(deadlineMs / 1000, AGENT_CLOCK_BUDGET_SEC.haiku_grunt, 1, undefined)).toContain(`/${deadlineMs / 1000}s`)
   })
 })
 
@@ -204,6 +205,44 @@ describe('E3.2 runAgentActivity and untilAborted', () => {
     expect(result.stopped?.code).toBe('ACTIVITY_IDLE')
   })
 
+  it('W3-D1: a tool call spanning past the deadline pauses it; the model time past the deadline still stops the run', async () => {
+    const clock = new FakeClock()
+    const deadlineMs = 10_000
+    const idleMs = 1_000
+    const toolMs = 3 * deadlineMs
+    let toolDone = false
+    let settled = false
+    const modelFor = async (ms: number, ctx: { signal: AbortSignal; heartbeat(): void }): Promise<void> => {
+      for (let at = 0; at < ms && !ctx.signal.aborted; at += 500) {
+        await clock.sleep(500, ctx.signal).catch(() => undefined)
+        ctx.heartbeat()
+      }
+    }
+    const pending = runAgentActivity({ key: 'probe', deadlineMs, idleMs, clock }, async ctx => {
+      await modelFor(4_000, ctx)
+      await ctx.keepAlive(async () => {
+        await clock.sleep(toolMs)
+        toolDone = true
+      })
+      await modelFor(Number.MAX_SAFE_INTEGER, ctx)
+      return 'partial'
+    }).finally(() => {
+      settled = true
+    })
+    // 4s of model time, then a tool call three deadlines long: the run is still going.
+    await clock.advance(4_000 + toolMs)
+    expect(toolDone).toBe(true)
+    expect(settled).toBe(false)
+    // 6s more model time reaches the 10s deadline; one ms short of it the run is still going.
+    await clock.advance(6_000 - 1)
+    expect(settled).toBe(false)
+    await clock.advance(1)
+    const result = await pending
+    expect(result.stopped?.code).toBe('ACTIVITY_TIMEOUT')
+    expect(result.stopped?.class).toBe(ErrorClass.TRANSIENT)
+    expect(result.value).toBe('partial')
+  })
+
   it('a throw from the body is rethrown, not turned into a stop', async () => {
     const clock = new FakeClock()
     const boom = new Error('boom')
@@ -222,5 +261,56 @@ describe('E3.2 runAgentActivity and untilAborted', () => {
     controller.abort()
     expect(await loop).toBe('left')
     expect(seen).toEqual([])
+  })
+})
+
+describe('E3.2 engine: an activity stop fails the task, it is not a user abort', () => {
+  const STOP = { code: 'ACTIVITY_IDLE' as const, class: ErrorClass.TRANSIENT, message: 'no stream message for 180000ms' }
+  const done = (path: string) => ({ packet: { status: 'DONE', files_changed: [path], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } })
+
+  it('a worker stopped by its idle window ends the run FAILED with ACTIVITY_IDLE, and the run can be re-run', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    let stall = true
+    const inner = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: req => {
+        if (stall) return { outcome: 'ABORTED' }
+        writeText(join(req.cwd, 'src/a.js'), `export const a = 'done ${(req.task as TaskPacket).task_id}'\n`)
+        return done('src/a.js') as never
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest): Promise<AgentTransportResult> => {
+      const result = await inner.runAgent(request)
+      return stall && request.role === 'sonnet_coder' ? { ...result, activityStop: STOP } : result
+    } }
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }]))
+    const first = await runMission(repo, mission, transport)
+    expect(first.result.status).toBe('FAILED')
+    expect(first.board.status).toBe('FAILED')
+    expect(first.result.reason?.split(':')[0]).toBe('ACTIVITY_IDLE')
+    expect(first.board.tasks.T1?.status).toBe('FAILED')
+    stall = false
+    const second = await engineFor(repo, transport, []).rerunFailed()
+    expect(second.status, second.board.escalation?.reason).toBe('DONE')
+    expect(second.board.agent_ledger.map(entry => entry.agent_run_id)).toEqual(expect.arrayContaining(['w1-T1', 'w1-T1-rerun1']))
+  })
+
+  it('a user abort (the engine controller aborted) still ends the run ABORTED, even with an activity stop', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    let engine: SwarmEngine | undefined
+    const inner = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: () => {
+        engine?.abort()
+        return { outcome: 'ABORTED' }
+      },
+    })
+    const transport = { runAgent: async (request: AgentTransportRequest): Promise<AgentTransportResult> => {
+      const result = await inner.runAgent(request)
+      return request.role === 'sonnet_coder' ? { ...result, activityStop: STOP } : result
+    } }
+    engine = engineFor(repo, transport, [])
+    const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(result.status).toBe('ABORTED')
   })
 })

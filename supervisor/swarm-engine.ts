@@ -369,6 +369,15 @@ class Stop extends Error {
   }
 }
 
+/**
+ * v0.2 (#18): a run its agent activity stopped (past its deadline or idle window) failed; it was not
+ * a user abort. The stop names ACTIVITY_TIMEOUT or ACTIVITY_IDLE, so the run ends FAILED and re-runs.
+ */
+function activityStopReason(runId: string, result: AgentTransportResult): string {
+  const stop = result.activityStop
+  return stop === undefined ? '' : `${stop.code}: ${runId}: ${oneLine(stop.message, 300)}`
+}
+
 /** v0.1.16 wave-scoped review: what a wave's Opus review must PASS and what it defers. */
 export type ReviewScope = { required: string[]; active: string[]; deferred: string[]; final: boolean }
 
@@ -1616,6 +1625,7 @@ export class SwarmEngine {
         })
         return new Stop('NEEDS_USER', `PLAN_BLOCKER_${blocker.code}: ${blocker.reason}`, undefined, undefined, clipAtWord(`${blocker.reason}${missing} No worker started. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch.`, 1_500))
       }
+      if (result.activityStop !== undefined && !this.controller.signal.aborted) return new Stop('FAILED', activityStopReason(runId, result))
       if (result.outcome === 'ABORTED' || this.controller.signal.aborted) return new Stop('ABORTED', 'ABORTED: the run was stopped')
       if (result.outcome === 'HARD_CAPPED') return new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
       if (result.outcome === 'FAILED' && isRateLimitText(result.error)) return new Stop('BLOCKED', rateLimitReason(runId, result.error))
@@ -2853,6 +2863,10 @@ export class SwarmEngine {
       this.taskSignals.set(taskId, { task_id: taskId, files_changed, ...(assumptions === undefined ? {} : { assumptions }), ...(friction_signals === undefined ? {} : { friction_signals }) })
     }
 
+    if (result.activityStop !== undefined && !this.controller.signal.aborted) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${result.activityStop.code}`)
+      return { kind: 'STOP', stop: new Stop('FAILED', activityStopReason(runId, result), taskId, logRef) }
+    }
     if (result.outcome === 'ABORTED' || this.controller.signal.aborted) {
       await this.setTask(taskId, { status: 'ABORTED', current_action: '', ...peak }, `${taskId}: aborted`)
       return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
@@ -4722,6 +4736,8 @@ export class SwarmEngine {
     })
     await this.recordLedger(result.ledgerEntry)
     this.throwIfAborted()
+    // v0.2 (#18): a deadline or idle stop is a failed review run, never a schema-repair ask.
+    if (result.activityStop !== undefined) throw new Stop('FAILED', activityStopReason(runId, result))
     if (result.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
     if (result.outcome === 'FAILED' && isRateLimitText(result.error)) throw new Stop('BLOCKED', rateLimitReason(runId, result.error))
     // v0.1.17 live (run 16 re-run): an answer with no JSON packet is kept for diagnosis.
@@ -4843,6 +4859,7 @@ export class SwarmEngine {
       })
       await this.recordLedger(repair.ledgerEntry)
       this.throwIfAborted()
+      if (repair.activityStop !== undefined) throw new Stop('FAILED', activityStopReason(repairId, repair))
       if (repair.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${repairId} reached its hard cap; resume is blocked`)
       if (repair.outcome === 'FAILED' && isRateLimitText(repair.error)) throw new Stop('BLOCKED', rateLimitReason(repairId, repair.error))
       const discards = reviewRepairDiscards(packet, current, repair.packet)
