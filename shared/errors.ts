@@ -120,6 +120,7 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PARENT_NOT_DIRECTORY',
     'PATH_ESCAPE',
     'PATH_REFUSED',
+    'PROOF_ARTIFACT_SCOPE',
     'RESERVED_PATH',
     'UNAUTHORIZED_EDIT',
     // Plans, packets and receipts the planner wrote.

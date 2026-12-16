@@ -7,7 +7,7 @@
 // and its pre-injected slices, the board checkpoint, the wave diff).
 import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS } from '../shared/task-audit'
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
-import { SPEC_CARD_PROMPT_FIELDS, SPEC_CARD_SEAM_SHAPE, briefSaysNoVerification, compareCodeUnits, extractBudgetManifestPayload, taskModeOf } from '../shared/schemas'
+import { SPEC_CARD_PROMPT_FIELDS, briefSaysNoVerification, compareCodeUnits, extractBudgetManifestPayload, taskModeOf } from '../shared/schemas'
 import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPacket, VerificationMode, WorkerTier } from '../shared/schemas'
 import { truncateDeterministic } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
@@ -22,6 +22,7 @@ import { CSWARM_TOOL_PREFIX, ENGINEERING_CRAFT, MISSION_CONTEXT_MAX_CHARS, OUTCO
 import type { FileMode } from './tier-prompts'
 import { verifyModelBlockForTask } from './verify-model-skill'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock, workerEffortOf } from './spec-card'
+import { PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PROOF_ARTIFACT_SCOPE, SLICE_WINDOW_TOO_WIDE, promptTextOf } from './gates/rules'
 
 export type AgentRole = 'opus_orchestrator' | 'haiku_grunt' | 'sonnet_coder' | 'opus_reviewer'
 
@@ -85,9 +86,9 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   `0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds the hydrated ticket bodies and spec. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1; but when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task (no files shared with the others), so its worker reports the blocker at run time and the other tasks still merge. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most ${ORCHESTRATOR_MAX_TURNS} turns: survey, measure all candidates in one call, plan_waves; from turn ${ORCHESTRATOR_FREEZE_TURN} only measure_task, plan_waves and report_plan_blocker answer.`,
   'Task budgeting rules:',
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
-  '2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations", "exclusive_resources" and "edit_slices" ({"<path>":[{start_line,end_line,label}]} from the Symbol & Slice Map; required for [MONOLITH_SLICE_REQUIRED] files, whose code never moves out; disjoint windows: header, [FIXTURE/SETUP] and target methods, eof_append, never a half-file block). task_id is a slug (letters, digits, - or _); title is 5..90 chars.',
+  `2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations", "exclusive_resources" and "edit_slices" ({"<path>":[{start_line,end_line,label}]} from the Symbol & Slice Map; required for [MONOLITH_SLICE_REQUIRED] files, whose code never moves out; ${promptTextOf(SLICE_WINDOW_TOO_WIDE)}). task_id is a slug (letters, digits, - or _); title is 5..90 chars.`,
   '2b. Give every sonnet candidate "task_mode" (feature | bugfix | refactor | wiring; default feature) and "test_seam": one line of at most 160 chars naming the public interface the tests cross (exported API, CLI command, endpoint or package boundary), agreed before coding. wiring tasks prove themselves with build or typecheck; their verify_cmd runs no unit test. A test-only task after a source task is bugfix if its tests must fail without that fix (its verify_cmd runs only tests that exist before it), else refactor.',
-  `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds, error_partition ending "otherwise: ...", seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one), allow_large_file to grow a big file}. verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly; door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way; a mission asking for a refactor (same results, new shape across callers) is playbook and task_mode refactor, two_way unless it touches settlement money (charges, escrow, balances; a [money-math] door is not), migrations, auth or prod deploy.`,
+  `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, ${promptTextOf(PLAN_CHECK_MISSING_BOUNDARIES)}, ${promptTextOf(PLAN_CHECK_INCOMPLETE_ERROR_PARTITION)}, ${promptTextOf(PLAN_CHECK_MISSING_SEAM)}, allow_large_file to grow a big file}. ${promptTextOf(PLAN_CHECK_DROPPED_LITERAL)}; ${promptTextOf(PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR)}`,
   '3. Tiers: haiku is read-only (edit_targets must be [], verify_cmd may be ""); sonnet edits and needs a verify_cmd. Paths are repo-relative; ":start-end" ranges only on read_only_refs.',
   '4. On MUST_SPLIT shrink by over_by, largest piece first: narrow whole-file refs to ":start-end" slices; scope the contract to one symbol; or split into sequential subtasks, where a later task lists a file an earlier one creates in upstream_creations and the creator in depends_on.',
   '5. For each unlisted_imports entry, add the slice the worker needs to read_only_refs and re-measure, or say in the contract why it is not needed.',
@@ -107,7 +108,7 @@ export const REVIEWER_SYSTEM_PROMPT = [
   'Judge two axes separately; never let one excuse the other.',
   'Axis 1, spec_verdict:',
   '1. Correctness: the diff does what each task\'s contract says, with no regressions, broken edge cases or dead code.',
-  '2. Scope: only the wave\'s edit targets changed, with no unrelated changes (verify/ledger.tsv and verify/models/*.model.mjs are proof artifacts any worker may edit, never a scope violation; never ask to revert or weaken a model or hand-edit a ledger row). Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.',
+  `2. Scope: only the wave's edit targets changed, with no unrelated changes (${promptTextOf(PROOF_ARTIFACT_SCOPE)}). Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.`,
   '3. Outcome audit: for every required id give PASS only with concrete evidence from the diff or a proof log; FAIL when it is violated; UNPROVEN when it cannot be shown from what you were given.',
   'spec_verdict is PASS only when every required OC-*, INV-* and PR-* id is PASS.',
   'Axis 2, standards_verdict, against the engineering-craft rules below and each task\'s task_mode and test_seam:',

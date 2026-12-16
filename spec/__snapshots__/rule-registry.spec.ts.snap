@@ -1,0 +1,107 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`prompt fragments are generated from the registry > snapshot: the prompt fragment, kind and sites of every registry rule 1`] = `
+[
+  {
+    "id": "PLAN_CHECK_MISSING_BOUNDARIES",
+    "kind": "invariant",
+    "promptText": "boundary_matrix [{case,input,expected,kind}] with kind "on_point"/"off_point" rows for thresholds",
+    "sites": [
+      "plan-check",
+      "spawn-gate",
+      "planner-prompt",
+    ],
+  },
+  {
+    "id": "PLAN_CHECK_INCOMPLETE_ERROR_PARTITION",
+    "kind": "invariant",
+    "promptText": "error_partition ending "otherwise: ..."",
+    "sites": [
+      "plan-check",
+      "spawn-gate",
+      "planner-prompt",
+    ],
+  },
+  {
+    "id": "PLAN_CHECK_MISSING_SEAM",
+    "kind": "invariant",
+    "promptText": "seam_contract {"upstream_files":["<repo path>"],"invariant":"<one line>"} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one)",
+    "sites": [
+      "plan-check",
+      "spawn-gate",
+      "planner-prompt",
+    ],
+  },
+  {
+    "id": "PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR",
+    "kind": "invariant",
+    "promptText": "door_type is one_way for money, migration, auth, public-export, destructive or prod-deploy edits, else two_way; a mission asking for a refactor (same results, new shape across callers) is playbook and task_mode refactor, two_way unless it touches settlement money (charges, escrow, balances; a [money-math] door is not), migrations, auth or prod deploy.",
+    "sites": [
+      "plan-check",
+      "spawn-gate",
+      "measure",
+      "planner-prompt",
+    ],
+  },
+  {
+    "id": "PLAN_CHECK_ONE_WAY_NEEDS_CHECK",
+    "kind": "invariant",
+    "promptText": null,
+    "sites": [
+      "plan-check",
+      "spawn-gate",
+    ],
+  },
+  {
+    "id": "PLAN_CHECK_DROPPED_LITERAL",
+    "kind": "invariant",
+    "promptText": "verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly",
+    "sites": [
+      "plan-check",
+      "planner-prompt",
+    ],
+  },
+  {
+    "id": "SLICE_WINDOW_TOO_WIDE",
+    "kind": "invariant",
+    "promptText": "disjoint windows: header, [FIXTURE/SETUP] and target methods, eof_append, never a half-file block",
+    "sites": [
+      "measure",
+      "planner-prompt",
+    ],
+  },
+  {
+    "id": "TASK_TOO_MUCH_WORK",
+    "kind": "invariant",
+    "promptText": null,
+    "sites": [
+      "measure",
+    ],
+  },
+  {
+    "id": "TASK_TOO_MANY_BEHAVIOURS",
+    "kind": "invariant",
+    "promptText": null,
+    "sites": [
+      "measure",
+    ],
+  },
+  {
+    "id": "TASK_TOO_CROWDED",
+    "kind": "invariant",
+    "promptText": null,
+    "sites": [
+      "measure",
+    ],
+  },
+  {
+    "id": "PROOF_ARTIFACT_SCOPE",
+    "kind": "invariant",
+    "promptText": "verify/ledger.tsv and verify/models/*.model.mjs are proof artifacts any worker may edit, never a scope violation; never ask to revert or weaken a model or hand-edit a ledger row",
+    "sites": [
+      "executor",
+      "reviewer-prompt",
+    ],
+  },
+]
+`;
