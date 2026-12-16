@@ -14,6 +14,10 @@ import type { BudgetReceipt, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { auditTaskPacket, clipAtWord, outOfSandbox, ticketRefs } from '../shared/task-audit'
 import {
   WAKE_PROSE_COLUMNS,
+  WAKE_NEXT_STEP,
+  WAKE_NEXT_STEP_FOLLOW_UP,
+  WAKE_NEXT_STEP_SCOPE,
+  WAKE_NEXT_STEP_TOOLCHAIN,
   WAKE_TABLE_MAX_COLUMNS,
   formatWakePrompt,
   hydrateFromBoard,
@@ -32,13 +36,14 @@ import { measureBatch } from '../supervisor/measure-task'
 import { contextFileRel, documentedTickets, preflightAndHydrate } from '../supervisor/preflight'
 import { buildOrchestratorPrompt, buildSonnetCoderPrompt, loadInjectedFiles } from '../supervisor/prompts'
 import { discoverRepoProfile, ghUserOf } from '../supervisor/repo-profile'
+import { REDACTED } from '../supervisor/scrub'
 import { hmacSha256Hex, readReceiptKey } from '../supervisor/support'
 import { PARTIAL_WAVE_MERGE_DECISION } from '../supervisor/swarm-engine'
 import { SdkAgentTransport } from '../supervisor/transport'
 import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
 import { CLI, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, ofType, repoWith, runMission } from './engine-fixtures'
 import type { Cand, Handler, Partial_ } from './engine-fixtures'
-import { fastestOf, tempRepo } from './helpers'
+import { expectNames, fastestOf, tempRepo } from './helpers'
 import { readBoard } from '../supervisor/board-store'
 
 // ---------------------------------------------------------------------------------------------
@@ -71,6 +76,77 @@ function fakeGh(issues: Record<number, { title: string; body: string; state?: st
 }
 
 const CLAUDE_MD = '# mightybox\n\nPRs target `development`.\n\nGitHub: always `export GH_TOKEN=$(gh auth token --user TonyGarces)` before gh.\n'
+
+// #129 (design §3.13): refusals, context files, prompts and wake-ups are asserted by the fields they
+// carry. Each reader is anchored and strict: a line of another shape reads as null, so the test fails.
+
+/** The refusal headline `propose_mission refused: CODE, CODE (nothing was staged).` as its ordered codes. */
+function refusalCodesOf(headline: string): string[] | null {
+  const m = /^propose_mission refused: (PREFLIGHT_[A-Z_]+(?:, PREFLIGHT_[A-Z_]+)*) \(nothing was staged\)\.$/.exec(headline)
+  return m === null ? null : (m[1] as string).split(', ')
+}
+/** An OUT_OF_SANDBOX detail `field[i] needs <hit>, which a worker's isolated worktree does not have: "<item>"`. */
+function sandboxDetailOf(detail: string): { field: string; index: number; hit: string; item: string } | null {
+  const m = /^(verify|checks)\[(\d+)\] needs (.+), which a worker's isolated worktree does not have: ("(?:[^"\\]|\\.)*")$/.exec(detail)
+  return m === null ? null : { field: m[1] as string, index: Number(m[2]), hit: m[3] as string, item: JSON.parse(m[4] as string) as string }
+}
+/** An UNRESOLVED_TICKETS detail `#N could not be fetched (<why>) and spec_file has no heading for it`. */
+function unresolvedTicketOf(detail: string): { ticket: number; why: string } | null {
+  const m = /^#(\d+) could not be fetched \((.+)\) and spec_file has no heading for it$/.exec(detail)
+  return m === null ? null : { ticket: Number(m[1]), why: m[2] as string }
+}
+/** A hydrated context file: `# Mission context: <id>`, a preamble, then `## <heading>` sections with their trimmed bodies. */
+function contextOf(text: string): { id: string; sections: { heading: string; body: string }[] } | null {
+  const lines = text.split('\n')
+  const title = /^# Mission context: (\S+)$/.exec(lines[0] ?? '')
+  if (title === null) return null
+  const sections: { heading: string; body: string[] }[] = []
+  for (const line of lines.slice(1)) {
+    const heading = /^## (.+)$/.exec(line)
+    if (heading !== null) sections.push({ heading: heading[1] as string, body: [] })
+    else sections[sections.length - 1]?.body.push(line)
+  }
+  return { id: title[1] as string, sections: sections.map(section => ({ heading: section.heading, body: section.body.join('\n').trim() })) }
+}
+/** A fetched ticket heading `#N <title> (<state>[; label, label])`. */
+function ticketHeadingOf(heading: string): { ticket: number; title: string; state: string; labels: string[] } | null {
+  const m = /^#(\d+) (.+) \(([a-z]+)(?:; (.+))?\)$/.exec(heading)
+  return m === null ? null : { ticket: Number(m[1]), title: m[2] as string, state: m[3] as string, labels: m[4] === undefined ? [] : m[4].split(', ') }
+}
+/** The plan-blocker question `<reason> Missing: a; b. No worker started. <next>` as its parts. */
+function blockerQuestionOf(text: string): { reason: string; missing: string[]; next: string } | null {
+  const m = /^(.+?) Missing: (.+)\. No worker started\. (.+)$/.exec(text)
+  return m === null ? null : { reason: m[1] as string, missing: (m[2] as string).split('; '), next: m[3] as string }
+}
+/** A frozen survey tool's answer `TURN_FREEZE: turn t of max; <tool> is closed. ...`. */
+function turnFreezeOf(text: string | undefined): { turn: number; max: number; tool: string } | null {
+  const m = /^TURN_FREEZE: turn (\d+) of (\d+); (\w+) is closed\. /.exec(text ?? '')
+  return m === null ? null : { turn: Number(m[1]), max: Number(m[2]), tool: m[3] as string }
+}
+/** A blocked worker's reason `WORKER_BLOCKER_<KIND>: <task>: <summary>`. */
+function workerBlockerOf(reason: string): { kind: string; task: string; summary: string } | null {
+  const m = /^WORKER_BLOCKER_([A-Z_]+): ([A-Za-z0-9-]+): (.+)$/s.exec(reason)
+  return m === null ? null : { kind: m[1] as string, task: m[2] as string, summary: m[3] as string }
+}
+/** The stopped-staging sentence `Wave w (T) did not merge; n earlier commit(s) remain(s) on <branch> (<base> untouched).`. */
+function stoppedStagingOf(line: string): { wave: number; task: string; ahead: number; noun: string; branch: string; base: string; state: string } | null {
+  const m = /^Wave (\d+) \(([\w-]+)\) did not merge; (\d+) earlier (commits? remains?) on (\S+) \((\S+) (untouched|moved since launch)\)\.$/.exec(line)
+  return m === null ? null : { wave: Number(m[1]), task: m[2] as string, ahead: Number(m[3]), noun: m[4] as string, branch: m[5] as string, base: m[6] as string, state: m[7] as string }
+}
+/** A Markdown table row `| a | b |` as its cells with their leading and trailing padding (each at least one space). */
+function tableRowOf(line: string | undefined): { text: string; lead: number; trail: number }[] | null {
+  const m = /^\|(.+)\|$/.exec(line ?? '')
+  if (m === null) return null
+  const cells = (m[1] as string).split('|').map(cell => /^( +)(\S(?:.*\S)?)( +)$/.exec(cell))
+  return cells.some(cell => cell === null) ? null : cells.map(cell => ({ text: cell?.[2] as string, lead: (cell?.[1] as string).length, trail: (cell?.[3] as string).length }))
+}
+/** The `Whole run: 12.3k tok · in 1.2k · hit 3.4k · wr 0.5k · out 0.1k` line as its ` · ` fields. */
+function wholeRunOf(line: string | undefined): { total: string; fields: [string, string][] } | null {
+  const m = /^Whole run: ([\d.]+k) tok · (.+)$/.exec(line ?? '')
+  if (m === null) return null
+  const fields = (m[2] as string).split(' · ').map(part => /^([a-z]+) ([\d.]+k)$/.exec(part))
+  return fields.some(field => field === null) ? null : { total: m[1] as string, fields: fields.map(field => [field?.[1] as string, field?.[2] as string]) }
+}
 
 // ---------------------------------------------------------------------------------------------
 // 1. $0 repo profile
@@ -121,11 +197,14 @@ describe('2. the health-m26-grouped plan is refused at $0, before /approve', () 
     expect(result.ok).toBe(false)
     expect(codes).toEqual(expect.arrayContaining(['PREFLIGHT_BATCH_TOO_LARGE', 'PREFLIGHT_OUT_OF_SANDBOX']))
     expect(result.failures.find(failure => failure.code === 'PREFLIGHT_BATCH_TOO_LARGE')?.detail).toContain('7 tickets')
-    expect(result.failures.filter(failure => failure.code === 'PREFLIGHT_OUT_OF_SANDBOX').map(failure => failure.detail).join(' ')).toMatch(/safe-merge[\s\S]*dev-session|dev-session[\s\S]*safe-merge/)
+    expect(result.failures.filter(failure => failure.code === 'PREFLIGHT_OUT_OF_SANDBOX').map(failure => sandboxDetailOf(failure.detail))).toEqual([
+      { field: 'verify', index: 0, hit: 'safe-merge', item: 'scripts/safe-merge --dry-run' },
+      { field: 'checks', index: 1, hit: 'dev-session', item: `${plan.checks[1]?.slice(0, 57)}...` },
+    ])
     expect(calls).toEqual([])
     expect(existsSync(join(repo.root, contextFileRel('health-m26-grouped')))).toBe(false)
     const refusal = formatPreflightRefusal(result.failures)
-    expect(refusal.headline.replace(/\n {2}/g, ' ')).toMatch(/^propose_mission refused: PREFLIGHT_.*\(nothing was staged\)\.$/)
+    expect(refusalCodesOf(refusal.headline.replace(/\n {2}/g, ' '))).toEqual(codes)
     for (const line of refusal.headline.split('\n')) expect(line.length).toBeLessThanOrEqual(88)
     expect(refusal.details.some(line => line.startsWith('Next (PREFLIGHT_OUT_OF_SANDBOX):'))).toBe(true)
     // Each bullet is pre-wrapped at word boundaries: no host transcript cuts "ha / ve" mid-word.
@@ -138,22 +217,28 @@ describe('2. the health-m26-grouped plan is refused at $0, before /approve', () 
     const plan = { id: 'g2-verdicts', goal: 'Fix verdict rendering for #3923 and #3924', files: ['src/index.ts'], checks: ['Verdict text matches the ticket'], verify: ['true'] }
     const result = await preflightAndHydrate(repo.root, plan, {}, { exec: fakeGh({ 3923: { title: 'Verdict', body: 'b' } }) })
     expect(result.ok).toBe(false)
-    expect(result.failures).toEqual([{ code: 'PREFLIGHT_UNRESOLVED_TICKETS', detail: expect.stringContaining('#3924 could not be fetched') }])
+    expect(result.failures.map(failure => failure.code)).toEqual(['PREFLIGHT_UNRESOLVED_TICKETS'])
+    expect(unresolvedTicketOf(result.failures[0]?.detail ?? '')).toMatchObject({ ticket: 3924 })
   })
 
   it('fetched tickets are scrubbed and written to .swarm/context/<id>-context.md; a spec_file heading documents a ticket without a fetch', async () => {
-    const repo = repoWith({ 'CLAUDE.md': CLAUDE_MD, '.swarm/specs/g2.md': '# G2 spec\n\n## #3924 Admin verdict badge\n\nsrc/index.ts: renderBadge(verdict) returns "warn" for degraded probes.\n' })
+    const badge = 'src/index.ts: renderBadge(verdict) returns "warn" for degraded probes.'
+    const repo = repoWith({ 'CLAUDE.md': CLAUDE_MD, '.swarm/specs/g2.md': `# G2 spec\n\n## #3924 Admin verdict badge\n\n${badge}\n` })
     const calls: string[][] = []
     const plan = { id: 'g2-verdicts', goal: 'Fix verdict rendering for #3923 and #3924', files: ['src/index.ts'], checks: ['Verdict text matches the ticket'], verify: ['true'] }
-    const exec = fakeGh({ 3923: { title: 'Probe verdict is wrong', body: 'In src/index.ts verdictOf() must return "fail" when 2+ probes time out. token=ghp_abcdefghijklmnopqrstuvwxyz0123456789', labels: ['bug'] } }, calls)
+    const body = 'In src/index.ts verdictOf() must return "fail" when 2+ probes time out. token=ghp_abcdefghijklmnopqrstuvwxyz0123456789'
+    const exec = fakeGh({ 3923: { title: 'Probe verdict is wrong', body, labels: ['bug'] } }, calls)
     const result = await preflightAndHydrate(repo.root, plan, { spec_file: '.swarm/specs/g2.md', tickets: [3923] }, { exec })
     expect(result.ok, JSON.stringify(result.failures)).toBe(true)
     expect(documentedTickets(readFileSync(join(repo.root, '.swarm/specs/g2.md'), 'utf8'))).toEqual(new Set([3924]))
     expect(calls.filter(call => call[1] === 'issue').map(call => call[3])).toEqual(['3923'])
     const context = readFileSync(join(repo.root, contextFileRel('g2-verdicts')), 'utf8')
-    expect(context).toContain('## #3923 Probe verdict is wrong (open; bug)')
-    expect(context).toContain('verdictOf() must return "fail"')
-    expect(context).toContain('## spec_file: .swarm/specs/g2.md')
+    const parsed = contextOf(context)
+    expect(parsed?.id).toBe('g2-verdicts')
+    // The spec file is copied whole (its own `## #3924` heading included), then each fetched ticket, scrubbed.
+    expect(parsed?.sections.map(section => section.heading)).toEqual(['spec_file: .swarm/specs/g2.md', '#3924 Admin verdict badge', '#3923 Probe verdict is wrong (open; bug)'])
+    expect(ticketHeadingOf(parsed?.sections[2]?.heading ?? '')).toEqual({ ticket: 3923, title: 'Probe verdict is wrong', state: 'open', labels: ['bug'] })
+    expect(parsed?.sections.map(section => section.body)).toEqual(['# G2 spec', badge, body.replace('ghp_abcdefghijklmnopqrstuvwxyz0123456789', REDACTED)])
     expect(context).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz0123456789')
     expect(result.summary.context).toEqual({ path: '.swarm/context/g2-verdicts-context.md', tickets: [3923, 3924], bytes: expect.any(Number) })
   })
@@ -202,7 +287,8 @@ describe('2. the health-m26-grouped plan is refused at $0, before /approve', () 
 
 describe('2b. the CLI hydrates tickets when it stages', () => {
   it('validate-mission --stdin with tickets + spec_file stages the plan and writes .swarm/context/<id>-context.md (0 gh calls: the spec documents the ticket)', () => {
-    const repo = repoWith({ '.swarm-specs/g2.md': '# G2\n\n## #12 Verdict badge\n\nsrc/index.ts: badgeOf(verdict) returns "warn" for degraded probes.\n' })
+    const spec = 'src/index.ts: badgeOf(verdict) returns "warn" for degraded probes.'
+    const repo = repoWith({ '.swarm-specs/g2.md': `# G2\n\n## #12 Verdict badge\n\n${spec}\n` })
     const packet = missionOf(anchorOf(['OC-1'], []), { mission_id: 'g2-badge', goal: 'Fix the verdict badge for #12', scope: ['src/index.ts'] })
     const out = JSON.parse(
       execFileSync('node', [CLI, 'validate-mission', '--repo', repo.root, '--stdin', '--preflight-json', JSON.stringify({ tickets: [12], spec_file: '.swarm-specs/g2.md' })], { input: JSON.stringify(packet), encoding: 'utf8' }).trim().split('\n').pop() as string,
@@ -210,7 +296,7 @@ describe('2b. the CLI hydrates tickets when it stages', () => {
     expect(out.ok, JSON.stringify(out)).toBe(true)
     expect(out.preflight.context).toEqual({ path: '.swarm/context/g2-badge-context.md', tickets: [12], bytes: expect.any(Number) })
     const context = readFileSync(join(repo.root, '.swarm', 'context', 'g2-badge-context.md'), 'utf8')
-    expect(context).toContain('badgeOf(verdict) returns "warn"')
+    expect(contextOf(context)).toEqual({ id: 'g2-badge', sections: [{ heading: 'spec_file: .swarm-specs/g2.md', body: '# G2' }, { heading: '#12 Verdict badge', body: spec }] })
     expect(existsSync(join(repo.root, '.swarm', 'proposed-mission.json'))).toBe(true)
   })
 })
@@ -359,10 +445,11 @@ describe('4. bounded orchestrator planning', () => {
     expect(result.status).toBe('NEEDS_USER')
     expect(seen.map(call => call.role)).toEqual(['opus_orchestrator'])
     expect(seen[0]?.maxTurns).toBe(8)
-    expect(seen[0]?.userMessage).toContain('<MISSION_CONTEXT>\n# Mission context')
+    const block = /<MISSION_CONTEXT>\n([\s\S]*?)\n<\/MISSION_CONTEXT>/.exec(seen[0]?.userMessage ?? '')?.[1]
+    expect(block).toBe(readFileSync(join(repo.root, '.swarm', 'context', 'csv-export-context.md'), 'utf8').trim())
     const needs = ofType(events, 'NEEDS_USER')
     expect(needs).toHaveLength(1)
-    expect(needs[0]?.question).toMatch(/^Tickets #3923-#3939 are not in <MISSION_CONTEXT>.*Missing: #3923 body; #3924 body\. No worker started\./)
+    expect(blockerQuestionOf(needs[0]?.question ?? '')).toMatchObject({ reason: PLAN_BLOCKER_ARGS.reason, missing: ['#3923 body', '#3924 body'] })
     expect(ofType(events, 'BLOCKED')).toEqual([])
     expect(readBoard(repo.root).escalation?.reason).toMatch(/^PLAN_BLOCKER_MISSING_TICKET_SPEC: /)
   })
@@ -389,8 +476,10 @@ describe('4. bounded orchestrator planning', () => {
     const [early, frozenRead, frozenGrep, batch, badCode, blocker] = sdk.answers
     expect(early?.isError).toBe(false)
     expect(early?.text).toContain('export const a = 1')
-    expect(frozenRead).toMatchObject({ isError: true, text: expect.stringMatching(/^TURN_FREEZE: turn 7 of 8; read_slice is closed/) })
-    expect(frozenGrep).toMatchObject({ isError: true, text: expect.stringMatching(/^TURN_FREEZE: turn 7 of 8; grep_repo is closed/) })
+    expect(frozenRead?.isError).toBe(true)
+    expect(turnFreezeOf(frozenRead?.text)).toEqual({ turn: 7, max: 8, tool: 'read_slice' })
+    expect(frozenGrep?.isError).toBe(true)
+    expect(turnFreezeOf(frozenGrep?.text)).toEqual({ turn: 7, max: 8, tool: 'grep_repo' })
     expect(batch?.isError).toBe(false)
     expect(measured.map(item => item.task_id)).toEqual(['T1', 'T2'])
     expect(batch?.text).toMatch(/T1: [\s\S]*T2: /)
@@ -465,8 +554,11 @@ describe('5-6. a wave where one worker is blocked: unedited siblings cancel, ver
     const blocked = ofType(run.events, 'BLOCKED')
     expect(blocked).toHaveLength(1)
     const event = blocked[0] as Extract<SwarmEvent, { type: 'BLOCKED' }>
+    // prose-pin-ok: a ban on the retired "nothing was merged" wording; it pins no text the reason must keep.
     expect(event.reason).not.toContain('nothing was merged')
-    expect(event.reason).toMatch(/^WORKER_BLOCKER_MISSING_ENV_OR_CRED: W2: The seven issues/)
+    const blockerReason = workerBlockerOf(event.reason)
+    expect(blockerReason).toMatchObject({ kind: 'MISSING_ENV_OR_CRED', task: 'W2' })
+    expect(LONG_BLOCKER.startsWith((blockerReason?.summary ?? '').slice(0, 40))).toBe(true)
     // The summary is over the 500-char cap: the engine clipped it at a word boundary.
     expect(LONG_BLOCKER.length).toBeGreaterThan(500)
     const kept = event.reason.replace(/^WORKER_BLOCKER_MISSING_ENV_OR_CRED: W2: /, '')
@@ -482,13 +574,26 @@ describe('5-6. a wave where one worker is blocked: unedited siblings cancel, ver
     for (const item of run.events) state = reduceUiState(state, { type: 'SWARM_EVENT', event: item })
     const wake = formatWakePrompt(event, state, 'n1')
     const lines = wake.split('\n')
-    expect(wake.replace(/\s+/g, ' ')).toContain('Wave 1 (W2) did not merge; 1 earlier commit remains on swarm/csv-export (main untouched).')
-    expect(wake).toContain('Next: resolve the named prerequisite in Main Chat')
+    // A wrapped sentence is read from the line it starts on to the end of its paragraph.
+    const unwrapped = lines.map((_, index) => lines.slice(index, lines.indexOf('', index) === -1 ? undefined : lines.indexOf('', index)).join(' '))
+    expect(unwrapped.map(stoppedStagingOf).filter(line => line !== null)).toEqual([{ wave: 1, task: 'W2', ahead: 1, noun: 'commit remains', branch: 'swarm/csv-export', base: 'main', state: 'untouched' }])
+    // The BLOCKED wake-up's next step is the resolve-the-prerequisite one, whole, and no other.
+    const flat = wake.replace(/\s+/g, ' ')
+    expect(flat).toContain(WAKE_NEXT_STEP)
+    for (const other of [WAKE_NEXT_STEP_FOLLOW_UP, WAKE_NEXT_STEP_TOOLCHAIN, WAKE_NEXT_STEP_SCOPE]) expect(flat).not.toContain(other)
+    expectNames(WAKE_NEXT_STEP, 'Next:', 'prerequisite', 'gh_read', '/swarm-reset')
     const table = lines.filter(line => line.startsWith('|'))
-    expect(table[0]).toMatch(/^\| Agent +\| Model +\| Trn \| +Peak \| Tokens \|$/)
+    // The header columns in order: Agent and Model left-aligned, Trn exactly one space each side, Peak right-aligned.
+    expect(tableRowOf(table[0])).toMatchObject([
+      { text: 'Agent', lead: 1 },
+      { text: 'Model', lead: 1 },
+      { text: 'Trn', lead: 1, trail: 1 },
+      { text: 'Peak', trail: 1 },
+      { text: 'Tokens', lead: 1, trail: 1 },
+    ])
     for (const line of table) expect(line.length).toBeLessThanOrEqual(WAKE_TABLE_MAX_COLUMNS)
     for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(WAKE_PROSE_COLUMNS)
-    expect(wake).toMatch(/Whole run: [\d.]+k tok · in [\d.]+k · hit/)
+    expect(lines.map(wholeRunOf).filter(line => line !== null).map(line => line?.fields.map(([name]) => name))).toEqual([['in', 'hit', 'wr', 'out']])
   })
 })
 
@@ -522,7 +627,7 @@ describe('6. clipping, pane geometry and Main Chat capability copy', () => {
     expect(sub.length).toBeLessThanOrEqual(56)
     const stale = { ...initialUiState(), pendingApproval: { missionId: id, missionHash: 'a'.repeat(64), status: 'STALE_ON_EDIT' } } as unknown as SwarmUiState
     const notice = paneNoticeLines(stale).find(line => line.key === 'set-aside')?.text ?? ''
-    expect(notice).toBe(`Draft set aside · ${id}`)
+    expect(notice.split(' · ')).toEqual(['Draft set aside', id])
     expect(notice.length).toBeLessThanOrEqual(54)
   })
 
@@ -543,6 +648,7 @@ describe('6. clipping, pane geometry and Main Chat capability copy', () => {
   it('the intent-triage skill stays under 60 lines and tells Main Chat workers do run tests', () => {
     const skill = readFileSync(join(__dirname, '..', 'skills', 'intent-triage', 'SKILL.md'), 'utf8')
     expect(skill.split('\n').length).toBeLessThan(60)
+    // prose-pin-ok: SKILL.md is prompt wording Main Chat's model reads; this sentence is the instruction under test.
     expect(skill).toContain('Never tell the user workers cannot run tests')
   })
 

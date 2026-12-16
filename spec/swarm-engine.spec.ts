@@ -256,6 +256,88 @@ function stagingHead(repo: TempRepo): string {
 }
 
 // ---------------------------------------------------------------------------------------------
+// #129 (design §3.13): stop reasons, pointers, prompts and reports are asserted by the fields they
+// carry. Each reader is anchored and strict: text of another shape reads as null, so the test fails.
+
+/** The log paths of every `[truncated -> full log at <path>]` marker in a tool result, in order. */
+const truncationLogsOf = (text: string): string[] => [...text.matchAll(/\[truncated -> full log at (\S+)\]/g)].map(m => m[1] as string)
+/** A tool result that is only the pointer `[truncated -> full log at <path>]`. */
+const pointerOnlyOf = (text: string): string | null => /^\[truncated -> full log at (\S+)\]$/.exec(text)?.[1] ?? null
+/** run_verify's pass receipt `EXIT <code> (<ms>ms) | raw_log: <path>`. */
+function verifyReceiptOf(text: string): { exit: number; ms: number; log: string } | null {
+  const m = /^EXIT (\d+) \((\d+)ms\) \| raw_log: (\S+)$/.exec(text)
+  return m === null ? null : { exit: Number(m[1]), ms: Number(m[2]), log: m[3] as string }
+}
+/** The ledger report heads `Token usage · <mission> · <PHASE>` among a text's lines. */
+const ledgerHeadsOf = (text: string): { mission: string; phase: string }[] =>
+  text.split('\n').flatMap(line => {
+    const m = /^Token usage · (\S+) · ([A-Z_]+)$/.exec(line)
+    return m === null ? [] : [{ mission: m[1] as string, phase: m[2] as string }]
+  })
+/** The orchestrator prompt's `MODE: WAVE_REPLAN from wave n. ... their tasks are DONE: a, b.` line. */
+function waveReplanModeOf(text: string): { from: number; done: string[] } | null {
+  const m = /^MODE: WAVE_REPLAN from wave (\d+)\. Waves before it are merged; their tasks are DONE: (.+)\.$/m.exec(text)
+  return m === null ? null : { from: Number(m[1]), done: (m[2] as string).split(', ') }
+}
+/** The orchestrator prompt's `MODE: CONTINUATION of <run>, retired at its context soft cap.` line. */
+const continuationOf = (text: string): string | null => /^MODE: CONTINUATION of (\S+), retired at its context soft cap\.$/m.exec(text)?.[1] ?? null
+/** One mechanical review reason: the reviewer's verdict, an axis verdict, or a matrix row. */
+function reviewReasonOf(reason: string): Record<string, string> | null {
+  const verdict = /^reviewer verdict is ([A-Z]+)$/.exec(reason)
+  if (verdict !== null) return { reviewer: verdict[1] as string }
+  const axis = /^(spec|standards) axis: \1_verdict is ([A-Z]+)(?: \(.+\))?$/.exec(reason)
+  if (axis !== null) return { axis: axis[1] as string, verdict: axis[2] as string }
+  const row = /^((?:OC|INV|PR)-\d+): ([A-Z]+) in (outcome_matrix|invariant_matrix|proof_matrix)\b/.exec(reason)
+  return row === null ? null : { id: row[1] as string, status: row[2] as string, matrix: row[3] as string }
+}
+/** `REVIEW_FAILED: wave w failed review with no actionable fix (r1; r2; ...)` with each reason read. */
+function unfixableReviewOf(reason: string | undefined): { wave: number; reasons: (Record<string, string> | null)[] } | null {
+  const m = /^REVIEW_FAILED: wave (\d+) failed review with no actionable fix \((.+)\)$/.exec(reason ?? '')
+  return m === null ? null : { wave: Number(m[1]), reasons: (m[2] as string).split('; ').map(reviewReasonOf) }
+}
+/** `REVIEW_FAILED: wave w failed n review(s); the review cycle limit is k`. */
+function reviewLimitOf(reason: string | undefined): { wave: number; failed: number; limit: number } | null {
+  const m = /^REVIEW_FAILED: wave (\d+) failed (\d+) review\(s\); the review cycle limit is (\d+)$/.exec(reason ?? '')
+  return m === null ? null : { wave: Number(m[1]), failed: Number(m[2]), limit: Number(m[3]) }
+}
+/** The manual-check question `All n wave(s) merged into <branch>. Manual checks are due ...: PR-1 (<cmd>): expect <x>; .... Confirm ...`. */
+function manualChecksOf(question: string | undefined): { waves: number; branch: string; checks: { id: string; cmd: string; expected: string }[] } | null {
+  const m = /^All (\d+) waves? merged into (\S+)\. Manual checks are due before it merges: (.+)\. Confirm each passes, then merge the staging branch\.$/.exec(question ?? '')
+  if (m === null) return null
+  const checks = (m[3] as string).split('; ').map(item => /^(PR-\d+) \((.+)\): expect (.+)$/.exec(item))
+  return checks.some(check => check === null) ? null : { waves: Number(m[1]), branch: m[2] as string, checks: checks.map(check => ({ id: check?.[1] as string, cmd: check?.[2] as string, expected: check?.[3] as string })) }
+}
+/** A fix task contract's finding lines `- [OC-1] line 2: <issue> -> <required fix>`. */
+const fixFindingsOf = (contract: string | undefined): { outcome: string; line: number | null; issue: string; fix: string }[] =>
+  (contract ?? '').split('\n').flatMap(text => {
+    const m = /^- \[((?:OC|INV|PR|STD)-\d+)\](?: line (\d+))?: (.+) -> (.+)$/.exec(text)
+    return m === null ? [] : [{ outcome: m[1] as string, line: m[2] === undefined ? null : Number(m[2]), issue: m[3] as string, fix: m[4] as string }]
+  })
+/** `VERIFY_FAILED: <task>: \`<cmd>\` exited <code> (log <path>)`. */
+function verifyFailedOf(reason: string | undefined): { task: string; cmd: string; exit: number; log: string } | null {
+  const m = /^VERIFY_FAILED: (\S+): `(.+)` exited (\d+) \(log (\S*)\)$/.exec(reason ?? '')
+  return m === null ? null : { task: m[1] as string, cmd: m[2] as string, exit: Number(m[3]), log: m[4] as string }
+}
+/** `REPEATED_NEED_CONTEXT: <task> still needs a, b after n re-measured retry`. */
+function repeatedNeedOf(reason: string | undefined): { task: string; files: string[]; retries: number } | null {
+  const m = /^REPEATED_NEED_CONTEXT: (\S+) still needs (.+) after (\d+) re-measured retry$/.exec(reason ?? '')
+  return m === null ? null : { task: m[1] as string, files: (m[2] as string).split(', '), retries: Number(m[3]) }
+}
+/** `OVERSIZED_NEED_CONTEXT: <task> with a, b measures n tokens, over the max limit by d`. */
+function oversizedNeedOf(reason: string | undefined): { task: string; files: string[]; measured: number; limit: number; over: number } | null {
+  const m = /^OVERSIZED_NEED_CONTEXT: (\S+) with (.+) measures (\d+) tokens, over the (\d+) limit by (\d+)$/.exec(reason ?? '')
+  return m === null ? null : { task: m[1] as string, files: (m[2] as string).split(', '), measured: Number(m[3]), limit: Number(m[4]), over: Number(m[5]) }
+}
+/** The `supervisor-cli run --repo <path> (a | b | c) [--opt]` usage line as its alternatives and options. */
+function runUsageOf(stderr: string): { modes: string[]; options: string[] } | null {
+  const lines = stderr.split('\n').flatMap(line => {
+    const m = /^(?:usage: | +)supervisor-cli run --repo <path> \((.+)\)((?: \[[^\]]+\])*)$/.exec(line)
+    return m === null ? [] : [{ modes: (m[1] as string).split(' | '), options: [...(m[2] as string).matchAll(/\[([^\]]+)\]/g)].map(o => o[1] as string) }]
+  })
+  return lines.length === 1 ? (lines[0] as { modes: string[]; options: string[] }) : null
+}
+
+// ---------------------------------------------------------------------------------------------
 // Step 1: the circuit breaker
 
 describe('circuit breaker', () => {
@@ -313,13 +395,13 @@ describe('circuit breaker', () => {
     const second = breaker.boundToolOutput(big)
     expect(second.truncated).toBe(true)
     expect(second.text.length).toBeLessThanOrEqual(3_000)
-    expect(second.text).toContain('[truncated -> full log at .swarm/logs/spec-sonnet-turn-1-tool-2.log]')
+    expect(truncationLogsOf(second.text)).toEqual(['.swarm/logs/spec-sonnet-turn-1-tool-2.log'])
     expect(second.text.startsWith('HEAD-')).toBe(true)
     expect(second.text.endsWith('-TAIL')).toBe(true)
     expect(readFileSync(join(repo.root, '.swarm', 'logs', 'spec-sonnet-turn-1-tool-2.log'), 'utf8')).toBe(big)
     // The turn's budget is spent: a third result is only a pointer.
     const third = breaker.boundToolOutput('c'.repeat(100))
-    expect(third.text).toBe('[truncated -> full log at .swarm/logs/spec-sonnet-turn-1-tool-3.log]')
+    expect(pointerOnlyOf(third.text)).toBe('.swarm/logs/spec-sonnet-turn-1-tool-3.log')
     expect(breaker.turnToolChars).toBeLessThanOrEqual(8_000 + third.text.length)
     // A new turn gets a fresh budget.
     breaker.beginStep('m2')
@@ -482,7 +564,7 @@ describe('SdkAgentTransport (fake SDK)', () => {
       expect((await call('read_slice', { path: '.git/config' })).text).toContain('PATH_REFUSED')
       expect((await call('read_slice', { path: '../../etc/passwd' })).isError).toBe(true)
       expect((await call('surgical_edit', { path: 'src/a.ts', old_text: 'export const a = 1', new_text: "export const a = 'fixed'" })).text).toContain('ok')
-      expect((await call('run_verify', {})).text).toMatch(/^EXIT 0 \(\d+ms\) \| raw_log: \.swarm\/logs\/verify-w1-T1-1\.log$/)
+      expect(verifyReceiptOf((await call('run_verify', {})).text)).toMatchObject({ exit: 0, log: '.swarm/logs/verify-w1-T1-1.log' })
       const hook = (options.hooks as { PreToolUse: { hooks: ((input: unknown, id: string, ctx: unknown) => Promise<Record<string, unknown>>)[] }[] }).PreToolUse[0]?.hooks[0]
       const denied = await hook?.({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {} }, 't1', { signal: new AbortController().signal })
       expect(denied).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
@@ -589,7 +671,7 @@ describe('SdkAgentTransport (fake SDK)', () => {
       yield resultOf('{"status":"FAILED","files_changed":[],"verify":{"cmd":"","exit_code":null,"passed":false,"summary":""},"notes":"x"}')
     })
     await new SdkAgentTransport({ sdkQueryFn: fake.query, mcpServerFactory: fake.factory }).runAgent(workerRequest(repo, sonnetPacket({ read_only_refs: ['src/b.ts'] })))
-    expect(second).toContain('[truncated -> full log at .swarm/logs/w1-T1-turn-1-tool-2.log]')
+    expect(truncationLogsOf(second)).toEqual(['.swarm/logs/w1-T1-turn-1-tool-2.log'])
     expect(readFileSync(join(repo.root, '.swarm/logs/w1-T1-turn-1-tool-2.log'), 'utf8')).toContain('bbbb')
   })
 })
@@ -627,7 +709,7 @@ describe('swarm engine', () => {
     const done = ofType(events, 'DONE')[0]
     expect(done?.summary).toContain('## Outcome matrix')
     expect(done?.summary).toContain('- OC-1: PASS')
-    expect(done?.summary).toContain('Token usage · csv-export')
+    expect(ledgerHeadsOf(done?.summary ?? '').map(head => head.mission)).toEqual(['csv-export'])
     expect(done).toMatchObject({ outcomes_proven: 2, outcomes_total: 2, staging_branch: `swarm/${MISSION_ID}` })
 
     expect(board.status).toBe('DONE')
@@ -692,7 +774,7 @@ describe('swarm engine', () => {
     const { result, board, events } = await runMission(repo, mission, transport)
     expect(result.status).toBe('DONE')
     expect(transport.ids()).toContain('orch-w2')
-    expect(replanMessage).toContain('MODE: WAVE_REPLAN from wave 2')
+    expect(waveReplanModeOf(replanMessage)).toEqual({ from: 2, done: ['T1'] })
     const oversized = JSON.parse(/OVERSIZED: (\[.*\])/.exec(replanMessage)?.[1] ?? '[]') as { task_id: string; measured_initial: number; max_initial_allowed: number; over_by: number }[]
     expect(oversized).toHaveLength(1)
     expect(oversized[0]).toMatchObject({ task_id: 'T2', max_initial_allowed: 46_848 })
@@ -728,7 +810,7 @@ describe('swarm engine', () => {
         expect(await next()).toBeUndefined()
         return
       }
-      expect(first).toContain('MODE: CONTINUATION of orch-w1')
+      expect(continuationOf(first)).toBe('orch-w1')
       expect(first).toContain(receiptT1)
       yield start('msg_3', { input_tokens: 9_000 })
       const measured = JSON.parse((await tool('measure_task', { candidate: t2 })).text) as { receipt_hash: string }
@@ -765,7 +847,9 @@ describe('swarm engine', () => {
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]) })
     const { result, board, events } = await runMission(repo, mission, transport)
     expect(result.status).toBe('BLOCKED')
-    expect(result.reason).toMatch(/^REVIEW_FAILED: wave 1 failed review with no actionable fix \(reviewer verdict is FAIL; spec axis: spec_verdict is FAIL; PR-1: FAIL in proof_matrix/)
+    const unfixable = unfixableReviewOf(result.reason)
+    expect(unfixable?.wave).toBe(1)
+    expect(unfixable?.reasons.slice(0, 3)).toEqual([{ reviewer: 'FAIL' }, { axis: 'spec', verdict: 'FAIL' }, { id: 'PR-1', status: 'FAIL', matrix: 'proof_matrix' }])
     expect(board.waves[0]).toMatchObject({ review_verdict: 'FAIL', verify_passed: false, phase: 'BLOCKED' })
     const saved = JSON.parse(readFileSync(join(repo.root, '.swarm/results/reviewer-w1.json'), 'utf8')) as { effective: ReviewPacket }
     expect(saved.effective.proof_matrix).toEqual([{ id: 'PR-1', status: 'FAIL', evidence: `\`exit 3\` exited 3 (.swarm/proofs/${MISSION_ID}/wave-1/PR-1.log)` }])
@@ -784,7 +868,7 @@ describe('swarm engine', () => {
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]) })
     const { result, events, board } = await runMission(repo, mission, transport)
     expect(result.status).toBe('NEEDS_USER')
-    expect(ofType(events, 'NEEDS_USER')[0]?.question).toContain('PR-1 (open the report page)')
+    expect(manualChecksOf(ofType(events, 'NEEDS_USER')[0]?.question)).toEqual({ waves: 1, branch: `swarm/${MISSION_ID}`, checks: [{ id: 'PR-1', cmd: 'open the report page', expected: board.outcome_anchor.proof_contract[0]?.expected }] })
     expect(ofType(events, 'DONE')).toHaveLength(0)
     expect(board.escalation).toMatchObject({ reason: 'MANUAL_CHECKS' })
   })
@@ -792,17 +876,13 @@ describe('swarm engine', () => {
   it('silent fix cycle: a failed review spawns per-file fix tasks, the re-review passes, exactly one DONE', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
     const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q header src/a.ts || true' }]))
+    const findings = [
+      { outcome_id: 'OC-1', file: 'src/a.ts', line: 1, issue: 'no header row', required_fix: 'export a header row constant' },
+      { outcome_id: 'OC-1', file: 'src/a.ts', line: 2, issue: 'header must be first', required_fix: 'move the header constant above every other export' },
+    ]
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]),
-      reviewer: (req, nth) =>
-        nth === 1
-          ? {
-              packet: reviewPacket(req, 'FAIL', [
-                { outcome_id: 'OC-1', file: 'src/a.ts', line: 1, issue: 'no header row', required_fix: 'export a header row constant' },
-                { outcome_id: 'OC-1', file: 'src/a.ts', line: 2, issue: 'header must be first', required_fix: 'move the header constant above every other export' },
-              ]),
-            }
-          : { packet: reviewPacket(req, 'PASS') },
+      reviewer: (req, nth) => (nth === 1 ? { packet: reviewPacket(req, 'FAIL', findings) } : { packet: reviewPacket(req, 'PASS') }),
       worker: req => doneWorker(req, req.taskId?.startsWith('fix-') === true ? 'done header' : 'done'),
     })
     const { result, events, board } = await runMission(repo, mission, transport)
@@ -815,8 +895,8 @@ describe('swarm engine', () => {
     const fix = transport.calls.find(call => call.taskId === 'fix-w1-c1-1')
     expect(fix?.ledgerRole).toBe('fix_worker')
     expect(fix?.task?.edit_targets).toEqual(['src/a.ts'])
-    expect(fix?.task?.contract).toContain('no header row')
-    expect(fix?.task?.contract).toContain('header must be first')
+    // Both findings reach the one per-file fix task, in order, each with its line and required fix.
+    expect(fixFindingsOf(fix?.task?.contract)).toEqual(findings.map(item => ({ outcome: item.outcome_id, line: item.line, issue: item.issue, fix: item.required_fix })))
     expect(board.waves[0]).toMatchObject({ task_ids: ['T1', 'fix-w1-c1-1'], review_cycles: 2, phase: 'MERGED' })
     expect(board.tasks['fix-w1-c1-1']).toMatchObject({ status: 'DONE', wave: 1 })
     expect(board.agent_ledger.find(entry => entry.agent_run_id === 'w1-fix-w1-c1-1')).toMatchObject({ role: 'fix_worker' })
@@ -831,7 +911,7 @@ describe('swarm engine', () => {
     })
     const { result, events, board } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
     expect(result.status).toBe('BLOCKED')
-    expect(result.reason).toBe('REVIEW_FAILED: wave 1 failed 2 review(s); the review cycle limit is 2')
+    expect(reviewLimitOf(result.reason)).toEqual({ wave: 1, failed: 2, limit: 2 })
     expect(transport.ids().filter(id => id.startsWith('reviewer'))).toEqual(['reviewer-w1', 'reviewer-w1-c2'])
     expect(transport.ids().filter(id => id.includes('fix'))).toEqual(['w1-fix-w1-c1-1'])
     expect(board.review_cycles).toBe(2)
@@ -848,7 +928,7 @@ describe('swarm engine', () => {
     const base = repo.git('rev-parse', 'HEAD')
     const { result, events, board } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
     expect(result.status).toBe('FAILED')
-    expect(result.reason).toMatch(/^VERIFY_FAILED: T1: `grep -q done src\/a.ts` exited 1/)
+    expect(verifyFailedOf(result.reason)).toMatchObject({ task: 'T1', cmd: VERIFY_A, exit: 1 })
     expect(stagingHead(repo)).toBe(base)
     expect(board.tasks.T1?.status).toBe('FAILED')
     expect(board.tasks.T2?.status).toBe('ABORTED')
@@ -860,17 +940,18 @@ describe('swarm engine', () => {
   })
 
   it('repeated NEED_CONTEXT: one re-measured retry, then BLOCKED; abort refuses the stopped board', { timeout: SLOW }, async () => {
-    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n', 'src/extra.ts': 'export const extra = 1\n' })
+    const extra = 'export const extra = 1'
+    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n', 'src/extra.ts': `${extra}\n` })
     const needs = { status: 'NEED_CONTEXT', files_changed: [], verify: { cmd: '', exit_code: null, passed: false, summary: '' }, notes: 'need extra', missing_files: ['src/extra.ts'] }
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]), worker: () => ({ packet: needs }) })
     const { result, events, board } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
     expect(result.status).toBe('BLOCKED')
-    expect(result.reason).toMatch(/^REPEATED_NEED_CONTEXT: T1 still needs src\/extra.ts/)
+    expect(repeatedNeedOf(result.reason)).toEqual({ task: 'T1', files: ['src/extra.ts'], retries: 1 })
     expect(transport.ids()).toEqual(['orch-w1', 'w1-T1', 'w1-T1-retry1'])
     const retry = transport.calls[2] as AgentTransportRequest
     expect(retry.task?.read_only_refs).toEqual(['src/extra.ts'])
     expect(retry.preInjected).toContain('src/extra.ts')
-    expect(retry.prompt.userMessage).toContain('export const extra = 1')
+    expect(retry.prompt.userMessage).toContain(extra)
     expect(board.tasks.T1?.status).toBe('NEED_CONTEXT')
     expect(board.decisions.some(decision => decision.decision.startsWith('NEED_CONTEXT T1: re-measured with src/extra.ts'))).toBe(true)
     expect(ofType(events, 'BLOCKED')[0]).toMatchObject({ task_id: 'T1' })
@@ -888,7 +969,9 @@ describe('swarm engine', () => {
     })
     const { result } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
     expect(result.status).toBe('BLOCKED')
-    expect(result.reason).toMatch(/^OVERSIZED_NEED_CONTEXT: T1 with src\/huge.ts measures \d+ tokens, over the 46848 limit/)
+    const oversized = oversizedNeedOf(result.reason)
+    expect(oversized).toMatchObject({ task: 'T1', files: ['src/huge.ts'], limit: 46_848 })
+    expect(oversized?.over).toBe((oversized?.measured ?? 0) - 46_848)
     expect(transport.ids()).toEqual(['orch-w1', 'w1-T1'])
   })
 
@@ -949,7 +1032,7 @@ describe('swarm engine', () => {
 
     const status = await runCli(CLI, ['status', '--repo', repo.root], repo.root)
     expect(status.json).toMatchObject({ status: 'ABORTED', mission_id: MISSION_ID, supervisor_alive: false })
-    expect(String(status.json.ledger_report)).toContain('Token usage · csv-export')
+    expect(ledgerHeadsOf(String(status.json.ledger_report))).toEqual([{ mission: MISSION_ID, phase: 'IDLE' }])
     // Aborting a finished run changes nothing.
     expect((await runCli(CLI, ['abort', '--repo', repo.root], repo.root)).json).toMatchObject({ status: 'ABORTED', signalled: false })
   })
@@ -962,6 +1045,6 @@ describe('swarm engine', () => {
     await expect(new SwarmEngine({ repoRoot: repo.root, transport }).runMission(missionOf(anchorOf(['OC-1'], [])))).rejects.toBeInstanceOf(CswarmError)
     const usage = await runCli(CLI, ['run', '--repo', repo.root], repo.root)
     expect(usage.code).toBe(2)
-    expect(usage.stderr).toContain('run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed)')
+    expect(runUsageOf(usage.stderr)).toMatchObject({ modes: ['--mission <json-path', '->', '--from-board', '--rerun-failed'] })
   })
 })
