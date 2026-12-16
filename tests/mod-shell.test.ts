@@ -1575,7 +1575,7 @@ describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /appr
   // v0.2 #30 (D4): hedging is a heuristic, so the Mod no longer refuses it at $0; the supervisor
   // stages the plan and its advisory notes ride on the receipt.
   test('a hedged plan ("starting point", "if unavailable ... unvalidated") is staged; the hedges are advisory notes', async ($, on) => {
-    const advisories = ['Advisory PREFLIGHT_HEDGED_PLAN: goal says "starting point": "x"', 'Advisory PREFLIGHT_HEDGED_PLAN: checks[0] says "if unavailable": "y"']
+    const advisories = ['Advisory PREFLIGHT_HEDGED_PLAN: goal says "starting point"', 'Advisory PREFLIGHT_HEDGED_PLAN: checks[0] says "if unavailable"']
     const staged = { json: { ...proposeOk.json, preflight: { existing: ['src/report.ts'], greenfield: [], missing: [], notes: advisories } } }
     const h = harness(on, { 'validate-mission': staged })
     await start($)

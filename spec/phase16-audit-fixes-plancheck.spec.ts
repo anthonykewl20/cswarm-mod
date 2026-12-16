@@ -43,7 +43,7 @@ type Replay = {
 // Integration (P0-2 x W1-A): an unsigned packet edit now stops at the one packet loader with
 // RECEIPT_SPEC_CARD_TAMPERED. These gate tests first pin that, then play the key holder: re-measure
 // the edited packet and re-bind it, so SpawnGate's own plan check is what refuses it.
-async function admitEdited(root: string, file: { packets: TaskPacket[] }, taskId: string, waveNumber: number): Promise<CswarmError | undefined> {
+async function admitEdited(root: string, file: { packets: TaskPacket[] }, taskId: string, waveNumber: number, receipts: BudgetReceipt[] = []): Promise<CswarmError | undefined> {
   const attempt = async (): Promise<CswarmError | undefined> => {
     try {
       ;(await new SpawnGate({ repoRoot: root }).admit({ taskId, waveNumber })).release()
@@ -63,6 +63,7 @@ async function admitEdited(root: string, file: { packets: TaskPacket[] }, taskId
   } catch (error) {
     return error as CswarmError
   }
+  receipts.push(receipt)
   packet.receipt_hash = receipt.receipt_hash
   await updateBoard(root, draft => void writeBoundPackets(root, file as never, draft))
   return attempt()
@@ -1185,10 +1186,14 @@ describe('F23 · a two_way task that edits a money file (v0.2 #30: an advisory, 
     const packetsPath = join(repo.root, '.swarm', 'task-packets.json')
     const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
     ;((file.packets.find(packet => packet.task_id === 'T1') as TaskPacket).spec_card as { door_type: string }).door_type = 'two_way'
-    const refused = await admitEdited(repo.root, file, 'T1', 1)
-    // v0.2 E10.7 (#30, D4): the door classifier is a heuristic: the re-measure and SpawnGate's plan
-    // check let the relabelled packet through (measure_task lists the door as a warning); the next
-    // stop is this fixture's missing staging branch, not a plan check.
+    const receipts: BudgetReceipt[] = []
+    const refused = await admitEdited(repo.root, file, 'T1', 1, receipts)
+    // v0.2 E10.7 (#30, D4): the door classifier is a heuristic: the re-measure admits the relabelled
+    // packet and lists the door as its warning, naming the task, file and signal.
+    expect(receipts.map(receipt => receipt.verdict)).toEqual(['ADMIT'])
+    const doors = (receipts[0]?.warnings ?? []).filter(warning => warning.startsWith('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR: '))
+    expect(doors.map(warning => /: (T\w+): edits (\S+) \(([^)]*)\)/.exec(warning)?.slice(1))).toEqual([['T1', 'packages/ledger/escrow.js', 'money']])
+    // SpawnGate's plan check lets it through too: its next stop is this fixture's missing staging branch.
     expect(refused?.code, refused?.message).toBe('STAGING_BRANCH_MISSING')
   })
 })

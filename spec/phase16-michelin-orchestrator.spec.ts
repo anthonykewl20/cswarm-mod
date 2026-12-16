@@ -938,6 +938,21 @@ describe('3 · plan-check', () => {
   })
 
   describe('plan-waves runs the plan check', () => {
+    // v0.2 #30 (F29): plan_waves passes only quoted mission literals as required.
+    it('a dropped literal guessed from the ticket context is an advisory warning; quoted in the goal, the same drop is refused', async () => {
+      const repo = srcRepo()
+      writeTree(repo.root, { [`.swarm/context/${MISSION_ID}-context.md`]: 'Ticket prose: payouts read FEE_LEDGER_MODE at boot.\n' })
+      const keepsFee = candidate('T1', TWO, 'Send the X-Escrow-Fee-Cents header on payouts')
+      const planned = await planWaves(await feePlanInputs(repo, [keepsFee]))
+      expect(planned.total_waves).toBe(1)
+      const advisories = (planned.warnings ?? []).filter(warning => warning.code === 'PLAN_CHECK_DROPPED_HEURISTIC_LITERAL')
+      expect(advisories.map(warning => fieldsOf(/^literal "([^"]+)"/, warning.message)[0])).toEqual(['FEE_LEDGER_MODE'])
+      const quoted = `${FEE_GOAL} and read \`FEE_LEDGER_MODE\``
+      const refused = await refusal(planWaves(await planInputs(repo, [{ measured: keepsFee, planned: keepsFee }], quoted)))
+      expect(refused.code).toBe('PLAN_CHECK_DROPPED_LITERAL')
+      expect(codesOf(refused.details as PlanIssue[])).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
+    })
+
     it('refuses a carded plan that paraphrases a mission literal, naming the paraphrase; the fixed plan passes', async () => {
       const repo = srcRepo()
       const paraphrased: SpecCard = { ...TWO, verbatim_literals: ['X-Fee-Cents'] }

@@ -7,7 +7,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import type { SpecCard } from '../shared/schemas'
-import { preflightAdvisories, preflightPlanOf, preflightText } from '../shared/preflight'
+import { formatPreflightAdvisory, preflightAdvisories, preflightPlanOf, preflightText } from '../shared/preflight'
+import { PROPOSAL_NOTES_MAX, PROPOSAL_REPLY_MAX_COLUMNS, formatProposalStaged } from '../shared/ui-state'
 import { planCheck, planCheckAdvisories, planCheckTask } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { missionLiteralSetsOf, repoOneWaySignals } from '../supervisor/plan-prep'
@@ -48,6 +49,31 @@ describe('hedged plans are staged with advisory notes (PREFLIGHT_HEDGED_PLAN)', 
     const plan = preflightPlanOf({ id: 'cache-hedges', goal: 'Cache upstream reports', files: ['src/cache.ts'], checks, verify: ['npm test'] })
     expect(preflightText(plan)).toEqual([])
     expect(codesOf(preflightAdvisories(plan))).toEqual(['PREFLIGHT_HEDGED_PLAN', 'PREFLIGHT_HEDGED_PLAN'])
+  })
+})
+
+describe('advisory notes fit the propose_mission reply', () => {
+  const preview = { missionId: 'cache-hedges', files: ['src/cache.ts'], checks: [], verify: ['npm test'], verificationDisabled: false }
+  const hedgeNote = () => {
+    const plan = preflightPlanOf({ id: 'cache-hedges', goal: 'Cache upstream reports', files: ['src/cache.ts'], checks: ['Serve stale data if the upstream is down'], verify: ['npm test'] })
+    return preflightAdvisories(plan).map(formatPreflightAdvisory)[0] ?? ''
+  }
+
+  it('a real-length hedge advisory is word-wrapped: every line fits, and no word is lost', () => {
+    const note = hedgeNote()
+    expect(note.length).toBeGreaterThan(PROPOSAL_REPLY_MAX_COLUMNS)
+    const lines = formatProposalStaged({ ...preview, notes: [note] }).split('\n')
+    for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(PROPOSAL_REPLY_MAX_COLUMNS)
+    // The note's lines (between the staged line and the review line) read back as the note.
+    expect(lines.slice(1, -1).map(line => line.trim()).join(' ')).toBe(note)
+  })
+
+  it('at most PROPOSAL_NOTES_MAX notes are shown; the rest are counted', () => {
+    const notes = Array.from({ length: PROPOSAL_NOTES_MAX + 2 }, (_, index) => `${hedgeNote()} ${index}`)
+    const lines = formatProposalStaged({ ...preview, notes }).split('\n')
+    expect(lines.filter(line => line.startsWith('Advisory '))).toHaveLength(PROPOSAL_NOTES_MAX)
+    expect(lines.map(line => /^\+(\d+) more\b/.exec(line)?.[1]).filter(count => count !== undefined)).toEqual(['2'])
+    for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(PROPOSAL_REPLY_MAX_COLUMNS)
   })
 })
 
