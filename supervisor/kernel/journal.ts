@@ -12,20 +12,23 @@
 //                           ACTIVITY_DONE with its result. An effect that throws appends ACTIVITY_FAILED
 //                           (its class and code from shared/errors) and rethrows; the key may run again.
 //
-// The result is recorded as JSON, and the first run returns the same JSON round-trip a replay
-// returns, so a caller cannot behave differently on replay. `decode` turns the recorded JSON back
-// into the caller's type (and may reject it) on both paths.
+// The result is recorded as JSON. The journal keeps it as JSON text, and every return path (the
+// first run, an in-process replay, a caller sharing a run in flight, `entry()`) gets its own fresh
+// parse of it: a caller that mutates its copy cannot change what a later replay returns, so a replay
+// in this process and one after a reopen always agree. `decode` turns the recorded JSON back into
+// the caller's type (and may reject it) on every path. A result that is not JSON (a BigInt, a cycle)
+// is refused with INVALID_EVENT (SYSTEMIC) after the effect ran, leaving its intent open on purpose.
 //
 // The journal indexes the whole log once when it is created, then its own appends. It must be the
 // only code that appends ACTIVITY_* records to its log while it is open.
 
 import { classify } from '../../shared/errors'
 import { thrownText } from '../../shared/safe-json'
+import { SAFE_TASK_ID } from '../../shared/schemas'
 import { CswarmError } from '../support'
 import { readEventLog } from './log'
 import type { EventLog } from './log'
 
-const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const STEP = /^[a-z][a-z0-9_-]{0,63}$/
 const KEY = /^task:([^:]+):attempt:([1-9]\d{0,8}):([^:]+)$/
 const FAILURE_CODE = /^[A-Z][A-Z0-9_]{1,63}$/
@@ -45,7 +48,7 @@ export function parseJournalKey(key: string): JournalKey | undefined {
   const match = KEY.exec(key)
   if (match === null) return undefined
   const [, taskId, attempt, step] = match as unknown as [string, string, string, string]
-  if (!TASK_ID.test(taskId) || !STEP.test(step)) return undefined
+  if (!SAFE_TASK_ID.test(taskId) || !STEP.test(step)) return undefined
   return { taskId, attempt: Number(attempt), step }
 }
 
@@ -84,10 +87,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** The value as a reader of the log sees it: a JSON round trip (undefined stays undefined). */
-function asRecorded(value: unknown): unknown {
-  const text = JSON.stringify(value)
+/** The key's state as the journal keeps it: the result as JSON text, parsed afresh for each reader. */
+type Indexed = Omit<JournalEntry, 'result'> & { resultText?: string }
+
+/** The result's JSON text, as the log records it; undefined for an undefined result. */
+function recordedText(key: string, value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value)
+  } catch (error) {
+    throw new CswarmError('INVALID_EVENT', `the result of ${key} is not JSON, so it cannot be recorded (its intent stays open): ${thrownText(error)}`)
+  }
+}
+
+function parseText(text: string | undefined): unknown {
   return text === undefined ? undefined : JSON.parse(text)
+}
+
+/** A caller's own copy of an entry: nothing it changes reaches the index. */
+function publicEntry(indexed: Indexed): JournalEntry {
+  const { resultText, failure, ...rest } = indexed
+  return { ...rest, ...(resultText === undefined ? {} : { result: parseText(resultText) }), ...(failure === undefined ? {} : { failure: { ...failure } }) }
 }
 
 function failureOf(error: unknown): { class: string; code: string; message: string } {
@@ -99,9 +118,9 @@ function failureOf(error: unknown): { class: string; code: string; message: stri
 
 /** Opens a journal over an open event log, indexing every ACTIVITY_* record already in it. */
 export function openJournal(log: EventLog): Journal {
-  const entries = new Map<string, JournalEntry>()
-  /** Recorded results of effects still running, by key. */
-  const inFlight = new Map<string, Promise<unknown>>()
+  const entries = new Map<string, Indexed>()
+  /** The recorded result text of effects still running, by key. */
+  const inFlight = new Map<string, Promise<string | undefined>>()
 
   for (const event of readEventLog(log.dir)) {
     const data = isRecord(event.data) ? event.data : {}
@@ -112,14 +131,14 @@ export function openJournal(log: EventLog): Journal {
     const entry = entries.get(event.key)
     if (entry === undefined || entry.state !== 'INTENT') continue
     if (event.kind === 'ACTIVITY_DONE') {
-      entries.set(event.key, { ...entry, state: 'DONE', settledSeq: event.seq, ...('result' in data ? { result: data.result } : {}) })
+      entries.set(event.key, { ...entry, state: 'DONE', settledSeq: event.seq, ...('result' in data ? { resultText: JSON.stringify(data.result) } : {}) })
     } else if (event.kind === 'ACTIVITY_FAILED') {
       entries.set(event.key, { ...entry, state: 'FAILED', settledSeq: event.seq, failure: { class: String(data.class), code: String(data.code), message: String(data.message) } })
     }
   }
 
-  /** Runs the effect between its records; resolves to the recorded (JSON round-trip) result. */
-  async function run(key: string, step: string, attempt: number, effect: () => unknown): Promise<unknown> {
+  /** Runs the effect between its records; resolves to the recorded result's JSON text. */
+  async function run(key: string, step: string, attempt: number, effect: () => unknown): Promise<string | undefined> {
     const intent = log.append({ kind: 'ACTIVITY_INTENT', key, data: { activity: step, attempt } })
     entries.set(key, { key, activity: step, state: 'INTENT', intentSeq: intent.seq })
     let value: unknown
@@ -127,15 +146,22 @@ export function openJournal(log: EventLog): Journal {
       value = await effect()
     } catch (error) {
       const failure = failureOf(error)
-      // A FAILED record that cannot be written leaves the intent open: the reconciler decides.
-      const failed = log.append({ kind: 'ACTIVITY_FAILED', key, data: { activity: step, ...failure } })
+      let failed
+      try {
+        failed = log.append({ kind: 'ACTIVITY_FAILED', key, data: { activity: step, ...failure } })
+      } catch (appendError) {
+        // A FAILED record that cannot be written leaves the intent open: the reconciler decides. The
+        // effect's own error is kept as the cause.
+        if (appendError instanceof Error) appendError.cause = error
+        throw appendError
+      }
       entries.set(key, { key, activity: step, state: 'FAILED', intentSeq: intent.seq, settledSeq: failed.seq, failure })
       throw error
     }
-    const recorded = asRecorded(value)
-    const done = log.append({ kind: 'ACTIVITY_DONE', key, data: { activity: step, ...(recorded === undefined ? {} : { result: recorded }) } })
-    entries.set(key, { key, activity: step, state: 'DONE', intentSeq: intent.seq, settledSeq: done.seq, ...(recorded === undefined ? {} : { result: recorded }) })
-    return recorded
+    const text = recordedText(key, value)
+    const done = log.append({ kind: 'ACTIVITY_DONE', key, data: { activity: step, ...(text === undefined ? {} : { result: parseText(text) }) } })
+    entries.set(key, { key, activity: step, state: 'DONE', intentSeq: intent.seq, settledSeq: done.seq, ...(text === undefined ? {} : { resultText: text }) })
+    return text
   }
 
   return {
@@ -145,9 +171,9 @@ export function openJournal(log: EventLog): Journal {
       if (parts === undefined) return Promise.reject(new CswarmError('INVALID_JOURNAL_KEY', `${JSON.stringify(key)} is not a journal key (task:<id>:attempt:<n>:<step>)`))
       // The same key called again while its effect runs shares that run instead of seeing an open intent.
       const running = inFlight.get(key)
-      if (running !== undefined) return running.then(decode)
+      if (running !== undefined) return running.then(text => decode(parseText(text)))
       const entry = entries.get(key)
-      if (entry?.state === 'DONE') return Promise.resolve().then(() => decode(entry.result))
+      if (entry?.state === 'DONE') return Promise.resolve().then(() => decode(parseText(entry.resultText)))
       if (entry?.state === 'INTENT') {
         return Promise.reject(
           new CswarmError('ACTIVITY_INTENT_UNRESOLVED', `${key} has an intent (seq ${entry.intentSeq}) with no done record; reconcile it before running it again`, { key, intentSeq: entry.intentSeq }),
@@ -159,14 +185,14 @@ export function openJournal(log: EventLog): Journal {
         inFlight.delete(key)
       }
       started.then(clear, clear)
-      return started.then(decode)
+      return started.then(text => decode(parseText(text)))
     },
     entry(key: string): JournalEntry | undefined {
       const entry = entries.get(key)
-      return entry === undefined ? undefined : { ...entry }
+      return entry === undefined ? undefined : publicEntry(entry)
     },
     unresolved(): JournalEntry[] {
-      return [...entries.values()].filter(entry => entry.state === 'INTENT').sort((a, b) => a.intentSeq - b.intentSeq).map(entry => ({ ...entry }))
+      return [...entries.values()].filter(entry => entry.state === 'INTENT').sort((a, b) => a.intentSeq - b.intentSeq).map(publicEntry)
     },
   }
 }

@@ -12,7 +12,7 @@ import { journalKey, openJournal, parseJournalKey } from '../supervisor/kernel/j
 import { ACTIVE_SEGMENT, openEventLog, readEventLog } from '../supervisor/kernel/log'
 import type { LogIo } from '../supervisor/kernel/log'
 import { CswarmError } from '../supervisor/support'
-import { cleanupTemp, expectFailure, tempDir } from './helpers'
+import { cleanupTemp, expectFailure, failureOf, tempDir } from './helpers'
 
 const RUN = 'run-1'
 const KEY = 'task:T-12:attempt:2:merge'
@@ -55,6 +55,8 @@ describe('journal keys', () => {
     ['task:T-12:attempt:0:merge'],
     ['task:T-12:merge'],
     ['task:T 12:attempt:1:merge'],
+    ['task:T.12:attempt:1:merge'],
+    [`task:T${'1'.repeat(48)}:attempt:1:merge`],
     ['task:T-12:attempt:1:Merge'],
     ['run:T-12:attempt:1:merge'],
   ])('refuses %s with INVALID_JOURNAL_KEY and never runs the effect', async key => {
@@ -197,5 +199,152 @@ describe('an INTENT without DONE is surfaced to the reconciler, never re-run', (
     expect(await journal.withIntent(KEY, effect)).toEqual({ commit: 'e'.repeat(40) })
     log.close()
     expect(effect).not.toHaveBeenCalled()
+  })
+})
+
+/** A LogIo whose write of an ACTIVITY_FAILED record fails. */
+function crashOnFailed(): Partial<LogIo> {
+  return {
+    writeSync: (fd, buffer, offset, length) => {
+      const text = Buffer.from(buffer.subarray(offset, offset + length)).toString('utf8')
+      if (!text.includes('"kind":"ACTIVITY_FAILED"')) return writeSync(fd, buffer, offset, length)
+      throw Object.assign(new Error('simulated crash'), { code: 'EIO' })
+    },
+  }
+}
+
+describe('replays are indistinguishable from the first run', () => {
+  it('a caller mutating its result changes neither an in-process replay, a sharer nor entry(): they equal a replay after reopen', async () => {
+    const dir = tempDir()
+    const log = openEventLog(dir, { runId: RUN })
+    const journal = openJournal(log)
+    let release: (value: { files: string[] }) => void = () => undefined
+    const effect = vi.fn(() => new Promise<{ files: string[] }>(resolve => (release = resolve)))
+    const pending = [journal.withIntent(KEY, effect), journal.withIntent(KEY, effect)]
+    release({ files: ['a.ts'] })
+    const [first, sharer] = await Promise.all(pending)
+    first?.files.push('mutated.ts')
+    const inProcess = await journal.withIntent(KEY, effect)
+    inProcess.files.push('again.ts')
+    const fromEntry = journal.entry(KEY)?.result
+    log.close()
+    const reopened = openEventLog(dir, { runId: RUN })
+    const afterReopen = await openJournal(reopened).withIntent(KEY, effect)
+    reopened.close()
+    expect(afterReopen).toEqual({ files: ['a.ts'] })
+    expect(sharer).toEqual(afterReopen)
+    expect(await openJournalReplay(dir)).toEqual(afterReopen)
+    expect(fromEntry).toEqual(afterReopen)
+    expect(effect).toHaveBeenCalledTimes(1)
+  })
+
+  it('entry() returns a copy: changing it changes neither the index nor a replay', async () => {
+    const dir = tempDir()
+    const log = openEventLog(dir, { runId: RUN })
+    const journal = openJournal(log)
+    const effect = counter({ files: ['a.ts'] })
+    await journal.withIntent(KEY, effect)
+    const copy = journal.entry(KEY)
+    if (copy === undefined) return expect.fail('no entry')
+    copy.state = 'INTENT'
+    ;(copy.result as { files: string[] }).files.push('mutated.ts')
+    expect(journal.entry(KEY)).toMatchObject({ state: 'DONE', result: { files: ['a.ts'] } })
+    expect(journal.unresolved()).toEqual([])
+    expect(await journal.withIntent(KEY, effect)).toEqual({ files: ['a.ts'] })
+    log.close()
+    expect(effect).toHaveBeenCalledTimes(1)
+  })
+})
+
+/** A replay in a fresh journal over a reopened log. */
+async function openJournalReplay(dir: string): Promise<unknown> {
+  const log = openEventLog(dir, { runId: RUN })
+  try {
+    return await openJournal(log).withIntent(KEY, () => expect.fail('a DONE key re-ran its effect'))
+  } finally {
+    log.close()
+  }
+}
+
+describe('records that cannot be written', () => {
+  it('a result that is not JSON is refused as INVALID_EVENT (SYSTEMIC) and leaves its intent open', async () => {
+    const dir = tempDir()
+    const log = openEventLog(dir, { runId: RUN })
+    const journal = openJournal(log)
+    const effect = counter({ size: 1n })
+    await expectFailure(journal.withIntent(KEY, effect), 'INVALID_EVENT', ErrorClass.SYSTEMIC)
+    expect(journal.unresolved().map(entry => entry.key)).toEqual([KEY])
+    await expectFailure(journal.withIntent(KEY, effect), 'ACTIVITY_INTENT_UNRESOLVED', ErrorClass.SYSTEMIC)
+    log.close()
+    expect(effect).toHaveBeenCalledTimes(1)
+  })
+
+  it('a FAILED record that cannot be written keeps the effect error as the cause and leaves the intent open', async () => {
+    const dir = tempDir()
+    const log = openEventLog(dir, { runId: RUN, io: crashOnFailed() })
+    const journal = openJournal(log)
+    const original = new CswarmError('GIT_FAILED', 'merge conflict')
+    const refused = await expectFailure(
+      journal.withIntent(KEY, () => Promise.reject(original)),
+      'IO_ERROR',
+      ErrorClass.SYSTEMIC,
+    )
+    expect(refused.cause).toBe(original)
+    expect(journal.unresolved().map(entry => entry.key)).toEqual([KEY])
+  })
+
+  it('caps the FAILED message at 2000 characters, so an oversize error message is still recorded', async () => {
+    const dir = tempDir()
+    const log = openEventLog(dir, { runId: RUN })
+    const journal = openJournal(log)
+    const original = new CswarmError('GIT_FAILED', 'x'.repeat(5_000))
+    expect(await failureOf(journal.withIntent(KEY, () => Promise.reject(original)))).toBe(original)
+    log.close()
+    const reopened = openEventLog(dir, { runId: RUN })
+    const entry = openJournal(reopened).entry(KEY)
+    reopened.close()
+    expect(entry).toMatchObject({ state: 'FAILED', failure: { code: 'GIT_FAILED' } })
+    expect(entry?.failure?.message.length).toBe(2_000)
+  })
+})
+
+describe('reopen rebuilds each key from its records', () => {
+  it('INTENT, FAILED, INTENT, DONE: a FAILED key may run again, and the later DONE replays after reopen', async () => {
+    const dir = tempDir()
+    const effect = vi.fn(async () => {
+      if (effect.mock.calls.length === 1) throw new CswarmError('GIT_FAILED', 'fatal: index.lock exists')
+      return { commit: 'a'.repeat(40) }
+    })
+    let log = openEventLog(dir, { runId: RUN })
+    await expectFailure(openJournal(log).withIntent(KEY, effect), 'GIT_FAILED', ErrorClass.TRANSIENT)
+    log.close()
+
+    log = openEventLog(dir, { runId: RUN })
+    let journal = openJournal(log)
+    expect(journal.unresolved()).toEqual([])
+    expect(journal.entry(KEY)).toMatchObject({ state: 'FAILED', failure: { code: 'GIT_FAILED' } })
+    expect(await journal.withIntent(KEY, effect)).toEqual({ commit: 'a'.repeat(40) })
+    log.close()
+
+    log = openEventLog(dir, { runId: RUN })
+    journal = openJournal(log)
+    const [, , secondIntent] = [...readEventLog(dir)]
+    expect(journal.entry(KEY)).toMatchObject({ state: 'DONE', intentSeq: secondIntent?.seq })
+    expect(await journal.withIntent(KEY, effect)).toEqual({ commit: 'a'.repeat(40) })
+    log.close()
+    expect(effect).toHaveBeenCalledTimes(2)
+    expect(activityRecords(dir).map(record => record.kind)).toEqual(['ACTIVITY_INTENT', 'ACTIVITY_FAILED', 'ACTIVITY_INTENT', 'ACTIVITY_DONE'])
+  })
+
+  it('ignores a DONE with no intent before it: the key still runs its effect', async () => {
+    const dir = tempDir()
+    let log = openEventLog(dir, { runId: RUN })
+    log.append({ kind: 'ACTIVITY_DONE', key: KEY, data: { activity: 'merge', result: 'stray' } })
+    log.close()
+    log = openEventLog(dir, { runId: RUN })
+    const effect = counter('fresh')
+    expect(await openJournal(log).withIntent(KEY, effect)).toBe('fresh')
+    log.close()
+    expect(effect).toHaveBeenCalledTimes(1)
   })
 })
