@@ -3,7 +3,7 @@
 // checkout's node_modules. A recognised vitest / vite command run in `.swarm/wt/<name>` gets
 // `--config <wrapper>`, a generated config under that worktree's git dir that loads the project's own
 // config and sets a per-worktree `cacheDir`.
-import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -48,16 +48,26 @@ function resultFiles(dir: string, prefix = ''): string[] {
   )
 }
 
+/** A repo whose real node_modules (linked into every worktree) holds the running Vitest. */
+function vitestRepo(): { repo: ReturnType<typeof tempRepo>; shared: string } {
+  const repo = tempRepo()
+  const shared = join(repo.root, 'node_modules')
+  const vitestPkg = realpathSync(join(process.cwd(), 'node_modules', 'vitest'))
+  mkdirSync(join(shared, '.bin'), { recursive: true })
+  symlinkSync(vitestPkg, join(shared, 'vitest'), 'dir')
+  symlinkSync(join(vitestPkg, 'vitest.mjs'), join(shared, '.bin', 'vitest'), 'file')
+  repo.write('.gitignore', 'node_modules\n')
+  return { repo, shared }
+}
+
+function runVitest(cwd: string) {
+  return runDeterministicCommand({ cmd: 'node_modules/.bin/vitest run', cwd, logPath: join(tempDir(), 'verify.log'), env: childEnv(), timeoutMs: 120_000 })
+}
+
 describe('per-worktree Vite / Vitest cache dir (#139)', () => {
   it('two parallel Vitest verifies in two worktrees cache in distinct dirs of their own and never write the shared node_modules/.vite', async () => {
-    const repo = tempRepo()
     // The primary checkout's node_modules: the shared target both worktrees link to.
-    const shared = join(repo.root, 'node_modules')
-    const vitestPkg = realpathSync(join(process.cwd(), 'node_modules', 'vitest'))
-    mkdirSync(join(shared, '.bin'), { recursive: true })
-    symlinkSync(vitestPkg, join(shared, 'vitest'), 'dir')
-    symlinkSync(join(vitestPkg, 'vitest.mjs'), join(shared, '.bin', 'vitest'), 'file')
-    repo.write('.gitignore', 'node_modules\n')
+    const { repo, shared } = vitestRepo()
     repo.write('package.json', '{ "name": "vite-cache-fixture", "private": true, "type": "module" }\n')
     // A config function the wrapper must call: without it Vitest finds no test file and exits 1.
     repo.write('vitest.config.mjs', "export default ({ mode }) => ({ test: { include: ['checks/**/*.check.mjs'], env: { FIXTURE_MODE: mode } } })\n")
@@ -68,9 +78,7 @@ describe('per-worktree Vite / Vitest cache dir (#139)', () => {
     const two = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t2')
     expect(realpathSync(join(one.worktreePath, 'node_modules'))).toBe(realpathSync(shared))
 
-    const verify = (cwd: string) =>
-      runDeterministicCommand({ cmd: 'node_modules/.bin/vitest run', cwd, logPath: join(tempDir(), 'verify.log'), env: childEnv(), timeoutMs: 120_000 })
-    const runs = await Promise.all([verify(one.worktreePath), verify(two.worktreePath)])
+    const runs = await Promise.all([runVitest(one.worktreePath), runVitest(two.worktreePath)])
     expect(runs.map(run => run.exitCode)).toEqual([0, 0])
 
     const caches = [one.worktreePath, two.worktreePath].map(path => join(worktreeCacheDir(path) as string, VITE_CACHE_SUBDIR))
@@ -86,15 +94,28 @@ describe('per-worktree Vite / Vitest cache dir (#139)', () => {
     expect([existsSync(caches[0] as string), existsSync(caches[1] as string)]).toEqual([false, true])
   }, 180_000)
 
+  it('leaves a verify whose project config loads as CommonJS unchanged, and it still passes', async () => {
+    const { repo } = vitestRepo()
+    // No "type": a vitest.config.js here is CommonJS, which an ESM wrapper cannot bundle.
+    repo.write('package.json', '{ "name": "vite-cache-cjs-fixture", "private": true }\n')
+    repo.write('vitest.config.js', "const { defineConfig } = require('vitest/config')\nmodule.exports = defineConfig({ test: { include: ['checks/**/*.check.mjs'] } })\n")
+    repo.write('checks/a.check.mjs', "import { expect, test } from 'vitest'\ntest('cjs', () => expect(1).toBe(1))\n")
+    initStagingWorktree(repo.root, MISSION_ID, repo.commit('fixture'))
+    const worker = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-cjs')
+
+    expect((await runVitest(worker.worktreePath)).exitCode).toBe(0)
+    const cmd = 'node_modules/.bin/vitest run'
+    expect(withWorktreeViteCache(cmd, worker.worktreePath)).toBe(cmd)
+  }, 180_000)
+
   it('recognises only plain vitest / vite build commands it can safely append --config to', () => {
     const recognised: [string, 'vitest' | 'vite'][] = [
       ['vitest', 'vitest'],
       ['vitest run', 'vitest'],
       ['vitest run spec/a.spec.ts --reporter=dot', 'vitest'],
       ['npx vitest run spec/x', 'vitest'],
-      ['pnpm vitest', 'vitest'],
       ['pnpm exec vitest run', 'vitest'],
-      ['yarn vitest related src/a.ts', 'vitest'],
+      ['npx vitest related src/a.ts', 'vitest'],
       ['bunx vitest bench', 'vitest'],
       ['node_modules/.bin/vitest run', 'vitest'],
       ['./node_modules/.bin/vitest list', 'vitest'],
@@ -109,6 +130,10 @@ describe('per-worktree Vite / Vitest cache dir (#139)', () => {
       'pnpm test',
       'yarn test',
       'npx --yes vitest run',
+      'pnpm vitest',
+      'yarn vitest related src/a.ts',
+      'vitest run --coverage.thresholds.autoUpdate',
+      'vitest run --coverage.thresholds.autoUpdate=true',
       'vitest init browser',
       'vitest complete bash',
       'vitest run --config vitest.ci.ts',
@@ -141,6 +166,7 @@ describe('per-worktree Vite / Vitest cache dir (#139)', () => {
 
   it('appends --config with a wrapper under the worktree git dir only for a recognised command in a cswarm worktree', () => {
     const { worktree, cache } = fakeWorktree('w1-argv')
+    writeFileSync(join(worktree, 'package.json'), '{ "type": "module" }\n')
     writeFileSync(join(worktree, 'vite.config.ts'), 'export default {}\n')
     writeFileSync(join(worktree, 'vitest.config.mts'), 'export default {}\n')
     const wrapper = (tool: string) => join(cache, VITE_CONFIG_SUBDIR, readdirSync(join(cache, VITE_CONFIG_SUBDIR)).find(name => name.startsWith(`${tool}-`)) as string)
@@ -153,14 +179,38 @@ describe('per-worktree Vite / Vitest cache dir (#139)', () => {
     expect(findViteConfig(worktree, 'vitest')).toBe(join(worktree, 'vitest.config.mts'))
     expect(findViteConfig(worktree, 'vite')).toBe(join(worktree, 'vite.config.ts'))
     expect(wrapper('vitest').startsWith(join(cache, VITE_CONFIG_SUBDIR))).toBe(true)
+    const imports = (tool: string) => /^import \* as user from (".+")$/m.exec(readFileSync(wrapper(tool), 'utf8'))?.[1]
+    expect([imports('vitest'), imports('vite')]).toEqual([JSON.stringify(join(worktree, 'vitest.config.mts')), JSON.stringify(join(worktree, 'vite.config.ts'))])
     const modes = [join(cache, VITE_CACHE_SUBDIR), join(cache, VITE_CONFIG_SUBDIR), wrapper('vitest')].map(path => statSync(path).mode & 0o777)
     expect(modes).toEqual([0o700, 0o700, 0o600])
 
     // Unrecognised commands, and any command outside `.swarm/wt/*`, pass through untouched.
     for (const cmd of ['npm test', 'vitest run --config x.ts']) expect(withWorktreeViteCache(cmd, worktree)).toBe(cmd)
-    const main = tempDir()
+    // A real git checkout outside `.swarm/wt/*` has a cache dir it could use, and is still skipped.
+    const main = tempRepo().root
     expect(withWorktreeViteCache('vitest', main)).toBe('vitest')
-    expect(readdirSync(main)).toEqual([])
+    expect(existsSync(join(main, '.git', 'cswarm-cache'))).toBe(false)
+  })
+
+  it('leaves the command unchanged for a CommonJS or coverage autoUpdate project config', () => {
+    // .cjs / .cts load as CommonJS even under a "type": "module" package.json.
+    const configs: [name: string, file: string, source: string, esmPackage: boolean][] = [
+      ['w1-cjs-ext', 'vitest.config.cjs', 'module.exports = {}\n', true],
+      ['w1-cts-ext', 'vitest.config.cts', 'module.exports = {}\n', true],
+      ['w1-cjs-js', 'vitest.config.js', 'module.exports = {}\n', false],
+      ['w1-auto', 'vitest.config.mjs', 'export default { test: { coverage: { thresholds: { autoUpdate: true } } } }\n', false],
+    ]
+    for (const [name, file, source, esmPackage] of configs) {
+      const { worktree, cache } = fakeWorktree(name)
+      if (esmPackage) writeFileSync(join(worktree, 'package.json'), '{ "type": "module" }\n')
+      writeFileSync(join(worktree, file), source)
+      expect([file, withWorktreeViteCache('vitest run', worktree), existsSync(join(cache, VITE_CONFIG_SUBDIR))]).toEqual([file, 'vitest run', false])
+    }
+    // The same .js config under a "type": "module" package.json is ESM, and is wrapped.
+    const { worktree } = fakeWorktree('w1-esm-js')
+    writeFileSync(join(worktree, 'package.json'), '{ "type": "module" }\n')
+    writeFileSync(join(worktree, 'vitest.config.js'), 'export default {}\n')
+    expect(withWorktreeViteCache('vitest run', worktree)).toMatch(/ --config '.+\.config\.mjs'$/)
   })
 
   it('the wrapper returns the project config (object, promise or function of the config env) with the worktree cacheDir', async () => {

@@ -6,7 +6,7 @@
 // that always points at the raw 0600 log.
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { constants as osConstants } from 'node:os'
 
@@ -163,17 +163,21 @@ export function withWorktreeCaches(env: NodeJS.ProcessEnv, cwd: string): NodeJS.
  *
  * Recognised (recogniseViteCommand), conservatively, as one simple command of plain tokens (letters,
  * digits and `_ . / : = @ % + , -` only: no quotes, globs, `$`, pipes, `&&`, `;` or redirections):
- * - an optional `npx`, `pnpm`, `pnpm exec`, `yarn` or `bunx` prefix, then `vitest`, `vite` or
- *   `[./]node_modules/.bin/vitest|vite`;
+ * - an optional `npx`, `pnpm exec` or `bunx` prefix, then `vitest`, `vite` or
+ *   `[./]node_modules/.bin/vitest|vite` (not `pnpm vitest` / `yarn vitest`: either could run a
+ *   package.json script named `vitest`);
  * - vitest: any subcommand but `init` / `complete` (run, related, bench, list, watch, or filters);
  * - vite: `build` only, every other token a flag, a `--flag=value` or the value of a known
  *   value-taking flag (a bare token could be a root dir, which moves the config search).
  * Never recognised, so left unchanged: any `-c` / `--config*` / `--no-config` / `-r` / `--root`
- * (they choose the config themselves) or `--` token; a leading `VAR=value` assignment; and commands
+ * (they choose the config themselves), `--coverage.thresholds.autoUpdate*` (Vitest rewrites the
+ * config file, which magicast cannot parse in the wrapper) or `--` token; a leading `VAR=value`
+ * assignment; and commands
  * that run Vitest indirectly (`npm test`, `npm run test:unit`, `pnpm test`, a shell script). Those
  * have no env-variable fallback (see above), so their Vite cache stays shared; their file-system
  * module cache is still per worktree (VITEST_FS_MODULE_CACHE_PATH). Inline or file-based Vitest
- * `projects` with their own `cacheDir` keep it.
+ * `projects` with their own `cacheDir` keep it. A project config that would load as CommonJS, or that
+ * mentions `autoUpdate`, is also left alone (wrappableViteConfig).
  */
 export const VITE_CACHE_SUBDIR = 'vite'
 /** v0.2 (#139): the subdirectory of worktreeCacheDir that holds the generated wrapper configs. */
@@ -184,13 +188,14 @@ const VITEST_CONFIG_FILES = ['vitest.config', 'vite.config'].flatMap(name => ['.
 /** Vite's config search, in its order (vite dist/node/chunks/node.js:732 DEFAULT_CONFIG_FILES). */
 const VITE_CONFIG_FILES = ['vite.config.js', 'vite.config.mjs', 'vite.config.ts', 'vite.config.cjs', 'vite.config.mts', 'vite.config.cts']
 const PLAIN_COMMAND = /^[A-Za-z0-9_./:=@%+,\- \t]+$/
-const RUNNER_PREFIXES: readonly (readonly string[])[] = [['pnpm', 'exec'], ['npx'], ['pnpm'], ['yarn'], ['bunx']]
+/** Prefixes that run a bin, never a package.json script (`pnpm vitest` / `yarn vitest` could run a script named vitest). */
+const RUNNER_PREFIXES: readonly (readonly string[])[] = [['pnpm', 'exec'], ['npx'], ['bunx']]
 const VITE_BINARY = /^(?:(?:\.\/)?node_modules\/\.bin\/)?(vitest|vite)$/
 /** vite build flags that always take a value (vite dist/node/cli.js:960, 1019). */
 const VITE_VALUE_FLAGS = new Set(['--base', '-l', '--logLevel', '-f', '--filter', '-m', '--mode', '--target', '--outDir', '--assetsDir', '--assetsInlineLimit'])
 
 function choosesOwnConfig(token: string): boolean {
-  return token === '--' || /^--(?:config|no-config|root)(?:$|[=A-Z])/.test(token) || /^-[A-Za-z]*[cr]/.test(token)
+  return token === '--' || token.startsWith('--coverage.thresholds.autoUpdate') || /^--(?:config|no-config|root)(?:$|[=A-Z])/.test(token) || /^-[A-Za-z]*[cr]/.test(token)
 }
 
 /** v0.2 (#139): `'vitest'` / `'vite'` when `cmd` is one the runner may append `--config` to, else undefined. */
@@ -226,6 +231,30 @@ export function findViteConfig(cwd: string, tool: 'vitest' | 'vite'): string | u
 }
 
 /**
+ * v0.2 (#139): whether the generated `.mjs` wrapper can load `config`. Not when it would load as
+ * CommonJS (`.cjs` / `.cts`, or `.js` / `.ts` whose nearest package.json is not `"type": "module"`):
+ * bundled into an ESM wrapper, its `require()` of a package gets a `file://` URL and fails. Not when its
+ * source mentions `autoUpdate`: Vitest's coverage thresholds.autoUpdate rewrites the config file with
+ * magicast, which cannot parse the wrapper.
+ */
+export function wrappableViteConfig(config: string): boolean {
+  if (readFileSync(config, 'utf8').includes('autoUpdate')) return false
+  const ext = config.slice(config.lastIndexOf('.'))
+  if (ext === '.mjs' || ext === '.mts') return true
+  if (ext !== '.js' && ext !== '.ts') return false
+  for (let dir = dirname(config); ; dir = dirname(dir)) {
+    const pkg = join(dir, 'package.json')
+    try {
+      if (statSync(pkg).isFile()) return (JSON.parse(readFileSync(pkg, 'utf8')) as { type?: unknown }).type === 'module'
+    } catch {
+      // No (readable) package.json here: look further up; an unparsable one counts as CommonJS.
+      if (existsSync(pkg)) return false
+    }
+    if (dirname(dir) === dir) return false
+  }
+}
+
+/**
  * v0.2 (#139): the wrapper config's source. It loads `userConfig` (an object, a promise, or a function
  * of Vite's config env) unchanged and returns it with `cacheDir` replaced; with no user config it is
  * `{ cacheDir }` alone.
@@ -250,8 +279,8 @@ function shellQuote(text: string): string {
 
 /**
  * v0.2 (#139): `cmd` with ` --config <wrapper>` appended when it is a recognised vitest / vite command
- * run in a cswarm worktree (the wrapper written first, 0600 in a 0700 dir); otherwise, or when the
- * wrapper cannot be written, `cmd` unchanged. Nothing is written under node_modules.
+ * run in a cswarm worktree (the wrapper written first, 0600 in a 0700 dir); otherwise, when the project
+ * config is not wrappableViteConfig, or when the wrapper cannot be written, `cmd` unchanged. Nothing is written under node_modules.
  */
 export function withWorktreeViteCache(cmd: string, cwd: string): string {
   const tool = recogniseViteCommand(cmd)
@@ -259,14 +288,16 @@ export function withWorktreeViteCache(cmd: string, cwd: string): string {
   const root = worktree === undefined ? undefined : worktreeCacheDir(worktree)
   if (tool === undefined || root === undefined) return cmd
   try {
+    const from = resolve(cwd)
+    const userConfig = findViteConfig(from, tool)
+    if (userConfig !== undefined && !wrappableViteConfig(userConfig)) return cmd
     const cacheDir = join(root, VITE_CACHE_SUBDIR)
     const configDir = join(root, VITE_CONFIG_SUBDIR)
     mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
     mkdirSync(configDir, { recursive: true, mode: 0o700 })
-    const from = resolve(cwd)
     const wrapper = join(configDir, `${tool}-${createHash('sha256').update(from).digest('hex').slice(0, 16)}.config.mjs`)
     const temp = `${wrapper}.${process.pid}.tmp`
-    writeFileSync(temp, viteCacheConfigSource(findViteConfig(from, tool), cacheDir), { mode: 0o600 })
+    writeFileSync(temp, viteCacheConfigSource(userConfig, cacheDir), { mode: 0o600 })
     renameSync(temp, wrapper)
     return `${cmd.trimEnd()} --config ${shellQuote(wrapper)}`
   } catch {
