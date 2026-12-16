@@ -379,21 +379,46 @@ class Stop extends Error {
   }
 }
 
-/**
- * v0.2 (#18): a run its agent activity stopped (past its deadline or idle window) failed; it was not
- * a user abort. The stop names ACTIVITY_TIMEOUT or ACTIVITY_IDLE, so the run ends FAILED and re-runs.
- */
 /** v0.2 (#19): the ledger id of a failed attempt that was retried (a TOKEN_ID: 64 chars at most). */
 function retryRunId(runId: string, attempt: number): string {
   const suffix = `-try${attempt}`
   return `${runId.slice(0, 64 - suffix.length)}${suffix}`
 }
 
-/** v0.2 (#19): the reason a run ends with once every attempt failed TRANSIENT (a TASK_FAULT, re-runnable). */
+/**
+ * v0.2 (#19): the reason a run ends with once every attempt failed TRANSIENT: a TASK_FAULT, ended
+ * FAILED rather than BLOCKED (a task's re-runs; a planner that failed before any wave stops the run).
+ */
 function retriesExhaustedReason(runId: string, result: AgentTransportResult): string {
-  return `MODEL_RETRIES_EXHAUSTED: ${runId}: ${result.attempts ?? 1} attempts failed on a transient model error; the last: ${oneLine(result.error ?? 'no error text').slice(0, 200)}`
+  return `MODEL_RETRIES_EXHAUSTED: ${runId}: ${result.attempts ?? 1} attempts failed on a transient model error; the last: ${oneLine(result.error ?? 'no error text', 200)}`
 }
 
+/** v0.2 (#19): a task worktree as it was before an agent run: its HEAD and the bytes of every path with uncommitted work. */
+type WorktreeSnapshot = { head: string; files: Map<string, Buffer | null> }
+
+async function snapshotWorktree(worktree: string): Promise<WorktreeSnapshot> {
+  const head = git(worktree, ['rev-parse', '--verify', 'HEAD'])
+  if (head.status !== 0) throw new CswarmError('GIT_FAILED', `cannot read HEAD of ${worktree}: ${head.stderr}`)
+  return { head: head.stdout.toString('utf8').trim(), files: snapshotFiles(worktree, await changedPathsIn(worktree, [':(top)', ':(top,exclude).swarm'])) }
+}
+
+/**
+ * v0.2 (#19): puts a task worktree back as it was before the run, so a retried attempt never builds
+ * on a failed one's partial edits: HEAD and the index reset, untracked files cleaned (ignored ones,
+ * the dependency caches, kept), then the run's starting uncommitted work written back.
+ */
+function restoreWorktree(worktree: string, snapshot: WorktreeSnapshot): void {
+  for (const args of [['reset', '--hard', '--quiet', snapshot.head], ['clean', '-fdq', '-e', '.swarm']]) {
+    const run = git(worktree, args)
+    if (run.status !== 0) throw new CswarmError('GIT_FAILED', `git ${args[0]} in ${worktree} failed: ${run.stderr}`)
+  }
+  restoreFiles(worktree, snapshot.files)
+}
+
+/**
+ * v0.2 (#18): a run its agent activity stopped (past its deadline or idle window) failed; it was not
+ * a user abort. The stop names ACTIVITY_TIMEOUT or ACTIVITY_IDLE, so the run ends FAILED and re-runs.
+ */
 function activityStopReason(runId: string, result: AgentTransportResult): string {
   const stop = result.activityStop
   return stop === undefined ? '' : `${stop.code}: ${runId}: ${oneLine(stop.message, 300)}`
@@ -1284,16 +1309,26 @@ export class SwarmEngine {
     })
     await this.recordLedger(active)
     // v0.2 (#19): a TRANSIENT failure (429, 529, overloaded, network) is retried under the same run id;
-    // each failed attempt keeps its own ledger row (`<id>-tryN`) and a MODEL_RETRY decision line.
-    const running = runAgentWithRetry(this.transport, request, {
+    // each failed attempt keeps its own ledger row (`<id>-tryN`) and a MODEL_RETRY decision line. A
+    // task's worktree is put back as it was before the run first, so no partial edit carries over.
+    const snapshot = request.task === undefined ? undefined : await snapshotWorktree(request.cwd)
+    let attempts = 0
+    const transport: AgentTransport = {
+      runAgent: async attempt => {
+        attempts++
+        if (attempts > 1 && snapshot !== undefined) restoreWorktree(attempt.cwd, snapshot)
+        return this.transport.runAgent(attempt)
+      },
+    }
+    const running = runAgentWithRetry(transport, request, {
       ...this.modelRetry,
       onRetry: async previous => {
         if (previous.value !== undefined) await this.recordLedger({ ...previous.value.ledgerEntry, agent_run_id: retryRunId(request.agentRunId, previous.attempt) })
-        await this.decide(`MODEL_RETRY ${request.agentRunId}: attempt ${previous.attempt} failed ${previous.failure.class} (${previous.failure.rule}): ${oneLine(previous.message).slice(0, 200)}; attempt ${previous.attempt + 1} starts`)
+        await this.decide(`MODEL_RETRY ${request.agentRunId}: attempt ${previous.attempt} failed ${previous.failure.class} (${previous.failure.rule}): ${oneLine(previous.message, 200)}; attempt ${previous.attempt + 1} starts`)
       },
     }).catch((error: unknown) => {
-      // Every attempt threw TRANSIENT: the task fails (re-runnable), the mission is not stopped.
-      if (error instanceof CswarmError && error.code === 'MODEL_RETRIES_EXHAUSTED') throw new Stop('FAILED', `MODEL_RETRIES_EXHAUSTED: ${error.message}`, request.taskId)
+      // Every attempt threw TRANSIENT: a TASK_FAULT that ends FAILED, never a BLOCKED mission stop.
+      if (error instanceof CswarmError && error.code === 'MODEL_RETRIES_EXHAUSTED') throw new Stop('FAILED', `MODEL_RETRIES_EXHAUSTED: ${oneLine(error.message, 200)}`, request.taskId)
       throw error
     })
     onSent?.()
@@ -1728,7 +1763,7 @@ export class SwarmEngine {
       if (result.activityStop !== undefined && !this.controller.signal.aborted) return new Stop('FAILED', activityStopReason(runId, result))
       if (result.outcome === 'ABORTED' || this.controller.signal.aborted) return new Stop('ABORTED', 'ABORTED: the run was stopped')
       if (result.outcome === 'HARD_CAPPED') return new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
-      // v0.2 (#19): every attempt failed TRANSIENT: a re-runnable failure, never a terminal block.
+      // v0.2 (#19): every attempt failed TRANSIENT: the run fails (no wave ran), never a terminal block.
       if (result.retriesExhausted === true) return new Stop('FAILED', retriesExhaustedReason(runId, result))
       if (result.outcome === 'FAILED' && isUsageWindowText(result.error)) return new Stop('BLOCKED', rateLimitReason(runId, result.error))
       if (!softCapped) {
