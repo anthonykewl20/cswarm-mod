@@ -10,7 +10,7 @@
 // - unwrapProposal: `run --mission .swarm/proposed-mission.json` re-checks the same facts at launch.
 // - approvedMission: `run --approved-hash <hash>` launches the snapshot, and refuses when the
 //   proposal on disk is no longer the plan that was approved (#84, audit F5).
-import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
@@ -203,6 +203,8 @@ function snapshotApproved(repoRoot: string, proposal: ProposalFile): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const stat = lstatSync(dir)
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw new CswarmError('PATH_ESCAPE', `${dir} must be a real directory, not a symlink or file`)
+  // A folder left with a looser mode is tightened, as ensureSwarmRoot does for .swarm itself.
+  if ((stat.mode & 0o077) !== 0) chmodSync(dir, 0o700)
   writeFileAtomic(approvedPlanPath(repoRoot, proposal.mission_hash), `${canonicalJson(proposal)}\n`, 0o600)
 }
 

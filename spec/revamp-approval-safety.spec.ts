@@ -3,7 +3,7 @@
 // proposal swapped after the check, a refused launch clears the approval, and a scout's ledger
 // rows never keep a stopped run (and its re-run) from loading. The concurrent-approve latch lives
 // in hooks/register.ts and is driven in tests/mod-shell.test.ts.
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -17,7 +17,7 @@ import { approvedMission, approvedPlanPath, checkApproval, proposeMission, propo
 import { CswarmError } from '../supervisor/support'
 import { ORPHAN_BOARD } from '../tests/fixtures/orphan-board'
 import { CLI, SLOW, anchorOf, missionOf, repoWith } from './engine-fixtures'
-import { cleanupTemp, forbidNetwork, runCli } from './helpers'
+import { cleanupTemp, forbidNetwork, runCli, tempDir } from './helpers'
 
 beforeAll(forbidNetwork)
 afterAll(cleanupTemp)
@@ -44,7 +44,12 @@ describe('approved-hash snapshot (audit F5)', () => {
   it('check-approval snapshots the approved proposal by its hash, 0600', () => {
     const { repo, hash } = staged()
     expect(existsSync(approvedPlanPath(repo.root, hash))).toBe(false)
+    // A folder left behind with a looser mode is tightened to 0700.
+    const dir = join(repo.root, '.swarm', 'approved')
+    mkdirSync(dir)
+    chmodSync(dir, 0o755)
     expect(checkApproval(repo.root, hash).ok).toBe(true)
+    expect(statSync(dir).mode & 0o777).toBe(0o700)
     const path = approvedPlanPath(repo.root, hash)
     expect(statSync(path).mode & 0o777).toBe(0o600)
     expect(readFileSync(path, 'utf8')).toBe(readFileSync(proposedMissionPath(repo.root), 'utf8'))
@@ -83,6 +88,31 @@ describe('approved-hash snapshot (audit F5)', () => {
     writeFileSync(path, canonicalJson(file))
     const onDisk = JSON.parse(readFileSync(proposedMissionPath(repo.root), 'utf8')) as unknown
     expect(codeOf(() => approvedMission(repo.root, onDisk, hash))).toBe('APPROVAL_SNAPSHOT_MISSING')
+  })
+
+  it('a valid snapshot of another plan filed under the approved hash is refused: APPROVAL_SNAPSHOT_MISSING, no board', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
+    const other = proposeMission(repo.root, mission('Delete every report nobody approved'))
+    expect(other.ok).toBe(true)
+    expect(checkApproval(repo.root, other.mission_hash as string).ok).toBe(true)
+    const approved = proposeMission(repo.root, mission())
+    const hash = approved.mission_hash as string
+    expect(hash).not.toBe(other.mission_hash)
+    copyFileSync(approvedPlanPath(repo.root, other.mission_hash as string), approvedPlanPath(repo.root, hash))
+    const onDisk = JSON.parse(readFileSync(proposedMissionPath(repo.root), 'utf8')) as unknown
+    expect(codeOf(() => approvedMission(repo.root, onDisk, hash))).toBe('APPROVAL_SNAPSHOT_MISSING')
+    const run = await runCli(CLI, ['run', '--repo', repo.root, '--mission', proposedMissionPath(repo.root), '--approved-hash', hash, '--offline-fallback'], repo.root)
+    expect(run.code).toBe(1)
+    expect((run.json as { error?: { code?: string } }).error?.code).toBe('APPROVAL_SNAPSHOT_MISSING')
+    expect(existsSync(join(repo.root, '.swarm', 'board.json'))).toBe(false)
+  })
+
+  it('a symlinked .swarm/approved folder is refused (PATH_ESCAPE) and nothing is written through it', () => {
+    const { repo, hash } = staged()
+    const elsewhere = tempDir()
+    symlinkSync(elsewhere, join(repo.root, '.swarm', 'approved'))
+    expect(checkApproval(repo.root, hash)).toMatchObject({ ok: false, code: 'PATH_ESCAPE' })
+    expect(readdirSync(elsewhere)).toEqual([])
   })
 
   it('both codes are PREREQUISITE in the class table', () => {
