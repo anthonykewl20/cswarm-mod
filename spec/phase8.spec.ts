@@ -227,13 +227,18 @@ describe('per-tier prompt-cache warm-up barrier', () => {
     const { repo, mission, cands } = twoSonnet()
     const marks: Record<string, number> = {}
     const t0 = Date.now()
+    // T1 holds its run open until T2 starts (or 8 s, below the 10 s warm-up timeout), so the order is
+    // decided by the barrier alone and not by how fast a loaded machine schedules a 600 ms sleep.
+    let t2Started = () => {}
+    const t2Start = new Promise<void>(resolve => { t2Started = resolve })
     const worker = async (request: AgentTransportRequest): Promise<Partial_> => {
       marks[`${request.agentRunId}:start`] = Date.now() - t0
+      if (request.agentRunId === 'w1-T2') t2Started()
       if (request.agentRunId === 'w1-T1') {
         await sleep(60)
         marks['w1-T1:usage'] = Date.now() - t0
         request.onUsage?.(usageOf(request))
-        await sleep(600)
+        await Promise.race([t2Start, sleep(8_000)])
       }
       marks[`${request.agentRunId}:end`] = Date.now() - t0
       return doneWorker(request)
