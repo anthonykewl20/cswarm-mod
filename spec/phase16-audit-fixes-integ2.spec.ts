@@ -42,15 +42,14 @@ const run = async (base: Record<string, string>, targets: string[], files: Recor
 }
 
 describe('INTEG-2 · W1-A one_way classifier x P0-3 one-way proof', () => {
-  it('the classifier sees the money file (not its test, verify/** or .swarm/**); a two_way plan of it is refused', { timeout: SLOW }, async () => {
+  it('the classifier sees the money file (not its test, verify/** or .swarm/**); a two_way plan of it is only an advisory (v0.2 #30)', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'package.json': PKG, [MONEY]: FEE_BASE, 'test/fee.test.js': FEE_BASE, 'verify/fee.js': FEE_BASE, '.swarm/fee.js': FEE_BASE })
     const signals = repoOneWaySignals(repo.root)
     expect(signals(MONEY)).toEqual(['money'])
     for (const path of ['test/fee.test.js', 'verify/fee.js', '.swarm/fee.js', 'package.json']) expect(signals(path), path).toEqual([])
     const downgraded = await run({ [MONEY]: FEE_BASE }, [MONEY, 'test/fee.test.js'], { [MONEY]: FEE, 'test/fee.test.js': FEE_TEST }, RUNNER, 'two_way')
-    expect(downgraded.result.status).not.toBe('DONE')
-    // planVia surfaces the plan_waves refusal text (PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR's message).
-    expect(downgraded.result.reason).toContain(`T1: edits ${MONEY} (money) but its spec_card says two_way; mark it one_way`)
+    // v0.2 #30 (D4): PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR is an advisory to the planner, so the two_way plan runs.
+    expect(downgraded.result.status, downgraded.result.reason).toBe('DONE')
   })
 
   it('a one_way JS money change with a real test runner reaches DONE', { timeout: SLOW }, async () => {

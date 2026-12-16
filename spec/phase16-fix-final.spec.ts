@@ -14,7 +14,7 @@ import { isVerifyScratchPath } from '../shared/verify-paths'
 import type { SpecCard, TaskPacket } from '../shared/schemas'
 import { judgeOneWayDoor } from '../supervisor/one-way-proof'
 import type { OneWayFile } from '../supervisor/one-way-proof'
-import { planCheck, planCheckWarnings } from '../supervisor/plan-check'
+import { planCheck, planCheckAdvisories, planCheckWarnings } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { oneWaySignalsOf, repoImportsOf } from '../supervisor/plan-prep'
 import { repoOneWaySignals } from '../supervisor/plan-waves'
@@ -217,8 +217,10 @@ describe('FIX-FINAL 5a · a strong money word in a path is a money door alone; w
     const STUB = 'export function settle(a) { return a }\n'
     expect(oneWaySignalsOf('packages/ledger/escrow.js', STUB)).toEqual(['money'])
     const root = dirOf({ 'packages/ledger/escrow.js': STUB })
-    const issues = planCheck({ tasks: [task('t1', [], { edit_targets: ['packages/ledger/escrow.js'] })], missionLiterals: [], oneWaySignals: repoOneWaySignals(root) })
-    expect(issues.map(issue => issue.code)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
+    const input = { tasks: [task('t1', [], { edit_targets: ['packages/ledger/escrow.js'] })], missionLiterals: [], oneWaySignals: repoOneWaySignals(root) }
+    // v0.2 #30 (D4): the downgraded door is an advisory, not a refusal.
+    expect(planCheck(input)).toEqual([])
+    expect(planCheckAdvisories(input).map(issue => issue.code)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
   })
 
   it('every strong word, at a path-word boundary; weak words, camelCase parts, tests, verify/** and .swarm/** are not', () => {

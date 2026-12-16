@@ -1572,12 +1572,16 @@ describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /appr
   const flatPlan = { id: MISSION_ID, goal: 'Add CSV export to every report', files: ['src/report.ts', 'src/csv.ts'], checks: ['Every report exports as CSV', 'The header row names every column'], verify: ['npm test'] }
   const ENV_NOTE = 'Note: root .env untracked; worktrees get tracked files + deps.'
 
-  test('a hedged plan ("starting point", "if unavailable ... unvalidated") is refused at $0: no CLI run, no pane, nothing to approve', async ($, on) => {
-    const h = harness(on, { 'validate-mission': proposeOk })
+  // v0.2 #30 (D4): hedging is a heuristic, so the Mod no longer refuses it at $0; the supervisor
+  // stages the plan and its advisory notes ride on the receipt.
+  test('a hedged plan ("starting point", "if unavailable ... unvalidated") is staged; the hedges are advisory notes', async ($, on) => {
+    const advisories = ['Advisory PREFLIGHT_HEDGED_PLAN: goal says "starting point": "x"', 'Advisory PREFLIGHT_HEDGED_PLAN: checks[0] says "if unavailable": "y"']
+    const staged = { json: { ...proposeOk.json, preflight: { existing: ['src/report.ts'], greenfield: [], missing: [], notes: advisories } } }
+    const h = harness(on, { 'validate-mission': staged })
     await start($)
     await say($, 'make the health checks prod ready')
     const before = h.runs.length
-    const text = errText(
+    const text = okText(
       await $.tool.call({
         tool: TOOL('propose_mission'),
         ...flatPlan,
@@ -1585,18 +1589,8 @@ describe('v0.1.16 Pre-Proposal Readiness Gate: no speculative plan reaches /appr
         checks: ['E2E passes on the local target; if unavailable, report the ticket as unvalidated'],
       } as never),
     )
-    expectNames(text.split('\n')[0], 'propose_mission', 'refused:', 'PREFLIGHT_HEDGED_PLAN', '(nothing')
-    // One bullet per hedge, each naming the field and quoting the hedge it found.
-    const hedges = text.split('\n').filter(line => line.startsWith('- PREFLIGHT_HEDGED_PLAN: '))
-    expect(hedges).toHaveLength(2)
-    expectNames(hedges[0], 'goal', '"starting')
-    expect(hedges[0]).toContain('"starting point"')
-    expectNames(hedges[1], 'checks[0]', '"if')
-    expect(hedges[1]).toContain('"if unavailable"')
-    expect(text).toContain('AskUserQuestion')
-    expect(h.runs.length).toBe(before)
-    expect(h.opens).not.toContain('cswarm-dashboard')
-    expect((await slash($, 'approve')).text).toBe('No plan is waiting for approval.')
+    expect(h.runs.length).toBe(before + 1)
+    expect(text.split('\n').filter(line => line.startsWith('Advisory '))).toEqual(advisories)
   })
 
   test('oversized, out-of-sandbox and unprobed-E2E plans are refused with their codes before any CLI run', async ($, on) => {

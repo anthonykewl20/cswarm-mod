@@ -23,7 +23,7 @@ import { scanPromptAudit } from '../supervisor/code-review-check'
 import { renderRunReport, reportPath, writeRunReport } from '../supervisor/html-report'
 import { SPEC_CARD_SPEC, measureBatch, measureTask } from '../supervisor/measure-task'
 import { mineLintProposals } from '../supervisor/mine-lints'
-import { planCheck, planCheckTask } from '../supervisor/plan-check'
+import { planCheck, planCheckAdvisories, planCheckTask } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { formatPlanScaffoldDigest, oneWaySignalsOf, preparePlanScaffold } from '../supervisor/plan-prep'
 import { writeBoundPackets } from '../supervisor/packet-store'
@@ -889,15 +889,17 @@ describe('3 · plan-check', () => {
 
     it('release proof (b): PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR fires when a money file is edited under a two_way card', () => {
       // W1-A r2 (F15): no path-only default; the caller supplies content signals (as plan_waves / SpawnGate do).
+      // v0.2 E10.7 (#30, D4): the door classifier is a heuristic, so its finding is an advisory, never a refusal.
       const money = (path: string) => oneWaySignalsOf(path, 'export const settle = a => { a.balanceCents -= a.feeCents }\n')
       const bad = checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], spec_card: cardOf({ door_type: 'two_way' }) })
-      expect(planCheck({ tasks: [bad], missionLiterals: [] })).toEqual([])
-      const issues = planCheck({ tasks: [bad], missionLiterals: [], oneWaySignals: money })
+      expect(planCheckAdvisories({ tasks: [bad], missionLiterals: [] })).toEqual([])
+      expect(planCheck({ tasks: [bad], missionLiterals: [], oneWaySignals: money })).toEqual([])
+      const issues = planCheckAdvisories({ tasks: [bad], missionLiterals: [], oneWaySignals: money })
       expect(codesOf(issues)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
       expect(issues[0]?.message).toContain('src/ledger/escrow.js')
       const good = checkTask('t1', { edit_targets: ['src/ledger/escrow.js'], verify_cmd: 'node --test', spec_card: cardOf({ door_type: 'one_way' }) })
-      expect(planCheck({ tasks: [good], missionLiterals: [], oneWaySignals: money })).toEqual([])
-      const custom = planCheck({ tasks: [checkTask('t2', { spec_card: cardOf() })], missionLiterals: [], oneWaySignals: path => (path === 'src/api/t2.js' ? ['custom'] : []) })
+      expect(planCheckAdvisories({ tasks: [good], missionLiterals: [], oneWaySignals: money })).toEqual([])
+      const custom = planCheckAdvisories({ tasks: [checkTask('t2', { spec_card: cardOf() })], missionLiterals: [], oneWaySignals: path => (path === 'src/api/t2.js' ? ['custom'] : []) })
       expect(codesOf(custom)).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
     })
 

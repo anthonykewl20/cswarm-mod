@@ -7,10 +7,9 @@
   "spec/phase15-review-fixes.spec.ts": 7,
   "spec/phase16-100x-planning.spec.ts": 11,
   "spec/phase16-audit-fixes-docs.spec.ts": 3,
-  "spec/phase16-audit-fixes-integ2.spec.ts": 1,
   "spec/phase16-audit-fixes-lint-guard.spec.ts": 7,
   "spec/phase16-audit-fixes-oneway.spec.ts": 5,
-  "spec/phase16-audit-fixes-plancheck.spec.ts": 15,
+  "spec/phase16-audit-fixes-plancheck.spec.ts": 14,
   "spec/phase16-audit-fixes-receipts.spec.ts": 14,
   "spec/phase16-audit-fixes-telemetry.spec.ts": 9,
   "spec/phase16-audit-fixes-w1a-r3-cli.spec.ts": 1,
@@ -41,6 +40,6 @@
   "spec/plan-waves.spec.ts": 2,
   "spec/supervisor-core.spec.ts": 11,
   "spec/telemetry-evals.spec.ts": 6,
-  "tests/mod-shell.test.ts": 28,
+  "tests/mod-shell.test.ts": 27,
   "tests/scaffold.test.ts": 3
 }

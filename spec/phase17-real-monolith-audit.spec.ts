@@ -499,20 +499,16 @@ describe('a downgraded one_way door is refused at measure_task, not on the last 
     spec_card: { why: 'Deleted sites end quietly.', playbook: 'bugfix', door_type: door, verbatim_literals: [], boundary_matrix: [], error_partition: ['otherwise: unchanged'] },
   })
 
-  it('measure_task refuses the two_way card with the plan-check fix, and admits it once marked one_way', async () => {
+  it('measure_task admits the two_way card with the plan-check advisory (v0.2 #30), and admits it once marked one_way with none', async () => {
     const repo = repoWith({ 'app/Jobs/TrackableJob.php': JOB })
-    let code = 'ADMITTED'
-    let message = ''
-    try {
-      await measureTask({ manifest: task('two_way'), repo: repo.root, offlineFallback: true })
-    } catch (error) {
-      code = error instanceof CswarmError ? error.code : 'ERROR'
-      message = (error as Error).message
-    }
-    expect(code).toBe('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
+    const twoWay = await measureTask({ manifest: task('two_way'), repo: repo.root, offlineFallback: true })
+    expect(twoWay.verdict).toBe('ADMIT')
+    const advisory = twoWay.warnings.find(warning => warning.startsWith('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR: '))
     // `<task>: edits <path> (<signals>) but its spec_card says <door>; mark it <door>`
-    expect(fieldsOf(/(T\w+): edits (\S+) \(([^)]*)\) but its spec_card says (\w+); mark it (\w+)\b/, message)).toEqual(['T3', 'app/Jobs/TrackableJob.php', 'auth', 'two_way', 'one_way'])
-    expect((await measureTask({ manifest: task('one_way'), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
+    expect(fieldsOf(/(T\w+): edits (\S+) \(([^)]*)\) but its spec_card says (\w+); mark it (\w+)\b/, advisory)).toEqual(['T3', 'app/Jobs/TrackableJob.php', 'auth', 'two_way', 'one_way'])
+    const oneWay = await measureTask({ manifest: task('one_way'), repo: repo.root, offlineFallback: true })
+    expect(oneWay.verdict).toBe('ADMIT')
+    expect(oneWay.warnings.filter(warning => warning.startsWith('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'))).toEqual([])
   })
 })
 

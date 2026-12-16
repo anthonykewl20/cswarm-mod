@@ -14,7 +14,7 @@ import { loadAgentLintRules } from '../supervisor/agent-lint'
 import { updateBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
 import { writeBoundPackets } from '../supervisor/packet-store'
-import { planCheck, planCheckTask, planCheckWarnings, THRESHOLD_LOGIC } from '../supervisor/plan-check'
+import { planCheck, planCheckAdvisories, planCheckTask, planCheckWarnings, THRESHOLD_LOGIC } from '../supervisor/plan-check'
 import { runDeterministicCommand } from '../supervisor/deterministic-runner'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { oneWaySignalsOf, preparePlanScaffold, repoImportsOf } from '../supervisor/plan-prep'
@@ -473,7 +473,9 @@ describe('P0-1d · error details never print [object Object]', () => {
   it('P0-1d: plan_waves refuses a plan listing every issue readably', { timeout: 60_000 }, async () => {
     const repo = harnessRepo()
     const twoWay = { ...HARNESS_CARD, door_type: 'two_way' }
-    const t1 = harnessTask('T1', ['.github/workflows/release.yml'], { spec_card: { ...twoWay, boundary_matrix: [], why: 'Harden the release workflow.' } })
+    // v0.2 E10.7 (#30): T1's two_way card on a prod-deploy door is only an advisory now, so its second
+    // refusal is a threshold ("at most 3") with no boundary rows.
+    const t1 = harnessTask('T1', ['.github/workflows/release.yml'], { spec_card: { ...twoWay, boundary_matrix: [], why: 'Harden the release workflow: retry at most 3 times.' } })
     // v0.1.17 live gate: escrow.js is a money door by path, so a two_way card on it is refused at measure_task
     // and can never reach plan_waves; T2 keeps its incomplete error_partition under a correct one_way card.
     const t2 = harnessTask('T2', ['packages/ledger/escrow.js'], { spec_card: { ...HARNESS_CARD, error_partition: ['RangeError: 422'] } })
@@ -494,7 +496,7 @@ describe('P0-1d · error details never print [object Object]', () => {
     }
     expect(refused).toBeInstanceOf(CswarmError)
     const issues = refused?.details as PlanIssue[]
-    expect(codesOf(issues).sort()).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR', 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION'])
+    expect(codesOf(issues).sort()).toEqual(['PLAN_CHECK_INCOMPLETE_ERROR_PARTITION', 'PLAN_CHECK_MISSING_BOUNDARIES'])
     const message = refused?.message ?? ''
     expect(message).not.toContain('[object Object]')
     for (const issue of issues) expect(message).toContain(`${issue.code}: ${issue.message.replace(/^T\d+: /, '')}`)
@@ -746,7 +748,9 @@ describe('F11 · a multi-issue refusal: a code summary headline, each message on
   it('F11: plan_waves headline is "N plan-check issues: CODES", every message appears once, the codes fit the 300-char board reason', { timeout: 60_000 }, async () => {
     const repo = harnessRepo()
     const twoWay = { ...HARNESS_CARD, door_type: 'two_way' }
-    const t1 = harnessTask('T1', ['.github/workflows/release.yml'], { spec_card: { ...twoWay, boundary_matrix: [], why: 'Harden the release workflow.' } })
+    // v0.2 E10.7 (#30): T1's two_way card on a prod-deploy door is only an advisory now, so its second
+    // refusal is a threshold ("at most 3") with no boundary rows.
+    const t1 = harnessTask('T1', ['.github/workflows/release.yml'], { spec_card: { ...twoWay, boundary_matrix: [], why: 'Harden the release workflow: retry at most 3 times.' } })
     // v0.1.17 live gate: escrow.js is a money door by path, so a two_way card on it is refused at measure_task
     // and can never reach plan_waves; T2 keeps its incomplete error_partition under a correct one_way card.
     const t2 = harnessTask('T2', ['packages/ledger/escrow.js'], { spec_card: { ...HARNESS_CARD, error_partition: ['RangeError: 422'] } })
@@ -760,7 +764,7 @@ describe('F11 · a multi-issue refusal: a code summary headline, each message on
       refused = error as CswarmError
     }
     const message = refused?.message ?? ''
-    expect(message.split('\n')[0]).toBe('2 plan-check issues: PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION:')
+    expect(message.split('\n')[0]).toBe('2 plan-check issues: PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION:')
     for (const issue of issues) expect(message.split(issue.message.replace(/^T\d+: /, '')).length - 1, issue.message).toBe(1)
     const reason = `${refused?.code}: ${message.replace(/\s+/g, ' ').trim()}`.slice(0, 300)
     for (const code of new Set(codesOf(issues))) expect(reason).toContain(code)
@@ -1146,7 +1150,9 @@ describe('W1-A r2 · evidence replay: the two rejected Opus orch-w1 drafts', () 
     expect(signals('packages/ledger/escrow.js')).toEqual(['money'])
     expect(signals('.github/workflows/release.yml')).toEqual(['prod-deploy'])
     const downgraded = trimTortureLiterals(tasks).map(task => (task.task_id === 'T4' ? { ...task, spec_card: { ...(task.spec_card as Record<string, unknown>), door_type: 'two_way' } } : task)) as PlanCheckTask[]
-    expect(codesOf(planCheck({ tasks: downgraded, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: signals }))).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
+    // v0.2 E10.7 (#30): the downgraded door is reported as an advisory, never refused.
+    expect(planCheck({ tasks: downgraded, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: signals })).toEqual([])
+    expect(codesOf(planCheckAdvisories({ tasks: downgraded, missionLiterals: [], importsOf: repoImportsOf(root), oneWaySignals: signals }))).toEqual(['PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR'])
   })
 })
 
@@ -1169,8 +1175,8 @@ const READ = (path: string): string => readFileSync(join(import.meta.dirname, '.
 // v0.1.18: the fastest of 3 calls: a budget is the scan's own cost, not a loaded machine's scheduling noise.
 const timed = <T>(run: () => T): { value: T; ms: number } => fastestOf(run)
 
-describe('F23 · SpawnGate refuses a two_way task that edits a money file', () => {
-  it('F23: a task relabelled two_way over a.balanceCents -= fee is refused with DOWNGRADED_ONE_WAY_DOOR', { timeout: 60_000 }, async () => {
+describe('F23 · a two_way task that edits a money file (v0.2 #30: an advisory, not a refusal)', () => {
+  it('F23: a task relabelled two_way over a.balanceCents -= fee is admitted; the door is only an advisory', { timeout: 60_000 }, async () => {
     const repo = harnessRepo()
     expect(await planReplay(repo, [harnessTask('T1', ['packages/ledger/escrow.js'])], harnessBoard())).toBe('PLANNED')
     await updateBoard(repo.root, draft => {
@@ -1180,9 +1186,10 @@ describe('F23 · SpawnGate refuses a two_way task that edits a money file', () =
     const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
     ;((file.packets.find(packet => packet.task_id === 'T1') as TaskPacket).spec_card as { door_type: string }).door_type = 'two_way'
     const refused = await admitEdited(repo.root, file, 'T1', 1)
-    // v0.1.17 live gate: the re-measure of the relabelled packet refuses it, before SpawnGate runs.
-    expect(refused?.code, refused?.message).toBe('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
-    expect(refused?.message).toContain('packages/ledger/escrow.js (money) but its spec_card says two_way; mark it one_way')
+    // v0.2 E10.7 (#30, D4): the door classifier is a heuristic: the re-measure and SpawnGate's plan
+    // check let the relabelled packet through (measure_task lists the door as a warning); the next
+    // stop is this fixture's missing staging branch, not a plan check.
+    expect(refused?.code, refused?.message).toBe('STAGING_BRANCH_MISSING')
   })
 })
 

@@ -49,7 +49,7 @@ import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckAdvisories, planCheckWarnings } from './plan-check'
 import type { PlanCheckTask, PlanWarning } from './plan-check'
-import { missionCommandsOf, missionCorpusOf, missionLiteralsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
+import { missionCommandsOf, missionCorpusOf, missionLiteralSetsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
   CswarmError,
@@ -799,9 +799,12 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
   const ids = new Set(checked.map(task => task.task_id))
   const waveById = new Map<string, number>(merged.map(task => [task.task_id, 0]))
   waves?.forEach((ids, index) => ids.forEach(id => waveById.set(id, index + 1)))
+  // v0.2 E10.7 (#30): a quoted literal dropped refuses; a guessed one dropped is an advisory.
+  const literals = missionLiteralSetsOf(root, mission)
   const input = {
     tasks: [...merged, ...checked],
-    missionLiterals: missionLiteralsOf(root, mission),
+    missionLiterals: literals.required,
+    heuristicLiterals: literals.heuristic,
     oneWaySignals: repoOneWaySignals(root),
     refactorDoorSignals: repoRefactorDoorSignals(root),
     modelPinned: repoModelPinned(root),

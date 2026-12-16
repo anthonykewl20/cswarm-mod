@@ -8,7 +8,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-import { formatPreflightRefusal, preflightPlanOf, preflightText } from '../shared/preflight'
+import { formatPreflightRefusal, preflightAdvisories, preflightPlanOf, preflightText } from '../shared/preflight'
 import { receiptSignedPayload } from '../shared/schemas'
 import type { BudgetReceipt, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { auditTaskPacket, clipAtWord, outOfSandbox, ticketRefs } from '../shared/task-audit'
@@ -243,12 +243,16 @@ describe('2. the health-m26-grouped plan is refused at $0, before /approve', () 
     expect(result.summary.context).toEqual({ path: '.swarm/context/g2-verdicts-context.md', tickets: [3923, 3924], bytes: expect.any(Number) })
   })
 
-  it('hedged phrases, out-of-sandbox checks and unprobed E2E verify are refused; plain words are not', () => {
+  it('out-of-sandbox checks and unprobed E2E verify are refused; hedged phrases are advisories (v0.2 #30); plain words are neither', () => {
     const base = { goal: 'Add CSV export', files: ['src/a.ts'], checks: ['CSV opens'], verify: ['npm test'], guards: [] as string[], openQuestions: [] as string[], tickets: [] as number[] }
     const codes = (patch: Partial<typeof base> & { envVerified?: string }) => [...new Set(preflightText({ ...base, ...patch }).map(failure => failure.code))]
     expect(codes({})).toEqual([])
-    expect(codes({ checks: ['Use src/a.ts as a starting point and touch more files if needed'] })).toEqual(['PREFLIGHT_HEDGED_PLAN'])
-    expect(codes({ checks: ['If Docker is unavailable, mark as unvalidated'] })).toEqual(['PREFLIGHT_HEDGED_PLAN'])
+    const advisories = (patch: Partial<typeof base>) => [...new Set(preflightAdvisories({ ...base, ...patch }).map(failure => failure.code))]
+    expect(advisories({})).toEqual([])
+    for (const hedge of ['Use src/a.ts as a starting point and touch more files if needed', 'If Docker is unavailable, mark as unvalidated']) {
+      expect(codes({ checks: [hedge] }), hedge).toEqual([])
+      expect(advisories({ checks: [hedge] }), hedge).toEqual(['PREFLIGHT_HEDGED_PLAN'])
+    }
     expect(codes({ checks: ['gh pr create opens the PR'] })).toEqual(['PREFLIGHT_OUT_OF_SANDBOX'])
     expect(codes({ verify: ['ssh mb-dev tail -n 50 storage/logs/laravel.log'] })).toEqual(['PREFLIGHT_OUT_OF_SANDBOX'])
     expect(codes({ verify: ['npm run dev'] })).toEqual(['PREFLIGHT_OUT_OF_SANDBOX'])

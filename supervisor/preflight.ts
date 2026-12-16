@@ -5,7 +5,7 @@
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { delimiter, isAbsolute, join, posix } from 'node:path'
 
-import { UNTRACKED_ENV_NOTE, preflightPlanOf, preflightText } from '../shared/preflight'
+import { UNTRACKED_ENV_NOTE, formatPreflightAdvisory, preflightAdvisories, preflightPlanOf, preflightText } from '../shared/preflight'
 import { estimateTokensOfBytes } from '../shared/edit-slices'
 import { UNSLICEABLE_FILE_TOKENS, buildSymbolMap, formatSymbolMap, needsSliceMap, unsliceableReason } from '../shared/symbol-index'
 import type { PreflightFailure, PreflightPlan } from '../shared/preflight'
@@ -354,7 +354,8 @@ export function preflightMission(repo: string, input: unknown, extras: Preflight
     failures,
     summary: {
       ...files.summary,
-      notes: untrackedRootEnv(repoRoot) ? [UNTRACKED_ENV_NOTE] : [],
+      // v0.2 E10.7 (#30): hedge phrases are advisories the staged plan shows, never a refusal.
+      notes: [...(untrackedRootEnv(repoRoot) ? [UNTRACKED_ENV_NOTE] : []), ...preflightAdvisories(plan).map(formatPreflightAdvisory)],
       ...(env === '' ? {} : { env_verified: env }),
     },
   }

@@ -4,6 +4,8 @@
 // guesses its scope, runs host delivery (gh pr create, git push, safe-merge) inside a worker, or
 // depends on an unprobed external stack is refused before anything is staged. These are the text
 // rules; supervisor/preflight.ts adds the disk rules (files, executables, package scripts, .env).
+// v0.2 E10.7 (#30, D4): the hedge phrases ("if unavailable", "starting point") are regexes over
+// prose, so they are advisories shown on the staged plan, not refusals (preflightAdvisories).
 
 import { outOfSandbox, ticketRefs } from './task-audit'
 
@@ -95,22 +97,33 @@ function hedges(field: string, items: readonly string[], rules: readonly Rule[])
   return out
 }
 
-/** The text rules of the gate, in a fixed order; [] means the plan is ready as far as text goes. */
+/**
+ * v0.2 E10.7 (#30, F30, D4): the hedge phrases a plan uses, as advisories. They are regexes over
+ * prose, and a requirement reads like a hedge ("serve stale data if upstream is down", "429 if
+ * blocked"), so they never refuse: the staged plan shows them as notes (formatPreflightAdvisory).
+ */
+export function preflightAdvisories(plan: PreflightPlan): PreflightFailure[] {
+  return [
+    ...hedges('goal', [plan.goal], [...SCOPE_GUESSES, ...CONDITIONAL_SKIPS]),
+    ...hedges('checks', plan.checks, [...SCOPE_GUESSES, ...CONDITIONAL_SKIPS, { pattern: /\betc\.?(?:\s|$)/i, label: 'etc.' }]),
+    ...hedges('verify', plan.verify, [...SCOPE_GUESSES, ...CONDITIONAL_SKIPS]),
+    ...hedges('guards', plan.guards, [...SCOPE_GUESSES, ...CONDITIONAL_SKIPS]),
+    ...hedges('files', plan.files, [{ pattern: /\betc\.?$/i, label: 'etc.' }]),
+  ].map(detail => ({ code: 'PREFLIGHT_HEDGED_PLAN', detail }))
+}
+
+/** One advisory as a staged-plan note: `Advisory CODE: detail`. */
+export function formatPreflightAdvisory(advisory: PreflightFailure): string {
+  return `Advisory ${advisory.code}: ${advisory.detail}`
+}
+
+/** The refusing text rules of the gate, in a fixed order; [] means the plan is ready as far as text goes (hedges: preflightAdvisories). */
 export function preflightText(plan: PreflightPlan): PreflightFailure[] {
   const failures: PreflightFailure[] = []
   const push = (code: PreflightCode, details: readonly string[]) => details.forEach(detail => failures.push({ code, detail }))
 
   const open = plan.openQuestions.map(item => item.trim()).filter(item => item !== '')
   push('PREFLIGHT_UNRESOLVED_REQUIREMENTS', open.map(item => `open question: ${quote(item)}`))
-
-  const goal = [plan.goal]
-  push('PREFLIGHT_HEDGED_PLAN', [
-    ...hedges('goal', goal, [...SCOPE_GUESSES, ...CONDITIONAL_SKIPS]),
-    ...hedges('checks', plan.checks, [...SCOPE_GUESSES, ...CONDITIONAL_SKIPS, { pattern: /\betc\.?(?:\s|$)/i, label: 'etc.' }]),
-    ...hedges('verify', plan.verify, [...SCOPE_GUESSES, ...CONDITIONAL_SKIPS]),
-    ...hedges('guards', plan.guards, [...SCOPE_GUESSES, ...CONDITIONAL_SKIPS]),
-    ...hedges('files', plan.files, [{ pattern: /\betc\.?$/i, label: 'etc.' }]),
-  ])
 
   const scope: string[] = []
   if (plan.files.length === 0) scope.push('files is empty: list every file the workers will edit or create')
