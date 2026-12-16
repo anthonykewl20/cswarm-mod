@@ -148,7 +148,7 @@ class RepairEnding implements AgentTransport {
     const ledgerEntry = { ...result.ledgerEntry, turns_completed: maxTurns, max_turns: maxTurns }
     const breaker = { ...(result.breaker ?? {}), turns_completed: maxTurns } as AgentTransportResult['breaker']
     if (this.ending === 'max_turns_subtype') return { ...result, ledgerEntry, breaker }
-    return { ...result, ledgerEntry, breaker, error: this.ending === 'transport_error' ? 'socket hang up' : MAX_TURNS_ERROR }
+    return { ...result, ledgerEntry, breaker, error: this.ending === 'transport_error' ? 'the agent process crashed' : MAX_TURNS_ERROR }
   }
 
   ids(): string[] {
@@ -308,7 +308,7 @@ describe('FIX-LIVE-5: a gate repair that ends at max turns without a packet is j
     const transport = new RepairEnding('transport_error', { 'test/take.test.js': TAKE_ALL_BRANCHES })
     const run = await runMission(repo, limiterMission(), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^WORKER_FAILED: w1-T1-gatefix: socket hang up/)
+    expect(run.result.reason).toMatch(/^WORKER_FAILED: w1-T1-gatefix: the agent process crashed/)
     expect(decisionsOf(run).some(text => NOTE.test(text))).toBe(false)
   })
 

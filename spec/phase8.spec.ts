@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest'
 
 import { CURRENT_ACTION_MAX_CHARS, clampCurrentAction, validateBoardState } from '../shared/schemas'
 import type { AgentUsageEvent, TaskPacket } from '../shared/schemas'
-import { CswarmError, isRateLimitText, messageOf } from '../supervisor/support'
+import { CswarmError, isUsageWindowText, messageOf } from '../supervisor/support'
 import { agentCwdOf, buildAgentChildEnv } from '../supervisor/transport'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, ofType, planVia, repoWith, runMission } from './engine-fixtures'
@@ -98,9 +98,10 @@ describe('CswarmError and messageOf keep validation details', () => {
 })
 
 describe('rate-limit detection', () => {
-  it('recognizes subscription and API throttling texts only', () => {
-    for (const text of ['429 Too Many Requests', 'rate_limit_error', "You've hit your 5-hour limit", 'Overloaded', 'usage limit reached']) expect(isRateLimitText(text)).toBe(true)
-    for (const text of ['verify exited 1', 'ENOENT', undefined, '']) expect(isRateLimitText(text)).toBe(false)
+  // v0.2 (#19): only a usage window is terminal here; a 429, 529 or overloaded error is TRANSIENT and retried.
+  it('recognizes subscription usage windows only', () => {
+    for (const text of ["You've hit your 5-hour limit", 'usage limit reached']) expect(isUsageWindowText(text)).toBe(true)
+    for (const text of ['429 Too Many Requests', 'rate_limit_error', 'Overloaded', 'verify exited 1', 'ENOENT', undefined, '']) expect(isUsageWindowText(text)).toBe(false)
   })
 })
 

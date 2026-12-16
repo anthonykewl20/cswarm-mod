@@ -191,13 +191,14 @@ const bigCand = (id: string) => cand(id, { read_only_refs: ['src/big.ts'], edit_
 describe('the reason names what really ended the run', () => {
   // P2-15-F1a.
   it('a transport error after a refusal is the cause; the refusal is context', { timeout: SLOW }, async () => {
-    const hangUp = 'socket hang up (ECONNRESET) talking to the API'
+    // v0.2 (#19): a non-transient transport error; a socket hang up is now retried (MODEL_RETRIES_EXHAUSTED once exhausted).
+    const hangUp = 'the agent process crashed (exit 1) talking to the API'
     const transport = new PatchedTransport({ orchestrator: async req => { await refuseOnce(req); return { outcome: 'FAILED', packet: undefined } } }, result => ({ ...result, outcome: 'FAILED', error: hangUp }))
     const run = await runMission(repoWith(), mission(), transport)
     // The reader takes the cause before the last refusal, so their order is part of the format.
     expect(readStop(run.result.reason)).toMatchObject({ run: 'orch-w1', cause: hangUp, noPlan: false, last: AT_TURN_1 })
     expect(lastCodes(run.result.reason)).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
-    expect(run.result.reason!.indexOf('socket hang up')).toBeLessThan(run.result.reason!.indexOf('last refusal'))
+    expect(run.result.reason!.indexOf('agent process crashed')).toBeLessThan(run.result.reason!.indexOf('last refusal'))
   })
 
   // P2-15-F1b.
@@ -634,7 +635,7 @@ describe('pinned behaviours', () => {
 
   // P2-15-r4-turns.
   it('only the exact SDK turn-limit text is "no cause"; another error naming "turns" is the cause', { timeout: SLOW }, async () => {
-    const reset = 'connection reset after 3 turns'
+    const reset = 'the agent process crashed after 3 turns'
     const transport = new PatchedTransport({ orchestrator: () => ({}) }, result => ({ ...result, outcome: 'FAILED', error: reset }))
     const run = await runMission(repoWith(), mission(), transport)
     expect(readStop(run.result.reason)).toEqual({ code: 'PLAN_NOT_WRITTEN', run: 'orch-w1', used: 1, max: 8, cause: reset, noPlan: false })

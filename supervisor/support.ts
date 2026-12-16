@@ -8,8 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { canonicalJson } from '../shared/canonical'
 import { canonicalEditSlices } from '../shared/edit-slices'
-import { classifyCode } from '../shared/errors'
-import type { ErrorClass } from '../shared/errors'
+import { ErrorClass, classify, classifyCode } from '../shared/errors'
 import type { EditSlices } from '../shared/edit-slices'
 import { plainCopy, safeStringify, thrownText } from '../shared/safe-json'
 import { validateBudgetPolicy } from '../shared/schemas'
@@ -228,14 +227,15 @@ function messageText(error: unknown): string {
   return withDetails(thrownText(error), (error as { details?: unknown }).details)
 }
 
-/** Subscription / API throttling in an SDK error or result text (429, rate_limit, 5-hour limit, overloaded). */
-const RATE_LIMIT_PATTERN = /rate[ _-]?limit|usage limit|\b\d+-hour limit\b|\b429\b|overloaded|too many requests/i
-
-export function isRateLimitText(text: string | undefined | null): boolean {
-  return typeof text === 'string' && RATE_LIMIT_PATTERN.test(text)
+/**
+ * A subscription usage window in an SDK error or result text (usage limit, 5-hour limit): classify decides.
+ * A 429, 529 or overloaded error is TRANSIENT instead and is retried by the model-run activity (#19).
+ */
+export function isUsageWindowText(text: string | undefined | null): boolean {
+  return typeof text === 'string' && text !== '' && classify(text).class === ErrorClass.USAGE_WINDOW
 }
 
-/** The BLOCKED reason a throttled agent run ends with: actionable, the cause kept, one line. */
+/** The BLOCKED reason an agent run that hit a usage window ends with: actionable, the cause kept, one line. */
 export function rateLimitReason(runId: string, detail: string | undefined): string {
   const cause = (detail ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
   return `RATE_LIMITED: ${runId} hit a model rate/usage limit${cause === '' ? '' : ` (${cause})`}; partial diffs are kept in .swarm/logs. Wait for the limit to reset, then /swarm-reset and approve the mission again`

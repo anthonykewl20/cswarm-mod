@@ -9,7 +9,7 @@ import type { EditVerifyLedger } from '../supervisor/anti-slack'
 import { readBoard, writeBoardAtomic } from '../supervisor/board-store'
 import { loadPolicy, sha256Hex } from '../supervisor/support'
 import { SwarmEngine } from '../supervisor/swarm-engine'
-import type { EngineResult } from '../supervisor/swarm-engine'
+import type { EngineResult, SwarmEngineOptions } from '../supervisor/swarm-engine'
 import { buildLedgerEntry } from '../supervisor/transport'
 import type { AgentOutcome, AgentTransport, AgentTransportRequest, AgentTransportResult } from '../supervisor/transport'
 import { PLUGIN_ROOT, tempRepo } from './helpers'
@@ -238,7 +238,7 @@ export class ScriptedTransport implements AgentTransport {
 
 export type Run = { result: EngineResult; events: SwarmEvent[]; board: BoardState }
 
-export type EngineExtra = { cacheStaggerMs?: number; cacheWarmupTimeoutMs?: number; mutationBudgetMs?: number; revertTimeoutMs?: number; mutantCap?: number }
+export type EngineExtra = { cacheStaggerMs?: number; cacheWarmupTimeoutMs?: number; mutationBudgetMs?: number; revertTimeoutMs?: number; mutantCap?: number; modelRetry?: SwarmEngineOptions['modelRetry'] }
 
 export function engineFor(repo: TempRepo, transport: AgentTransport, events: SwarmEvent[], extra: EngineExtra = {}): SwarmEngine {
   return new SwarmEngine({
@@ -249,6 +249,7 @@ export function engineFor(repo: TempRepo, transport: AgentTransport, events: Swa
     ...(extra.mutationBudgetMs === undefined ? {} : { mutationBudgetMs: extra.mutationBudgetMs }),
     ...(extra.revertTimeoutMs === undefined ? {} : { revertTimeoutMs: extra.revertTimeoutMs }),
     ...(extra.mutantCap === undefined ? {} : { mutantCap: extra.mutantCap }),
+    ...(extra.modelRetry === undefined ? {} : { modelRetry: extra.modelRetry }),
     onEvent: event => {
       const check = validateSwarmEvent(event)
       if (!check.ok) throw new Error(`invalid event: ${check.errors.join('; ')}`)

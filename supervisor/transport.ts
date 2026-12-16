@@ -45,9 +45,9 @@ import type { EditSlice } from '../shared/edit-slices'
 import type { AgentRole, BuiltPrompt } from './prompts'
 import { ROLE_TIER } from './prompts'
 import { partitionNoise } from './repo-noise'
-import type { ActivityClock } from './runtime/activity'
-import { AGENT_CLOCK_BUDGET_SEC, agentActivityLimits, runAgentActivity, stopText, untilAborted } from './runtime/agent-activity'
-import type { AgentActivityStop } from './runtime/agent-activity'
+import type { ActivityClock, RetryPolicy } from './runtime/activity'
+import { AGENT_CLOCK_BUDGET_SEC, agentActivityLimits, runAgentActivity, runWithTransientRetry, stopText, untilAborted } from './runtime/agent-activity'
+import type { AgentActivityStop, TransientAttempt } from './runtime/agent-activity'
 import { buildSanitizedWorkerEnv, extractJsonObject } from './scout-runner'
 import { proofArtifactGranted } from './gates/rules'
 import { CswarmError, loadPolicy, messageOf } from './support'
@@ -206,6 +206,10 @@ export type AgentTransportResult = {
   error?: string
   /** v0.2 (#18): the run passed its deadline or idle window and was aborted (outcome ABORTED, TRANSIENT). */
   activityStop?: AgentActivityStop
+  /** v0.2 (#19): attempts the run took, when a TRANSIENT failure was retried (runAgentWithRetry). */
+  attempts?: number
+  /** v0.2 (#19): every attempt failed TRANSIENT; this is the last one's result (a TASK_FAULT, never a mission stop). */
+  retriesExhausted?: true
 }
 
 export type WorkerBlocker = { kind: WorkerBlockerKind; summary: string; requested_paths: string[] }
@@ -239,6 +243,45 @@ export function classifyAgentResult(result: Pick<AgentTransportResult, 'outcome'
       return classify(result.error ?? '', options)
     }
   }
+}
+
+/**
+ * v0.2 (#19): the failure of a run that a fresh attempt may clear: a FAILED run (no blocker, no plan
+ * written) whose error is TRANSIENT (429, 529, overloaded, network). An abort (a user stop or an
+ * activity deadline) and a usage window are not: those keep their own handling.
+ */
+export function transientFailureOf(result: AgentTransportResult): (ErrorClassification & { message: string }) | undefined {
+  if (result.outcome !== 'FAILED' || result.blocker !== undefined || result.planBlocker !== undefined || result.planned === true) return undefined
+  const failure = classifyAgentResult(result)
+  return failure?.class === ErrorClass.TRANSIENT ? { ...failure, message: result.error ?? '' } : undefined
+}
+
+export type AgentRetryOptions = {
+  policy?: RetryPolicy
+  clock?: ActivityClock
+  random?: () => number
+  /** Before each retry: the attempt it replaces (its result, when it returned one). */
+  onRetry?: (previous: TransientAttempt<AgentTransportResult>) => void | Promise<void>
+}
+
+/**
+ * v0.2 (#19): one agent run through the agent activity's TRANSIENT retry policy. A run that fails
+ * TRANSIENT is started again (same request, same run id) after a backoff; the result says how many
+ * attempts it took. Exhausted, the last FAILED result comes back with `retriesExhausted`, or a
+ * TRANSIENT throw becomes CswarmError MODEL_RETRIES_EXHAUSTED. A usage window is never retried.
+ */
+export async function runAgentWithRetry(transport: AgentTransport, request: AgentTransportRequest, options: AgentRetryOptions = {}): Promise<AgentTransportResult> {
+  const run = await runWithTransientRetry(() => transport.runAgent(request), {
+    key: request.agentRunId,
+    failureOf: transientFailureOf,
+    ...(request.signal === undefined ? {} : { signal: request.signal }),
+    ...(options.policy === undefined ? {} : { policy: options.policy }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    ...(options.random === undefined ? {} : { random: options.random }),
+    ...(options.onRetry === undefined ? {} : { onRetry: options.onRetry }),
+  })
+  if (run.attempts <= 1 && !run.exhausted) return run.value
+  return { ...run.value, attempts: run.attempts, ...(run.exhausted ? { retriesExhausted: true as const } : {}) }
 }
 
 /**
@@ -1594,6 +1637,10 @@ export class SdkAgentTransport implements AgentTransport {
     else if (lastResult.subtype !== 'success' || lastResult.is_error === true) outcome = 'FAILED'
     else if (breaker.isSoftCapped) outcome = 'SOFT_CAPPED'
     else outcome = 'COMPLETED'
+    // v0.2 (#19): the CLI reports an API error it gave up on (429, 529, overloaded) as an error result,
+    // not a throw. When its text is TRANSIENT it is the run's error, so the run is retried.
+    const resultText = typeof lastResult?.result === 'string' ? lastResult.result : ''
+    const apiError = failure === undefined && outcome === 'FAILED' && session.blocker === undefined && session.planBlocker === undefined && resultText !== '' && classify(resultText).class === ErrorClass.TRANSIENT ? resultText.slice(0, 2_000) : undefined
 
     const snapshot = breaker.snapshot()
     const finishedAt = now().toISOString()
@@ -1635,7 +1682,7 @@ export class SdkAgentTransport implements AgentTransport {
       ...(session.blocker === undefined ? {} : { blocker: session.blocker }),
       ...(session.planBlocker === undefined ? {} : { planBlocker: session.planBlocker }),
       ...(request.role === 'opus_orchestrator' ? { admitted: [...session.admitted.values()], planned: session.planned } : {}),
-      ...(failure !== undefined ? { error: failure } : stopped !== undefined && outcome === 'ABORTED' ? { error: stopText(stopped), activityStop: stopped } : {}),
+      ...(failure !== undefined ? { error: failure } : apiError !== undefined ? { error: apiError } : stopped !== undefined && outcome === 'ABORTED' ? { error: stopText(stopped), activityStop: stopped } : {}),
     }
   }
 }

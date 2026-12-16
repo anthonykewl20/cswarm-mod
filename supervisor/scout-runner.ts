@@ -15,6 +15,7 @@ import { z } from 'zod'
 
 import { normalizeRepoPath } from '../shared/canonical'
 import { deriveCapStatus } from '../shared/context-zone'
+import { ErrorClass, classify } from '../shared/errors'
 import {
   SCOUT_REPORT_MAX_CHARS,
   TASK_TITLE_MAX_CHARS,
@@ -28,8 +29,8 @@ import type { AgentTokenLedgerEntry, LedgerTokenCounts, ScoutReport, SdkModelUsa
 import { boardExists, upsertLedgerEntry } from './board-store'
 import { CswarmError, loadPolicy, messageOf, resolveRepoRoot } from './support'
 import { NOISE_EXCLUDE_GLOB } from './repo-noise'
-import type { ActivityClock } from './runtime/activity'
-import { SCOUT_ACTIVITY_LIMITS, runAgentActivity, stopText, untilAborted } from './runtime/agent-activity'
+import type { ActivityClock, RetryPolicy } from './runtime/activity'
+import { SCOUT_ACTIVITY_LIMITS, runAgentActivity, runWithTransientRetry, stopText, untilAborted } from './runtime/agent-activity'
 import { scrubSecrets } from './scrub'
 import { remoteSlug } from '../shared/gh-policy'
 
@@ -508,13 +509,17 @@ export type ScoutOptions = {
   now?: () => Date
   /** For offline tests: the clock of the scout's deadline and idle window (runtime/agent-activity). */
   activityClock?: ActivityClock
+  /** v0.2 (#19): the TRANSIENT retry (429, 529, overloaded, network); absent, MODEL_TRANSIENT_RETRY on the system clock. */
+  retry?: { policy?: RetryPolicy; clock?: ActivityClock; random?: () => number }
 }
 
 export type ScoutFailureCode = 'SCOUT_HARD_CAPPED' | 'SCOUT_ABORTED' | 'SCOUT_FAILED' | 'SCOUT_INVALID_REPORT'
 
-export type ScoutResult =
+/** `attempts` (v0.2, #19): set when a TRANSIENT failure was retried; `retriesExhausted` when every attempt failed so. */
+export type ScoutResult = (
   | { ok: true; report: ScoutReport; partial?: true; ledgerEntry: AgentTokenLedgerEntry; ledgerRecorded: boolean; ledgerError?: string }
   | { ok: false; code: ScoutFailureCode; message: string; ledgerEntry: AgentTokenLedgerEntry; ledgerRecorded: boolean; ledgerError?: string }
+) & { attempts?: number; retriesExhausted?: true }
 
 type Usage = { input_tokens?: unknown; cache_read_input_tokens?: unknown; cache_creation_input_tokens?: unknown; output_tokens?: unknown }
 
@@ -582,7 +587,32 @@ function newScoutRunId(): string {
   return `scout-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
 }
 
+/**
+ * v0.2 (#19): a scout that failed on a TRANSIENT model error (429, 529, overloaded, network) runs
+ * again under the same run id after a backoff; each failed attempt keeps its ledger row as
+ * `<id>-tryN`. Exhausted, the last SCOUT_FAILED comes back with `retriesExhausted`.
+ */
 export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
+  const scoutRunId = options.scoutRunId ?? newScoutRunId()
+  const retry = options.retry ?? {}
+  const run = await runWithTransientRetry(() => runScoutOnce({ ...options, scoutRunId }), {
+    key: scoutRunId,
+    failureOf: result => (!result.ok && result.code === 'SCOUT_FAILED' ? { ...classify(result.message), message: result.message } : undefined),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(retry.policy === undefined ? {} : { policy: retry.policy }),
+    ...(retry.clock === undefined ? {} : { clock: retry.clock }),
+    ...(retry.random === undefined ? {} : { random: retry.random }),
+    onRetry: async previous => {
+      if (previous.value === undefined || !previous.value.ledgerRecorded) return
+      const suffix = `-try${previous.attempt}`
+      await upsertLedgerEntry(resolveRepoRoot(options.repoRoot), { ...previous.value.ledgerEntry, agent_run_id: `${scoutRunId.slice(0, 64 - suffix.length)}${suffix}` })
+    },
+  })
+  if (run.attempts <= 1 && !run.exhausted) return run.value
+  return { ...run.value, attempts: run.attempts, ...(run.exhausted ? { retriesExhausted: true as const } : {}) }
+}
+
+async function runScoutOnce(options: ScoutOptions): Promise<ScoutResult> {
   const repoRoot = resolveRepoRoot(options.repoRoot)
   const { policy } = loadPolicy(options.policyPath)
   const scout = policy.scout
@@ -810,7 +840,9 @@ export async function runScout(options: ScoutOptions): Promise<ScoutResult> {
   }
   if (report === undefined) {
     const ledgerEntry = entryOf(reconciled.totals, reconciled.auxiliaryByModel, 'RECONCILED_MODEL_USAGE', 'FAILED', turns)
-    const message = resultOk ? 'the scout answered without a usable ScoutReport JSON object' : `the scout run ended with ${String(resultMessage.subtype)}`
+    // v0.2 (#19): an API error the CLI gave up on (429, 529, overloaded) is named, so the run is retried.
+    const apiError = !resultOk && text !== '' && classify(text).class === ErrorClass.TRANSIENT ? `: ${text.replace(/\s+/g, ' ').slice(0, 300)}` : ''
+    const message = resultOk ? 'the scout answered without a usable ScoutReport JSON object' : `the scout run ended with ${String(resultMessage.subtype)}${apiError}`
     return { ok: false, code: resultOk ? 'SCOUT_INVALID_REPORT' : 'SCOUT_FAILED', message, ledgerEntry, ...(await record(ledgerEntry)) }
   }
   const ledgerEntry = entryOf(reconciled.totals, reconciled.auxiliaryByModel, 'RECONCILED_MODEL_USAGE', 'DONE', turns)

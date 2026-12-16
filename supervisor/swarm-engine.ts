@@ -110,7 +110,7 @@ import { gateStopLesson, lessonExtensionsOf, needContextLesson, recordLesson, re
 import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask, pinMeasurementMode } from './measure-task'
 import type { FetchLike } from './measure-task'
-import type { ActivityClock } from './runtime/activity'
+import type { ActivityClock, RetryPolicy } from './runtime/activity'
 import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
@@ -183,12 +183,13 @@ import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, modelProves, o
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRun, OneWayProofs, OneWayRevert } from './one-way-proof'
 import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
-import { CswarmError, ensureSwarmDir, git, isRateLimitText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
+import { CswarmError, ensureSwarmDir, git, isUsageWindowText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
 import type { AuditReport } from './workflow-audit'
 import { TelemetryRecorder, appendMissionOutcome, classifyNeedContext, estimateModeOf, failureCategoryOfCode, failureCategoryOfReview, fileExtensionsOf, outcomesPath, readTelemetryOutcomes, summarizeMissionFpy, taskQualityOf } from './telemetry'
 import type { AgentTransport, AgentTransportRequest, AgentTransportResult, ProgressPatch } from './transport'
-import { buildLedgerEntry, cleanTitle } from './transport'
+import { buildLedgerEntry, cleanTitle, runAgentWithRetry } from './transport'
+import type { AgentRetryOptions } from './transport'
 import { hoistableTestFiles, splitFailingTests, testOwnershipOf } from './test-ownership'
 import type { FailingOwner, FailingSplit, TestOwnership } from './test-ownership'
 import {
@@ -352,6 +353,11 @@ export type SwarmEngineOptions = {
   revertTimeoutMs?: number
   /** v0.1.18: a fixed micro-mutation cap in place of the adaptive one (a spec seam: the measured baseline varies with load). */
   mutantCap?: number
+  /**
+   * v0.2 (#19): the TRANSIENT retry of every agent run (429, 529, overloaded, network). Absent, the
+   * agent activity's MODEL_TRANSIENT_RETRY on the system clock; tests inject a virtual clock.
+   */
+  modelRetry?: { policy?: RetryPolicy; clock?: ActivityClock; random?: () => number }
 }
 
 export type EngineResult = { status: BoardStatus; reason?: string; board: BoardState }
@@ -377,6 +383,17 @@ class Stop extends Error {
  * v0.2 (#18): a run its agent activity stopped (past its deadline or idle window) failed; it was not
  * a user abort. The stop names ACTIVITY_TIMEOUT or ACTIVITY_IDLE, so the run ends FAILED and re-runs.
  */
+/** v0.2 (#19): the ledger id of a failed attempt that was retried (a TOKEN_ID: 64 chars at most). */
+function retryRunId(runId: string, attempt: number): string {
+  const suffix = `-try${attempt}`
+  return `${runId.slice(0, 64 - suffix.length)}${suffix}`
+}
+
+/** v0.2 (#19): the reason a run ends with once every attempt failed TRANSIENT (a TASK_FAULT, re-runnable). */
+function retriesExhaustedReason(runId: string, result: AgentTransportResult): string {
+  return `MODEL_RETRIES_EXHAUSTED: ${runId}: ${result.attempts ?? 1} attempts failed on a transient model error; the last: ${oneLine(result.error ?? 'no error text').slice(0, 200)}`
+}
+
 function activityStopReason(runId: string, result: AgentTransportResult): string {
   const stop = result.activityStop
   return stop === undefined ? '' : `${stop.code}: ${runId}: ${oneLine(stop.message, 300)}`
@@ -577,6 +594,7 @@ export function seamSourceReader(staging: string): (path: string) => string | un
 export class SwarmEngine {
   readonly repoRoot: string
   private readonly transport: AgentTransport
+  private readonly modelRetry: Pick<AgentRetryOptions, 'policy' | 'clock' | 'random'>
   private readonly warmupTimeoutMs: number
   private readonly onEvent: ((event: SwarmEvent) => void) | undefined
   private readonly measureSettings: MeasureSettings
@@ -639,6 +657,7 @@ export class SwarmEngine {
   constructor(options: SwarmEngineOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
     this.transport = options.transport
+    this.modelRetry = options.modelRetry ?? {}
     this.warmupTimeoutMs = Math.max(0, options.cacheWarmupTimeoutMs ?? options.cacheStaggerMs ?? DEFAULT_CACHE_WARMUP_TIMEOUT_MS)
     this.onEvent = options.onEvent
     // #36: the measurement mode is pinned once, at the start, so exact and fallback never mix in a run.
@@ -1264,7 +1283,19 @@ export class SwarmEngine {
       startedAt: this.now().toISOString(),
     })
     await this.recordLedger(active)
-    const running = this.transport.runAgent(request)
+    // v0.2 (#19): a TRANSIENT failure (429, 529, overloaded, network) is retried under the same run id;
+    // each failed attempt keeps its own ledger row (`<id>-tryN`) and a MODEL_RETRY decision line.
+    const running = runAgentWithRetry(this.transport, request, {
+      ...this.modelRetry,
+      onRetry: async previous => {
+        if (previous.value !== undefined) await this.recordLedger({ ...previous.value.ledgerEntry, agent_run_id: retryRunId(request.agentRunId, previous.attempt) })
+        await this.decide(`MODEL_RETRY ${request.agentRunId}: attempt ${previous.attempt} failed ${previous.failure.class} (${previous.failure.rule}): ${oneLine(previous.message).slice(0, 200)}; attempt ${previous.attempt + 1} starts`)
+      },
+    }).catch((error: unknown) => {
+      // Every attempt threw TRANSIENT: the task fails (re-runnable), the mission is not stopped.
+      if (error instanceof CswarmError && error.code === 'MODEL_RETRIES_EXHAUSTED') throw new Stop('FAILED', `MODEL_RETRIES_EXHAUSTED: ${error.message}`, request.taskId)
+      throw error
+    })
     onSent?.()
     return running
   }
@@ -1697,7 +1728,9 @@ export class SwarmEngine {
       if (result.activityStop !== undefined && !this.controller.signal.aborted) return new Stop('FAILED', activityStopReason(runId, result))
       if (result.outcome === 'ABORTED' || this.controller.signal.aborted) return new Stop('ABORTED', 'ABORTED: the run was stopped')
       if (result.outcome === 'HARD_CAPPED') return new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
-      if (result.outcome === 'FAILED' && isRateLimitText(result.error)) return new Stop('BLOCKED', rateLimitReason(runId, result.error))
+      // v0.2 (#19): every attempt failed TRANSIENT: a re-runnable failure, never a terminal block.
+      if (result.retriesExhausted === true) return new Stop('FAILED', retriesExhaustedReason(runId, result))
+      if (result.outcome === 'FAILED' && isUsageWindowText(result.error)) return new Stop('BLOCKED', rateLimitReason(runId, result.error))
       if (!softCapped) {
         const packet = result.packet as { status?: unknown; reason?: unknown } | undefined
         // v0.1.16 audit P2-15: what ended the run (its own BLOCKED reason, else a transport error; a bare turn limit is no cause) leads; the refusal is context.
@@ -2484,7 +2517,7 @@ export class SwarmEngine {
       if (this.controller.signal.aborted) verdict = { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
       // #36: a count_tokens outage (turn-limit continuation or gate-repair re-measure) keeps its re-runnable FAILED stop.
       else if (error instanceof Stop) verdict = { kind: 'STOP', stop: error }
-      else if (isRateLimitText(message)) verdict = { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, message), taskId) }
+      else if (isUsageWindowText(message)) verdict = { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, message), taskId) }
       else verdict = { kind: 'STOP', stop: new Stop('BLOCKED', `WORKER_ERROR: ${taskId}: ${oneLine(message, 300)}`, taskId) }
       // Never leave the faulting task ACTIVE / VERIFYING on the board.
       try {
@@ -3002,7 +3035,11 @@ export class SwarmEngine {
       await this.learn(needContextLesson({ category: classifyNeedContext(missing), missing, edit_targets: packet.edit_targets, mission_id: this.missionId }), packet.task_id)
       return { kind: 'NEED_CONTEXT', taskId, missing }
     }
-    if (result.outcome === 'FAILED' && isRateLimitText(result.error)) {
+    if (result.retriesExhausted === true) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: MODEL_RETRIES_EXHAUSTED`)
+      return { kind: 'STOP', stop: new Stop('FAILED', retriesExhaustedReason(runId, result), taskId, logRef) }
+    }
+    if (result.outcome === 'FAILED' && isUsageWindowText(result.error)) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: rate limited`)
       return { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, result.error), taskId, logRef) }
     }
@@ -4844,7 +4881,8 @@ export class SwarmEngine {
     // v0.2 (#18): a deadline or idle stop is a failed review run, never a schema-repair ask.
     if (result.activityStop !== undefined) throw new Stop('FAILED', activityStopReason(runId, result))
     if (result.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
-    if (result.outcome === 'FAILED' && isRateLimitText(result.error)) throw new Stop('BLOCKED', rateLimitReason(runId, result.error))
+    if (result.retriesExhausted === true) throw new Stop('FAILED', retriesExhaustedReason(runId, result))
+    if (result.outcome === 'FAILED' && isUsageWindowText(result.error)) throw new Stop('BLOCKED', rateLimitReason(runId, result.error))
     // v0.1.17 live (run 16 re-run): an answer with no JSON packet is kept for diagnosis.
     if (result.packet === undefined && typeof result.finalText === 'string') writeFileSync(join(this.repoRoot, '.swarm', 'logs', `${runId}-answer.log`), result.finalText.slice(0, 64 * 1024))
     const parsed = await this.readReviewPacket(result.packet, { runId, wave, cycle, prompt, required, deferred: scope.deferred, board })
@@ -4966,7 +5004,8 @@ export class SwarmEngine {
       this.throwIfAborted()
       if (repair.activityStop !== undefined) throw new Stop('FAILED', activityStopReason(repairId, repair))
       if (repair.outcome === 'HARD_CAPPED') throw new Stop('BLOCKED', `HARD_CAP_BREACH: ${repairId} reached its hard cap; resume is blocked`)
-      if (repair.outcome === 'FAILED' && isRateLimitText(repair.error)) throw new Stop('BLOCKED', rateLimitReason(repairId, repair.error))
+      if (repair.retriesExhausted === true) throw new Stop('FAILED', retriesExhaustedReason(repairId, repair))
+      if (repair.outcome === 'FAILED' && isUsageWindowText(repair.error)) throw new Stop('BLOCKED', rateLimitReason(repairId, repair.error))
       const discards = reviewRepairDiscards(packet, current, repair.packet)
       for (const row of discards.restated) if (!restated.has(row.id)) restated.set(row.id, row)
       for (const field of discards.fields) ignoredFields.add(field)
