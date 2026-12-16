@@ -4,10 +4,13 @@
 // - proposeMission: validates a MissionPacket against the repository and, when it passes, writes
 //   `.swarm/proposed-mission.json` (0600): the mission with its hash and the HEAD it was proposed at.
 // - checkApproval: the mechanical gate before a launch (the proposal still matches the approved
-//   hash, HEAD has not moved since, no supervisor is already running).
+//   hash, HEAD has not moved since, no supervisor is already running); on a pass it snapshots the
+//   approved plan to `.swarm/approved/<hash>.json` (#84).
 // - modStatus: the board, its ledger and orphan detection, for session start and /swarm-status.
 // - unwrapProposal: `run --mission .swarm/proposed-mission.json` re-checks the same facts at launch.
-import { existsSync, readFileSync } from 'node:fs'
+// - approvedMission: `run --approved-hash <hash>` launches the snapshot, and refuses when the
+//   proposal on disk is no longer the plan that was approved (#84, audit F5).
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
@@ -21,9 +24,15 @@ import { CswarmError, ensureSwarmRoot, messageOf, resolveCommit, resolveRepoRoot
 
 export const PROPOSED_MISSION_FILE = 'proposed-mission.json'
 export const PROPOSAL_SCHEMA = 'cswarm-proposal/1'
+export const APPROVED_DIR = 'approved'
 
 export function proposedMissionPath(repoRoot: string): string {
   return join(repoRoot, '.swarm', PROPOSED_MISSION_FILE)
+}
+
+/** #84: the snapshot check-approval writes of the plan it passed, named by its mission hash. */
+export function approvedPlanPath(repoRoot: string, missionHash: string): string {
+  return join(repoRoot, '.swarm', APPROVED_DIR, `${missionHash}.json`)
 }
 
 export type ProposalFile = {
@@ -173,6 +182,7 @@ export function checkApproval(repo: string, missionHash: string): ApprovalCheck 
     }
     assertNoDrift(repoRoot, proposal.base_commit)
     assertNoActiveRun(repoRoot)
+    snapshotApproved(repoRoot, proposal)
     return {
       ok: true,
       mission_id: proposal.mission_id,
@@ -185,6 +195,46 @@ export function checkApproval(repo: string, missionHash: string): ApprovalCheck 
     if (error instanceof CswarmError) return { ok: false, code: error.code, message: error.message, ...(error.details === undefined ? {} : { details: error.details }) }
     return { ok: false, code: 'INTERNAL_ERROR', message: messageOf(error) }
   }
+}
+
+/** #84: writes the approved proposal to `.swarm/approved/<hash>.json` (0600, in a 0700 folder, never a symlink). */
+function snapshotApproved(repoRoot: string, proposal: ProposalFile): void {
+  const dir = join(ensureSwarmRoot(repoRoot), APPROVED_DIR)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const stat = lstatSync(dir)
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new CswarmError('PATH_ESCAPE', `${dir} must be a real directory, not a symlink or file`)
+  writeFileAtomic(approvedPlanPath(repoRoot, proposal.mission_hash), `${canonicalJson(proposal)}\n`, 0o600)
+}
+
+/**
+ * #84 (audit F5): `run --mission <proposal> --approved-hash <hash>`. The proposal handed to the run
+ * must still be the plan approved under `hash`, and check-approval must have snapshotted that plan;
+ * otherwise APPROVED_PLAN_CHANGED or APPROVAL_SNAPSHOT_MISSING. The snapshot's mission is what runs,
+ * so a proposal swapped after the check never reaches the engine.
+ */
+export function approvedMission(repo: string, raw: unknown, missionHash: string): MissionPacket {
+  const repoRoot = resolveRepoRoot(repo)
+  if (!/^[0-9a-f]{64}$/.test(missionHash)) throw new CswarmError('USAGE', '--approved-hash must be 64 lowercase hex characters')
+  const path = approvedPlanPath(repoRoot, missionHash)
+  if (!existsSync(path)) throw new CswarmError('APPROVAL_SNAPSHOT_MISSING', `no approved plan .swarm/${APPROVED_DIR}/${missionHash.slice(0, 12)}…: run check-approval first`)
+  let snapshot: ProposalFile
+  try {
+    snapshot = verifyProposal(JSON.parse(readFileSync(path, 'utf8')))
+  } catch (error) {
+    throw new CswarmError('APPROVAL_SNAPSHOT_MISSING', `the approved plan snapshot is unreadable: ${messageOf(error)}`)
+  }
+  if (snapshot.mission_hash !== missionHash) throw new CswarmError('APPROVAL_SNAPSHOT_MISSING', `the snapshot holds ${snapshot.mission_hash.slice(0, 12)}, not the approved ${missionHash.slice(0, 12)}`)
+  let proposal: ProposalFile
+  try {
+    proposal = verifyProposal(raw)
+  } catch (error) {
+    throw new CswarmError('APPROVED_PLAN_CHANGED', `the proposal changed after approval: ${messageOf(error)}`)
+  }
+  if (proposal.mission_hash !== missionHash) {
+    throw new CswarmError('APPROVED_PLAN_CHANGED', `the proposal is now ${proposal.mission_hash.slice(0, 12)}, not the approved ${missionHash.slice(0, 12)}: approve it again`)
+  }
+  assertNoDrift(repoRoot, snapshot.base_commit)
+  return snapshot.mission
 }
 
 /**

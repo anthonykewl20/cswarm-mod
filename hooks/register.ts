@@ -208,6 +208,11 @@ type LiveRun = {
   dropped: number
 }
 let live: LiveRun | null = null
+/**
+ * #84 (audit F4): set synchronously, before the first await of a launch, and held until it settles;
+ * a second approve that lands meanwhile is refused instead of starting a second supervisor.
+ */
+let launching = false
 
 /**
  * v0.1.18: a run whose supervisor outlived the session that started it (a restart; the supervisor
@@ -257,7 +262,7 @@ async function dispatch($: Dollar, action: SwarmUiAction): Promise<SwarmUiState>
 /** A swarm is launching or running: Main Chat's edits, shell and subagents wait for it. */
 async function isSwarmBusy($: Dollar): Promise<boolean> {
   const state = await read($, ui)
-  return live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED'
+  return launching || live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED'
 }
 
 /** v0.1.16: a FAILED / BLOCKED / ABORTED / NEEDS_USER run is on screen or its board is still unarchived. */
@@ -350,12 +355,21 @@ async function cli($: Dollar, cwd: string, args: readonly string[], options: { s
 // ---------------------------------------------------------------------------------------------
 // The supervisor: launch, event pump, exit, abort
 
-async function launchSupervisor(
-  $: Dollar,
-  cwd: string,
-  missionHash: string | null,
-  via: LiveRun['launchedVia'],
-): Promise<{ ok: true; run: LiveRun } | { ok: false; code: string; message: string }> {
+type LaunchOutcome = { ok: true; run: LiveRun } | { ok: false; code: string; message: string }
+
+/** One launch at a time (#84): the latch is taken before any await and released when the launch settles. */
+async function launchSupervisor($: Dollar, cwd: string, missionHash: string | null, via: LiveRun['launchedVia']): Promise<LaunchOutcome> {
+  // Refused before touching state: the launch under way still holds the approval it is using.
+  if (launching) return { ok: false, code: 'ALREADY_RUNNING', message: 'a swarm is already launching in this session' }
+  launching = true
+  try {
+    return await launchLatched($, cwd, missionHash, via)
+  } finally {
+    launching = false
+  }
+}
+
+async function launchLatched($: Dollar, cwd: string, missionHash: string | null, via: LiveRun['launchedVia']): Promise<LaunchOutcome> {
   const before = await read($, ui)
   if (live !== null || isRunActive(before))
     return {
@@ -365,11 +379,14 @@ async function launchSupervisor(
     }
   // v0.1.17 re-run (missionHash null): no proposal to check; the engine refuses a run it may not re-run.
   if (missionHash !== null) {
-    const check = await cli($, cwd, ['check-approval', '--repo', cwd, '--mission-hash', missionHash])
+    // A CLI that throws (a timeout) is a refusal like any other: it must not leave the approval standing.
+    const check = await cli($, cwd, ['check-approval', '--repo', cwd, '--mission-hash', missionHash]).catch((error: unknown): CliOutcome => ({ exitCode: 1, json: { ok: false, code: 'CLI_ERROR', message: messageOf(error) }, stderr: '' }))
     if (check.exitCode !== 0 || check.json?.ok !== true) {
       const { code, message } = errorOf(check.json)
       // A proposal whose base moved, or that disk no longer holds, cannot be approved again as is.
       if (code === 'BASE_COMMIT_DRIFT' || code === 'MISSION_HASH_MISMATCH' || code === 'NO_PROPOSAL') await dispatch($, { type: 'PROPOSAL_INVALIDATED' })
+      // #84 (audit F7): any other refusal (ORPHANED_RUN, BOARD_EXISTS, a timeout) clears the approval too.
+      await dispatch($, { type: 'LAUNCH_REFUSED', missionHash })
       return { ok: false, code, message }
     }
   }
@@ -384,7 +401,7 @@ async function launchSupervisor(
   let opened: { token: Child; pid?: number }
   try {
     opened = await $.process.open({
-      argv: ['node', `${$.plugin.root}/${CLI_PATH}`, 'run', '--repo', cwd, ...(missionHash === null ? ['--rerun-failed'] : ['--mission', `${cwd}/.swarm/proposed-mission.json`])],
+      argv: ['node', `${$.plugin.root}/${CLI_PATH}`, 'run', '--repo', cwd, ...(missionHash === null ? ['--rerun-failed'] : ['--mission', `${cwd}/.swarm/proposed-mission.json`, '--approved-hash', missionHash])],
       cwd,
     })
   } catch (error) {
