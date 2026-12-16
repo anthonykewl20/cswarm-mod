@@ -226,21 +226,21 @@ describe('per-tier prompt-cache warm-up barrier', () => {
   it('releases same-tier siblings on the leader turn-1 usage event, not after a blind timer or its whole run', { timeout: SLOW }, async () => {
     const { repo, mission, cands } = twoSonnet()
     const marks: Record<string, number> = {}
-    const t0 = Date.now()
+    let seq = 0 // marks hold the order of events, not wall-clock times
     // T1 holds its run open until T2 starts (or 8 s, below the 10 s warm-up timeout), so the order is
     // decided by the barrier alone and not by how fast a loaded machine schedules a 600 ms sleep.
     let t2Started = () => {}
     const t2Start = new Promise<void>(resolve => { t2Started = resolve })
     const worker = async (request: AgentTransportRequest): Promise<Partial_> => {
-      marks[`${request.agentRunId}:start`] = Date.now() - t0
+      marks[`${request.agentRunId}:start`] = seq++
       if (request.agentRunId === 'w1-T2') t2Started()
       if (request.agentRunId === 'w1-T1') {
         await sleep(60)
-        marks['w1-T1:usage'] = Date.now() - t0
+        marks['w1-T1:usage'] = seq++
         request.onUsage?.(usageOf(request))
         await Promise.race([t2Start, sleep(8_000)])
       }
-      marks[`${request.agentRunId}:end`] = Date.now() - t0
+      marks[`${request.agentRunId}:end`] = seq++
       return doneWorker(request)
     }
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, cands), worker })
