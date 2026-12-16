@@ -5,7 +5,7 @@
 // stripping, framework-frame folding, a <=160-byte pass receipt and a <=2,000-byte failure digest
 // that always points at the raw 0600 log.
 import { spawn } from 'node:child_process'
-import { closeSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs'
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { constants as osConstants } from 'node:os'
 
@@ -62,15 +62,89 @@ export type DeterministicRunResult = {
 const STRIPPED_PREFIXES = ['CLAUDE_CODE_']
 const STRIPPED_NAMES = ['CLAUDECODE', 'CLAUDE_EFFORT']
 
-/** The parent env minus Claude session variables, plus a non-interactive, colorless terminal. */
-export function buildRunnerEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/**
+ * The parent env minus Claude session variables, plus a non-interactive, colorless terminal. A
+ * command whose `cwd` is inside a cswarm worktree (`.swarm/wt/<name>`) also gets that worktree's own
+ * dependency caches (withWorktreeCaches); anywhere else the env is unchanged.
+ */
+export function buildRunnerEnv(base: NodeJS.ProcessEnv = process.env, cwd?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(base)) {
     if (value === undefined) continue
     if (STRIPPED_NAMES.includes(key) || STRIPPED_PREFIXES.some(prefix => key.startsWith(prefix))) continue
     env[key] = value
   }
-  return { ...env, CI: '1', NO_COLOR: '1', FORCE_COLOR: '0', GIT_TERMINAL_PROMPT: '0' }
+  const runner = { ...env, CI: '1', NO_COLOR: '1', FORCE_COLOR: '0', GIT_TERMINAL_PROMPT: '0' }
+  return cwd === undefined ? runner : withWorktreeCaches(runner, cwd)
+}
+
+/** v0.2 (#31): the directory, inside a worktree's own git dir, that holds its dependency caches. */
+export const WORKTREE_CACHE_DIR = 'cswarm-cache'
+
+/**
+ * v0.2 (#31, design §3.8): the cache variables a command in a cswarm worktree gets, each pointing
+ * at a subdirectory of that worktree's cache dir. Only caches that per-project tools write, and
+ * that the shared `node_modules` link would otherwise put in one place for every worktree:
+ * - `CACHE_DIR`: find-cache-dir's override for `node_modules/.cache/<name>` (babel-loader,
+ *   @babel/register, ava, nyc, terser-webpack-plugin...), written by parallel verifies and mutants
+ *   through the link into the primary checkout.
+ * - `VITEST_FS_MODULE_CACHE_PATH`: Vitest's file-system module cache, which otherwise lives in the
+ *   shared Vite cache dir.
+ * Global, read-mostly caches stay as they are (XDG_CACHE_HOME, npm/yarn/composer caches, HOME):
+ * they hold installed data verifies depend on (Playwright browsers, npx packages, Go/Deno/HF
+ * caches) and are built for concurrent use. Vite's own `node_modules/.vite` has no env override.
+ */
+export const WORKTREE_CACHE_ENV: readonly (readonly [name: string, subdir: string])[] = [
+  ['CACHE_DIR', 'find-cache-dir'],
+  ['VITEST_FS_MODULE_CACHE_PATH', 'vitest-fs-module'],
+]
+
+/** The `.swarm/wt/<name>` worktree that `cwd` is in (itself or a subdirectory), else undefined. */
+export function swarmWorktreeRoot(cwd: string): string | undefined {
+  const match = /^(.*[\\/]\.swarm[\\/]wt[\\/][^\\/]+)(?:[\\/]|$)/.exec(resolve(cwd))
+  return match?.[1]
+}
+
+/**
+ * v0.2 (#31): `<worktree's git dir>/cswarm-cache`. A linked worktree's git dir is
+ * `<repo>/.git/worktrees/<name>` (read from its `.git` file, no git call): outside the working tree,
+ * so git status, partial diffs and commits never see a cache file, and deleted by the same
+ * `git worktree remove` / `git worktree prune` that removes the worktree. Undefined when `worktree`
+ * has no `.git`.
+ */
+export function worktreeCacheDir(worktree: string): string | undefined {
+  const dotGit = join(worktree, '.git')
+  try {
+    const stat = lstatSync(dotGit)
+    if (stat.isDirectory()) return join(dotGit, WORKTREE_CACHE_DIR)
+    if (!stat.isFile()) return undefined
+    const gitdir = /^gitdir:[ \t]*(.+?)[ \t\r]*$/m.exec(readFileSync(dotGit, 'utf8'))?.[1]
+    return gitdir === undefined ? undefined : join(resolve(worktree, gitdir), WORKTREE_CACHE_DIR)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * v0.2 (#31): `env` with every WORKTREE_CACHE_ENV variable set to its directory (created 0700) under
+ * the worktreeCacheDir of the cswarm worktree `cwd` is in. Unchanged outside `.swarm/wt/*`, or when
+ * the cache dir cannot be created.
+ */
+export function withWorktreeCaches(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
+  const worktree = swarmWorktreeRoot(cwd)
+  const root = worktree === undefined ? undefined : worktreeCacheDir(worktree)
+  if (root === undefined) return env
+  const caches: NodeJS.ProcessEnv = {}
+  try {
+    for (const [name, subdir] of WORKTREE_CACHE_ENV) {
+      const dir = join(root, subdir)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      caches[name] = dir
+    }
+  } catch {
+    return env
+  }
+  return { ...env, ...caches }
 }
 
 /**
@@ -431,7 +505,7 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   const child = spawn('/bin/sh', ['-c', options.cmd], {
     cwd,
     detached: true,
-    env: withWorktreeUvNoSync(withPythonPathPrefix(withPathPrefix(buildRunnerEnv(options.env ?? process.env), options.prependPath ?? []), options.pythonPath ?? []), cwd),
+    env: withWorktreeUvNoSync(withPythonPathPrefix(withPathPrefix(buildRunnerEnv(options.env ?? process.env, cwd), options.prependPath ?? []), options.pythonPath ?? []), cwd),
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const pid = child.pid
