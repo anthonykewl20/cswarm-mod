@@ -282,6 +282,49 @@ describe('per-tier prompt-cache warm-up barrier', () => {
     expect((await runMission(second.repo, second.mission, instant, { cacheWarmupTimeoutMs: 0 })).result.status).toBe('DONE')
     expect(quick['w1-T2:start'] as number).toBeLessThan(quick['w1-T1:end'] as number)
   })
+
+  it('the warm-up window opens when the leader request is sent, not while the leader is still setting up (#21)', { timeout: SLOW }, async () => {
+    const { repo, mission, cands } = twoSonnet()
+    // T1 (the leader) is held before admit until T2's request arrives, or 5 s at most. With the window
+    // counted from scheduling, T2 starts after 50 ms and releases T1; counted from T1's request, T2 waits.
+    let releaseLeader: () => void = () => undefined
+    const leaderHeld = new Promise<void>(resolve => (releaseLeader = resolve))
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, cands),
+      worker: request => {
+        if (request.agentRunId === 'w1-T2') releaseLeader()
+        return doneWorker(request)
+      },
+    })
+    const events: SwarmEvent[] = []
+    const engine = engineFor(repo, transport, events, { cacheWarmupTimeoutMs: 50 })
+    const gate = (engine as unknown as { gate: { admit: (request: { taskId: string }) => Promise<unknown> } }).gate
+    const admit = gate.admit.bind(gate)
+    gate.admit = async request => {
+      if (request.taskId === 'T1') await Promise.race([leaderHeld, sleep(5_000)])
+      return admit(request)
+    }
+    expect((await engine.runMission(mission)).status).toBe('DONE')
+    const workers = transport.ids().filter(id => id === 'w1-T1' || id === 'w1-T2')
+    expect(workers).toEqual(['w1-T1', 'w1-T2'])
+  })
+
+  it('a leader refused before its request still releases its waiting siblings (#21)', { timeout: SLOW }, async () => {
+    const { repo, mission, cands } = twoSonnet()
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, cands) })
+    const events: SwarmEvent[] = []
+    const engine = engineFor(repo, transport, events, { cacheWarmupTimeoutMs: 60_000 })
+    const gate = (engine as unknown as { gate: { admit: (request: { taskId: string }) => Promise<unknown> } }).gate
+    const admit = gate.admit.bind(gate)
+    gate.admit = async request => {
+      if (request.taskId === 'T1') throw new CswarmError('SPAWN_REFUSED', 'refused')
+      return admit(request)
+    }
+    // A sibling left waiting on a leader that never sent its request would hang the run.
+    const outcome = await Promise.race([engine.runMission(mission).then(result => result.status), sleep(20_000).then(() => 'HUNG')])
+    expect(outcome).toBe('BLOCKED')
+    expect(transport.ids()).not.toContain('w1-T1')
+  })
 })
 
 describe('worker prompts lead with the shared mission + outcome anchor', () => {

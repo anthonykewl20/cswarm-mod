@@ -1225,7 +1225,7 @@ export class SwarmEngine {
    * board before the transport starts it, so a supervisor killed mid-run (SIGKILL, a lost host)
    * still leaves a row that `abort` / orphan cleanup closes as ABORTED / PARTIAL_ON_ABORT.
    */
-  private async runAgent(input: AgentTransportRequest): Promise<AgentTransportResult> {
+  private async runAgent(input: AgentTransportRequest, onSent?: () => void): Promise<AgentTransportResult> {
     // v0.1.16: with verification on, a worker may also write verify/ledger.tsv and verify/models/*.model.mjs.
     let request: AgentTransportRequest = input.task !== undefined && !this.verificationDisabled() ? { ...input, verifyOutputs: true } : input
     // v0.1.18: a coder's failing run_verify names whose each failing test is (its own, a later task's, nobody's).
@@ -1247,7 +1247,9 @@ export class SwarmEngine {
       startedAt: this.now().toISOString(),
     })
     await this.recordLedger(active)
-    return this.transport.runAgent(request)
+    const running = this.transport.runAgent(request)
+    onSent?.()
+    return running
   }
 
   // -------------------------------------------------------------------------------------------
@@ -2088,6 +2090,9 @@ export class SwarmEngine {
   private async runAndMerge(wave: number, taskIds: readonly string[], role: LedgerRole): Promise<void> {
     const order = [...taskIds]
     const barriers = new Map<string, Promise<void>>()
+    // #21: a sibling's warm-up window opens once the leader's agent request is sent, not while the
+    // leader still sets up its worktree (async git no longer blocks the loop through that).
+    const leaderStarts = new Map<string, Promise<void>>()
     const slots = new Map<string, SiblingSlot>(order.map(id => [id, { taskId: id, controller: new AbortController(), settled: false }]))
     // v0.1.16: a systemic blocker (missing tool, env, credential or spec) stops every sibling that has
     // not edited a file yet: they would hit the same wall. Siblings with edits finish and may merge.
@@ -2106,12 +2111,20 @@ export class SwarmEngine {
       const leaderWarm = barriers.get(tier)
       if (leaderWarm === undefined) {
         let open: () => void = () => undefined
+        let started: () => void = () => undefined
         barriers.set(tier, new Promise<void>(resolve => (open = resolve)))
-        return this.runWorkerWithRetry(wave, id, role, open, slot).finally(open).then(outcome => onSettled(id, outcome))
+        leaderStarts.set(tier, new Promise<void>(resolve => (started = resolve)))
+        // Every way the leader ends (cancelled, refused, stopped, thrown) releases both: no sibling waits forever.
+        return this.runWorkerWithRetry(wave, id, role, open, slot, started)
+          .finally(() => {
+            started()
+            open()
+          })
+          .then(outcome => onSettled(id, outcome))
       }
       // No barrier (offline tests): start in task order, exactly as the leader did.
       if (this.warmupTimeoutMs <= 0) return this.runWorkerWithRetry(wave, id, role, undefined, slot).then(outcome => onSettled(id, outcome))
-      return this.awaitCacheWarmup(leaderWarm).then(() => this.runWorkerWithRetry(wave, id, role, undefined, slot)).then(outcome => onSettled(id, outcome))
+      return this.awaitCacheWarmup(leaderStarts.get(tier) as Promise<void>, leaderWarm).then(() => this.runWorkerWithRetry(wave, id, role, undefined, slot)).then(outcome => onSettled(id, outcome))
     })
     const settled = await Promise.all(jobs)
     const ready = settled.filter((item): item is Extract<WorkerOutcome, { kind: 'READY' }> => item.kind === 'READY')
@@ -2226,13 +2239,19 @@ export class SwarmEngine {
     await this.setTask(lease.taskId, { status: 'ABORTED', current_action: '' }, `${lease.taskId}: ${why}`)
   }
 
-  /** Resolves when the tier leader's cache write committed, the timeout passed, or the run stopped. */
-  private async awaitCacheWarmup(leaderWarm: Promise<void>): Promise<void> {
-    if (this.warmupTimeoutMs <= 0) return
+  /**
+   * Resolves when the tier leader's cache write committed, the timeout passed, or the run stopped.
+   * The timeout counts from the leader's agent request, not from its worktree setup.
+   */
+  private async awaitCacheWarmup(leaderStarted: Promise<void>, leaderWarm: Promise<void>): Promise<void> {
+    if (this.warmupTimeoutMs <= 0 || this.controller.signal.aborted) return
     const stopWait = new AbortController()
     const onAbort = (): void => stopWait.abort()
     this.controller.signal.addEventListener('abort', onAbort, { once: true })
+    const stopped = new Promise<void>(resolve => stopWait.signal.addEventListener('abort', () => resolve(), { once: true }))
     try {
+      await Promise.race([leaderStarted, stopped])
+      if (stopWait.signal.aborted) return
       await Promise.race([leaderWarm, sleep(this.warmupTimeoutMs, stopWait.signal)])
     } finally {
       stopWait.abort()
@@ -2240,8 +2259,8 @@ export class SwarmEngine {
     }
   }
 
-  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, onFirstUsage?: () => void, slot?: SiblingSlot): Promise<WorkerOutcome> {
-    let outcome = await this.runWorker(wave, taskId, role, 0, onFirstUsage, slot)
+  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, onFirstUsage?: () => void, slot?: SiblingSlot, onStarted?: () => void): Promise<WorkerOutcome> {
+    let outcome = await this.runWorker(wave, taskId, role, 0, onFirstUsage, slot, onStarted)
     for (let attempt = 1; outcome.kind === 'NEED_CONTEXT'; attempt++) {
       if (attempt > MAX_NEED_CONTEXT_RETRIES) {
         return { kind: 'STOP', stop: new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} still needs ${outcome.missing.join(', ') || 'unnamed files'} after ${MAX_NEED_CONTEXT_RETRIES} re-measured retry`, taskId) }
@@ -2317,7 +2336,7 @@ export class SwarmEngine {
     return undefined
   }
 
-  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number, onFirstUsage?: () => void, slot?: SiblingSlot): Promise<WorkerOutcome> {
+  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number, onFirstUsage?: () => void, slot?: SiblingSlot, onStarted?: () => void): Promise<WorkerOutcome> {
     if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
     if (slot?.controller.signal.aborted === true) {
       onFirstUsage?.()
@@ -2395,7 +2414,8 @@ export class SwarmEngine {
           this.emit(event)
         },
         onProgress: patch => this.liveProgress(live, patch),
-      })
+        // The request is with the transport: the siblings' warm-up window starts now.
+      }, onStarted)
       peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
       await this.recordLedger(result.ledgerEntry)
       if (isCancelled(slot) && !this.controller.signal.aborted) {
