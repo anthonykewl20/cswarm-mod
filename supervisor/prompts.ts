@@ -22,7 +22,7 @@ import { CSWARM_TOOL_PREFIX, ENGINEERING_CRAFT, MISSION_CONTEXT_MAX_CHARS, OUTCO
 import type { FileMode } from './tier-prompts'
 import { verifyModelBlockForTask } from './verify-model-skill'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock, workerEffortOf } from './spec-card'
-import { PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PROOF_ARTIFACT_SCOPE, SLICE_WINDOW_TOO_WIDE, promptTextOf } from './gates/rules'
+import { PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PROOF_ARTIFACT_GRANT, SLICE_WINDOW_TOO_WIDE, promptTextOf } from './gates/rules'
 
 export type AgentRole = 'opus_orchestrator' | 'haiku_grunt' | 'sonnet_coder' | 'opus_reviewer'
 
@@ -108,7 +108,7 @@ export const REVIEWER_SYSTEM_PROMPT = [
   'Judge two axes separately; never let one excuse the other.',
   'Axis 1, spec_verdict:',
   '1. Correctness: the diff does what each task\'s contract says, with no regressions, broken edge cases or dead code.',
-  `2. Scope: only the wave's edit targets changed, with no unrelated changes (${promptTextOf(PROOF_ARTIFACT_SCOPE)}). Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.`,
+  `2. Scope: only the wave's edit targets changed, with no unrelated changes (${promptTextOf(PROOF_ARTIFACT_GRANT)}). Security: no injection, path traversal, secret exposure, unsafe deserialization or weakened checks.`,
   '3. Outcome audit: for every required id give PASS only with concrete evidence from the diff or a proof log; FAIL when it is violated; UNPROVEN when it cannot be shown from what you were given.',
   'spec_verdict is PASS only when every required OC-*, INV-* and PR-* id is PASS.',
   'Axis 2, standards_verdict, against the engineering-craft rules below and each task\'s task_mode and test_seam:',

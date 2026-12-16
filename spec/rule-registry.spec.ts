@@ -1,6 +1,6 @@
 // #24 (E10.1): one rule registry (supervisor/gates/rules.ts). Each rule is declared once; plan-check,
 // measure, spawn-gate and the planner/reviewer prompts all read it. Temp git repos only: no model calls.
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -8,17 +8,17 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { BudgetReceipt, SpecCard, TaskPacket } from '../shared/schemas'
 import { updateBoard } from '../supervisor/board-store'
 import { RULES_FILE, scanRuleDefinitions, staticAudit } from '../supervisor/code-review-check'
-import { PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PROOF_ARTIFACT_SCOPE, RULES, TASK_TOO_MUCH_WORK, promptTextOf, setRuleKind } from '../supervisor/gates/rules'
+import { PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_SPRAYED_LITERALS, PROOF_ARTIFACT_GRANT, PROOF_ARTIFACT_GRANT_RULE, RULES, TASK_TOO_MUCH_WORK, promptTextOf, setRuleKind } from '../supervisor/gates/rules'
 import { CONTRACT_WORK_MAX_WORDS, measureTask } from '../supervisor/measure-task'
 import { writeBoundPackets } from '../supervisor/packet-store'
-import { planCheck, planCheckAdvisories, planCheckTask } from '../supervisor/plan-check'
+import { planCheck, planCheckAdvisories, planCheckTask, planCheckWarnings } from '../supervisor/plan-check'
 import type { PlanCheckTask } from '../supervisor/plan-check'
 import { planWaves } from '../supervisor/plan-waves'
 import type { PlanOptions } from '../supervisor/plan-waves'
 import { ORCHESTRATOR_SYSTEM_PROMPT, REVIEWER_SYSTEM_PROMPT } from '../supervisor/prompts'
 import { SpawnGate } from '../supervisor/spawn-gate'
 import { CswarmError } from '../supervisor/support'
-import { initStagingWorktree } from '../supervisor/worktree-manager'
+import { commitWorkerEditTargets, createWorkerWorktree, initStagingWorktree } from '../supervisor/worktree-manager'
 import { MISSION_ID, anchorOf, missionOf } from './engine-fixtures'
 import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
@@ -129,16 +129,19 @@ async function admitCode(repo: TempRepo): Promise<string | undefined> {
 }
 
 describe('prompt fragments are generated from the registry', () => {
-  it('snapshot: the prompt fragment, kind and sites of every registry rule', () => {
-    const fragments = RULES.map(entry => ({ id: entry.id, kind: entry.kind, sites: [...entry.sites], promptText: entry.promptText ?? null }))
-    expect(fragments).toMatchSnapshot()
+  it('snapshot: the generated prompt lines (orchestrator rules 2 and 2c, reviewer line 2)', () => {
+    const lineOf = (prompt: string, prefix: string) => prompt.split('\n').filter(line => line.startsWith(prefix))
+    expect({
+      orchestrator: [...lineOf(ORCHESTRATOR_SYSTEM_PROMPT, '2. '), ...lineOf(ORCHESTRATOR_SYSTEM_PROMPT, '2c. ')],
+      reviewer: lineOf(REVIEWER_SYSTEM_PROMPT, '2. '),
+    }).toMatchSnapshot()
   })
 
   it('each planner-prompt and reviewer-prompt rule fragment is what the system prompts carry', () => {
     const planner = RULES.filter(entry => entry.sites.includes('planner-prompt')).map(entry => entry.id)
     const reviewer = RULES.filter(entry => entry.sites.includes('reviewer-prompt')).map(entry => entry.id)
     expect(planner.length).toBeGreaterThan(0)
-    expect(reviewer).toEqual([PROOF_ARTIFACT_SCOPE])
+    expect(reviewer).toEqual([PROOF_ARTIFACT_GRANT])
     expect(planner.filter(id => !ORCHESTRATOR_SYSTEM_PROMPT.includes(promptTextOf(id)))).toEqual([])
     expect(reviewer.filter(id => !REVIEWER_SYSTEM_PROMPT.includes(promptTextOf(id)))).toEqual([])
   })
@@ -151,7 +154,7 @@ describe('prompt fragments are generated from the registry', () => {
       const marked = (text: string) => RULES.map(entry => entry.id).filter(id => text.includes(`<<RULE:${id}>>`))
       const planner = RULES.filter(entry => entry.sites.includes('planner-prompt') && entry.promptText !== undefined).map(entry => entry.id)
       expect(marked(prompts.ORCHESTRATOR_SYSTEM_PROMPT)).toEqual(planner)
-      expect(marked(prompts.REVIEWER_SYSTEM_PROMPT)).toEqual([PROOF_ARTIFACT_SCOPE])
+      expect(marked(prompts.REVIEWER_SYSTEM_PROMPT)).toEqual([PROOF_ARTIFACT_GRANT])
     } finally {
       vi.doUnmock('../supervisor/gates/rules')
       vi.resetModules()
@@ -180,6 +183,31 @@ describe('a rule toggled in the registry changes plan-check and spawn-gate toget
     expect(await admitCode(repo)).toBe('PLAN_CHECK_FAILED')
   })
 
+  it('plan_waves: a demoted rule is returned among the plan warnings and never refuses the plan', { timeout: 60_000 }, async () => {
+    const plan = async () => {
+      const repo = tempRepo()
+      repo.write('src/a.ts', 'export const a = 1\n')
+      repo.commit('src')
+      return planWaves(await planInputs(repo, [candidate('T1', LOST)]))
+    }
+    expect(await codeOf(plan())).toBe(PLAN_CHECK_INCOMPLETE_ERROR_PARTITION)
+    const result = await withKind(PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, 'advisory', plan)
+    expect(result.total_waves).toBe(1)
+    expect((result.warnings ?? []).map(item => [item.code, item.task_id])).toEqual([[PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, 'T1']])
+  })
+
+  it('literal spray is a registry rule: an advisory warning, a refusal once it is an invariant', async () => {
+    const literals = ['A-One', 'B-Two', 'C-Three']
+    const tasks = ['T1', 'T2', 'T3'].map(id => ({ ...candidate(id, { ...CARD, verbatim_literals: literals }), contract: literals.join(' ') }) as unknown as PlanCheckTask)
+    const spray = { tasks, missionLiterals: [] }
+    expect(codesOf(planCheckWarnings(spray))).toEqual([PLAN_CHECK_SPRAYED_LITERALS])
+    expect(planCheck(spray)).toEqual([])
+    await withKind(PLAN_CHECK_SPRAYED_LITERALS, 'invariant', () => {
+      expect(planCheckWarnings(spray)).toEqual([])
+      expect(codesOf(planCheck(spray))).toEqual([PLAN_CHECK_SPRAYED_LITERALS])
+    })
+  })
+
   it('measure: an advisory workload rule becomes a receipt warning instead of a refusal', { timeout: 60_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/a.js', 'export const a = 1\n')
@@ -192,6 +220,40 @@ describe('a rule toggled in the registry changes plan-check and spawn-gate toget
     const receipt = (await withKind(TASK_TOO_MUCH_WORK, 'advisory', () => measureTask({ manifest, repo: repo.root, offlineFallback: true }))) as BudgetReceipt
     expect(receipt.verdict).toBe('ADMIT')
     expect(receipt.warnings.filter(line => line.startsWith(`${TASK_TOO_MUCH_WORK}:`))).toHaveLength(1)
+  })
+})
+
+describe('the proof-artifact grant is the executor scope check', () => {
+  /** Commits a worker that edited its target plus `extra`, with verify outputs on; returns [committed, discarded]. */
+  function commitWith(id: string, extra: string): [string[], string[]] {
+    const repo = tempRepo()
+    repo.write('src/a.ts', 'export const a = 1\n')
+    repo.commit('src')
+    initStagingWorktree(repo.root, MISSION_ID, repo.git('rev-parse', 'HEAD'))
+    const task = { task_id: id, worker_id: `w1-${id}`, edit_targets: ['src/a.ts'] } as TaskPacket
+    const worker = createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
+    writeFileSync(join(worker.worktreePath, 'src/a.ts'), 'export const a = 2\n')
+    mkdirSync(join(worker.worktreePath, extra, '..'), { recursive: true })
+    writeFileSync(join(worker.worktreePath, extra), 'row\n')
+    const commit = commitWorkerEditTargets(repo.root, MISSION_ID, task, undefined, { verifyOutputs: true })
+    return [commit.committedPaths, commit.discardedPaths]
+  }
+
+  it('the executor keeps what the registry grant allows and discards what it does not', () => {
+    expect(commitWith('g1', 'verify/ledger.tsv')).toEqual([['src/a.ts', 'verify/ledger.tsv'], []])
+    const narrowed = vi.spyOn(PROOF_ARTIFACT_GRANT_RULE, 'grants').mockReturnValue(false)
+    try {
+      expect(commitWith('g2', 'verify/ledger.tsv')).toEqual([['src/a.ts'], ['verify/ledger.tsv']])
+      narrowed.mockImplementation(({ file }) => file === 'docs/proof.md')
+      expect(commitWith('g3', 'docs/proof.md')).toEqual([['docs/proof.md', 'src/a.ts'], []])
+    } finally {
+      narrowed.mockRestore()
+    }
+  })
+
+  it('a grant is never a finding and has no kind to toggle', () => {
+    expect(PROOF_ARTIFACT_GRANT_RULE.kind).toBe('grant')
+    expect(() => setRuleKind(PROOF_ARTIFACT_GRANT, 'advisory')).toThrow(CswarmError)
   })
 })
 

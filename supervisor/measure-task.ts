@@ -736,11 +736,11 @@ export function splitSuggestion(taskId: string, editTargets: readonly string[], 
 // v0.2 E10.1: measure's planner gates (and their limits) are declared in the rule registry.
 export { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_MUCH_WORK } from './gates/rules'
 
-/** A registry finding: an invariant refuses the measure (its id is the code); an advisory one is a warning. */
 /** v0.1.17 live run 17: TASK_TOO_CROWDED's split advice (a split by behaviour, never a fix apart from its test). */
 const CROWDED_SPLIT_ADVICE =
   'split it by behavior, each task keeping its source slice and the test that proves it; put new tests in a new test file rather than the existing monolith test file (never split a bugfix from its test: the test must fail on the base without the fix), then measure each'
 
+/** A registry finding: an invariant refuses the measure (its id is the code); an advisory one is a warning. */
 function enforce(finding: RuleFinding | undefined, warnings: string[], suffix = ''): void {
   if (finding === undefined) return
   if (isBlocking(finding)) throw new CswarmError(finding.id, `${finding.message}${suffix}`)

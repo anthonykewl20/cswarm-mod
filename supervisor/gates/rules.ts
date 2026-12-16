@@ -2,7 +2,8 @@
 // the executor and the planner/reviewer prompts used to encode on their own is declared here once:
 // its id, its kind (an invariant refuses; an advisory is reported and never refuses, D4/ADR-0005),
 // when it applies, its check, its message and the prompt text that tells an agent about it. Every
-// site evaluates the same entry, so a rule changed here changes every site together.
+// site evaluates the same entry, so a rule changed here changes every site together. A grant is the
+// other kind of entry: a permission the executor gives (never a finding, never refused).
 import { normalizeRepoPath } from '../../shared/canonical'
 import { SPEC_CARD_SEAM_SHAPE, boundarySideOf } from '../../shared/schemas'
 import type { TaskPacket } from '../../shared/schemas'
@@ -12,6 +13,7 @@ import { classifyOneWayPath } from '../one-way-proof'
 import { ARTIFACT_PATH, CODE_FILE, TEST_PATH } from '../plan-prep'
 import { CswarmError } from '../support'
 
+/** A checked rule's kind: an invariant finding refuses; an advisory one is reported and never refuses. */
 export type RuleKind = 'invariant' | 'advisory'
 /** Where a rule is checked or told: the sites that used to disagree about it. */
 export type RuleSite = 'plan-check' | 'measure' | 'spawn-gate' | 'executor' | 'planner-prompt' | 'reviewer-prompt'
@@ -30,6 +32,22 @@ export type Rule<F, D> = {
   readonly message: (facts: F, detail: D) => string
   readonly promptText?: string
 }
+
+/**
+ * A permission, not a check: `grants` holds when the executor allows what the facts describe. A grant
+ * has no finding, so evaluateRule, isBlocking and the measure/plan-check enforcers never see one.
+ */
+export type Grant<F> = {
+  readonly id: string
+  readonly kind: 'grant'
+  readonly sites: readonly RuleSite[]
+  readonly applies: (facts: F) => boolean
+  readonly grants: (facts: F) => boolean
+  readonly promptText?: string
+}
+
+/** Does `entry` grant what `facts` describe? */
+export const isGranted = <F>(entry: Grant<F>, facts: F): boolean => entry.applies(facts) && entry.grants(facts)
 
 /** A rule's result on one set of facts. */
 export type RuleFinding = { id: string; kind: RuleKind; message: string }
@@ -59,7 +77,9 @@ export const SLICE_WINDOW_TOO_WIDE = 'SLICE_WINDOW_TOO_WIDE'
 export const TASK_TOO_MUCH_WORK = 'TASK_TOO_MUCH_WORK'
 export const TASK_TOO_MANY_BEHAVIOURS = 'TASK_TOO_MANY_BEHAVIOURS'
 export const TASK_TOO_CROWDED = 'TASK_TOO_CROWDED'
-export const PROOF_ARTIFACT_SCOPE = 'PROOF_ARTIFACT_SCOPE'
+export const PLAN_CHECK_SPRAYED_LITERALS = 'PLAN_CHECK_SPRAYED_LITERALS'
+/** Grant ids are lower-case kebab: a permission, never a failure code. */
+export const PROOF_ARTIFACT_GRANT = 'proof-artifact-scope'
 
 // ---------------------------------------------------------------------------------------------
 // Spec-card rules (plan-check, measure and spawn-gate; the planner prompt's 2c line)
@@ -367,6 +387,33 @@ export const DROPPED_LITERAL_RULE = rule<LiteralFacts, { near: string | undefine
   promptText: 'verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly',
 })
 
+/**
+ * F3 + F8: >= SPRAY_MIN literals each in the spec_card of >= SPRAY_MIN tasks looks like a copied list,
+ * not per-task literals (agent-lint fails each one a task's own files never contain). Tasks may
+ * genuinely share literals, so it is an advisory, never a refusal.
+ */
+export const SPRAY_MIN = 3
+
+/** The carded tasks of a plan: each task's id and its spec_card's verbatim_literals. */
+export type SprayFacts = { cards: readonly { id: string; literals: ReadonlySet<string> }[] }
+
+export const SPRAYED_LITERALS_RULE = rule<SprayFacts, { shared: string[]; ids: string[] }>({
+  id: PLAN_CHECK_SPRAYED_LITERALS,
+  kind: 'advisory',
+  sites: ['plan-check'],
+  applies: ({ cards }) => cards.length > 0,
+  check: ({ cards }) => {
+    const all = [...new Set(cards.flatMap(card => [...card.literals]))]
+    const shared = all.filter(literal => cards.filter(card => card.literals.has(literal)).length >= SPRAY_MIN)
+    if (shared.length < SPRAY_MIN) return undefined
+    return { shared, ids: cards.filter(card => shared.some(literal => card.literals.has(literal))).map(card => card.id) }
+  },
+  message: (_facts, { shared, ids }) => {
+    const named = `${shared.slice(0, 5).map(item => JSON.stringify(item)).join(', ')}${shared.length > 5 ? ` (+${shared.length - 5})` : ''}`
+    return `${shared.length} literals (${named}) are each in the spec_card.verbatim_literals of ${SPRAY_MIN} or more tasks (${ids.join(', ')}); keep in each task's verbatim_literals only the literals its own edit_targets must contain (agent-lint fails a task whose files lack one)`
+  },
+})
+
 // ---------------------------------------------------------------------------------------------
 // v0.1.17 audit: SLICE_WINDOW_TOO_WIDE. orch-w1 could not see the test monolith's symbols, so it
 // asked for ProbeSiteHealthJobTest.php:1-1310 (half the file) and, on MUST_SPLIT, split the task
@@ -480,46 +527,57 @@ export const WORKLOAD_RULES = [TASK_TOO_MUCH_WORK_RULE, TASK_TOO_MANY_BEHAVIOURS
 
 /**
  * v0.1.16: with verification on, a worker may write verify/ledger.tsv and verify/models/*.model.mjs
- * besides its edit targets (the executor's `verifyOutputs`). A change to one is never a scope
- * violation, so a reviewer fix that targets one contradicts the engine: this rule names it.
+ * besides its edit targets (the executor's `verifyOutputs`). The executor's scope check allows them
+ * through this grant, and the reviewer prompt says so. `isVerifyOutputPath` (shared/verify-paths,
+ * pure so shared/ code can use it too) is the one definition of which paths these are.
  */
-export const PROOF_ARTIFACT_SCOPE_RULE = rule<{ file: string; verifyOutputs: boolean }, string>({
-  id: PROOF_ARTIFACT_SCOPE,
-  kind: 'invariant',
+export const PROOF_ARTIFACT_GRANT_RULE: Grant<{ file: string; verifyOutputs: boolean }> = {
+  id: PROOF_ARTIFACT_GRANT,
+  kind: 'grant',
   sites: ['executor', 'reviewer-prompt'],
   applies: ({ verifyOutputs }) => verifyOutputs,
-  check: ({ file }) => (isVerifyOutputPath(file) ? file : undefined),
-  message: (_facts, file) => `${file} is a proof artifact any worker may edit, never a scope violation`,
+  grants: ({ file }) => isVerifyOutputPath(file),
   promptText: 'verify/ledger.tsv and verify/models/*.model.mjs are proof artifacts any worker may edit, never a scope violation; never ask to revert or weaken a model or hand-edit a ledger row',
-})
+}
+
+/** The executor's scope check: may a worker write `file` besides its edit targets? */
+export const proofArtifactGranted = (file: string, verifyOutputs: boolean): boolean => isGranted(PROOF_ARTIFACT_GRANT_RULE, { file, verifyOutputs })
 
 // ---------------------------------------------------------------------------------------------
 // The registry
 
-/** Every rule, each once. */
-export const RULES: readonly Rule<never, never>[] = [
+/** A registry entry: a checked rule or a grant. */
+export type RegistryEntry = Rule<never, never> | Grant<never>
+
+/** Every rule and grant, each once. */
+export const RULES: readonly RegistryEntry[] = [
   ...CARD_RULES,
   DROPPED_LITERAL_RULE,
+  SPRAYED_LITERALS_RULE,
   SLICE_WINDOW_TOO_WIDE_RULE,
   ...WORKLOAD_RULES,
-  PROOF_ARTIFACT_SCOPE_RULE,
-] as unknown as readonly Rule<never, never>[]
+  PROOF_ARTIFACT_GRANT_RULE,
+] as unknown as readonly RegistryEntry[]
 
-/** The rule with this id; throws on an unknown id (a typo is a bug, never a silent pass). */
-export function ruleById(id: string): Rule<never, never> {
+/** The entry with this id; throws on an unknown id (a typo is a bug, never a silent pass). */
+export function ruleById(id: string): RegistryEntry {
   const found = RULES.find(entry => entry.id === id)
   if (found === undefined) throw new CswarmError('INTERNAL_ERROR', `unknown rule id ${id}`)
   return found
 }
 
 /**
- * Changes a rule's kind for every site at once and returns the previous kind (D4: a heuristic is
- * demoted to an advisory, or promoted back after its measured precision).
+ * TEST-ONLY: changes a checked rule's kind for every site at once and returns the previous kind, so
+ * a spec can show that every site follows the registry. It mutates the process-wide registry, so a
+ * long-running engine must never call it (it would leak into every later mission); a rule's real
+ * kind is changed by editing its entry here (D4: #30 demotes heuristics to advisory). A grant has no
+ * kind to change.
  */
 export function setRuleKind(id: string, kind: RuleKind): RuleKind {
   const entry = ruleById(id)
+  if (entry.kind === 'grant') throw new CswarmError('INTERNAL_ERROR', `${id} is a grant, not a checked rule`)
   const previous = entry.kind
-  entry.kind = kind
+  ;(entry as Rule<never, never>).kind = kind
   return previous
 }
 

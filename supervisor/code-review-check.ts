@@ -312,7 +312,8 @@ export const RULES_FILE = 'supervisor/gates/rules.ts'
 export function scanRuleDefinitions(texts: ReadonlyMap<string, string>, ids: readonly string[]): Finding[] {
   const findings: Finding[] = []
   for (const id of ids) {
-    const definition = new RegExp(`(?:\\bconst\\s+[A-Za-z_$][\\w$]*\\s*=|\\bid:)\\s*(['"\`])${id}\\1`, 'g')
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const definition = new RegExp(`(?:\\bconst\\s+[A-Za-z_$][\\w$]*\\s*=|\\bid:)\\s*(['"\`])${escaped}\\1`, 'g')
     const sites = [...texts].flatMap(([file, text]) => [...text.matchAll(definition)].map(match => ({ file, line: lineOf(text, match.index ?? 0) })))
     if (sites.length === 1 && sites[0]?.file === RULES_FILE) continue
     const first = sites.find(site => site.file !== RULES_FILE) ?? sites[0]
