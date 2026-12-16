@@ -339,6 +339,10 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'EVENT_LOG_CLOSED',
     'INVALID_EVENT',
     'INVALID_EVENT_LOG_OPTIONS',
+    // Journal (supervisor/kernel/journal.ts): an intent with no done record (whether its effect ran is
+    // unknown; only the reconciler may settle it, a retry must not re-run it), a malformed journal key.
+    'ACTIVITY_INTENT_UNRESOLVED',
+    'INVALID_JOURNAL_KEY',
     'SUPERVISOR_UNEXPECTED_EXIT',
     'E2E_MUST_SPLIT',
     'E2E_NO_TOOLS',
