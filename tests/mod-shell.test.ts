@@ -656,6 +656,21 @@ describe('zero-token commands and pane controls', () => {
     expect(ledger).toContain('1 partial on abort')
   })
 
+  test('#4 (audit F17): /swarm-abort on a stopped BLOCKED run is refused with a hint and runs no abort', async ($, on) => {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: [] } } })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+    await h.feed({ ...blockedEvent, board_status: 'BLOCKED' }, { exit: { code: 1, signal: null } })
+    const refused = (await slash($, 'swarm-abort')).text ?? ''
+    expect(refused).toMatch(/^Not aborted: mission csv-export already stopped BLOCKED/)
+    expect(refused).toContain('/swarm-reset archives it')
+    expect(cliOf(h.runs)).not.toContain('abort')
+    expect(h.signals).toEqual([])
+  })
+
   test('the pane abort needs a confirming press within 4 s, then runs the same abort', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: [] } } })
     await start($)

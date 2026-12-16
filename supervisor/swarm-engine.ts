@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { thrownText } from '../shared/safe-json'
+import { heldAbortHint, isHeldForUser, isStatus, isTerminal } from '../shared/status'
 import {
   clampCurrentAction,
   computeEffectiveReviewVerdict,
@@ -878,7 +879,7 @@ export class SwarmEngine {
    * again on the way out (a no-op then). A run that ended before its row is written still gets one.
    */
   private async recordMissionOutcome(status: string, failureCode: string | null): Promise<void> {
-    if (this.missionId === '' || this.missionRowWritten || !['DONE', 'FAILED', 'BLOCKED', 'NEEDS_USER', 'ABORTED'].includes(status)) return
+    if (this.missionId === '' || this.missionRowWritten || !isStatus('board', status) || !isTerminal('board', status)) return
     this.missionRowWritten = true
     await this.telemetrySafe(async () => {
       let board: BoardState | undefined
@@ -5627,8 +5628,6 @@ export type { MissionPacket }
 // ---------------------------------------------------------------------------------------------
 // Out-of-process control: status and abort (the CLI's `status` / `abort`)
 
-const TERMINAL: readonly BoardStatus[] = ['ABORTED', 'DONE', 'FAILED']
-
 export type StatusReport = {
   mission_id: string
   status: BoardStatus
@@ -5683,13 +5682,16 @@ export type AbortReport = {
 /**
  * Requests an abort. A live supervisor gets `.swarm/abort.signal` and SIGTERM and ends the run
  * itself (board ABORTING, then ABORTED). With no live supervisor, the run is ended here: worker
- * worktrees saved as partial diffs and removed, active tasks ABORTED, the board ABORTED.
+ * worktrees saved as partial diffs and removed, active tasks ABORTED, the board ABORTED. A BLOCKED
+ * or NEEDS_USER board is refused (ABORT_REFUSED, with what to do instead); another ended board is left as it is.
  */
 export async function requestAbort(repoRootInput: string, options: { now?: Date; kill?: (pid: number) => void } = {}): Promise<AbortReport> {
   const repoRoot = resolveRepoRoot(repoRootInput)
   const board = readBoard(repoRoot)
   const pid = board.supervisor_pid
-  if (TERMINAL.includes(board.status)) return { status: board.status, signalled: false, supervisor_pid: pid ?? null, cleaned_workers: [], partial_diffs: [], finalized_ledger_entries: [] }
+  // #4 (audit F17): a run that stopped on a blocker or a question keeps it (and its re-run eligibility).
+  if (isHeldForUser(board.status)) throw new CswarmError('ABORT_REFUSED', heldAbortHint(board.status, board.mission.mission_id))
+  if (isTerminal('board', board.status)) return { status: board.status, signalled: false, supervisor_pid: pid ?? null, cleaned_workers: [], partial_diffs: [], finalized_ledger_entries: [] }
   ensureSwarmDir(repoRoot)
   writeFileSync(abortSignalPath(repoRoot), `${new Date().toISOString()}\n`, { mode: 0o600 })
   const alive = pid !== undefined && pid !== process.pid && isSupervisorAlive(board)
@@ -5702,7 +5704,7 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
     const next = await updateBoard(
       repoRoot,
       draft => {
-        if (!TERMINAL.includes(draft.status)) draft.status = 'ABORTING'
+        if (!isTerminal('board', draft.status)) draft.status = 'ABORTING'
       },
       options.now === undefined ? {} : { now: options.now },
     )

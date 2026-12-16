@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { anchorHashPreimage, validateSwarmEvent } from '../shared/schemas'
 import type { BoardState, MissionPacket, OutcomeAnchor, ProofContract, ReviewPacket, SwarmEvent, TaskPacket } from '../shared/schemas'
 import type { EditVerifyLedger } from '../supervisor/anti-slack'
-import { readBoard } from '../supervisor/board-store'
+import { readBoard, writeBoardAtomic } from '../supervisor/board-store'
 import { loadPolicy, sha256Hex } from '../supervisor/support'
 import { SwarmEngine } from '../supervisor/swarm-engine'
 import type { EngineResult } from '../supervisor/swarm-engine'
@@ -193,6 +193,17 @@ export function doneWorker(request: AgentTransportRequest, marker = 'done'): Par
       notes: task.tier === 'haiku' ? 'The CSV writer lives in src/index.ts.' : 'implemented',
     },
   }
+}
+
+/**
+ * Test-only: rewrite the board past the transition table (#4), to stage a state a real run cannot
+ * reach from where the fixture stopped (a finished board forged back to RUNNING or BLOCKED).
+ * Production writes go through updateBoard, which refuses such moves.
+ */
+export function forgeBoard(repoRoot: string, mutate: (draft: BoardState) => void): void {
+  const board = readBoard(repoRoot)
+  mutate(board)
+  writeBoardAtomic(repoRoot, board)
 }
 
 export function writeText(abs: string, text: string): void {

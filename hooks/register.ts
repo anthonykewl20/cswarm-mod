@@ -12,6 +12,7 @@ import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import { thrownText } from '../shared/safe-json'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
+import { heldAbortHint, isHeldForUserPhase, isResumable, isStatus, isStoppedBoard, isStoppedPhase, isTerminal } from '../shared/status'
 import {
   ABORT_LATCH_MS,
   PANE_OPEN_SIZE,
@@ -212,8 +213,6 @@ type AttachedRun = { missionId: string; runId: string | null; cancel: () => void
 let attached: AttachedRun | null = null
 /** How often a reattached session reads the board (`status --json`, 0 model tokens). */
 const REATTACH_POLL_MS = 5_000
-/** Board statuses a supervisor leaves when its run has ended. */
-const ENDED_BOARD: ReadonlySet<string> = new Set(['DONE', 'FAILED', 'BLOCKED', 'ABORTED', 'NEEDS_USER'])
 /** gh_read's account for this session: the last gh_user given, reused when a call omits it. */
 let stickyGhUser: string | undefined
 
@@ -256,17 +255,14 @@ async function isSwarmBusy($: Dollar): Promise<boolean> {
   return live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED'
 }
 
-/** Board statuses of a stopped run that /swarm-reset has not archived yet. */
-const STOPPED_BOARD: ReadonlySet<string> = new Set(['FAILED', 'BLOCKED', 'ABORTED', 'NEEDS_USER'])
-
 /** v0.1.16: a FAILED / BLOCKED / ABORTED / NEEDS_USER run is on screen or its board is still unarchived. */
 async function hasStoppedBoard($: Dollar): Promise<boolean> {
   const state = await read($, ui)
-  if (state.phase === 'BLOCKED' || state.phase === 'ABORTED' || state.phase === 'NEEDS_USER' || state.phase === 'ORPHAN_RECOVERY') return true
+  if (isStoppedPhase(state.phase)) return true
   try {
     const text = await $.fs.read(`${await cwdOf($)}/.swarm/board.json`)
     const board = JSON.parse(text) as { status?: unknown }
-    return STOPPED_BOARD.has(String(board.status))
+    return isStatus('board', board.status) && isStoppedBoard(board.status)
   } catch {
     return false
   }
@@ -288,7 +284,7 @@ async function blockedMissionOf($: Dollar): Promise<BlockedMission | null> {
   } catch {
     return null
   }
-  if (board.status !== 'FAILED' && board.status !== 'BLOCKED') return null
+  if (!isStatus('board', board.status) || !isResumable('board', board.status)) return null
   const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
   const scope = strings(board.mission?.scope)
   // Unverified read by design: hooks hold no receipt key, and these targets only widen a deny on
@@ -547,6 +543,8 @@ async function onExit($: Dollar, run: LiveRun, exit: { code: number | null; sign
 /** /swarm-abort and the pane's confirmed Abort: stop the process group, then let the CLI clean up. */
 async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
   const state = await read($, ui)
+  // #4 (audit F17): a run that stopped on a blocker or a question keeps it; the CLI refuses it too.
+  if (live === null && attached === null && isHeldForUserPhase(state.phase)) return heldAbortHint(state.phase, state.missionId ?? undefined)
   if (via === 'command') {
     if (!isAbortable(state) && live === null) return 'Nothing to abort: no swarm is running'
     await dispatch($, { type: 'ABORT_COMMAND' })
@@ -564,6 +562,7 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
       summary = `board ${String(out.json.status ?? '?').toLowerCase()}${diffs.length > 0 ? `; partial diffs: ${diffs.join(', ')}` : ''}`
     } else {
       const { code, message } = errorOf(out.json)
+      if (code === 'ABORT_REFUSED') return message
       summary = code === 'NO_BOARD' ? 'no board' : `${code}: ${message}`
     }
   } catch (error) {
@@ -619,14 +618,14 @@ async function pollAttached($: Dollar, run: AttachedRun): Promise<void> {
   const board = checked !== null && checked.ok ? checked.value : null
   if (json.supervisorAlive === true) {
     // Still running (or writing its report after a terminal status): refresh the view, wait for its exit.
-    if (board !== null && !ENDED_BOARD.has(board.status)) await dispatch($, { type: 'RUN_REATTACHED', board, phase: runningPhaseOf(board.status) })
+    if (board !== null && !isTerminal('board', board.status)) await dispatch($, { type: 'RUN_REATTACHED', board, phase: runningPhaseOf(board.status) })
     return
   }
   run.cancel()
   attached = null
   await update($, control, current => ({ ...current, runningMissionId: null }))
   const before = await read($, ui)
-  if (board === null || !ENDED_BOARD.has(board.status)) {
+  if (board === null || !isTerminal('board', board.status)) {
     // It died mid-run: the orphan path (/swarm-abort cleans up), as a fresh session would see it.
     if (board !== null) await dispatch($, { type: 'ORPHAN_DETECTED', missionId: board.mission.mission_id, board, detail: 'the supervisor of this run is gone: /swarm-abort cleans up' })
     else await dispatch($, { type: 'RESET' })
@@ -694,7 +693,7 @@ async function diskRun($: Dollar, idle: SwarmUiState): Promise<DiskRun | null> {
   const hydrated = hydrateFromBoard({ ...initialUiState(idle.isInteractive), paneMode: idle.paneMode }, board.value)
   const reason = board.value.escalation?.reason ?? null
   // v0.1.17 re-run: a stopped board carries its stop as the blocker, so a fresh session's /approve sees it.
-  const stopped = reason !== null && (board.value.status === 'FAILED' || board.value.status === 'BLOCKED')
+  const stopped = reason !== null && isResumable('board', board.value.status)
   const blocker = stopped ? { code: /^([A-Z][A-Z0-9_]+):/.exec(reason)?.[1] ?? board.value.status, reason, taskId: null, logPath: null, partialDiffPath: null, boardStatus: board.value.status } : hydrated.blocker
   const state: SwarmUiState = { ...hydrated, phase: phaseOfBoard(board.value.status), attention: reason, blocker }
   const where = json.hasBoard === true ? '.swarm/board.json' : String(archived?.archiveDir ?? '.swarm/archive')
@@ -1014,7 +1013,7 @@ export const register: Register = on => {
     const out = live === null && attached === null ? await cli($, e.cwd, ['status', '--repo', e.cwd, '--json']).catch(() => null) : null
     const status = out?.json ?? null
     const running = status !== null && status.supervisorAlive === true && status.hasBoard === true ? validateBoardState(status.board) : null
-    if (running !== null && running.ok && !ENDED_BOARD.has(running.value.status)) {
+    if (running !== null && running.ok && !isTerminal('board', running.value.status)) {
       // v0.1.18: this session restarted while its run went on: show it running and hold the tools.
       state = await reattach($, running.value)
     } else if (live === null && attached === null && !isRunActive(state)) {

@@ -27,7 +27,7 @@ import { CswarmError, POLICY_PATH, loadPolicy } from '../supervisor/support'
 import { readTelemetryOutcomes } from '../supervisor/telemetry'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { stagingWorktreePath } from '../supervisor/worktree-manager'
-import { CLI, MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, ofType, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
+import { CLI, MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, forgeBoard, missionOf, ofType, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import { PLUGIN_ROOT, cleanupTemp, forbidNetwork, runCli, tempDir, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -120,7 +120,8 @@ describe('terminal board auto-archival between consecutive missions', () => {
   it('check-approval lets a terminal board through: the launch archives it', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
     await runMission(repo, mission(), new ScriptedTransport({ orchestrator: oneTask() }))
-    await updateBoard(repo.root, draft => {
+    // #4: DONE -> BLOCKED is no legal move, so the stopped board is forged.
+    forgeBoard(repo.root, draft => {
       draft.status = 'BLOCKED'
     })
     const proposed = await runCli(CLI, ['validate-mission', '--repo', repo.root, '--mission-json', JSON.stringify({ ...mission('next-one'), scope: ['src/a.ts'] })], repo.root)
@@ -136,7 +137,8 @@ describe('reset: refuses a live run, ends an orphaned one, archives a finished o
     delete (ghost as Partial<AgentTokenLedgerEntry>).finished_at
     // A supervisor killed mid-run never reached its terminal release: _staging is still checked out.
     repo.git('worktree', 'add', '--quiet', stagingWorktreePath(repo.root), `swarm/${MISSION_ID}`)
-    await updateBoard(repo.root, draft => {
+    // #4: DONE -> RUNNING is no legal move, so the killed run is forged.
+    forgeBoard(repo.root, draft => {
       draft.status = 'RUNNING'
       draft.supervisor_pid = process.pid
       draft.agent_ledger.push(ghost)

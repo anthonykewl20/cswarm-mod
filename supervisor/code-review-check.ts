@@ -9,7 +9,9 @@
 //      `current_action` assignment in supervisor/*.ts clamped, `.eval-staging/` gitignored and
 //      out of the package, and (check #20, v0.1.14) the prompt audit: skills/*/SKILL.md and the
 //      base prompts (supervisor/prompts.ts, supervisor/tier-prompts.ts) hold no ALL-CAPS prose
-//      booster, no <thinking> tag and no anxious remaining-token countdown.
+//      booster, no <thinking> tag and no anxious remaining-token countdown. (#4, v0.2) No module
+//      in hooks/, shared/ or supervisor/ but shared/status.ts declares a list of board statuses or
+//      UI phases: they import status.ts's predicates instead.
 //   2. Build, validator and double-pass test gate: npm run build, both tsc --noEmit, claude plugin
 //      validate --strict (0 errors / 0 warnings / 0 advice) for the plugin and the standalone
 //      marketplace.json, the Vitest suite, claude plugin test, the E2E dry run twice with digest
@@ -21,6 +23,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
+import { BOARD_STATUSES, SWARM_PHASES } from '../shared/status'
 import { CSWARM_MOD_VERSION } from '../shared/version'
 import { PLUGIN_ROOT, isEntryPoint, messageOf } from './support'
 
@@ -269,6 +272,32 @@ export function scanPackaging(gitignore: string, packageJson: string): Finding[]
   return findings
 }
 
+/** #4: the one module that may list statuses, the dirs scanned, and the comment that waives a list of other names (event types). */
+export const STATUS_TABLE_FILE = 'shared/status.ts'
+export const STATUS_LIST_DIRS = ['hooks', 'shared', 'supervisor'] as const
+export const STATUS_LIST_WAIVER = 'status-list-ok:'
+const STATUS_NAMES: ReadonlySet<string> = new Set<string>([...BOARD_STATUSES, ...SWARM_PHASES])
+const QUOTED_LIST = /\[\s*(?:(['"])[A-Z][A-Z_]*\1\s*,\s*)+(['"])[A-Z][A-Z_]*\2\s*,?\s*\]/g
+
+/**
+ * #4 (audit F18): a literal list of 2+ quoted names that are all board statuses or UI phases (the
+ * old terminal list of ABORTED, DONE and FAILED), outside shared/status.ts. A list whose line, or the line above,
+ * carries `status-list-ok: <why>` is waived (for names that only look like statuses).
+ */
+export function scanStatusLists(file: string, text: string): Finding[] {
+  if (file === STATUS_TABLE_FILE) return []
+  const lines = text.split('\n')
+  const findings: Finding[] = []
+  for (const match of text.matchAll(QUOTED_LIST)) {
+    const names = [...match[0].matchAll(/['"]([A-Z_]+)['"]/g)].map(item => item[1] as string)
+    if (!names.every(name => STATUS_NAMES.has(name))) continue
+    const line = lineOf(text, match.index ?? 0)
+    if ([lines[line - 1], lines[line - 2]].some(near => near?.includes(STATUS_LIST_WAIVER) === true)) continue
+    findings.push({ check: 'status-lists', file, line, message: `status list ${names.join(', ')}: import a predicate from ${STATUS_TABLE_FILE}` })
+  }
+  return findings
+}
+
 function listFiles(dir: string, filter: (name: string) => boolean): string[] {
   if (!existsSync(dir)) return []
   const out: string[] = []
@@ -305,6 +334,8 @@ export function staticAudit(root: string): StaticAudit {
   const skillBlock = scanSkillBlock('hooks/register.ts', read('hooks/register.ts'))
   const lessonTemplates = scanLessonsStore('supervisor/lessons-store.ts', read('supervisor/lessons-store.ts'))
   const promptAudit = [...skills.flatMap(path => scanPromptAudit(rel(path), readFileSync(path, 'utf8'))), ...PROMPT_AUDIT_SOURCES.flatMap(name => scanPromptAudit(name, read(name)))]
+  const statusFiles = STATUS_LIST_DIRS.flatMap(dir => listFiles(join(root, dir), name => /\.(?:tsx?|mts|mjs|js)$/.test(name)))
+  const statusLists = statusFiles.flatMap(path => scanStatusLists(rel(path), readFileSync(path, 'utf8')))
   const byCheck = (ids: string[]) => modFindings.filter(item => ids.includes(item.check))
   return {
     rows: [
@@ -318,6 +349,7 @@ export function staticAudit(root: string): StaticAudit {
       { label: 'All 9 slash commands Skill-blocked', findings: skillBlock, detail: 'PERSON_ONLY_COMMANDS' },
       { label: 'Lessons from closed templates only', findings: lessonTemplates, detail: 'no raw prose' },
       { label: '#20 prompt-audit (caps/thinking/countdown)', findings: promptAudit, detail: `${skills.length + PROMPT_AUDIT_SOURCES.length} prompt files` },
+      { label: 'Status lists only in shared/status.ts', findings: statusLists, detail: `${statusFiles.length} files` },
     ],
   }
 }
