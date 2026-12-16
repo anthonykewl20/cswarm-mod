@@ -59,7 +59,7 @@ import type { AgentTransportRequest } from '../supervisor/transport'
 beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
 
-const POLICY_HASH = '9da97320032cdeca5d3bd4b0a820c2ee6f2247651d3f4832966cfbce65651a5b'
+const POLICY_HASH = '372f43c77f2d7339356be1037625679cc065a9afba9cc49451fe06cc9a1a8081'
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8')
 
 /** The closed lesson templates these tests render, each as its slot values; null for any other sentence. */
@@ -197,10 +197,10 @@ const redcheckDirs = (root: string): string[] => (existsSync(join(root, '.swarm'
 // Invariants
 
 describe('invariants', () => {
-  it('the budget policy and its hash are unchanged; skill_version stays 0.1.0', () => {
+  it('the budget policy is pinned to its v0.2.0 hash and skill_version 0.2.0 (#34)', () => {
     const { policy, policyHash } = loadPolicy()
     expect(policyHash).toBe(POLICY_HASH)
-    expect(policy.skill_version).toBe('0.1.0')
+    expect(policy.skill_version).toBe('0.2.0')
   })
 
   it('the cycle-2 reviewer fixed prefix (system + lessons + dispositions) fits opus_reviewer basePromptFallbackTokens', () => {

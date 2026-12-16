@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
-import { validateBudgetPolicy } from '../shared/schemas'
+import { reserveTurnsOf, validateBudgetPolicy } from '../shared/schemas'
 import type { BudgetPolicy, MissionOutcome, TelemetryEstimateMode, TelemetryOutcome, WorkerTier } from '../shared/schemas'
 import { CswarmError, PLUGIN_ROOT, POLICY_PATH, errorJson, isEntryPoint, messageOf, sha256Hex, writeFileAtomic } from './support'
 import { outcomesPath, readTelemetryOutcomes } from './telemetry'
@@ -260,14 +260,14 @@ export function computeGroup(rows: readonly TelemetryOutcome[], softCap: number,
 
 type TierKnobs = BudgetPolicy['haiku']
 
-function reserveOf(t: Pick<TierKnobs, 'maxTurns' | 'maxTurnOutput' | 'maxToolResultPerTurn' | 'extraReadBudget'>): number {
-  return t.maxTurns * (t.maxTurnOutput + t.maxToolResultPerTurn) + t.extraReadBudget
-}
-
-/** The tier with knobs changed and dynamicReserve / maxInitial recomputed. */
-function retune(t: TierKnobs, change: Partial<Pick<TierKnobs, 'softCap' | 'maxTurns' | 'maxTurnOutput' | 'extraReadBudget'>>): TierKnobs {
-  const next = { ...t, ...change }
-  next.dynamicReserve = reserveOf(next)
+/**
+ * The tier with knobs changed and dynamicReserve / maxInitial recomputed. v0.2 (#34): the reserve
+ * budgets its own turn count (reserveTurnsOf), not maxTurns (a high backstop); `reserveTurns` changes it.
+ */
+function retune(t: TierKnobs, change: Partial<Pick<TierKnobs, 'softCap' | 'maxTurnOutput' | 'extraReadBudget'>> & { reserveTurns?: number }): TierKnobs {
+  const { reserveTurns = reserveTurnsOf(t), ...knobs } = change
+  const next = { ...t, ...knobs }
+  next.dynamicReserve = reserveTurns * (next.maxTurnOutput + next.maxToolResultPerTurn) + next.extraReadBudget
   next.maxInitial = next.softCap - next.dynamicReserve
   return next
 }
@@ -403,7 +403,8 @@ export function proposalsFor(group: GroupMetrics, policy: BudgetPolicy, currentH
         ),
       )
     } else if (trigger === 'HEADROOM_WASTE') {
-      const after = t.maxTurns > 1 ? retune(t, { maxTurns: t.maxTurns - 1 }) : retune(t, { maxTurnOutput: Math.max(1, t.maxTurnOutput - TURN_OUTPUT_STEP) })
+      const turns = reserveTurnsOf(t)
+      const after = turns > 1 ? retune(t, { reserveTurns: turns - 1 }) : retune(t, { maxTurnOutput: Math.max(1, t.maxTurnOutput - TURN_OUTPUT_STEP) })
       out.push(
         policyProposal(
           policy,
@@ -411,7 +412,7 @@ export function proposalsFor(group: GroupMetrics, policy: BudgetPolicy, currentH
           trigger,
           after,
           `p50 headroom waste ${group.p50_headroom_waste} (limit ${HEADROOM_WASTE_LIMIT}) with ${group.avg_splits} MUST_SPLITs per admit and no soft-cap breach: the reserve is larger than workers use, and tasks are split for nothing.`,
-          [t.maxTurns > 1 ? `Trim ${tier}.maxTurns by 1, raising maxInitial by the freed reserve.` : `Trim ${tier}.maxTurnOutput by ${TURN_OUTPUT_STEP}, raising maxInitial by the freed reserve.`],
+          [turns > 1 ? `Trim ${tier}.dynamicReserve by one turn (${turns} to ${turns - 1}), raising maxInitial by the freed reserve.` : `Trim ${tier}.maxTurnOutput by ${TURN_OUTPUT_STEP}, raising maxInitial by the freed reserve.`],
           group,
           currentHash,
         ),

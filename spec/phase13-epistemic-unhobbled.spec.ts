@@ -50,7 +50,7 @@ import { buildSonnetCoderPrompt, loadInjectedFiles } from '../supervisor/prompts
 beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
 
-const POLICY_HASH = '9da97320032cdeca5d3bd4b0a820c2ee6f2247651d3f4832966cfbce65651a5b'
+const POLICY_HASH = '372f43c77f2d7339356be1037625679cc065a9afba9cc49451fe06cc9a1a8081'
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8')
 const ledgerOf = (root: string): ProofLedger => JSON.parse(readFileSync(proofLedgerPath(root), 'utf8')) as ProofLedger
 
@@ -481,7 +481,7 @@ describe('FEAT-41 prompt audit and headroom', () => {
   it('Sonnet keeps >= 350 spare pessimistic tokens under 5,000 with an unchanged policy_hash', () => {
     const { policy, policyHash } = loadPolicy()
     expect(policyHash).toBe(POLICY_HASH)
-    expect(policy.skill_version).toBe('0.1.0')
+    expect(policy.skill_version).toBe('0.2.0')
     const system = Math.ceil(bytes(TIER_SYSTEM_PROMPTS.sonnet) / 2)
     const tools = Math.ceil(bytes(canonicalJson(TIER_TOOLS.sonnet)) / 2)
     expect(workerHeaderMaxTokens('sonnet')).toBe(workerHeaderMaxTokens('haiku') + Math.ceil(REPO_LESSONS_MAX_BYTES / 2))

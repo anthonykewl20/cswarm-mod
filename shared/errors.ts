@@ -73,6 +73,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'MODEL_FAILED',
     // Every attempt of a model run failed TRANSIENT (429, 529, overloaded, network): the task's fault, never a mission stop (#19).
     'MODEL_RETRIES_EXHAUSTED',
+    // A worker's agent activity stopped it at its token budget (policy maxTokens): re-running spends it again (#34).
+    'ACTIVITY_TOKEN_BUDGET',
     'TOOL_ERROR',
     'EXTRA_READ_BUDGET_EXCEEDED',
     'HARD_CAP_BREACH',

@@ -2156,12 +2156,20 @@ export type WorkerTierPolicy = {
   thinking: ThinkingLevel
   softCap: number
   hardCap: number
+  /** v0.2 (#34): a high backstop only; a worker stops on its token or wall-clock budget first. */
   maxTurns: number
+  /** v0.2 (#34): the tokens one run may spend (input, cache and output, every request summed). */
+  maxTokens: number
+  /** v0.2 (#34): the run's wall-clock budget, in seconds of model time (its agent activity deadline). */
+  maxWallSec: number
   maxTurnOutput: number
   maxToolResultPerTurn: number
   extraReadBudget: number
   basePromptFallbackTokens: number
-  /** maxTurns * (maxTurnOutput + maxToolResultPerTurn) + extraReadBudget */
+  /**
+   * reserveTurnsOf(tier) * (maxTurnOutput + maxToolResultPerTurn) + extraReadBudget: the context growth
+   * admission reserves. v0.2 (#34): its turn count is its own (whole, 1..maxTurns), no longer maxTurns.
+   */
   dynamicReserve: number
   /** softCap - dynamicReserve: the most a worker's opening context may hold. */
   maxInitial: number
@@ -2213,6 +2221,20 @@ function checkCaps(policy: Record<string, unknown>, path: string, errors: Errors
   }
 }
 
+/** v0.2 (#34): how many turns of context growth a tier's dynamicReserve budgets (not its turn backstop). */
+export function reserveTurnsOf(t: Pick<WorkerTierPolicy, 'dynamicReserve' | 'extraReadBudget' | 'maxTurnOutput' | 'maxToolResultPerTurn'>): number {
+  return (t.dynamicReserve - t.extraReadBudget) / (t.maxTurnOutput + t.maxToolResultPerTurn)
+}
+
+/**
+ * The reserve of a run of `turns` turns (a 4-turn repair pass): never more than the tier's own
+ * dynamicReserve. Absent, the tier's dynamicReserve.
+ */
+export function dynamicReserveFor(t: WorkerTierPolicy, turns?: number): number {
+  if (turns === undefined || !Number.isSafeInteger(turns) || turns < 1) return t.dynamicReserve
+  return Math.min(turns, reserveTurnsOf(t)) * (t.maxTurnOutput + t.maxToolResultPerTurn) + t.extraReadBudget
+}
+
 function checkWorkerTier(value: unknown, path: string, errors: Errors): void {
   const fields = [
     'model',
@@ -2220,6 +2242,8 @@ function checkWorkerTier(value: unknown, path: string, errors: Errors): void {
     'softCap',
     'hardCap',
     'maxTurns',
+    'maxTokens',
+    'maxWallSec',
     'maxTurnOutput',
     'maxToolResultPerTurn',
     'extraReadBudget',
@@ -2232,6 +2256,12 @@ function checkWorkerTier(value: unknown, path: string, errors: Errors): void {
   checkModelAndThinking(policy, path, errors)
   checkCaps(policy, path, errors)
   const maxTurns = readInt(policy.maxTurns, `${path}.maxTurns`, errors, { min: 1 })
+  const maxTokens = readInt(policy.maxTokens, `${path}.maxTokens`, errors, { min: 1 })
+  readInt(policy.maxWallSec, `${path}.maxWallSec`, errors, { min: 1 })
+  const hardCap = typeof policy.hardCap === 'number' ? policy.hardCap : undefined
+  if (maxTokens !== undefined && hardCap !== undefined && maxTokens < hardCap) {
+    errors.push(`${path}.maxTokens: ${maxTokens} must be >= hardCap ${hardCap} (one request at the hard cap)`)
+  }
   const maxTurnOutput = readInt(policy.maxTurnOutput, `${path}.maxTurnOutput`, errors, { min: 1 })
   const maxToolResult = readInt(policy.maxToolResultPerTurn, `${path}.maxToolResultPerTurn`, errors, { min: 0 })
   const extraRead = readInt(policy.extraReadBudget, `${path}.extraReadBudget`, errors, { min: 0 })
@@ -2247,11 +2277,10 @@ function checkWorkerTier(value: unknown, path: string, errors: Errors): void {
     extraRead !== undefined &&
     reserve !== undefined
   ) {
-    const expected = maxTurns * (maxTurnOutput + maxToolResult) + extraRead
-    if (reserve !== expected) {
-      errors.push(
-        `${path}.dynamicReserve: ${reserve} != maxTurns * (maxTurnOutput + maxToolResultPerTurn) + extraReadBudget = ${expected}`,
-      )
+    // v0.2 (#34): the reserve budgets a whole number of turns, at least 1 and at most the maxTurns backstop.
+    const turns = (reserve - extraRead) / (maxTurnOutput + maxToolResult)
+    if (!Number.isSafeInteger(turns) || turns < 1 || turns > maxTurns) {
+      errors.push(`${path}.dynamicReserve: ${reserve} - extraReadBudget must be n * (maxTurnOutput + maxToolResultPerTurn) for a whole n in 1..maxTurns (${maxTurns})`)
     }
   }
   if (softCap !== undefined && reserve !== undefined && maxInitial !== undefined && maxInitial !== softCap - reserve) {
@@ -2718,7 +2747,7 @@ function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy |
     // v0.1.17 live run 19: a receipt for a shorter pass (a 4-turn repair) names its turns; its reserve
     // and allowance follow from them, never above the tier's maxTurns.
     const turns = m.max_turns === undefined ? undefined : readInt(m.max_turns, '$.max_turns', errors, { min: 1, max: expected.maxTurns })
-    const wantedReserve = turns === undefined ? expected.dynamicReserve : turns * (expected.maxTurnOutput + expected.maxToolResultPerTurn) + expected.extraReadBudget
+    const wantedReserve = dynamicReserveFor(expected, turns)
     const wantedMax = turns === undefined ? expected.maxInitial : expected.softCap - wantedReserve
     const pairs: [string, unknown, unknown][] = [
       ['model', model, expected.model],
