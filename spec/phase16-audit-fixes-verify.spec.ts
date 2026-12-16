@@ -125,9 +125,9 @@ type VerifyLine = {
   cap?: number
   /** The `file:line` of each site listed (`, `-separated) after the first `; survived: `. */
   survived: string[]
-  /** `N timed out|crashed (counted killed)` and `N timed out|crashed not counted`, keyed timed_out / crashed. */
-  counted: Record<string, number>
-  uncounted: Record<string, number>
+  /** `N timed out|crashed (counted killed)` and `N timed out|crashed not counted` as [kind, N] pairs in line order (kind timed_out / crashed). */
+  counted: Array<[string, number]>
+  uncounted: Array<[string, number]>
   /** The files of `no mutant of <files> was detected` and of `the mutants of <files> ... only crashed or timed out`. */
   undetected: string[]
   crashOnly: string[]
@@ -136,8 +136,15 @@ type VerifyLine = {
 }
 
 const fileList = (list: string | undefined): string[] => (list === undefined ? [] : list.split(', '))
-const tallyOfKind = (detail: string, pattern: RegExp): Record<string, number> =>
-  Object.fromEntries([...detail.matchAll(pattern)].map(match => [(match[2] as string).replace(' ', '_'), Number(match[1])]))
+const tallyOfKind = (detail: string, pattern: RegExp): Array<[string, number]> =>
+  [...detail.matchAll(pattern)].map(match => [(match[2] as string).replace(' ', '_'), Number(match[1])])
+
+/** The failure code: at the start of the detail, after `; ` (a mutate line's counts) or inside `(` (a thrown error). */
+const CODE_AT = /(?:^|; |\()([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+): /
+/** `K/T mutants killed` or `0/T planted mutants made …`: at the start of the detail or a note, after `CODE: ` or `, `. */
+const KILLS_AT = /(?:^|: |, )(\d+)\/(\d+) (?:mutants killed(?=$|[;,)])|planted mutants made )/
+/** A mutate line's `mutants K/T killed (T/S sites, cap C…)`, always at the start of the detail. */
+const MUTATE_KILLS_AT = /^mutants (\d+)\/(\d+) killed \(/
 
 /** One `verify run|mutate|status` row line (`<verdict> <id>. <detail>`) as fields. */
 function readVerifyLine(line: string): VerifyLine {
@@ -145,7 +152,8 @@ function readVerifyLine(line: string): VerifyLine {
   if (row === null) throw new Error(`not a verify row line: ${JSON.stringify(line)}`)
   const [, verdict, id, detail] = row as unknown as [string, string, string, string]
   const head = /^(\w+), (exhaustive|bounded \(not a proof\)|sampled) \((\d+) states(?:, (.*))?\)$/.exec(detail)
-  const kills = /(\d+)\/(\d+) (?:mutants killed|planted mutants)/.exec(detail) ?? /mutants (\d+)\/(\d+) killed/.exec(detail)
+  const kills = KILLS_AT.exec(detail) ?? MUTATE_KILLS_AT.exec(detail)
+  const code = CODE_AT.exec(detail)
   const sites = /\(\d+\/(\d+) sites, cap (\d+)/.exec(detail)
   const survived = fileList(/; survived: ([^;]*)/.exec(detail)?.[1]).map(label => {
     const site = /^([^\s:]+:\d+)\b/.exec(label)
@@ -158,7 +166,7 @@ function readVerifyLine(line: string): VerifyLine {
     detail,
     ...(head === null ? {} : { kind: head[1], tier: (head[2] as string).split(' ')[0], states: Number(head[3]) }),
     note: head?.[4] ?? '',
-    ...(/\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+): /.exec(detail) === null ? {} : { code: /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+): /.exec(detail)?.[1] }),
+    ...(code === null ? {} : { code: code[1] }),
     ...(kills === null ? {} : { killed: Number(kills[1]), tested: Number(kills[2]) }),
     ...(sites === null ? {} : { totalSites: Number(sites[1]), cap: Number(sites[2]) }),
     survived,
@@ -196,6 +204,27 @@ function readWarning(line: string | undefined): { subject: string; detail: strin
   if (match === null) throw new Error(`not a warning line: ${JSON.stringify(line)}`)
   const pid = /\bpid (\d+)\b/.exec(match[2] as string)
   return { subject: match[1] as string, detail: match[2] as string, ...(pid === null ? {} : { pid: Number(pid[1]) }) }
+}
+
+/** `broke a stale lock of pid <pid> (not alive|never written)`: the broken lock's pid and why it was stale. */
+function staleLockOf(detail: string): { pid: number; why: string } {
+  const match = /^broke a stale lock of pid (\d+) \((not alive|never written)\)$/.exec(detail)
+  if (match === null) throw new Error(`not a stale-lock warning: ${JSON.stringify(detail)}`)
+  return { pid: Number(match[1]), why: match[2] as string }
+}
+
+/** VERIFY_LOCKED's `<path> is not a readable lock file (<kinds>); waited <N> ms; <advice>`: the path and the wait. */
+function unusableLockOf(detail: string): { path: string; waitedMs: number } {
+  const match = /^(\S+) is not a readable lock file \(a directory, a dangling symlink or an unreadable file\); waited (\d+) ms; remove it by hand once no verify run is using this tree$/.exec(detail)
+  if (match === null) throw new Error(`not an unusable-lock refusal: ${JSON.stringify(detail)}`)
+  return { path: match[1] as string, waitedMs: Number(match[2]) }
+}
+
+/** `VERIFY_MODEL_TIMEOUT: the model did not finish within <N> ms` as N. */
+function timeoutOf(detail: string): number {
+  const match = /^VERIFY_MODEL_TIMEOUT: the model did not finish within (\d+) ms$/.exec(detail)
+  if (match === null) throw new Error(`not a model-timeout line: ${JSON.stringify(detail)}`)
+  return Number(match[1])
 }
 
 /** `restored <file> from an interrupted mutant run` as the file restored. */
@@ -275,8 +304,9 @@ describe('exhaustive only on a full kill', () => {
     expect(line).toMatchObject({ verdict: 'FAIL', id: 'gate', code: 'SURVIVING_MODEL_MUTANT' })
     expect(line.tested).toBeGreaterThan(0)
     expect(line.survived[0]).toBe('src/gate.mjs:5')
-    // The way out: strengthen the model, or lower the row's tier to bounded.
-    expectNames(line.detail, 'model', 'tier', 'bounded')
+    // The way out, exactly the suffix swarm-engine.ts's BOUNDED_ADVICE strips from an upstream row's line.
+    // prose-pin-ok: this advice is the contract swarm-engine's BOUNDED_ADVICE regex matches; a reworded one goes unstripped.
+    expect(line.detail).toMatch(/; strengthen the model or set the row's tier to bounded$/)
     expect(code).toBe(1)
     expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'exhaustive', red_proven: true })
     expect(verifyStatus(repo.root).rows[0]?.verdict).toBe('FAIL')
@@ -867,7 +897,7 @@ describe('a mutant that never returns is detected within the timeout and its fil
     const out = spawnSync(process.execPath, [CLI_BIN, 'verify', 'run', '--repo', repo.root], { encoding: 'utf8', timeout: 120_000, killSignal: 'SIGKILL' })
     expect(out.error?.message, 'verify run did not finish within 120 s').toBeUndefined()
     expect(out.stdout.endsWith('\n')).toBe(true)
-    expect(readVerifyLine(out.stdout.slice(0, -1))).toMatchObject({ verdict: 'pass', id: 'gate', kind: 'block', tier: 'bounded', states: 3, counted: { timed_out: 1 } })
+    expect(readVerifyLine(out.stdout.slice(0, -1))).toMatchObject({ verdict: 'pass', id: 'gate', kind: 'block', tier: 'bounded', states: 3, counted: [['timed_out', 1]] })
     expect(out.stdout).not.toContain(HANG_SITE)
     expect(out.status).toBe(0)
     expect(repo.git('status', '--porcelain', '--', 'src')).toBe('')
@@ -881,7 +911,7 @@ describe('a mutant that never returns is detected within the timeout and its fil
     const timer = setInterval(() => (ticks += 1), 50)
     const report = await verifyRun(repo.root, [], { write: true }).finally(() => clearInterval(timer))
     expect(report.lines).toHaveLength(1)
-    expect(readVerifyLine(report.lines[0]?.line ?? '')).toMatchObject({ verdict: 'pass', id: 'gate', kind: 'block', tier: 'bounded', states: 3, counted: { timed_out: 1 } })
+    expect(readVerifyLine(report.lines[0]?.line ?? '')).toMatchObject({ verdict: 'pass', id: 'gate', kind: 'block', tier: 'bounded', states: 3, counted: [['timed_out', 1]] })
     expect(ticks).toBeGreaterThan(10)
     expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(HANG_DISP)
     const hangRow = ledgerRow(repo) as VerifyRow
@@ -897,8 +927,9 @@ describe('a mutant that never returns is detected within the timeout and its fil
     expect((await cli(repo, 'run')).code).toBe(0)
     const mutate = await cli(repo, 'mutate')
     const line = readVerifyLine(mutate.out)
-    expect(line).toMatchObject({ verdict: 'pass', id: 'gate', tested: 5, totalSites: 5, counted: { timed_out: 1 } })
-    expect(line.killed).toBeLessThan(10)
+    expect(line).toMatchObject({ verdict: 'pass', id: 'gate', tested: 5, totalSites: 5, counted: [['timed_out', 1]] })
+    // Every one of the 5 mutants dies; the hang counts as a kill by timeout.
+    expect([line.killed, line.tested]).toEqual([5, 5])
     expect(readFileSync(join(repo.root, 'src/dispatcher.mjs'), 'utf8')).toBe(HANG_DISP)
   })
 
@@ -909,7 +940,7 @@ describe('a mutant that never returns is detected within the timeout and its fil
     expect(report.lines).toHaveLength(1)
     const line = readVerifyLine(report.lines[0]?.line ?? '')
     expect(line).toMatchObject({ verdict: 'FAIL', id: 'gate', code: 'VERIFY_MODEL_TIMEOUT' })
-    expectNames(line.detail, '1500')
+    expect(timeoutOf(line.detail)).toBe(1500)
     expect(report.lines[0]?.code).toBe('VERIFY_MODEL_TIMEOUT')
     expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified' })
   })
@@ -1019,6 +1050,8 @@ describe('verify mutate never upgrades a row', () => {
     const line = readVerifyLine(out)
     expect(line).toMatchObject({ verdict: 'FAIL', id: 'gate', commands: ['verify run'] })
     expect([line.tested, line.code]).toEqual([undefined, undefined])
+    // prose-pin-ok: the cause tells a stale fail row (fix the code, re-run) from a model that fails unmutated (J5).
+    expect(out).toBe('FAIL gate. the last run failed; run `verify run` first')
     expect(code).toBe(1)
     expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified' })
   })
@@ -1067,7 +1100,11 @@ describe('red_proven, tier lowering, ENOTDIR ledgers and the retry cap', () => {
     vi.restoreAllMocks()
     const line = readVerifyLine(out)
     expect(line).toMatchObject({ verdict: 'skip', id: 'gate' })
-    expectNames(line.detail, 'slow_verify_suite', '>', '5000ms)')
+    const slow = /^(slow_verify_suite) \(baseline (\d+)ms > (5000)ms\)$/.exec(line.detail)
+    if (slow === null) throw new Error(`not a slow-suite skip: ${JSON.stringify(line.detail)}`)
+    // The clock steps 6000 ms per read, so the measured baseline is a whole number of steps over the 5000 ms cap.
+    const baselineMs = Number(slow[2])
+    expect([slow[1], baselineMs % 6_000, baselineMs > Number(slow[3])]).toEqual(['slow_verify_suite', 0, true])
     expect(code).toBe(0)
     expect(ledgerRow(repo)?.tier).toBe('bounded')
   })
@@ -1086,7 +1123,8 @@ describe('red_proven, tier lowering, ENOTDIR ledgers and the retry cap', () => {
     const line = readVerifyLine(out)
     expect(line).toMatchObject({ verdict: 'FAIL', id: 'gate', commands: ['verify run'] })
     expect([line.tested, line.code]).toEqual([undefined, undefined])
-    expectNames(out, 'unmutated;')
+    // prose-pin-ok: the cause tells a model that fails unmutated from a stale fail row (R2, 'the last run failed').
+    expect(out).toBe('FAIL gate. the model fails unmutated; run `verify run` first')
     expect(code).toBe(1)
     expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified' })
   })
@@ -1220,7 +1258,7 @@ describe('the restore sweep never clobbers a user edit; Ctrl-C restores the file
       const lockWarning = readWarning(out.split('\n')[0])
       expect(lockWarning.subject).toBe(LOCK)
       expect(lockWarning.pid).toBeGreaterThan(0)
-      expectNames(lockWarning.detail, 'stale', '(not', 'alive)')
+      expect(staleLockOf(lockWarning.detail)).toEqual({ pid: lockWarning.pid, why: 'not alive' })
       const backupWarning = readWarning(out.split('\n')[1])
       expect(backupWarning.subject).toMatch(/^\.cswarm-mutant-backup\.\d+$/)
       expectNames(backupWarning.detail, 'src/dispatcher.mjs', 'changed', `${backupWarning.subject}.stale`)
@@ -1328,7 +1366,7 @@ describe('a timeout or a crash counts only on top of a real assertion kill', () 
   it('a real model with one timed-out mutant passes bounded (never exhaustive) and says so on the run line', { timeout: 150_000 }, async () => {
     const repo = hangRepo()
     const { code, out } = await cli(repo, 'run')
-    expect(readVerifyLine(out)).toMatchObject({ verdict: 'pass', id: 'gate', kind: 'block', tier: 'bounded', states: 3, counted: { timed_out: 1 } })
+    expect(readVerifyLine(out)).toMatchObject({ verdict: 'pass', id: 'gate', kind: 'block', tier: 'bounded', states: 3, counted: [['timed_out', 1]] })
     expect(code).toBe(0)
     expect(ledgerRow(repo)).toMatchObject({ status: 'pass', tier: 'bounded', red_proven: true, mutants: '5/5/5' })
   })
@@ -1380,7 +1418,7 @@ describe('grandchild processes are killed with their group; an open handle does 
     const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': HANG_DISP }, KID + dispatchModel())
     try {
       const report = await verifyRun(repo.root)
-      expect(readVerifyLine(report.lines[0]?.line ?? '').counted).toMatchObject({ timed_out: 1 })
+      expect(readVerifyLine(report.lines[0]?.line ?? '').counted).toEqual([['timed_out', 1]])
       expect(await until(() => kids(repo).every(pid => !alive(pid)), 2_000), `alive: ${kids(repo).filter(alive).join(',')}`).toBe(true)
     } finally {
       for (const pid of kids(repo)) if (alive(pid)) process.kill(pid, 'SIGKILL')
@@ -1481,7 +1519,7 @@ describe('one verify run per tree (an exclusive lock)', () => {
     const { code, out } = await cli(repo, 'run')
     const [warned, ran, ...rest] = out.split('\n')
     expect(readWarning(warned)).toMatchObject({ subject: LOCK, pid: dead })
-    expectNames(readWarning(warned).detail, 'stale', '(not', 'alive)')
+    expect(staleLockOf(readWarning(warned).detail)).toEqual({ pid: dead, why: 'not alive' })
     expectExhaustive(ran)
     expect(rest).toEqual([])
     expect(code).toBe(0)
@@ -1607,7 +1645,8 @@ describe('a runner that dies without a result is a crash, never a real kill', ()
   it('a blind model whose only "kill" is a mutant that exits the runner is INSENSITIVE, exit 1', async () => {
     const repo = dispatchRepo(['src/dispatcher.mjs'], { 'src/dispatcher.mjs': EXIT_DISP }, BLIND_DISP_MODEL)
     const { code, out } = await cli(repo, 'run')
-    expect(readVerifyLine(out)).toMatchObject({ verdict: 'FAIL', id: 'gate', code: 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', killed: 0, counted: {}, uncounted: { crashed: 1 } })
+    expect(readVerifyLine(out)).toMatchObject({ verdict: 'FAIL', id: 'gate', code: 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS', killed: 0, uncounted: [['crashed', 1]] })
+    expect(readVerifyLine(out).counted).toEqual([])
     expect(code).toBe(1)
     expect(ledgerRow(repo)).toMatchObject({ status: 'fail', red_proven: false })
   })
@@ -1620,7 +1659,7 @@ describe('a runner that dies without a result is a crash, never a real kill', ()
     expectNames((dead as Error).message, 'exited', 'result')
     repo.write('src/dispatcher.mjs', EXIT_DISP)
     const { code, out } = await cli(repo, 'run')
-    expect(readVerifyLine(out)).toMatchObject({ verdict: 'pass', id: 'gate', kind: 'block', tier: 'bounded', counted: { crashed: 1 } })
+    expect(readVerifyLine(out)).toMatchObject({ verdict: 'pass', id: 'gate', kind: 'block', tier: 'bounded', counted: [['crashed', 1]] })
     expect(code).toBe(0)
   })
 })
@@ -1662,7 +1701,9 @@ describe('a lock path that is not a readable lock file fails closed, never spins
           expect(res.hung, 'the run ignored its wait and kept spinning').toBe(false)
           const locked = readBroken(res.out.split('\n')[0])
           expect(locked.subject).toBe('VERIFY_LOCKED')
-          expectNames(locked.detail, LOCK, 'readable')
+          const unusableLock = unusableLockOf(locked.detail)
+          expect(unusableLock.path).toBe(join(repo.root, LOCK))
+          expect(unusableLock.waitedMs).toBeGreaterThanOrEqual(300)
           expect(res.code).toBe(1)
           expect(res.ms).toBeGreaterThanOrEqual(250)
           expect(lstatSync(lockAt(repo), { throwIfNoEntry: false })).toBeDefined()

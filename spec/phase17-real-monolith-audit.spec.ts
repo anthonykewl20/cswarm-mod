@@ -35,7 +35,7 @@ import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, pr
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
-import { cleanupTemp, expectNames, forbidNetwork, tempRepo } from './helpers'
+import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -1009,8 +1009,8 @@ describe('a review answer with no JSON object gets a whole-packet repair, not a 
     // The whole-packet repair is one instruction line naming every top-level field; the rows-only
     // repair is several lines (instruction, rules, missing/malformed ids).
     const repair = blockOf(ask, 'SCHEMA_REPAIR')
-    expect(repair).toHaveLength(1)
-    expectNames(repair[0] as string, 'verdict', 'spec_verdict', 'standards_verdict', 'fixes', 'summary', 'outcome_matrix', 'invariant_matrix', 'proof_matrix')
+    // prose-pin-ok: the reviewer agent reads this instruction verbatim; its cause and its ask for the whole packet are the contract.
+    expect(repair).toEqual(['Your answer held no JSON review packet. Reply with the complete review packet as exactly one JSON object, in the shape the review instructions above give: verdict, spec_verdict, standards_verdict, fixes, summary and the outcome_matrix, invariant_matrix and proof_matrix rows for every required id. Prose outside it is ignored.'])
     expect(run.result.status, run.result.reason).toBe('DONE')
     expect(readFileSync(join(repo.root, '.swarm', 'logs', 'reviewer-w1-answer.log'), 'utf8')).toContain(NO_JSON)
   })

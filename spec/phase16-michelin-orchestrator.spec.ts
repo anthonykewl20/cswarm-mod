@@ -638,7 +638,8 @@ describe('2 · SpecCard', () => {
       expect(packets.find(packet => packet.task_id === 'T1')?.spec_card).toEqual(TWO)
       const plan = readFileSync(options.outPath, 'utf8')
       expect(plan.match(/\[ONE-WAY DOOR\]/g)).toHaveLength(1)
-      expect(plan.split('\n').filter(line => line.includes('[ONE-WAY DOOR]')).map(line => line.endsWith(`: ${ONE.why}`))).toEqual([true])
+      // The label is the contract: it tells the reviewer why the door matters before the card's why.
+      expect(plan.split('\n').filter(line => line.includes('[ONE-WAY DOOR]'))).toEqual([`  - [ONE-WAY DOOR] hard to reverse once merged: ${ONE.why}`])
 
       initStagingWorktree(repo.root, MISSION_ID, head)
       await updateBoard(repo.root, draft => {
@@ -757,7 +758,8 @@ describe('2 · SpecCard', () => {
         return formatWakePrompt(question as Extract<SwarmEvent, { type: 'NEEDS_USER' }>, reduceUiState(state, { type: 'SWARM_EVENT', event: question }), 'n0nce')
       }
       // The callout names the one_way task ids after its colon, and only those.
-      expect(fieldsOf(/\[ONE-WAY DOOR\][^:]*: (T\d+(?:, T\d+)*)/, wake(plan.tasks).replace(/\s+/g, ' '))).toEqual(['T2'])
+      // Anchored on the whole label: the callout asks for review first, then names the doors.
+      expect(fieldsOf(/\[ONE-WAY DOOR\] hard to reverse once merged, review first: (T\d+(?:, T\d+)*)/, wake(plan.tasks).replace(/\s+/g, ' '))).toEqual(['T2'])
       expect(wake([progressTask('T1'), progressTask('T2')])).not.toContain('ONE-WAY')
     })
   })
