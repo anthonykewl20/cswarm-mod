@@ -5,7 +5,8 @@
 // stripping, framework-frame folding, a <=160-byte pass receipt and a <=2,000-byte failure digest
 // that always points at the raw 0600 log.
 import { spawn } from 'node:child_process'
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { constants as osConstants } from 'node:os'
 
@@ -145,6 +146,132 @@ export function withWorktreeCaches(env: NodeJS.ProcessEnv, cwd: string): NodeJS.
     return env
   }
   return { ...env, ...caches }
+}
+
+/**
+ * v0.2 (#139, design §3.8): Vite's cache dir (`node_modules/.vite`, where Vitest keeps
+ * `vitest/<hash>/results.json` and Vite its deps cache and command locks) follows only the config's
+ * `cacheDir`. No env variable sets it (vite dist/node/chunks/node.js:38370: `config.cacheDir`, else
+ * `<pkgDir>/node_modules/.vite`), and no CLI flag does: Vitest 5.1.2's cac rejects `--cacheDir`
+ * ("Unknown option"), its `--cache` takes no dir (dist/chunks/cac.DnNTZKhD.js:1164) and `cache.dir`
+ * is deprecated with no effect (dist/chunks/index.6pLw0FLK.js:9233); the Vite 8 CLI has no such flag
+ * (dist/node/cli.js:960-1062). In a worktree that link goes to the primary checkout's node_modules,
+ * so parallel verifies all write one Vite cache. A recognised vitest / vite command run in a cswarm
+ * worktree therefore gets `--config <wrapper>`: a generated config, kept under the worktree's git dir
+ * (removed with it, like WORKTREE_CACHE_ENV), that loads the project's own config unchanged and sets
+ * `cacheDir` to `<worktreeCacheDir>/vite`.
+ *
+ * Recognised (recogniseViteCommand), conservatively, as one simple command of plain tokens (letters,
+ * digits and `_ . / : = @ % + , -` only: no quotes, globs, `$`, pipes, `&&`, `;` or redirections):
+ * - an optional `npx`, `pnpm`, `pnpm exec`, `yarn` or `bunx` prefix, then `vitest`, `vite` or
+ *   `[./]node_modules/.bin/vitest|vite`;
+ * - vitest: any subcommand but `init` / `complete` (run, related, bench, list, watch, or filters);
+ * - vite: `build` only, every other token a flag, a `--flag=value` or the value of a known
+ *   value-taking flag (a bare token could be a root dir, which moves the config search).
+ * Never recognised, so left unchanged: any `-c` / `--config*` / `--no-config` / `-r` / `--root`
+ * (they choose the config themselves) or `--` token; a leading `VAR=value` assignment; and commands
+ * that run Vitest indirectly (`npm test`, `npm run test:unit`, `pnpm test`, a shell script). Those
+ * have no env-variable fallback (see above), so their Vite cache stays shared; their file-system
+ * module cache is still per worktree (VITEST_FS_MODULE_CACHE_PATH). Inline or file-based Vitest
+ * `projects` with their own `cacheDir` keep it.
+ */
+export const VITE_CACHE_SUBDIR = 'vite'
+/** v0.2 (#139): the subdirectory of worktreeCacheDir that holds the generated wrapper configs. */
+export const VITE_CONFIG_SUBDIR = 'vite-config'
+
+/** Vitest's config search, in its order (vitest dist/chunks/constants.DLYM6cZY.js:6-15). */
+const VITEST_CONFIG_FILES = ['vitest.config', 'vite.config'].flatMap(name => ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'].map(ext => name + ext))
+/** Vite's config search, in its order (vite dist/node/chunks/node.js:732 DEFAULT_CONFIG_FILES). */
+const VITE_CONFIG_FILES = ['vite.config.js', 'vite.config.mjs', 'vite.config.ts', 'vite.config.cjs', 'vite.config.mts', 'vite.config.cts']
+const PLAIN_COMMAND = /^[A-Za-z0-9_./:=@%+,\- \t]+$/
+const RUNNER_PREFIXES: readonly (readonly string[])[] = [['pnpm', 'exec'], ['npx'], ['pnpm'], ['yarn'], ['bunx']]
+const VITE_BINARY = /^(?:(?:\.\/)?node_modules\/\.bin\/)?(vitest|vite)$/
+/** vite build flags that always take a value (vite dist/node/cli.js:960, 1019). */
+const VITE_VALUE_FLAGS = new Set(['--base', '-l', '--logLevel', '-f', '--filter', '-m', '--mode', '--target', '--outDir', '--assetsDir', '--assetsInlineLimit'])
+
+function choosesOwnConfig(token: string): boolean {
+  return token === '--' || /^--(?:config|no-config|root)(?:$|[=A-Z])/.test(token) || /^-[A-Za-z]*[cr]/.test(token)
+}
+
+/** v0.2 (#139): `'vitest'` / `'vite'` when `cmd` is one the runner may append `--config` to, else undefined. */
+export function recogniseViteCommand(cmd: string): 'vitest' | 'vite' | undefined {
+  if (!PLAIN_COMMAND.test(cmd)) return undefined
+  const tokens = cmd.trim().split(/[ \t]+/)
+  const prefix = RUNNER_PREFIXES.find(words => words.every((word, i) => tokens[i] === word))
+  const rest = tokens.slice(prefix?.length ?? 0)
+  const tool = VITE_BINARY.exec(rest[0] ?? '')?.[1] as 'vitest' | 'vite' | undefined
+  const args = rest.slice(1)
+  if (tool === undefined || args.some(choosesOwnConfig)) return undefined
+  if (tool === 'vitest') return args[0] === 'init' || args[0] === 'complete' ? undefined : 'vitest'
+  if (args[0] !== 'build') return undefined
+  for (let i = 1; i < args.length; i++) {
+    const token = args[i] as string
+    if (!token.startsWith('-')) return undefined
+    if (VITE_VALUE_FLAGS.has(token)) i++
+  }
+  return 'vite'
+}
+
+/** v0.2 (#139): the project config `tool` would load from `cwd`, as an absolute path, else undefined. */
+export function findViteConfig(cwd: string, tool: 'vitest' | 'vite'): string | undefined {
+  for (const name of tool === 'vitest' ? VITEST_CONFIG_FILES : VITE_CONFIG_FILES) {
+    const path = join(cwd, name)
+    try {
+      if (statSync(path).isFile()) return path
+    } catch {
+      // Absent: try the next name.
+    }
+  }
+  return undefined
+}
+
+/**
+ * v0.2 (#139): the wrapper config's source. It loads `userConfig` (an object, a promise, or a function
+ * of Vite's config env) unchanged and returns it with `cacheDir` replaced; with no user config it is
+ * `{ cacheDir }` alone.
+ */
+export function viteCacheConfigSource(userConfig: string | undefined, cacheDir: string): string {
+  return [
+    '// Generated by cswarm (#139): the project config, with a per-worktree Vite cacheDir.',
+    userConfig === undefined ? 'const user = {}' : `import * as user from ${JSON.stringify(userConfig)}`,
+    `const cacheDir = ${JSON.stringify(cacheDir)}`,
+    'export default async (env) => {',
+    '  let config = user.default',
+    "  if (typeof config === 'function') config = await config(env)",
+    '  return { ...((await config) ?? {}), cacheDir }',
+    '}',
+    '',
+  ].join('\n')
+}
+
+function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * v0.2 (#139): `cmd` with ` --config <wrapper>` appended when it is a recognised vitest / vite command
+ * run in a cswarm worktree (the wrapper written first, 0600 in a 0700 dir); otherwise, or when the
+ * wrapper cannot be written, `cmd` unchanged. Nothing is written under node_modules.
+ */
+export function withWorktreeViteCache(cmd: string, cwd: string): string {
+  const tool = recogniseViteCommand(cmd)
+  const worktree = tool === undefined ? undefined : swarmWorktreeRoot(cwd)
+  const root = worktree === undefined ? undefined : worktreeCacheDir(worktree)
+  if (tool === undefined || root === undefined) return cmd
+  try {
+    const cacheDir = join(root, VITE_CACHE_SUBDIR)
+    const configDir = join(root, VITE_CONFIG_SUBDIR)
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+    mkdirSync(configDir, { recursive: true, mode: 0o700 })
+    const from = resolve(cwd)
+    const wrapper = join(configDir, `${tool}-${createHash('sha256').update(from).digest('hex').slice(0, 16)}.config.mjs`)
+    const temp = `${wrapper}.${process.pid}.tmp`
+    writeFileSync(temp, viteCacheConfigSource(findViteConfig(from, tool), cacheDir), { mode: 0o600 })
+    renameSync(temp, wrapper)
+    return `${cmd.trimEnd()} --config ${shellQuote(wrapper)}`
+  } catch {
+    return cmd
+  }
 }
 
 /**
@@ -502,7 +629,7 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   let killTimer: ReturnType<typeof setTimeout> | undefined
   let fdOpen = true
 
-  const child = spawn('/bin/sh', ['-c', options.cmd], {
+  const child = spawn('/bin/sh', ['-c', withWorktreeViteCache(options.cmd, cwd)], {
     cwd,
     detached: true,
     env: withWorktreeUvNoSync(withPythonPathPrefix(withPathPrefix(buildRunnerEnv(options.env ?? process.env, cwd), options.prependPath ?? []), options.pythonPath ?? []), cwd),
