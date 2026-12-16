@@ -212,7 +212,11 @@ describe('E11.1 until the in-task handoff (#35), a token-budget stop takes the t
     const decisions = run.board.decisions.map(item => item.decision)
     expect(run.result.status, decisions.join('\n')).toBe('DONE')
     expect(transport.inner.ids().filter(id => id.startsWith('w1-T1'))).toEqual(['w1-T1', 'w1-T1-gatefix'])
-    expect(decisions.filter(item => item.startsWith('TURN_LIMIT_CONTINUATION w1-T1:'))).toHaveLength(1)
+    const continued = decisions.filter(item => item.startsWith('TURN_LIMIT_CONTINUATION w1-T1:'))
+    expect(continued).toHaveLength(1)
+    // It names the budget it stopped on, not a turn count it never reached.
+    expect(continued[0]).toContain('token budget')
+    expect(continued[0]).not.toContain('40 turns')
     expect(repo.git('show', `swarm/${run.board.mission.mission_id}:${A}`)).toContain('done')
     expect(repo.git('show', `swarm/${run.board.mission.mission_id}:${B}`)).toContain('done')
   })

@@ -2647,6 +2647,8 @@ export class SwarmEngine {
     const touched = await changedPathsIn(worktree, packet.edit_targets)
     if (touched.length === 0) return undefined
     const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-turn-limit-verify.log`)
+    // #34: a first pass stopped at its token budget did not use up its turns.
+    const used = failureCodeOf(first.reason) === 'WORKER_FAILED' && first.reason.includes('ACTIVITY_TOKEN_BUDGET') ? 'its token budget' : `${lease.maxTurns} turns`
     const run = await runDeterministicCommand({
       cmd: packet.verify_cmd,
       cwd: worktree,
@@ -2665,7 +2667,7 @@ export class SwarmEngine {
       const files = touched
       const summary = oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-2).join(' | '), 300) || 'exit 0'
       await this.transact(draft => {
-        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits 0 (${summary}); submitted to the gates as DONE`, 600) })
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`TURN_LIMIT_CONTINUATION ${runId}: ${used} used with edits; verify exits 0 (${summary}); submitted to the gates as DONE`, 600) })
       })
       return { green: true, files, summary }
     }
@@ -2703,7 +2705,7 @@ export class SwarmEngine {
       const refused = async (why: string): Promise<undefined> => {
         const widening = [...(added.length > 0 ? [`windows ${added.join(', ')}`] : []), ...(hoisted.length > 0 ? [`test file(s) ${hoisted.map(item => item.file).join(', ')}`] : [])].join(' and ')
         await this.transact(draft => {
-          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits` : `SLICE_CONTINUATION ${runId}: reported FAILED`}; verify exits ${run.exitCode}; ${widening} do not fit one worker (${why}); no continuation: the task needs a split plan`, 600) })
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${used} used with edits` : `SLICE_CONTINUATION ${runId}: reported FAILED`}; verify exits ${run.exitCode}; ${widening} do not fit one worker (${why}); no continuation: the task needs a split plan`, 600) })
         })
         return undefined
       }
@@ -2741,7 +2743,7 @@ export class SwarmEngine {
       : oneLine(output.split('\n').filter(line => /fail|error|assert|expected|actual|not ok|exception/i.test(line)).slice(0, 12).join(' | '), 900) || oneLine(output.split('\n').filter(line => line.trim() !== '').slice(-6).join(' | '), 600)
     const handed = hoisted.map(item => `${item.file} (planned for ${item.owner}, which builds on ${taskId})`).join(', ')
     await this.transact(draft => {
-      const head = cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${lease.maxTurns} turns used with edits; verify exits ${run.exitCode}${selectsNone ? ' (verify selects no test)' : ''}` : added.length > 0 ? `SLICE_CONTINUATION ${runId}: reported FAILED; verify fails outside its edit_slices` : `DOWNSTREAM_TEST_CONTINUATION ${runId}: ${failureCodeOf(first.reason)}; verify fails in a later task's test file`
+      const head = cause === 'turn_limit' ? `TURN_LIMIT_CONTINUATION ${runId}: ${used} used with edits; verify exits ${run.exitCode}${selectsNone ? ' (verify selects no test)' : ''}` : added.length > 0 ? `SLICE_CONTINUATION ${runId}: reported FAILED; verify fails outside its edit_slices` : `DOWNSTREAM_TEST_CONTINUATION ${runId}: ${failureCodeOf(first.reason)}; verify fails in a later task's test file`
       draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${head}; ${added.length === 0 ? 'no new window' : `windows added: ${added.join(', ')}`}${hoisted.length === 0 ? '' : `; TEST_OWNERSHIP_HOIST: ${handed} joined its edit_targets`}`, 600) })
     })
     // v0.1.18: the stop names the failing tests no task may edit, so a final stop says what scope is missing.
@@ -2749,7 +2751,7 @@ export class SwarmEngine {
     const hoistNote = hoisted.length === 0 ? '' : `; ${handed} now in its edit_targets: update only the assertions this task's change flips`
     const stop =
       cause === 'turn_limit'
-        ? new Stop('FAILED', `WORKER_TURN_LIMIT: ${taskId}: ${runId} used ${lease.maxTurns} turns before DONE; \`${packet.verify_cmd}\` exits ${run.exitCode}: ${failing || 'see the log'}${hoistNote}${outsideNote}`, taskId, relative(this.repoRoot, logPath))
+        ? new Stop('FAILED', `WORKER_TURN_LIMIT: ${taskId}: ${runId} used ${used} before DONE; \`${packet.verify_cmd}\` exits ${run.exitCode}: ${failing || 'see the log'}${hoistNote}${outsideNote}`, taskId, relative(this.repoRoot, logPath))
         : added.length > 0
           ? new Stop('FAILED', `WORKER_OUTSIDE_SLICES: ${taskId}: ${runId} reported FAILED; \`${packet.verify_cmd}\` exits ${run.exitCode} in ${added.join(', ')}, outside its edit_slices: ${failing || 'see the log'}${hoistNote}${outsideNote}`, taskId, relative(this.repoRoot, logPath))
           : new Stop('FAILED', `WORKER_DOWNSTREAM_TESTS: ${taskId}: \`${packet.verify_cmd}\` exits ${run.exitCode} in a later task's test file: ${failing || 'see the log'}${hoistNote}${outsideNote}`, taskId, relative(this.repoRoot, logPath))
