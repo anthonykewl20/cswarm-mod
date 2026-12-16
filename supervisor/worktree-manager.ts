@@ -3,7 +3,7 @@
 //   staging   refs/heads/swarm/<mission_id>                 checked out at <repo>/.swarm/wt/_staging
 //   workers   refs/heads/swarm-wt/<mission_id>/<worker_id>  checked out at <repo>/.swarm/wt/<worker_id>
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { constants as fsConstants } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -840,8 +840,13 @@ function* capturePartialDiffOp(repoRoot: string, taskId: string, worktreePath: s
     const rawIndex = (yield* mustGitOp(worktreePath, ['rev-parse', '--git-path', 'index'])).trim()
     const sourceIndex = isAbsolute(rawIndex) ? rawIndex : resolve(worktreePath, rawIndex)
     const env = { GIT_INDEX_FILE: tempIndex }
-    if (existsSync(sourceIndex)) copyFileSync(sourceIndex, tempIndex)
-    else yield* mustGitOp(worktreePath, ['read-tree', 'HEAD'], 'GIT_FAILED', env)
+    if (existsSync(sourceIndex)) {
+      copyFileSync(sourceIndex, tempIndex)
+      // Keep the index's own mtime: git trusts a cached stat only for entries older than the index
+      // file, so a fresh mtime would hide an edit made in the second the index was last written.
+      const { atime, mtime } = statSync(sourceIndex)
+      utimesSync(tempIndex, atime, mtime)
+    } else yield* mustGitOp(worktreePath, ['read-tree', 'HEAD'], 'GIT_FAILED', env)
     yield* mustGitOp(worktreePath, ['add', '-A', '--', ...NOT_SWARM], 'GIT_FAILED', env)
     // A broad .gitignore rule in the target repo must never drop an assigned edit target.
     const forced = existingEditTargets(worktreePath, editTargets ?? [])
