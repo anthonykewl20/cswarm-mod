@@ -9,6 +9,7 @@ import { checkGhReadRequest } from '../shared/gh-policy'
 import { WORKER_CAPABILITIES } from '../shared/task-audit'
 import { TOOL_TITLES, cswarmToolOf, toolRowSummary } from '../shared/tool-row'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
+import type { NdjsonItem } from '../shared/ndjson'
 import { thrownText } from '../shared/safe-json'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
@@ -60,6 +61,8 @@ const GH_READ_TIMEOUT_MS = 90_000
 /** How long dispatch_swarm waits for the plan before answering without it. */
 const PLAN_WAIT_MS = 15 * 60_000
 const STDERR_TAIL_CHARS = 2_000
+/** #81: the most characters one intake debug-log line keeps. */
+const INTAKE_LOG_MAX = 500
 
 /**
  * The tools a strict Main Chat keeps (besides every cswarm-mod tool and every third-party MCP
@@ -201,6 +204,8 @@ type LiveRun = {
   plan: string | null
   planWaiters: ((plan: string | null) => void)[]
   stderrTail: string
+  /** #81: stdout lines the intake dropped (not JSON, not a valid event, or their handling threw). */
+  dropped: number
 }
 let live: LiveRun | null = null
 
@@ -407,6 +412,7 @@ async function launchSupervisor(
     plan: null,
     planWaiters: [],
     stderrTail: '',
+    dropped: 0,
   }
   live = run
   await update($, control, current => ({
@@ -426,7 +432,7 @@ async function launchSupervisor(
     })
     .catch(() => ({ isPlaced: false as const }))
   await dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
-  $.clock.after(0, () => void pump($, run).catch(() => undefined))
+  schedulePump($, run)
   return { ok: true, run }
 }
 
@@ -436,7 +442,42 @@ function settlePlan(run: LiveRun, plan: string | null): void {
   for (const resolve of waiters) resolve(run.plan)
 }
 
-/** One read of the supervisor's output, then the next on a fresh timer (work that outlives a hook). */
+/** The next read of the supervisor's output, on a fresh timer (work that outlives a hook). */
+function schedulePump($: Dollar, run: LiveRun): void {
+  $.clock.after(0, () => void pump($, run).catch(error => debugLog($, `cswarm · intake: the pump failed: ${messageOf(error)}`)))
+}
+
+/** One line to the Mod debug log, never to the transcript; a failure to log is never fatal. */
+function debugLog($: Dollar, text: string): void {
+  try {
+    void Promise.resolve($.ui.log(text.replace(/[\r\n]+/g, ' ').slice(0, INTAKE_LOG_MAX), { to: 'debug' })).catch(() => undefined)
+  } catch {
+    // Logging is best effort.
+  }
+}
+
+/**
+ * #81 (design §3.10): one stdout item through the intake. A line that is not an event, one cut
+ * short or over the size limit, or one whose handling throws, is counted and logged as a drop;
+ * it never stops the pump.
+ */
+async function intake($: Dollar, run: LiveRun, item: NdjsonItem): Promise<void> {
+  let why: string | null
+  if (item.kind === 'overflow') why = `line ${item.lineNumber} over ${item.maxLineLength} chars (${item.length})`
+  else if (item.kind === 'truncated') why = `line ${item.lineNumber} cut short at exit (${item.partial.length} chars)`
+  else {
+    try {
+      why = await onLine($, run, item.line)
+    } catch (error) {
+      why = `line ${item.lineNumber} handling threw: ${messageOf(error)}`
+    }
+  }
+  if (why === null) return
+  run.dropped += 1
+  debugLog($, `cswarm · intake dropped line ${run.dropped} (${run.missionId}): ${why}`)
+}
+
+/** One read of the supervisor's output, then the next on a fresh timer, whatever the lines did. */
 async function pump($: Dollar, run: LiveRun): Promise<void> {
   if (live !== run) return
   let piece: Awaited<ReturnType<Dollar['process']['read']>>
@@ -447,25 +488,29 @@ async function pump($: Dollar, run: LiveRun): Promise<void> {
     return
   }
   if ('exit' in piece) {
-    for (const item of run.buffer.flush()) if (item.kind === 'line') await onLine($, run, item.line)
+    for (const item of run.buffer.flush()) await intake($, run, item)
     await onExit($, run, piece.exit)
     return
   }
-  if ('text' in piece) {
-    if (piece.stream === 'stdout') {
-      for (const item of run.buffer.push(piece.text)) if (item.kind === 'line') await onLine($, run, item.line)
-    } else {
-      run.stderrTail = `${run.stderrTail}${piece.text}`.slice(-STDERR_TAIL_CHARS)
+  try {
+    if ('text' in piece) {
+      if (piece.stream === 'stdout') {
+        for (const item of run.buffer.push(piece.text)) await intake($, run, item)
+      } else {
+        run.stderrTail = `${run.stderrTail}${piece.text}`.slice(-STDERR_TAIL_CHARS)
+      }
     }
+  } finally {
+    schedulePump($, run)
   }
-  $.clock.after(0, () => void pump($, run).catch(() => undefined))
 }
 
-async function onLine($: Dollar, run: LiveRun, line: string): Promise<void> {
+/** Handles one stdout line; answers why it was dropped, or null when it was used. */
+async function onLine($: Dollar, run: LiveRun, line: string): Promise<string | null> {
   const parsed = parseNdjsonLine(line)
-  if (!parsed.ok) return
+  if (!parsed.ok) return `not JSON: ${parsed.error}`
   const checked = validateSwarmEvent(parsed.value)
-  if (!checked.ok) return
+  if (!checked.ok) return `not a valid event: ${checked.errors.slice(0, 3).join('; ')}`
   const event = checked.value
   const state = await dispatch($, { type: 'SWARM_EVENT', event })
   if (event.type === 'PROGRESS' && event.plan !== undefined && run.plan === null) {
@@ -478,7 +523,8 @@ async function onLine($: Dollar, run: LiveRun, line: string): Promise<void> {
     $.ui.toast(`cswarm · wave ${event.from_wave} -> ${event.to_wave} of ${event.total_waves}: fresh orchestrator`, { place: 'bar', key: 'cswarm-wave', priority: 'low' })
   }
   if (event.type === 'DONE' || event.type === 'BLOCKED' || event.type === 'NEEDS_USER') {
-    if (run.terminalSeen) return
+    // A repeated terminal event was used once already: ignored, not a drop.
+    if (run.terminalSeen) return null
     run.terminalSeen = true
     settlePlan(run, null)
     // An abort the person asked for is reported by the abort itself, not by a wake-up.
@@ -487,10 +533,11 @@ async function onLine($: Dollar, run: LiveRun, line: string): Promise<void> {
         ...current,
         terminalSeen: true,
       }))
-      return
+      return null
     }
     await wakeMainChat($, event, state)
   }
+  return null
 }
 
 async function readExecutionPlan($: Dollar, plan: NonNullable<Extract<SwarmEvent, { type: 'PROGRESS' }>['plan']>, missionId: string | null): Promise<string> {

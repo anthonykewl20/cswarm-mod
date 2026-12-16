@@ -132,6 +132,10 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   const statuses: (string | undefined)[] = []
   const toasts: { text: string | undefined; key?: string }[] = []
   const logs: string[] = []
+  /** #81: lines sent to the Mod debug log (`to: 'debug'`), kept apart from the transcript's. */
+  const debugLogs: string[] = []
+  /** #81: faults to inject; `uiWriteDenials` makes that many next writes of the UI atom reject (a throwing dispatch). */
+  const faults = { uiWriteDenials: 0 }
   const opens: string[] = []
   /** Every ui.open's arguments: the geometry each dashboard open asks for. */
   const openArgs: { id: string; rows?: number; columns?: number }[] = []
@@ -162,8 +166,15 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   })
   on('process.signal', (_, e) => (signals.push(`${e.signal}:${e.to ?? 'child'}`), { value: undefined }))
   on('ui.status', (_, e) => (statuses.push(e.text), { value: undefined }))
+  on('state.set', (_, e, next) => {
+    if (faults.uiWriteDenials > 0 && e.key === 'ui') {
+      faults.uiWriteDenials -= 1
+      return { deny: 'UI_WRITE_FAULT' }
+    }
+    return next(e)
+  })
   on('ui.toast', (_, e) => (toasts.push({ text: e.text, ...(e.key === undefined ? {} : { key: e.key }) }), { value: undefined }))
-  on('ui.log', (_, e) => (logs.push(e.text), { value: undefined }))
+  on('ui.log', (_, e) => ((e.to === 'debug' ? debugLogs : logs).push(e.text), { value: undefined }))
   on('ui.notice', () => ({ value: undefined }))
   on('ui.open', (_, e) => (opens.push(e.id), openArgs.push({ id: e.id, ...(e.rows === undefined ? {} : { rows: e.rows }), ...(e.columns === undefined ? {} : { columns: e.columns }) }), { value: options.isPlaced === false ? { isPlaced: false, reason: 'no surface' } : { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
@@ -177,7 +188,7 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
     await clock.settle()
     await clock.settle()
   }
-  return { schemas, titles, origins, clock, runs, stdins, prompts, statuses, toasts, logs, opens, openArgs, signals, tools, commands, opened, feed }
+  return { schemas, titles, origins, clock, runs, stdins, prompts, statuses, toasts, logs, debugLogs, faults, opens, openArgs, signals, tools, commands, opened, feed }
 }
 
 const cliOf = (runs: string[][]) => runs.map(argv => argv[2])
@@ -624,6 +635,46 @@ describe('event pump and wake-ups', () => {
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     await h.clock.advance(60_000)
     expect(h.prompts).toHaveLength(2)
+  })
+})
+
+describe('event intake (#81)', () => {
+  async function launched($: Engine, on: On) {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent)
+    return h
+  }
+  const dropNumbers = (lines: string[]) => lines.map(line => /dropped line (\d+)/.exec(line)?.[1])
+
+  test('a dispatch that throws once does not stop intake: a later DONE still wakes Main Chat', async ($, on) => {
+    const h = await launched($, on)
+    expect(h.prompts).toHaveLength(1)
+    h.faults.uiWriteDenials = 1
+    await h.feed(progressEvent)
+    expect(h.faults.uiWriteDenials).toBe(0)
+    await h.feed(doneEvent)
+    expect(h.prompts).toHaveLength(2)
+    expect(h.prompts[1]?.text).toMatch(/^\[cswarm wake-up [a-z0-9]+\]/)
+    expect(dropNumbers(h.debugLogs)).toEqual(['1'])
+    expect(h.debugLogs[0]).toContain('UI_WRITE_FAULT')
+  })
+
+  test('every dropped line is counted and logged to the debug log, never the transcript', async ($, on) => {
+    const h = await launched($, on)
+    const logsBefore = [...h.logs]
+    await h.feed({ stream: 'stdout', text: 'not json at all\n' }, { stream: 'stdout', text: `${JSON.stringify({ type: 'PROGRESS', at: AT })}\n` })
+    await h.feed(progressEvent)
+    expect(dropNumbers(h.debugLogs)).toEqual(['1', '2'])
+    expect(h.debugLogs.every(line => line.includes(MISSION_ID))).toBe(true)
+    // A final line cut short by the exit is a drop too.
+    await h.feed({ stream: 'stdout', text: '{"type":"DO' }, { exit: { code: 0, signal: null } })
+    expect(dropNumbers(h.debugLogs)).toEqual(['1', '2', '3'])
+    expect(h.debugLogs.every(line => !/[\n\r]/.test(line))).toBe(true)
+    expect(h.logs).toEqual(logsBefore)
   })
 })
 
