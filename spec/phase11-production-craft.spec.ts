@@ -705,7 +705,7 @@ describe('config-aware import resolution', () => {
 // FEAT-33: worktree toolchain
 
 describe('worktree dependency links', () => {
-  it('links untracked node_modules / vendor, excludes them once, keeps status clean, and unlinks first on teardown', () => {
+  it('links untracked node_modules / vendor, excludes them once, keeps status clean, and unlinks first on teardown', async () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     repo.write('vendor/tracked.php', '<?php\n')
@@ -727,10 +727,10 @@ describe('worktree dependency links', () => {
     expect(text).not.toContain('/node_modules/')
     expect(repo.git('-C', staging.worktreePath, 'status', '--porcelain')).toBe('')
 
-    const worker = createWorkerWorktree(repo.root, MISSION_ID, 'w1-T1')
+    const worker = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-T1')
     expect(lstatSync(join(worker.worktreePath, 'node_modules')).isSymbolicLink()).toBe(true)
     expect(readFileSync(exclude, 'utf8').split('\n').filter(line => line === DEPS_EXCLUDE_MARKER)).toHaveLength(1)
-    abortAndCleanupWorker(repo.root, MISSION_ID, 'T1', 'w1-T1', base)
+    await abortAndCleanupWorker(repo.root, MISSION_ID, 'T1', 'w1-T1', base)
     teardownStagingWorktree(repo.root, MISSION_ID)
     expect(existsSync(worker.worktreePath)).toBe(false)
     expect(existsSync(staging.worktreePath)).toBe(false)

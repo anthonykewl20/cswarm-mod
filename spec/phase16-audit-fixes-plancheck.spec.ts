@@ -1412,7 +1412,7 @@ describe('W1-A r4 F31/F34 (integration): linear spawn-rm scan; plant survivors Q
   })
 
   it('F34 Q12 (tripwire, not a proof): restoreStaging reports a git failure through thrownText, never String(error)', () => {
-    const body = /function restoreStaging\([\s\S]*?\n}\n/.exec(READ('supervisor/worktree-manager.ts'))?.[0] ?? ''
+    const body = /function\* restoreStagingOp\([\s\S]*?\n}\n/.exec(READ('supervisor/worktree-manager.ts'))?.[0] ?? ''
     expect(body).toContain('return thrownText(error).split')
     expect(body).not.toMatch(/String\(error\)/)
   })

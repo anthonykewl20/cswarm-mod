@@ -1225,7 +1225,7 @@ export class SwarmEngine {
    * board before the transport starts it, so a supervisor killed mid-run (SIGKILL, a lost host)
    * still leaves a row that `abort` / orphan cleanup closes as ABORTED / PARTIAL_ON_ABORT.
    */
-  private async runAgent(input: AgentTransportRequest): Promise<AgentTransportResult> {
+  private async runAgent(input: AgentTransportRequest, onSent?: () => void): Promise<AgentTransportResult> {
     // v0.1.16: with verification on, a worker may also write verify/ledger.tsv and verify/models/*.model.mjs.
     let request: AgentTransportRequest = input.task !== undefined && !this.verificationDisabled() ? { ...input, verifyOutputs: true } : input
     // v0.1.18: a coder's failing run_verify names whose each failing test is (its own, a later task's, nobody's).
@@ -1247,7 +1247,9 @@ export class SwarmEngine {
       startedAt: this.now().toISOString(),
     })
     await this.recordLedger(active)
-    return this.transport.runAgent(request)
+    const running = this.transport.runAgent(request)
+    onSent?.()
+    return running
   }
 
   // -------------------------------------------------------------------------------------------
@@ -1826,7 +1828,7 @@ export class SwarmEngine {
 
   private verifyProbeOptions(): VerifyProbeOptions {
     const cwd = stagingWorktreePath(this.repoRoot)
-    return { cwd, cache: this.verifyProbeCache, logDir: join(this.repoRoot, '.swarm', 'logs'), ...toolchainEnv(cwd, this.repoRoot), signal: this.controller.signal, afterRun: () => void restoreCleanWorktree(cwd) }
+    return { cwd, cache: this.verifyProbeCache, logDir: join(this.repoRoot, '.swarm', 'logs'), ...toolchainEnv(cwd, this.repoRoot), signal: this.controller.signal, afterRun: () => restoreCleanWorktree(cwd) }
   }
 
   private async planInitial(runId: string, tasks: Record<string, unknown>[]): Promise<unknown> {
@@ -1995,7 +1997,7 @@ export class SwarmEngine {
     // MERGING -> MERGED
     await this.setWavePhase(wave, 'MERGING')
     this.emitWave(wave, 'MERGING', `wave ${wave}: merging`)
-    const merged = finalizeWaveStagingHead(this.repoRoot, this.missionId)
+    const merged = await finalizeWaveStagingHead(this.repoRoot, this.missionId)
     // v0.1.16: the wave's VERIFIED PR-* rows are checkpointed at its swarm/<id> commit on disk now.
     stampVerifiedCommit(this.ledger(), merged)
     this.saveLedger()
@@ -2088,6 +2090,9 @@ export class SwarmEngine {
   private async runAndMerge(wave: number, taskIds: readonly string[], role: LedgerRole): Promise<void> {
     const order = [...taskIds]
     const barriers = new Map<string, Promise<void>>()
+    // #21: a sibling's warm-up window opens once the leader's agent request is sent, not while the
+    // leader still sets up its worktree (async git no longer blocks the loop through that).
+    const leaderStarts = new Map<string, Promise<void>>()
     const slots = new Map<string, SiblingSlot>(order.map(id => [id, { taskId: id, controller: new AbortController(), settled: false }]))
     // v0.1.16: a systemic blocker (missing tool, env, credential or spec) stops every sibling that has
     // not edited a file yet: they would hit the same wall. Siblings with edits finish and may merge.
@@ -2106,12 +2111,20 @@ export class SwarmEngine {
       const leaderWarm = barriers.get(tier)
       if (leaderWarm === undefined) {
         let open: () => void = () => undefined
+        let started: () => void = () => undefined
         barriers.set(tier, new Promise<void>(resolve => (open = resolve)))
-        return this.runWorkerWithRetry(wave, id, role, open, slot).finally(open).then(outcome => onSettled(id, outcome))
+        leaderStarts.set(tier, new Promise<void>(resolve => (started = resolve)))
+        // Every way the leader ends (cancelled, refused, stopped, thrown) releases both: no sibling waits forever.
+        return this.runWorkerWithRetry(wave, id, role, open, slot, started)
+          .finally(() => {
+            started()
+            open()
+          })
+          .then(outcome => onSettled(id, outcome))
       }
       // No barrier (offline tests): start in task order, exactly as the leader did.
       if (this.warmupTimeoutMs <= 0) return this.runWorkerWithRetry(wave, id, role, undefined, slot).then(outcome => onSettled(id, outcome))
-      return this.awaitCacheWarmup(leaderWarm).then(() => this.runWorkerWithRetry(wave, id, role, undefined, slot)).then(outcome => onSettled(id, outcome))
+      return this.awaitCacheWarmup(leaderStarts.get(tier) as Promise<void>, leaderWarm).then(() => this.runWorkerWithRetry(wave, id, role, undefined, slot)).then(outcome => onSettled(id, outcome))
     })
     const settled = await Promise.all(jobs)
     const ready = settled.filter((item): item is Extract<WorkerOutcome, { kind: 'READY' }> => item.kind === 'READY')
@@ -2135,7 +2148,7 @@ export class SwarmEngine {
       this.throwIfAborted()
       const item = ready.find(entry => entry.taskId === id)
       if (item === undefined) continue
-      const result = mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet, { verifyOutputs: !this.verificationDisabled() })
+      const result = await mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet, { verifyOutputs: !this.verificationDisabled() })
       if (!result.ok) {
         await this.setTask(id, { status: 'FAILED', current_action: '' }, `${id}: ${result.code}`)
         for (const rest of ready.filter(entry => order.indexOf(entry.taskId) > order.indexOf(id))) await this.discardWorker(rest.lease, 'not merged: an earlier merge failed')
@@ -2176,7 +2189,7 @@ export class SwarmEngine {
         await this.discardWorker(item.lease, 'not merged: the wave stopped')
         continue
       }
-      const result = mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet, { verifyOutputs: !this.verificationDisabled() })
+      const result = await mergeWorkerIntoStaging(this.repoRoot, this.missionId, item.lease.packet, { verifyOutputs: !this.verificationDisabled() })
       if (!result.ok) {
         failed = true
         await this.discardWorker(item.lease, `not merged: ${result.code}`)
@@ -2219,20 +2232,26 @@ export class SwarmEngine {
 
   private async discardWorker(lease: SpawnLease, why: string): Promise<void> {
     try {
-      abortAndCleanupWorker(this.repoRoot, this.missionId, lease.taskId, lease.workerId, lease.stagingHead, lease.editTargets)
+      await abortAndCleanupWorker(this.repoRoot, this.missionId, lease.taskId, lease.workerId, lease.stagingHead, lease.editTargets)
     } catch {
       // Best effort: the partial diff is evidence, not a gate.
     }
     await this.setTask(lease.taskId, { status: 'ABORTED', current_action: '' }, `${lease.taskId}: ${why}`)
   }
 
-  /** Resolves when the tier leader's cache write committed, the timeout passed, or the run stopped. */
-  private async awaitCacheWarmup(leaderWarm: Promise<void>): Promise<void> {
-    if (this.warmupTimeoutMs <= 0) return
+  /**
+   * Resolves when the tier leader's cache write committed, the timeout passed, or the run stopped.
+   * The timeout counts from the leader's agent request, not from its worktree setup.
+   */
+  private async awaitCacheWarmup(leaderStarted: Promise<void>, leaderWarm: Promise<void>): Promise<void> {
+    if (this.warmupTimeoutMs <= 0 || this.controller.signal.aborted) return
     const stopWait = new AbortController()
     const onAbort = (): void => stopWait.abort()
     this.controller.signal.addEventListener('abort', onAbort, { once: true })
+    const stopped = new Promise<void>(resolve => stopWait.signal.addEventListener('abort', () => resolve(), { once: true }))
     try {
+      await Promise.race([leaderStarted, stopped])
+      if (stopWait.signal.aborted) return
       await Promise.race([leaderWarm, sleep(this.warmupTimeoutMs, stopWait.signal)])
     } finally {
       stopWait.abort()
@@ -2240,8 +2259,8 @@ export class SwarmEngine {
     }
   }
 
-  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, onFirstUsage?: () => void, slot?: SiblingSlot): Promise<WorkerOutcome> {
-    let outcome = await this.runWorker(wave, taskId, role, 0, onFirstUsage, slot)
+  private async runWorkerWithRetry(wave: number, taskId: string, role: LedgerRole, onFirstUsage?: () => void, slot?: SiblingSlot, onStarted?: () => void): Promise<WorkerOutcome> {
+    let outcome = await this.runWorker(wave, taskId, role, 0, onFirstUsage, slot, onStarted)
     for (let attempt = 1; outcome.kind === 'NEED_CONTEXT'; attempt++) {
       if (attempt > MAX_NEED_CONTEXT_RETRIES) {
         return { kind: 'STOP', stop: new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} still needs ${outcome.missing.join(', ') || 'unnamed files'} after ${MAX_NEED_CONTEXT_RETRIES} re-measured retry`, taskId) }
@@ -2317,7 +2336,7 @@ export class SwarmEngine {
     return undefined
   }
 
-  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number, onFirstUsage?: () => void, slot?: SiblingSlot): Promise<WorkerOutcome> {
+  private async runWorker(wave: number, taskId: string, role: LedgerRole, attempt: number, onFirstUsage?: () => void, slot?: SiblingSlot, onStarted?: () => void): Promise<WorkerOutcome> {
     if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
     if (slot?.controller.signal.aborted === true) {
       onFirstUsage?.()
@@ -2356,7 +2375,13 @@ export class SwarmEngine {
     let cleanupTargets = lease.editTargets
     try {
       const packet = lease.packet
-      const worktree = createWorkerWorktree(this.repoRoot, this.missionId, lease.workerId)
+      const worktree = await createWorkerWorktree(this.repoRoot, this.missionId, lease.workerId)
+      // Fail-fast again: a sibling may stop while git sets up the worktree (the finally cleans it).
+      if (isCancelled(slot)) {
+        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first' }, `${taskId}: cancelled before it started`)
+        verdict = { kind: 'CANCELLED', taskId }
+        return verdict
+      }
       await this.setTask(taskId, { status: 'ACTIVE', current_action: 'starting', turn: 0, step_context_tokens: 0 }, `${taskId}: started (${runId})`)
       const board = readBoard(this.repoRoot)
       const files = loadInjectedFiles(this.repoRoot, lease.stagingHead, packet)
@@ -2389,7 +2414,8 @@ export class SwarmEngine {
           this.emit(event)
         },
         onProgress: patch => this.liveProgress(live, patch),
-      })
+        // The request is with the transport: the siblings' warm-up window starts now.
+      }, onStarted)
       peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: Math.max(live.peak_step_context_tokens, result.breaker?.peak_step_context_tokens ?? 0) }
       await this.recordLedger(result.ledgerEntry)
       if (isCancelled(slot) && !this.controller.signal.aborted) {
@@ -2460,7 +2486,7 @@ export class SwarmEngine {
       }
       if (!keepWorktree) {
         try {
-          abortAndCleanupWorker(this.repoRoot, this.missionId, taskId, lease.workerId, lease.stagingHead, cleanupTargets)
+          await abortAndCleanupWorker(this.repoRoot, this.missionId, taskId, lease.workerId, lease.stagingHead, cleanupTargets)
         } catch {
           // Nothing left to clean.
         }
@@ -2503,7 +2529,7 @@ export class SwarmEngine {
   }
 
   private async supervisorVerifyClaim(worktree: string, packet: TaskPacket, runId: string): Promise<{ files: string[]; summary: string } | undefined> {
-    const touched = changedPathsIn(worktree, packet.edit_targets)
+    const touched = await changedPathsIn(worktree, packet.edit_targets)
     if (touched.length === 0) return undefined
     const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-supervisor-verify.log`)
     const run = await runDeterministicCommand({
@@ -2531,7 +2557,7 @@ export class SwarmEngine {
     const packet = lease.packet
     const taskId = lease.taskId
     const worktree = join(this.repoRoot, '.swarm', 'wt', lease.workerId)
-    const touched = changedPathsIn(worktree, packet.edit_targets)
+    const touched = await changedPathsIn(worktree, packet.edit_targets)
     if (touched.length === 0) return undefined
     const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-turn-limit-verify.log`)
     const run = await runDeterministicCommand({
@@ -2943,7 +2969,7 @@ export class SwarmEngine {
     if (blocker !== undefined && blocker.kind !== 'missing_slice') {
       const code = workerBlockerCode(blocker.kind)
       // v0.1.16: the result file is the blocker's structured receipt, not "no JSON packet".
-      this.writeResult(runId, blockerReceipt({ code, kind: blocker.kind, reason: blocker.summary, turn: result.breaker?.turns_completed ?? null, files_touched: this.filesTouched(lease.workerId), requested_paths: blocker.requested_paths, outcome: result.outcome }))
+      this.writeResult(runId, blockerReceipt({ code, kind: blocker.kind, reason: blocker.summary, turn: result.breaker?.turns_completed ?? null, files_touched: await this.filesTouched(lease.workerId), requested_paths: blocker.requested_paths, outcome: result.outcome }))
       const offMissionVerify = blocker.kind === 'broken_toolchain' && isOffMissionVerify(packet.verify_cmd, this.missionVerifyCmds())
       if (offMissionVerify) this.qualityOf(taskId).brokenToolchainOffMission = true
       await this.setTask(taskId, { status: 'FAILED', current_action: `blocked: ${blocker.kind}: ${blocker.summary}`, ...peak }, `${taskId}: ${code}`)
@@ -3100,7 +3126,7 @@ export class SwarmEngine {
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`UNVERIFIED_FINAL_EDIT: ${runId} edited after its last passing run_verify; the gate verified the final bytes itself (exit 0)`, 600) })
       })
     }
-    const commit = commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`, { verifyOutputs: !disabled })
+    const commit = await commitWorkerEditTargets(this.repoRoot, this.missionId, packet, `cswarm(${this.missionId}): ${taskId} ${packet.title}`, { verifyOutputs: !disabled })
     await this.setTask(taskId, { status: 'VERIFYING', current_action: commit.committed ? 'verified; awaiting merge' : 'verified; no changes' }, `${taskId}: verified`)
     return { kind: 'READY', taskId, lease }
   }
@@ -4152,7 +4178,7 @@ export class SwarmEngine {
   }
 
   /** Paths a worker's worktree changed (best effort, for a blocker receipt). */
-  private filesTouched(workerId: string): string[] {
+  private filesTouched(workerId: string): Promise<string[]> {
     return worktreeChangedPaths(join(this.repoRoot, '.swarm', 'wt', workerId))
   }
 
@@ -5820,7 +5846,7 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
     try {
       const fork = workerForkPoint(repoRoot, missionId, workerId) ?? board.base_commit
       const taskId = task?.task_id ?? workerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)
-      const cleanup = abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork)
+      const cleanup = await abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork)
       cleaned.push(workerId)
       const diff = partialDiffPath(repoRoot, taskId)
       if (cleanup.partialDiff !== undefined && existsSync(diff)) diffs.push(relative(repoRoot, diff))

@@ -146,7 +146,21 @@ describe('a gate error mid-wave', () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n', 'src/b.ts': 'export const b = 0\n' })
     const mission = missionOf(anchorOf(['OC-1', 'OC-2'], []))
     const cands = [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.ts'], satisfies_outcomes: ['OC-2'] })]
-    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, cands) })
+    // #21: git no longer blocks the event loop, so an instant T2 could pass its own gates before T1's
+    // stop lands. T2 stays in flight until it is cancelled (8 s cap), so the race is not left to timing.
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, cands),
+      worker: async req => {
+        if ((req.task as TaskPacket).task_id === 'T2') {
+          await new Promise<void>(resolve => {
+            if (req.signal?.aborted === true) return resolve()
+            const timer = setTimeout(resolve, 8_000)
+            req.signal?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true })
+          })
+        }
+        return doneWorker(req)
+      },
+    })
     const events: SwarmEvent[] = []
     const engine = engineFor(repo, transport, events)
     const detail = '$.tasks["T1"].current_action: 326 chars exceeds the 120-char limit'
@@ -267,6 +281,49 @@ describe('per-tier prompt-cache warm-up barrier', () => {
     })
     expect((await runMission(second.repo, second.mission, instant, { cacheWarmupTimeoutMs: 0 })).result.status).toBe('DONE')
     expect(quick['w1-T2:start'] as number).toBeLessThan(quick['w1-T1:end'] as number)
+  })
+
+  it('the warm-up window opens when the leader request is sent, not while the leader is still setting up (#21)', { timeout: SLOW }, async () => {
+    const { repo, mission, cands } = twoSonnet()
+    // T1 (the leader) is held before admit until T2's request arrives, or 5 s at most. With the window
+    // counted from scheduling, T2 starts after 50 ms and releases T1; counted from T1's request, T2 waits.
+    let releaseLeader: () => void = () => undefined
+    const leaderHeld = new Promise<void>(resolve => (releaseLeader = resolve))
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, cands),
+      worker: request => {
+        if (request.agentRunId === 'w1-T2') releaseLeader()
+        return doneWorker(request)
+      },
+    })
+    const events: SwarmEvent[] = []
+    const engine = engineFor(repo, transport, events, { cacheWarmupTimeoutMs: 50 })
+    const gate = (engine as unknown as { gate: { admit: (request: { taskId: string }) => Promise<unknown> } }).gate
+    const admit = gate.admit.bind(gate)
+    gate.admit = async request => {
+      if (request.taskId === 'T1') await Promise.race([leaderHeld, sleep(5_000)])
+      return admit(request)
+    }
+    expect((await engine.runMission(mission)).status).toBe('DONE')
+    const workers = transport.ids().filter(id => id === 'w1-T1' || id === 'w1-T2')
+    expect(workers).toEqual(['w1-T1', 'w1-T2'])
+  })
+
+  it('a leader refused before its request still releases its waiting siblings (#21)', { timeout: SLOW }, async () => {
+    const { repo, mission, cands } = twoSonnet()
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, cands) })
+    const events: SwarmEvent[] = []
+    const engine = engineFor(repo, transport, events, { cacheWarmupTimeoutMs: 60_000 })
+    const gate = (engine as unknown as { gate: { admit: (request: { taskId: string }) => Promise<unknown> } }).gate
+    const admit = gate.admit.bind(gate)
+    gate.admit = async request => {
+      if (request.taskId === 'T1') throw new CswarmError('SPAWN_REFUSED', 'refused')
+      return admit(request)
+    }
+    // A sibling left waiting on a leader that never sent its request would hang the run.
+    const outcome = await Promise.race([engine.runMission(mission).then(result => result.status), sleep(20_000).then(() => 'HUNG')])
+    expect(outcome).toBe('BLOCKED')
+    expect(transport.ids()).not.toContain('w1-T1')
   })
 })
 
