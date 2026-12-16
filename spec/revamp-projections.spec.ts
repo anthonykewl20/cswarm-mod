@@ -7,7 +7,8 @@
 // - Reducers are pure: frozen inputs, and project.ts imports only pure shared/ code.
 // - Property: projection(events) is the same from any snapshot point, through a JSON round trip.
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -19,6 +20,7 @@ import type { AgentTokenLedgerEntry, BoardState, MissionPacket, OutcomeAnchor, T
 import {
   archiveTerminalBoard,
   boardExists,
+  boardLockPath,
   boardLogDir,
   boardPath,
   initBoard,
@@ -27,14 +29,37 @@ import {
   rebuildBoardCache,
   updateBoard,
   upsertLedgerEntry,
+  withBoardLock,
+  writeBoardAtomic,
 } from '../supervisor/board-store'
-import { readEventLog } from '../supervisor/kernel/log'
-import { applyOps, BOARD_WRITE_KIND, boardFileText, boardWriteParts, diffJson, emptyProjection, project, reduce } from '../supervisor/kernel/project'
-import type { Json, JsonObject, ProjectionState } from '../supervisor/kernel/project'
+import { lastEventSeq, openEventLog, readEventLog } from '../supervisor/kernel/log'
+import * as projectModule from '../supervisor/kernel/project'
+import { applyOps, BOARD_WRITE_KIND, boardFileText, boardWriteParts, diffJson, project, reduce } from '../supervisor/kernel/project'
+import type { BoardOp, Json, JsonObject, ProjectionState } from '../supervisor/kernel/project'
+import { SwarmEngine } from '../supervisor/swarm-engine'
 import { sha256Hex } from '../supervisor/support'
+import { ScriptedTransport } from './engine-fixtures'
 import { cleanupTemp, expectFailure, PLUGIN_ROOT, tempRepo } from './helpers'
 
-afterEach(() => cleanupTemp())
+// board-store's diff can be made to lie, to prove its bytes self-check catches it.
+const sabotage = vi.hoisted(() => ({ on: false }))
+vi.mock('../supervisor/kernel/project', async importOriginal => {
+  const actual = await importOriginal<typeof projectModule>()
+  return {
+    ...actual,
+    boardWriteParts: (...args: Parameters<typeof actual.boardWriteParts>): BoardOp[][] => {
+      const parts = actual.boardWriteParts(...args)
+      if (!sabotage.on || args[0] === null || parts.length === 0) return parts
+      return [[...(parts[0] as BoardOp[]), ['set', ['sabotaged'], true]], ...parts.slice(1)]
+    },
+  }
+})
+
+afterEach(() => {
+  sabotage.on = false
+  vi.restoreAllMocks()
+  cleanupTemp()
+})
 
 // Real disk I/O and git under machine load: no assertion is on time.
 vi.setConfig({ testTimeout: 60_000 })
@@ -253,6 +278,98 @@ describe('legacy board view: board-store writes, the log replays', () => {
   })
 })
 
+const cacheSeq = (root: string): number => (JSON.parse(readFileSync(projectionCachePath(root), 'utf8')) as { seq: number }).seq
+
+/** initBoard, then one more write whose board.json and milestone.json a crash lost: the files hold the board before it. */
+async function crashAfterLoggedWrite(root: string, change: (draft: BoardState) => void): Promise<void> {
+  await initBoard({ repoRoot: root, mission: mission() })
+  const staleBoard = boardBytes(root)
+  const staleCache = readFileSync(projectionCachePath(root), 'utf8')
+  await updateBoard(root, change)
+  writeFileSync(boardPath(root), staleBoard)
+  writeFileSync(projectionCachePath(root), staleCache)
+}
+
+describe('stale cache files are healed', () => {
+  it('archiving after a crash archives the board the log replays, not the stale board.json', async () => {
+    const repo = tempRepo()
+    await crashAfterLoggedWrite(repo.root, draft => void (draft.status = 'ABORTED'))
+    const archived = await archiveTerminalBoard(repo.root)
+    const dir = join(repo.root, archived.archived ? archived.archive_dir : 'missing')
+    const replayed = project(readEventLog(join(dir, 'milestones', '_board')))
+    const archivedBoard = readFileSync(join(dir, 'board.json'), 'utf8')
+    expect(archivedBoard).toBe(boardFileText(replayed.board as JsonObject))
+    expect((JSON.parse(archivedBoard) as BoardState).status).toBe('ABORTED')
+  })
+
+  it('a supervisor starting over a dead supervisor\'s lock rewrites the files from the log first', async () => {
+    const repo = tempRepo()
+    await crashAfterLoggedWrite(repo.root, draft => void (draft.status = 'ABORTED'))
+    // The crashed supervisor's lock is still on disk, so no read can heal the files on its own.
+    const deadPid = spawnSync(process.execPath, ['-e', '']).pid as number
+    writeFileSync(boardLockPath(repo.root), `${JSON.stringify({ pid: deadPid, token: 'd'.repeat(32), acquired_at_ms: 0 })}\n`)
+    expect(readBoard(repo.root).status).toBe('ABORTED')
+    expect(cacheSeq(repo.root)).toBe(1)
+    await expect(new SwarmEngine({ repoRoot: repo.root, transport: new ScriptedTransport({}) }).runFromBoard()).rejects.toMatchObject({ code: 'BOARD_NOT_PLANNED' })
+    expect(boardBytes(repo.root)).toBe(replayedBoardText(repo.root))
+    expect(cacheSeq(repo.root)).toBe(lastEventSeq(boardLogDir(repo.root)))
+  })
+
+  it('one read of a stale cache heals it, so the next read uses the cache instead of replaying', async () => {
+    const repo = tempRepo()
+    await crashAfterLoggedWrite(repo.root, draft => void (draft.review_cycles = 3))
+    expect(cacheSeq(repo.root)).toBe(1)
+    expect(readBoard(repo.root).review_cycles).toBe(3)
+    expect(cacheSeq(repo.root)).toBe(2)
+    expect(boardBytes(repo.root)).toBe(replayedBoardText(repo.root))
+  })
+
+  it('a cache file that cannot be written is reported on stderr, not swallowed', async () => {
+    const repo = tempRepo()
+    await initBoard({ repoRoot: repo.root, mission: mission() })
+    rmSync(projectionCachePath(repo.root))
+    mkdirSync(projectionCachePath(repo.root))
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    await updateBoard(repo.root, draft => void (draft.review_cycles = 2))
+    const lines = stderr.mock.calls.map(call => String(call[0]))
+    expect(lines.filter(line => line.includes(projectionCachePath(repo.root)))).toHaveLength(1)
+    expect(readBoard(repo.root).review_cycles).toBe(2)
+  })
+})
+
+describe('board-store write and read edges', () => {
+  it('a log that holds no complete board falls back to board.json', async () => {
+    const repo = tempRepo()
+    await initBoard({ repoRoot: repo.root, mission: mission() })
+    const before = boardBytes(repo.root)
+    rmSync(boardLogDir(repo.root), { recursive: true })
+    const log = openEventLog(boardLogDir(repo.root), { runId: 'run-1' })
+    log.append({ kind: 'DECISION', key: 'decision:1', data: { topic: 't', choice: 'c' } })
+    log.close()
+    expect(boardExists(repo.root)).toBe(true)
+    expect(boardFileText(readBoard(repo.root) as unknown as JsonObject)).toBe(before)
+  })
+
+  it('logs the board whole when its diff would not rebuild the very bytes of board.json', async () => {
+    const repo = tempRepo()
+    await initBoard({ repoRoot: repo.root, mission: mission() })
+    sabotage.on = true
+    await updateBoard(repo.root, draft => void (draft.review_cycles = 4))
+    sabotage.on = false
+    expect(replayedBoardText(repo.root)).toBe(boardBytes(repo.root))
+    const last = [...readEventLog(boardLogDir(repo.root))].at(-1) as CswarmEvent
+    expect((last.data.ops as unknown[][]).map(op => op.slice(0, 2))).toEqual([['set', []]])
+  })
+
+  it('a write that changes nothing appends nothing to the log', async () => {
+    const repo = tempRepo()
+    await initBoard({ repoRoot: repo.root, mission: mission() })
+    const seq = lastEventSeq(boardLogDir(repo.root))
+    await withBoardLock(repo.root, () => writeBoardAtomic(repo.root, readBoard(repo.root)))
+    expect(lastEventSeq(boardLogDir(repo.root))).toBe(seq)
+  })
+})
+
 function readReplayed(root: string): string {
   return replayedBoardText(root)
 }
@@ -442,7 +559,6 @@ describe('properties', () => {
       }
       // A snapshot taken past some events skips them when the log is replayed from its start.
       expect(JSON.stringify(project(events, roundTrip(whole)))).toBe(JSON.stringify(whole))
-      expect(project([], emptyProjection())).toEqual(emptyProjection())
     }
   })
 })

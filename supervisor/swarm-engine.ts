@@ -81,6 +81,7 @@ import {
   isSupervisorAlive,
   supervisorStartOf,
   readBoard,
+  rebuildBoardCache,
   recordZeroTokenStep,
   updateBoard,
   upsertLedgerEntry,
@@ -668,6 +669,7 @@ export class SwarmEngine {
 
   /** Mode A: plan a validated mission from scratch, then run every wave. */
   async runMission(raw: unknown): Promise<EngineResult> {
+    await this.healBoardFiles()
     const check = validateMission(this.repoRoot, raw)
     if (!check.ok) throw new CswarmError('INVALID_MISSION', 'the mission packet is invalid', check.errors)
     const parsed = validateMissionPacket(raw)
@@ -707,6 +709,7 @@ export class SwarmEngine {
    * that kept verified work, or a second re-run is refused (RERUN_NOT_ALLOWED).
    */
   async rerunFailed(): Promise<EngineResult> {
+    await this.healBoardFiles()
     const board = readBoard(this.repoRoot)
     const refuse = (why: string): never => {
       throw new CswarmError('RERUN_NOT_ALLOWED', `${why}; /swarm-reset and stage the mission again`)
@@ -800,6 +803,7 @@ export class SwarmEngine {
   }
 
   async runFromBoard(): Promise<EngineResult> {
+    await this.healBoardFiles()
     const board = readBoard(this.repoRoot)
     checkAnchorIntegrity(board)
     this.missionId = board.mission.mission_id
@@ -972,6 +976,19 @@ export class SwarmEngine {
    * made) still ends with one BLOCKED event naming its code, so the Mod is never left waiting on a
    * supervisor that has already given up. The error is re-thrown for the CLI's exit status.
    */
+  /**
+   * v0.2 #10: a supervisor killed between a logged board write and its files left board.json and
+   * milestone.json behind the log (hooks and doctor read board.json directly): they are rewritten
+   * from the log under the board lock (breaking a dead supervisor's lock) before the run starts.
+   */
+  private async healBoardFiles(): Promise<void> {
+    try {
+      await rebuildBoardCache(this.repoRoot)
+    } catch {
+      // The board reads that follow report a broken board or a held lock.
+    }
+  }
+
   private async guardSetup(body: () => Promise<void>): Promise<void> {
     try {
       await body()
