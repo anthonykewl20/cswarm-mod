@@ -306,11 +306,11 @@ const STAGING = `swarm/${MISSION_ID}`
 
 // 2.
 describe('a 0-commit swarm/<id> never blocks a re-run, and every run keeps its own logs', () => {
-  it('initStagingWorktree resets a 0-ahead swarm/<id> to the base; one with commits is STAGING_BRANCH_EXISTS naming the count', () => {
+  it('initStagingWorktree resets a 0-ahead swarm/<id> to the base; one with commits is STAGING_BRANCH_EXISTS naming the count', async () => {
     const repo = limiterRepo()
     const head = repo.git('rev-parse', 'HEAD')
-    initStagingWorktree(repo.root, MISSION_ID, head)
-    const again = initStagingWorktree(repo.root, MISSION_ID, head)
+    await initStagingWorktree(repo.root, MISSION_ID, head)
+    const again = await initStagingWorktree(repo.root, MISSION_ID, head)
     expect(again).toMatchObject({ branchName: STAGING, head, reused: false, resetFromZeroAhead: true })
     // A real commit on the branch is protected.
     writeText(join(again.worktreePath, 'src/extra.js'), 'export const extra = 1\n')
@@ -319,7 +319,7 @@ describe('a 0-commit swarm/<id> never blocks a re-run, and every run keeps its o
     let code = ''
     let message = ''
     try {
-      initStagingWorktree(repo.root, MISSION_ID, head)
+      await initStagingWorktree(repo.root, MISSION_ID, head)
     } catch (error) {
       code = (error as CswarmError).code
       message = (error as CswarmError).message
@@ -1035,7 +1035,7 @@ describe('/swarm-reset of a stopped run frees swarm/<id>, keeping its commits un
     expect((reset as { staging_branch_kept_as?: string }).staging_branch_kept_as).toBe(keptAs)
     expect(git(repo.root, ['rev-parse', `refs/heads/${keptAs}`]).stdout.toString('utf8').trim()).toBe(tip)
     expect(git(repo.root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).status).not.toBe(0)
-    expect(() => initStagingWorktree(repo.root, MISSION_ID, git(repo.root, ['rev-parse', 'HEAD']).stdout.toString('utf8').trim())).not.toThrow()
+    await expect(initStagingWorktree(repo.root, MISSION_ID, git(repo.root, ['rev-parse', 'HEAD']).stdout.toString('utf8').trim())).resolves.toBeDefined()
   })
 })
 

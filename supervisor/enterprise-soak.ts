@@ -53,7 +53,7 @@ import { MAX_ORCHESTRATOR_ROLLOVERS, REVIEW_STALLED_CODES, SwarmEngine } from '.
 import type { EngineResult } from './swarm-engine'
 import { buildLedgerEntry } from './transport'
 import type { AgentOutcome, AgentTransport, AgentTransportRequest, AgentTransportResult } from './transport'
-import { sweepRedCheckWorktrees, createRedCheckWorktree, redCheckWorktreePath } from './worktree-manager'
+import { sweepRedCheckWorktrees, createRedCheckWorktreeAsync, redCheckWorktreePath } from './worktree-manager'
 import { CORRUPT_LOCK_STALE_MS, acquireBoardLock, boardLockPath, isPidAlive, readBoard } from './board-store'
 import { loadVerifiedPackets } from './packet-store'
 import { monolithAuditExpectations, runMonolithAuditScenario } from './monolith-audit-scenario'
@@ -656,9 +656,9 @@ async function faultStage(): Promise<void> {
     expect(maxInside === 1 && !existsSync(boardLockPath(root)), 'a torn stale lock was not recovered')
 
     // A supervisor killed mid red-check leaves _redcheck-* behind: the sweep removes all of them.
-    createRedCheckWorktree(root, 'w1-T01', base)
-    createRedCheckWorktree(root, 'w1-T02', base)
-    const swept = sweepRedCheckWorktrees(root)
+    await createRedCheckWorktreeAsync(root, 'w1-T01', base)
+    await createRedCheckWorktreeAsync(root, 'w1-T02', base)
+    const swept = await sweepRedCheckWorktrees(root)
     expect(swept.join(',') === 'w1-T01,w1-T02', `swept ${swept.join(',')}`)
     expect(!existsSync(redCheckWorktreePath(root, 'w1-T01')) && !git(root, 'worktree', 'list').includes('_redcheck-'), 'a _redcheck worktree survived the sweep')
 

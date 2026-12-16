@@ -104,7 +104,7 @@ async function boundRepo(card: SpecCard): Promise<TempRepo> {
   repo.commit('src')
   const head = repo.git('rev-parse', 'HEAD')
   await planWaves(await planInputs(repo, [candidate('T1', CARD)]))
-  initStagingWorktree(repo.root, MISSION_ID, head)
+  await initStagingWorktree(repo.root, MISSION_ID, head)
   await updateBoard(repo.root, draft => {
     draft.wave_number = 1
   })
@@ -231,7 +231,7 @@ describe('the proof-artifact grant is the executor scope check', () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     repo.commit('src')
-    initStagingWorktree(repo.root, MISSION_ID, repo.git('rev-parse', 'HEAD'))
+    await initStagingWorktree(repo.root, MISSION_ID, repo.git('rev-parse', 'HEAD'))
     const task = { task_id: id, worker_id: `w1-${id}`, edit_targets: ['src/a.ts'] } as TaskPacket
     const worker = await createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
     writeFileSync(join(worker.worktreePath, 'src/a.ts'), 'export const a = 2\n')

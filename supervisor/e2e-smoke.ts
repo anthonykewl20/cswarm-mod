@@ -943,7 +943,7 @@ export async function dryRun(root: string): Promise<void> {
     for (const id of ['OC-1', 'OC-2', 'PR-1', 'PR-2']) expect(covered.has(id), `a task covers ${id}`)
     note(`wave 1 [T-01, T-02, T-03], wave 2 [T-04]; execution-plan.md covers OC-1, OC-2, INV-1, PR-1, PR-2`)
 
-    const staging = initStagingWorktree(root, MISSION_ID, board.base_commit)
+    const staging = await initStagingWorktree(root, MISSION_ID, board.base_commit)
     expectEqual(staging.head, baseCommit, 'the staging worktree starts at base_commit')
 
     // Put the board at wave 1 (as runWave would) so the gate reaches its receipt checks, then restore it byte for byte.
@@ -1283,7 +1283,7 @@ export async function dryRun(root: string): Promise<void> {
     expectEqual((plan.json.waves as { task_ids: string[] }[]).map(wave => wave.task_ids), [['T-05']], 'mission 2 waves')
     const board = readBoard(root)
     expectEqual([board.mission.mission_id, board.base_commit, board.staging_branch], [SECOND_MISSION_ID, trunkHead, `swarm/${SECOND_MISSION_ID}`], 'mission 2 board starts at the merged trunk')
-    initStagingWorktree(root, SECOND_MISSION_ID, board.base_commit)
+    await initStagingWorktree(root, SECOND_MISSION_ID, board.base_commit)
     const transport2 = new SandboxTransport(root)
     const engine = new SwarmEngine({
       repoRoot: root,

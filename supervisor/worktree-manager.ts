@@ -46,9 +46,11 @@ export const SUPERVISOR_COMMIT_CONFIG: readonly string[] = [
 // ---------------------------------------------------------------------------------------------
 // git
 //
-// v0.2 (#21): each git sequence is written once as a GitOp (supervisor/runtime/git) and driven async
-// on the supervisor hot path (worker worktree, commit, merge, wave end) or sync elsewhere. Both runners
-// carry a hard timeout; the async one also kills the process group and retries a held lock.
+// v0.2 (#21, #135): each git sequence is written once as a GitOp (supervisor/runtime/git) and driven
+// async (runGitOp): worker worktrees, commits, merges, wave end, staging init and teardown, the
+// red-check checkouts, partial diffs and tree hashes. The async runner has a hard timeout, kills the
+// process group and retries a held lock. The few sync callers left (runGit, revParse) are read-only
+// queries that take no lock; each one says why sync is safe where it is used.
 
 function* gitOp(cwd: string, args: readonly string[], extraEnv?: Record<string, string>): GitOp<GitRun> {
   return yield* gitStep(cwd, args, extraEnv)
@@ -60,12 +62,9 @@ function* mustGitOp(cwd: string, args: readonly string[], code = 'GIT_FAILED', e
   return out.stdout
 }
 
+/** Sync, for read-only queries only (no lock taken, nothing to retry); see each caller. */
 function runGit(cwd: string, args: readonly string[], extraEnv?: Record<string, string>): GitRun {
   return runGitOpSync(gitOp(cwd, args, extraEnv))
-}
-
-function mustGit(cwd: string, args: readonly string[], code = 'GIT_FAILED', extraEnv?: Record<string, string>): string {
-  return runGitOpSync(mustGitOp(cwd, args, code, extraEnv))
 }
 
 function* revParseOp(cwd: string, rev: string): GitOp<string | undefined> {
@@ -74,6 +73,7 @@ function* revParseOp(cwd: string, rev: string): GitOp<string | undefined> {
   return out.status === 0 && SHA.test(sha) ? sha : undefined
 }
 
+/** Sync `rev-parse --verify`: read-only, takes no lock. */
 function revParse(cwd: string, rev: string): string | undefined {
   return runGitOpSync(revParseOp(cwd, rev))
 }
@@ -82,16 +82,8 @@ function* refExistsOp(repoRoot: string, ref: string): GitOp<boolean> {
   return (yield* gitOp(repoRoot, ['show-ref', '--verify', '--quiet', ref])).status === 0
 }
 
-function refExists(repoRoot: string, ref: string): boolean {
-  return runGitOpSync(refExistsOp(repoRoot, ref))
-}
-
 function* isAncestorOp(cwd: string, ancestor: string, descendant: string): GitOp<boolean> {
   return (yield* gitOp(cwd, ['merge-base', '--is-ancestor', ancestor, descendant])).status === 0
-}
-
-function isAncestor(cwd: string, ancestor: string, descendant: string): boolean {
-  return runGitOpSync(isAncestorOp(cwd, ancestor, descendant))
 }
 
 function splitZ(text: string): string[] {
@@ -101,10 +93,6 @@ function splitZ(text: string): string[] {
 /** Paths with uncommitted work (staged, unstaged or untracked), `.swarm/` excluded. */
 function* dirtyPathsOp(worktree: string): GitOp<string[]> {
   return porcelainZPaths(yield* mustGitOp(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none', '--', ...NOT_SWARM]))
-}
-
-function dirtyPaths(worktree: string): string[] {
-  return runGitOpSync(dirtyPathsOp(worktree))
 }
 
 /**
@@ -134,16 +122,8 @@ function* currentBranchOfOp(worktree: string): GitOp<string | undefined> {
   return out.status === 0 ? out.stdout.trim() : undefined
 }
 
-function currentBranchOf(worktree: string): string | undefined {
-  return runGitOpSync(currentBranchOfOp(worktree))
-}
-
 function* pruneWorktreesOp(repoRoot: string): GitOp<void> {
   yield* gitOp(repoRoot, ['worktree', 'prune'])
-}
-
-function pruneWorktrees(repoRoot: string): void {
-  runGitOpSync(pruneWorktreesOp(repoRoot))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -205,10 +185,6 @@ function* stagingHeadOfOp(repoRoot: string, missionId: string): GitOp<string> {
   return head
 }
 
-function stagingHeadOf(repoRoot: string, missionId: string): string {
-  return runGitOpSync(stagingHeadOfOp(repoRoot, missionId))
-}
-
 // ---------------------------------------------------------------------------------------------
 // Dependency trees: linked, never copied, never committed, never deleted through the link
 
@@ -243,6 +219,8 @@ function* isTrackedInOp(repoRoot: string, dir: string): GitOp<boolean> {
  * partial diffs stay clean. Returns the relative paths borrowed. Best effort per entry.
  */
 export function linkWorktreeDependencies(repoRoot: string, worktreePath: string): string[] {
+  // Sync is safe: its git calls are read-only (`ls-files`, `rev-parse --git-path`) and take no lock;
+  // the supervisor itself runs linkWorktreeDependenciesOp async, inside each worktree's setup.
   return runGitOpSync(linkWorktreeDependenciesOp(repoRoot, worktreePath))
 }
 
@@ -504,6 +482,7 @@ function removeMaterialized(dir: string): void {
 /** The relative paths in the cswarm block of a worktree's `info/exclude` (empty outside git). */
 function excludedDependencyPaths(worktreePath: string): string[] {
   try {
+    // Sync is safe: one read-only `rev-parse --git-path`, no lock (unlinkWorktreeDependencies stays sync).
     const out = runGit(worktreePath, ['rev-parse', '--git-path', 'info/exclude'])
     if (out.status !== 0) return []
     const raw = out.stdout.trim()
@@ -523,6 +502,7 @@ function excludedDependencyPaths(worktreePath: string): string[] {
 
 /** Adds `/<dir>` for each name to the worktree's `info/exclude` under DEPS_EXCLUDE_MARKER, once. */
 export function ensureDependencyExcludes(worktreePath: string, dirs: readonly string[]): string {
+  // Sync is safe: one read-only `rev-parse --git-path`; the supervisor runs ensureDependencyExcludesOp async.
   return runGitOpSync(ensureDependencyExcludesOp(worktreePath, dirs))
 }
 
@@ -582,9 +562,12 @@ export function unlinkWorktreeDependencies(worktreePath: string): string[] {
 export type StagingWorktree = { worktreePath: string; branchName: string; head: string; reused: boolean; resetFromZeroAhead?: boolean }
 
 /** Commits on `ref` that `base` does not have (`git rev-list --count base..ref`); undefined when git cannot say. */
-export function commitsAhead(repoRootInput: string, base: string, ref: string): number | undefined {
-  const repoRoot = resolveRepoRoot(repoRootInput)
-  const out = runGit(repoRoot, ['rev-list', '--count', '--end-of-options', `${base}..${ref}`])
+export async function commitsAhead(repoRootInput: string, base: string, ref: string, gitOptions: GitOptions = {}): Promise<number | undefined> {
+  return runGitOp(commitsAheadOp(resolveRepoRoot(repoRootInput), base, ref), gitOptions)
+}
+
+function* commitsAheadOp(repoRoot: string, base: string, ref: string): GitOp<number | undefined> {
+  const out = yield* gitOp(repoRoot, ['rev-list', '--count', '--end-of-options', `${base}..${ref}`])
   const count = Number.parseInt(out.stdout.trim(), 10)
   return out.status === 0 && Number.isSafeInteger(count) && count >= 0 ? count : undefined
 }
@@ -594,15 +577,18 @@ export function commitsAhead(repoRootInput: string, base: string, ref: string): 
  * 0-commit NEEDS_USER / BLOCKED / PLAN_NOT_WRITTEN stop); a branch with commits is kept. The staging
  * worktree, if any, goes first (a checked-out branch cannot be deleted).
  */
-export function deleteZeroAheadStagingBranch(repoRootInput: string, missionId: string, base: string): { deleted: boolean; ahead: number | undefined } {
+export async function deleteZeroAheadStagingBranch(repoRootInput: string, missionId: string, base: string, gitOptions: GitOptions = {}): Promise<{ deleted: boolean; ahead: number | undefined }> {
   checkMissionId(missionId)
-  const repoRoot = resolveRepoRoot(repoRootInput)
+  return runGitOp(deleteZeroAheadStagingBranchOp(resolveRepoRoot(repoRootInput), missionId, base), gitOptions)
+}
+
+function* deleteZeroAheadStagingBranchOp(repoRoot: string, missionId: string, base: string): GitOp<{ deleted: boolean; ahead: number | undefined }> {
   const branch = stagingBranchName(missionId)
-  if (!refExists(repoRoot, `refs/heads/${branch}`)) return { deleted: false, ahead: 0 }
-  const ahead = revParse(repoRoot, base) === undefined ? undefined : commitsAhead(repoRoot, base, `refs/heads/${branch}`)
+  if (!(yield* refExistsOp(repoRoot, `refs/heads/${branch}`))) return { deleted: false, ahead: 0 }
+  const ahead = (yield* revParseOp(repoRoot, base)) === undefined ? undefined : yield* commitsAheadOp(repoRoot, base, `refs/heads/${branch}`)
   if (ahead !== 0) return { deleted: false, ahead }
-  teardownStagingWorktree(repoRoot, missionId)
-  const out = runGit(repoRoot, ['branch', '-D', '--', branch])
+  yield* teardownStagingWorktreeOp(repoRoot, missionId, false)
+  const out = yield* gitOp(repoRoot, ['branch', '-D', '--', branch])
   return { deleted: out.status === 0, ahead }
 }
 
@@ -612,25 +598,28 @@ export function deleteZeroAheadStagingBranch(repoRootInput: string, missionId: s
  * commits fails closed (STAGING_BRANCH_EXISTS), unless `reuseExisting`: then the staging worktree
  * must be clean and descend from `baseCommit`.
  */
-export function initStagingWorktree(
+export async function initStagingWorktree(
   repoRootInput: string,
   missionId: string,
   baseCommit: string,
-  options: { reuseExisting?: boolean } = {},
-): StagingWorktree {
+  options: { reuseExisting?: boolean; git?: GitOptions } = {},
+): Promise<StagingWorktree> {
   checkMissionId(missionId)
-  const repoRoot = resolveRepoRoot(repoRootInput)
-  const base = revParse(repoRoot, baseCommit)
+  return runGitOp(initStagingWorktreeOp(resolveRepoRoot(repoRootInput), missionId, baseCommit, options.reuseExisting === true), options.git)
+}
+
+function* initStagingWorktreeOp(repoRoot: string, missionId: string, baseCommit: string, reuseExisting: boolean): GitOp<StagingWorktree> {
+  const base = yield* revParseOp(repoRoot, baseCommit)
   if (base === undefined) throw new CswarmError('INVALID_GIT_COMMIT', `${baseCommit} does not name a commit`)
   const branch = stagingBranchName(missionId)
   const path = stagingWorktreePath(repoRoot)
   ensureLayout(repoRoot)
-  pruneWorktrees(repoRoot)
+  yield* pruneWorktreesOp(repoRoot)
 
-  if (refExists(repoRoot, `refs/heads/${branch}`) && options.reuseExisting !== true) {
+  if ((yield* refExistsOp(repoRoot, `refs/heads/${branch}`)) && !reuseExisting) {
     // v0.1.17 audit: a branch with 0 commits over base is a leftover of a 0-commit stop: reset it to
     // base. Only real commits (PARTIAL_WAVE_MERGE, DONE) are protected until the user acts on them.
-    const ahead = commitsAhead(repoRoot, base, `refs/heads/${branch}`)
+    const ahead = yield* commitsAheadOp(repoRoot, base, `refs/heads/${branch}`)
     if (ahead !== 0) {
       throw new CswarmError(
         'STAGING_BRANCH_EXISTS',
@@ -639,31 +628,31 @@ export function initStagingWorktree(
     }
     if (existsSync(path)) {
       unlinkWorktreeDependencies(path)
-      const removed = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
+      const removed = yield* gitOp(repoRoot, ['worktree', 'remove', '--force', '--force', path])
       if (removed.status !== 0) rmSync(path, { recursive: true, force: true })
-      pruneWorktrees(repoRoot)
+      yield* pruneWorktreesOp(repoRoot)
     }
-    mustGit(repoRoot, ['branch', '-f', '--', branch, base], 'STAGING_WORKTREE_FAILED')
-    mustGit(repoRoot, ['worktree', 'add', '--quiet', path, branch], 'STAGING_WORKTREE_FAILED')
-    linkWorktreeDependencies(repoRoot, path)
-    return { worktreePath: path, branchName: branch, head: stagingHeadOf(repoRoot, missionId), reused: false, resetFromZeroAhead: true }
+    yield* mustGitOp(repoRoot, ['branch', '-f', '--', branch, base], 'STAGING_WORKTREE_FAILED')
+    yield* mustGitOp(repoRoot, ['worktree', 'add', '--quiet', path, branch], 'STAGING_WORKTREE_FAILED')
+    yield* linkWorktreeDependenciesOp(repoRoot, path)
+    return { worktreePath: path, branchName: branch, head: yield* stagingHeadOfOp(repoRoot, missionId), reused: false, resetFromZeroAhead: true }
   }
-  if (refExists(repoRoot, `refs/heads/${branch}`)) {
-    if (!existsSync(path)) mustGit(repoRoot, ['worktree', 'add', '--quiet', path, branch], 'STAGING_WORKTREE_FAILED')
-    linkWorktreeDependencies(repoRoot, path)
-    const head = stagingHeadOf(repoRoot, missionId)
-    const dirty = dirtyPaths(path)
+  if (yield* refExistsOp(repoRoot, `refs/heads/${branch}`)) {
+    if (!existsSync(path)) yield* mustGitOp(repoRoot, ['worktree', 'add', '--quiet', path, branch], 'STAGING_WORKTREE_FAILED')
+    yield* linkWorktreeDependenciesOp(repoRoot, path)
+    const head = yield* stagingHeadOfOp(repoRoot, missionId)
+    const dirty = yield* dirtyPathsOp(path)
     if (dirty.length > 0) throw new CswarmError('STAGING_WORKTREE_DIRTY', `${path} has uncommitted changes`, dirty)
-    if (!isAncestor(repoRoot, base, head)) {
+    if (!(yield* isAncestorOp(repoRoot, base, head))) {
       throw new CswarmError('STAGING_BASE_NOT_ANCESTOR', `${base} is not an ancestor of ${branch} (${head})`)
     }
     return { worktreePath: path, branchName: branch, head, reused: true }
   }
 
   if (existsSync(path)) throw new CswarmError('STAGING_WORKTREE_EXISTS', `${path} exists but ${branch} does not; remove it first`)
-  mustGit(repoRoot, ['worktree', 'add', '--quiet', '-b', branch, path, base], 'STAGING_WORKTREE_FAILED')
-  linkWorktreeDependencies(repoRoot, path)
-  return { worktreePath: path, branchName: branch, head: stagingHeadOf(repoRoot, missionId), reused: false }
+  yield* mustGitOp(repoRoot, ['worktree', 'add', '--quiet', '-b', branch, path, base], 'STAGING_WORKTREE_FAILED')
+  yield* linkWorktreeDependenciesOp(repoRoot, path)
+  return { worktreePath: path, branchName: branch, head: yield* stagingHeadOfOp(repoRoot, missionId), reused: false }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -726,20 +715,12 @@ export function redCheckWorktreePath(repoRoot: string, workerId: string): string
  * Opens `.swarm/wt/_redcheck-<worker_id>` detached at `commit` (the staging HEAD the worker forked
  * from), with the same `node_modules` / `vendor` links as every worker, so verify_cmd runs exactly
  * as it does there. No branch is created, and `_staging` and the other workers are never touched.
- * A leftover from a killed supervisor is removed first.
- */
-export function createRedCheckWorktree(repoRootInput: string, workerId: string, commit: string): string {
-  checkWorkerId(workerId)
-  return runGitOpSync(createRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId, commit))
-}
-
-/**
- * createRedCheckWorktree for a worker's gates mid-wave: its `git worktree` commands queue behind the
+ * A leftover from a killed supervisor is removed first. Its `git worktree` commands queue behind the
  * siblings' async worktree setup and cleanup in the same repo instead of racing them.
  */
-export function createRedCheckWorktreeAsync(repoRootInput: string, workerId: string, commit: string): Promise<string> {
+export function createRedCheckWorktreeAsync(repoRootInput: string, workerId: string, commit: string, gitOptions: GitOptions = {}): Promise<string> {
   checkWorkerId(workerId)
-  return runGitOp(createRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId, commit))
+  return runGitOp(createRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId, commit), gitOptions)
 }
 
 function* createRedCheckWorktreeOp(repoRoot: string, workerId: string, commit: string): GitOp<string> {
@@ -754,21 +735,11 @@ function* createRedCheckWorktreeOp(repoRoot: string, workerId: string, commit: s
   return path
 }
 
-/** Removes `_redcheck-<worker_id>` (dependency links first, never through them). Never throws. */
-export function removeRedCheckWorktree(repoRootInput: string, workerId: string): boolean {
+/** Removes `_redcheck-<worker_id>` (dependency links first, never through them), queued like createRedCheckWorktreeAsync. Never rejects. */
+export async function removeRedCheckWorktreeAsync(repoRootInput: string, workerId: string, gitOptions: GitOptions = {}): Promise<boolean> {
   try {
     checkWorkerId(workerId)
-    return runGitOpSync(removeRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId))
-  } catch {
-    return false
-  }
-}
-
-/** removeRedCheckWorktree for a worker's gates mid-wave (queued like createRedCheckWorktreeAsync). Never rejects. */
-export async function removeRedCheckWorktreeAsync(repoRootInput: string, workerId: string): Promise<boolean> {
-  try {
-    checkWorkerId(workerId)
-    return await runGitOp(removeRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId))
+    return await runGitOp(removeRedCheckWorktreeOp(resolveRepoRoot(repoRootInput), workerId), gitOptions)
   } catch {
     return false
   }
@@ -786,10 +757,10 @@ function* removeRedCheckWorktreeOp(repoRoot: string, workerId: string): GitOp<bo
 
 /**
  * Removes every `.swarm/wt/_redcheck-*` checkout (a supervisor killed mid-check leaves one behind:
- * a registered worktree plus dependency links). Links are unlinked first. Never throws; returns the
- * worker ids it removed.
+ * a registered worktree plus dependency links). Links are unlinked first, one checkout at a time.
+ * Never rejects; resolves to the worker ids it removed.
  */
-export function sweepRedCheckWorktrees(repoRootInput: string): string[] {
+export async function sweepRedCheckWorktrees(repoRootInput: string, gitOptions: GitOptions = {}): Promise<string[]> {
   try {
     const repoRoot = resolveRepoRoot(repoRootInput)
     const dir = worktreesDir(repoRoot)
@@ -799,7 +770,9 @@ export function sweepRedCheckWorktrees(repoRootInput: string): string[] {
       .map(name => name.slice('_redcheck-'.length))
       .filter(id => WORKER_ID.test(id))
       .sort()
-    return ids.filter(id => removeRedCheckWorktree(repoRoot, id))
+    const removed: string[] = []
+    for (const id of ids) if (await removeRedCheckWorktreeAsync(repoRoot, id, gitOptions)) removed.push(id)
+    return removed
   } catch {
     return []
   }
@@ -1192,26 +1165,29 @@ export async function abortAndCleanupWorker(
 }
 
 /** Removes `.swarm/wt/_staging`; deletes `swarm/<mission_id>` only when asked. */
-export function teardownStagingWorktree(
+export async function teardownStagingWorktree(
   repoRootInput: string,
   missionId: string,
-  options: { deleteStagingBranch?: boolean } = {},
-): { removedWorktree: boolean; deletedBranch: boolean } {
+  options: { deleteStagingBranch?: boolean; git?: GitOptions } = {},
+): Promise<{ removedWorktree: boolean; deletedBranch: boolean }> {
   checkMissionId(missionId)
-  const repoRoot = resolveRepoRoot(repoRootInput)
+  return runGitOp(teardownStagingWorktreeOp(resolveRepoRoot(repoRootInput), missionId, options.deleteStagingBranch === true), options.git)
+}
+
+function* teardownStagingWorktreeOp(repoRoot: string, missionId: string, deleteStagingBranch: boolean): GitOp<{ removedWorktree: boolean; deletedBranch: boolean }> {
   const path = stagingWorktreePath(repoRoot)
   let removedWorktree = false
   if (existsSync(path)) {
     unlinkWorktreeDependencies(path)
-    const out = runGit(repoRoot, ['worktree', 'remove', '--force', '--force', path])
+    const out = yield* gitOp(repoRoot, ['worktree', 'remove', '--force', '--force', path])
     if (out.status !== 0) rmSync(path, { recursive: true, force: true })
     removedWorktree = true
   }
-  pruneWorktrees(repoRoot)
+  yield* pruneWorktreesOp(repoRoot)
   let deletedBranch = false
   const branch = stagingBranchName(missionId)
-  if (options.deleteStagingBranch === true && refExists(repoRoot, `refs/heads/${branch}`)) {
-    mustGit(repoRoot, ['branch', '-D', '--', branch])
+  if (deleteStagingBranch && (yield* refExistsOp(repoRoot, `refs/heads/${branch}`))) {
+    yield* mustGitOp(repoRoot, ['branch', '-D', '--', branch])
     deletedBranch = true
   }
   return { removedWorktree, deletedBranch }
@@ -1296,19 +1272,23 @@ function* commitWorkerEditTargetsOp(repoRoot: string, missionId: string, task: T
  * edit targets; `.swarm/` excluded), computed in a throwaway index: two equal ids mean identical
  * content, so a verify that passed on one need not run again on the other.
  */
-export function worktreeTreeHash(repoRootInput: string, worktreePath: string, editTargets: readonly string[] = []): string {
+export async function worktreeTreeHash(repoRootInput: string, worktreePath: string, editTargets: readonly string[] = [], gitOptions: GitOptions = {}): Promise<string> {
   const repoRoot = resolveRepoRoot(repoRootInput)
+  return runGitOp(worktreeTreeHashOp(repoRoot, worktreePath, editTargets), gitOptions)
+}
+
+function* worktreeTreeHashOp(repoRoot: string, worktreePath: string, editTargets: readonly string[]): GitOp<string> {
   ensureSwarmRoot(repoRoot)
   const tmpDir = join(repoRoot, '.swarm', 'tmp')
   mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
   const tempIndex = join(tmpDir, `tree-index.${process.pid}.${randomBytes(6).toString('hex')}`)
   try {
     const env = { GIT_INDEX_FILE: tempIndex }
-    mustGit(worktreePath, ['read-tree', 'HEAD'], 'GIT_FAILED', env)
-    mustGit(worktreePath, ['add', '-A', '--', ...NOT_SWARM], 'GIT_FAILED', env)
+    yield* mustGitOp(worktreePath, ['read-tree', 'HEAD'], 'GIT_FAILED', env)
+    yield* mustGitOp(worktreePath, ['add', '-A', '--', ...NOT_SWARM], 'GIT_FAILED', env)
     const forced = existingEditTargets(worktreePath, editTargets)
-    if (forced.length > 0) mustGit(worktreePath, ['add', '-f', '--', ...forced.map(literalPathspec)], 'GIT_FAILED', env)
-    return mustGit(worktreePath, ['write-tree'], 'GIT_FAILED', env).trim()
+    if (forced.length > 0) yield* mustGitOp(worktreePath, ['add', '-f', '--', ...forced.map(literalPathspec)], 'GIT_FAILED', env)
+    return (yield* mustGitOp(worktreePath, ['write-tree'], 'GIT_FAILED', env)).trim()
   } finally {
     rmSync(tempIndex, { force: true })
     rmSync(`${tempIndex}.lock`, { force: true })
@@ -1324,6 +1304,7 @@ export function listWorkerBranchIds(repoRootInput: string, missionId: string): s
   checkMissionId(missionId)
   const repoRoot = resolveRepoRoot(repoRootInput)
   const prefix = `refs/heads/${workerBranchName(missionId, '')}`
+  // Sync is safe: a read-only ref listing at reset/abort time, off the hot path; it takes no lock.
   const out = runGit(repoRoot, ['for-each-ref', '--format=%(refname)', prefix])
   if (out.status !== 0) return []
   return out.stdout
@@ -1349,6 +1330,7 @@ export function workerForkPoint(repoRootInput: string, missionId: string, worker
   checkMissionId(missionId)
   checkWorkerId(workerId)
   const repoRoot = resolveRepoRoot(repoRootInput)
+  // Sync is safe: read-only rev-parse and merge-base at reset/abort time, off the hot path; no lock.
   const workerHead = revParse(repoRoot, `refs/heads/${workerBranchName(missionId, workerId)}`)
   const stagingHead = revParse(repoRoot, `refs/heads/${stagingBranchName(missionId)}`)
   if (workerHead === undefined || stagingHead === undefined) return workerHead ?? stagingHead
@@ -1363,6 +1345,7 @@ export function workerForkPoint(repoRootInput: string, missionId: string, worker
  * whatever build artifacts verify_cmd left beside them.
  */
 export function editTargetsFingerprint(worktreePath: string, editTargets: readonly string[]): string {
+  // Sync is safe: one read-only `rev-parse HEAD` (no lock); the rest is file reads.
   const head = revParse(worktreePath, 'HEAD') ?? 'unborn'
   const hash = createHash('sha256').update(`head ${head}\0`)
   const paths = [
@@ -1396,6 +1379,7 @@ export function editTargetsFingerprint(worktreePath: string, editTargets: readon
 export function unrecordedStagingMerges(repoRootInput: string, missionId: string, baseCommit: string, recorded: readonly string[]): string[] {
   checkMissionId(missionId)
   const repoRoot = resolveRepoRoot(repoRootInput)
+  // Sync is safe: a read-only `git log` once, when a run resumes (startup); it takes no lock.
   const out = runGit(repoRoot, ['log', '--merges', '--reverse', '--format=%H%x00%s', `${baseCommit}..refs/heads/${stagingBranchName(missionId)}`])
   if (out.status !== 0) return []
   const prefix = `cswarm(${missionId}): merge `

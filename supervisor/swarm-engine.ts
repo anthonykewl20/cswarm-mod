@@ -730,7 +730,7 @@ export class SwarmEngine {
       ensureSwarmDir(this.repoRoot)
       rmSync(abortSignalPath(this.repoRoot), { force: true })
       const board = await initBoard({ repoRoot: this.repoRoot, mission, supervisor_pid: process.pid, run_id: this.runId, ...(this.measureSettings.measurementMode === undefined ? {} : { measurement_mode: this.measureSettings.measurementMode }), now: this.now() })
-      initStagingWorktree(this.repoRoot, mission.mission_id, board.base_commit)
+      await initStagingWorktree(this.repoRoot, mission.mission_id, board.base_commit)
       // v0.1.16 (100x): parallel workers' verify/ledger.tsv rows merge line-wise (merge=union).
       ensureLedgerUnionMerge(this.repoRoot)
       this.stagingOwned = true
@@ -854,7 +854,7 @@ export class SwarmEngine {
     this.telemetry = new TelemetryRecorder(this.repoRoot, this.missionId)
     this.loadRunBase()
     this.runId = newRunId(this.now())
-    sweepRedCheckWorktrees(this.repoRoot)
+    await sweepRedCheckWorktrees(this.repoRoot)
     // v0.1.18: never a second supervisor over a live one (another session resuming between waves).
     const otherSupervisor = (current: BoardState): void => {
       if (current.supervisor_pid !== undefined && current.supervisor_pid !== process.pid && isSupervisorAlive(current)) {
@@ -883,7 +883,7 @@ export class SwarmEngine {
         Object.assign(draft, supervisorStartOf(process.pid))
       })
       rmSync(abortSignalPath(this.repoRoot), { force: true })
-      initStagingWorktree(this.repoRoot, this.missionId, board.base_commit, { reuseExisting: true })
+      await initStagingWorktree(this.repoRoot, this.missionId, board.base_commit, { reuseExisting: true })
       // v0.1.16 (100x): parallel workers' verify/ledger.tsv rows merge line-wise (merge=union).
       ensureLedgerUnionMerge(this.repoRoot)
       this.stagingOwned = true
@@ -921,7 +921,7 @@ export class SwarmEngine {
     } finally {
       for (const dispose of this.disposers) dispose()
       this.disposers = []
-      this.releaseStaging()
+      await this.releaseStaging()
       await this.releaseSupervisorPid()
     }
   }
@@ -987,11 +987,11 @@ export class SwarmEngine {
    * `git checkout swarm/<id>` works in the repo at once. The `swarm/<id>` branch, the partial
    * diffs, board.json and proof-ledger.json stay; a resume re-adds the worktree from the branch.
    */
-  private releaseStaging(): void {
+  private async releaseStaging(): Promise<void> {
     if (this.missionId === '' || !this.stagingOwned) return
     this.stagingOwned = false
     try {
-      teardownStagingWorktree(this.repoRoot, this.missionId)
+      await teardownStagingWorktree(this.repoRoot, this.missionId)
     } catch {
       // Best effort: /swarm-reset still removes it.
     }
@@ -1059,7 +1059,7 @@ export class SwarmEngine {
           // The BLOCKED event below still goes out.
         }
       }
-      this.releaseStaging()
+      await this.releaseStaging()
       // v0.1.18: a setup that claimed the board for this process and stopped no longer names it.
       if (!NOT_STARTED_CODES.has(code)) await this.releaseSupervisorPid()
       // v0.1.16: a setup stop after the mission has a board is a terminal BLOCKED run; one refused before it starts (BOARD_EXISTS, BOARD_NOT_*) is not.
@@ -5931,7 +5931,7 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
   const cleaned: string[] = []
   const diffs: string[] = []
   // A red-on-base checkout a killed supervisor left behind: registered worktree plus dependency links.
-  sweepRedCheckWorktrees(repoRoot)
+  await sweepRedCheckWorktrees(repoRoot)
   for (const workerId of listWorkerWorktreeIds(repoRoot)) {
     const task = byWorker.get(workerId)
     try {
