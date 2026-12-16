@@ -139,13 +139,16 @@ export const EVENT_KINDS: Readonly<Record<CswarmEventKind, EventKindSchema>> = {
     },
   ),
   PAUSED_UNTIL: {
-    doc: 'A usage window paused admission: `until` (ISO-8601) when work resumes, and the `reason`.',
+    doc: 'A usage window paused admission: `until` (ISO-8601) when work resumes, and the `reason`; `probe_ms` when no reset time was known and `until` is a probe.',
     required: ['until', 'reason'],
-    optional: [],
+    optional: ['probe_ms'],
     check: (data, _event, errors) => {
       if (data.until === undefined) errors.push('$.data.until: required field missing')
       else if (!isIsoTime(data.until)) errors.push(`$.data.until: expected ISO-8601 timestamp, got ${JSON.stringify(data.until) ?? describe(data.until)}`)
       checkText(data.reason, '$.data.reason', errors, true)
+      if (data.probe_ms !== undefined && !(typeof data.probe_ms === 'number' && Number.isSafeInteger(data.probe_ms) && data.probe_ms >= 1)) {
+        errors.push(`$.data.probe_ms: expected integer >= 1, got ${JSON.stringify(data.probe_ms) ?? describe(data.probe_ms)}`)
+      }
     },
   },
   DECISION: {

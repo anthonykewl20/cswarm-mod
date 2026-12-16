@@ -67,11 +67,25 @@ export const systemClock: ActivityClock = {
 
 export type ActivityEvent =
   | { type: 'ACTIVITY_ATTEMPT'; key: string; attempt: number; at: number }
-  | { type: 'ACTIVITY_ATTEMPT_FAILED'; key: string; attempt: number; at: number; failure: ErrorClassification; message: string; retryInMs?: number }
+  | { type: 'ACTIVITY_ATTEMPT_FAILED'; key: string; attempt: number; at: number; failure: ErrorClassification; message: string; retryInMs?: number; pausedUntil?: number }
   | { type: 'ACTIVITY_DONE'; key: string; attempts: number; at: number; ok: boolean }
 
 /** Where attempts are recorded (the kernel journal, E2.3, implements it). */
 export type ActivityJournal = { record(event: ActivityEvent): void }
+
+/**
+ * The usage-window admission gate (E3.4, `supervisor/runtime/pause.ts`). With one, an attempt starts
+ * only once `admit` resolves, and a USAGE_WINDOW failure pauses the gate and runs the same attempt
+ * again after the pause: a usage window never uses up an attempt.
+ */
+export type ActivityAdmission = {
+  /** Resolves once admission is open; rejects when `signal` aborts first. */
+  admit(signal?: AbortSignal): Promise<void>
+  /** Pauses admission for a usage-window failure; returns the epoch ms at which it resumes. */
+  pause(failure: ErrorClassification, message: string): number
+  /** An admitted attempt ended in anything but a usage window. */
+  resumed(): void
+}
 
 export type RunOptions = {
   clock?: ActivityClock
@@ -80,6 +94,8 @@ export type RunOptions = {
   journal?: ActivityJournal
   /** Cancels the whole run: the attempt in flight is aborted and nothing is retried. */
   signal?: AbortSignal
+  /** Waits out usage windows instead of returning them (see ActivityAdmission). */
+  admission?: ActivityAdmission
 }
 
 export type ActivityResult<T> =
@@ -173,17 +189,37 @@ export async function runActivity<T>(activity: Activity<T>, options: RunOptions 
   const random = options.random ?? Math.random
   const journal = options.journal
   const parent = options.signal
+  const admission = options.admission
   const maxAttempts = Math.max(1, Math.floor(activity.retry.maxAttempts))
   // A function, not a narrowed property read: the signal can abort while an attempt is awaited.
   const cancelled = (): boolean => parent?.aborted === true
+  const cancelledBefore = (attempt: number): ActivityResult<T> => {
+    const error = new CswarmError('ABORTED', `activity ${activity.key} was cancelled before attempt ${attempt}`)
+    journal?.record({ type: 'ACTIVITY_DONE', key: activity.key, attempts: attempt - 1, at: clock.now(), ok: false })
+    return { ok: false, key: activity.key, ...classify(error, { now: new Date(clock.now()) }), attempts: attempt - 1, message: thrownText(error), exhausted: false, error }
+  }
   for (let attempt = 1; ; attempt++) {
-    if (cancelled()) {
-      const error = new CswarmError('ABORTED', `activity ${activity.key} was cancelled before attempt ${attempt}`)
-      journal?.record({ type: 'ACTIVITY_DONE', key: activity.key, attempts: attempt - 1, at: clock.now(), ok: false })
-      return { ok: false, key: activity.key, ...classify(error, { now: new Date(clock.now()) }), attempts: attempt - 1, message: thrownText(error), exhausted: false, error }
+    if (cancelled()) return cancelledBefore(attempt)
+    if (admission !== undefined) {
+      try {
+        await admission.admit(parent)
+      } catch {
+        return cancelledBefore(attempt)
+      }
+      if (cancelled()) return cancelledBefore(attempt)
     }
     journal?.record({ type: 'ACTIVITY_ATTEMPT', key: activity.key, attempt, at: clock.now() })
     const outcome = await attemptOnce(activity, attempt, clock, parent)
+    const usageWindow = !outcome.ok && admission !== undefined && !cancelled() ? classify(outcome.error, { now: new Date(clock.now()) }) : undefined
+    if (usageWindow?.class === ErrorClass.USAGE_WINDOW && admission !== undefined && !outcome.ok) {
+      // Paused, not failed: the same attempt runs again once admission reopens.
+      const message = thrownText(outcome.error)
+      const pausedUntil = admission.pause(usageWindow, message)
+      journal?.record({ type: 'ACTIVITY_ATTEMPT_FAILED', key: activity.key, attempt, at: clock.now(), failure: usageWindow, message, pausedUntil })
+      attempt--
+      continue
+    }
+    if (!cancelled()) admission?.resumed()
     if (outcome.ok) {
       journal?.record({ type: 'ACTIVITY_DONE', key: activity.key, attempts: attempt, at: clock.now(), ok: true })
       return { ok: true, key: activity.key, value: outcome.value, attempts: attempt }
