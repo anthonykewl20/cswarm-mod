@@ -582,6 +582,8 @@ describe('5-6. a wave where one worker is blocked: unedited siblings cancel, ver
     expect(flat).toContain(WAKE_NEXT_STEP)
     for (const other of [WAKE_NEXT_STEP_FOLLOW_UP, WAKE_NEXT_STEP_TOOLCHAIN, WAKE_NEXT_STEP_SCOPE]) expect(flat).not.toContain(other)
     expectNames(WAKE_NEXT_STEP, 'Next:', 'prerequisite', 'gh_read', '/swarm-reset')
+    // prose-pin-ok: this is the instruction Main Chat's model reads on a BLOCKED wake-up, so its wording is the contract.
+    expect(WAKE_NEXT_STEP).toMatch(/^Next: resolve the named prerequisite in Main Chat \(/)
     const table = lines.filter(line => line.startsWith('|'))
     // The header columns in order: Agent and Model left-aligned, Trn exactly one space each side, Peak right-aligned.
     expect(tableRowOf(table[0])).toMatchObject([
