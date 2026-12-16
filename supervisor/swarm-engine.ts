@@ -972,11 +972,6 @@ export class SwarmEngine {
   }
 
   /**
-   * A failure while a run is being set up (a board in the way, a staging worktree that cannot be
-   * made) still ends with one BLOCKED event naming its code, so the Mod is never left waiting on a
-   * supervisor that has already given up. The error is re-thrown for the CLI's exit status.
-   */
-  /**
    * v0.2 #10: a supervisor killed between a logged board write and its files left board.json and
    * milestone.json behind the log (hooks and doctor read board.json directly): they are rewritten
    * from the log under the board lock (breaking a dead supervisor's lock) before the run starts.
@@ -989,6 +984,11 @@ export class SwarmEngine {
     }
   }
 
+  /**
+   * A failure while a run is being set up (a board in the way, a staging worktree that cannot be
+   * made) still ends with one BLOCKED event naming its code, so the Mod is never left waiting on a
+   * supervisor that has already given up. The error is re-thrown for the CLI's exit status.
+   */
   private async guardSetup(body: () => Promise<void>): Promise<void> {
     try {
       await body()
