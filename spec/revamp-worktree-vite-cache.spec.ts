@@ -73,7 +73,7 @@ describe('per-worktree Vite / Vitest cache dir (#139)', () => {
     repo.write('vitest.config.mjs', "export default ({ mode }) => ({ test: { include: ['checks/**/*.check.mjs'], env: { FIXTURE_MODE: mode } } })\n")
     repo.write('checks/a.check.mjs', "import { expect, test } from 'vitest'\ntest('mode', () => expect(process.env.FIXTURE_MODE).toBe('test'))\n")
     const base = repo.commit('fixture')
-    initStagingWorktree(repo.root, MISSION_ID, base)
+    await initStagingWorktree(repo.root, MISSION_ID, base)
     const one = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
     const two = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t2')
     expect(realpathSync(join(one.worktreePath, 'node_modules'))).toBe(realpathSync(shared))
@@ -100,7 +100,7 @@ describe('per-worktree Vite / Vitest cache dir (#139)', () => {
     repo.write('package.json', '{ "name": "vite-cache-cjs-fixture", "private": true }\n')
     repo.write('vitest.config.js', "const { defineConfig } = require('vitest/config')\nmodule.exports = defineConfig({ test: { include: ['checks/**/*.check.mjs'] } })\n")
     repo.write('checks/a.check.mjs', "import { expect, test } from 'vitest'\ntest('cjs', () => expect(1).toBe(1))\n")
-    initStagingWorktree(repo.root, MISSION_ID, repo.commit('fixture'))
+    await initStagingWorktree(repo.root, MISSION_ID, repo.commit('fixture'))
     const worker = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-cjs')
 
     expect((await runVitest(worker.worktreePath)).exitCode).toBe(0)
