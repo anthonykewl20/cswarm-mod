@@ -294,7 +294,7 @@ describe('zero-token telemetry recorder', () => {
       policy_hash: policyHash,
       git_head: board.base_commit,
       prediction: { verdict: 'ADMIT', measurement_mode: 'pessimistic_fallback', max_initial_allowed: 46_848, dynamic_reserve: 73_152, splits_before_admit: 0 },
-      actual: { status: 'DONE', peak_context: 5_500, turns: 1, max_turns: 8, soft_cap_hit: false, hard_cap_hit: false, total_billed_tokens: 5_800, accounting_source: 'RECONCILED_MODEL_USAGE' },
+      actual: { status: 'DONE', peak_context: 5_500, turns: 1, max_turns: 40, soft_cap_hit: false, hard_cap_hit: false, total_billed_tokens: 5_800, accounting_source: 'RECONCILED_MODEL_USAGE' },
       review: { opus_verdict: 'FAIL', fix_cycles: 1, failure_category: 'OUTCOME_MISS' },
       escalated_for_missing_spec: false,
       user_aborted_after_dispatch: false,
@@ -511,8 +511,8 @@ describe('analyze-telemetry ($0 calibrator)', () => {
       name: 'headroom waste > 45k with avg_splits >= 2 trims a turn and raises maxInitial',
       rows: () => ten(() => row({ splits: 2, actual: { peak_context: 50_000 } })),
       trigger: 'HEADROOM_WASTE',
+      // v0.2 (#34): one turn off the reserve's 8 budgeted turns; the maxTurns backstop (40) is untouched.
       patch: [
-        { op: 'replace', path: '/sonnet/maxTurns', from: 8, value: 7 },
         { op: 'replace', path: '/sonnet/dynamicReserve', from: 73_152, value: 65_008 },
         { op: 'replace', path: '/sonnet/maxInitial', from: 46_848, value: 54_992 },
       ],

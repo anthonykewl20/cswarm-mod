@@ -4,11 +4,15 @@
 // budgets the model's wall-clock, not supervisor-run verify time). Past the deadline or the idle window the
 // run's AbortController is aborted, the stream is abandoned even if it never yields again, and the run
 // settles with what it streamed so far (its partial-result record). The stop is classed TRANSIENT.
+// v0.2 E11.1 (#34): a worker run also has a token budget (policy maxTokens): once the tokens it reports
+// (`ctx.tokens`) reach it, the run is stopped the same way (ACTIVITY_TOKEN_BUDGET, classed TASK_FAULT), and
+// a worker tier's deadline is its policy maxWallSec. The turn cap is only a high backstop.
 
 import { ErrorClass, classOfCode, classify } from '../../shared/errors'
 import type { ErrorClassification } from '../../shared/errors'
 import { thrownText } from '../../shared/safe-json'
 import type { AgentRole } from '../prompts'
+import type { BudgetPolicy } from '../../shared/schemas'
 import { CswarmError } from '../support'
 import { DEFAULT_NON_RETRYABLE, runActivity, systemClock } from './activity'
 import type { ActivityClock, ActivityContext, RetryPolicy } from './activity'
@@ -29,16 +33,27 @@ export const AGENT_STREAM_IDLE_SEC: Readonly<Record<AgentRole, number>> = { haik
 export const SCOUT_CLOCK_BUDGET_SEC = 300
 export const SCOUT_STREAM_IDLE_SEC = 120
 
-export type AgentActivityLimits = { deadlineMs: number; idleMs: number }
+export type AgentActivityLimits = { deadlineMs: number; idleMs: number; maxTokens?: number }
 
-export function agentActivityLimits(role: AgentRole): AgentActivityLimits {
-  return { deadlineMs: AGENT_CLOCK_BUDGET_SEC[role] * 1000, idleMs: AGENT_STREAM_IDLE_SEC[role] * 1000 }
+/** v0.2 (#34): the budget-policy tier whose maxWallSec and maxTokens budget a worker role. */
+const WORKER_TIER_OF: Partial<Record<AgentRole, 'haiku' | 'sonnet'>> = { haiku_grunt: 'haiku', sonnet_coder: 'sonnet' }
+
+/**
+ * A role's limits. v0.2 (#34): with the budget policy, a worker role (haiku_grunt, sonnet_coder) is
+ * budgeted by its tier's maxWallSec (its deadline) and maxTokens; the other roles keep their constants.
+ */
+export function agentActivityLimits(role: AgentRole, policy?: Pick<BudgetPolicy, 'haiku' | 'sonnet'>): AgentActivityLimits {
+  const tier = WORKER_TIER_OF[role]
+  const t = tier === undefined ? undefined : policy?.[tier]
+  const idleMs = AGENT_STREAM_IDLE_SEC[role] * 1000
+  if (t === undefined) return { deadlineMs: AGENT_CLOCK_BUDGET_SEC[role] * 1000, idleMs }
+  return { deadlineMs: t.maxWallSec * 1000, idleMs, maxTokens: t.maxTokens }
 }
 
 export const SCOUT_ACTIVITY_LIMITS: AgentActivityLimits = { deadlineMs: SCOUT_CLOCK_BUDGET_SEC * 1000, idleMs: SCOUT_STREAM_IDLE_SEC * 1000 }
 
-/** Why the activity stopped a run: its deadline or its idle window. */
-export type AgentActivityStop = { code: 'ACTIVITY_TIMEOUT' | 'ACTIVITY_IDLE'; class: ErrorClass; message: string }
+/** Why the activity stopped a run: its deadline, its idle window or (#34) its token budget. */
+export type AgentActivityStop = { code: 'ACTIVITY_TIMEOUT' | 'ACTIVITY_IDLE' | 'ACTIVITY_TOKEN_BUDGET'; class: ErrorClass; message: string }
 
 export type AgentActivityContext = {
   /** Aborted (with the stop's CswarmError as reason) when the run passes its deadline or idle window. */
@@ -47,6 +62,8 @@ export type AgentActivityContext = {
   heartbeat(): void
   /** Runs `work` (an in-process tool call) as proof of life: the idle window cannot lapse while it runs. */
   keepAlive<T>(work: () => Promise<T>): Promise<T>
+  /** v0.2 (#34): the tokens the run has spent so far (every request summed); at the spec's maxTokens it is stopped. */
+  tokens(total: number): void
 }
 
 export type AgentActivitySpec = AgentActivityLimits & { key: string; clock?: ActivityClock }
@@ -125,11 +142,18 @@ export async function runAgentActivity<T>(spec: AgentActivitySpec, body: (ctx: A
   let inner: Promise<T> | undefined
   // The body's signal: the idle stop (runActivity's) or the model-time deadline (ours).
   const stop = new AbortController()
+  // Our own stops (the model-time deadline, the token budget): the first one wins.
   let expired: CswarmError | undefined
   const deadline = modelDeadline(clock, spec.deadlineMs, () => {
+    if (expired !== undefined) return
     expired = new CswarmError('ACTIVITY_TIMEOUT', `activity ${spec.key} passed its ${spec.deadlineMs}ms deadline of model time`)
     stop.abort(expired)
   })
+  const tokens = (total: number): void => {
+    if (spec.maxTokens === undefined || expired !== undefined || stop.signal.aborted || !(total >= spec.maxTokens)) return
+    expired = new CswarmError('ACTIVITY_TOKEN_BUDGET', `activity ${spec.key} spent ${total} tokens, its ${spec.maxTokens}-token budget`)
+    stop.abort(expired)
+  }
   let result: Awaited<ReturnType<typeof runActivity<T>>>
   try {
     result = await runActivity<T>(
@@ -149,7 +173,7 @@ export async function runAgentActivity<T>(spec: AgentActivitySpec, body: (ctx: A
               deadline.resume()
             }
           }
-          inner = body({ signal: stop.signal, heartbeat: () => ctx.heartbeat(), keepAlive })
+          inner = body({ signal: stop.signal, heartbeat: () => ctx.heartbeat(), keepAlive, tokens })
           return inner
         },
       },
@@ -158,7 +182,11 @@ export async function runAgentActivity<T>(spec: AgentActivitySpec, body: (ctx: A
   } finally {
     deadline.end()
   }
-  if (result.ok) return expired === undefined ? { value: result.value } : { value: result.value, stopped: { code: 'ACTIVITY_TIMEOUT', class: classOfCode('ACTIVITY_TIMEOUT'), message: expired.message } }
+  if (result.ok) {
+    if (expired === undefined) return { value: result.value }
+    const code = expired.code as AgentActivityStop['code']
+    return { value: result.value, stopped: { code, class: classOfCode(code), message: expired.message } }
+  }
   if (inner === undefined || result.code === undefined || !STOP_CODES.has(result.code)) throw result.error
   const value = await inner
   const message = result.error instanceof Error ? result.error.message : result.message

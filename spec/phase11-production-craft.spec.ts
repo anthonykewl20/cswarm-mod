@@ -60,7 +60,7 @@ beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
 
 /** The v0.1.10 / v0.1.11 policy hash: every ADMIT receipt issued since then stays valid. */
-const POLICY_HASH = '9da97320032cdeca5d3bd4b0a820c2ee6f2247651d3f4832966cfbce65651a5b'
+const POLICY_HASH = '372f43c77f2d7339356be1037625679cc065a9afba9cc49451fe06cc9a1a8081'
 
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8')
 
@@ -106,10 +106,10 @@ function lessonsBlockOf(block: string): { category: string; occurrences: number;
 // Invariants
 
 describe('invariants', () => {
-  it('the budget policy and its hash are unchanged; skill_version stays 0.1.0', () => {
+  it('the budget policy and its hash are unchanged; skill_version is 0.2.0 (#34)', () => {
     const { policy, policyHash } = loadPolicy()
     expect(policyHash).toBe(POLICY_HASH)
-    expect(policy.skill_version).toBe('0.1.0')
+    expect(policy.skill_version).toBe('0.2.0')
     expect([policy.haiku.thinking, policy.sonnet.thinking, policy.opus_orchestrator.thinking, policy.opus_reviewer.thinking]).toEqual(['low', 'medium', 'medium', 'high'])
   })
 

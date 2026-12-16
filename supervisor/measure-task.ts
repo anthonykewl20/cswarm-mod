@@ -16,8 +16,10 @@ import {
   SPEC_CARD_SEAM_SHAPE,
   UPSTREAM_CREATION_RESERVE_BYTES,
   compareCodeUnits,
+  dynamicReserveFor,
   extractBudgetManifestPayload,
   receiptSignedPayload,
+  reserveTurnsOf,
   stripLineRange,
   validateBudgetMeasurement,
   validateBudgetReceipt,
@@ -82,7 +84,7 @@ export type FetchLike = (url: string, init: { method: string; headers: Record<st
 export type MeasureOptions = {
   /**
    * v0.1.17 live run 19: the turns the agent this measures for will run (a 4-turn repair pass), so
-   * the reserve covers those turns only. Never more than the tier's maxTurns; absent means the tier's.
+   * the reserve covers those turns only. Never more than the tier's reserve turns; absent means the tier's.
    */
   maxTurns?: number
   /**
@@ -349,9 +351,7 @@ function makePiece(base: Omit<Piece, 'bytes' | 'tokens' | 'frame'>, mode: FileMo
 }
 
 export function dynamicReserveOf(policy: BudgetPolicy, tier: WorkerTier, turns?: number): number {
-  const t = policy[tier]
-  const n = turns === undefined || !Number.isSafeInteger(turns) || turns < 1 ? t.maxTurns : Math.min(turns, t.maxTurns)
-  return n * (t.maxTurnOutput + t.maxToolResultPerTurn) + t.extraReadBudget
+  return dynamicReserveFor(policy[tier], turns)
 }
 
 export async function measureTask(options: MeasureOptions): Promise<MeasureResult> {
@@ -676,7 +676,9 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     taskId,
     tier: manifest.tier,
     plannerGated: options.engineAuthored !== true && verdict === 'ADMIT',
-    maxTurns: tierPolicy.maxTurns,
+    // v0.2 (#34): the turns the live work limits were calibrated on (the reserve's budgeted turns), not
+    // the maxTurns backstop: the refusal text names the worker those live runs used.
+    maxTurns: reserveTurnsOf(tierPolicy),
     contractWords: manifest.contract.split(/\s+/).filter(word => word !== '').length,
     outcomeRules: countOutcomeRules(manifest.contract),
     sliced: sliced.map(path => ({ path, tokens: sliceWindows.filter(window => window.path === path).reduce((sum, window) => sum + window.tokens, 0) })),
@@ -707,7 +709,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     measured_initial: measuredInitial,
     dynamic_reserve: dynamicReserve,
     max_initial_allowed: maxInitialAllowed,
-    ...(options.maxTurns !== undefined && Number.isSafeInteger(options.maxTurns) && options.maxTurns >= 1 && options.maxTurns < tierPolicy.maxTurns ? { max_turns: options.maxTurns } : {}),
+    ...(options.maxTurns !== undefined && Number.isSafeInteger(options.maxTurns) && options.maxTurns >= 1 && options.maxTurns < reserveTurnsOf(tierPolicy) ? { max_turns: options.maxTurns } : {}),
     worst_case_tokens: measuredInitial + dynamicReserve,
     soft_cap: tierPolicy.softCap,
     hard_cap: tierPolicy.hardCap,

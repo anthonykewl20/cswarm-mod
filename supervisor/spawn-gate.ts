@@ -232,10 +232,16 @@ export class SpawnGate {
   /** What a re-measure fixes, checked only at admit: the caps, the policy hash and the staging head. */
   private checkStaleness(task: TaskPacket, receipt: BudgetReceipt, stale: { policy: BudgetPolicy; policyHash: string; stagingHead: string }): BudgetReceipt {
     const id = task.task_id
+    // v0.2 (#34): the policy hash is compared before the receipt's numbers are held to the current policy,
+    // so a receipt signed under an older policy (other caps or reserve) is told to re-measure, not "malformed".
+    const shape = validateBudgetReceipt(receipt)
+    if (!shape.ok) fail('INVALID_RECEIPT', `task ${id}: receipt is malformed: ${shape.errors.join('; ')}`, shape.errors)
+    if (shape.value.policy_hash !== stale.policyHash) {
+      fail('STALE_POLICY_HASH', `task ${id}: receipt was measured under policy ${shape.value.policy_hash}; the policy is now ${stale.policyHash}; re-measure the task under the current budget policy`)
+    }
     const verdict = validateBudgetReceipt(receipt, stale.policy)
     if (!verdict.ok) fail('INVALID_RECEIPT', `task ${id}: receipt is malformed: ${verdict.errors.join('; ')}`, verdict.errors)
     const valid = verdict.value
-    if (valid.policy_hash !== stale.policyHash) fail('STALE_POLICY_HASH', `task ${id}: receipt was measured under policy ${valid.policy_hash}; the policy is now ${stale.policyHash}`)
     if (valid.git_head !== stale.stagingHead) {
       fail('STALE_RECEIPT_COMMIT', `task ${id}: receipt was measured at ${valid.git_head}; the staging branch is at ${stale.stagingHead}; re-measure`)
     }

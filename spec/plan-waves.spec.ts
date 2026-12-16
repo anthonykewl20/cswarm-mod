@@ -145,7 +145,7 @@ describe('deterministic wave packing', () => {
       updated_at: NOW.toISOString(),
     })
     expect(board.waves[0]).toEqual({ wave_number: 1, phase: 'QUEUED', task_ids: ['T-01', 'T-02', 'T-03'], review_cycles: 0, reviewer_id: 'reviewer-w1' })
-    expect(board.tasks['T-04']).toMatchObject({ wave: 2, worker_id: 'w2-T-04', tier: 'sonnet', status: 'QUEUED', max_turns: 8, title: 'Build the T-04 slice of CSV export' })
+    expect(board.tasks['T-04']).toMatchObject({ wave: 2, worker_id: 'w2-T-04', tier: 'sonnet', status: 'QUEUED', max_turns: 40, title: 'Build the T-04 slice of CSV export' })
     const receipt = JSON.parse(readFileSync(join(repo.root, '.swarm', 'receipts', `${tasks[3]?.receipt_hash as string}.json`), 'utf8')) as BudgetReceipt
     expect(board.tasks['T-04']?.measured_initial_tokens).toBe(receipt.measured_initial)
 

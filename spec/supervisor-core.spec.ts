@@ -827,6 +827,20 @@ describe('spawn-gate', () => {
     expect(await rejectionCode(gate.admit({ taskId: 'T2', waveNumber: 1 }))).toBe('STALE_RECEIPT_COMMIT')
   })
 
+  it('#34: a receipt signed under another budget policy is refused as STALE_POLICY_HASH with a re-measure instruction', async () => {
+    const fx = await gateFixture()
+    // The policy moved on after the receipts were signed: Sonnet's soft cap rose 120,000 -> 130,000.
+    const moved = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'skills', 'task-budgeting', 'config', 'budget-policy.json'), 'utf8')) as Record<string, Record<string, unknown>>
+    moved.sonnet = { ...moved.sonnet, softCap: 130_000, maxInitial: 56_848 }
+    const policyPath = join(tempDir(), 'budget-policy.json')
+    writeFileSync(policyPath, JSON.stringify(moved))
+    const gate = new SpawnGate({ repoRoot: fx.root, policyPath })
+    const refused = await gate.admit({ taskId: 'T1', waveNumber: 1 }).then(() => undefined, (error: unknown) => error)
+    expect(codeOf(refused)).toBe('STALE_POLICY_HASH')
+    expect((refused as Error).message).toMatch(/re-measure/)
+    expect(gate.activeCount).toBe(0)
+  })
+
   it('forbids model, effort and tool overrides (Haiku -> high is rejected)', async () => {
     const fx = await gateFixture()
     const gate = new SpawnGate({ repoRoot: fx.root })

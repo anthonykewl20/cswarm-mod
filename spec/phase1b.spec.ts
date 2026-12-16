@@ -988,7 +988,7 @@ describe('BudgetPolicy and BudgetReceipt', () => {
       expect.arrayContaining([
         '$.haiku.hardCap: 100000 must be < 100000',
         '$.haiku.maxInitial: 59808 != softCap - dynamicReserve = 75808',
-        '$.sonnet.dynamicReserve: 70000 != maxTurns * (maxTurnOutput + maxToolResultPerTurn) + extraReadBudget = 73152',
+        '$.sonnet.dynamicReserve: 70000 - extraReadBudget must be n * (maxTurnOutput + maxToolResultPerTurn) for a whole n in 1..maxTurns (40)',
         '$.sonnet.maxInitial: 46848 != softCap - dynamicReserve = 50000',
       ]),
     )

@@ -589,11 +589,12 @@ describe('5-6. a wave where one worker is blocked: unedited siblings cancel, ver
     // prose-pin-ok: this is the instruction Main Chat's model reads on a BLOCKED wake-up, so its wording is the contract.
     expect(WAKE_NEXT_STEP).toMatch(/^Next: resolve the named prerequisite in Main Chat \(/)
     const table = lines.filter(line => line.startsWith('|'))
-    // The header columns in order: Agent and Model left-aligned, Trn exactly one space each side, Peak right-aligned.
+    // The header columns in order: Agent and Model left-aligned, Trn right-aligned over the widest cell
+    // (a worker's `1/40`: its maxTurns backstop is 40 since #34), Peak right-aligned.
     expect(tableRowOf(table[0])).toMatchObject([
       { text: 'Agent', lead: 1 },
       { text: 'Model', lead: 1 },
-      { text: 'Trn', lead: 1, trail: 1 },
+      { text: 'Trn', lead: 2, trail: 1 },
       { text: 'Peak', trail: 1 },
       { text: 'Tokens', lead: 1, trail: 1 },
     ])

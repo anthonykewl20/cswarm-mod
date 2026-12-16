@@ -690,6 +690,8 @@ type Session = {
   startedMs?: number
   /** The run's turn limit (the clock footer). */
   maxTurns?: number
+  /** v0.2 (#34): the run's enforced deadline in seconds (the clock footer); absent, the role's constant. */
+  clockBudgetSec?: number
   /** Set by report_blocker: the run stops right after the call. */
   blocker?: WorkerBlocker
   /** Set by report_plan_blocker (orchestrator): planning stops right after the call. */
@@ -704,7 +706,7 @@ type Session = {
 function sessionClock(session: Session): string {
   const now = session.nowMs?.() ?? Date.now()
   const turn = Math.max(1, session.breaker.currentTurn)
-  return clockFooter((now - (session.startedMs ?? now)) / 1000, AGENT_CLOCK_BUDGET_SEC[session.request.role], session.maxTurns === undefined ? turn : Math.min(turn, session.maxTurns), session.maxTurns)
+  return clockFooter((now - (session.startedMs ?? now)) / 1000, session.clockBudgetSec ?? AGENT_CLOCK_BUDGET_SEC[session.request.role], session.maxTurns === undefined ? turn : Math.min(turn, session.maxTurns), session.maxTurns)
 }
 
 function text(body: string, isError = false): CallToolResult {
@@ -1552,8 +1554,12 @@ export class SdkAgentTransport implements AgentTransport {
       }
     }
 
+    // v0.2 (#34): the agent activity's token budget hears the run's spend on every usage event.
+    let reportTokens: ((total: number) => void) | undefined
     const onStepUsage = (id: string, usage: StepUsage & { output_tokens?: unknown }, outputOnly: boolean): void => {
       meter.record(id, usage, outputOnly)
+      const spent = meter.totals()
+      reportTokens?.(spent.fresh_input_tokens + spent.cache_read_input_tokens + spent.cache_creation_input_tokens + spent.output_tokens)
       if (!outputOnly) breaker.observeUsage(usage)
       const snapshot = breaker.snapshot()
       progress(session, { turn: maxTurns === undefined ? snapshot.turns_completed : Math.min(snapshot.turns_completed, maxTurns), step_context_tokens: snapshot.step_context_tokens, peak_step_context_tokens: snapshot.peak_step_context_tokens })
@@ -1563,11 +1569,14 @@ export class SdkAgentTransport implements AgentTransport {
     const queryFn: SdkQueryFn = this.options.sdkQueryFn ?? (await import('@anthropic-ai/claude-agent-sdk')).query
     // v0.2 (#18): the run is an agent activity. Past its role's deadline or idle window the query is
     // aborted and the stream abandoned; what streamed so far becomes the PARTIAL_ON_ABORT record.
-    const limits = agentActivityLimits(request.role)
+    // v0.2 (#34): a worker's deadline is its tier's maxWallSec, and its tier's maxTokens stops it the same way.
+    const limits = agentActivityLimits(request.role, policy)
+    session.clockBudgetSec = limits.deadlineMs / 1000
     const activity = await runAgentActivity({ key: request.agentRunId, ...limits, ...(this.options.activityClock === undefined ? {} : { clock: this.options.activityClock }) }, async ctx => {
       const onStop = (): void => abortController.abort(ctx.signal.reason)
       ctx.signal.addEventListener('abort', onStop, { once: true })
       session.keepAlive = ctx.keepAlive
+      reportTokens = ctx.tokens
       try {
         const stream = queryFn({ prompt, options: sdkOptions })
         for await (const raw of untilAborted(stream as AsyncIterable<unknown>, abortController.signal)) {
