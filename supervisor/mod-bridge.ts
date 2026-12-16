@@ -135,7 +135,8 @@ function assertNoDrift(repoRoot: string, baseCommit: string): void {
 
 /**
  * A board that blocks a new run: a live supervisor or an orphaned run. A finished board (DONE,
- * BLOCKED, FAILED, ABORTED) does not: the launch archives it before the new board is made.
+ * BLOCKED, FAILED, NEEDS_USER, ABORTED: isArchivable) does not: the launch archives it before
+ * the new board is made. Since #4 a NEEDS_USER board is archived as it is, not as an orphan.
  */
 function assertNoActiveRun(repoRoot: string): void {
   if (!boardExists(repoRoot)) return

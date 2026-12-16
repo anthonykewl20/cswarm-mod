@@ -580,7 +580,7 @@ describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accountin
 })
 
 describe('P1-9 fix3: abort token coverage, three runs, FPY labels', () => {
-  it('P1-9x: BLOCKED (PLAN_NOT_WRITTEN, 5,800 tokens) then requestAbort => refused (#4, audit F17): the BLOCKED row stays the only one', { timeout: SLOW }, async () => {
+  it('P1-9x: BLOCKED (PLAN_NOT_WRITTEN, 5,800 tokens) then requestAbort => refused (#4, audit F17): the BLOCKED row stays the only one; a FAILED board\'s abort adds no row', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const run = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
     expect(run.result.status).toBe('BLOCKED')
@@ -589,6 +589,16 @@ describe('P1-9 fix3: abort token coverage, three runs, FPY labels', () => {
     await expect(requestAbort(repo.root)).rejects.toMatchObject({ code: 'ABORT_REFUSED', message: expect.stringContaining('BLOCKED') })
     expect(allMissionLines(repo.root)).toEqual(before)
     expect(readBoard(repo.root).status).toBe('BLOCKED')
+
+    // An already-terminal FAILED board: the abort is a no-op that writes no second outcome row.
+    const failed = setup()
+    const failedRun = await runMission(failed.repo, failed.mission, new ScriptedTransport({ orchestrator: req => planVia(req, failed.cands), worker: () => ({ outcome: 'FAILED' }) }))
+    expect(failedRun.result.status).toBe('FAILED')
+    const failedRows = allMissionLines(failed.repo.root)
+    expect(failedRows).toHaveLength(1)
+    expect(await requestAbort(failed.repo.root)).toMatchObject({ status: 'FAILED', signalled: false })
+    expect(allMissionLines(failed.repo.root)).toEqual(failedRows)
+    expect(readBoard(failed.repo.root).status).toBe('FAILED')
   })
 
   it('P1-9y: a planned APPROVED board whose runFromBoard fails in setup (BLOCKED row, 5,800) then requestAbort => no double count', { timeout: SLOW }, async () => {

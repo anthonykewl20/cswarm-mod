@@ -301,9 +301,15 @@ export function isStoppedPhase(phase: SwarmPhase): boolean {
   return phase === 'BLOCKED' || phase === 'ABORTED' || phase === 'NEEDS_USER' || phase === 'ORPHAN_RECOVERY'
 }
 
-/** The UI twin of isHeldForUser. */
-export function isHeldForUserPhase(phase: SwarmPhase): phase is 'BLOCKED' | 'NEEDS_USER' {
-  return phase === 'BLOCKED' || phase === 'NEEDS_USER'
+/**
+ * The board status a stopped run on screen is held at, or null when it is not held. A NEEDS_USER
+ * phase always ended a NEEDS_USER board. A BLOCKED phase is held only when its event says the
+ * board is BLOCKED or NEEDS_USER: one whose board FAILED or ABORTED, or a setup stop with no
+ * board, is not.
+ */
+export function heldBoardOfPhase(phase: SwarmPhase, boardStatus: string | null | undefined): 'BLOCKED' | 'NEEDS_USER' | null {
+  if (phase === 'NEEDS_USER') return 'NEEDS_USER'
+  return phase === 'BLOCKED' && isStatus('board', boardStatus) && isHeldForUser(boardStatus) ? boardStatus : null
 }
 
 /** What /swarm-abort answers for a run held for the person (the CLI's ABORT_REFUSED says the same). */
@@ -313,5 +319,5 @@ export function heldAbortHint(status: 'BLOCKED' | 'NEEDS_USER', missionId?: stri
     status === 'NEEDS_USER'
       ? 'answer its question in Main Chat, then /swarm-reset archives it'
       : '/approve re-runs it when it FAILED or hit a rate limit; /swarm-reset archives it'
-  return `Not aborted: ${what} already stopped ${status} and nothing is running. Aborting would erase its reason and re-run eligibility; ${next}`
+  return `Not aborted: ${what} already stopped ${status}. Aborting would erase its reason and re-run eligibility; ${next}`
 }

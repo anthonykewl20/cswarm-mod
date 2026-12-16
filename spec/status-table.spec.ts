@@ -12,6 +12,7 @@ import {
   TASK_STATUSES,
   TICKET_STATUSES,
   canTransition,
+  heldBoardOfPhase,
   isActive,
   isArchivable,
   isResumable,
@@ -156,6 +157,19 @@ describe('#4 the shared transition table, every (from, to) pair', () => {
   it('a status outside the domain never transitions', () => {
     expect(canTransition('board', 'MERGED' as BoardStatus, 'DONE')).toBe(false)
     expect(() => transition('task', 'QUEUED', 'DONE' as StatusOf<'task'>)).toThrow(StatusTransitionError)
+  })
+})
+
+describe('#4 which stopped run on screen is held for the person', () => {
+  it('NEEDS_USER always; BLOCKED only when its board is BLOCKED or NEEDS_USER', () => {
+    expect(heldBoardOfPhase('NEEDS_USER', null)).toBe('NEEDS_USER')
+    expect(heldBoardOfPhase('BLOCKED', 'BLOCKED')).toBe('BLOCKED')
+    expect(heldBoardOfPhase('BLOCKED', 'NEEDS_USER')).toBe('NEEDS_USER')
+    expect(heldBoardOfPhase('BLOCKED', 'FAILED')).toBeNull()
+    expect(heldBoardOfPhase('BLOCKED', 'ABORTED')).toBeNull()
+    expect(heldBoardOfPhase('BLOCKED', null)).toBeNull()
+    expect(heldBoardOfPhase('BLOCKED', 'NOT_A_STATUS')).toBeNull()
+    expect(heldBoardOfPhase('RUNNING', 'BLOCKED')).toBeNull()
   })
 })
 

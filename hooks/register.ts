@@ -12,7 +12,7 @@ import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import { thrownText } from '../shared/safe-json'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
-import { heldAbortHint, isHeldForUserPhase, isResumable, isStatus, isStoppedBoard, isStoppedPhase, isTerminal } from '../shared/status'
+import { heldAbortHint, heldBoardOfPhase, isResumable, isStatus, isStoppedBoard, isStoppedPhase, isTerminal } from '../shared/status'
 import {
   ABORT_LATCH_MS,
   PANE_OPEN_SIZE,
@@ -540,11 +540,19 @@ async function onExit($: Dollar, run: LiveRun, exit: { code: number | null; sign
   }
 }
 
-/** /swarm-abort and the pane's confirmed Abort: stop the process group, then let the CLI clean up. */
-async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
-  const state = await read($, ui)
-  // #4 (audit F17): a run that stopped on a blocker or a question keeps it; the CLI refuses it too.
-  if (live === null && attached === null && isHeldForUserPhase(state.phase)) return heldAbortHint(state.phase, state.missionId ?? undefined)
+/**
+ * /swarm-abort and the pane's confirmed Abort: stop the process group, then let the CLI clean up.
+ * `before` is the state before the pane's confirming press put it ABORTING.
+ */
+async function abortSwarm($: Dollar, via: 'command' | 'pane', before?: SwarmUiState): Promise<string> {
+  const state = before ?? (await read($, ui))
+  // #4 (audit F17): a run stopped on a blocker or a question keeps it, even while its supervisor
+  // still finishes: nothing is signalled and the screen stays as it is. The CLI refuses it too.
+  const held = heldBoardOfPhase(state.phase, state.blocker?.boardStatus)
+  if (held !== null) {
+    if (via === 'pane') await restorePhase($, state.phase)
+    return heldAbortHint(held, state.missionId ?? undefined)
+  }
   if (via === 'command') {
     if (!isAbortable(state) && live === null) return 'Nothing to abort: no swarm is running'
     await dispatch($, { type: 'ABORT_COMMAND' })
@@ -562,7 +570,11 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
       summary = `board ${String(out.json.status ?? '?').toLowerCase()}${diffs.length > 0 ? `; partial diffs: ${diffs.join(', ')}` : ''}`
     } else {
       const { code, message } = errorOf(out.json)
-      if (code === 'ABORT_REFUSED') return message
+      // #4: the board turned BLOCKED / NEEDS_USER before this screen heard of it: nothing was aborted.
+      if (code === 'ABORT_REFUSED') {
+        await restorePhase($, state.phase)
+        return message
+      }
       summary = code === 'NO_BOARD' ? 'no board' : `${code}: ${message}`
     }
   } catch (error) {
@@ -575,6 +587,12 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane'): Promise<string> {
       at: new Date(await $.clock.now()).toISOString(),
     })
   return `Swarm aborted (${summary}). /swarm-tokens shows the final usage`
+}
+
+/** #4: a refused abort leaves the run as it was, not ABORTING. */
+async function restorePhase($: Dollar, phase: SwarmPhase): Promise<void> {
+  const next = await update($, ui, current => (current.phase === 'ABORTING' && phase !== 'ABORTING' ? { ...current, phase } : current))
+  $.ui.status(formatStatusLine(next))
 }
 
 /** The UI phase of a board whose supervisor is still running it. */
@@ -1506,10 +1524,11 @@ export const register: Register = on => {
         },
         pressAbort: async () => {
           const atMs = await $.clock.now()
+          const prior = await read($, ui)
           const next = await act({ type: 'ABORT_PRESSED', atMs })
           $.ui.status(formatStatusLine(next))
           if (next.phase === 'ABORTING') {
-            await abortSwarm($, 'pane')
+            await abortSwarm($, 'pane', prior)
           } else if (next.confirmingAbort) {
             $.clock.after(ABORT_LATCH_MS, () => {
               void update($, ui, current =>
