@@ -59,7 +59,60 @@ function monolithRepo(): TempRepo {
   return repo
 }
 
-describe('1. the orchestrator sees every symbol of every monolith (no blind 1-1310 slice)', () => {
+// Readers: each turns one line (a symbol-map line, a refusal, a decision, a repair-prompt head) into its
+// fields and throws on any other shape, so a test asserts ids, counts and codes, not the sentence.
+
+/** The capture groups of `pattern` on `text`; throws when `text` is not in that format. */
+function fieldsOf(pattern: RegExp, text: string | undefined): string[] {
+  const match = pattern.exec(text ?? '')
+  if (match === null) throw new Error(`not a ${String(pattern)} line: ${JSON.stringify(text)}`)
+  return match.slice(1).map(field => field ?? '')
+}
+
+type MapLine = { start: number; end: number; name: string; tokens: number; tags: string[] }
+/** One `L<a>-<b>: <name> (~<n> tok)[ [TAG]…]` symbol-map line; tags in printed order. */
+function readMapLine(line: string | undefined): MapLine {
+  const [start, end, name, tokens, tags] = fieldsOf(/^L(\d+)-(\d+): (.+) \(~(\d+) tok\)((?: \[[A-Z/]+\])*)$/, line)
+  return { start: Number(start), end: Number(end), name: name as string, tokens: Number(tokens), tags: (tags as string).split(' ').filter(tag => tag !== '') }
+}
+/** The symbol-map line of the symbol called `name`. */
+const mapLineOf = (text: string, name: string) => readMapLine(text.split('\n').find(line => line.includes(`: ${name} (~`)))
+
+/** describeSplit's `<id> over by N tokens (A of B allowed), largest <spec>; <warning>`, numbers as printed. */
+function readSplit(text: string | undefined): { task: string; overBy?: string; measured?: string; allowed?: string; largest?: string; warning?: string } {
+  const [task, overBy, measured, allowed, largest, warning] = fieldsOf(/^([\w-]+) (?:over by ([\d,]+) tokens|over budget)(?: \(([\d,]+) of ([\d,]+) allowed\))?(?:, largest (\S+))?(?:; (.+))?$/, text)
+  const present = Object.entries({ overBy, measured, allowed, largest, warning }).filter(([, value]) => value !== '')
+  return { task: task as string, ...Object.fromEntries(present) }
+}
+
+/** The one board decision line that starts with `head` (a code and a run id); throws unless exactly one does. */
+function decisionLine(decisions: string, head: string): string {
+  const lines = decisions.split('\n').filter(line => line.startsWith(head))
+  if (lines.length !== 1) throw new Error(`${lines.length} decisions start with ${JSON.stringify(head)}:\n${decisions}`)
+  return lines[0] as string
+}
+
+/** The lines of the last `<TAG>` … `</TAG>` block of a prompt; throws when the prompt has none. */
+function blockOf(prompt: string | undefined, tag: string): string[] {
+  const lines = (prompt ?? '').split('\n')
+  const open = lines.lastIndexOf(`<${tag}>`)
+  const close = lines.indexOf(`</${tag}>`, open)
+  if (open < 0 || close < 0) throw new Error(`no <${tag}> block in ${JSON.stringify(prompt)}`)
+  return lines.slice(open + 1, close)
+}
+
+/** The message a pending call is refused with; throws when it is not refused. */
+async function refusalOf(pending: Promise<unknown>): Promise<string> {
+  try {
+    await pending
+  } catch (error) {
+    return (error as Error).message
+  }
+  throw new Error('expected a refusal')
+}
+
+// 1.
+describe('the orchestrator sees every symbol of every monolith (no blind 1-1310 slice)', () => {
   it('the fixtures have the live geometry: three monoliths over 55k tokens, the feature test over 2,000 lines', () => {
     expect(Math.ceil(Buffer.byteLength(service) / 2)).toBeGreaterThan(79_000)
     expect(Math.ceil(Buffer.byteLength(feature) / 2)).toBeGreaterThan(69_000)
@@ -97,8 +150,9 @@ describe('1. the orchestrator sees every symbol of every monolith (no blind 1-13
     expect(kind('test_round_002_reading_is_published_once')).toBe('test')
     const text = formatSymbolMap(map, 'setupSiteWithProbe and makeAndRunJob', 1e9)
     const setUp = map.symbols.find(symbol => symbol.name === 'setUp')
-    expect(text).toContain(`L${setUp?.start}-${setUp?.end}: setUp (~${setUp?.tokens} tok) [FIXTURE/SETUP]`)
-    expect(text).toMatch(/L\d+-\d+: setupSiteWithProbe \(~\d+ tok\) \[MATCH\] \[FIXTURE\/SETUP\]/)
+    expect(mapLineOf(text, 'setUp')).toEqual({ start: setUp?.start, end: setUp?.end, name: 'setUp', tokens: setUp?.tokens, tags: ['[FIXTURE/SETUP]'] })
+    const probe = map.symbols.find(symbol => symbol.name === 'setupSiteWithProbe')
+    expect(mapLineOf(text, 'setupSiteWithProbe')).toEqual({ start: probe?.start, end: probe?.end, name: 'setupSiteWithProbe', tokens: probe?.tokens, tags: ['[MATCH]', '[FIXTURE/SETUP]'] })
     expect(text).toMatch(/L\d+-\d+: a_probe_round_003_records_its_reading \(~\d+ tok\)\n/)
     // Pest closures in a PHP test file are tests too.
     const pest = buildSymbolMap('tests/Feature/ProbeTest.php', "<?php\n\nuses(Tests\\TestCase::class);\n\nbeforeEach(function () {\n    $this->site = 1;\n});\n\ntest('a probe records its reading', function () {\n    expect(1)->toBe(1);\n});\n\nit('keeps a site healthy', function () {\n    expect(2)->toBe(2);\n});\n")
@@ -119,7 +173,9 @@ describe('1. the orchestrator sees every symbol of every monolith (no blind 1-13
     const lateMap = buildSymbolMap('src/late.php', late)
     expect(lateMap.symbols[0]?.start).toBe(1_300)
     expect(lateMap.header).toEqual([1, SYMBOL_MAP_HEADER_MAX_LINES])
-    expect(formatSymbolMap(lateMap, '', 1e9)).toContain(`header: L1-140 · eof_append: L${linesOf(late) - 60}-${linesOf(late)}`)
+    // The map's second line: `header: L<a>-<b> · eof_append: L<c>-<d> · symbols: N (…)`.
+    const windows = formatSymbolMap(lateMap, '', 1e9).split('\n')[1]
+    expect(fieldsOf(/^header: L(\d+)-(\d+) · eof_append: L(\d+)-(\d+) · symbols: (\d+) \(/, windows)).toEqual(['1', '140', String(linesOf(late) - 60), String(linesOf(late)), '1'])
   })
 
   it('over its byte budget the map collapses untagged runs into range lines: every line stays mapped, [MATCH] and [FIXTURE/SETUP] stay', () => {
@@ -134,7 +190,8 @@ describe('1. the orchestrator sees every symbol of every monolith (no blind 1-13
   })
 })
 
-describe('1b. SLICE_WINDOW_TOO_WIDE: a half-file window is refused with the narrow-slices fix', () => {
+// 1b.
+describe('SLICE_WINDOW_TOO_WIDE: a half-file window is refused with the narrow-slices fix', () => {
   const candidate = (slices: Record<string, { start_line: number; end_line: number; label?: string }[]>) => ({
     task_id: 'T2',
     title: 'Discard ProbeSiteHealthJob when its site is gone',
@@ -160,9 +217,18 @@ describe('1b. SLICE_WINDOW_TOO_WIDE: a half-file window is refused with the narr
     expect(error).toBeInstanceOf(CswarmError)
     expect((error as CswarmError).code).toBe(SLICE_WINDOW_TOO_WIDE)
     const message = (error as CswarmError).message
-    expect(message).toContain(`${FEATURE}:1-1310 is 1310 lines`)
-    expect(message).toMatch(/holding \d+ symbols \(setUp L\d+-\d+, setupSiteWithProbe L\d+-\d+/)
-    expect(message).toContain('Narrow `edit_slices` to disjoint surgical windows (`header` + specific `[FIXTURE/SETUP]` / target methods + `eof_append`, typically <= 300 combined lines) instead of splitting into T2a/T2b/T2c with the same half-file block.')
+    // `<task>: <path>:<a>-<b> is N lines (~tokens; caps) holding K symbols (<name> L<a>-<b>, …). <advice>`
+    const [task, path, from, to, size, held, inside, advice] = fieldsOf(/(T\w+): (\S+):(\d+)-(\d+) is (\d+) lines \([^)]*\) holding (\d+) symbols \(([^)]*)\)\. (.+)$/, message)
+    expect([task, path, from, to, size]).toEqual(['T2', FEATURE, '1', '1310', '1310'])
+    const map = buildSymbolMap(FEATURE, feature)
+    expect(held).toBe(String(map.symbols.filter(symbol => symbol.start <= 1_310).length))
+    const span = (name: string) => {
+      const symbol = map.symbols.find(item => item.name === name)
+      return [name, String(symbol?.start), String(symbol?.end)]
+    }
+    expect((inside as string).split(', ').slice(0, 2).map(item => fieldsOf(/^(\w+) L(\d+)-(\d+)$/, item))).toEqual([span('setUp'), span('setupSiteWithProbe')])
+    // prose-pin-ok: the advice is the orchestrator's re-slicing instruction (live #4150: it split T2 three ways around one half-file block).
+    expect(advice).toBe('Narrow `edit_slices` to disjoint surgical windows (`header` + specific `[FIXTURE/SETUP]` / target methods + `eof_append`, typically <= 300 combined lines) instead of splitting into T2a/T2b/T2c with the same half-file block.')
   })
 
   it('the same edit as disjoint windows (header + setUp/helpers + eof_append) is admitted, every window <= 400 lines', async () => {
@@ -185,15 +251,15 @@ describe('1b. SLICE_WINDOW_TOO_WIDE: a half-file window is refused with the narr
   })
 
   it('a MUST_SPLIT refusal of a sliced task carries the SLICE_WINDOW_TOO_WIDE guidance to the orchestrator', () => {
+    const warning = `${SLICE_WINDOW_TOO_WIDE}: T2c: ${FEATURE}:1-390 is 390 lines. Narrow \`edit_slices\` to disjoint surgical windows`
     const text = describeSplit('T2c', {
       over_by: 651,
       measured_initial: 47_499,
       max_initial_allowed: 46_848,
       largest_first_breakdown: [{ spec: `${FEATURE}:1-390` }],
-      warnings: [`${SLICE_WINDOW_TOO_WIDE}: T2c: ${FEATURE}:1-390 is 390 lines. Narrow \`edit_slices\` to disjoint surgical windows`],
+      warnings: [warning],
     })
-    expect(text).toContain('T2c over by 651 tokens (47,499 of 46,848 allowed)')
-    expect(text).toContain(`; ${SLICE_WINDOW_TOO_WIDE}: T2c: ${FEATURE}:1-390`)
+    expect(readSplit(text)).toEqual({ task: 'T2c', overBy: '651', measured: '47,499', allowed: '46,848', largest: `${FEATURE}:1-390`, warning })
   })
 })
 
@@ -238,7 +304,8 @@ const missionLines = (root: string): MissionOutcome[] =>
     .filter(line => line.record_kind === 'mission') as unknown as MissionOutcome[]
 const STAGING = `swarm/${MISSION_ID}`
 
-describe('2. a 0-commit swarm/<id> never blocks a re-run, and every run keeps its own logs', () => {
+// 2.
+describe('a 0-commit swarm/<id> never blocks a re-run, and every run keeps its own logs', () => {
   it('initStagingWorktree resets a 0-ahead swarm/<id> to the base; one with commits is STAGING_BRANCH_EXISTS naming the count', () => {
     const repo = limiterRepo()
     const head = repo.git('rev-parse', 'HEAD')
@@ -258,7 +325,7 @@ describe('2. a 0-commit swarm/<id> never blocks a re-run, and every run keeps it
       message = (error as CswarmError).message
     }
     expect(code).toBe('STAGING_BRANCH_EXISTS')
-    expect(message).toContain('with 1 commit not on')
+    expect(fieldsOf(/ already exists with (\d+) (commits?) not on ([0-9a-f]+);/, message)).toEqual(['1', 'commit', head.slice(0, 12)])
   })
 
   it('a re-run after a 0-commit PLAN_NOT_WRITTEN stop succeeds (no STAGING_BRANCH_EXISTS) and run 1 is archived whole in .swarm/history', { timeout: SLOW }, async () => {
@@ -313,7 +380,8 @@ describe('2. a 0-commit swarm/<id> never blocks a re-run, and every run keeps it
   })
 })
 
-describe('3. outcomes.jsonl tokens are per run (run_id) and match the wake-up token table', () => {
+// 3.
+describe('outcomes.jsonl tokens are per run (run_id) and match the wake-up token table', () => {
   it('run 2 reports its own orch_tokens / total_tokens, never run 1 + run 2; every ledger entry carries the run_id', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const first = await runMission(repo, mission(), giveUp())
@@ -335,7 +403,8 @@ describe('3. outcomes.jsonl tokens are per run (run_id) and match the wake-up to
   })
 })
 
-describe('4. live gate run 1 (PLAN_NOT_WRITTEN): a card edited after measurement never voids the last-turn plan', () => {
+// 4. live gate run 1 (PLAN_NOT_WRITTEN).
+describe('a card edited after measurement never voids the last-turn plan', () => {
   // Live #4150/#4151 run 1: T2 and T4 were ADMITted, then plan_waves on turn 6 of 6 resent their
   // spec_cards with an invented literal_note field -> INVALID_TASK, no turn left, 237k tokens, 0 code.
   const CARD = { why: 'Prove deleted-site jobs are discarded.', playbook: 'feature', door_type: 'one_way', data_shape: 'queued job rows', verbatim_literals: [], boundary_matrix: [], error_partition: ['missing model: deleted'] }
@@ -388,7 +457,8 @@ describe('4. live gate run 1 (PLAN_NOT_WRITTEN): a card edited after measurement
   })
 })
 
-describe('5. live gate run 2 (PLAN_NOT_WRITTEN): quoted ticket evidence in the context file is not a deliverable literal', () => {
+// 5. live gate run 2 (PLAN_NOT_WRITTEN).
+describe('quoted ticket evidence in the context file is not a deliverable literal', () => {
   // Live #4150/#4151 run 2: 8 of 9 refusals were PLAN_CHECK_DROPPED_LITERAL for DEV site names, a DB
   // table, alert codes and UI copy quoted in the ticket's "Found on live DEV" paragraph.
   const CONTEXT = [
@@ -410,7 +480,8 @@ describe('5. live gate run 2 (PLAN_NOT_WRITTEN): quoted ticket evidence in the c
   })
 })
 
-describe('6. live gate run 3 (PLAN_NOT_WRITTEN): a downgraded one_way door is refused at measure_task, not on the last plan_waves turn', () => {
+// 6. live gate run 3 (PLAN_NOT_WRITTEN).
+describe('a downgraded one_way door is refused at measure_task, not on the last plan_waves turn', () => {
   // Live #4150/#4151 run 3: T3 edits TrackableJob.php (authorizeExecution: auth) under a two_way card;
   // plan_waves refused it on turn 5 of 6, the re-measure took turn 6, plan_waves never ran again.
   const JOB = '<?php\nabstract class TrackableJob\n{\n    protected function authorizeExecution(): ?JobExecutionDenial\n    {\n        return $this->policy->authorize($this->site);\n    }\n}\n'
@@ -439,12 +510,14 @@ describe('6. live gate run 3 (PLAN_NOT_WRITTEN): a downgraded one_way door is re
       message = (error as Error).message
     }
     expect(code).toBe('PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR')
-    expect(message).toContain('app/Jobs/TrackableJob.php (auth) but its spec_card says two_way; mark it one_way')
+    // `<task>: edits <path> (<signals>) but its spec_card says <door>; mark it <door>`
+    expect(fieldsOf(/(T\w+): edits (\S+) \(([^)]*)\) but its spec_card says (\w+); mark it (\w+)\b/, message)).toEqual(['T3', 'app/Jobs/TrackableJob.php', 'auth', 'two_way', 'one_way'])
     expect((await measureTask({ manifest: task('one_way'), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
   })
 })
 
-describe('7. live gate run 4 (REPEATED_NEED_CONTEXT): a worker asking for another window of its own sliced monolith gets it', () => {
+// 7. live gate run 4 (REPEATED_NEED_CONTEXT).
+describe('a worker asking for another window of its own sliced monolith gets it', () => {
   // Live #4150/#4151 run 4: T1 edits SiteHealthServiceTest.php through edit_slices and asked for
   // SiteHealthServiceTest.php:900-975; the engine dropped every edit target from the request and
   // stopped with "asked for no file that exists at the staging head".
@@ -477,7 +550,8 @@ describe('7. live gate run 4 (REPEATED_NEED_CONTEXT): a worker asking for anothe
   })
 })
 
-describe('8. live gate run 5 (WORKER_FAILED at 8/8 turns): a turn-limited worker with edits gets one bounded continuation', () => {
+// 8. live gate run 5 (WORKER_FAILED at 8/8 turns).
+describe('a turn-limited worker with edits gets one bounded continuation', () => {
   // Live #4150/#4151 run 5: T1 implemented the change (95 tests, 5 failing) but the 5 failing tests
   // assert the old behaviour outside its edit_slices; it hit 8/8 turns and the task FAILED outright.
   const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
@@ -535,7 +609,8 @@ describe('8. live gate run 5 (WORKER_FAILED at 8/8 turns): a turn-limited worker
     expect(run.result.status).toBe('DONE')
     expect(run.board.decisions.some(item => item.decision.startsWith('TURN_LIMIT_CONTINUATION w1-T1:') && item.decision.includes(`${TESTS}:${oldAt}-`))).toBe(true)
     const fix = transport.inner.calls.find(call => call.agentRunId.endsWith('-gatefix'))
-    expect(fix?.prompt.userMessage).toContain('ran out of turns')
+    const repairHead = blockOf(fix?.prompt.userMessage, 'GATE_REPAIR')[0]
+    expect(fieldsOf(/^Your previous pass for (\S+) ran out of turns .*?`([^`]+)` does not pass yet/, repairHead)).toEqual(['T1', VERIFY])
     expect(fix?.task?.edit_slices?.[TESTS]?.some(slice => slice.start_line <= oldAt && oldAt + 2 <= slice.end_line)).toBe(true)
     expect(repo.git('show', `swarm/${MISSION_ID}:${TESTS}`)).toContain('assert.equal(m.f450(3), 6)\n})')
   })
@@ -549,12 +624,13 @@ describe('8. live gate run 5 (WORKER_FAILED at 8/8 turns): a turn-limited worker
     const wrapped = { runAgent: async (request: AgentTransportRequest) => ({ ...(await idle.runAgent(request)), ...(request.role === 'sonnet_coder' ? { error: MAX_TURNS } : {}) }) }
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), wrapped)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^WORKER_FAILED: w1-T1: .*Reached maximum number of turns \(8\)/)
+    expect(fieldsOf(/^([A-Z_]+): (\S+): .*Reached maximum number of turns \((\d+)\)/, run.result.reason)).toEqual(['WORKER_FAILED', 'w1-T1', '8'])
     expect(idle.calls.some(call => call.agentRunId.endsWith('-gatefix'))).toBe(false)
   })
 })
 
-describe('9. live gate run 6 (gate repair changed nothing): a verify that selects no test is named, and the continuation is told to write the tests', () => {
+// 9. live gate run 6 (gate repair changed nothing).
+describe('a verify that selects no test is named, and the continuation is told to write the tests', () => {
   // Live #4150/#4151 run 6: T1a's verify filtered on tests it never wrote ("No tests executed!", exit 1);
   // the continuation summarised the failure as "-" and its 4-turn repair edited nothing.
   const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
@@ -580,12 +656,15 @@ describe('9. live gate run 6 (gate repair changed nothing): a verify that select
     expect(run.result.reason, run.board.decisions.map(item => item.decision).join('\n')).toBeUndefined()
     expect(run.result.status).toBe('DONE')
     const fix = inner.calls.find(call => call.agentRunId.endsWith('-gatefix'))
-    expect(fix?.prompt.userMessage).toContain('selects no test')
+    // `verify selects no test (<runner output>): write the tests your contract names so `<cmd>` selects …`
+    const [output, cmd] = fieldsOf(/verify selects no test \(([^)]*)\): write the tests your contract names so `([^`]+)` selects/, fix?.prompt.userMessage)
+    expect([output === '', cmd]).toEqual([false, VERIFY])
     expect(run.board.decisions.some(item => item.decision.includes('verify selects no test'))).toBe(true)
   })
 })
 
-describe('10. live gate run 8 (#4058): a verify_cmd that is already red on a test the mission never asked to fix is refused at plan time', () => {
+// 10. live gate run 8 (#4058).
+describe('a verify_cmd that is already red on a test the mission never asked to fix is refused at plan time', () => {
   // Live run 8: T1's filter included ServerErrorEventCatalogTest, red on base (ticket #4146, not this
   // mission); the worker did its task, verify stayed red, WORKER_REPORTED_FAILED. The probe had seen it.
   const PHPUNIT_RED = '#!/bin/sh\nprintf "PHPUnit 12.5.20\\n\\nThere was 1 failure:\\n\\n1) Tests\\\\Unit\\\\Logging\\\\ServerErrorEventCatalogTest::test_the_catalog_matches\\nfixed event issued but not catalogued\\n\\nFAILURES!\\nTests: 37, Assertions: 90, Failures: 1.\\n"\nexit 1\n'
@@ -623,7 +702,8 @@ describe('10. live gate run 8 (#4058): a verify_cmd that is already red on a tes
     await expect(planWaves({ repo: repo.root, tasksPath, boardPath, probe: { cwd: repo.root, cache: new Map(), logDir: dir } } as never)).rejects.toMatchObject({ code: PLAN_VERIFY_CMD_PREEXISTING_RED })
   })
 
-  it('live run 9: a red test named only inside the mission\'s own verify command (and its "exits 0" proof text) is still not asked for', async () => {
+  // live run 9.
+  it('a red test named only inside the mission\'s own verify command (and its "exits 0" proof text) is still not asked for', async () => {
     const repo = redRepo()
     const cmd = "cd backend && php vendor/bin/phpunit --filter='AlertNotificationFailedPolicyTest|ServerErrorEventCatalogTest'"
     const mission = { mission_id: 'notification-failed-context', goal: 'approve exception_class for alert.notification_failed', verify: [cmd], outcome_anchor: { proof_contract: [{ id: 'PR-1', cmd, expected: `${cmd} exits 0` }] } }
@@ -631,8 +711,8 @@ describe('10. live gate run 8 (#4058): a verify_cmd that is already red on a tes
     expect(corpus).not.toContain('ServerErrorEventCatalogTest')
     expect(corpus).toContain('alert.notification_failed')
     const issues = await probeVerifyCommands([{ task_id: 'T1', verify_cmd: 'sh bin/phpunit-red', contract: 'c', edit_targets: ['backend/app/Logging/ServerErrorEventPolicy.php'] }], { cwd: repo.root, cache: new Map(), logDir: tempDirOf(repo), missionCorpus: corpus, missionCommands: ['sh bin/phpunit-red'] })
-    expect(issues[0]?.message).toContain("is the mission's own verify command")
-    expect(issues[0]?.message).toContain('report_plan_blocker')
+    // `task <id>: verify_cmd `<cmd>` is the mission's own verify command and is already red … on <tests>, …; call report_plan_blocker …`
+    expect(fieldsOf(/^task (\S+): verify_cmd `([^`]+)` is the mission's own verify command and is already red on the clean base on (.+?), which .*; call (\w+) /, issues[0]?.message)).toEqual(['T1', 'sh bin/phpunit-red', 'ServerErrorEventCatalogTest', 'report_plan_blocker'])
   })
 })
 
@@ -643,7 +723,8 @@ function tempDirOf(repo: TempRepo): string {
   return dir
 }
 
-describe('11. live gate run 10 (#4058, 102k orchestrator tokens, PLAN_NOT_WRITTEN): the mission\'s own proof red on an unnamed test stops before planning', () => {
+// 11. live gate run 10 (#4058, 102k orchestrator tokens, PLAN_NOT_WRITTEN).
+describe('the mission\'s own proof red on an unnamed test stops before planning', () => {
   // Live run 10: PR-2 (a regression set) held ServerErrorEventCatalogTest, red on base and named nowhere
   // in the mission; the orchestrator was told to narrow a task's verify, which PR-2 coverage forbade.
   const RED = '#!/bin/sh\nprintf "1) Tests\\\\Unit\\\\Logging\\\\ServerErrorEventCatalogTest::test_the_catalog_matches\\nfixed event issued but not catalogued\\nFAILURES!\\n"\nexit 1\n'
@@ -656,7 +737,8 @@ describe('11. live gate run 10 (#4058, 102k orchestrator tokens, PLAN_NOT_WRITTE
     const run = await runMission(repo, missionOf(anchor, { goal: 'approve exception_class for alert.notification_failed', scope: ['src/policy.js'] }), transport as never)
     expect(agents).toBe(0)
     expect(run.result.status).toBe('NEEDS_USER')
-    expect(run.result.reason).toMatch(/^MISSION_PROOF_PREEXISTING_RED: PR-2 `sh bin\/phpunit-red` .*ServerErrorEventCatalogTest/)
+    // `MISSION_PROOF_PREEXISTING_RED: <proof> `<cmd>` is red on the base on <tests>, which the mission …`
+    expect(fieldsOf(/^([A-Z_]+): (PR-\d+) `([^`]+)` is red on the base on (.+?), which the mission /, run.result.reason)).toEqual(['MISSION_PROOF_PREEXISTING_RED', 'PR-2', 'sh bin/phpunit-red', 'ServerErrorEventCatalogTest'])
   })
 
   it('the same red proof is fine when the mission names the test as its work', { timeout: SLOW }, async () => {
@@ -669,7 +751,8 @@ describe('11. live gate run 10 (#4058, 102k orchestrator tokens, PLAN_NOT_WRITTE
   })
 })
 
-describe('12. live gate run 12 (#4150/#4151, PLAN_NOT_WRITTEN on turn 5): the mission\'s own one-way doors lead the plan scaffold', () => {
+// 12. live gate run 12 (#4150/#4151, PLAN_NOT_WRITTEN on turn 5).
+describe('the mission\'s own one-way doors lead the plan scaffold', () => {
   // Live: 40 repo-wide auth doors filled the scaffold; TrackableJob.php, the mission's own edit target,
   // sat in "(+31 more)", so the planner wrote two_way and learned otherwise from measure_task on turn 5.
   it('a scoped door sorted last is collected and named in the 1,500-char digest', () => {
@@ -683,7 +766,8 @@ describe('12. live gate run 12 (#4150/#4151, PLAN_NOT_WRITTEN on turn 5): the mi
   })
 })
 
-describe('13. fail-fast waves (user rule, live run 6: T3 spent 119k tokens after T1a had failed): the first stop cancels every running sibling, edits or not', () => {
+// 13. fail-fast waves (user rule, live run 6: T3 spent 119k tokens after T1a had failed).
+describe('the first stop cancels every running sibling, edits or not', () => {
   for (const [label, failing] of [
     ['a FAILED verify', { outcome: 'FAILED', finalText: 'verify still red' }],
     ['a systemic blocker', { outcome: 'FAILED', blocker: { kind: 'broken_toolchain', summary: 'php cannot load the autoloader in this worktree', requested_paths: [] } }],
@@ -716,7 +800,8 @@ describe('13. fail-fast waves (user rule, live run 6: T3 spent 119k tokens after
   }
 })
 
-describe('14. live gate run 13 (142k-token repair that changed nothing): a turn-limited worker whose verify is green goes to the gates as DONE', () => {
+// 14. live gate run 13 (142k-token repair that changed nothing).
+describe('a turn-limited worker whose verify is green goes to the gates as DONE', () => {
   const MAX_TURNS = 'Claude Code returned an error result: Reached maximum number of turns (8)'
   it('no repair agent runs, the mechanical gates pass, the task merges', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'package.json': '{ "name": "lim", "private": true, "type": "module" }\n', 'src/limit.js': 'export const clamp = (x, cap) => x\n' })
@@ -739,7 +824,8 @@ describe('14. live gate run 13 (142k-token repair that changed nothing): a turn-
   })
 })
 
-describe('15. re-run (user choice "Auto re-run"): after a fail-fast stop, one re-run of the failed and cancelled tasks from the staging branch', () => {
+// 15. re-run (user choice "Auto re-run").
+describe('after a fail-fast stop, one re-run of the failed and cancelled tasks from the staging branch', () => {
   it('rerunFailed() rewinds the stopped wave, runs only its unfinished tasks once (new -rerun1 ids, the failed attempt kept in the ledger), and a second re-run is refused', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
     const done = (path: string) => ({ packet: { status: 'DONE', files_changed: [path], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } })
@@ -777,7 +863,8 @@ describe('15. re-run (user choice "Auto re-run"): after a fail-fast stop, one re
   })
 })
 
-describe('16. re-run in the Mod: /approve with no staged plan re-runs a FAILED (or rate-limited) run once', () => {
+// 16.
+describe('re-run in the Mod: /approve with no staged plan re-runs a FAILED (or rate-limited) run once', () => {
   const stopped = (boardStatus: 'FAILED' | 'BLOCKED', code: string) => ({ ...initialUiState(), phase: 'BLOCKED' as const, missionId: 'm', pendingApproval: null, blocker: { code, reason: `${code}: x`, taskId: 'T1', logPath: null, partialDiffPath: null, boardStatus } })
   it('canRerun: a FAILED board or a rate limit, never a prerequisite blocker or a staged plan; RERUN_LAUNCHED starts it', () => {
     expect(canRerun(stopped('FAILED', 'WORKER_TURN_LIMIT') as never)).toBe(true)
@@ -789,7 +876,8 @@ describe('16. re-run in the Mod: /approve with no staged plan re-runs a FAILED (
   })
 })
 
-describe('17. live gate #4150/#4151 (T1 failed 3 times at 46,511 of 46,848): a task over two sliced monoliths with no room to work is refused at measure time', () => {
+// 17. live gate #4150/#4151 (T1 failed 3 times at 46,511 of 46,848).
+describe('a task over two sliced monoliths with no room to work is refused at measure time', () => {
   it(`ADMIT up to ${Math.round(CROWDED_SLICED_RATIO * 100)}% of the cap; above it ${TASK_TOO_CROWDED} names each file's cost and how to split`, { timeout: SLOW }, async () => {
     const SVC = 'app/Services/SiteHealthService.php'
     const TEST = 'tests/Unit/Services/SiteHealthServiceTest.php'
@@ -822,7 +910,8 @@ describe('17. live gate #4150/#4151 (T1 failed 3 times at 46,511 of 46,848): a t
   })
 })
 
-describe('18. live gate run 15 (T1 at 35,008 tokens, a 401-word contract, out of turns): a sonnet contract over the live work limit is refused at measure time', () => {
+// 18. live gate run 15 (T1 at 35,008 tokens, a 401-word contract, out of turns).
+describe('a sonnet contract over the live work limit is refused at measure time', () => {
   // Live runs: every sonnet task that finished had a contract of <= 243 words; every one that ran out
   // of its 8 turns had >= 320 (320, 391, 401). Size in tokens did not separate them; contract work did.
   const task = (words: number) => ({
@@ -834,11 +923,15 @@ describe('18. live gate run 15 (T1 at 35,008 tokens, a 401-word contract, out of
     expect((await measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
     const refused = measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true })
     await expect(refused).rejects.toMatchObject({ code: TASK_TOO_MUCH_WORK })
-    await expect(measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true })).rejects.toThrow(/split the work .* do not shorten the contract/)
+    const message = await refusalOf(measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true }))
+    expect(fieldsOf(/(T\w+)'s contract is (\d+) words \(over (\d+)\): more work than one (\d+)-turn worker/, message)).toEqual(['T1', String(CONTRACT_WORK_MAX_WORDS + 1), String(CONTRACT_WORK_MAX_WORDS), '8'])
+    // prose-pin-ok: the advice is the planner's instruction (live run 15: split the work, never shorten the contract).
+    expect(message).toMatch(/split the work .* do not shorten the contract/)
   })
 })
 
-describe('19. live (user paste): a mission proposed after a BLOCKED or NEEDS_USER run reports only its own agents', () => {
+// 19. live (user paste).
+describe('a mission proposed after a BLOCKED or NEEDS_USER run reports only its own agents', () => {
   for (const phase of ['BLOCKED', 'NEEDS_USER'] as const) {
     it(`after ${phase}: the new proposal starts a fresh cycle (no rows, tasks or waves of health-a1-jobs-cache-domains)`, () => {
       const old = {
@@ -857,7 +950,8 @@ describe('19. live (user paste): a mission proposed after a BLOCKED or NEEDS_USE
   }
 })
 
-describe('20. live (user paste: PLAN_NOT_WRITTEN, MUST_SPLIT 63,104 of 46,848 on turn 5 of 6): MUST_SPLIT hands the planner a grouping that fits', () => {
+// 20. live (user paste: PLAN_NOT_WRITTEN, MUST_SPLIT 63,104 of 46,848 on turn 5 of 6).
+describe('MUST_SPLIT hands the planner a grouping that fits', () => {
   it('[SPLIT_SUGGESTION] groups the edit targets into tasks that each fit, largest first, every target placed once', async () => {
     const big = (name: string) => `<?php\nclass ${name} {\n${Array.from({ length: 700 }, (_, index) => `    public function m${index}(): int { return ${index}; } // ${'x'.repeat(10)}`).join('\n')}\n}\n`
     const files = { 'app/UpdateController.php': big('UpdateController'), 'app/ApexWordPressReads.php': big('ApexWordPressReads'), 'app/ApexCapacityExecution.php': big('ApexCapacityExecution') }
@@ -874,7 +968,8 @@ describe('20. live (user paste: PLAN_NOT_WRITTEN, MUST_SPLIT 63,104 of 46,848 on
   })
 })
 
-describe('21. live run 16 (T3: first pass out of turns red, repair turned verify green then ran out of turns, task FAILED): the supervisor runs verify and gates the repair as DONE', () => {
+// 21. live run 16 (T3: first pass out of turns red, repair turned verify green then ran out of turns, task FAILED).
+describe('the supervisor runs verify and gates the repair as DONE', () => {
   const MAX_TURNS = (n: number) => `Claude Code returned an error result: Reached maximum number of turns (${n})`
   it('neither pass wrote a packet; verify is green after the repair, so the gates judge its bytes and the task merges', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'package.json': '{ "name": "lim", "private": true, "type": "module" }\n', 'src/limit.js': 'export const clamp = (x, cap) => x\n' })
@@ -894,28 +989,35 @@ describe('21. live run 16 (T3: first pass out of turns red, repair turned verify
     expect(inner.calls.some(call => call.agentRunId.endsWith('-gatefix')), decisions).toBe(true)
     expect(run.result.reason, decisions).toBeUndefined()
     expect(run.result.status).toBe('DONE')
-    expect(decisions).toMatch(/GATE_REPAIR \S+-gatefix ended at max turns without a packet; the supervisor ran verify \(exit 0/)
+    // `GATE_REPAIR <run> ended at max turns without a packet; the supervisor ran verify (exit N, <summary>); submitted to the gates as DONE`
+    const [repairRun, exit, , verdict] = fieldsOf(/^GATE_REPAIR (\S+) ended at max turns without a packet; the supervisor ran verify \(exit (\d+), (.*)\); submitted to the gates as (\w+)$/, decisionLine(decisions, 'GATE_REPAIR w1-T1-gatefix ended '))
+    expect([repairRun, exit, verdict]).toEqual(['w1-T1-gatefix', '0', 'DONE'])
   })
 })
 
-describe('22. live run 16 re-run (REVIEW_INVALID: reviewer-w1 answered with no JSON; its repair, asked for rows only, sent no verdict, fixes or summary)', () => {
+// 22. live run 16 re-run (REVIEW_INVALID: reviewer-w1 answered with no JSON; its repair, asked for rows only, sent no verdict, fixes or summary).
+describe('a review answer with no JSON object gets a whole-packet repair, not a rows-only one', () => {
+  const NO_JSON = 'Both tasks look right; the tests prove the discard.'
   it('a first answer with no JSON object asks the repair for the complete packet, and the complete packet passes', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [cand('T1', { produces_proofs: ['PR-1'] })]),
-      reviewer: (req, nth) => (nth === 1 ? { finalText: 'Both tasks look right; the tests prove the discard.' } : { packet: reviewPacket(req, 'PASS') }),
+      reviewer: (req, nth) => (nth === 1 ? { finalText: NO_JSON } : { packet: reviewPacket(req, 'PASS') }),
     })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q done src/t1.ts' }])), transport)
     const ask = transport.calls.find(call => call.agentRunId === 'reviewer-w1-repair')?.prompt.userMessage ?? ''
-    expect(ask).toContain('held no JSON review packet')
-    expect(ask).toContain('the complete review packet')
-    expect(ask).not.toContain('holding rows only for the ids')
+    // The whole-packet repair is one instruction line naming every top-level field; the rows-only
+    // repair is several lines (instruction, rules, missing/malformed ids).
+    const repair = blockOf(ask, 'SCHEMA_REPAIR')
+    // prose-pin-ok: the reviewer agent reads this instruction verbatim; its cause and its ask for the whole packet are the contract.
+    expect(repair).toEqual(['Your answer held no JSON review packet. Reply with the complete review packet as exactly one JSON object, in the shape the review instructions above give: verdict, spec_verdict, standards_verdict, fixes, summary and the outcome_matrix, invariant_matrix and proof_matrix rows for every required id. Prose outside it is ignored.'])
     expect(run.result.status, run.result.reason).toBe('DONE')
-    expect(readFileSync(join(repo.root, '.swarm', 'logs', 'reviewer-w1-answer.log'), 'utf8')).toContain('the tests prove the discard')
+    expect(readFileSync(join(repo.root, '.swarm', 'logs', 'reviewer-w1-answer.log'), 'utf8')).toContain(NO_JSON)
   })
 })
 
-describe('23. live run 17 (stopped before any agent: STAGING_BRANCH_EXISTS from run 16): /swarm-reset of a stopped run frees swarm/<id>, keeping its commits under a per-run name', () => {
+// 23. live run 17 (stopped before any agent: STAGING_BRANCH_EXISTS from run 16).
+describe('/swarm-reset of a stopped run frees swarm/<id>, keeping its commits under a per-run name', () => {
   it('reset renames a stopped run\'s staging branch with commits to swarm/<id>-<run_id>; the same mission stages again', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
     const transport = new ScriptedTransport({
@@ -941,7 +1043,8 @@ describe('23. live run 17 (stopped before any agent: STAGING_BRANCH_EXISTS from 
   })
 })
 
-describe('24. live run 17 (setup stop STAGING_BRANCH_EXISTS left the new board APPROVED with no supervisor: an orphan)', () => {
+// 24. live run 17 (setup stop STAGING_BRANCH_EXISTS left the new board APPROVED with no supervisor: an orphan).
+describe('a setup stop after the board exists ends that board BLOCKED, never an orphan APPROVED board', () => {
   it('a setup stop after the board exists ends the board BLOCKED with the reason', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
     const head = git(repo.root, ['rev-parse', 'HEAD']).stdout.toString('utf8').trim()
@@ -959,7 +1062,8 @@ describe('24. live run 17 (setup stop STAGING_BRANCH_EXISTS left the new board A
   })
 })
 
-describe('25. live run 17 (T1a: a source-only bugfix split from its test, per the crowded-split advice, stopped at BUGFIX_MISSING_REGRESSION_TEST after 7 turns)', () => {
+// 25. live run 17 (T1a: a source-only bugfix split from its test, per the crowded-split advice, stopped at BUGFIX_MISSING_REGRESSION_TEST after 7 turns).
+describe('a bugfix split from its test is refused at plan time, and the crowded-split advice keeps tests with their fix', () => {
   it(`plan_waves refuses a bugfix task with no test file (${'PLAN_BUGFIX_WITHOUT_TEST'}) before any worker; the same task with its test is planned`, { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
     const seen: string[] = []
@@ -975,7 +1079,8 @@ describe('25. live run 17 (T1a: a source-only bugfix split from its test, per th
       },
     })
     await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport).catch(() => undefined)
-    expect(seen[0]).toMatch(/^PLAN_BUGFIX_WITHOUT_TEST: T1 is a bugfix with no test file among its edit_targets/)
+    expect(fieldsOf(/^([A-Z_]+): (T\w+) is a bugfix with no test file among its (\w+): /, seen[0])).toEqual(['PLAN_BUGFIX_WITHOUT_TEST', 'T1', 'edit_targets'])
+    // prose-pin-ok: the rule the planner must follow (live run 17 split a fix from its test on the crowded-split advice).
     expect(seen[0]).toContain('never split a fix from its test')
     expect(transport.calls.some(call => call.agentRunId.startsWith('w1-'))).toBe(false)
     // v0.1.17 live run 20: every planning call is kept, refused or not, for diagnosis.
@@ -987,12 +1092,15 @@ describe('25. live run 17 (T1a: a source-only bugfix split from its test, per th
   })
   it('TASK_TOO_CROWDED advises a split by behavior with new tests in a new file, never source first and tests after', async () => {
     const source = readFileSync(join(__dirname, '..', 'supervisor', 'measure-task.ts'), 'utf8')
+    // prose-pin-ok: the TASK_TOO_CROWDED advice wording is what this test pins (live run 17 followed the old one).
     expect(source).toContain('split it by behavior, each task keeping its source slice and the test that proves it')
+    // prose-pin-ok: the old advice that split source from its tests must stay gone.
     expect(source).not.toContain('the source change first; the task that updates its existing tests depends_on it')
   })
 })
 
-describe('26. live run 18 (T1a reported FAILED: 8 of 9 pass; the failing existing test is outside its edit_slices, "outside my slices")', () => {
+// 26. live run 18 (T1a reported FAILED: 8 of 9 pass; the failing existing test is outside its edit_slices, "outside my slices").
+describe('a FAILED report whose failing test is outside its edit_slices gets that window and one repair pass', () => {
   const BIG = 'src/big.js'
   const TESTS = 'test/big.test.js'
   const VERIFY = 'node --test test/*.test.js'
@@ -1031,7 +1139,8 @@ describe('26. live run 18 (T1a reported FAILED: 8 of 9 pass; the failing existin
     expect(run.result.status).toBe('DONE')
     expect(decisions).toMatch(new RegExp(`SLICE_CONTINUATION w1-T1: reported FAILED; verify fails outside its edit_slices; windows added: ${TESTS}:${oldAt}-`))
     const fix = transport.calls.find(call => call.agentRunId.endsWith('-gatefix'))
-    expect(fix?.prompt.userMessage).toContain('outside your edit_slices')
+    const repairHead = blockOf(fix?.prompt.userMessage, 'GATE_REPAIR')[0]
+    expect(fieldsOf(/^Your previous pass for (\S+) reported FAILED because `([^`]+)` fails in tests that were outside your (edit_slices)\b/, repairHead)).toEqual(['T1', VERIFY, 'edit_slices'])
     expect(fix?.task?.edit_slices?.[TESTS]?.some(slice => slice.start_line <= oldAt && oldAt + 2 <= slice.end_line)).toBe(true)
   })
 
@@ -1051,7 +1160,8 @@ describe('26. live run 18 (T1a reported FAILED: 8 of 9 pass; the failing existin
   })
 })
 
-describe('27. live run 19 (continuation refused: MUST_SPLIT 47,329 of 46,848, measured for 8 turns though the repair pass has 4)', () => {
+// 27. live run 19 (continuation refused: MUST_SPLIT 47,329 of 46,848, measured for 8 turns though the repair pass has 4).
+describe('a repair pass is measured for its own turns, never more than the tier allows', () => {
   it('measureTask({ maxTurns }) reserves room for that many turns only, never more than the tier allows', async () => {
     const SVC = 'app/Services/SiteHealthService.php'
     const repo = repoWith({ [SVC]: phpServiceMonolith(400_000) })
@@ -1071,7 +1181,8 @@ describe('27. live run 19 (continuation refused: MUST_SPLIT 47,329 of 46,848, me
   })
 })
 
-describe('28. live runs 13/15/19/21 (#4150 T1 out of turns at 220-401 words): a sonnet contract with more input->outcome rules than any finished task is refused', () => {
+// 28. live runs 13/15/19/21 (#4150 T1 out of turns at 220-401 words).
+describe('a sonnet contract with more input->outcome rules than any finished task is refused', () => {
   // Live data: every finished sonnet task had <= 5 "X -> Y" rules; every #4150 task that ran out of
   // turns had 8-10. Words did not separate them (run 21 T1: 220 words, 8 rules).
   const task = (rules: number) => ({
@@ -1082,24 +1193,27 @@ describe('28. live runs 13/15/19/21 (#4150 T1 out of turns at 220-401 words): a 
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
     expect((await measureTask({ manifest: task(CONTRACT_MAX_OUTCOME_RULES), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
     await expect(measureTask({ manifest: task(CONTRACT_MAX_OUTCOME_RULES + 1), repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: TASK_TOO_MANY_BEHAVIOURS })
-    await expect(measureTask({ manifest: task(8), repo: repo.root, offlineFallback: true })).rejects.toThrow(/T1's contract specifies 8 input->outcome rules \(over 6\).*depends_on/)
+    const message = await refusalOf(measureTask({ manifest: task(8), repo: repo.root, offlineFallback: true }))
+    expect(fieldsOf(/(T\w+)'s contract specifies (\d+) input->outcome rules \(over (\d+)\): no (\d+)-turn worker .*each later task (depends_on) /, message)).toEqual(['T1', '8', '6', '8', 'depends_on'])
     // A haiku or opus contract is not limited by this rule.
     expect((await measureTask({ manifest: { ...task(8), tier: 'haiku', edit_targets: [], read_only_refs: ['src/a.js'] }, repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
   })
 })
 
-describe('29. live runs 16-22 (planner 6/6 turns in 6 of 7 runs, PLAN_NOT_WRITTEN twice; user choice "8 turns, freeze at 7")', () => {
+// 29. live runs 16-22 (planner 6/6 turns in 6 of 7 runs, PLAN_NOT_WRITTEN twice; user choice "8 turns, freeze at 7").
+describe('the orchestrator has 8 turns and freezes its survey tools from turn 7', () => {
   it('the orchestrator has 8 turns; survey tools close from turn 7, finishing tools answer through turn 8; the prompt says so', () => {
     expect([ORCHESTRATOR_MAX_TURNS, ORCHESTRATOR_FREEZE_TURN]).toEqual([8, 7])
     expect(orchestratorToolFrozen('opus_orchestrator', 6, 'read_slice')).toBe(false)
     expect(orchestratorToolFrozen('opus_orchestrator', 7, 'read_slice')).toBe(true)
     expect(orchestratorToolFrozen('opus_orchestrator', 8, 'measure_task')).toBe(false)
-    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('at most 8 turns: survey')
-    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('from turn 7 only measure_task')
+    const [turns, freeze, open] = fieldsOf(/Plan in at most (\d+) turns: survey, .*?; from turn (\d+) only (\w+(?:, \w+)* and \w+) answer/, ORCHESTRATOR_SYSTEM_PROMPT)
+    expect([turns, freeze, (open as string).split(/, | and /)]).toEqual(['8', '7', ['measure_task', 'plan_waves', 'report_plan_blocker']])
   })
 })
 
-describe('30. live run 23 (wave 1 review FAIL, 4 findings: BLOCKED INTERNAL_ERROR "task\'s contract specifies 8 input->outcome rules"): the engine-built review fix task is not held to the planner\'s split gates', () => {
+// 30. live run 23 (wave 1 review FAIL, 4 findings: BLOCKED INTERNAL_ERROR "task's contract specifies 8 input->outcome rules").
+describe('the engine-built review fix task is not held to the planner\'s split gates', () => {
   it('a review FAIL whose findings hold more than 6 "->" and over 280 words still spawns its fix task, which runs and re-review passes', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
     const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q header src/a.ts || true' }]))
@@ -1128,7 +1242,8 @@ describe('30. live run 23 (wave 1 review FAIL, 4 findings: BLOCKED INTERNAL_ERRO
   })
 })
 
-describe('31. live run 23 (the fix contract\'s "8 rules" were 3 rules and 5 PHP calls: $site->forceDelete(), DB::table(\'jobs\')->count()): a member access is code, not an input->outcome rule', () => {
+// 31. live run 23 (the fix contract's "8 rules" were 3 rules and 5 PHP calls: $site->forceDelete(), DB::table('jobs')->count()).
+describe('a member access is code, not an input->outcome rule', () => {
   it('counts "X -> Y" and "X → Y" rules, not PHP member access; a planner contract over 6 real rules is still refused', async () => {
     expect(countOutcomeRules("calls $site->forceDelete(), runs runWorker(), asserts DB::table('jobs')->count() === 0 and $this->app->make(X)")).toBe(0)
     expect(countOutcomeRules('newest critical -> unknown; two critical -> critical; ok → keep; seeds critical -> ok')).toBe(4)
@@ -1143,7 +1258,8 @@ describe('31. live run 23 (the fix contract\'s "8 rules" were 3 rules and 5 PHP 
   })
 })
 
-describe('32. live runs 17-23 (#4151 T3 waived micro_mutation in every run that reached the gates: insufficient_mutable_operators x9, slow_verify_suite in run 23 at 13.1 s; user choice "real mutants")', () => {
+// 32. live runs 17-23 (#4151 T3 waived micro_mutation in every run that reached the gates: insufficient_mutable_operators x9, slow_verify_suite in run 23 at 13.1 s; user choice "real mutants").
+describe('a one-way door gets real mutants: boolean literals are mutation sites and a slow suite gets a sized timeout', () => {
   const DOOR = { spec_card: { door_type: 'one_way' } } as Pick<TaskPacket, 'spec_card'>
   const TWO = { spec_card: { door_type: 'two_way' } } as Pick<TaskPacket, 'spec_card'>
 
@@ -1180,7 +1296,8 @@ describe('32. live runs 17-23 (#4151 T3 waived micro_mutation in every run that 
   })
 })
 
-describe('33. live run 23 (T1b/T2: test-only bugfix tasks after T1\'s fix; red-on-base overlays them on a staging head that already holds the fix; user choice "prove vs the fix\'s base")', () => {
+// 33. live run 23 (T1b/T2: test-only bugfix tasks after T1's fix; red-on-base overlays them on a staging head that already holds the fix; user choice "prove vs the fix's base").
+describe('a test-only bugfix after a fix proves its red against the fix\'s base', () => {
   const RUNNER = {
     'bin/vitest': 'node test/run.mjs\n',
     'test/run.mjs': ["import { readdirSync } from 'node:fs'", 'let n = 0', "for (const file of readdirSync('test').filter(name => name.endsWith('.test.mjs')).sort()) {", '  await import(`./${file}`)', '  n++', '}', 'console.log(`Tests ${n} passed (${n})`)', ''].join('\n'),
@@ -1210,7 +1327,9 @@ describe('33. live run 23 (T1b/T2: test-only bugfix tasks after T1\'s fix; red-o
     expect(result.reason).toBeUndefined()
     expect(result.status).toBe('DONE')
     const red = board.decisions.find(item => item.decision.startsWith('RED_ON_BASE') && item.decision.includes('citizen'))
-    expect(red?.decision).toContain('src/vote.mjs, test/age.test.mjs at the mission base (before T1)')
+    // `RED_ON_BASE <run>: <tests> exited N on the staging base with <fix targets> at the mission base (before <fix tasks>) without the fix`
+    const [redRun, tests, , targets, before] = fieldsOf(/^RED_ON_BASE (\S+): (.+) exited (\d+) on the staging base with (.+) at the mission base \(before (.+)\) without the fix/, red?.decision)
+    expect([redRun, tests, (targets as string).split(', '), before]).toEqual(['w2-T2', 'test/citizen.test.mjs', ['src/vote.mjs', 'test/age.test.mjs'], 'T1'])
     const t2 = ledger(repo.root).mutant_results.find(item => item.scope_id === 'T2')
     expect(t2).toMatchObject({ red_on_base: true })
     expect(t2?.tested).toBeGreaterThanOrEqual(2)
@@ -1235,8 +1354,9 @@ describe('33. live run 23 (T1b/T2: test-only bugfix tasks after T1\'s fix; red-o
       ])
     const transport = new ScriptedTransport({ orchestrator, worker: workers('test/citizen.test.mjs', CITIZEN_TEST) })
     const { result } = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)
-    expect(result.reason).toMatch(/BUGFIX_RED_CHECK_INCONCLUSIVE: T2: .* before test\/citizen\.test\.mjs were overlaid/)
-    expect(result.reason).toContain('runs only test files that exist before T1')
+    // `BUGFIX_RED_CHECK_INCONCLUSIVE: <task>: `<cmd>` exited N on <base> before <tests> were overlaid, …: … exist before <fix tasks> (log …)`
+    const [code, redTask, cmd, exit, tests, before] = fieldsOf(/([A-Z_]+): (T\w+): `([^`]+)` exited (\d+) on .* before (.+) were overlaid, .*runs only test files that exist before (.+) \(log /, result.reason)
+    expect([code, redTask, cmd, exit === '0', tests, before]).toEqual(['BUGFIX_RED_CHECK_INCONCLUSIVE', 'T2', t2Verify, false, 'test/citizen.test.mjs', 'T1'])
   })
 
   it('the red check of a slow suite gets twice its baseline plus 5 s (T3: 13.1 s against the old 15 s cap)', () => {
@@ -1260,11 +1380,12 @@ describe('33. live run 23 (T1b/T2: test-only bugfix tasks after T1\'s fix; red-o
     await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport).catch(() => undefined)
     expect(seen[0]).toMatch(/PLAN_TEST_ONLY_FEATURE_AFTER_FIX: T2 /)
     expect(seen[0]).toContain('refactor')
-    expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('A test-only task after a source task is bugfix if its tests must fail without that fix')
+    expect(fieldsOf(/A test-only task after a source task is (\w+) if its tests must fail without that fix .*?, else (\w+)/, ORCHESTRATOR_SYSTEM_PROMPT)).toEqual(['bugfix', 'refactor'])
   })
 })
 
-describe('34. live run 24 (#4150 T1: 8/8 turns + 4/4 repair re-seeded existing tests and changed the service, never appended its new tests; BUGFIX_TEST_PASSED_ON_BASE; user choice "repair for the missing test")', () => {
+// 34. live run 24 (#4150 T1: 8/8 turns + 4/4 repair re-seeded existing tests and changed the service, never appended its new tests; BUGFIX_TEST_PASSED_ON_BASE; user choice "repair for the missing test").
+describe('a fix with no catching test gets one -testfix pass that adds it', () => {
   const MAX_TURNS = (n: number) => `Claude Code returned an error result: Reached maximum number of turns (${n})`
   const SRC = 'src/limit.js'
   const TEST = 'test/limit.test.js'
@@ -1296,11 +1417,13 @@ describe('34. live run 24 (#4150 T1: 8/8 turns + 4/4 repair re-seeded existing t
     const decisions = run.board.decisions.map(item => item.decision).join('\n')
     expect(inner.calls.map(call => call.agentRunId).filter(id => id.startsWith('w1-T1')), decisions).toEqual(['w1-T1', 'w1-T1-gatefix', 'w1-T1-testfix'])
     const testfix = inner.calls.find(call => call.agentRunId === 'w1-T1-testfix')
-    expect(testfix?.prompt.userMessage).toContain('BUGFIX_TEST_PASSED_ON_BASE')
+    const repairHead = blockOf(testfix?.prompt.userMessage, 'GATE_REPAIR')[0]
+    expect(fieldsOf(/^Your edits for (\S+) passed `([^`]+)` but a mechanical gate rejected them \((\w+)\)/, repairHead)).toEqual(['T1', VERIFY, 'BUGFIX_TEST_PASSED_ON_BASE'])
+    // prose-pin-ok: the instruction the -testfix pass acts on (live run 24 re-seeded existing tests instead).
     expect(testfix?.prompt.userMessage).toContain('add the new tests your contract asks for')
     expect(run.result.reason, decisions).toBeUndefined()
     expect(run.result.status).toBe('DONE')
-    expect(decisions).toMatch(/GATE_REPAIR w1-T1-testfix: one 4-turn pass in the same worktree after BUGFIX_TEST_PASSED_ON_BASE/)
+    expect(fieldsOf(/^GATE_REPAIR (\S+): one (\d+)-turn pass in the same worktree after (\w+)$/, decisionLine(decisions, 'GATE_REPAIR w1-T1-testfix'))).toEqual(['w1-T1-testfix', '4', 'BUGFIX_TEST_PASSED_ON_BASE'])
   })
 
   it('a first pass that reports DONE with a green verify but no catching test gets the ordinary gate repair for it', { timeout: SLOW }, async () => {
@@ -1319,7 +1442,8 @@ describe('34. live run 24 (#4150 T1: 8/8 turns + 4/4 repair re-seeded existing t
   })
 })
 
-describe('35. live run 25 (#4150 T1a: its tests called computeHealth($site, [\'application_health\']); the second parameter is $disabledSignals, declared outside every slice; all 10 new tests got \'disabled\')', () => {
+// 35. live run 25 (#4150 T1a: its tests called computeHealth($site, ['application_health']); the second parameter is $disabledSignals, declared outside every slice; all 10 new tests got 'disabled').
+describe('the worker gets the declarations of the public methods its tests call', () => {
   const SVC = 'app/Services/HealthService.php'
   const TEST = 'tests/Unit/Services/HealthServiceTest.php'
   const filler = (n: number, from: number) => Array.from({ length: n }, (_, index) => `    // line ${from + index}`)
@@ -1357,7 +1481,8 @@ describe('35. live run 25 (#4150 T1a: its tests called computeHealth($site, [\'a
   })
 })
 
-describe('36. live run 25 (#4150 T1a: the planner\'s read_only_refs SiteHealthService.php:1060-1100 and :3228-3315 were dropped, the file being a sliced edit target; the worker never saw computeHealth\'s $disabledSignals or consecutiveProbeRounds)', () => {
+// 36. live run 25 (#4150 T1a: the planner's read_only_refs SiteHealthService.php:1060-1100 and :3228-3315 were dropped, the file being a sliced edit target; the worker never saw computeHealth's $disabledSignals or consecutiveProbeRounds).
+describe('a ranged read_only_ref inside a sliced edit target reaches the worker read-only', () => {
   const SVC = 'app/Services/HealthService.php'
   const TEST = 'tests/Unit/Services/HealthServiceTest.php'
   const service = ['<?php', 'class HealthService', '{', ...Array.from({ length: 200 }, (_, index) => `    // line ${index + 4}`), '}', ''].join('\n')
@@ -1380,7 +1505,8 @@ describe('36. live run 25 (#4150 T1a: the planner\'s read_only_refs SiteHealthSe
   })
 })
 
-describe('37. live run 26 (#4150 T2: 8/8 turns, then the 4/4 continuation took verify from 5 failing tests to 2, both old tests asserting the old behaviour; WORKER_FAILED; user choice "progress-gated 2nd pass")', () => {
+// 37. live run 26 (#4150 T2: 8/8 turns, then the 4/4 continuation took verify from 5 failing tests to 2, both old tests asserting the old behaviour; WORKER_FAILED; user choice "progress-gated 2nd pass").
+describe('a continuation that cut the failing tests gets one more, progress-gated pass', () => {
   const MAX_TURNS = (n: number) => `Claude Code returned an error result: Reached maximum number of turns (${n})`
   const SRC = 'src/rank.js'
   const TEST = 'test/rank.test.js'
@@ -1413,8 +1539,12 @@ describe('37. live run 26 (#4150 T2: 8/8 turns, then the 4/4 continuation took v
   it('a continuation that cut the failing tests (3 -> 1) and broke nothing new gets one more pass naming what is left; the task merges', { timeout: SLOW }, async () => {
     const out = await run('abc')
     expect(out.inner.calls.map(call => call.agentRunId).filter(id => id.startsWith('w1-T1')), out.decisions).toEqual(['w1-T1', 'w1-T1-gatefix', 'w1-T1-gatefix2'])
-    expect(out.decisions).toMatch(/CONTINUATION_PROGRESS w1-T1-gatefix: verify failed 3 test\(s\) before the repair and 1 after \(d\); one more 4-turn pass/)
-    expect(out.inner.calls.find(call => call.agentRunId === 'w1-T1-gatefix2')?.prompt.userMessage).toContain('still fails 1 of the 3')
+    // `CONTINUATION_PROGRESS <run>: verify failed B test(s) before the repair and A after (<left>); one more N-turn pass`
+    const progress = fieldsOf(/^CONTINUATION_PROGRESS (\S+): verify failed (\d+) test\(s\) before the repair and (\d+) after \(([^)]*)\); one more (\d+)-turn pass$/, decisionLine(out.decisions, 'CONTINUATION_PROGRESS '))
+    expect(progress).toEqual(['w1-T1-gatefix', '3', '1', 'd', '4'])
+    // The second pass is told `<cmd>` still fails A of the B tests, and which.
+    const told = fieldsOf(/`([^`]+)` still fails (\d+) of the (\d+) tests it failed before your last pass: (.+?)\. /, out.inner.calls.find(call => call.agentRunId === 'w1-T1-gatefix2')?.prompt.userMessage)
+    expect(told).toEqual([VERIFY, '1', '3', 'd'])
     expect(out.result.reason, out.decisions).toBeUndefined()
     expect(out.result.status).toBe('DONE')
   })
