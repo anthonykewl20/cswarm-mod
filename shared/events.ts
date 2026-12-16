@@ -75,9 +75,11 @@ export type EventKindSchema = {
   check: (data: Record<string, unknown>, event: Record<string, unknown>, errors: Errors) => void
 }
 
-/** Re-roots a run-stream error at the v2 field it came from: mission_id is run_id, the rest is in `data`. */
+/** Stands in for the v1 mission_id while the six run-stream kinds' fields are checked. */
+const MISSION_PLACEHOLDER = 'run'
+
+/** Re-roots a run-stream error at the v2 field it came from: `at` stays, the rest is in `data`. */
 function dataPath(error: string): string {
-  if (/^\$\.mission_id\b/.test(error)) return error.replace('$.mission_id', '$.run_id')
   if (/^\$\.(at|type)\b/.test(error)) return error
   return error.replace(/^\$/, '$.data')
 }
@@ -86,11 +88,13 @@ function dataPath(error: string): string {
 function runStreamKind(type: SwarmEventType, doc: string): EventKindSchema {
   const [required, optional] = SWARM_EVENT_SHAPES[type]
   return {
-    doc: `${doc} Fields as the v1 run-stream event (shared/schemas.ts SwarmEvent); run_id is its mission id.`,
+    doc: `${doc} Fields as the v1 run-stream event (shared/schemas.ts SwarmEvent); run_id is any run id (a v1 event's mission id when upgraded without one).`,
     required,
     optional,
     check: (data, event, errors) => {
-      const checked = validateSwarmEvent({ ...data, type, at: event.at, mission_id: event.run_id }, { tolerant: true })
+      // run_id is checked by the envelope (RUN_ID); a real run id is not a mission slug, so the
+      // v1 validator gets a placeholder slug and only judges the kind's own fields.
+      const checked = validateSwarmEvent({ ...data, type, at: event.at, mission_id: MISSION_PLACEHOLDER }, { tolerant: true })
       if (!checked.ok) errors.push(...checked.errors.map(dataPath))
     },
   }
@@ -164,20 +168,32 @@ export function isKnownEventKind(kind: string): kind is CswarmEventKind {
 // Upgrades
 
 export type UpgradeContext = {
-  /** The record's position in its log, for an old event that carries no `seq`. */
+  /**
+   * The record's position in its log. Required to upgrade a v1 event, which carries no `seq`:
+   * its `seq` and idempotency key are derived from where the line sits in the log.
+   */
   seq?: number
+  /** The supervisor run that wrote a v1 event, when the reader knows it; else its mission id stands in. */
+  runId?: string
 }
 
-type Upgrade = (event: Record<string, unknown>, context: UpgradeContext) => Record<string, unknown>
+type Upgrade = (event: Record<string, unknown>, context: UpgradeContext) => { ok: true; event: Record<string, unknown> } | { ok: false; errors: string[] }
 
 /**
  * v1 -> v2: a v1 run-stream event `{ type, at, mission_id, ...fields }` becomes
- * `{ seq, at, run_id: mission_id, kind: type, key: '<mission_id>:<type>:<seq>', data: fields, v: 2 }`.
+ * `{ seq, at, run_id, kind: type, key: '<mission_id>:<type>:<seq>', data: fields, v: 2 }`.
+ * The key is unique only per log position, so the read is refused without `context.seq`.
+ * `run_id` is `context.runId` when given; v1 events name only their mission, so the mission id
+ * stands in for the run otherwise.
  */
-function upgradeV1(event: Record<string, unknown>, context: UpgradeContext): Record<string, unknown> {
+function upgradeV1(event: Record<string, unknown>, context: UpgradeContext): ReturnType<Upgrade> {
+  const seq = context.seq
+  if (seq === undefined || !Number.isSafeInteger(seq) || seq < 0) {
+    return { ok: false, errors: ['$.seq: a v1 event carries no seq; pass its log position as context.seq to upgrade it'] }
+  }
   const { type, at, mission_id, v: _v, ...data } = event
-  const seq = context.seq ?? 0
-  return { seq, at, run_id: mission_id, kind: type, key: `${String(mission_id)}:${String(type)}:${seq}`, data, v: 2 }
+  const runId = context.runId ?? mission_id
+  return { ok: true, event: { seq, at, run_id: runId, kind: type, key: `${String(mission_id)}:${String(type)}:${seq}`, data, v: 2 } }
 }
 
 /** `EVENT_UPGRADES[n]` turns a version-n event into a version-(n+1) event. */
@@ -236,7 +252,9 @@ export function readEvent(value: unknown, context: UpgradeContext = {}): EventRe
   for (let version = written; version < EVENT_VERSION; version += 1) {
     const upgrade = EVENT_UPGRADES[version]
     if (upgrade === undefined) return { ok: false, errors: [`$.v: no upgrade from version ${version}`] }
-    event = upgrade(event, context)
+    const upgraded = upgrade(event, context)
+    if (!upgraded.ok) return upgraded
+    event = upgraded.event
   }
   const errors: Errors = []
   checkEnvelope(event, errors)

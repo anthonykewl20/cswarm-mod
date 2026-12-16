@@ -1215,7 +1215,8 @@ export class SwarmEngine {
 
   /**
    * Never fatal: an event that fails validation (or the size cap) is logged to stderr and replaced
-   * by a minimal valid one, so the run goes on and a terminal event still reaches the wire.
+   * by a minimal valid one, so the run goes on and a terminal event still reaches the wire. Only
+   * when not even a minimal event can be built (an invalid mission id) does a terminal event throw.
    */
   private emit(event: Record<string, unknown> & { type: SwarmEvent['type'] }): void {
     const full = { at: this.now().toISOString(), mission_id: this.missionId, ...event }
@@ -1228,7 +1229,13 @@ export class SwarmEngine {
         // Logging never breaks the run.
       }
     }
-    if (guarded.event === null) return
+    if (guarded.event === null) {
+      // Only a non-terminal event may be dropped: a run never ends without its terminal event.
+      if (event.type === 'DONE' || event.type === 'NEEDS_USER' || event.type === 'BLOCKED') {
+        throw new CswarmError('INTERNAL_ERROR', `the engine built an invalid ${event.type} event`, guarded.errors)
+      }
+      return
+    }
     const sent = guarded.event
     if (sent.type === 'DONE' || sent.type === 'NEEDS_USER' || sent.type === 'BLOCKED') this.terminalEmitted = true
     try {
