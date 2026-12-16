@@ -250,7 +250,8 @@ describe('per-tier prompt-cache warm-up barrier', () => {
     const { result } = await runMission(repo, mission, transport, { cacheWarmupTimeoutMs: 10_000 })
     expect(result.status).toBe('DONE')
     expect(marks['w1-T2:start'] as number).toBeGreaterThanOrEqual(marks['w1-T1:end'] as number)
-    expect(marks['w1-T2:start'] as number).toBeLessThan(5_000)
+    // Released by the leader settling, not by the 10 s timeout: measured from T1's end, so planning and git time under load don't count.
+    expect((marks['w1-T2:start'] as number) - (marks['w1-T1:end'] as number)).toBeLessThan(5_000)
 
     const second = twoSonnet()
     const quick: Record<string, number> = {}
