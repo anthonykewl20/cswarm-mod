@@ -450,9 +450,9 @@ describe('5-6. a wave where one worker is blocked: unedited siblings cancel, ver
       await tools.planWaves(tasks)
       return { packet: { status: 'PLANNED', total_waves: 1, task_ids: cands.map(c => c.task_id) }, planned: true }
     }
-    const started = Date.now()
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator, worker }))
-    expect(Date.now() - started).toBeLessThan(7_000)
+    // The fast cancel is proven by the abort signal: w3Signal becomes 'aborted' only when the engine aborts W3
+    // before its 8 s wait ends; without the cancel W3 finishes as 'ran'. No wall-clock bound (it flakes under load).
     expect(w3Signal).toBe('aborted')
     expect(run.result.status).toBe('BLOCKED')
     expect(run.board.tasks.W1?.status).toBe('DONE')
