@@ -11,9 +11,13 @@ type Timer = { at: number; seq: number; resolve: () => void }
 
 /** A manual clock: sleeps resolve only when `advance` moves time past them, in time order. */
 class FakeClock implements ActivityClock {
-  private t = 0
+  private t: number
   private seq = 0
   private timers: Timer[] = []
+
+  constructor(start = 0) {
+    this.t = start
+  }
 
   now(): number {
     return this.t
@@ -59,8 +63,8 @@ function overloaded(): Error {
   return Object.assign(new Error('API Error: 529 overloaded'), { status: 529 })
 }
 
-function harness() {
-  const clock = new FakeClock()
+function harness(start = 0) {
+  const clock = new FakeClock(start)
   const events: ActivityEvent[] = []
   const journal = { record: (event: ActivityEvent) => void events.push(event) }
   const starts = (): number[] => events.flatMap(e => (e.type === 'ACTIVITY_ATTEMPT' ? [e.at] : []))
@@ -265,5 +269,104 @@ describe('E3.1 deadline and heartbeat idle window', () => {
     expect(calls).toBe(1)
     expect(result).toMatchObject({ ok: false, code: 'ABORTED', class: ErrorClass.TRANSIENT, attempts: 1, exhausted: false })
     expect(h.events.at(-1)).toMatchObject({ type: 'ACTIVITY_DONE', ok: false, attempts: 1 })
+  })
+
+  it('a caller signal already aborted never starts run()', async () => {
+    const h = harness()
+    const parent = new AbortController()
+    parent.abort()
+    let calls = 0
+    const result = await runActivity<string>({
+      key: 'pre-aborted', timeoutMs: 60_000, retry: POLICY,
+      run: async () => {
+        calls++
+        return 'ran'
+      },
+    }, { clock: h.clock, random: () => 0, journal: h.journal, signal: parent.signal })
+    expect(calls).toBe(0)
+    expect(result).toMatchObject({ ok: false, code: 'ABORTED', class: ErrorClass.TRANSIENT, attempts: 0, exhausted: false })
+    expect(h.starts()).toEqual([])
+    expect(h.clock.pending()).toBe(0)
+  })
+
+  it('cancelling mid-attempt aborts ctx.signal, makes one call and leaves no listener on the caller signal', async () => {
+    const h = harness()
+    const parent = new AbortController()
+    let listeners = 0
+    const add = parent.signal.addEventListener.bind(parent.signal)
+    const remove = parent.signal.removeEventListener.bind(parent.signal)
+    parent.signal.addEventListener = ((...args: Parameters<AbortSignal['addEventListener']>) => { listeners++; add(...args) }) as AbortSignal['addEventListener']
+    parent.signal.removeEventListener = ((...args: Parameters<AbortSignal['removeEventListener']>) => { listeners--; remove(...args) }) as AbortSignal['removeEventListener']
+    let calls = 0
+    let signal: AbortSignal | undefined
+    const pending = runActivity<string>({
+      key: 'mid-cancel', timeoutMs: 60_000, retry: POLICY,
+      run: ctx => {
+        calls++
+        signal = ctx.signal
+        return new Promise<string>(() => {})
+      },
+    }, { clock: h.clock, random: () => 0.5, journal: h.journal, signal: parent.signal })
+    await h.clock.advance(10)
+    expect(listeners).toBe(1)
+    parent.abort()
+    const result = await pending
+    await h.clock.advance(10_000)
+    expect(calls).toBe(1)
+    expect(signal?.aborted).toBe(true)
+    expect(result).toMatchObject({ ok: false, code: 'ABORTED', class: ErrorClass.TRANSIENT, attempts: 1, exhausted: false })
+    expect(listeners).toBe(0)
+    expect(h.clock.pending()).toBe(0)
+  })
+
+  it('a heartbeat after the attempt ended is ignored', async () => {
+    const h = harness()
+    const beats: unknown[] = []
+    let late: ActivityContext | undefined
+    const pending = runActivity<string>({
+      key: 'late-beat', timeoutMs: 60_000, idleMs: 100, retry: { ...POLICY, maxAttempts: 1 },
+      heartbeat: details => void beats.push(details),
+      run: ctx => {
+        late = ctx
+        return new Promise<string>(() => {})
+      },
+    }, { clock: h.clock, random: () => 0 })
+    await h.clock.advance(100)
+    expect(await pending).toMatchObject({ code: 'ACTIVITY_IDLE' })
+    late?.heartbeat('after')
+    expect(late).toBeDefined()
+    expect(beats).toEqual([])
+  })
+})
+
+describe('E3.1 final classes and exhaustion', () => {
+  it('a usage window is never retried, even when the policy lists nothing as non-retryable, and keeps its reset time', async () => {
+    const h = harness(Date.parse('2026-01-15T12:00:00Z'))
+    let calls = 0
+    const result = await runActivity<never>({
+      key: 'usage', timeoutMs: 60_000, retry: { ...POLICY, nonRetryable: [] },
+      run: async () => {
+        calls++
+        throw new Error('5-hour limit reached ∙ resets 3pm (America/New_York)')
+      },
+    }, { clock: h.clock, random: () => 0, journal: h.journal })
+    expect(calls).toBe(1)
+    expect(result).toMatchObject({ ok: false, class: ErrorClass.USAGE_WINDOW, resetAt: '2026-01-15T20:00:00.000Z', attempts: 1, exhausted: false })
+    expect(h.retries()).toEqual([])
+  })
+
+  it('exhausted is set only for a retryable class whose attempts are spent', async () => {
+    const h = harness()
+    const once = { ...POLICY, maxAttempts: 1 }
+    const fault = await runActivity<never>({
+      key: 'fault', timeoutMs: 60_000, retry: once,
+      run: async () => { throw new Error('verify red') },
+    }, { clock: h.clock, random: () => 0 })
+    const transient = await runActivity<never>({
+      key: 'transient', timeoutMs: 60_000, retry: once,
+      run: async () => { throw overloaded() },
+    }, { clock: h.clock, random: () => 0 })
+    expect(fault).toMatchObject({ class: ErrorClass.TASK_FAULT, attempts: 1, exhausted: false })
+    expect(transient).toMatchObject({ class: ErrorClass.TRANSIENT, attempts: 1, exhausted: true })
   })
 })

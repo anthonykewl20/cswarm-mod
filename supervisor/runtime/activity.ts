@@ -23,6 +23,7 @@ export type RetryPolicy = {
   nonRetryable: readonly ErrorClass[]
 }
 
+/** One attempt's view. `signal` is advisory: a run() that ignores it keeps running after an abort and may overlap the next attempt. */
 export type ActivityContext = {
   readonly key: string
   /** 1-based attempt number. */
@@ -86,6 +87,7 @@ export type ActivityResult<T> =
   | (ErrorClassification & {
       ok: false
       key: string
+      /** Attempts started: 0 when the caller signal was already aborted. */
       attempts: number
       message: string
       /** The class was retryable but every attempt was spent. */
@@ -109,52 +111,60 @@ export function isRetryable(errorClass: ErrorClass, policy: RetryPolicy): boolea
 
 type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
-const never = new Promise<never>(() => {})
-
-/** Settles when `sleep` resolves; stays pending once `stop` aborts it. */
-function after(clock: ActivityClock, ms: number, stop: AbortSignal): Promise<void> {
-  return clock.sleep(Math.max(0, ms), stop).catch(() => never)
-}
-
-async function attemptOnce<T>(activity: Activity<T>, attempt: number, clock: ActivityClock, parent: AbortSignal | undefined): Promise<Outcome<T>> {
-  const controller = new AbortController()
-  const stop = new AbortController()
-  let lastBeat = clock.now()
-  const ctx: ActivityContext = {
-    key: activity.key,
-    attempt,
-    signal: controller.signal,
-    heartbeat(details?: unknown) {
-      lastBeat = clock.now()
-      activity.heartbeat?.(details, attempt)
-    },
-  }
-  const failWith = (error: CswarmError): Outcome<T> => ({ ok: false, error })
-  const deadline = after(clock, activity.timeoutMs, stop.signal).then(() =>
-    failWith(new CswarmError('ACTIVITY_TIMEOUT', `activity ${activity.key} attempt ${attempt} passed its ${activity.timeoutMs}ms deadline`)))
-  const idleMs = activity.idleMs
-  const idle = idleMs === undefined ? never : (async (): Promise<Outcome<T>> => {
-    for (;;) {
-      const due = lastBeat + idleMs - clock.now()
-      if (due <= 0) return failWith(new CswarmError('ACTIVITY_IDLE', `activity ${activity.key} attempt ${attempt} sent no heartbeat for ${idleMs}ms`))
-      await after(clock, due, stop.signal)
+/**
+ * One attempt. Its deadline, idle watchdog, caller cancel and run() all report to a single `finish`,
+ * and every timer and listener is released when the attempt ends: no promise outlives the attempt
+ * waiting forever (a shared never-settling promise in a race kept every attempt's callbacks alive).
+ * run() is only signalled: one that ignores `ctx.signal` keeps running and may overlap the next attempt.
+ */
+function attemptOnce<T>(activity: Activity<T>, attempt: number, clock: ActivityClock, parent: AbortSignal | undefined): Promise<Outcome<T>> {
+  return new Promise<Outcome<T>>(resolve => {
+    const controller = new AbortController()
+    const stop = new AbortController()
+    let ended = false
+    let lastBeat = clock.now()
+    const onCancel = (): void => finish({ ok: false, error: new CswarmError('ABORTED', `activity ${activity.key} was cancelled`) })
+    const finish = (outcome: Outcome<T>): void => {
+      if (ended) return
+      ended = true
+      stop.abort()
+      parent?.removeEventListener('abort', onCancel)
+      if (!outcome.ok && !controller.signal.aborted) controller.abort(outcome.error)
+      resolve(outcome)
     }
-  })()
-  const cancelled = parent === undefined ? never : new Promise<Outcome<T>>(resolve => {
-    const onAbort = (): void => resolve(failWith(new CswarmError('ABORTED', `activity ${activity.key} was cancelled`)))
-    if (parent.aborted) onAbort()
-    else {
-      parent.addEventListener('abort', onAbort, { once: true })
-      stop.signal.addEventListener('abort', () => parent.removeEventListener('abort', onAbort), { once: true })
+    const ctx: ActivityContext = {
+      key: activity.key,
+      attempt,
+      signal: controller.signal,
+      heartbeat(details?: unknown) {
+        if (ended) return
+        lastBeat = clock.now()
+        activity.heartbeat?.(details, attempt)
+      },
     }
+    // A stopped sleep rejects (ActivityClock contract), so each timer chain settles when the attempt ends.
+    clock.sleep(Math.max(0, activity.timeoutMs), stop.signal).then(
+      () => finish({ ok: false, error: new CswarmError('ACTIVITY_TIMEOUT', `activity ${activity.key} attempt ${attempt} passed its ${activity.timeoutMs}ms deadline`) }),
+      () => {},
+    )
+    const idleMs = activity.idleMs
+    if (idleMs !== undefined) {
+      const watch = (): void => {
+        if (ended) return
+        const due = lastBeat + idleMs - clock.now()
+        if (due <= 0) return finish({ ok: false, error: new CswarmError('ACTIVITY_IDLE', `activity ${activity.key} attempt ${attempt} sent no heartbeat for ${idleMs}ms`) })
+        clock.sleep(due, stop.signal).then(watch, () => {})
+      }
+      watch()
+    }
+    if (parent !== undefined) {
+      if (parent.aborted) return onCancel()
+      parent.addEventListener('abort', onCancel, { once: true })
+    }
+    Promise.resolve()
+      .then(() => activity.run(ctx))
+      .then(value => finish({ ok: true, value }), (error: unknown) => finish({ ok: false, error }))
   })
-  const work = Promise.resolve()
-    .then(() => activity.run(ctx))
-    .then((value): Outcome<T> => ({ ok: true, value }), (error: unknown): Outcome<T> => ({ ok: false, error }))
-  const outcome = await Promise.race([work, deadline, idle, cancelled])
-  stop.abort()
-  if (!outcome.ok && !controller.signal.aborted) controller.abort(outcome.error)
-  return outcome
 }
 
 /** Runs an activity to a typed result: retries retryable classes with exponential backoff and full jitter, up to maxAttempts. */
@@ -164,7 +174,14 @@ export async function runActivity<T>(activity: Activity<T>, options: RunOptions 
   const journal = options.journal
   const parent = options.signal
   const maxAttempts = Math.max(1, Math.floor(activity.retry.maxAttempts))
+  // A function, not a narrowed property read: the signal can abort while an attempt is awaited.
+  const cancelled = (): boolean => parent?.aborted === true
   for (let attempt = 1; ; attempt++) {
+    if (cancelled()) {
+      const error = new CswarmError('ABORTED', `activity ${activity.key} was cancelled before attempt ${attempt}`)
+      journal?.record({ type: 'ACTIVITY_DONE', key: activity.key, attempts: attempt - 1, at: clock.now(), ok: false })
+      return { ok: false, key: activity.key, ...classify(error, { now: new Date(clock.now()) }), attempts: attempt - 1, message: thrownText(error), exhausted: false, error }
+    }
     journal?.record({ type: 'ACTIVITY_ATTEMPT', key: activity.key, attempt, at: clock.now() })
     const outcome = await attemptOnce(activity, attempt, clock, parent)
     if (outcome.ok) {
@@ -174,7 +191,7 @@ export async function runActivity<T>(activity: Activity<T>, options: RunOptions 
     const failure = classify(outcome.error, { now: new Date(clock.now()) })
     const message = thrownText(outcome.error)
     const retryable = isRetryable(failure.class, activity.retry)
-    const retryInMs = retryable && parent?.aborted !== true && attempt < maxAttempts ? backoffDelayMs(activity.retry, attempt, random) : undefined
+    const retryInMs = retryable && !cancelled() && attempt < maxAttempts ? backoffDelayMs(activity.retry, attempt, random) : undefined
     journal?.record({ type: 'ACTIVITY_ATTEMPT_FAILED', key: activity.key, attempt, at: clock.now(), failure, message, ...(retryInMs === undefined ? {} : { retryInMs }) })
     let error = outcome.error
     if (retryInMs !== undefined) {
@@ -186,7 +203,8 @@ export async function runActivity<T>(activity: Activity<T>, options: RunOptions 
       }
     }
     journal?.record({ type: 'ACTIVITY_DONE', key: activity.key, attempts: attempt, at: clock.now(), ok: false })
-    const last = error === outcome.error ? failure : classify(error)
-    return { ok: false, key: activity.key, ...last, attempts: attempt, message: thrownText(error), exhausted: retryable && attempt >= maxAttempts, error }
+    const last = error === outcome.error ? failure : classify(error, { now: new Date(clock.now()) })
+    const exhausted = retryable && attempt >= maxAttempts && !cancelled()
+    return { ok: false, key: activity.key, ...last, attempts: attempt, message: thrownText(error), exhausted, error }
   }
 }
