@@ -51,6 +51,86 @@ const NOW = new Date('2026-12-12T12:00:00Z')
 const codesOf = (issues: readonly { code: string }[]) => issues.map(issue => issue.code)
 const tagged = (issues: readonly PlanIssue[]) => issues.map(issue => `${issue.task_id ?? '-'}:${issue.code}`)
 
+// #129 (design §3.13): refusals, warnings and verify lines are asserted by the fields they carry.
+// Each reader is anchored and strict: text of another shape reads as null, so the test fails.
+
+/** The PLAN_CHECK_SPRAYED_LITERALS warning: `n literals ("a", "b" (+k)) are each in ... of m or more tasks (T1, T2); keep ...[; <plan_waves tail>]`. */
+function sprayOf(message: string | undefined): { count: number; named: string[]; more: number; min: number; tasks: string[]; tail: string | null } | null {
+  const m = /^(\d+) literals \((.+?)(?: \(\+(\d+)\))?\) are each in the spec_card\.verbatim_literals of (\d+) or more tasks \(([^)]+)\); keep in each task's verbatim_literals only the literals its own edit_targets must contain \(agent-lint fails a task whose files lack one\)(?:; (the plan is written: .+))?$/.exec(message ?? '')
+  if (m === null) return null
+  let named: unknown
+  try {
+    named = JSON.parse(`[${m[2]}]`)
+  } catch {
+    return null
+  }
+  return Array.isArray(named) && named.every(item => typeof item === 'string')
+    ? { count: Number(m[1]), named: named as string[], more: m[3] === undefined ? 0 : Number(m[3]), min: Number(m[4]), tasks: (m[5] as string).split(', '), tail: m[6] ?? null }
+    : null
+}
+/** One `verify run` line: `<VERDICT> <id>. [<CODE>: ]<rest>`. */
+function verifyLineOf(line: string | undefined): { verdict: string; id: string; code: string | null; rest: string } | null {
+  const m = /^(pass|FAIL) ([\w.-]+?)\. (?:([A-Z][A-Z_]+): )?(.+)$/.exec(line ?? '')
+  return m === null ? null : { verdict: m[1] as string, id: m[2] as string, code: m[3] ?? null, rest: m[4] as string }
+}
+/** A survivor `path:line <mutation>`. */
+function survivorOf(text: string): { file: string; line: number; mutation: string } | null {
+  const m = /^(\S+):(\d+) (\S+)$/.exec(text)
+  return m === null ? null : { file: m[1] as string, line: Number(m[2]), mutation: m[3] as string }
+}
+/** PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS's note: `0/t planted mutants made the model fail an assertion (t/s sites[; x not counted without a real kill]); survived: ...; the model never checks what the code returns`. */
+function insensitiveNoteOf(rest: string | undefined): { tested: number; sites: number; uncounted: string[]; survived: (ReturnType<typeof survivorOf>)[] } | null {
+  const m = /^0\/(\d+) planted mutants made the model fail an assertion \(\1\/(\d+) sites(?:; (.+) without a real kill)?\); survived: (.*); the model never checks what the code returns$/.exec(rest ?? '')
+  return m === null ? null : { tested: Number(m[1]), sites: Number(m[2]), uncounted: m[3] === undefined ? [] : m[3].split('; '), survived: (m[4] as string).split(', ').map(survivorOf) }
+}
+/** SURVIVING_MODEL_MUTANT's note on an exhaustive claim: `k/t mutants killed; survived: ...; strengthen the model or set the row's tier to bounded`. */
+function survivingNoteOf(rest: string | undefined): { killed: number; tested: number; survived: (ReturnType<typeof survivorOf>)[] } | null {
+  const m = /^(\d+)\/(\d+) mutants killed; survived: (.*); strengthen the model or set the row's tier to bounded$/.exec(rest ?? '')
+  return m === null ? null : { killed: Number(m[1]), tested: Number(m[2]), survived: (m[3] as string).split(', ').map(survivorOf) }
+}
+/** A passing model line's rest: `<kind>, <tier>[ (not a proof)] (<n> states[, ...])`. */
+function passDetailOf(rest: string | undefined): { kind: string; tier: string; states: number } | null {
+  const m = /^(block|seam|test), (exhaustive|bounded \(not a proof\)|sampled) \((\d+) states(?:, .+)?\)$/.exec(rest ?? '')
+  return m === null ? null : { kind: m[1] as string, tier: (m[2] as string).split(' ')[0] as string, states: Number(m[3]) }
+}
+/** `ONE_WAY_DOOR_UNPROVEN: <task>: one-way door: k killed + t timed out of n sampled changed-line mutant(s)[ (c of the killed crashed: not a real kill)] of <files>; needs >= 1 real kill: ...`. */
+function oneWayUnprovenOf(reason: string | undefined): { task: string; killed: number; timedOut: number; tested: number; crashed: number; files: string } | null {
+  const m = /^ONE_WAY_DOOR_UNPROVEN: (\S+): one-way door: (\d+) killed \+ (\d+) timed out of (\d+) sampled changed-line mutant\(s\)(?: \((\d+) of the killed crashed: not a real kill\))? of (.+?); needs >= 1 real kill: /.exec(reason ?? '')
+  return m === null ? null : { task: m[1] as string, killed: Number(m[2]), timedOut: Number(m[3]), tested: Number(m[4]), crashed: m[5] === undefined ? 0 : Number(m[5]), files: m[6] as string }
+}
+/** The `BROKEN (missing covered file: <path>) <id>` line of `verify run`. */
+function brokenLineOf(line: string): { missing: string; id: string } | null {
+  const m = /^BROKEN \(missing covered file: (\S+)\) (\S+)$/.exec(line)
+  return m === null ? null : { missing: m[1] as string, id: m[2] as string }
+}
+/** A message's detail bullets: every line after the head is `- <item>`; an issue item reads `<task>: <CODE>: <message>`. */
+function bulletsOf(message: string): { head: string; items: (string | { task: string; code: string; message: string })[] } | null {
+  const [head, ...rest] = message.split('\n')
+  if (head === undefined || rest.some(line => !line.startsWith('- '))) return null
+  return {
+    head,
+    items: rest.map(line => {
+      const m = /^- (\S+): ([A-Z][A-Z_]+): (.+)$/.exec(line)
+      return m === null ? line.slice(2) : { task: m[1] as string, code: m[2] as string, message: m[3] as string }
+    }),
+  }
+}
+/** PLAN_CHECK_INCOMPLETE_ERROR_PARTITION's message `<task>: error_partition has no "otherwise:" rule for the errors it does not name[; <repair advice>]`. */
+function partitionGapOf(message: string | undefined): { task: string; advice: string | null } | null {
+  const m = /^(\S+): error_partition has no "otherwise:" rule for the errors it does not name(?:; (fix the spec_card .+))?$/.exec(message ?? '')
+  return m === null ? null : { task: m[1] as string, advice: m[2] ?? null }
+}
+/** PLAN_CHECK_MISSING_SEAM's import lead `<task>: <file> imports <imported>, which <owner> edits in an earlier wave, but ...`. */
+function seamGapOf(message: string | undefined): { task: string; file: string; imported: string; owner: string } | null {
+  const m = /^(\S+): (\S+) imports (\S+), which (\S+) edits in an earlier wave, but /.exec(message ?? '')
+  return m === null ? null : { task: m[1] as string, file: m[2] as string, imported: m[3] as string, owner: m[4] as string }
+}
+/** `PLAN_NOT_WRITTEN: <head>; last refusal (turn t of m, <run>): <CODE>: <text>`, read as the refusal's parts. */
+function lastRefusalOf(reason: string | undefined): { turn: number; max: number; run: string; code: string; text: string } | null {
+  const m = /^PLAN_NOT_WRITTEN: .+?; last refusal \(turn (\d+) of (\d+), (\S+)\): ([A-Z][A-Z_]+): (.+)$/.exec(reason ?? '')
+  return m === null ? null : { turn: Number(m[1]), max: Number(m[2]), run: m[3] as string, code: m[4] as string, text: m[5] as string }
+}
+
 function repoOf(files: Record<string, string>): TempRepo {
   const repo = tempRepo({ commit: false })
   for (const [path, content] of Object.entries(files)) repo.write(path, content)
@@ -118,8 +198,10 @@ const replayOrchestrator = (tasks: readonly Record<string, unknown>[], answers: 
 // =============================================================================================
 // P0-1 · plan-check false positives blocked 2 of 2 live missions
 
-describe('P0-1 · the rejected Opus drafts plan: no false MISSING_SEAM, on_point prefix, or verify/** one-way door', () => {
-  it('P0-1: the seam-live draft (on_point prefix rows, T2 editing verify/ledger.tsv) plans with zero issues', { timeout: SLOW }, async () => {
+// P0-1.
+describe('the rejected Opus drafts plan: no false MISSING_SEAM, on_point prefix, or verify/** one-way door', () => {
+  // P0-1.
+  it('the seam-live draft (on_point prefix rows, T2 editing verify/ledger.tsv) plans with zero issues', { timeout: SLOW }, async () => {
     expect(draftCheck('seam-live')).toEqual([])
     const t2 = checkTaskOf(SEAM_LIVE.tasks[1] as Record<string, unknown>)
     expect(t2.edit_targets).toContain('verify/ledger.tsv')
@@ -127,14 +209,15 @@ describe('P0-1 · the rejected Opus drafts plan: no false MISSING_SEAM, on_point
     expect((await planReplay(repoOf(SEAM_LIVE.files), SEAM_LIVE.tasks, SEAM_LIVE.board)).issues).toEqual([])
   })
 
-  it('P0-1: the torture draft (T2 shares only test/escrow.test.js with T1) plans, with a literal-spray warning', { timeout: SLOW }, async () => {
+  // P0-1.
+  it('the torture draft (T2 shares only test/escrow.test.js with T1) plans, with a literal-spray warning', { timeout: SLOW }, async () => {
     // FIX-FINAL: T4 (YAML-only one_way, no test target) is no finding. FIX-FINAL-3 (F8): the 10
     // literals copied into every card are a non-blocking warning, never a refusal.
     expect(tagged(draftCheck('torture'))).toEqual([])
     const planned = await planReplay(repoOf(TORTURE.files), TORTURE.tasks, TORTURE.board)
     expect(planned.issues).toEqual([])
     expect(planned.warnings?.map(item => item.code)).toEqual(['PLAN_CHECK_SPRAYED_LITERALS'])
-    expect(planned.warnings?.[0]?.message).toMatch(/^10 literals \("ESCROW_ALREADY_TERMINAL", "SENSITIVE_KEYS", "\[REDACTED\]", "INVALID_IDEMPOTENCY_KEY", "INVALID_REFUND" \(\+5\)\) are each in the spec_card\.verbatim_literals of 3 or more tasks \(T1, T2, T3, T4\); keep in each task's verbatim_literals only the literals its own edit_targets must contain/)
+    expect(sprayOf(planned.warnings?.[0]?.message)).toEqual({ count: 10, named: ['ESCROW_ALREADY_TERMINAL', 'SENSITIVE_KEYS', '[REDACTED]', 'INVALID_IDEMPOTENCY_KEY', 'INVALID_REFUND'], more: 5, min: 3, tasks: ['T1', 'T2', 'T3', 'T4'], tail: expect.any(String) })
     // Each literal kept only in the task whose own file must contain it: no warning either.
     expect(await planReplay(repoOf(TORTURE.files), trimTortureLiterals(TORTURE.tasks), TORTURE.board)).toEqual({ issues: [] })
   })
@@ -155,8 +238,10 @@ const FEE_CARD: SpecCard = {
   error_partition: ['negative amount: 400', 'otherwise: 500'],
 }
 
-describe('P0-2 · a SpecCard edited after measurement never reaches a worker', () => {
-  it('P0-2: an equal-byte literal swap right after plan_waves stops the mission with RECEIPT_SPEC_CARD_TAMPERED, no worker, no DONE', { timeout: SLOW }, async () => {
+// P0-2.
+describe('a SpecCard edited after measurement never reaches a worker', () => {
+  // P0-2.
+  it('an equal-byte literal swap right after plan_waves stops the mission with RECEIPT_SPEC_CARD_TAMPERED, no worker, no DONE', { timeout: SLOW }, async () => {
     const EVIL = 'X-Escrow-Bad-Cents'
     const tampered: SpecCard = { ...FEE_CARD, verbatim_literals: [EVIL] }
     expect(canonicalJson(tampered).length).toBe(canonicalJson(FEE_CARD).length)
@@ -207,8 +292,10 @@ const ONE_WAY_CARD: SpecCard = {
   error_partition: ['otherwise: 500'],
 }
 
-describe('P0-3 · a one-way door is provable: the Y7 package.json-only task is DONE', () => {
-  it('P0-3: Y7 (one_way, package.json only, node:test verify) reaches DONE, never ONE_WAY_DOOR_WAIVER_REFUSED', { timeout: SLOW }, async () => {
+// P0-3.
+describe('a one-way door is provable: the Y7 package.json-only task is DONE', () => {
+  // P0-3.
+  it('Y7 (one_way, package.json only, node:test verify) reaches DONE, never ONE_WAY_DOOR_WAIVER_REFUSED', { timeout: SLOW }, async () => {
     const PKG = '{ "name": "shop", "private": true, "type": "module", "version": "1.0.0" }\n'
     const VERIFY = 'node --test test/*.test.js'
     const repo = repoWith({
@@ -230,7 +317,8 @@ describe('P0-3 · a one-way door is provable: the Y7 package.json-only task is D
   // FIX-FINAL F4: both real paths share one classifier (mutantOutcome): a `verify run`/`mutate` model
   // that dies (SIGKILL) and an engine one-way mutant whose runner is killed by a signal are each counted killed, never
   // a real kill, and the pure rules agree.
-  it('P0-3 x W1-B: the one-way proof and verify mutate agree on a real kill (a timeout or crash is never one)', { timeout: SLOW * 2 }, async () => {
+  // P0-3 x W1-B.
+  it('the one-way proof and verify mutate agree on a real kill (a timeout or crash is never one)', { timeout: SLOW * 2 }, async () => {
     const tally = (killed: number, tested: number, timed_out: number, crashed = 0) => ({ killed, tested, timed_out, crashed, total_sites: tested, survivors: [], baseline_ms: 1, cap: 12 })
     const FULL = { ok: true, assurance_level: 'exhaustive', truncated: false, states_visited: 5, liveness_verdict: 'holds' } as never
     const row = { property_id: 'p', kind: 'block', tier: 'unverified', status: 'pass', covered_files: ['src/a.mjs'], files_sha256: '-', model_export: 'm#m', red_proven: true, mutants: '-', updated_commit: '-' } as VerifyRow
@@ -253,7 +341,9 @@ describe('P0-3 · a one-way door is provable: the Y7 package.json-only task is D
     verifyRepo.write('verify/ledger.tsv', serializeVerifyLedger([{ property_id: 'gate', kind: 'block', tier: 'unverified', status: 'never_run', covered_files: ['src/dispatcher.mjs'], files_sha256: '-', model_export: 'verify/models/gate.model.mjs#gateModel', red_proven: false, mutants: '-', updated_commit: '-' }]))
     let out = ''
     const code = await verifyMain(['run'], text => (out += text), verifyRepo.root)
-    expect(out).toMatch(/^FAIL gate\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0\/\d+ .*1 crashed not counted without a real kill/)
+    const blind = verifyLineOf(out.split('\n')[0])
+    expect(blind).toMatchObject({ verdict: 'FAIL', id: 'gate', code: 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS' })
+    expect(insensitiveNoteOf(blind?.rest)?.uncounted).toEqual(['1 crashed not counted'])
     expect(code).toBe(1)
 
     // Real path 2: an engine one-way mission. The runner shares the test process (--test-isolation=none), so the
@@ -273,7 +363,7 @@ describe('P0-3 · a one-way door is provable: the Y7 package.json-only task is D
     })
     const run = await runMission(engineRepo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
     expect(run.result.status).toBe('FAILED')
-    expect(run.result.reason).toMatch(/^ONE_WAY_DOOR_UNPROVEN: T1: .*\(1 of the killed crashed: not a real kill\)/)
+    expect(oneWayUnprovenOf(run.result.reason)).toMatchObject({ task: 'T1', crashed: 1 })
   })
 })
 
@@ -324,22 +414,29 @@ const ledgerRow = (repo: TempRepo) => readVerifyLedger(repo.root)?.rows.find(row
 // =============================================================================================
 // P1-4 · tier overclaim
 
-describe('P1-4 · exhaustive only on a full kill', () => {
-  it('P1-4: a row claiming exhaustive with a surviving mutant fails SURVIVING_MODEL_MUTANT, exit 1', async () => {
+// P1-4.
+describe('exhaustive only on a full kill', () => {
+  // P1-4.
+  it('a row claiming exhaustive with a surviving mutant fails SURVIVING_MODEL_MUTANT, exit 1', async () => {
     const repo = tempRepo()
     repo.write('src/gate.mjs', GATE + LABEL)
     repo.write(MODEL, gateModel())
     repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo, { tier: 'exhaustive' })]))
     const { code, out } = await verifyCli(repo, 'run')
-    expect(out).toMatch(/^FAIL gate\. SURVIVING_MODEL_MUTANT: \d+\/\d+ mutants killed; survived: src\/gate\.mjs:5 /)
+    const line = verifyLineOf(out.split('\n')[0])
+    expect(line).toMatchObject({ verdict: 'FAIL', id: 'gate', code: 'SURVIVING_MODEL_MUTANT' })
+    expect(survivingNoteOf(line?.rest)?.survived[0]).toMatchObject({ file: 'src/gate.mjs', line: 5 })
     expect(code).toBe(1)
     expect(ledgerRow(repo)?.status).toBe('fail')
   })
 
-  it('P1-4: the same partial kill on an unclaimed row is bounded, never exhaustive', async () => {
+  // P1-4.
+  it('the same partial kill on an unclaimed row is bounded, never exhaustive', async () => {
     const repo = gateRepo([gateRow()], gateModel(), GATE + LABEL)
     const report = await verifyRun(repo.root)
-    expect(report.lines[0]?.line).toMatch(/^pass gate\. block, bounded \(not a proof\)/)
+    const line = verifyLineOf(report.lines[0]?.line)
+    expect(line).toMatchObject({ verdict: 'pass', id: 'gate', code: null })
+    expect(passDetailOf(line?.rest)).toMatchObject({ kind: 'block', tier: 'bounded' })
     expect(ledgerRow(repo)?.tier).toBe('bounded')
   })
 })
@@ -347,16 +444,21 @@ describe('P1-4 · exhaustive only on a full kill', () => {
 // =============================================================================================
 // P1-5 · a tautological model passes verify run
 
-describe('P1-5 · a model blind to its target fails verify run', () => {
-  it('P1-5: a model that calls the gate and ignores the answer is PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS, exit 1', async () => {
+// P1-5.
+describe('a model blind to its target fails verify run', () => {
+  // P1-5.
+  it('a model that calls the gate and ignores the answer is PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS, exit 1', async () => {
     const repo = gateRepo([gateRow()], gateModel(BLIND_STEP))
     const { code, out } = await verifyCli(repo, 'run')
-    expect(out).toMatch(/^FAIL gate\. PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS: 0\/\d+ planted mutants made the model fail/)
+    const line = verifyLineOf(out.split('\n')[0])
+    expect(line).toMatchObject({ verdict: 'FAIL', id: 'gate', code: 'PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS' })
+    expect(insensitiveNoteOf(line?.rest)).toMatchObject({ uncounted: [] })
     expect(code).toBe(1)
     expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified', red_proven: false })
   })
 
-  it('P1-5: a constant-true invariant is VACUOUS_CONSTANT_CHECK', async () => {
+  // P1-5.
+  it('a constant-true invariant is VACUOUS_CONSTANT_CHECK', async () => {
     const repo = gateRepo([gateRow()], gateModel(undefined, '() => true'))
     const { code, out } = await verifyCli(repo, 'run')
     expect(out).toMatch(/VACUOUS_CONSTANT_CHECK/)
@@ -367,8 +469,10 @@ describe('P1-5 · a model blind to its target fails verify run', () => {
 // =============================================================================================
 // P1-6 · agent-lint fails open on a malformed rules file
 
-describe('P1-6 · a malformed verify/agent-lint.json fails closed', () => {
-  it('P1-6: `supervisor-cli lint` with only a malformed committed rule exits 1 LINT_CONFIG_INVALID (was "clean", exit 0)', { timeout: SLOW }, async () => {
+// P1-6.
+describe('a malformed verify/agent-lint.json fails closed', () => {
+  // P1-6.
+  it('`supervisor-cli lint` with only a malformed committed rule exits 1 LINT_CONFIG_INVALID (was "clean", exit 0)', { timeout: SLOW }, async () => {
     const repo = tempRepo()
     repo.write(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-console', message: 'no console.log', forbid_regex: '(((' }] }))
     repo.write('src/a.js', 'export const a = 1\n')
@@ -384,11 +488,13 @@ describe('P1-6 · a malformed verify/agent-lint.json fails closed', () => {
 // =============================================================================================
 // P1-7 · verify run passes a row with a missing covered file
 
-describe('P1-7 · a missing covered file is BROKEN', () => {
-  it('P1-7: verify run prints BROKEN, exits 1 and fails the row', async () => {
+// P1-7.
+describe('a missing covered file is BROKEN', () => {
+  // P1-7.
+  it('verify run prints BROKEN, exits 1 and fails the row', async () => {
     const repo = gateRepo([gateRow({ covered_files: ['src/gate.mjs', 'src/gone.mjs'] })])
     const { code, out } = await verifyCli(repo, 'run')
-    expect(out).toBe('BROKEN (missing covered file: src/gone.mjs) gate')
+    expect(out.split('\n').map(brokenLineOf)).toEqual([{ missing: 'src/gone.mjs', id: 'gate' }])
     expect(code).toBe(1)
     expect(ledgerRow(repo)).toMatchObject({ status: 'fail', tier: 'unverified' })
   })
@@ -397,8 +503,10 @@ describe('P1-7 · a missing covered file is BROKEN', () => {
 // =============================================================================================
 // P1-8 · verify cover says COVERED for STALE / FAIL rows
 
-describe('P1-8 · verify cover is COVERED only for a row that passes now', () => {
-  it('P1-8: synced pass is COVERED; stale is STALE; failing is BROKEN', async () => {
+// P1-8.
+describe('verify cover is COVERED only for a row that passes now', () => {
+  // P1-8.
+  it('synced pass is COVERED; stale is STALE; failing is BROKEN', async () => {
     const repo = gateRepo()
     repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]))
     expect(await verifyCli(repo, 'cover', 'src/gate.mjs')).toEqual({ code: 0, out: 'COVERED (gate) src/gate.mjs' })
@@ -431,8 +539,10 @@ const TORTURE_RUN = (() => {
     })())
 })()
 
-describe('P1-9 · a BLOCKED mission writes its outcome row', () => {
-  it('P1-9: the broken torture replay ends BLOCKED and outcomes.jsonl holds exactly 1 mission row naming PLAN_NOT_WRITTEN', { timeout: SLOW }, async () => {
+// P1-9.
+describe('a BLOCKED mission writes its outcome row', () => {
+  // P1-9.
+  it('the broken torture replay ends BLOCKED and outcomes.jsonl holds exactly 1 mission row naming PLAN_NOT_WRITTEN', { timeout: SLOW }, async () => {
     const run = await TORTURE_RUN()
     expect(run.status).toBe('BLOCKED')
     const missions = readTelemetryOutcomes(outcomesPath(run.root)).missions
@@ -479,8 +589,10 @@ function hookHost(status: string) {
   }
 }
 
-describe('P1-10 · Main Chat cannot hand-edit a BLOCKED mission file', () => {
-  it('P1-10: an Edit of a blocked mission file is denied with the re-dispatch message; a DONE board lets it through', async () => {
+// P1-10.
+describe('Main Chat cannot hand-edit a BLOCKED mission file', () => {
+  // P1-10.
+  it('an Edit of a blocked mission file is denied with the re-dispatch message; a DONE board lets it through', async () => {
     const { handlers, message } = await toolCallHandlers()
     expect(message).toMatch(/swarm-reset/)
     const call = async (status: string) => {
@@ -496,15 +608,18 @@ describe('P1-10 · Main Chat cannot hand-edit a BLOCKED mission file', () => {
 // =============================================================================================
 // P2-11 · "[object Object]" in error details
 
-describe('P2-11 · error details never print [object Object]', () => {
-  it('P2-11: an issue-carrying CswarmError and the torture plan_waves refusal render CODE: message', { timeout: SLOW }, async () => {
+// P2-11.
+describe('error details never print [object Object]', () => {
+  // P2-11.
+  it('an issue-carrying CswarmError and the torture plan_waves refusal render CODE: message', { timeout: SLOW }, async () => {
     const issue = { code: 'PLAN_CHECK_MISSING_SEAM', message: 'builds on T1', task_id: 'T2' }
-    const error = new CswarmError('INTERNAL_ERROR', 'the plan was refused', [issue])
-    expect(error.message).toBe('the plan was refused:\n- T2: PLAN_CHECK_MISSING_SEAM: builds on T1')
-    expect(formatErrorDetails([issue, { foo: 1 }])).toBe('\n- T2: PLAN_CHECK_MISSING_SEAM: builds on T1\n- {"foo":1}')
+    const headline = 'the plan was refused'
+    const error = new CswarmError('INTERNAL_ERROR', headline, [issue])
+    expect(bulletsOf(error.message)).toEqual({ head: `${headline}:`, items: [{ task: 'T2', code: 'PLAN_CHECK_MISSING_SEAM', message: issue.message }] })
+    expect(bulletsOf(formatErrorDetails([issue, { foo: 1 }]))).toEqual({ head: '', items: [{ task: 'T2', code: 'PLAN_CHECK_MISSING_SEAM', message: issue.message }, JSON.stringify({ foo: 1 })] })
     const planned = await planReplay(repoOf(TORTURE.files), TORTURE_BROKEN(), TORTURE.board)
     expect(planned.error?.code).toBe('PLAN_CHECK_INCOMPLETE_ERROR_PARTITION')
-    expect(planned.error?.message).toMatch(/^T1: error_partition has no "otherwise:" rule/)
+    expect(partitionGapOf(planned.error?.message)).toEqual({ task: 'T1', advice: expect.any(String) })
     expect(planned.error?.message).not.toContain('[object Object]')
   })
 })
@@ -512,8 +627,10 @@ describe('P2-11 · error details never print [object Object]', () => {
 // =============================================================================================
 // P2-12 · case 4c: no seam when the dependent never lists the upstream file it imports
 
-describe('P2-12 · the 4c seam gap is caught through the import graph', () => {
-  it('P2-12: T2 (payout-handler.js, depends on T1) imports the escrow.js T1 edits but never lists it: MISSING_SEAM', () => {
+// P2-12.
+describe('the 4c seam gap is caught through the import graph', () => {
+  // P2-12.
+  it('T2 (payout-handler.js, depends on T1) imports the escrow.js T1 edits but never lists it: MISSING_SEAM', () => {
     const repo = repoOf({
       'packages/ledger/escrow.js': 'export function settle(a) { a.balanceCents -= a.feeCents; return a }\n',
       'apps/api/payout-handler.js': "import { settle } from '../../packages/ledger/escrow.js'\nexport const h = r => settle(r)\n",
@@ -524,7 +641,7 @@ describe('P2-12 · the 4c seam gap is caught through the import graph', () => {
     const t2: PlanCheckTask = { task_id: 'T2', contract: 'Wire the handler', edit_targets: ['apps/api/payout-handler.js'], read_only_refs: [], depends_on: ['T1'], spec_card: card }
     const issues = planCheck({ tasks: [t1, t2], missionLiterals: [], importsOf: repoImportsOf(repo.root) })
     expect(codesOf(issues)).toEqual(['PLAN_CHECK_MISSING_SEAM'])
-    expect(issues[0]?.message).toContain('apps/api/payout-handler.js imports packages/ledger/escrow.js')
+    expect(seamGapOf(issues[0]?.message)).toEqual({ task: 'T2', file: 'apps/api/payout-handler.js', imported: 'packages/ledger/escrow.js', owner: 'T1' })
   })
 })
 
@@ -561,8 +678,10 @@ function outcomeRow(task: string, fault: TelemetryOutcome['fault_attribution']):
   }
 }
 
-describe('P2-13 · mine-lints counts distinct sightings', () => {
-  it('P2-13: a literal seen once shows "seen 1x" beside 3 unrelated fault tasks (was "seen 4x")', () => {
+// P2-13.
+describe('mine-lints counts distinct sightings', () => {
+  // P2-13.
+  it('a literal seen once shows "seen 1x" beside 3 unrelated fault tasks (was "seen 4x")', () => {
     const repo = tempRepo()
     const lessons = [{ rule: "found 'X-Fee-Cents'; the spec says 'X-Escrow-Fee-Cents'", trigger_code: 'DROPPED_LITERAL', occurrences: 1, file_extensions: ['.js'] }]
     writeText(join(repo.root, '.swarm', 'lessons.jsonl'), lessons.map(item => canonicalJson(item)).join('\n') + '\n')
@@ -577,8 +696,10 @@ describe('P2-13 · mine-lints counts distinct sightings', () => {
 // =============================================================================================
 // P2-14 · agent-lint lints its own config (and the verify scratch files)
 
-describe('P2-14 · agent-lint never lints its own config, .swarm/** or the verify lock and mutant backup', () => {
-  it('P2-14: a TODO rule fires on code only, never on agent-lint.json, .swarm/**, .cswarm-verify.lock or .cswarm-mutant-backup', () => {
+// P2-14.
+describe('agent-lint never lints its own config, .swarm/** or the verify lock and mutant backup', () => {
+  // P2-14.
+  it('a TODO rule fires on code only, never on agent-lint.json, .swarm/**, .cswarm-verify.lock or .cswarm-mutant-backup', () => {
     const added = (path: string, after: string): ChangedFile => ({ path, before: '', after })
     const findings = runAgentLint({
       cwd: '/nonexistent',
@@ -596,7 +717,8 @@ describe('P2-14 · agent-lint never lints its own config, .swarm/** or the verif
     expect(findings).toEqual([{ code: 'LINT_RULE_NO_TODO', file: 'src/a.js', line: 1, message: 'finish the TODO' }])
   })
 
-  it('P2-14 (INTEG-3): verify cover never reports on the verify lock or a mutant backup', () => {
+  // P2-14 (INTEG-3).
+  it('verify cover never reports on the verify lock or a mutant backup', () => {
     const repo = gateRepo()
     expect(verifyCover(repo.root, ['.cswarm-verify.lock', '.cswarm-mutant-backup']).verdicts).toEqual([])
   })
@@ -605,42 +727,52 @@ describe('P2-14 · agent-lint never lints its own config, .swarm/** or the verif
 // =============================================================================================
 // P2-15 · transparent PLAN_NOT_WRITTEN
 
-describe('P2-15 · PLAN_NOT_WRITTEN names the last refusal and the ledger says FAILED', () => {
-  it('P2-15: the replayed broken torture draft ends BLOCKED naming its plan-check refusal; orch-w1 is FAILED', { timeout: SLOW }, async () => {
+// P2-15.
+describe('PLAN_NOT_WRITTEN names the last refusal and the ledger says FAILED', () => {
+  // P2-15.
+  it('the replayed broken torture draft ends BLOCKED naming its plan-check refusal; orch-w1 is FAILED', { timeout: SLOW }, async () => {
     const run = await TORTURE_RUN()
     expect(run.status).toBe('BLOCKED')
-    expect(run.reason).toMatch(/^PLAN_NOT_WRITTEN: /)
-    expect(run.reason).toContain('last refusal (turn 1 of 8, orch-w1): PLAN_CHECK_INCOMPLETE_ERROR_PARTITION: T1: error_partition has no "otherwise:" rule')
+    const refusal = lastRefusalOf(run.reason)
+    expect(refusal).toMatchObject({ turn: 1, max: 8, run: 'orch-w1', code: 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION' })
+    // The refusal is quoted without the plan-check repair advice.
+    expect(partitionGapOf(refusal?.text)).toEqual({ task: 'T1', advice: null })
     expect(run.reason).not.toContain('[object Object]')
     expect(run.ledger).toBe('FAILED')
   })
 })
 
-describe('FIX-FINAL-3 F8 · the torture draft plans and Opus sees the spray warning', () => {
-  it('F8: the replayed torture draft is never refused; the plan_waves answer carries the PLAN_CHECK_SPRAYED_LITERALS warning', { timeout: SLOW }, async () => {
+// FIX-FINAL-3 F8.
+describe('the torture draft plans and Opus sees the spray warning', () => {
+  // F8.
+  it('the replayed torture draft is never refused; the plan_waves answer carries the PLAN_CHECK_SPRAYED_LITERALS warning', { timeout: SLOW }, async () => {
     const answers: unknown[] = []
     const repo = repoOf(TORTURE.files)
     await runMission(repo, missionFromBoard(TORTURE.board), new ScriptedTransport({ orchestrator: replayOrchestrator(TORTURE.tasks, answers) }))
     const answer = answers[0] as { total_waves: number; warnings?: { code: string; message: string }[] } | undefined
     expect(answer?.total_waves).toBeGreaterThanOrEqual(1)
     expect(answer?.warnings?.map(item => item.code)).toEqual(['PLAN_CHECK_SPRAYED_LITERALS'])
-    expect(answer?.warnings?.[0]?.message).toContain("keep in each task's verbatim_literals only the literals its own edit_targets must contain")
-    expect(answer?.warnings?.[0]?.message).toContain('(T1, T2, T3, T4)')
+    expect(sprayOf(answer?.warnings?.[0]?.message)).toMatchObject({ tasks: ['T1', 'T2', 'T3', 'T4'] })
   })
 })
 
 // =============================================================================================
 // P2-16 · README vs code
 
-describe('P2-16 · the README matches the code', () => {
-  it('P2-16: every README pane size is PANE_OPEN_SIZE and the wake-up alt text matches the SVG', () => {
+// P2-16.
+describe('the README matches the code', () => {
+  // P2-16.
+  it('every README pane size is PANE_OPEN_SIZE and the wake-up alt text matches the SVG', () => {
     const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
     const svg = readFileSync(new URL('../docs/assets/wakeup-and-proof-report.svg', import.meta.url), 'utf8')
     const sizes = [...readme.matchAll(/\b(72x\d+)\b/g)].map(match => match[1])
     expect(sizes.length).toBeGreaterThan(0)
     for (const size of sizes) expect(size).toBe(`${PANE_OPEN_SIZE.columns}x${PANE_OPEN_SIZE.rows}`)
+    // prose-pin-ok: a ban on the retired README wording; it pins no text the README must keep.
     expect(readme).not.toMatch(/4 of 4 outcomes proven/)
+    // prose-pin-ok: README user-facing copy (the wake-up image's alt text); the exact words are the contract.
     expect(svg).toContain('4/4 outcomes proven, 1 wave, 1 commit')
+    // prose-pin-ok: README user-facing copy, as above; the README and the SVG must say the same words.
     expect(readme).toContain('4/4 outcomes proven, 1 wave, 1 commit')
   })
 })

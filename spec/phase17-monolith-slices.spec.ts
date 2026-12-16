@@ -9,14 +9,14 @@ import { performance } from 'node:perf_hooks'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { EDIT_SLICE_PAD_LINES, editSlicesErrors, fixEditSlices, hunksOutsideSlices, isTestFile, lineHunks } from '../shared/edit-slices'
+import { EDIT_SLICE_GROWTH_EXEMPT_LINES, EDIT_SLICE_PAD_LINES, editSlicesErrors, fixEditSlices, hunksOutsideSlices, isTestFile, lineHunks } from '../shared/edit-slices'
 import type { EditSlice, EditSlices } from '../shared/edit-slices'
 import type { BudgetMeasurement, BudgetReceipt, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { buildSymbolMap, formatSymbolMap, unsliceableReason } from '../shared/symbol-index'
 import { formatWakePrompt, initialUiState, reduceUiState } from '../shared/ui-state'
-import { TEST_FILE, runAgentLint } from '../supervisor/agent-lint'
+import { TEST_FILE, lineCountOf, runAgentLint } from '../supervisor/agent-lint'
 import { isTestFilePath, isTestRunnerCommand } from '../supervisor/anti-slack'
-import { BUILD_META_DIRS, DIST_BUNDLES, checkDist, sourceTreeDigest } from '../supervisor/doctor'
+import { BUILD_META_DIRS, BUILD_META_FILE, DIST_BUNDLES, checkDist, sourceTreeDigest } from '../supervisor/doctor'
 import { measureTask } from '../supervisor/measure-task'
 import { testFilesOf } from '../supervisor/mutation-gate'
 import { writeBoundPackets } from '../supervisor/packet-store'
@@ -31,6 +31,7 @@ import { reanchorEditSlices } from '../supervisor/seam-check'
 import { parseHunks } from '../supervisor/slice-drift'
 import { SpawnGate } from '../supervisor/spawn-gate'
 import { CswarmError, isEntryPoint } from '../supervisor/support'
+import { CSWARM_MOD_VERSION } from '../shared/version'
 import { SdkAgentTransport, monolithReadRefusal } from '../supervisor/transport'
 import type { AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
 import { updateBoard } from '../supervisor/board-store'
@@ -60,6 +61,93 @@ const methodSlice = (name: string, label = name) => {
 const SLICES: EditSlices = {
   [SERVICE]: [methodSlice('computeApplicationHealth'), methodSlice('computeApexApplicationHealth'), methodSlice('consecutiveProbeRounds')],
   [TEST]: [{ start_line: lines(serviceTest) - 10, end_line: lines(serviceTest) + 1, label: 'eof' }],
+}
+
+// #129 (design §3.13): the messages and prompt blocks below are read by their production format,
+// not pinned as prose. Each reader is anchored and strict: text of another shape reads as null, so the test fails.
+/** editSlicesErrors: `<path>: end_line <e> is before start_line <s>`. */
+const sliceOrderErrorOf = (message: string | undefined) => {
+  const m = /^(.+): end_line (\d+) is before start_line (\d+)$/.exec(message ?? '')
+  return m === null ? null : { path: m[1], end: Number(m[2]), start: Number(m[3]) }
+}
+/** plan_waves: `task <id>: edit_slices differ from the windows the signed receipt measured (<changes> after measurement); re-measure`. */
+const slicesTamperedOf = (message: string) => {
+  const m = /^task (\S+): edit_slices differ from the windows the signed receipt measured \((.+) after measurement\); re-measure$/.exec(message)
+  return m === null ? null : { task: m[1], changes: (m[2] as string).split(/, | or /) }
+}
+/** The <EDIT_SLICES> block's file lines: `- <path> (<n> lines): <start>..<end> (<label>), ...`. */
+const editSlicesBlockOf = (text: string) => {
+  const m = /\n<EDIT_SLICES>\n([\s\S]*?)\n<\/EDIT_SLICES>\n/.exec(text)
+  if (m === null) return null
+  const files = (m[1] as string).split('\n').filter(line => line.startsWith('- ')).map(line => {
+    const file = /^- (\S+) \((\d+) lines\): (.+)$/.exec(line)
+    if (file === null) return null
+    const ranges = (file[3] as string).split(', ').map(range => {
+      const r = /^(\d+)\.\.(\d+)(?: \((\w+)\))?$/.exec(range)
+      return r === null ? null : { start_line: Number(r[1]), end_line: Number(r[2]), ...(r[3] === undefined ? {} : { label: r[3] }) }
+    })
+    return ranges.includes(null) ? null : { path: file[1], lines: Number(file[2]), ranges }
+  })
+  return files.includes(null) ? null : files
+}
+/** PHP `public function <name>(` declarations, one per line. */
+const publicMethodsOf = (text: string) => [...text.matchAll(/^[ \t]*public function (\w+)\(/gm)].map(m => m[1])
+/** Symbol map heads: `### Symbol & Slice Map: <path> · <n> lines · ~<tok> tokens[ [<MARKER>: <advice>]]`. */
+const symbolMapHeadsOf = (text: string) =>
+  text.split('\n').filter(line => line.startsWith('### Symbol')).map(line => {
+    const m = /^### Symbol & Slice Map: (\S+) · (\d+) lines · ~(\d+) tokens(?: \[([A-Z_]+): (.+)\])?$/.exec(line)
+    return m === null ? null : { path: m[1], lines: Number(m[2]), tokens: Number(m[3]), marker: m[4] ?? null, advice: m[5] ?? null }
+  })
+/** Symbol map lines: `L<start>-<end>: <name> (~<tok> tok)[ [TAG]...]`. */
+const symbolLineOf = (line: string) => {
+  const m = /^L(\d+)-(\d+): (\S+) \(~(\d+) tok\)((?: \[[A-Z/]+\])*)$/.exec(line)
+  return m === null ? null : { start: Number(m[1]), end: Number(m[2]), name: m[3], tokens: Number(m[4]), tags: [...(m[5] as string).matchAll(/\[([A-Z/]+)\]/g)].map(t => t[1]) }
+}
+/** LINT_GOD_FILE_GROWTH on a sliced monolith: `+<n> lines onto a sliced <before>-line monolith; keep the edit surgical (<= <max> net lines) inside its edit_slices`. */
+const slicedGrowthOf = (message: string | undefined) => {
+  const m = /^\+(\d+) lines onto a sliced (\d+)-line monolith; keep the edit surgical \(<= (\d+) net lines\) inside its edit_slices$/.exec(message ?? '')
+  return m === null ? null : { growth: Number(m[1]), before: Number(m[2]), max: Number(m[3]) }
+}
+/** Doctor text: `cswarm doctor <version>: <STATUS> (<n> ms)`, then `  <STATUS> <id>: <detail>` per check. */
+const doctorTextOf = (stdout: string) => {
+  const [head, ...rest] = stdout.trimEnd().split('\n')
+  const h = /^cswarm doctor (\S+): (PASS|WARN|FAIL) \((\d+) ms\)$/.exec(head ?? '')
+  const checks = rest.map(line => /^ {2}(PASS|WARN|FAIL) ?(\w+(?:-\w+)*): (.+)$/.exec(line))
+  if (h === null || checks.includes(null)) return null
+  return { version: h[1], status: h[2], ids: checks.map(c => (c as RegExpExecArray)[2]) }
+}
+/** checkDist stale detail: `<dir>/ changed since the build (dist/<meta>). Run npm run build in <root>`. */
+const distStaleOf = (detail: string) => {
+  const m = /^(\w+)\/ changed since the build \(dist\/(\S+)\)\. Run npm run build in (.+)$/.exec(detail)
+  return m === null ? null : { dir: m[1], meta: m[2], root: m[3] }
+}
+/** The wake-up's partial-merge line and the anchors line that follows it after a blank line. */
+const mergedBeforeStopOf = (wake: string) => {
+  const all = wake.split('\n')
+  const at = all.flatMap((line, index) => (/^Merged before the stop: /.test(line) ? [index] : []))
+  if (at.length !== 1) return null
+  const m = /^Merged before the stop: (\d+)\/(\d+) tasks verified & merged \((.+)\)\.$/.exec(all[at[0] as number] as string)
+  const a = /^(\d+)\/(\d+) checks · (\d+)\/(\d+) guards · (\d+)\/(\d+) verified$/.exec(all[(at[0] as number) + 2] ?? '')
+  if (m === null || a === null || all[(at[0] as number) + 1] !== '') return null
+  const pair = (done: string | undefined, total: string | undefined) => ({ done: Number(done), total: Number(total) })
+  return { merged: Number(m[1]), total: Number(m[2]), ids: (m[3] as string).split(', '), anchors: { oc: pair(a[1], a[2]), inv: pair(a[3], a[4]), pr: pair(a[5], a[6]) } }
+}
+/** measure-task: `read_only_ref <path>:<s>-<e> is injected as a read-only window of the sliced <path> (lines its edit_slices already hold are not counted twice)`. */
+const readOnlyWindowOf = (warning: string) => {
+  const m = /^read_only_ref (\S+):(\d+)-(\d+) is injected as a read-only window of the sliced (\S+) \(lines its edit_slices already hold are not counted twice\)$/.exec(warning)
+  return m === null ? null : { ref: m[1], start: Number(m[2]), end: Number(m[3]), target: m[4] }
+}
+/** PLAN_CHECK_MISSING_SEAM's drop suffix: `; or, if <id> uses nothing <owner> changes, drop <owner> from depends_on (no re-measure: file-disjoint tasks share a wave)`. */
+const seamDropOf = (message: string | undefined) => {
+  const m = /; or, if (\S+) uses nothing (\S+) changes, drop (\S+) from depends_on \(no re-measure: file-disjoint tasks share a wave\)$/.exec(message ?? '')
+  return m === null ? null : { task: m[1], owner: m[2], drop: m[3] }
+}
+/** <PLAN_SCAFFOLD> sections as `[label, items]`, in order (each line is `<label>: <items>`). */
+const scaffoldSectionsOf = (digest: string) => {
+  const m = /^<PLAN_SCAFFOLD>\n([\s\S]*)\n<\/PLAN_SCAFFOLD>$/.exec(digest.trim())
+  if (m === null) return null
+  const sections = (m[1] as string).split('\n').map(line => (line.includes(': ') ? [line.slice(0, line.indexOf(': ')), line.slice(line.indexOf(': ') + 2)] : null))
+  return sections.includes(null) ? null : (sections as [string, string][])
 }
 
 function monolithRepo(): TempRepo {
@@ -143,7 +231,7 @@ describe('1. edit_slices admission: an 80k-token PHP class is admitted by its sl
     expect(stray).toEqual(['INVALID_MANIFEST'])
     const past = await codes(measureTask({ manifest: candidate({ [SERVICE]: [{ start_line: 1, end_line: lines(service) + 2 }] }), repo: repo.root, offlineFallback: true }))
     expect(past).toEqual(['INVALID_MANIFEST'])
-    expect(editSlicesErrors({ [SERVICE]: [{ start_line: 9, end_line: 3 }] }, '$.edit_slices', [SERVICE])[0]).toContain('end_line 3 is before start_line 9')
+    expect(editSlicesErrors({ [SERVICE]: [{ start_line: 9, end_line: 3 }] }, '$.edit_slices', [SERVICE]).map(sliceOrderErrorOf)).toEqual([{ path: `$.edit_slices[${JSON.stringify(SERVICE)}][0]`, end: 3, start: 9 }])
   })
 
   it('plan_waves refuses widened or removed slices after measurement (RECEIPT_EDIT_SLICES_TAMPERED) and accepts the measured ones', async () => {
@@ -156,7 +244,9 @@ describe('1. edit_slices admission: an 80k-token PHP class is admitted by its sl
     } catch (error) {
       issues = ((error as CswarmError).details as PlanIssue[] | undefined) ?? []
     }
-    expect(issues).toContainEqual(expect.objectContaining({ code: 'RECEIPT_EDIT_SLICES_TAMPERED', task_id: 'T4150', message: expect.stringContaining('after measurement); re-measure') }))
+    const tampered = issues.filter(issue => issue.code === 'RECEIPT_EDIT_SLICES_TAMPERED')
+    expect(tampered.map(issue => issue.task_id)).toEqual(['T4150'])
+    expect(tampered.map(issue => slicesTamperedOf(issue.message))).toEqual([{ task: 'T4150', changes: ['widened', 'narrowed', 'added', 'removed'] }])
     expect(await codes(planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate())))).toContain('RECEIPT_EDIT_SLICES_TAMPERED')
     const plan = await planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate(SLICES)))
     expect(plan.total_waves).toBe(1)
@@ -191,12 +281,15 @@ describe('1. edit_slices admission: an 80k-token PHP class is admitted by its sl
     const prompt = buildSonnetCoderPrompt({ mission: missionOf(anchorOf(['OC-1'], [])), task, files })
     const text = prompt.userMessage
     expect(text).toContain('<EDIT_SLICES>')
-    expect(text).toContain(`- ${SERVICE} (${lines(service)} lines): `)
-    expect(text).toContain('(computeApplicationHealth)')
+    const range = (slice: EditSlice) => ({ start_line: slice.start_line, end_line: slice.end_line, ...(slice.label === undefined ? {} : { label: slice.label }) })
+    expect(editSlicesBlockOf(text)).toEqual([
+      { path: SERVICE, lines: lines(service), ranges: (SLICES[SERVICE] ?? []).map(range) },
+      { path: TEST, lines: lines(serviceTest), ranges: (SLICES[TEST] ?? []).map(range) },
+    ])
     // v0.1.17 live run 25: the declarations of the public methods the test file calls (at most 12) are
     // injected read-only; a method it never calls stays out, far outside every window.
-    expect(text).toContain('public function collectSignal001(')
-    expect(service).toContain('public function collectSignal120(')
+    expect(publicMethodsOf(text)).toContain('collectSignal001')
+    expect(publicMethodsOf(service)).toContain('collectSignal120')
     expect(text).not.toContain('collectSignal120(')
     const charged = receipt.largest_first_breakdown.filter(piece => piece.kind === 'edit_slice').reduce((sum, piece) => sum + piece.bytes, 0)
     const injected = files.reduce((sum, file) => sum + Buffer.byteLength(`<file path="${file.path}" mode="${file.mode}" lines="${file.lines?.start}-${file.lines?.end}">\n${file.content}${file.content.endsWith('\n') ? '' : '\n'}</file>\n`), 0)
@@ -241,10 +334,13 @@ describe('1b. $0 preflight and the Symbol & Slice Map', () => {
     const goal = 'Fix computeApplicationHealth, computeApexApplicationHealth and consecutiveProbeRounds'
     const index = buildFileIndex(repo.root, 'health-flap', [SERVICE, TEST], goal)
     expect(Buffer.byteLength(index.text)).toBeLessThanOrEqual(32 * 1024)
-    expect(index.text).toContain(`### Symbol & Slice Map: ${SERVICE} · ${lines(service)} lines`)
-    expect(index.text).toContain('[MONOLITH_SLICE_REQUIRED: pass edit_slices to measure-task]')
+    const required = { marker: 'MONOLITH_SLICE_REQUIRED', advice: 'pass edit_slices to measure-task' }
+    expect(symbolMapHeadsOf(index.text)).toEqual([
+      { path: SERVICE, lines: lines(service), tokens: buildSymbolMap(SERVICE, service).tokens, ...required },
+      { path: TEST, lines: lines(serviceTest), tokens: buildSymbolMap(TEST, serviceTest).tokens, ...required },
+    ])
     const want = buildSymbolMap(SERVICE, service).symbols.find(symbol => symbol.name === 'consecutiveProbeRounds')
-    expect(index.text).toContain(`L${want?.start}-${want?.end}: consecutiveProbeRounds (~${want?.tokens} tok) [MATCH]`)
+    expect(index.text.split('\n').map(symbolLineOf).filter(line => line?.name === 'consecutiveProbeRounds')).toEqual([{ start: want?.start, end: want?.end, name: 'consecutiveProbeRounds', tokens: want?.tokens, tags: ['MATCH'] }])
     expect(index.text).toMatch(/header: L1-\d+ · eof_append: L\d+-\d+/)
     // 200+ methods: the scan is linear. v0.1.18: was `< 40 ms` wall time, which a loaded machine broke
     // (49 ms); then 2x the input < 2.5x the time, which load also broke (14.8 -> 40.6 ms, 2.7x). 2x input
@@ -345,7 +441,7 @@ describe('2. the worker never sees a monolith whole: MONOLITH_SLICE_GUARD, MONOL
     // Past 150 lines a sliced monolith still fails, but is never told to move code out of it.
     const sliced = runAgentLint({ cwd: '/x', changedFiles: [{ path: SERVICE, before: service, after: grown }], specLiterals: [], rules: [], allowLargeFile: false, editSlices: { [SERVICE]: [{ start_line: 1, end_line: lines(grown) }] } })
     expect(sliced.map(finding => finding.code)).toEqual(['LINT_GOD_FILE_GROWTH'])
-    expect(sliced[0]?.message).toContain('keep the edit surgical')
+    expect(slicedGrowthOf(sliced[0]?.message)).toEqual({ growth: lineCountOf(grown) - lineCountOf(service), before: lineCountOf(service), max: EDIT_SLICE_GROWTH_EXEMPT_LINES })
     expect(sliced[0]?.message).not.toContain('own module')
   })
 
@@ -401,7 +497,7 @@ describe('3. polyglot test paths, symlinked CLI, build-meta freshness, partial-m
     symlinkSync(PLUGIN_ROOT, link, 'dir')
     const run = spawnSync(process.execPath, [join(link, 'dist', 'supervisor-cli.mjs'), 'doctor'], { encoding: 'utf8', cwd: dir })
     expect(run.status).toBe(0)
-    expect(run.stdout).toMatch(/Swarm doctor: (all )?\d+\/\d+|doctor/)
+    expect(doctorTextOf(run.stdout)).toMatchObject({ version: CSWARM_MOD_VERSION, ids: ['dist', 'node', 'git', 'version', 'measurement', 'policy'] })
     expect(run.stdout.trim().split('\n').length).toBeGreaterThan(5)
     expect(isEntryPoint(`file://${join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs')}`, ['supervisor-cli'], join(link, 'dist', 'supervisor-cli.mjs'))).toBe(true)
     expect(isEntryPoint(`file://${join(PLUGIN_ROOT, 'dist', 'measure-task.mjs')}`, ['supervisor-cli'], join(link, 'dist', 'supervisor-cli.mjs'))).toBe(false)
@@ -421,7 +517,7 @@ describe('3. polyglot test paths, symlinked CLI, build-meta freshness, partial-m
     expect(checkDist(copy)).toMatchObject({ status: 'PASS' })
     writeFileSync(join(copy, 'shared', 'version.ts'), `${readFileSync(join(copy, 'shared', 'version.ts'), 'utf8')}// edited\n`)
     expect(checkDist(copy)).toMatchObject({ status: 'WARN' })
-    expect(checkDist(copy).detail).toContain('shared/ changed since the build')
+    expect(distStaleOf(checkDist(copy).detail)).toEqual({ dir: 'shared', meta: BUILD_META_FILE, root: copy })
   })
 
   it('a BLOCKED wake-up after PARTIAL_WAVE_MERGE reports the merged, verified tasks and their verified proof', () => {
@@ -433,8 +529,7 @@ describe('3. polyglot test paths, symlinked CLI, build-meta freshness, partial-m
     const event = { at: NOW.toISOString(), mission_id: MISSION_ID, type: 'BLOCKED', reason: 'WORKER_BLOCKER_MISSING_ENV_OR_CRED: T2: no VPN', code: 'WORKER_BLOCKER_MISSING_ENV_OR_CRED', board_status: 'BLOCKED', anchor_progress: { oc: { done: 1, total: 2 }, inv: { done: 0, total: 1 }, pr: { done: 1, total: 2 } } } as unknown as Extract<SwarmEvent, { type: 'BLOCKED' }>
     state = reduceUiState(state, { type: 'SWARM_EVENT', event })
     const wake = formatWakePrompt(event, state, 'n')
-    expect(wake).toContain('Merged before the stop: 1/2 tasks verified & merged (T1).')
-    expect(wake).toContain('1/2 checks · 0/1 guards · 1/2 verified')
+    expect(mergedBeforeStopOf(wake)).toEqual({ merged: 1, total: 2, ids: ['T1'], anchors: event.anchor_progress })
   })
 
   it('every spec file removes its temp repos: the per-file cleanup hook is registered', () => {
@@ -452,7 +547,7 @@ describe('4. live run 1 (orch-w1 6/6 turns, PLAN_CHECK_MISSING_SEAM): each waste
     expect(receipt.verdict).toBe('ADMIT')
     expect(receipt.warnings.join('\n')).not.toContain('injected whole')
     // v0.1.17 live run 25: a ranged ref on a sliced target is injected read-only (it was dropped; the worker never saw it).
-    expect(receipt.warnings).toContain(`read_only_ref ${SERVICE}:1-22 is injected as a read-only window of the sliced ${SERVICE} (lines its edit_slices already hold are not counted twice)`)
+    expect(receipt.warnings.map(readOnlyWindowOf)).toEqual([{ ref: SERVICE, start: 1, end: 22, target: SERVICE }, { ref: TEST, start: 1, end: 27, target: TEST }])
     expect(receipt.warnings.join('\n')).not.toContain('re-measure')
   })
 
@@ -463,10 +558,12 @@ describe('4. live run 1 (orch-w1 6/6 turns, PLAN_CHECK_MISSING_SEAM): each waste
     const t2: PlanCheckTask = { task_id: 'T2', contract: 'c', edit_targets: [JOB], read_only_refs: [], depends_on: ['T1'], spec_card: card }
     const ctx = { tasks: [t1, t2], importsOf: (path: string) => (path === JOB ? [SERVICE] : []), waveOf: (id: string) => (id === 'T1' ? 1 : 2) }
     const seam = planCheckTask(t2, ctx).find(issue => issue.code === 'PLAN_CHECK_MISSING_SEAM')
-    expect(seam?.message).toContain('; or, if T2 uses nothing T1 changes, drop T1 from depends_on (no re-measure: file-disjoint tasks share a wave)')
+    expect(seamDropOf(seam?.message)).toEqual({ task: 'T2', owner: 'T1', drop: 'T1' })
     // Placed later by plan_waves alone (no depends_on of its own): only the seam_contract fix applies.
     const placed = planCheckTask({ ...t2, depends_on: [] }, ctx).find(issue => issue.code === 'PLAN_CHECK_MISSING_SEAM')
     expect(placed?.message).not.toContain('drop T1')
+    expect(placed?.code).toBe('PLAN_CHECK_MISSING_SEAM')
+    expect(seamDropOf(placed?.message)).toBeNull()
   })
 
   it('the plan scaffold no longer calls an imported file "wave 1": importers wait only to use what changes', () => {
@@ -476,7 +573,9 @@ describe('4. live run 1 (orch-w1 6/6 turns, PLAN_CHECK_MISSING_SEAM): each waste
     repo.write('backend/app/Jobs/ProbeSiteHealthJob.php', '<?php\n\nnamespace App\\Jobs;\n\nuse App\\Services\\SiteHealthService;\n\nclass ProbeSiteHealthJob\n{\n}\n')
     repo.commit('m')
     const digest = formatPlanScaffoldDigest(preparePlanScaffold(repo.root, { mission_id: 'm', goal: 'g', files: [SERVICE, 'backend/app/Jobs/ProbeSiteHealthJob.php'] }))
-    expect(digest).toContain(`core (an importer waits only to use what changes): ${SERVICE}`)
+    const sections = scaffoldSectionsOf(digest)
+    expect(sections?.map(([label]) => label).slice(0, 5)).toEqual(['literals (verbatim)', 'core (an importer waits only to use what changes)', 'one-way doors', 'seams', 'leaves'])
+    expect(sections?.[1]?.[1]).toBe(SERVICE)
     expect(digest).not.toContain('wave 1 core')
   })
 })
