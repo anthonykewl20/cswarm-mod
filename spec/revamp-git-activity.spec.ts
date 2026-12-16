@@ -10,7 +10,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import type { TaskPacket } from '../shared/schemas'
 import type { ActivityEvent } from '../supervisor/runtime/activity'
 import { git, gitSync } from '../supervisor/runtime/git'
-import { createWorkerWorktree, initStagingWorktree, mergeWorkerIntoStaging, stagingWorktreePath } from '../supervisor/worktree-manager'
+import { abortAndCleanupWorker, capturePartialDiff, createWorkerWorktree, initStagingWorktree, mergeWorkerIntoStaging, restoreCleanWorktree, stagingWorktreePath, worktreeChangedPaths } from '../supervisor/worktree-manager'
 import { cleanupTemp, expectEvent, expectFailure, tempDir, tempRepo } from './helpers'
 
 const MISSION_ID = 'git-activity'
@@ -63,7 +63,7 @@ function alive(pid: number): boolean {
   }
 }
 
-/** A fake git that forks a grandchild into its own process group and then hangs. */
+/** A fake git that forks a grandchild (it stays in git's process group) and then hangs. */
 function hungGit(): { binary: string; pidFile: string } {
   const dir = tempDir()
   const binary = join(dir, 'git')
@@ -71,6 +71,46 @@ function hungGit(): { binary: string; pidFile: string } {
   writeFileSync(binary, `#!/bin/sh\nsleep 30 &\necho $! > "${pidFile}.tmp"\nmv "${pidFile}.tmp" "${pidFile}"\nwait\n`)
   chmodSync(binary, 0o755)
   return { binary, pidFile }
+}
+
+/** How many event-loop turns ran while `fn` settled: a synchronous git call lets none run. */
+async function loopTurnsDuring<T>(fn: () => T | Promise<T>): Promise<{ value: T; turns: number }> {
+  let turns = 0
+  let spinning = true
+  const spin = (): void => {
+    if (!spinning) return
+    turns += 1
+    setImmediate(spin)
+  }
+  setImmediate(spin)
+  try {
+    const value = await fn()
+    return { value, turns }
+  } finally {
+    spinning = false
+  }
+}
+
+/** A git on PATH that waits (at most ~5 s) for a gate file before it runs the real git. */
+function gatedGitOnPath(): { gate: string; restore: () => void } {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  const dir = tempDir()
+  const gate = join(dir, 'open')
+  writeFileSync(join(dir, 'git'), `#!/bin/sh\ni=0\nwhile [ ! -e "${gate}" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nexec "${realGit}" "$@"\n`)
+  chmodSync(join(dir, 'git'), 0o755)
+  const path = process.env.PATH
+  process.env.PATH = `${dir}:${path ?? ''}`
+  return { gate, restore: () => void (process.env.PATH = path) }
+}
+
+/** A git that writes a half-merged file into the staging worktree on `merge --no-ff` and then hangs. */
+function hungMergeGit(): string {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  const binary = join(tempDir(), 'git')
+  // Every call is `git -C <cwd> ...`, so $2 is the worktree.
+  writeFileSync(binary, `#!/bin/sh\ncase " $* " in *" --no-ff "*) printf 'half\\n' > "$2/src/a.ts"; exec sleep 30;; esac\nexec "${realGit}" "$@"\n`)
+  chmodSync(binary, 0o755)
+  return binary
 }
 
 describe('git activities (#21)', () => {
@@ -125,21 +165,102 @@ describe('git activities (#21)', () => {
     const ticker = setInterval(() => {
       ticks += 1
     }, 10)
+    const events: ActivityEvent[] = []
     try {
-      await expectFailure(git({ cwd: tempDir(), args: ['status'] }, { binary, timeoutMs: 1_000 }), 'ACTIVITY_TIMEOUT', 'TRANSIENT')
+      await expectFailure(git({ cwd: tempDir(), args: ['status'] }, { binary, timeoutMs: 1_000, journal: { record: event => events.push(event) } }), 'ACTIVITY_TIMEOUT', 'TRANSIENT')
     } finally {
       clearInterval(ticker)
     }
     expect(ticks).toBeGreaterThan(0)
+    // A timeout is never retried: one attempt, which ends the activity.
+    expect(events.map(event => event.type)).toEqual(['ACTIVITY_ATTEMPT', 'ACTIVITY_DONE'])
     const grandchild = Number(readFileSync(pidFile, 'utf8').trim())
     strays.push(grandchild)
     expect(grandchild).toBeGreaterThan(0)
     await vi.waitFor(() => expect(alive(grandchild)).toBe(false), { timeout: 10_000, interval: 50 })
   }, 60_000)
 
-  it('kills a hung git on the synchronous path past its timeout', async () => {
+  it('times out a hung git on the synchronous path (spawnSync signals git itself, not its group)', async () => {
     const { binary, pidFile } = hungGit()
     await expectFailure(() => gitSync({ cwd: tempDir(), args: ['status'] }, { binary, timeoutMs: 1_000 }), 'ACTIVITY_TIMEOUT', 'TRANSIENT')
     if (existsSync(pidFile)) strays.push(Number(readFileSync(pidFile, 'utf8').trim()))
+  }, 60_000)
+
+  it('worker cleanup, partial diffs, verify restore and changed paths run git without blocking the event loop', async () => {
+    const repo = tempRepo()
+    repo.write('src/a.ts', 'export const a = 1\n')
+    const base = repo.commit('src')
+    initStagingWorktree(repo.root, MISSION_ID, base)
+    const worker = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t1')
+    writeFileSync(join(worker.worktreePath, 'src/a.ts'), 'export const a = 2\n')
+    writeFileSync(join(worker.worktreePath, 'src/new.ts'), 'export const n = 1\n')
+
+    // git waits for the gate, which only opens once the call has returned: a file written in between is seen.
+    const gated = gatedGitOnPath()
+    let changed: string[]
+    try {
+      const listing = worktreeChangedPaths(worker.worktreePath)
+      writeFileSync(join(worker.worktreePath, 'src/late.ts'), 'export const l = 1\n')
+      writeFileSync(gated.gate, '')
+      changed = await listing
+    } finally {
+      gated.restore()
+    }
+    expect(changed).toEqual(['src/a.ts', 'src/late.ts', 'src/new.ts'])
+
+    const diff = await loopTurnsDuring(() => capturePartialDiff(repo.root, 't1', worker.worktreePath, worker.baseCommit))
+    expect(diff.value).toMatchObject({ hasChanges: true })
+    expect(diff.turns).toBeGreaterThan(0)
+
+    // The call returns before git touches the tree: the dirt is still there until it is awaited.
+    const restoring = restoreCleanWorktree(worker.worktreePath)
+    expect(existsSync(join(worker.worktreePath, 'src/new.ts'))).toBe(true)
+    const restored = await loopTurnsDuring(() => restoring)
+    expect([...restored.value].sort()).toEqual(['src/a.ts', 'src/late.ts', 'src/new.ts'])
+    expect(existsSync(join(worker.worktreePath, 'src/new.ts'))).toBe(false)
+    expect(restored.turns).toBeGreaterThan(0)
+
+    writeFileSync(join(worker.worktreePath, 'src/a.ts'), 'export const a = 3\n')
+    const aborting = abortAndCleanupWorker(repo.root, MISSION_ID, 't1', 'w1-t1', worker.baseCommit)
+    expect(existsSync(worker.worktreePath)).toBe(true)
+    const cleanup = await loopTurnsDuring(() => aborting)
+    expect(cleanup.value).toMatchObject({ removedWorktree: true, deletedBranch: true, partialDiff: { hasChanges: true } })
+    expect(existsSync(worker.worktreePath)).toBe(false)
+    expect(cleanup.turns).toBeGreaterThan(0)
+  }, 60_000)
+
+  it('a merge killed past its timeout returns MERGE_FAILED with the timeout code, restores _staging and keeps the partial diff', async () => {
+    const repo = tempRepo()
+    repo.write('src/a.ts', 'export const a = 1\n')
+    const base = repo.commit('src')
+    initStagingWorktree(repo.root, MISSION_ID, base)
+    const task = packet('t1', ['src/a.ts'])
+    const worker = await createWorkerWorktree(repo.root, MISSION_ID, task.worker_id)
+    writeFileSync(join(worker.worktreePath, 'src/a.ts'), 'export const a = 2\n')
+    gitIn(worker.worktreePath, 'commit', '-qam', 'w1: a')
+    const staging = stagingWorktreePath(repo.root)
+    const stagingHead = gitIn(staging, 'rev-parse', 'HEAD')
+
+    const events: ActivityEvent[] = []
+    const merged = await mergeWorkerIntoStaging(repo.root, MISSION_ID, task, { git: { binary: hungMergeGit(), timeoutMs: 5_000, journal: { record: event => events.push(event) } } })
+
+    expect(merged).toMatchObject({ ok: false, code: 'MERGE_FAILED', causeCode: 'ACTIVITY_TIMEOUT', stagingHead, partialDiff: { hasChanges: true } })
+    expect(gitIn(staging, 'rev-parse', 'HEAD')).toBe(stagingHead)
+    expect(readFileSync(join(staging, 'src/a.ts'), 'utf8')).toBe('export const a = 1\n')
+    expect(gitIn(staging, 'status', '--porcelain')).toBe('')
+    // The killed merge was one attempt: a timeout is not retried.
+    expect(events.filter(event => event.type === 'ACTIVITY_ATTEMPT' && event.key === 'git merge')).toHaveLength(1)
+  }, 60_000)
+
+  it('runs one async git worktree command at a time per repo, so sibling worktree setups do not race', async () => {
+    const dir = tempDir()
+    const log = join(dir, 'log')
+    const binary = join(dir, 'git')
+    // Each call logs its start and its end around a pause: two calls at once interleave the log.
+    writeFileSync(binary, `#!/bin/sh\necho start >> "${log}"\nsleep 0.3\necho end >> "${log}"\n`)
+    chmodSync(binary, 0o755)
+    const cwd = tempDir()
+    await Promise.all([1, 2, 3].map(() => git({ cwd, args: ['worktree', 'list'] }, { binary })))
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['start', 'end', 'start', 'end', 'start', 'end'])
   }, 60_000)
 })

@@ -730,7 +730,7 @@ describe('worktree dependency links', () => {
     const worker = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-T1')
     expect(lstatSync(join(worker.worktreePath, 'node_modules')).isSymbolicLink()).toBe(true)
     expect(readFileSync(exclude, 'utf8').split('\n').filter(line => line === DEPS_EXCLUDE_MARKER)).toHaveLength(1)
-    abortAndCleanupWorker(repo.root, MISSION_ID, 'T1', 'w1-T1', base)
+    await abortAndCleanupWorker(repo.root, MISSION_ID, 'T1', 'w1-T1', base)
     teardownStagingWorktree(repo.root, MISSION_ID)
     expect(existsSync(worker.worktreePath)).toBe(false)
     expect(existsSync(staging.worktreePath)).toBe(false)

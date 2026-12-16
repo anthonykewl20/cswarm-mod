@@ -38,7 +38,7 @@ export type VerifyProbeOptions = {
   /** Static lint facts: a command the lints already refuse is never run (no npx download). */
   env?: VerifyCmdEnv
   /** Called after each run: restores the clean tree (a probe must leave no file behind). */
-  afterRun?: () => void
+  afterRun?: () => unknown
   /** The mission's own words (goal, checks, anchor, context file): a red test it names is the work. */
   missionCorpus?: string
   /** The mission's own verify and proof commands: narrowing a task cannot fix one of these. */
@@ -113,7 +113,7 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
         ...(options.pythonPath === undefined ? {} : { pythonPath: options.pythonPath }),
       })
       try {
-        options.afterRun?.()
+        await options.afterRun?.()
       } catch {
         // Best effort: the gate's own checks still see a dirty tree.
       }

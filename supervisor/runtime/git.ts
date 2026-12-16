@@ -10,6 +10,7 @@
 // with the same timeout, for the remaining synchronous callers).
 
 import { spawn, spawnSync } from 'node:child_process'
+import { resolve as resolvePath } from 'node:path'
 import { classify, ErrorClass } from '../../shared/errors'
 import { CswarmError } from '../support'
 import { DEFAULT_NON_RETRYABLE, runActivity, systemClock } from './activity'
@@ -118,6 +119,7 @@ class GitLockError extends CswarmError {
   }
 }
 
+// POSIX only: a negative pid signals the process group (on Windows only git itself is killed).
 function killGroup(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pid, signal)
@@ -192,7 +194,30 @@ function spawnGit(call: GitCall, binary: string, timeoutMs: number, clock: Activ
  * ACTIVITY_TIMEOUT, not retried), retried with backoff while git reports a held lock. Returns the run
  * (any exit status); once the lock retries are spent, the last failed run. Throws when git cannot start.
  */
-export async function git(call: GitCall, options: GitOptions = {}): Promise<GitRun> {
+export function git(call: GitCall, options: GitOptions = {}): Promise<GitRun> {
+  return call.args[0] === 'worktree' ? oneWorktreeOpAtATime(call.cwd, () => gitActivity(call, options)) : gitActivity(call, options)
+}
+
+// `git worktree add/remove/prune` read every sibling's entry under .git/worktrees, so two at once in
+// one repo race ("failed to read .git/worktrees/<id>/commondir"). Async callers run them one at a time.
+const worktreeQueues = new Map<string, Promise<unknown>>()
+
+function oneWorktreeOpAtATime<T>(cwd: string, run: () => Promise<T>): Promise<T> {
+  const key = resolvePath(cwd)
+  const previous = worktreeQueues.get(key) ?? Promise.resolve()
+  const next = previous.then(run, run)
+  const tail = next.then(
+    () => {},
+    () => {},
+  )
+  worktreeQueues.set(key, tail)
+  void tail.then(() => {
+    if (worktreeQueues.get(key) === tail) worktreeQueues.delete(key)
+  })
+  return next
+}
+
+async function gitActivity(call: GitCall, options: GitOptions): Promise<GitRun> {
   const clock = options.clock ?? systemClock
   const binary = options.binary ?? 'git'
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS
@@ -230,11 +255,12 @@ export async function git(call: GitCall, options: GitOptions = {}): Promise<GitR
 
 /**
  * The synchronous runner, for callers off the hot path: the same environment and a hard timeout
- * (spawnSync kills git itself, not its group). No lock retry: a retry would block the event loop.
+ * (spawnSync sends git itself SIGTERM, so git removes its own index.lock; its group is not
+ * signalled). No lock retry: a retry would block the event loop.
  */
 export function gitSync(call: GitCall, options: Pick<GitOptions, 'timeoutMs' | 'binary'> = {}): GitRun {
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS
-  const run = spawnSync(options.binary ?? 'git', ['-C', call.cwd, ...call.args], { maxBuffer: GIT_MAX_BUFFER_BYTES, env: gitEnv(call.env), timeout: timeoutMs, killSignal: 'SIGKILL' })
+  const run = spawnSync(options.binary ?? 'git', ['-C', call.cwd, ...call.args], { maxBuffer: GIT_MAX_BUFFER_BYTES, env: gitEnv(call.env), timeout: timeoutMs, killSignal: 'SIGTERM' })
   if (run.error !== undefined) {
     if ((run.error as { code?: string }).code === 'ETIMEDOUT') throw timeoutError(call, timeoutMs)
     throw new CswarmError('GIT_FAILED', `cannot run git: ${run.error.message}`)

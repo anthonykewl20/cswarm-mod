@@ -1826,7 +1826,7 @@ export class SwarmEngine {
 
   private verifyProbeOptions(): VerifyProbeOptions {
     const cwd = stagingWorktreePath(this.repoRoot)
-    return { cwd, cache: this.verifyProbeCache, logDir: join(this.repoRoot, '.swarm', 'logs'), ...toolchainEnv(cwd, this.repoRoot), signal: this.controller.signal, afterRun: () => void restoreCleanWorktree(cwd) }
+    return { cwd, cache: this.verifyProbeCache, logDir: join(this.repoRoot, '.swarm', 'logs'), ...toolchainEnv(cwd, this.repoRoot), signal: this.controller.signal, afterRun: () => restoreCleanWorktree(cwd) }
   }
 
   private async planInitial(runId: string, tasks: Record<string, unknown>[]): Promise<unknown> {
@@ -2219,7 +2219,7 @@ export class SwarmEngine {
 
   private async discardWorker(lease: SpawnLease, why: string): Promise<void> {
     try {
-      abortAndCleanupWorker(this.repoRoot, this.missionId, lease.taskId, lease.workerId, lease.stagingHead, lease.editTargets)
+      await abortAndCleanupWorker(this.repoRoot, this.missionId, lease.taskId, lease.workerId, lease.stagingHead, lease.editTargets)
     } catch {
       // Best effort: the partial diff is evidence, not a gate.
     }
@@ -2466,7 +2466,7 @@ export class SwarmEngine {
       }
       if (!keepWorktree) {
         try {
-          abortAndCleanupWorker(this.repoRoot, this.missionId, taskId, lease.workerId, lease.stagingHead, cleanupTargets)
+          await abortAndCleanupWorker(this.repoRoot, this.missionId, taskId, lease.workerId, lease.stagingHead, cleanupTargets)
         } catch {
           // Nothing left to clean.
         }
@@ -2949,7 +2949,7 @@ export class SwarmEngine {
     if (blocker !== undefined && blocker.kind !== 'missing_slice') {
       const code = workerBlockerCode(blocker.kind)
       // v0.1.16: the result file is the blocker's structured receipt, not "no JSON packet".
-      this.writeResult(runId, blockerReceipt({ code, kind: blocker.kind, reason: blocker.summary, turn: result.breaker?.turns_completed ?? null, files_touched: this.filesTouched(lease.workerId), requested_paths: blocker.requested_paths, outcome: result.outcome }))
+      this.writeResult(runId, blockerReceipt({ code, kind: blocker.kind, reason: blocker.summary, turn: result.breaker?.turns_completed ?? null, files_touched: await this.filesTouched(lease.workerId), requested_paths: blocker.requested_paths, outcome: result.outcome }))
       const offMissionVerify = blocker.kind === 'broken_toolchain' && isOffMissionVerify(packet.verify_cmd, this.missionVerifyCmds())
       if (offMissionVerify) this.qualityOf(taskId).brokenToolchainOffMission = true
       await this.setTask(taskId, { status: 'FAILED', current_action: `blocked: ${blocker.kind}: ${blocker.summary}`, ...peak }, `${taskId}: ${code}`)
@@ -4158,7 +4158,7 @@ export class SwarmEngine {
   }
 
   /** Paths a worker's worktree changed (best effort, for a blocker receipt). */
-  private filesTouched(workerId: string): string[] {
+  private filesTouched(workerId: string): Promise<string[]> {
     return worktreeChangedPaths(join(this.repoRoot, '.swarm', 'wt', workerId))
   }
 
@@ -5826,7 +5826,7 @@ export async function requestAbort(repoRootInput: string, options: { now?: Date;
     try {
       const fork = workerForkPoint(repoRoot, missionId, workerId) ?? board.base_commit
       const taskId = task?.task_id ?? workerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)
-      const cleanup = abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork)
+      const cleanup = await abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork)
       cleaned.push(workerId)
       const diff = partialDiffPath(repoRoot, taskId)
       if (cleanup.partialDiff !== undefined && existsSync(diff)) diffs.push(relative(repoRoot, diff))

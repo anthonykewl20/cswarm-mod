@@ -146,7 +146,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     expect(exclude).toContain('/backend/vendor\n')
     expect(exclude).toContain('/frontend/node_modules\n')
 
-    abortAndCleanupWorker(repo.root, MISSION, 'T1', 'w1-T1', base)
+    await abortAndCleanupWorker(repo.root, MISSION, 'T1', 'w1-T1', base)
     teardownStagingWorktree(repo.root, MISSION)
     expect(existsSync(worker.worktreePath)).toBe(false)
     expect(existsSync(staging.worktreePath)).toBe(false)
@@ -159,7 +159,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     expect(readFileSync(join(repo.root, 'frontend', 'node_modules', 'keep.txt'), 'utf8')).toBe('keep\n')
   })
 
-  it('unlinks a materialized vendor without walking into its package links', () => {
+  it('unlinks a materialized vendor without walking into its package links', async () => {
     const repo = polyglotRepo()
     const target = join(tempDir(), 'wt')
     mkdirSync(join(target, 'backend'), { recursive: true })
@@ -225,7 +225,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     expect(spawnSync('php', ['probe.php'], { cwd: backend, encoding: 'utf8' }).stdout).toBe(`${join(realpathSync(repo.root), 'backend', 'app', 'Probe.php')}\nbase\n`)
     expect(realBytes(join(wtBackend, 'vendor'))).toBeLessThan(1024 * 1024)
     expect(elapsed).toBeLessThan(5_000)
-    abortAndCleanupWorker(repo.root, MISSION, 'T1', 'w1-T1', base)
+    await abortAndCleanupWorker(repo.root, MISSION, 'T1', 'w1-T1', base)
     teardownStagingWorktree(repo.root, MISSION)
     expect(spawnSync('php', ['probe.php'], { cwd: backend, encoding: 'utf8' }).stdout).toContain('base')
   })

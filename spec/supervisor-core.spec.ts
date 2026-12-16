@@ -412,7 +412,7 @@ describe('worktree-manager', () => {
     writeFileSync(join(w.worktreePath, 'src/brand-new.ts'), 'export const brandNew = 1\n')
     const statusBefore = gitIn(w.worktreePath, 'status', '--porcelain=v1', '--untracked-files=all')
 
-    const diff = capturePartialDiff(repo.root, 't1', w.worktreePath, w.baseCommit)
+    const diff = await capturePartialDiff(repo.root, 't1', w.worktreePath, w.baseCommit)
     expect(diff).toMatchObject({ diffPath: join(repo.root, '.swarm', 'logs', 't1.partial.diff'), hasChanges: true })
     const text = readFileSync(diff.diffPath, 'utf8')
     for (const needle of ['+export const a = "committed"', '+export const b = "unstaged"', 'new file mode', '+export const brandNew = 1']) {
@@ -424,7 +424,7 @@ describe('worktree-manager', () => {
     expect(statusBefore).toContain('?? src/brand-new.ts')
 
     const stagingHead = repo.git('rev-parse', `refs/heads/${STAGING}`)
-    const cleanup = abortAndCleanupWorker(repo.root, MISSION_ID, 't1-abort', 'w1-t1', w.baseCommit)
+    const cleanup = await abortAndCleanupWorker(repo.root, MISSION_ID, 't1-abort', 'w1-t1', w.baseCommit)
     expect(cleanup).toMatchObject({ removedWorktree: true, deletedBranch: true, partialDiff: { hasChanges: true } })
     expect(readFileSync(join(repo.root, '.swarm', 'logs', 't1-abort.partial.diff'), 'utf8')).toContain('brandNew')
     expect(existsSync(w.worktreePath)).toBe(false)
@@ -433,7 +433,7 @@ describe('worktree-manager', () => {
 
     // A clean worker writes the deterministic no-changes marker.
     const clean = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-t9')
-    const none = capturePartialDiff(repo.root, 't9', clean.worktreePath, clean.baseCommit)
+    const none = await capturePartialDiff(repo.root, 't9', clean.worktreePath, clean.baseCommit)
     expect(none.hasChanges).toBe(false)
     expect(readFileSync(none.diffPath, 'utf8')).toBe(`# no changes (task t9, base ${clean.baseCommit})\n`)
   })
@@ -555,9 +555,9 @@ describe('worktree-manager', () => {
     const w = await createWorkerWorktree(repo.root, MISSION_ID, 'w1-gen')
     writeFileSync(join(w.worktreePath, 'src/out.gen.ts'), 'export const generated = 1\n')
     writeFileSync(join(w.worktreePath, 'src/other.gen.ts'), 'not assigned\n')
-    const without = capturePartialDiff(repo.root, 'gen0', w.worktreePath, w.baseCommit)
+    const without = await capturePartialDiff(repo.root, 'gen0', w.worktreePath, w.baseCommit)
     expect(without.hasChanges).toBe(false)
-    const forced = capturePartialDiff(repo.root, 'gen1', w.worktreePath, w.baseCommit, ['src/out.gen.ts', 'src/missing.ts', '.swarm/board.json'])
+    const forced = await capturePartialDiff(repo.root, 'gen1', w.worktreePath, w.baseCommit, ['src/out.gen.ts', 'src/missing.ts', '.swarm/board.json'])
     const text = readFileSync(forced.diffPath, 'utf8')
     expect(forced.hasChanges).toBe(true)
     expect(text).toContain('+export const generated = 1')

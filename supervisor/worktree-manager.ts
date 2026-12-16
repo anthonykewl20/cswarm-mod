@@ -672,9 +672,9 @@ export function initStagingWorktree(
 export type WorkerWorktree = { worktreePath: string; branchName: string; baseCommit: string }
 
 /** Paths a worktree has changed or added against its HEAD (`.swarm/` excluded); empty on any error. */
-export function worktreeChangedPaths(worktreePath: string): string[] {
+export async function worktreeChangedPaths(worktreePath: string): Promise<string[]> {
   try {
-    return [...new Set(dirtyPaths(worktreePath))].sort()
+    return [...new Set(await runGitOp(dirtyPathsOp(worktreePath)))].sort()
   } catch {
     return []
   }
@@ -685,11 +685,15 @@ export function worktreeChangedPaths(worktreePath: string): string[] {
  * edits reverted and new untracked files removed; ignored files (caches, the dependency links)
  * stay. Returns the paths that were dirty. Never runs in the primary checkout.
  */
-export function restoreCleanWorktree(worktreePath: string): string[] {
-  const dirty = dirtyPaths(worktreePath)
+export function restoreCleanWorktree(worktreePath: string): Promise<string[]> {
+  return runGitOp(restoreCleanWorktreeOp(worktreePath))
+}
+
+function* restoreCleanWorktreeOp(worktreePath: string): GitOp<string[]> {
+  const dirty = yield* dirtyPathsOp(worktreePath)
   if (dirty.length === 0) return []
-  runGit(worktreePath, ['checkout', '--quiet', '--', ...NOT_SWARM])
-  runGit(worktreePath, ['clean', '-fdq', '--', ...NOT_SWARM])
+  yield* gitOp(worktreePath, ['checkout', '--quiet', '--', ...NOT_SWARM])
+  yield* gitOp(worktreePath, ['clean', '-fdq', '--', ...NOT_SWARM])
   return dirty
 }
 
@@ -789,9 +793,9 @@ export function capturePartialDiff(
   worktreePath: string,
   baseCommit: string,
   editTargets?: readonly string[],
-): PartialDiff {
+): Promise<PartialDiff> {
   checkTaskId(taskId)
-  return runGitOpSync(capturePartialDiffOp(resolveRepoRoot(repoRootInput), taskId, worktreePath, baseCommit, editTargets))
+  return runGitOp(capturePartialDiffOp(resolveRepoRoot(repoRootInput), taskId, worktreePath, baseCommit, editTargets))
 }
 
 function* capturePartialDiffOp(repoRoot: string, taskId: string, worktreePath: string, baseCommit: string, editTargets?: readonly string[]): GitOp<PartialDiff> {
@@ -882,10 +886,6 @@ function existingEditTargets(worktreePath: string, editTargets: readonly string[
   return [...new Set(out)].sort()
 }
 
-function removeWorker(repoRoot: string, missionId: string, workerId: string): { removedWorktree: boolean; deletedBranch: boolean } {
-  return runGitOpSync(removeWorkerOp(repoRoot, missionId, workerId))
-}
-
 function* removeWorkerOp(repoRoot: string, missionId: string, workerId: string): GitOp<{ removedWorktree: boolean; deletedBranch: boolean }> {
   const path = workerWorktreePath(repoRoot, workerId)
   const branch = workerBranchName(missionId, workerId)
@@ -940,6 +940,8 @@ export type MergeResult =
       conflictingFiles?: string[]
       offendingFiles?: string[]
       partialDiff?: PartialDiff
+      /** MERGE_FAILED because git itself failed: its code (ACTIVITY_TIMEOUT for a killed merge). */
+      causeCode?: string
     }
 
 type ChangedEntry = { path: string; mode: string; status: string }
@@ -1084,10 +1086,19 @@ function* mergeWorkerIntoStagingOp(repoRoot: string, missionId: string, task: Ta
   }
 
   // A merge refused by a held index.lock may already have written MERGE_HEAD: abort it before retrying.
-  const merge: GitRun = yield {
-    cwd: staging,
-    args: [...SUPERVISOR_COMMIT_CONFIG, 'merge', '--no-ff', '--no-verify', '-m', `cswarm(${missionId}): merge ${task.task_id} (${task.worker_id})`, branch],
-    undoBeforeRetry: ['merge', '--abort'],
+  let merge: GitRun
+  try {
+    merge = yield {
+      cwd: staging,
+      args: [...SUPERVISOR_COMMIT_CONFIG, 'merge', '--no-ff', '--no-verify', '-m', `cswarm(${missionId}): merge ${task.task_id} (${task.worker_id})`, branch],
+      undoBeforeRetry: ['merge', '--abort'],
+    }
+  } catch (error) {
+    // A merge killed past its timeout (or unable to start): undo what it left and keep the worker's work.
+    const causeCode = error instanceof CswarmError ? error.code : 'GIT_FAILED'
+    const cleanupError = yield* restoreStagingOp(staging, stagingHead)
+    const detail = `${causeCode}: ${thrownText(error).split('\n')[0]}${cleanupError === undefined ? '' : ` (restoring _staging also failed: ${cleanupError}; the next merge retries it)`}`
+    return fail('MERGE_FAILED', `git merge of ${branch} into ${stagingBranchName(missionId)} did not finish: ${detail}`, { causeCode, partialDiff: yield* preserve() })
   }
   if (merge.status !== 0) {
     // Unmerged index entries mean a real conflict; none means git itself failed (a hook, a lock, I/O).
@@ -1131,21 +1142,21 @@ function* finalizeWaveStagingHeadOp(repoRoot: string, missionId: string): GitOp<
 export type WorkerCleanup = { partialDiff?: PartialDiff; removedWorktree: boolean; deletedBranch: boolean }
 
 /** Saves the worker's partial diff, then removes its worktree and branch. `swarm/<mission_id>` is untouched. */
-export function abortAndCleanupWorker(
+export async function abortAndCleanupWorker(
   repoRootInput: string,
   missionId: string,
   taskId: string,
   workerId: string,
   baseCommit: string,
   editTargets?: readonly string[],
-): WorkerCleanup {
+): Promise<WorkerCleanup> {
   checkMissionId(missionId)
   checkWorkerId(workerId)
   checkTaskId(taskId)
   const repoRoot = resolveRepoRoot(repoRootInput)
   const path = workerWorktreePath(repoRoot, workerId)
-  const partialDiff = existsSync(path) ? capturePartialDiff(repoRoot, taskId, path, baseCommit, editTargets) : undefined
-  return { ...(partialDiff === undefined ? {} : { partialDiff }), ...removeWorker(repoRoot, missionId, workerId) }
+  const partialDiff = existsSync(path) ? await runGitOp(capturePartialDiffOp(repoRoot, taskId, path, baseCommit, editTargets)) : undefined
+  return { ...(partialDiff === undefined ? {} : { partialDiff }), ...(await runGitOp(removeWorkerOp(repoRoot, missionId, workerId))) }
 }
 
 /** Removes `.swarm/wt/_staging`; deletes `swarm/<mission_id>` only when asked. */
