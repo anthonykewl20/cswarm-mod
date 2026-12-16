@@ -11,6 +11,7 @@ import { CSWARM_MOD_VERSION } from '../shared/version'
 import { describeDependencyRoots, pythonVenvGaps } from './dependency-roots'
 import { boardLockPath, boardPath, isPidAlive } from './board-store'
 import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
+import { MOD_DEBUG_FILE, readModDebugLog } from './mod-debug-log'
 import { PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
 import { auditDevopsFiles, optionalLinters } from './workflow-audit'
 
@@ -245,6 +246,25 @@ export function checkDevopsTools(root: string, pathEnv = process.env.PATH ?? '')
   return pass('devops_tools', `gh ${mark(tools.gh)} · actionlint ${mark(tools.actionlint)} · zizmor ${mark(tools.zizmor)} (optional)${audit}`)
 }
 
+/**
+ * #103: the Mod's swallowed errors (`.swarm/mod-debug.json`), or undefined when the Mod never logged
+ * one. Any count above zero is a WARN naming every counter, with the newest line as its issue.
+ */
+export function checkModDebug(root: string): DoctorCheck | undefined {
+  let log: ReturnType<typeof readModDebugLog>
+  try {
+    log = readModDebugLog(root)
+  } catch (error) {
+    return warn('mod_debug', `.swarm/${MOD_DEBUG_FILE} is unreadable: ${messageOf(error)}`)
+  }
+  if (log === null) return undefined
+  const { dropped_event, failed_wakeup, reattach_error, mod_error } = log.counters
+  const detail = `Mod errors: ${dropped_event} dropped event(s), ${failed_wakeup} failed wake-up(s), ${reattach_error} reattach error(s), ${mod_error} other (.swarm/${MOD_DEBUG_FILE})`
+  if (dropped_event + failed_wakeup + reattach_error + mod_error === 0) return pass('mod_debug', detail)
+  const last = log.lines[log.lines.length - 1]
+  return { ...warn('mod_debug', detail), ...(last === undefined ? {} : { issues: [`newest ${last.kind} at ${last.at}: ${last.text.slice(0, 200)}`] }) }
+}
+
 function repoChecks(repo: string): DoctorCheck[] {
   let root: string
   try {
@@ -291,6 +311,9 @@ function repoChecks(repo: string): DoctorCheck[] {
     // Discovery is best effort.
   }
   checks.push(checkDevopsTools(root))
+  // #103: only once the Mod has logged, so a repo without a log reads as before.
+  const modDebug = checkModDebug(root)
+  if (modDebug !== undefined) checks.push(modDebug)
   return checks
 }
 

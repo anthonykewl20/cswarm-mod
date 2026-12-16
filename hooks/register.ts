@@ -8,6 +8,8 @@ import type { PreflightCode, PreflightFailure } from '../shared/preflight'
 import { checkGhReadRequest } from '../shared/gh-policy'
 import { WORKER_CAPABILITIES } from '../shared/task-audit'
 import { TOOL_TITLES, cswarmToolOf, toolRowSummary } from '../shared/tool-row'
+import { MOD_DEBUG_BATCH_LINES_MAX, MOD_DEBUG_KINDS, flatDebugText } from '../shared/mod-debug'
+import type { ModDebugBatch, ModDebugKind } from '../shared/mod-debug'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import type { NdjsonItem } from '../shared/ndjson'
 import { thrownText } from '../shared/safe-json'
@@ -61,8 +63,6 @@ const GH_READ_TIMEOUT_MS = 90_000
 /** How long dispatch_swarm waits for the plan before answering without it. */
 const PLAN_WAIT_MS = 15 * 60_000
 const STDERR_TAIL_CHARS = 2_000
-/** #81: the most characters one intake debug-log line keeps. */
-const INTAKE_LOG_MAX = 500
 
 /**
  * The tools a strict Main Chat keeps (besides every cswarm-mod tool and every third-party MCP
@@ -273,7 +273,8 @@ async function hasStoppedBoard($: Dollar): Promise<boolean> {
     const text = await $.fs.read(`${await cwdOf($)}/.swarm/board.json`)
     const board = JSON.parse(text) as { status?: unknown }
     return isStatus('board', board.status) && isStoppedBoard(board.status)
-  } catch {
+  } catch (error) {
+    recordUnlessMissing($, 'the board is unreadable', error)
     return false
   }
 }
@@ -291,7 +292,8 @@ async function blockedMissionOf($: Dollar): Promise<BlockedMission | null> {
   try {
     cwd = await cwdOf($)
     board = JSON.parse(await $.fs.read(`${cwd}/.swarm/board.json`)) as typeof board
-  } catch {
+  } catch (error) {
+    recordUnlessMissing($, 'the board is unreadable', error)
     return null
   }
   if (!isStatus('board', board.status) || !isResumable('board', board.status)) return null
@@ -302,8 +304,9 @@ async function blockedMissionOf($: Dollar): Promise<BlockedMission | null> {
   try {
     const packets = (JSON.parse(await $.fs.read(`${cwd}/.swarm/task-packets.json`)) as { packets?: unknown }).packets
     if (Array.isArray(packets)) for (const packet of packets) scope.push(...strings((packet as { edit_targets?: unknown } | null)?.edit_targets))
-  } catch {
+  } catch (error) {
     // No packets (the run stopped before planning): the mission scope alone.
+    recordUnlessMissing($, 'the task packets are unreadable', error)
   }
   return { cwd, missionId: String(board.mission?.mission_id ?? ''), status: board.status, scope }
 }
@@ -447,7 +450,7 @@ async function launchLatched($: Dollar, cwd: string, missionHash: string | null,
       // The same 72x22 as every command open (v0.1.16): the divider never shifts to 80 columns.
       ...PANE_OPEN_SIZE,
     })
-    .catch(() => ({ isPlaced: false as const }))
+    .catch(error => (swallow($, 'mod_error', 'the dashboard did not open')(error), { isPlaced: false as const }))
   await dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
   schedulePump($, run)
   return { ok: true, run }
@@ -461,15 +464,82 @@ function settlePlan(run: LiveRun, plan: string | null): void {
 
 /** The next read of the supervisor's output, on a fresh timer (work that outlives a hook). */
 function schedulePump($: Dollar, run: LiveRun): void {
-  $.clock.after(0, () => void pump($, run).catch(error => debugLog($, `cswarm · intake: the pump failed: ${messageOf(error)}`)))
+  $.clock.after(0, () => void pump($, run).catch(swallow($, 'mod_error', 'intake: the pump failed')))
 }
 
 /** One line to the Mod debug log, never to the transcript; a failure to log is never fatal. */
 function debugLog($: Dollar, text: string): void {
   try {
-    void Promise.resolve($.ui.log(text.replace(/[\r\n]+/g, ' ').slice(0, INTAKE_LOG_MAX), { to: 'debug' })).catch(() => undefined)
+    void Promise.resolve($.ui.log(flatDebugText(text), { to: 'debug' })).catch(() => undefined)
   } catch {
-    // Logging is best effort.
+    // Logging is best effort: a failure here is the one error that is neither counted nor logged.
+  }
+}
+
+/**
+ * #103: the swallowed errors not yet sent to `supervisor-cli mod-log`: their counts (always exact)
+ * and at most MOD_DEBUG_BATCH_LINES_MAX of their lines. One batch is in flight at a time.
+ */
+let modDebugPending: ModDebugBatch = { counts: {}, lines: [] }
+let modDebugDraining = false
+
+/**
+ * #103 (audit F36): every error the Mod swallows comes here. It is logged to the host's debug log at
+ * once and counted, then sent (batched, on a fresh timer) to the bounded `.swarm/mod-debug.json`
+ * that /swarm-doctor reads. It never throws.
+ */
+function recordSwallowed($: Dollar, kind: ModDebugKind, text: string): void {
+  const line = flatDebugText(text)
+  debugLog($, line)
+  modDebugPending.counts[kind] = (modDebugPending.counts[kind] ?? 0) + 1
+  if (modDebugPending.lines.length < MOD_DEBUG_BATCH_LINES_MAX) modDebugPending.lines.push({ kind, text: line })
+  if (modDebugDraining) return
+  modDebugDraining = true
+  try {
+    $.clock.after(0, () => void drainModDebug($))
+  } catch (error) {
+    modDebugDraining = false
+    debugLog($, `cswarm · mod-log could not be scheduled: ${messageOf(error)}`)
+  }
+}
+
+/** `$.fs.read` rejects ` failed: ENOENT` for a missing file: an absent file is a normal state, not an error to count. */
+function recordUnlessMissing($: Dollar, where: string, error: unknown, kind: ModDebugKind = 'mod_error'): void {
+  if (!/\bENOENT$/.test(messageOf(error))) recordSwallowed($, kind, `cswarm · ${where}: ${messageOf(error)}`)
+}
+
+/** A `.catch` that records what it swallows: `promise.catch(swallow($, 'mod_error', 'where'))`. */
+function swallow($: Dollar, kind: ModDebugKind, where: string): (error: unknown) => undefined {
+  return error => {
+    recordSwallowed($, kind, `cswarm · ${where}: ${messageOf(error)}`)
+    return undefined
+  }
+}
+
+/** A hook's `.catch`: the failure it hands on (`next.error`) is recorded first. */
+function recordHookFailure($: Dollar, hook: string, failure: { kind: string; message?: string } | undefined): void {
+  recordSwallowed($, 'mod_error', `cswarm · the ${hook} hook failed (${failure?.kind ?? 'throw'}): ${failure?.message ?? 'no message'}`)
+}
+
+/** Sends the pending batches, one at a time, until none is left. A failed send is only debug-logged (never re-counted). */
+async function drainModDebug($: Dollar): Promise<void> {
+  try {
+    while (MOD_DEBUG_KINDS.some(kind => (modDebugPending.counts[kind] ?? 0) > 0)) {
+      const batch = modDebugPending
+      modDebugPending = { counts: {}, lines: [] }
+      try {
+        const cwd = await cwdOf($)
+        const out = await cli($, cwd, ['mod-log', '--repo', cwd, '--entries-json', JSON.stringify(batch)])
+        if (out.exitCode !== 0 || out.json?.ok !== true) {
+          const { code, message } = errorOf(out.json)
+          debugLog($, `cswarm · mod-log refused: ${code}: ${message}`)
+        }
+      } catch (error) {
+        debugLog($, `cswarm · mod-log failed: ${messageOf(error)}`)
+      }
+    }
+  } finally {
+    modDebugDraining = false
   }
 }
 
@@ -491,7 +561,7 @@ async function intake($: Dollar, run: LiveRun, item: NdjsonItem): Promise<void> 
   }
   if (why === null) return
   run.dropped += 1
-  debugLog($, `cswarm · intake dropped line ${run.dropped} (${run.missionId}): ${why}`)
+  recordSwallowed($, 'dropped_event', `cswarm · intake dropped line ${run.dropped} (${run.missionId}): ${why}`)
 }
 
 /** One read of the supervisor's output, then the next on a fresh timer, whatever the lines did. */
@@ -562,8 +632,9 @@ async function readExecutionPlan($: Dollar, plan: NonNullable<Extract<SwarmEvent
     const cwd = await cwdOf($)
     const text = await $.fs.read(`${cwd}/.swarm/execution-plan.md`)
     if (typeof text === 'string' && text.trim() !== '') return text
-  } catch {
+  } catch (error) {
     // The plan event carries the waves themselves.
+    recordUnlessMissing($, 'execution-plan.md is unreadable', error)
   }
   return formatPlanSummary(plan, missionId)
 }
@@ -576,7 +647,7 @@ async function wakeMainChat($: Dollar, event: Parameters<typeof formatWakePrompt
     wakeNonce: nonce,
     terminalSeen: true,
   }))
-  void $.prompt.submit({ text: formatWakePrompt(event, state, nonce) }).catch(() => undefined)
+  void $.prompt.submit({ text: formatWakePrompt(event, state, nonce) }).catch(swallow($, 'failed_wakeup', `the ${event.type} wake-up was not submitted`))
 }
 
 async function onExit($: Dollar, run: LiveRun, exit: { code: number | null; signal: string | null }, detail?: string): Promise<void> {
@@ -623,7 +694,7 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane', before?: SwarmUiSt
   }
   const run = live
   if (run !== null) {
-    await $.process.signal({ token: run.token, signal: 'SIGTERM', to: 'group' }).catch(() => undefined)
+    await $.process.signal({ token: run.token, signal: 'SIGTERM', to: 'group' }).catch(swallow($, 'mod_error', 'abort: SIGTERM failed'))
   }
   let summary = ''
   try {
@@ -669,7 +740,7 @@ async function reattach($: Dollar, board: BoardState): Promise<SwarmUiState> {
   attached?.cancel()
   const run: AttachedRun = { missionId: board.mission.mission_id, runId: board.run_id ?? null, cancel: () => undefined }
   attached = run
-  const timer = $.clock.every(REATTACH_POLL_MS, () => void pollAttached($, run).catch(() => undefined))
+  const timer = $.clock.every(REATTACH_POLL_MS, () => void pollAttached($, run).catch(swallow($, 'reattach_error', 'reattach: the poll failed')))
   run.cancel = () => timer.cancel()
   await update($, control, current => ({ ...current, terminalSeen: false, runningMissionId: run.missionId }))
   return dispatch($, { type: 'RUN_REATTACHED', board, phase: runningPhaseOf(board.status) })
@@ -684,7 +755,8 @@ async function savedTerminalEvent($: Dollar, cwd: string, runId: string | null):
     if (!checked.ok) return null
     const event = checked.value
     return event.type === 'DONE' || event.type === 'BLOCKED' || event.type === 'NEEDS_USER' ? event : null
-  } catch {
+  } catch (error) {
+    recordUnlessMissing($, 'terminal-event.json is unreadable', error, 'reattach_error')
     return null
   }
 }
@@ -693,7 +765,7 @@ async function savedTerminalEvent($: Dollar, cwd: string, runId: string | null):
 async function pollAttached($: Dollar, run: AttachedRun): Promise<void> {
   if (attached !== run) return
   const cwd = await cwdOf($)
-  const out = await cli($, cwd, ['status', '--repo', cwd, '--json']).catch(() => null)
+  const out = await cli($, cwd, ['status', '--repo', cwd, '--json']).catch(error => (swallow($, 'reattach_error', 'reattach: status failed')(error), null))
   const json = out?.json ?? null
   if (json === null || attached !== run) return
   const checked = json.hasBoard === true ? validateBoardState(json.board) : null
@@ -765,7 +837,7 @@ type DiskRun = { state: SwarmUiState; header: string; current: boolean }
  */
 async function diskRun($: Dollar, idle: SwarmUiState): Promise<DiskRun | null> {
   const cwd = await cwdOf($)
-  const out = await cli($, cwd, ['status', '--repo', cwd, '--json']).catch(() => null)
+  const out = await cli($, cwd, ['status', '--repo', cwd, '--json']).catch(error => (swallow($, 'mod_error', 'status of the last run failed')(error), null))
   const json = out?.json ?? null
   if (json === null) return null
   const archived = isRecord(json.lastArchivedBoard) ? json.lastArchivedBoard : null
@@ -787,7 +859,7 @@ async function openDashboard($: Dollar, tab: 'PROGRESS' | 'TOKENS'): Promise<Swa
   // The dock is a third of the terminal by default; ask for a readable block and Esc to hide it.
   const placed = await $.ui
     .open({ id: DASHBOARD_PANE_ID, title: 'Swarm', closeOnEscape: true, ...PANE_OPEN_SIZE })
-    .catch(() => ({ isPlaced: false as const }))
+    .catch(error => (swallow($, 'mod_error', 'the dashboard did not open')(error), { isPlaced: false as const }))
   return dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
 }
 
@@ -1016,32 +1088,32 @@ export const register: Register = on => {
     // Every session starts in auto: /swarm-mode strict and off are the person's, per session.
     await update($, governance, () => ({ mode: 'auto' as GovernanceMode }))
     stickyGhUser = undefined
-    await $.tool.register({ name: 'scout_repo', title: TOOL_TITLES.scout_repo, ...SCOUT_TOOL }).catch(() => undefined)
-    await $.tool.register({ name: 'gh_read', title: TOOL_TITLES.gh_read, ...GH_READ_TOOL }).catch(() => undefined)
-    await $.tool.register({ name: 'propose_mission', title: TOOL_TITLES.propose_mission, ...PROPOSE_TOOL }).catch(() => undefined)
-    await $.tool.register({ name: 'dispatch_swarm', title: TOOL_TITLES.dispatch_swarm, ...DISPATCH_TOOL }).catch(() => undefined)
-    await $.tool.register({ name: 'open_swarm_panel', title: TOOL_TITLES.open_swarm_panel, ...OPEN_PANEL_TOOL }).catch(() => undefined)
+    await $.tool.register({ name: 'scout_repo', title: TOOL_TITLES.scout_repo, ...SCOUT_TOOL }).catch(swallow($, 'mod_error', 'register tool scout_repo'))
+    await $.tool.register({ name: 'gh_read', title: TOOL_TITLES.gh_read, ...GH_READ_TOOL }).catch(swallow($, 'mod_error', 'register tool gh_read'))
+    await $.tool.register({ name: 'propose_mission', title: TOOL_TITLES.propose_mission, ...PROPOSE_TOOL }).catch(swallow($, 'mod_error', 'register tool propose_mission'))
+    await $.tool.register({ name: 'dispatch_swarm', title: TOOL_TITLES.dispatch_swarm, ...DISPATCH_TOOL }).catch(swallow($, 'mod_error', 'register tool dispatch_swarm'))
+    await $.tool.register({ name: 'open_swarm_panel', title: TOOL_TITLES.open_swarm_panel, ...OPEN_PANEL_TOOL }).catch(swallow($, 'mod_error', 'register tool open_swarm_panel'))
     await $.command
       .register({
         name: 'approve',
         description: 'Approve the staged swarm plan and start it (0 tokens).',
         isTerminalOnly: true,
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /approve'))
     await $.command
       .register({
         name: 'swarm-status',
         description: 'Open the Swarm panel on Progress.',
         isTerminalOnly: true,
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /swarm-status'))
     await $.command
       .register({
         name: 'swarm-tokens',
         description: 'Open the Swarm panel on Usage.',
         isTerminalOnly: true,
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /swarm-tokens'))
     await $.command
       .register({
         name: 'swarm-abort',
@@ -1049,21 +1121,21 @@ export const register: Register = on => {
         immediate: true,
         isTerminalOnly: true,
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /swarm-abort'))
     await $.command
       .register({
         name: 'swarm-reset',
         description: 'Archive a finished or orphaned swarm run and reset the panel (0 tokens).',
         isTerminalOnly: true,
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /swarm-reset'))
     await $.command
       .register({
         name: 'swarm-doctor',
         description: 'Check the swarm install and this repo offline (0 tokens).',
         isTerminalOnly: true,
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /swarm-doctor'))
     await $.command
       .register({
         name: 'swarm-verify',
@@ -1071,7 +1143,7 @@ export const register: Register = on => {
         argumentHint: '[status | cover | run | mutate | lints]',
         isTerminalOnly: true,
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /swarm-verify'))
     await $.command
       .register({
         name: 'swarm-mode',
@@ -1079,20 +1151,20 @@ export const register: Register = on => {
         argumentHint: '[auto | strict | off]',
         isTerminalOnly: true,
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /swarm-mode'))
     await $.command
       .register({
         name: 'swarm',
         description: 'Stage a goal as a swarm plan, approved as staged.',
         argumentHint: '<goal>',
       })
-      .catch(() => undefined)
+      .catch(swallow($, 'mod_error', 'register command /swarm'))
 
     let state = await dispatch($, {
       type: 'SESSION_STARTED',
       isInteractive: e.isInteractive,
     })
-    const out = live === null && attached === null ? await cli($, e.cwd, ['status', '--repo', e.cwd, '--json']).catch(() => null) : null
+    const out = live === null && attached === null ? await cli($, e.cwd, ['status', '--repo', e.cwd, '--json']).catch(error => (swallow($, 'reattach_error', 'session start: status failed')(error), null)) : null
     const status = out?.json ?? null
     const running = status !== null && status.supervisorAlive === true && status.hasBoard === true ? validateBoardState(status.board) : null
     if (running !== null && running.ok && !isTerminal('board', running.value.status)) {
@@ -1113,24 +1185,24 @@ export const register: Register = on => {
     }
     if (!isRunActive(state) && state.phase !== 'ORPHAN_RECOVERY' && state.pendingApproval === null) $.ui.status(undefined)
     return result
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => (recordHookFailure($, 'session.start', next.error), next(e)))
 
   // A /clear keeps the swarm running; leaving the session stops it at once.
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
       await update($, ui, current => reduceUiState(current, { type: 'PROPOSAL_INVALIDATED' }))
     } else if ((e.reason === 'prompt_input_exit' || e.reason === 'logout' || e.reason === 'unload') && live !== null) {
-      await $.process.signal({ token: live.token, signal: 'SIGTERM', to: 'group' }).catch(() => undefined)
+      await $.process.signal({ token: live.token, signal: 'SIGTERM', to: 'group' }).catch(swallow($, 'mod_error', 'session end: SIGTERM failed'))
     }
     return next(e)
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => (recordHookFailure($, 'session.end', next.error), next(e)))
 
   // The routing policy, once per conversation: Main Chat never needs a visible Skill call to route.
   on('prompt.context', async ($, e, next) => {
     const result = await next(e)
     if (result.blocks.some(block => block.name === ROUTING_POLICY_BLOCK)) return result
     return { ...result, blocks: [...result.blocks, { name: ROUTING_POLICY_BLOCK, text: `${ROUTING_POLICY}\n${WORKER_CAPABILITIES}` }] }
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => (recordHookFailure($, 'prompt.context', next.error), next(e)))
 
   // Main Chat governance (v0.1.16). Every mode: worker tools stay out, the person-only commands
   // stay person-only, and while a swarm launches or runs, edits, shell and subagents wait. strict
@@ -1173,6 +1245,7 @@ export const register: Register = on => {
     if (SHELL_TOOLS.has(tool) && isSwarmBypassCommand(String(input.command ?? '')) && (await hasStoppedBoard($))) return { deny: SWARM_DIR_MESSAGE }
     return runWithAdvice()
   }).catch(($, e, next) => {
+    recordHookFailure($, 'tool.call guard', next.error)
     if (next.called) return next(e)
     // Our own tools answer strings, even here; any other tool is refused.
     if (String(e.tool).startsWith(TOOL_PREFIX)) return toolError(`${String(e.tool).slice(TOOL_PREFIX.length)} failed: CSWARM_MOD_ERROR`, ['the cswarm-mod guard failed (fail-closed); nothing ran.'])
@@ -1218,7 +1291,7 @@ export const register: Register = on => {
       return toolError('scout_repo failed', details)
     }
     return toolOk(formatScoutAnswer(report.value))
-  })).catch(() => toolError('scout_repo failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was scouted.']))
+  })).catch(($, _e, next) => (recordHookFailure($, 'scout_repo', next.error), toolError('scout_repo failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was scouted.'])))
 
   // $0, read-only GitHub: refused here before any process when the request is not read-only.
   on('tool.call', { tool: 'mcp__cswarm-mod__gh_read' }, ($, e) => answering('gh_read', 'nothing was queried', async () => {
@@ -1256,7 +1329,7 @@ export const register: Register = on => {
     const message = typeof json?.message === 'string' ? json.message : errorOf(json).message
     const extra = [json?.output, json?.hint].filter((part): part is string => typeof part === 'string' && part.trim() !== '')
     return { isError: true, result: [`gh_read failed: ${code}`, `- ${message.replace(/\s*\n\s*/g, ' ')}`, ...extra].join('\n') }
-  })).catch(() => toolError('gh_read failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was queried.']))
+  })).catch(($, _e, next) => (recordHookFailure($, 'gh_read', next.error), toolError('gh_read failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was queried.'])))
 
   on('tool.call', { tool: 'mcp__cswarm-mod__propose_mission' }, ($, e) => answering('propose_mission', 'nothing was proposed', async () => {
     const state = await read($, ui)
@@ -1344,7 +1417,7 @@ export const register: Register = on => {
     // The Plan Preview is the brief: the pane opens on it (an unplaced or headless one stays text).
     if ((await read($, ui)).isInteractive) await openDashboard($, 'PROGRESS')
     return toolOk(formatProposalStaged({ ...preview, notes }, fastTrack ? { missionHash: facts.mission_hash } : null))
-  })).catch(() => toolError('propose_mission failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was proposed.']))
+  })).catch(($, _e, next) => (recordHookFailure($, 'propose_mission', next.error), toolError('propose_mission failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was proposed.'])))
 
   // "Show me the TUI": the pane, at 0 tokens, never a fabricated mission.
   on('tool.call', { tool: 'mcp__cswarm-mod__open_swarm_panel' }, ($, e) => answering('open_swarm_panel', 'nothing was opened', async () => {
@@ -1353,7 +1426,7 @@ export const register: Register = on => {
     if (!before.isInteractive) return toolOk('The Swarm panel needs an interactive terminal; /swarm-status prints it as text.')
     const after = await openDashboard($, tab)
     return toolOk(after.paneMode === 'OPEN' ? 'Opened Swarm panel.' : 'The Swarm panel could not be placed here; /swarm-status prints it as text.')
-  })).catch(() => toolError('open_swarm_panel failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was opened.']))
+  })).catch(($, _e, next) => (recordHookFailure($, 'open_swarm_panel', next.error), toolError('open_swarm_panel failed: CSWARM_MOD_ERROR', ['the cswarm-mod hook failed (fail-closed); nothing was opened.'])))
 
   on('tool.call', { tool: 'mcp__cswarm-mod__dispatch_swarm' }, ($, e) => answering('dispatch_swarm', 'nothing was launched', async () => {
     const hash = (e as unknown as Record<string, unknown>).mission_hash
@@ -1381,31 +1454,43 @@ export const register: Register = on => {
         ? `cswarm launched mission ${run.missionId}. The user sees progress in the dashboard; you are woken once when it ends.\n\n${plan}`
         : `cswarm launched mission ${run.missionId}; no execution plan yet (phase ${after.phase}${after.attention === null ? '' : `: ${after.attention}`}). You are woken once when it ends.`,
     )
-  })).catch(() => toolError('dispatch_swarm failed: CSWARM_MOD_ERROR', ['the cswarm-mod guard failed (fail-closed); nothing was launched.']))
+  })).catch(($, _e, next) => (recordHookFailure($, 'dispatch_swarm', next.error), toolError('dispatch_swarm failed: CSWARM_MOD_ERROR', ['the cswarm-mod guard failed (fail-closed); nothing was launched.'])))
 
   // Commands: answered here at 0 tokens; the person runs them, the model cannot (see Skill above).
-  on('command.run', { command: 'approve' }, async $ => ({ text: await approveNow($), isTextDisplayOnly: true as const })).catch(() => ({
-    text: 'Could not approve (nothing started).',
-    isTextDisplayOnly: true as const,
-  }))
+  on('command.run', { command: 'approve' }, async $ => ({ text: await approveNow($), isTextDisplayOnly: true as const })).catch(($, _e, next) => (
+    recordHookFailure($, '/approve', next.error),
+    {
+      text: 'Could not approve (nothing started).',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
-  on('command.run', { command: 'swarm-status' }, async $ => dashboardCommand($, 'PROGRESS', 'Progress', formatProgressSnapshot)).catch(() => ({
-    text: 'Swarm status is unavailable.',
-    isTextDisplayOnly: true as const,
-  }))
+  on('command.run', { command: 'swarm-status' }, async $ => dashboardCommand($, 'PROGRESS', 'Progress', formatProgressSnapshot)).catch(($, _e, next) => (
+    recordHookFailure($, '/swarm-status', next.error),
+    {
+      text: 'Swarm status is unavailable.',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
-  on('command.run', { command: 'swarm-tokens' }, async $ => dashboardCommand($, 'TOKENS', 'Usage', formatTokenLedgerReport)).catch(() => ({
-    text: 'Swarm usage is unavailable.',
-    isTextDisplayOnly: true as const,
-  }))
+  on('command.run', { command: 'swarm-tokens' }, async $ => dashboardCommand($, 'TOKENS', 'Usage', formatTokenLedgerReport)).catch(($, _e, next) => (
+    recordHookFailure($, '/swarm-tokens', next.error),
+    {
+      text: 'Swarm usage is unavailable.',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
   on('command.run', { command: 'swarm-abort' }, async $ => ({
     text: await abortSwarm($, 'command'),
     isTextDisplayOnly: true as const,
-  })).catch(() => ({
-    text: 'Could not abort; try `node dist/supervisor-cli.mjs abort --repo .` by hand.',
-    isTextDisplayOnly: true as const,
-  }))
+  })).catch(($, _e, next) => (
+    recordHookFailure($, '/swarm-abort', next.error),
+    {
+      text: 'Could not abort; try `node dist/supervisor-cli.mjs abort --repo .` by hand.',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
   // Archives a finished (or orphaned) run so the next mission starts clean; never touches a live one.
   on('command.run', { command: 'swarm-reset' }, async $ => {
@@ -1434,10 +1519,13 @@ export const register: Register = on => {
       text: `Archived swarm board and reset panel to ready\n  ${detail}`,
       isTextDisplayOnly: true as const,
     }
-  }).catch(() => ({
-    text: 'Could not reset the swarm (nothing changed).',
-    isTextDisplayOnly: true as const,
-  }))
+  }).catch(($, _e, next) => (
+    recordHookFailure($, '/swarm-reset', next.error),
+    {
+      text: 'Could not reset the swarm (nothing changed).',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
   // $0, offline: dist freshness, node, git, versions, policy, and this repo's .swarm/ state. PASS is
   // one line; WARN / FAIL list every issue (wrapped at 88 columns by the CLI) and raise a short bar
@@ -1458,10 +1546,13 @@ export const register: Register = on => {
     }
     $.ui.toast(undefined, { place: 'bar', key: 'cswarm-doctor' })
     return { text: line, isTextDisplayOnly: true as const }
-  }).catch(() => ({
-    text: 'Swarm doctor could not run; try `node dist/supervisor-cli.mjs doctor` by hand.',
-    isTextDisplayOnly: true as const,
-  }))
+  }).catch(($, _e, next) => (
+    recordHookFailure($, '/swarm-doctor', next.error),
+    {
+      text: 'Swarm doctor could not run; try `node dist/supervisor-cli.mjs doctor` by hand.',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
   // /swarm-verify (person-only, 0 LLM tokens): the verify ledger's status, coverage, re-check or
   // mutation run, through the CLI's `verify` subcommand, scoped to the session repo. `lints`
@@ -1478,10 +1569,13 @@ export const register: Register = on => {
       return { text: `Swarm verify ${sub} could not run: ${code}: ${message}`, isTextDisplayOnly: true as const }
     }
     return { text: lines.join('\n'), isTextDisplayOnly: true as const }
-  }).catch(() => ({
-    text: 'Swarm verify could not run; try `node dist/supervisor-cli.mjs verify status` by hand.',
-    isTextDisplayOnly: true as const,
-  }))
+  }).catch(($, _e, next) => (
+    recordHookFailure($, '/swarm-verify', next.error),
+    {
+      text: 'Swarm verify could not run; try `node dist/supervisor-cli.mjs verify status` by hand.',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
   // /swarm-mode (0 tokens, person-only): auto (default), strict (alias locked), off (aliases unlocked,
   // direct). Changing it never affects a running swarm: the guard holds edits and shell while it runs.
@@ -1493,10 +1587,13 @@ export const register: Register = on => {
     if (next === null) return { text: 'Usage: /swarm-mode [auto | strict | off]', isTextDisplayOnly: true as const }
     await update($, governance, () => ({ mode: next }))
     return { text: formatSwarmModeText(next, true), isTextDisplayOnly: true as const }
-  }).catch(() => ({
-    text: 'Could not change the swarm mode (unchanged).',
-    isTextDisplayOnly: true as const,
-  }))
+  }).catch(($, _e, next) => (
+    recordHookFailure($, '/swarm-mode', next.error),
+    {
+      text: 'Could not change the swarm mode (unchanged).',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
   on('command.run', { command: 'swarm' }, async ($, e) => {
     const goal = e.args.trim()
@@ -1514,16 +1611,19 @@ export const register: Register = on => {
     $.clock.after(0, () => {
       void update($, control, current => ({ ...current, userTurn: current.userTurn + 1, fastTrackTurn: current.userTurn + 1 }))
         .then(() => $.prompt.submit({ text: `Fast track (cswarm /swarm): ${goal}`, asUser: true }))
-        .catch(error => $.ui.log(`cswarm · /swarm could not submit the goal: ${messageOf(error)}`, { to: 'debug' }))
+        .catch(swallow($, 'mod_error', '/swarm could not submit the goal'))
     })
     return {
       text: 'Staging a swarm plan for this goal',
       isTextDisplayOnly: true as const,
     }
-  }).catch(() => ({
-    text: 'Could not start /swarm.',
-    isTextDisplayOnly: true as const,
-  }))
+  }).catch(($, _e, next) => (
+    recordHookFailure($, '/swarm', next.error),
+    {
+      text: 'Could not start /swarm.',
+      isTextDisplayOnly: true as const,
+    }
+  ))
 
   // Counts the person's turns, answers a pending proposal by its words alone, adds the routing hint.
   on('prompt.submit', async ($, e, next) => {
@@ -1548,12 +1648,12 @@ export const register: Register = on => {
     const verdict = before.pendingApproval?.status === 'PENDING_APPROVAL' ? classifyApprovalReply(e.text) : 'INVALIDATE_ON_EDIT'
     const state = await dispatch($, { type: 'USER_MESSAGE', verdict, turn })
     const mode = (await read($, governance)).mode
-    const blocked = mode === 'off' ? null : await blockedMissionOf($).catch(() => null)
+    const blocked = mode === 'off' ? null : await blockedMissionOf($).catch(error => (swallow($, 'mod_error', 'routing hint: the blocked mission was unreadable')(error), null))
     return next({
       ...e,
       context: [...(e.context ?? []), formatRoutingHint(state, mode, blocked ?? undefined)],
     })
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => (recordHookFailure($, 'prompt.submit', next.error), next(e)))
 
   // A collapsed cswarm row reads like a native one (v0.1.17): `● Propose mission(id · 4 files ·
   // 5 checks)` on the terminal once the call ends; the host's own row, with that one-line input,
@@ -1623,5 +1723,5 @@ export const register: Register = on => {
       await update($, ui, current => reduceUiState(current, { type: 'PANE_CLOSED', origin: e.origin.kind }))
     }
     return next(e)
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => (recordHookFailure($, 'ui.close', next.error), next(e)))
 }
