@@ -19,16 +19,20 @@ import { execFileSync, spawn } from 'node:child_process'
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join, sep } from 'node:path'
 
+import { canonicalJson } from '../shared/canonical'
 import { isVerifyOutputPath, isVerifyScratchPath, MUTANT_BACKUP_FILE, VERIFY_LEDGER_PATH, VERIFY_LOCK_FILE, VERIFY_MODEL_FILE } from '../shared/verify-paths'
 import { isTestFilePath } from './anti-slack'
-import { adaptiveMutantCap, selectStratifiedMutants, siteLabel, wholeFileSites, withMutant } from './mutation-gate'
+import { adaptiveMutantCap, changedEditTargets, selectStratifiedMutants, siteLabel, wholeFileSites, withMutant } from './mutation-gate'
 import type { MutantIo, MutationSite } from './mutation-gate'
 import { formatCounterexampleLine } from './property-checker'
 import type { PropertyCheckOptions, PropertyCheckResult } from './property-checker'
 import { isLayoutOrCopyFile } from './proof-ledger'
+import type { SeamDeferral } from './proof-ledger'
 import { mutantOutcome, realKills } from './one-way-proof'
 import type { MutantOutcome } from './one-way-proof'
-import { CswarmError, messageOf, PLUGIN_ROOT, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
+import { rowSeamDeferral } from './seam-deferral'
+import type { SeamPlanTask } from './seam-deferral'
+import { CswarmError, git, messageOf, PLUGIN_ROOT, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { runGitOp, gitStep } from './runtime/git'
 import type { GitOp, GitOptions } from './runtime/git'
 import { RUNNER_RESULT_MARK } from './verify-row-runner'
@@ -1141,6 +1145,109 @@ export function touchedRowProblems(root: string, touched: readonly string[]): Ro
     .filter(row => pinnedFiles(row).some(file => set.has(file)))
     .map(row => rowStatus(root, row, view))
     .filter(row => row.verdict !== 'pass' && row.verdict !== 'WAIVED')
+}
+
+/** v0.1.16 (100x): the gate code for touched verify-ledger rows that do not hold (the worst verdict wins). */
+export function verifyLedgerCodeOf(problems: readonly RowStatus[]): 'VERIFY_LEDGER_BROKEN' | 'VERIFY_LEDGER_STALE' | 'VERIFY_LEDGER_RED_UNPROVEN' {
+  if (problems.some(item => item.verdict === 'BROKEN' || item.verdict === 'NEVER_RUN')) return 'VERIFY_LEDGER_BROKEN'
+  if (problems.some(item => item.verdict === 'FAIL' || item.verdict === 'STALE')) return 'VERIFY_LEDGER_STALE'
+  return 'VERIFY_LEDGER_RED_UNPROVEN'
+}
+
+/** The first four row problems, one per `<VERDICT> <id> (<detail>)`, then `and <n> more`. */
+export const formatRowProblems = (problems: readonly RowStatus[]): string => problems.slice(0, 4).map(item => `${item.verdict} ${item.id} (${item.detail})`).join(', ') + (problems.length > 4 ? ` and ${problems.length - 4} more` : '')
+
+/**
+ * v0.1.16 the repair advice for a failed `verify run` line: a model the mutants slip past (or one
+ * that checks nothing) is the defect, not the code, so the worker strengthens the model.
+ */
+export function modelRepairAdvice(line: string, inherited = false): string {
+  if (!/\b(PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS|SURVIVING_MODEL_MUTANT|VACUOUS_CONSTANT_CHECK)\b/.test(line)) return 'Fix the code (never weaken the model)'
+  // FIX-LIVE-4c: a seam row inherited from an upstream task may survive on that task's redundant
+  // guard (an equivalent mutant no model kills); its repair may edit that code (inheritedRepairScope).
+  return inherited
+    ? "Its mutants may survive on a redundant upstream guard: drop it (behaviour-preserving) and strengthen the model's initial states, usually both; never lower the row's tier"
+    : 'Strengthen the model, not the code: make it fail when any covered file returns a wrong answer, asserting the real postconditions and invariants of what it returns'
+}
+/** FIX-LIVE-4c: verify's own advice for a surviving model mutant, dropped from an inherited row's stop (a lower tier never proves a deferred door). */
+export const BOUNDED_ADVICE = /; strengthen the model or set the row's tier to bounded$/
+
+// ---------------------------------------------------------------------------------------------
+// Touched and seam-deferred rows (v0.2 #218: moved out of the engine; handed the plan, the
+// deferrals and the base rows instead of reading the board)
+
+/** v0.1.16 (100x): the repo files a task touched, verify outputs included (changed against `base`, deletions left out). */
+export function touchedFiles(worktree: string, base: string, editTargets: readonly string[], rows: readonly VerifyRow[]): string[] {
+  const models = rows.flatMap(row => pinnedFiles(row).filter(isVerifyOutputPath))
+  return changedEditTargets(worktree, base, [...new Set([...editTargets, VERIFY_LEDGER_PATH, ...models])]).map(item => item.path)
+}
+
+/** The rows of verify/ledger.tsv at `base` ([] when it has none or it cannot be read there). */
+export function baseLedgerRows(worktree: string, base: string): VerifyRow[] {
+  const before = git(worktree, ['show', `${base}:${VERIFY_LEDGER_PATH}`])
+  return before.status === 0 ? parseVerifyLedger(before.stdout.toString('utf8')).rows : []
+}
+
+/** v0.1.16 (100x): the rows a task touched: a pinned file changed, or the row itself is new or edited against `baseRows`. */
+export function touchedRows(rows: readonly VerifyRow[], touched: readonly string[], baseRows: readonly VerifyRow[]): VerifyRow[] {
+  const set = new Set(touched)
+  const same = (row: VerifyRow): boolean => baseRows.some(item => canonicalJson(item) === canonicalJson(row))
+  return rows.filter(row => pinnedFiles(row).some(file => set.has(file)) || !same(row))
+}
+
+/** FIX-LIVE-4: the ledger check name of a verify-ledger row. */
+export function seamCheckOf(row: Pick<VerifyRow, 'kind' | 'property_id'>): string {
+  return `${row.kind === 'test' ? 'test' : 'model'}:${row.property_id}`
+}
+
+/** One task as seam deferral sees it, with the plan and the recorded deferrals it is judged against. */
+export type SeamView = {
+  /** The plan: every planned packet at its wave (fix tasks are not planned). */
+  plan: readonly SeamPlanTask[]
+  /** The proof ledger's seam_deferrals as they stand. */
+  deferrals: readonly SeamDeferral[]
+  wave: number
+  task_id: string
+  /** The task's edit targets (used when the task is not in the plan, e.g. a fixer). */
+  edit_targets: readonly string[]
+}
+
+export type SeamRows = { own: Map<string, { to: string; detail: string }>; pending: Set<string>; inherited: VerifyRow[] }
+
+/**
+ * FIX-LIVE-4: which verify-ledger rows a task's gates leave to a later wave, and which deferred
+ * rows it inherits. `own`: rows over files of this task's declared seam consumer (deferred now);
+ * `pending`: rows an earlier task or wave deferred to a wave after this one (a fixer or a middle
+ * task never runs them early); `inherited`: rows deferred to this very task (run here, gating).
+ */
+export function seamRowsOf(view: SeamView, rows: readonly VerifyRow[]): SeamRows {
+  const own = new Map<string, { to: string; detail: string }>()
+  const { plan, wave } = view
+  const me = plan.find(task => task.task_id === view.task_id) ?? { task_id: view.task_id, wave, edit_targets: view.edit_targets }
+  for (const row of rows) {
+    const to = rowSeamDeferral(plan, me, row.covered_files)
+    if (to !== undefined) own.set(row.property_id, { to: to.task_id, detail: `deferred to ${to.task_id} (seam on ${to.upstream.join(', ')})` })
+  }
+  const waveOfTarget = (target: string): number => (/^wave-\d+$/.test(target) ? Number(target.slice(5)) : (plan.find(task => task.task_id === target)?.wave ?? 0))
+  const deferred = view.deferrals.filter(item => item.status === 'DEFERRED')
+  const inheritedChecks = new Set(deferred.filter(item => item.deferred_to === view.task_id).map(item => item.check))
+  const laterChecks = new Set(deferred.filter(item => !inheritedChecks.has(item.check) && waveOfTarget(item.deferred_to) > wave).map(item => item.check))
+  const inherited = rows.filter(row => inheritedChecks.has(seamCheckOf(row)) && !own.has(row.property_id))
+  const pending = new Set(rows.filter(row => laterChecks.has(seamCheckOf(row)) && !own.has(row.property_id)).map(row => row.property_id))
+  return { own, pending, inherited }
+}
+
+/** What noteSeamDeferrals records: the seam-deferral rows and a decision per new deferral. */
+export type SeamNotes = { rows: SeamDeferral[]; decisions: string[] }
+
+/** FIX-LIVE-4: the DEFERRED rows (and SEAM_DEFERRED decisions) for the touched `rows` a declared seam defers now. */
+export function seamDeferralNotes(wave: number, taskId: string, rows: readonly VerifyRow[], own: ReadonlyMap<string, { to: string; detail: string }>): SeamNotes {
+  const deferredNow = rows.filter(row => own.has(row.property_id))
+  const deferral = (row: VerifyRow): { to: string; detail: string } => own.get(row.property_id) ?? { to: '-', detail: '' }
+  return {
+    rows: deferredNow.map(row => ({ wave, scope_id: taskId, check: seamCheckOf(row), status: 'DEFERRED', deferred_to: deferral(row).to, detail: deferral(row).detail })),
+    decisions: deferredNow.map(row => `SEAM_DEFERRED ${taskId}: ${row.property_id} ${deferral(row).detail}`),
+  }
 }
 
 /** `verify/ledger.tsv merge=union` in the repo's `.git/info/attributes`, so parallel workers' rows merge (re-sorted on the next sync). */
