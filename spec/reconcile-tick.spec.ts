@@ -895,11 +895,122 @@ describe('#233 reconciler plans batches through planBatches', () => {
     const k = PLANNER_MAX_ATTEMPTS
     // Numbered on from the log, told why attempts 1 and 2 did not plan; K attempts in all, not K more.
     expect(seen.map(call => [call.attempt, call.reasons.length])).toEqual([[k, k - 1]])
-    expectNames(seen[0]?.reasons.join(' ') ?? '', 'refusal1', 'ACTIVITY_NOT_APPLIED')
+    expectNames(seen[0]?.reasons.join(' ') ?? '', 'refusal1', 'ACTIVITY_NOT_APPLIED', 'spent')
     const tries = [...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_FAILED' && String(event.key).endsWith(':plan-try')).map(event => event.key)
     expect(tries).toEqual(Array.from({ length: k }, (_, i) => `task:B1:attempt:${i + 1}:plan-try`))
     expect([finalStates(dir).tickets, s2.calls.ask]).toEqual([{ 1: 'NEEDS_USER' }, ['B1']])
     expectNames(ticketReasons(dir, 1, 'NEEDS_USER').join(' '), 'refusal1', 'again1')
+  })
+
+  it('an attempt abandoned at its deadline and still running is never closed under it: the batch still reaches its question', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    // The planner never answers and ignores its abort; the fake clock ends each deadline at once.
+    const s = script({ plan: () => 'hang' })
+    const r = reconciler(log, s, clock, { planner: { maxAttempts: 2, timeoutMs: 1, clock, retry: { ...PLANNER_TRANSIENT_RETRY, maxAttempts: 2, initialMs: 0, maxMs: 0 } } })
+    await expect(r.run()).resolves.toBeDefined()
+    const again = [r.tick(), r.tick()].map(report => report.started)
+    log.close()
+    expect([finalStates(dir).tickets, s.calls.ask, again]).toEqual([{ 1: 'NEEDS_USER' }, ['B1'], [[], []]])
+    const tries = [...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_INTENT' && String(event.key).endsWith(':plan-try')).map(event => event.key)
+    expect(tries).toEqual(['task:B1:attempt:1:plan-try', 'task:B1:attempt:2:plan-try'])
+  })
+
+  it('a restart after K spent attempts asks without planning again, and once only', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const one: readonly SeedTicket[] = [{ number: 1, epic: 10, deps: [] }]
+    const k = PLANNER_MAX_ATTEMPTS
+    const log = openLog(dir, clock)
+    seedMilestone(log, one)
+    // Attempts 1..K-1 do not plan; attempt K is running (and the batch's plan open) when the process stops.
+    const s1 = script({ plan: (_, n) => (n < k ? failure('INVALID_BATCH_PLAN', `refusal${n}`) : 'hang') })
+    reconciler(log, s1, clock).tick()
+    await flush()
+    expect(s1.calls.plan).toHaveLength(k)
+    log.close()
+
+    const s2 = script()
+    const second = openLog(dir, clock)
+    await reconciler(second, s2, clock).run()
+    second.close()
+    expect([s2.calls.plan, s2.calls.ask, finalStates(dir).tickets]).toEqual([[], ['B1'], { 1: 'NEEDS_USER' }])
+    const end = lastEventSeq(dir)
+
+    const s3 = script()
+    const third = openLog(dir, clock)
+    const r3 = reconciler(third, s3, clock)
+    const again = [r3.tick(), r3.tick()].map(report => [report.started, report.appended])
+    third.close()
+    expect([again, s3.calls.plan, s3.calls.ask, lastEventSeq(dir)]).toEqual([[[[], 0], [[], 0]], [], [], end])
+  })
+
+  it('an attempt that met the usage window is not spent: after the pause and a restart it runs again under its number', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    const s1 = script({ plan: (_, n) => (n === 1 ? failure('INVALID_BATCH_PLAN', 'refusal1') : failure('RATE_LIMITED', 'usage limit')) })
+    reconciler(log, s1, clock).tick()
+    await flush()
+    expect(s1.calls.plan).toEqual(['B1', 'B1'])
+    log.close()
+
+    const reopened = openLog(dir, clock)
+    const s2 = script({ plan: (_, n) => failure('INVALID_BATCH_PLAN', `again${n}`) })
+    const seen = recordPlans(s2)
+    await reconciler(reopened, s2, clock).run()
+    reopened.close()
+    expect(seen.map(call => call.attempt)).toEqual([2, 3])
+    expect([finalStates(dir).tickets, s2.calls.ask]).toEqual([{ 1: 'NEEDS_USER' }, ['B1']])
+  })
+
+  it('an abandoned attempt that plans late is passed over: the reasons after it are kept', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    // A planner clock whose deadlines end only when the test says; a stopped one rejects (no timer left).
+    const deadlines: (() => void)[] = []
+    const gate: ActivityClock = {
+      now: () => clock.now(),
+      sleep: (_ms, signal) =>
+        new Promise<void>((resolve, reject) => {
+          deadlines.push(resolve)
+          signal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
+        }),
+    }
+    let late!: (plan: BatchPlanResult) => void
+    const first = new Promise<BatchPlanResult>(resolve => {
+      late = resolve
+    })
+    const s = script({
+      plan: (_, n) =>
+        n === 1
+          ? first
+          : n === 2
+            ? (async () => {
+                // Attempt 1, abandoned at its deadline, plans now: its record is DONE, before attempt 2's.
+                late(planOf([1]))
+                await flush()
+                throw failure('INVALID_BATCH_PLAN', 'refusal2')
+              })()
+            : failure('INVALID_BATCH_PLAN', `refusal${n}`),
+    })
+    const seen = recordPlans(s)
+    const r = reconciler(log, s, clock, { planner: { maxAttempts: 3, timeoutMs: 1, clock: gate, retry: { ...PLANNER_TRANSIENT_RETRY, maxAttempts: 1 } } })
+    r.tick()
+    await flush()
+    deadlines[0]?.()
+    await r.run()
+    log.close()
+    const done = [...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_DONE' && String(event.key).endsWith(':plan-try')).map(event => event.key)
+    expect(done).toEqual(['task:B1:attempt:1:plan-try'])
+    expect(seen.map(call => [call.attempt, call.reasons.length])).toEqual([[1, 0], [2, 1], [3, 2]])
+    expectNames(seen[2]?.reasons.join(' ') ?? '', 'refusal2')
+    expect(finalStates(dir).tickets).toEqual({ 1: 'NEEDS_USER' })
   })
 
   it('keeps the newest reasons when they do not all fit: the record and the question both show the last attempt', async () => {

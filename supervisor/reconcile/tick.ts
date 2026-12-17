@@ -237,6 +237,11 @@ function interrupted(key: string): CswarmError {
   return new CswarmError('ACTIVITY_NOT_APPLIED', `${key} was left open by a process that stopped; its effect did not land, so it runs again`)
 }
 
+/** A planning attempt a stopped process left open: unlike other activities it never runs again. */
+function triedAndStopped(key: string, attempt: number): CswarmError {
+  return new CswarmError('ACTIVITY_NOT_APPLIED', `${key}: attempt ${attempt} was interrupted by a stop and counts as spent`)
+}
+
 /** What a failure asks of the reconciler (design §3.3), by its code and class. */
 type Route = 'interrupted' | 'pause' | 'climb' | 'ask' | 'invariant'
 
@@ -341,6 +346,10 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   const slots = new SlotWindow(options.maxSlots === undefined ? {} : { maxSlots: options.maxSlots })
   const flights = new Map<string, Flight>()
   const stuck = new Set<string>()
+  // `plan-try` keys whose planner call has not settled in this process. The runtime can abandon an
+  // attempt at its deadline while the call still runs; its intent is this process's, never closed under it.
+  // Counted: a retry under the same number shares the key with the call it follows.
+  const liveTries = new Map<string, number>()
 
   // ---- the log, folded (derived facts; rebuilt from the log by every new reconciler) ----
   let seen = 0
@@ -562,8 +571,11 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       if (flights.has(entry.key) || stuck.has(entry.key)) continue
       const parts = parseJournalKey(entry.key)
       if (parts === undefined || !(Object.values(RECONCILE_STEPS) as string[]).includes(parts.step)) continue
-      // A planning attempt belongs to its batch's plan: while that runs here, the attempt is its own.
-      if (parts.step === RECONCILE_STEPS.planTry && flights.has(journalKey(parts.taskId, 1, RECONCILE_STEPS.plan))) continue
+      if (parts.step === RECONCILE_STEPS.planTry) {
+        // Still running here (even past its deadline): left alone. Otherwise a stop left it open: spent.
+        if (!liveTries.has(entry.key)) journal.settle(entry.key, { state: 'FAILED', error: triedAndStopped(entry.key, parts.attempt) })
+        continue
+      }
       if (parts.step === RECONCILE_STEPS.merge) {
         // Without the git port there is nothing to tell a merge that landed from one that did not:
         // left for a person, never settled FAILED and merged again (a double merge).
@@ -707,8 +719,12 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   /**
    * A batch's spent planning attempts, rebuilt from the log (`task:<batch>:attempt:<n>:plan-try`),
    * never from memory: attempts 1..`below`-1 whose record is FAILED (an intent a stopped process left
-   * open is settled FAILED ACTIVITY_NOT_APPLIED first: that attempt was spent). A usage-window failure
-   * did not spend its attempt: it runs again under the same number. Reasons are oldest first.
+   * open is settled FAILED ACTIVITY_NOT_APPLIED first: that attempt was spent; one still running in
+   * this process past its deadline is spent too, left open). A usage-window failure did not spend its
+   * attempt: it runs again under the same number. A DONE attempt with a later one after it planned
+   * only once the runtime had abandoned it: spent, and the scan goes on to the later reasons. A DONE
+   * attempt that is the last one (a stop between it and the batch's plan record) ends the scan: the
+   * next attempt is that number, and the journal replays its plan. Reasons are oldest first.
    */
   function spentPlanAttempts(batch: string, below = Infinity): { spent: number; reasons: string[]; causeClass?: string } {
     const reasons: string[] = []
@@ -717,13 +733,15 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       const key = journalKey(batch, n, RECONCILE_STEPS.planTry)
       let entry = journal.entry(key)
       if (entry?.state === 'INTENT') {
-        try {
-          entry = journal.settle(key, { state: 'FAILED', error: interrupted(key) })
-        } catch {
-          // Still running in this process past its deadline (runActivity gave up on it): spent all the same.
+        if (liveTries.has(key)) {
           reasons.push(clipReason(`attempt ${n}: ACTIVITY_TIMEOUT: still running past its deadline`))
           continue
         }
+        entry = journal.settle(key, { state: 'FAILED', error: triedAndStopped(key, n) })
+      }
+      if (entry?.state === 'DONE' && journal.entry(journalKey(batch, n + 1, RECONCILE_STEPS.planTry)) !== undefined) {
+        reasons.push(clipReason(`attempt ${n}: ACTIVITY_TIMEOUT: planned only after its deadline`))
+        continue
       }
       if (entry?.state !== 'FAILED' || entry.failure === undefined || entry.failure.class === ErrorClass.USAGE_WINDOW) return { spent: n - 1, reasons, ...(causeClass === undefined ? {} : { causeClass }) }
       reasons.push(clipReason(`attempt ${n}: ${entry.failure.code}: ${entry.failure.message}`))
@@ -754,10 +772,18 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
             attempt: async ctx => {
               const n = spent + ctx.attempt
               const { reasons } = spentPlanAttempts(batch, n)
-              const value = await journal.withIntent(journalKey(batch, n, RECONCILE_STEPS.planTry), async () =>
-                checkPlan(batch, await activities.planBatch({ batch, tickets, attempt: n, reasons }, { signal: ctx.signal }), planned),
-              )
-              plan = value
+              const key = journalKey(batch, n, RECONCILE_STEPS.planTry)
+              // Registered before its intent is written and dropped only once the call settles, not at its deadline.
+              liveTries.set(key, (liveTries.get(key) ?? 0) + 1)
+              try {
+                plan = await journal.withIntent(key, async () =>
+                  checkPlan(batch, await activities.planBatch({ batch, tickets, attempt: n, reasons }, { signal: ctx.signal }), planned),
+                )
+              } finally {
+                const left = (liveTries.get(key) ?? 1) - 1
+                if (left > 0) liveTries.set(key, left)
+                else liveTries.delete(key)
+              }
               return { kind: 'PLANNED' }
             },
             maxAttempts: k - spent,

@@ -127,12 +127,13 @@ export const EVENT_KINDS: Readonly<Record<CswarmEventKind, EventKindSchema>> = {
   }),
   ACTIVITY_DONE: activityKind('Written after a side effect succeeded under the same `key`: `activity`, optional `result` (any JSON) replayed instead of re-running it.', [], ['result']),
   ACTIVITY_FAILED: activityKind(
-    'A side effect failed: `activity`, its error `class` (shared/errors.ts), its failure `code` and a `message`.',
+    'A side effect failed: `activity`, its error `class` (shared/errors.ts), its failure `code` and a `message`; optional `cause_class`, the class of the failures it stands for (e.g. the planning attempts behind PLAN_NEEDS_USER).',
     ['class', 'code', 'message'],
-    [],
+    ['cause_class'],
     (data, _event, errors) => {
       if (data.class === undefined) errors.push('$.data.class: required field missing')
       else if (!(ERROR_CLASSES as readonly unknown[]).includes(data.class)) errors.push(`$.data.class: expected one of ${ERROR_CLASSES.join(' | ')}, got ${JSON.stringify(data.class) ?? describe(data.class)}`)
+      if (data.cause_class !== undefined && !(ERROR_CLASSES as readonly unknown[]).includes(data.cause_class)) errors.push(`$.data.cause_class: expected one of ${ERROR_CLASSES.join(' | ')}, got ${JSON.stringify(data.cause_class) ?? describe(data.cause_class)}`)
       if (data.code === undefined) errors.push('$.data.code: required field missing')
       else if (typeof data.code !== 'string' || !FAILURE_CODE.test(data.code)) errors.push(`$.data.code: expected a failure code (A-Z, digits, _), got ${JSON.stringify(data.code) ?? describe(data.code)}`)
       checkText(data.message, '$.data.message', errors, true)
