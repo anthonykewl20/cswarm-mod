@@ -14,7 +14,8 @@ import { readEventLog } from '../supervisor/kernel/log'
 import { REDACTED } from '../supervisor/scrub'
 import { acceptanceItems, importMilestone, importSourceOf, ISSUE_LIST_LIMIT } from '../supervisor/milestone/import'
 import type { ImportSource } from '../supervisor/milestone/import'
-import { loadMilestone } from '../supervisor/milestone/model'
+import { loadMilestone, openMilestoneStore } from '../supervisor/milestone/model'
+import type { TicketRecord } from '../supervisor/milestone/model'
 import { readTicketPage, ticketFileRel } from '../supervisor/preflight'
 import { cleanupTemp, expectFailure, expectNames, forbidNetwork, tempDir, tempRepo } from './helpers'
 
@@ -187,7 +188,7 @@ describe('#73 re-import is idempotent and names exactly what changed', () => {
     const { report } = await runImport(root, gh)
     expect(report.changed).toEqual([
       { number: 72, fields: ['title'] },
-      { number: 73, fields: ['acceptance', 'body'] },
+      { number: 73, fields: ['acceptance', 'hints', 'body'] },
       { number: 80, fields: ['parent', 'epic'] },
     ])
     const ledger = loadMilestone(join(root, '.swarm', 'milestones', 'm1'))
@@ -201,6 +202,34 @@ describe('#73 re-import is idempotent and names exactly what changed', () => {
     const exec: GhExec = async () => ({ code: 0, stdout: '[{"number": 1,', stderr: '' })
     await expectFailure(importMilestone({ repoRoot: root, repo: 'acme/widgets', source: { kind: 'label', value: 'bug' }, id: 'm1', exec, env: {} }), 'GH_ANSWER_INVALID', ErrorClass.TRANSIENT)
     expect(existsSync(join(root, '.swarm', 'milestones', 'm1'))).toBe(false)
+  })
+})
+
+describe('#190 the import records batcher hints on each ticket', () => {
+  it('records the files the body and acceptance items name, and a size, on the ticket event', async () => {
+    const root = tempDir()
+    const gh = fixture()
+    ;(gh.issue_list[1] as Record<string, unknown>).body = 'Edit `src/ledger.ts` and src/replay.ts.\n- [ ] `src/ledger.ts` replays'
+    await runImport(root, gh)
+    const dir = join(root, '.swarm', 'milestones', 'm1')
+    expect(loadMilestone(dir)?.tickets['72']?.hints).toEqual({ files: ['src/ledger.ts', 'src/replay.ts'], size: 3 })
+    expect(loadMilestone(dir)?.tickets['80']?.hints).toEqual({ files: [], size: 1 })
+    const event = [...readEventLog(dir)].find(item => item.kind === 'TICKET_IMPORTED' && (item.data as { number?: number }).number === 72)
+    expect((event?.data as { hints?: unknown }).hints).toEqual({ files: ['src/ledger.ts', 'src/replay.ts'], size: 3 })
+  })
+
+  it('a ticket recorded with no hints (a pre-#190 ledger) gets them on re-import, reported as hints', async () => {
+    const root = tempDir()
+    await runImport(root, fixture())
+    const dir = join(root, '.swarm', 'milestones', 'm1')
+    const store = openMilestoneStore(dir, { runId: 'pre-190' })
+    const { hints: _dropped, ...old } = store.ticket(72) as TicketRecord
+    store.importTicket(old)
+    store.close()
+    expect(loadMilestone(dir)?.tickets['72']?.hints).toBeUndefined()
+    const { report } = await runImport(root, fixture())
+    expect(report.changed).toEqual([{ number: 72, fields: ['hints'] }])
+    expect(loadMilestone(dir)?.tickets['72']?.hints).toEqual({ files: [], size: 2 })
   })
 })
 

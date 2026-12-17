@@ -24,9 +24,9 @@ import {
   TICKET_IMPORTED_KIND,
   TICKET_STATUS_KIND,
 } from '../kernel/project'
-import type { MilestoneState, TicketRecord } from '../kernel/project'
+import type { MilestoneState, TicketHints, TicketRecord } from '../kernel/project'
 
-export type { MilestoneState, TicketEvidence, TicketRecord } from '../kernel/project'
+export type { MilestoneState, TicketEvidence, TicketHints, TicketRecord } from '../kernel/project'
 
 /** Where events are written: the kernel event log (`EventLog`) implements it. */
 export type MilestoneEventSink = { append(input: AppendInput): CswarmEvent }
@@ -41,6 +41,8 @@ export type TicketImport = {
   deps?: number[]
   parent?: number | null
   epic?: number | null
+  /** The batcher's predicted files and size (#190, supervisor/milestone/hints.ts). */
+  hints?: TicketHints
 }
 
 export type MilestoneModel = {

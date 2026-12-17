@@ -18,8 +18,9 @@
 //
 // Milestone model (#72, design §3.1, §3.5): the MILESTONE_* / TICKET_* events fold into
 // `milestone_state`, the durable ticket ledger: the milestone's status and every ticket's
-// {number, title, url, body_path, acceptance[], deps[], parent, epic, status, attempts, evidence[],
-// batch}. It lives only in the log, so a restart, a lost session or a deleted cache rebuilds it by
+// {number, title, url, body_path, acceptance[], deps[], parent, epic, hints?, status, attempts,
+// evidence[], batch}. `hints` (#190) is the batcher's predicted files and size, recorded at
+// import. It lives only in the log, so a restart, a lost session or a deleted cache rebuilds it by
 // replay. Ticket and milestone moves are checked against the one table in shared/status.ts: an
 // illegal move throws INVARIANT, a malformed record ProjectionError (INVALID_EVENT). The writer side
 // (supervisor/milestone/model.ts) plans each event with this same reducer before it appends it.
@@ -76,6 +77,9 @@ export type Views = { milestone: MilestoneView | null; batch: BatchView | null; 
 /** One piece of evidence on a ticket (a commit, a verify ledger row, a quarantine reason), and when it was logged. */
 export type TicketEvidence = { kind: string; ref: string; note?: string; at: string }
 
+/** The batcher's input for a ticket (#190): predicted repo-relative files (sorted) and estimated size. */
+export type TicketHints = { files: string[]; size: number }
+
 /** A ticket as the log leaves it (design §3.1). */
 export type TicketRecord = {
   number: number
@@ -88,6 +92,8 @@ export type TicketRecord = {
   deps: number[]
   parent: number | null
   epic: number | null
+  /** Recorded by the import (#190); absent on a ticket imported before hints were recorded. */
+  hints?: TicketHints
   status: TicketStatus
   /** Runs started (PLANNING -> RUNNING); never reset, so a redrive counts on. */
   attempts: number
@@ -502,6 +508,15 @@ function readImport(event: CswarmEvent, data: Record<string, unknown>) {
     if (!ticketNumber(dep) || dep === number) refuse(event, 'deps: expected ticket numbers other than the ticket itself')
     return dep
   })
+  let hints: TicketHints | undefined
+  if (data.hints !== undefined) {
+    const raw = data.hints as Record<string, unknown> | null
+    const files = typeof raw === 'object' && raw !== null ? raw.files : undefined
+    const size = typeof raw === 'object' && raw !== null ? raw.size : undefined
+    if (!Array.isArray(files) || !files.every(file => typeof file === 'string' && file.trim() !== '' && file.length <= 2_000)) refuse(event, 'hints.files: expected a list of non-empty paths')
+    if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) refuse(event, 'hints.size: expected a finite number >= 0')
+    hints = { files: [...new Set(files as string[])].sort(), size }
+  }
   return {
     number,
     title: textField(event, data, 'title'),
@@ -511,6 +526,7 @@ function readImport(event: CswarmEvent, data: Record<string, unknown>) {
     deps: [...new Set(deps)],
     parent: optionalNumberField(event, data, 'parent'),
     epic: optionalNumberField(event, data, 'epic'),
+    ...(hints === undefined ? {} : { hints }),
   }
 }
 

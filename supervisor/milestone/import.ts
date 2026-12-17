@@ -7,7 +7,9 @@
 //     `.swarm/milestones/<id>/tickets/<n>.md` (supervisor/preflight.ts ticketFileRel);
 //   - its open sub-issues become child tickets (`parent`, and `epic`: the topmost imported ancestor);
 //   - its open `blocked_by` issues become `deps` (a closed blocker is satisfied and dropped);
-//   - its acceptance items are its checkbox lines and its "must" / "should" lines.
+//   - its acceptance items are its checkbox lines and its "must" / "should" lines;
+//   - its batcher hints (#190): the files its body and acceptance items name, and a size
+//     (supervisor/milestone/hints.ts), recorded on its event so a replay batches the same way.
 // The ledger is written only through the milestone model (supervisor/milestone/model.ts): every
 // added or changed ticket is one TICKET_IMPORTED event. A re-import is idempotent: a ticket whose
 // record and body are unchanged writes nothing, and the report names exactly the tickets that changed.
@@ -34,6 +36,7 @@ import type { GhExec } from '../gh-read'
 import { ticketFileRel } from '../preflight'
 import { scrubSecrets } from '../scrub'
 import { CswarmError, writeFileAtomic } from '../support'
+import { ticketHints } from './hints'
 import { milestoneAt, openMilestoneStore } from './model'
 import type { TicketImport, TicketRecord } from './model'
 
@@ -191,6 +194,7 @@ function changedFields(prior: TicketRecord, next: TicketImport): string[] {
   if (!sameList(prior.deps, next.deps ?? [])) fields.push('deps')
   if (prior.parent !== (next.parent ?? null)) fields.push('parent')
   if (prior.epic !== (next.epic ?? null)) fields.push('epic')
+  if (JSON.stringify(prior.hints ?? null) !== JSON.stringify(next.hints ?? null)) fields.push('hints')
   return fields
 }
 
@@ -308,15 +312,17 @@ export async function importMilestone(options: ImportOptions): Promise<ImportRep
   const records = numbers.map(n => {
     const issue = issues.get(n) as GhIssue
     const body = scrubSecrets(issue.body).trim()
+    const acceptance = acceptanceItems(body)
     const ticket: TicketImport = {
       number: n,
       title: issue.title,
       url: issue.url,
       body_path: ticketFileRel(id, n),
-      acceptance: acceptanceItems(body),
+      acceptance,
       deps: depsOf.get(n) ?? [],
       parent: parentOf.get(n) ?? null,
       epic: epicOf(n),
+      hints: ticketHints(body, acceptance),
     }
     return { ticket, body }
   })
