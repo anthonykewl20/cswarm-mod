@@ -1,6 +1,7 @@
 // v0.2 E7.2 (#62): the behaviour counter counts distinct X -> Y changes, the size rules are
 // advisories, and measure answers a task-level problem with MUST_SPLIT and its reasons instead of
-// throwing. Every block goes red when its fix is reverted.
+// throwing. Every block goes red when its fix is reverted, except two pins: the INVALID_MANIFEST case
+// guards that malformed input still throws, and the merged-operands case pins the counter's known limit.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -13,8 +14,10 @@ import { DOWNGRADED_ONE_WAY_DOOR_RULE, setRuleKind } from '../supervisor/gates/r
 import { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RATIO, TASK_TOO_CROWDED, TASK_TOO_MANY_BEHAVIOURS, TASK_TOO_MUCH_WORK, countOutcomeRules, measureTask } from '../supervisor/measure-task'
 import type { MeasureResult } from '../supervisor/measure-task'
 import { loadVerifiedPackets } from '../supervisor/packet-store'
+import type { AgentTransportRequest } from '../supervisor/transport'
 import { SLICE_WINDOW_TOO_WIDE } from '../supervisor/plan-check'
 import { ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import type { Partial_ } from './engine-fixtures'
 import { phpServiceMonolith } from './fixtures/php-monolith'
 import { cleanupTemp, forbidNetwork } from './helpers'
 
@@ -45,6 +48,10 @@ describe('countOutcomeRules counts distinct X -> Y changes', () => {
     expect(countOutcomeRules(SEVEN_PLACES)).toBe(1)
     expect(countOutcomeRules(`${SEVEN_PLACES} TIMEOUT 30 -> 60; RETRIES 3 -> 5; RETRIES=3 -> RETRIES=5`)).toBe(3)
     expect(countOutcomeRules('a -> b; c -> d; e -> f; g -> h; i -> j; k -> l; m -> n')).toBe(7)
+  })
+
+  it('known limit: an operand is the one word next to its arrow, so rules sharing those words merge', () => {
+    expect(countOutcomeRules('missing token -> 401; expired token -> 401')).toBe(1)
   })
 })
 
@@ -98,6 +105,17 @@ describe('measure answers a task-level problem with MUST_SPLIT and its reasons, 
     expect([result.verdict, refusalCodesOf(result), 'receipt_hash' in result]).toEqual(['MUST_SPLIT', [DOWNGRADED_ONE_WAY_DOOR_RULE.id], false])
   })
 
+  it('a planning failure on a missing ref reports MISSING_READ_ONLY_REF as its last refusal, not a budget', { timeout: SLOW }, async () => {
+    const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
+      await req.orchestrator?.measureTask({ ...cand('T1', { read_only_refs: ['src/gone.ts'] }) })
+      return { packet: { status: 'PLANNING' } }
+    }
+    const run = await runMission(repoWith(), missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator }))
+    const last = /last refusal \(turn \d+ of \d+, [\w-]+\): MUST_SPLIT: ([\w-]+): ([A-Z][A-Z0-9_]*): /.exec(run.result.reason ?? '')
+    expect([run.result.reason?.split(':')[0], last?.slice(1)]).toEqual(['PLAN_NOT_WRITTEN', ['T1', 'MISSING_READ_ONLY_REF']])
+  })
+
+  // A guard, not a regression test: malformed input was never a task-level problem and still throws.
   it('a malformed manifest still throws INVALID_MANIFEST', async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
     await expect(measureTask({ manifest: { ...sonnet('c'), stray: 1 }, repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: 'INVALID_MANIFEST' })

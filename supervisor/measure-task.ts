@@ -831,6 +831,9 @@ function outcomeOperand(token: string): string {
  * v0.2 E7.2 (#62): a rule is the pair of operands next to its arrow (the word before, the word after,
  * normalized by outcomeOperand), counted once however many places repeat it: one constant changed
  * 300 -> 500 in 7 files is 1 rule, not 7.
+ * Known limit: an operand is only the one word next to the arrow, so distinct rules that share those
+ * words merge (`missing token -> 401; expired token -> 401` counts 1). It feeds an advisory only, so an
+ * undercount is a missed advisory, never a refused task.
  */
 export function countOutcomeRules(contract: string): number {
   const pairs = new Set<string>()

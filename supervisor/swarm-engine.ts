@@ -601,6 +601,9 @@ const PLAN_CHECK_ADVICE = /;?\s*fix the spec_card \(or contract\), re-measure an
 
 /** v0.1.16 audit P2-15: an over-budget measurement as text: the task, the overshoot, the sizes and the biggest file. */
 export function describeSplit(id: string, measured: Record<string, unknown>): string {
+  // v0.2 E7.2 (#62): a MUST_SPLIT from a task-level refusal (no over_by) names its reasons, not a budget.
+  const refusals = Array.isArray(measured.refusals) ? (measured.refusals as { code?: unknown; message?: unknown }[]).filter(item => typeof item?.code === 'string' && typeof item?.message === 'string') : []
+  if (refusals.length > 0 && measured.over_by === undefined) return `${id}: ${refusals.map(item => `${item.code as string}: ${item.message as string}`).join('; ')}`
   const pieces = Array.isArray(measured.largest_first_breakdown) ? (measured.largest_first_breakdown as { spec?: unknown }[]) : []
   const file = pieces.map(piece => piece?.spec).find((spec): spec is string => typeof spec === 'string' && spec !== '(framing)')
   const over = typeof measured.over_by === 'number' ? ` over by ${measured.over_by.toLocaleString('en-US')} tokens` : ' over budget'

@@ -101,7 +101,6 @@ function blockOf(prompt: string | undefined, tag: string): string[] {
   return lines.slice(open + 1, close)
 }
 
-/** The message a pending call is refused with; throws when it is not refused. */
 /** v0.2 E7.2 (#62): the message of the `code` advisory an ADMIT receipt carries in its warnings. */
 async function advisoryOf(pending: Promise<{ verdict: string; warnings: readonly string[] }>, code: string): Promise<string> {
   const result = await pending
@@ -118,6 +117,7 @@ async function mustSplitOf(pending: Promise<{ verdict: string; refusals?: readon
   return refusal.message
 }
 
+/** The message a pending call is refused with; throws when it is not refused. */
 async function refusalOf(pending: Promise<unknown>): Promise<string> {
   try {
     await pending
