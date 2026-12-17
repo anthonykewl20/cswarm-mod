@@ -25,10 +25,25 @@
 //      batcher.ts over milestone/hints.ts `ledgerHints`); planned batches become tasks (PLANNED);
 //      a QUARANTINED or NEEDS_USER task stops its failure cone (schedule/cones.ts); tasks whose
 //      dependencies merged become READY, due retries READY again; tickets follow their tasks;
-//   4. launch: unplanned batches are planned, ready tasks start within the slot window
+//   4. launch: unplanned batches are planned (below), ready tasks start within the slot window
 //      (schedule/slots.ts `fillSlots`, ranked by schedule/priority.ts with `trackReadySince`, over the
 //      DAG ready-set of schedule/dag.ts and schedule/footprint.ts keys, parked cones held back), the
 //      merge queue's head merges (one at a time), and pending questions are asked.
+//
+// Planning (#233, design §3.6): the batches ready to plan in one round go through the planner's
+// `planBatches` (planner/activity.ts), each batch one `runPlannerActivity` under its `plan` key, so a
+// refused or exhausted attempt is retried with its reasons, up to K. The planner's end is recorded on
+// that key and routed by class like any failure: PLANNED is DONE with the tasks; NEEDS_USER is FAILED
+// PLAN_NEEDS_USER (PREREQUISITE) with the reasons, so its tickets go NEEDS_USER with them and the
+// question is asked once under `ask-plan`, while the other batches plan and run; PAUSED is FAILED
+// USAGE_WINDOW (the milestone pauses, the batches after it are left unstarted, and all plan again
+// once the pause ends); INVARIANT fails the milestone; the caller's cancel is a restart.
+// Each attempt is journaled under `task:<batch>:attempt:<n>:plan-try`, so the attempt count and the
+// reasons survive a restart (a process that dies mid-attempt spends that attempt). The NEEDS_USER
+// record keeps the newest reasons first and the last attempt's own class as `cause_class`.
+// Planning is serial across one launch: batches made ready in the same tick queue behind each other
+// (each up to K attempts × the attempt deadline), and their tickets show PLANNING while they wait.
+// Planning never blocks running: tasks of planned batches start meanwhile.
 //
 // Activities are ports (`ReconcileActivities`): the executor (#41), the merge queue (E6) and the
 // planner (#64) plug in there. Every one runs journaled (kernel/journal.ts) under
@@ -69,8 +84,10 @@ import { planBatches } from '../milestone/batcher'
 import { ledgerHints } from '../milestone/hints'
 import { openMilestoneModel } from '../milestone/model'
 import type { TicketRecord } from '../milestone/model'
+import { planBatches as planEachBatch, PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, PLANNER_REASONS_MAX, runPlannerActivity } from '../planner/activity'
+import type { PlannerResult } from '../planner/activity'
 import { systemClock } from '../runtime/activity'
-import type { ActivityClock } from '../runtime/activity'
+import type { ActivityClock, RetryPolicy } from '../runtime/activity'
 import { openPauseGate, PAUSE_EVENT_KIND, pauseStateOf } from '../runtime/pause'
 import type { PauseState } from '../runtime/pause'
 import { DEFAULT_FAILURE_SCOPE, parkedTasks, planFailureCone } from '../schedule/cones'
@@ -86,7 +103,7 @@ import { CswarmError, messageOf } from '../support'
 import { attemptWorkerId } from '../worktree-manager'
 
 /** Journal steps the reconciler owns; any other open intent (a worker's worktree, a git step) is left to its owner. */
-export const RECONCILE_STEPS = { plan: 'plan', run: 'run', merge: 'merge', ask: 'ask', askPlan: 'ask-plan', askMerge: 'ask-merge' } as const
+export const RECONCILE_STEPS = { plan: 'plan', planTry: 'plan-try', run: 'run', merge: 'merge', ask: 'ask', askPlan: 'ask-plan', askMerge: 'ask-merge' } as const
 
 const ASK_STEPS: ReadonlySet<string> = new Set([RECONCILE_STEPS.ask, RECONCILE_STEPS.askPlan, RECONCILE_STEPS.askMerge])
 
@@ -94,6 +111,30 @@ const ASK_STEPS: ReadonlySet<string> = new Set([RECONCILE_STEPS.ask, RECONCILE_S
 const MAX_ROUNDS = 1_000
 
 const DIGEST_MAX = 500
+
+/** A PLAN_NEEDS_USER message's size: under the journal's recorded-message cap, so nothing is clipped there. */
+const PLAN_MESSAGE_MAX = 1_900
+
+function clipReason(text: string): string {
+  const line = text.replace(/\s+/g, ' ').trim()
+  return line.length <= PLANNER_REASON_MAX_CHARS ? line : `${line.slice(0, PLANNER_REASON_MAX_CHARS - 1)}…`
+}
+
+/**
+ * A batch's NEEDS_USER message: its reasons newest first, as many as fit PLAN_MESSAGE_MAX (the oldest
+ * are dropped), so the ticket, the journal record and the question's digest (its head) all keep the newest.
+ */
+function needsUserMessage(batch: string, attempts: number, reasons: readonly string[]): string {
+  const head = `batch ${batch} did not plan in ${attempts} attempt(s), newest reason first: `
+  const kept: string[] = []
+  let size = head.length
+  for (const reason of [...reasons].reverse()) {
+    if (kept.length > 0 && size + 3 + reason.length > PLAN_MESSAGE_MAX) break
+    kept.push(reason)
+    size += 3 + reason.length
+  }
+  return `${head}${kept.join(' | ')}`
+}
 
 /** A task as the planner returns it. `deps` are task ids of this or an earlier planned batch. */
 export type PlannedTask = {
@@ -117,8 +158,12 @@ export type TaskResult = { outcomes: TaskOutcome[] }
 export type ReconcileContext = { signal: AbortSignal }
 
 export type ReconcileActivities = {
-  /** Plans a batch into tasks (the planner, #64). */
-  planBatch(input: { batch: string; tickets: TicketRecord[] }, ctx: ReconcileContext): Promise<BatchPlanResult>
+  /**
+   * Plans a batch into tasks (the planner, #64): one planning attempt (1-based `attempt`), told why
+   * the earlier attempts did not plan. A throw or a plan `checkPlan` refuses is an attempt that did not plan.
+   */
+  // `resumes` and `admitted` (the TURNS/TOKENS checkpoint resume) are wired when the real planner is plugged in (#232/#64 follow-up).
+  planBatch(input: { batch: string; tickets: TicketRecord[]; attempt: number; reasons: readonly string[] }, ctx: ReconcileContext): Promise<BatchPlanResult>
   /** Runs one worker attempt and its gates (the executor, #41); `ctx.signal` is the task's slot signal. */
   runTask(input: { task_id: string; batch: string; attempt: number; worker_id: string }, ctx: ReconcileContext): Promise<TaskResult>
   /** Merges the merge queue's head (E6); a merge it cannot land throws, classed (shared/errors.ts). */
@@ -146,6 +191,11 @@ export type ReconcilerOptions = {
   clock?: ActivityClock
   /** Settle open intents a dead process left (default true); a dry run over a copy leaves them. */
   adopt?: boolean
+  /**
+   * The planner activity's knobs (planner/activity.ts defaults). Its clock times each attempt's
+   * deadline and backoff, and defaults to the system clock, not `clock`.
+   */
+  planner?: { maxAttempts?: number; retry?: RetryPolicy; timeoutMs?: number; clock?: ActivityClock }
 }
 
 export type TickReport = {
@@ -185,6 +235,11 @@ const isStrings = (value: unknown): value is string[] => Array.isArray(value) &&
 
 function interrupted(key: string): CswarmError {
   return new CswarmError('ACTIVITY_NOT_APPLIED', `${key} was left open by a process that stopped; its effect did not land, so it runs again`)
+}
+
+/** A planning attempt a stopped process left open: unlike other activities it never runs again. */
+function triedAndStopped(key: string, attempt: number): CswarmError {
+  return new CswarmError('ACTIVITY_NOT_APPLIED', `${key}: attempt ${attempt} was interrupted by a stop and counts as spent`)
 }
 
 /** What a failure asks of the reconciler (design §3.3), by its code and class. */
@@ -291,6 +346,10 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   const slots = new SlotWindow(options.maxSlots === undefined ? {} : { maxSlots: options.maxSlots })
   const flights = new Map<string, Flight>()
   const stuck = new Set<string>()
+  // `plan-try` keys whose planner call has not settled in this process. The runtime can abandon an
+  // attempt at its deadline while the call still runs; its intent is this process's, never closed under it.
+  // Counted: a retry under the same number shares the key with the call it follows.
+  const liveTries = new Map<string, number>()
 
   // ---- the log, folded (derived facts; rebuilt from the log by every new reconciler) ----
   let seen = 0
@@ -512,6 +571,11 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       if (flights.has(entry.key) || stuck.has(entry.key)) continue
       const parts = parseJournalKey(entry.key)
       if (parts === undefined || !(Object.values(RECONCILE_STEPS) as string[]).includes(parts.step)) continue
+      if (parts.step === RECONCILE_STEPS.planTry) {
+        // Still running here (even past its deadline): left alone. Otherwise a stop left it open: spent.
+        if (!liveTries.has(entry.key)) journal.settle(entry.key, { state: 'FAILED', error: triedAndStopped(entry.key, parts.attempt) })
+        continue
+      }
       if (parts.step === RECONCILE_STEPS.merge) {
         // Without the git port there is nothing to tell a merge that landed from one that did not:
         // left for a person, never settled FAILED and merged again (a double merge).
@@ -606,7 +670,11 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       if (entry?.state !== 'FAILED') continue
       const route = routeOf(failureOfEntry(entry))
       if (route === 'pause') pauseFor(entry)
-      else if (route !== 'interrupted') for (const ticket of members) moveTicket(ticket.number, 'NEEDS_USER', `batch ${batch} plan failed: ${entry.failure?.code ?? 'ERROR'}`)
+      else if (route !== 'interrupted') {
+        // The tickets carry the planner's reasons (the recorded message names them, #233).
+        for (const ticket of members) moveTicket(ticket.number, 'NEEDS_USER', `batch ${batch} plan failed: ${entry.failure?.code ?? 'ERROR'}: ${entry.failure?.message ?? ''}`)
+        if (route === 'invariant') setMilestone('FAILED', `batch ${batch}: ${entry.failure?.code ?? 'ERROR'}`)
+      }
     }
 
     // Failure cones, readiness and due retries.
@@ -648,15 +716,140 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     return { launch: model.state()?.status === 'RUNNING' && !isPaused(), parked }
   }
 
+  /**
+   * A batch's spent planning attempts, rebuilt from the log (`task:<batch>:attempt:<n>:plan-try`),
+   * never from memory: attempts 1..`below`-1 whose record is FAILED (an intent a stopped process left
+   * open is settled FAILED ACTIVITY_NOT_APPLIED first: that attempt was spent; one still running in
+   * this process past its deadline is spent too, left open). A usage-window failure did not spend its
+   * attempt: it runs again under the same number. A DONE attempt with a later one after it planned
+   * only once the runtime had abandoned it: spent, and the scan goes on to the later reasons. A DONE
+   * attempt that is the last one (a stop between it and the batch's plan record) ends the scan: the
+   * next attempt is that number, and the journal replays its plan. Reasons are oldest first.
+   */
+  function spentPlanAttempts(batch: string, below = Infinity): { spent: number; reasons: string[]; causeClass?: string } {
+    const reasons: string[] = []
+    let causeClass: string | undefined
+    for (let n = 1; n < below; n++) {
+      const key = journalKey(batch, n, RECONCILE_STEPS.planTry)
+      let entry = journal.entry(key)
+      if (entry?.state === 'INTENT') {
+        if (liveTries.has(key)) {
+          reasons.push(clipReason(`attempt ${n}: ACTIVITY_TIMEOUT: still running past its deadline`))
+          continue
+        }
+        entry = journal.settle(key, { state: 'FAILED', error: triedAndStopped(key, n) })
+      }
+      if (entry?.state === 'DONE' && journal.entry(journalKey(batch, n + 1, RECONCILE_STEPS.planTry)) !== undefined) {
+        reasons.push(clipReason(`attempt ${n}: ACTIVITY_TIMEOUT: planned only after its deadline`))
+        continue
+      }
+      if (entry?.state !== 'FAILED' || entry.failure === undefined || entry.failure.class === ErrorClass.USAGE_WINDOW) return { spent: n - 1, reasons, ...(causeClass === undefined ? {} : { causeClass }) }
+      reasons.push(clipReason(`attempt ${n}: ${entry.failure.code}: ${entry.failure.message}`))
+      causeClass = entry.failure.class
+    }
+    return { spent: below - 1, reasons, ...(causeClass === undefined ? {} : { causeClass }) }
+  }
+
+  /**
+   * One batch planned by the planner activity (`signal` is its flight's). Each planning attempt runs
+   * journaled under its own `plan-try` key, numbered on from the attempts the log already holds, so a
+   * restart resumes the count (and the reasons) instead of starting again at 1. PLANNED returns the
+   * checked plan, which the journal records; any other end is thrown, classed, so the journal records
+   * it as the failure the next tick routes. `ended` receives the planner's end either way.
+   */
+  async function planOne(batch: string, tickets: TicketRecord[], signal: AbortSignal, ended: (result: PlannerResult<never>) => void): Promise<BatchPlanResult> {
+    let plan: BatchPlanResult | undefined
+    const knobs = options.planner ?? {}
+    const k = Math.max(1, Math.floor(knobs.maxAttempts ?? PLANNER_MAX_ATTEMPTS))
+    const { spent } = spentPlanAttempts(batch)
+    const result: PlannerResult<never> =
+      spent >= k
+        ? { status: 'NEEDS_USER', attempts: spent, code: 'PLAN_NEEDS_USER', reasons: [] }
+        : await runPlannerActivity<never>({
+            key: `batch:${batch}:plan`,
+            // The reconciler keeps no receipt log of its own: each attempt starts with no admitted receipts.
+            checkpoint: () => [],
+            attempt: async ctx => {
+              const n = spent + ctx.attempt
+              const { reasons } = spentPlanAttempts(batch, n)
+              const key = journalKey(batch, n, RECONCILE_STEPS.planTry)
+              // Registered before its intent is written and dropped only once the call settles, not at its deadline.
+              liveTries.set(key, (liveTries.get(key) ?? 0) + 1)
+              try {
+                plan = await journal.withIntent(key, async () =>
+                  checkPlan(batch, await activities.planBatch({ batch, tickets, attempt: n, reasons }, { signal: ctx.signal }), planned),
+                )
+              } finally {
+                const left = (liveTries.get(key) ?? 1) - 1
+                if (left > 0) liveTries.set(key, left)
+                else liveTries.delete(key)
+              }
+              return { kind: 'PLANNED' }
+            },
+            maxAttempts: k - spent,
+            ...(knobs.retry === undefined ? {} : { retry: knobs.retry }),
+            ...(knobs.timeoutMs === undefined ? {} : { timeoutMs: knobs.timeoutMs }),
+            run: { signal, ...(knobs.clock === undefined ? {} : { clock: knobs.clock }) },
+          })
+    ended(result)
+    switch (result.status) {
+      case 'PLANNED':
+        return plan as BatchPlanResult
+      case 'NEEDS_USER': {
+        // The reasons and the attempt count are the log's (every attempt, across restarts), not this run's.
+        const tried = spentPlanAttempts(batch)
+        const reasons = tried.reasons.length === 0 ? result.reasons : tried.reasons.slice(-PLANNER_REASONS_MAX)
+        throw Object.assign(new CswarmError(result.code, needsUserMessage(batch, Math.max(tried.spent, result.attempts), reasons)), tried.causeClass === undefined ? {} : { cause_class: tried.causeClass })
+      }
+      case 'PAUSED':
+        throw Object.assign(new CswarmError(result.code, result.message), { class: ErrorClass.USAGE_WINDOW })
+      case 'FAILED':
+        // The caller's cancel did not plan: the key runs again, as after a restart.
+        if (signal.aborted) throw interrupted(journalKey(batch, 1, RECONCILE_STEPS.plan))
+        throw Object.assign(new CswarmError(result.failure.code ?? 'ERROR', result.failure.message), { class: result.failure.class })
+      case 'STOPPED':
+        throw new CswarmError('INVALID_ACTIVITY_RESULT', `batch ${batch}: the planner stopped with no stop of the reconciler's`)
+    }
+  }
+
+  /**
+   * The batches ready to plan go through the planner's `planBatches` (#233), in turn: one that ends
+   * NEEDS_USER never stops the others; one that ends PAUSED or FAILED leaves the later ones unstarted.
+   * Every batch's intent is written at launch, as any activity's: a batch waits for its turn inside
+   * its own effect, and one never started ends ACTIVITY_NOT_APPLIED, so a later tick plans it again.
+   */
   function launchPlans(): void {
+    const turns = new Map<string, { go(start: boolean): void; result?: PlannerResult<never> }>()
     for (const [batch, members] of batchesOf(Object.values(ledgerOf().tickets))) {
       const key = journalKey(batch, 1, RECONCILE_STEPS.plan)
       if (plannedBatches.has(batch) || !mayLaunch(key)) continue
       if (!members.every(ticket => ticket.status === 'READY' || ticket.status === 'PLANNING')) continue
       for (const ticket of members) moveTicket(ticket.number, 'PLANNING', `batch ${batch} planning`)
-      const input = { batch, tickets: members.map(ticket => model.ticket(ticket.number) as TicketRecord) }
-      launch(key, async signal => checkPlan(batch, await activities.planBatch(input, { signal }), planned))
+      const tickets = members.map(ticket => model.ticket(ticket.number) as TicketRecord)
+      let go!: (start: boolean) => void
+      const turn = new Promise<boolean>(resolve => {
+        go = resolve
+      })
+      const slot: { go(start: boolean): void; result?: PlannerResult<never> } = { go }
+      turns.set(batch, slot)
+      launch(key, async signal => {
+        if (!(await turn)) throw interrupted(key)
+        return planOne(batch, tickets, signal, result => {
+          slot.result = result
+        })
+      })
     }
+    if (turns.size === 0) return
+    void planEachBatch<string>([...turns.keys()], async batch => {
+      const slot = turns.get(batch) as { go(start: boolean): void; result?: PlannerResult<never> }
+      const flight = flights.get(journalKey(batch, 1, RECONCILE_STEPS.plan))
+      slot.go(true)
+      await flight?.promise
+      // No planner end (the effect never ran or was not recorded): later batches wait for a later tick.
+      return slot.result ?? { status: 'STOPPED', attempts: 0, stop: `batch ${batch} has no planner end` }
+    }).finally(() => {
+      for (const slot of turns.values()) slot.go(false)
+    })
   }
 
   function launchRuns(parked: ReadonlyMap<string, string>): void {
@@ -822,7 +1015,9 @@ export function dryRunTick(milestoneDir: string, options: { maxSlots?: number; f
     const log = openEventLog(copy, { runId: 'dry-run-tick' })
     try {
       // Intents a live process holds open are its own: a dry run neither settles nor re-runs them.
-      return openReconciler({ log, activities: recordingActivities(), adopt: false, ...options }).tick()
+      // A planning attempt's deadline never fires either: no timer outlives the dry run.
+      const idle: ActivityClock = { now: () => Date.now(), sleep: () => new Promise<void>(() => undefined) }
+      return openReconciler({ log, activities: recordingActivities(), adopt: false, planner: { clock: idle }, ...options }).tick()
     } finally {
       log.close()
     }

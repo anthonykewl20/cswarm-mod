@@ -166,6 +166,12 @@ describe('every event kind has a documented schema', () => {
     expect(readEvent(v2('ACTIVITY_FAILED', { ...SAMPLES.ACTIVITY_FAILED, class: 'USAGE_WINDOW' })).ok).toBe(true)
   })
 
+  it('ACTIVITY_FAILED takes an optional cause_class, also one of the classes', () => {
+    expect(pathsOf(readEvent(v2('ACTIVITY_FAILED', { ...SAMPLES.ACTIVITY_FAILED, cause_class: 'FLAKY' })))).toEqual(['$.data.cause_class'])
+    expect(readEvent(v2('ACTIVITY_FAILED', { ...SAMPLES.ACTIVITY_FAILED, class: 'PREREQUISITE', cause_class: 'TASK_FAULT' })).ok).toBe(true)
+    expect(EVENT_KINDS.ACTIVITY_FAILED.optional).toEqual(['cause_class'])
+  })
+
   it('PAUSED_UNTIL takes an optional probe_ms, an integer >= 1', () => {
     for (const probe of [0, -300_000, 1.5, '300000']) expect(pathsOf(readEvent(v2('PAUSED_UNTIL', { ...SAMPLES.PAUSED_UNTIL, probe_ms: probe })))).toEqual(['$.data.probe_ms'])
     expect(readEvent(v2('PAUSED_UNTIL', { ...SAMPLES.PAUSED_UNTIL, probe_ms: 300_000 })).ok).toBe(true)

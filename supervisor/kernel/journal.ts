@@ -22,7 +22,7 @@
 // The journal indexes the whole log once when it is created, then its own appends. It must be the
 // only code that appends ACTIVITY_* records to its log while it is open.
 
-import { classify } from '../../shared/errors'
+import { classify, ERROR_CLASSES } from '../../shared/errors'
 import { thrownText } from '../../shared/safe-json'
 import { SAFE_TASK_ID } from '../../shared/schemas'
 import { CswarmError } from '../support'
@@ -66,8 +66,11 @@ export type JournalEntry = {
   /** The recorded result (DONE only). */
   result?: unknown
   /** The recorded failure (FAILED only). */
-  failure?: { class: string; code: string; message: string }
+  failure?: JournalFailure
 }
+
+/** A recorded failure. `cause_class` (optional) keeps the class of an underlying failure a wrapper code replaced. */
+export type JournalFailure = { class: string; code: string; message: string; cause_class?: string }
 
 export type WithIntentOptions<T> = {
   /** Turns the recorded JSON result into T (on the first run and on replay); may throw to reject it. */
@@ -91,6 +94,8 @@ export type Journal = {
 }
 
 export type SettleOutcome = { state: 'DONE'; result?: unknown } | { state: 'FAILED'; error: unknown }
+
+const isErrorClass = (value: unknown): value is string => typeof value === 'string' && (ERROR_CLASSES as readonly string[]).includes(value)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -118,11 +123,12 @@ function publicEntry(indexed: Indexed): JournalEntry {
   return { ...rest, ...(resultText === undefined ? {} : { result: parseText(resultText) }), ...(failure === undefined ? {} : { failure: { ...failure } }) }
 }
 
-function failureOf(error: unknown): { class: string; code: string; message: string } {
+function failureOf(error: unknown): JournalFailure {
   const classified = classify(error)
   const code = classified.code !== undefined && FAILURE_CODE.test(classified.code) ? classified.code : 'ERROR'
   const text = thrownText(error).trim() || 'the effect failed'
-  return { class: classified.class, code, message: text.length > MESSAGE_MAX ? `${text.slice(0, MESSAGE_MAX - 3)}...` : text }
+  const cause = isRecord(error) || error instanceof Error ? (error as { cause_class?: unknown }).cause_class : undefined
+  return { class: classified.class, code, message: text.length > MESSAGE_MAX ? `${text.slice(0, MESSAGE_MAX - 3)}...` : text, ...(isErrorClass(cause) ? { cause_class: cause } : {}) }
 }
 
 /** Opens a journal over an open event log, indexing every ACTIVITY_* record already in it. */
@@ -142,7 +148,7 @@ export function openJournal(log: EventLog): Journal {
     if (event.kind === 'ACTIVITY_DONE') {
       entries.set(event.key, { ...entry, state: 'DONE', settledSeq: event.seq, ...('result' in data ? { resultText: JSON.stringify(data.result) } : {}) })
     } else if (event.kind === 'ACTIVITY_FAILED') {
-      entries.set(event.key, { ...entry, state: 'FAILED', settledSeq: event.seq, failure: { class: String(data.class), code: String(data.code), message: String(data.message) } })
+      entries.set(event.key, { ...entry, state: 'FAILED', settledSeq: event.seq, failure: { class: String(data.class), code: String(data.code), message: String(data.message), ...(isErrorClass(data.cause_class) ? { cause_class: data.cause_class } : {}) } })
     }
   }
 
