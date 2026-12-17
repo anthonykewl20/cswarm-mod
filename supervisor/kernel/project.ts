@@ -30,8 +30,18 @@
 // the same `applyTaskTransition` the machine (supervisor/exec/task-machine.ts) planned the move with,
 // so a replayed log never holds a move the table refuses: an illegal one throws INVARIANT, a
 // malformed one ProjectionError.
+//
+// Executor facts (#15, audit F34): what the engine used to hold only in memory, logged so a resume
+// reads back what the uninterrupted run saw. TASK_SIGNALS is a worker's accepted result packet
+// signals (its files, its assumptions and its friction signals: the seam check's input and the
+// reviewer's `worker_assumptions`); the latest per task wins. OUTCOME_MATRIX is reviewed (or
+// partially merged) outcome-matrix rows; each replaces its id's row. They fold into
+// `executor_facts` through `reduceExecutorFacts`, the same reducer the engine folds its own appends
+// with, so a replayed log and a live run never disagree.
 
 import type { CswarmEvent } from '../../shared/events'
+import { MATRIX_STATUSES } from '../../shared/schemas'
+import type { MatrixEntry, MatrixStatus } from '../../shared/schemas'
 import { applyTaskTransition, isStatus, TaskOutcomeError, transition } from '../../shared/status'
 import type { MilestoneStatus, TaskState, TicketStatus } from '../../shared/status'
 
@@ -49,6 +59,10 @@ export const TICKET_STATUS_KIND = 'TICKET_STATUS'
 export const TICKET_EVIDENCE_KIND = 'TICKET_EVIDENCE'
 /** Tickets were put in a batch, or taken out of one (`batch: null`): `{ numbers, batch }`. */
 export const TICKET_BATCHED_KIND = 'TICKET_BATCHED'
+/** A worker's accepted result packet signals (#15): `{ task_id, files_changed, assumptions?, friction_signals? }`. */
+export const TASK_SIGNALS_KIND = 'TASK_SIGNALS'
+/** Outcome-matrix rows the engine recorded (#15): `{ entries: [{ id, status, evidence }] }`. */
+export const OUTCOME_MATRIX_KIND = 'OUTCOME_MATRIX'
 export const PROJECTION_CACHE_SCHEMA = 'cswarm-projection/1'
 /** The most UTF-8 bytes of ops one BOARD_WRITE event carries (the event cap is 256 KiB with its envelope). */
 export const BOARD_WRITE_OPS_BUDGET = 192 * 1024
@@ -114,6 +128,17 @@ export type MilestoneState = {
   revision: number
 }
 
+/** A worker's accepted result packet signals, as the seam check and the reviewer read them (#15). */
+export type TaskSignals = { task_id: string; files_changed: string[]; assumptions?: string[]; friction_signals?: string[] }
+
+/** The executor facts the log holds (#15): rebuilt only from TASK_SIGNALS / OUTCOME_MATRIX events. */
+export type ExecutorFacts = {
+  /** Each task's latest accepted result packet signals, by task id. */
+  signals: Record<string, TaskSignals>
+  /** The latest recorded outcome-matrix row of each anchor id. */
+  matrix: Record<string, MatrixEntry>
+}
+
 type PendingWrite = { write: number; parts: number; ops: BoardOp[][] }
 
 export type ProjectionState = {
@@ -127,6 +152,8 @@ export type ProjectionState = {
   task_states: Record<string, TaskState>
   /** The milestone ledger from MILESTONE_* / TICKET_* events; null before MILESTONE_CREATED. */
   milestone_state: MilestoneState | null
+  /** Executor facts from TASK_SIGNALS / OUTCOME_MATRIX events (#15). */
+  executor_facts: ExecutorFacts
 } & Views
 
 /** The refusal a malformed projection input raises; board-store maps it to a CswarmError. */
@@ -139,7 +166,11 @@ export class ProjectionError extends Error {
 }
 
 export function emptyProjection(): ProjectionState {
-  return { seq: 0, board: null, pending: null, task_states: {}, milestone_state: null, milestone: null, batch: null, tasks: {} }
+  return { seq: 0, board: null, pending: null, task_states: {}, milestone_state: null, executor_facts: emptyExecutorFacts(), milestone: null, batch: null, tasks: {} }
+}
+
+export function emptyExecutorFacts(): ExecutorFacts {
+  return { signals: {}, matrix: {} }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -408,7 +439,15 @@ function reduceBoardWrite(state: ProjectionState, event: CswarmEvent): Projectio
   if (pending.ops.length < pending.parts) return { ...state, seq: event.seq, pending }
   const board = applyOps(state.board, pending.ops.flat())
   if (!isObject(board)) throw new ProjectionError(`event ${event.seq} ${BOARD_WRITE_KIND}: the board is not an object`)
-  return { seq: event.seq, board, pending: null, task_states: state.task_states ?? {}, milestone_state: state.milestone_state ?? null, ...viewsOfBoard(board) }
+  return {
+    seq: event.seq,
+    board,
+    pending: null,
+    task_states: state.task_states ?? {},
+    milestone_state: state.milestone_state ?? null,
+    executor_facts: state.executor_facts ?? emptyExecutorFacts(),
+    ...viewsOfBoard(board),
+  }
 }
 
 function reduceTaskTransition(state: ProjectionState, event: CswarmEvent): ProjectionState {
@@ -587,12 +626,78 @@ function reduceMilestoneEvent(state: ProjectionState, event: CswarmEvent): Proje
   return { ...state, seq: event.seq, task_states: state.task_states ?? {}, milestone_state: reduceMilestone(state.milestone_state ?? null, event) }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Executor facts (#15)
+
+/** Is this one of the executor-fact kinds (TASK_SIGNALS, OUTCOME_MATRIX)? */
+export function isExecutorFactKind(kind: string): boolean {
+  return kind === TASK_SIGNALS_KIND || kind === OUTCOME_MATRIX_KIND
+}
+
+/** What an executor-fact reducer reads of an event: a planned append has no seq or time yet. */
+export type ExecutorFactEvent = { kind: string; data: Record<string, unknown>; seq?: number }
+
+function refuseFact(event: ExecutorFactEvent, problem: string): never {
+  throw new ProjectionError(`event ${event.seq ?? '(planned)'} ${event.kind}: ${problem}`)
+}
+
+function textList(event: ExecutorFactEvent, data: Record<string, unknown>, field: string, required: boolean): string[] | undefined {
+  const value = data[field]
+  if (value === undefined && !required) return undefined
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) refuseFact(event, `${field}: expected a list of strings`)
+  return [...(value as string[])]
+}
+
+function withKey<T>(record: Record<string, T>, key: string, value: T): Record<string, T> {
+  const next: Record<string, T> = { ...record }
+  Object.defineProperty(next, key, { value, writable: true, enumerable: true, configurable: true })
+  return next
+}
+
+/**
+ * One TASK_SIGNALS / OUTCOME_MATRIX event folded into the executor facts. Pure: neither argument
+ * changes. Throws ProjectionError (INVALID_EVENT) for a malformed record or another kind.
+ */
+export function reduceExecutorFacts(facts: ExecutorFacts, event: ExecutorFactEvent): ExecutorFacts {
+  const data = event.data
+  if (event.kind === TASK_SIGNALS_KIND) {
+    const taskId = data.task_id
+    if (typeof taskId !== 'string' || taskId.trim() === '') refuseFact(event, 'task_id: expected a task id')
+    const assumptions = textList(event, data, 'assumptions', false)
+    const friction = textList(event, data, 'friction_signals', false)
+    const signals: TaskSignals = {
+      task_id: taskId,
+      files_changed: textList(event, data, 'files_changed', true) as string[],
+      ...(assumptions === undefined ? {} : { assumptions }),
+      ...(friction === undefined ? {} : { friction_signals: friction }),
+    }
+    return { ...facts, signals: withKey(facts.signals, taskId, signals) }
+  }
+  if (event.kind === OUTCOME_MATRIX_KIND) {
+    const entries = data.entries
+    if (!Array.isArray(entries)) refuseFact(event, 'entries: expected a list of matrix rows')
+    let matrix = facts.matrix
+    for (const raw of entries as unknown[]) {
+      const row = isObject(raw as Json) ? (raw as Record<string, unknown>) : undefined
+      if (row === undefined || typeof row.id !== 'string' || row.id.trim() === '' || typeof row.evidence !== 'string' || !(MATRIX_STATUSES as readonly unknown[]).includes(row.status)) {
+        refuseFact(event, `entries: expected { id, status: ${MATRIX_STATUSES.join(' | ')}, evidence } rows`)
+      }
+      matrix = withKey(matrix, row.id as string, { id: row.id as string, status: row.status as MatrixStatus, evidence: row.evidence as string })
+    }
+    return { ...facts, matrix }
+  }
+  return refuseFact(event, 'not an executor-fact event')
+}
+
 /** One event applied to a state: pure, never mutates either argument. */
 export function reduce(state: ProjectionState, event: CswarmEvent): ProjectionState {
   if (event.seq <= state.seq) return state
   if (event.kind === BOARD_WRITE_KIND) return reduceBoardWrite(state, event)
   if (event.kind === TASK_TRANSITION_KIND) return reduceTaskTransition(state, event)
   if (isMilestoneKind(event.kind)) return reduceMilestoneEvent(state, event)
+  if (isExecutorFactKind(event.kind)) {
+    return { ...state, seq: event.seq, task_states: state.task_states ?? {}, executor_facts: reduceExecutorFacts(state.executor_facts ?? emptyExecutorFacts(), event) }
+  }
   return { ...state, seq: event.seq, task_states: state.task_states ?? {} }
 }
 

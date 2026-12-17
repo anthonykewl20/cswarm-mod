@@ -44,6 +44,8 @@ import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, r
 import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listWorkerBranchIds, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
 import { git as gitActivity } from './runtime/git'
 import { lastEventSeq, openEventLog, readEventLog } from './kernel/log'
+import type { AppendInput } from './kernel/log'
+import type { CswarmEvent } from '../shared/events'
 import { droppedFieldsOf, migrateBoard } from './kernel/migrate'
 import { applyOps, BOARD_WRITE_KIND, boardFileText, boardWriteParts, emptyProjection, PROJECTION_CACHE_SCHEMA, project, ProjectionError, projectionCacheText, viewsOfBoard } from './kernel/project'
 import type { JsonObject, ProjectionState } from './kernel/project'
@@ -495,6 +497,29 @@ function logBoardWrite(repoRoot: string, board: BoardState, data: string): numbe
   } finally {
     log.close()
   }
+}
+
+/**
+ * #15: appends executor-fact events (kernel/project.ts TASK_SIGNALS, OUTCOME_MATRIX) to the board's
+ * log and returns them as written. The board does not change, so a projection cache that named the
+ * log's last seq before is moved on to the new last seq (board.json stays the cache's board). The
+ * caller must hold the board lock (`withBoardLock`).
+ */
+export function appendBoardFacts(repoRoot: string, runId: string, inputs: readonly AppendInput[]): CswarmEvent[] {
+  if (inputs.length === 0) return []
+  const log = openEventLog(boardLogDir(repoRoot), { runId, rotateBytes: BOARD_LOG_ROTATE_BYTES })
+  let events: CswarmEvent[]
+  let current: string | undefined
+  try {
+    const cache = readCacheRecord(repoRoot)
+    const text = readText(boardPath(repoRoot))
+    if (text !== undefined && cache?.seq === log.nextSeq - 1 && sha256Hex(text) === cache.board_sha256) current = text
+    events = inputs.map(input => log.append(input))
+  } finally {
+    log.close()
+  }
+  if (current !== undefined) writeProjectionCache(repoRoot, events.at(-1)?.seq as number, current)
+  return events
 }
 
 /** milestone.json: best effort, since a missing or stale cache only makes reads replay the log; a failure is warned. */
