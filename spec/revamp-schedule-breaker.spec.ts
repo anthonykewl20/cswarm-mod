@@ -59,6 +59,18 @@ describe('correlated failures: open on N same-signature tasks, one question', ()
     expect(replayBreaker([verifyRed('t1', 1), verifyRed('t1', 2), verifyRed('t2', 4), verifyRed('t3', 4)]).state).toBe('open')
   })
 
+  it('trips for short task ids that occur inside the digest\'s words (a, b, c in base, spec, parses)', () => {
+    const shared = (task: string): BreakerEvent => ({ kind: 'task_failed', task_id: task, gate: 'verify', code: 'VERIFY_FAILED', digest: 'FAIL spec/base.spec.ts > parses the date' })
+    const { actions, state } = replayBreaker(['a', 'b', 'c'].map(shared))
+    expect([kinds(actions), state]).toEqual([['none', 'none', 'pause'], 'open'])
+  })
+
+  it('a rate-limit storm is not an outcome: it never pushes real failures out of the window', () => {
+    const red = (task: string): BreakerEvent => ({ kind: 'task_failed', task_id: task, gate: 'verify', code: 'VERIFY_FAILED', digest: 'Tests 3 failed' })
+    const storm = Array.from({ length: 9 }, (_, i): BreakerEvent => ({ kind: 'task_failed', task_id: `r${i}`, gate: 'worker', code: 'RATE_LIMITED', digest: '429' }))
+    expect(replayBreaker([red('t1'), red('t2'), ...storm, red('t3')]).state).toBe('open')
+  })
+
   it('a failure leaves the window after `window` task outcomes', () => {
     const spread = [verifyRed('t1', 1), merged('m1'), merged('m2'), verifyRed('t2', 2), merged('m3'), verifyRed('t3', 3)]
     // t1 is outcome 1, t3 outcome 6: in a window of 6 all three count, in a window of 5 t1 has left.
@@ -124,12 +136,51 @@ describe('tolerated_failure_pct: end with a report, not a crash', () => {
     expect([breaker.state, breaker.admits]).toEqual(['ended', false])
   })
 
-  it('a redrive takes a task out of the count; a re-plan grows the denominator', () => {
+  it('a redrive takes a task out of the count', () => {
     expect(replayBreaker([planned, quarantine('t01'), { kind: 'task_redriven', task_id: 't01' }, quarantine('t02')]).state).toBe('closed')
-    const replanned = replayBreaker([{ kind: 'tasks_planned', task_ids: ['a', 'b'] }, quarantine('a')], { tolerated_failure_pct: 50 })
-    expect(replanned.state).toBe('closed')
-    const shrunk = replayBreaker([{ kind: 'tasks_planned', task_ids: ['a', 'b', 'c'] }, quarantine('a'), quarantine('b')], { tolerated_failure_pct: 50 })
-    expect(kinds(shrunk.actions)).toEqual(['none', 'none', 'end_milestone'])
+    const two = replayBreaker([{ kind: 'tasks_planned', task_ids: ['a', 'b', 'c'] }, quarantine('a'), quarantine('b')], { tolerated_failure_pct: 50 })
+    expect(kinds(two.actions)).toEqual(['none', 'none', 'end_milestone'])
+  })
+
+  it('a re-plan grows the denominator: 2 of 4 is within 50%, 2 of 2 is not', () => {
+    const breaker = new SystemicBreaker({ tolerated_failure_pct: 50 })
+    const actions = ([
+      { kind: 'tasks_planned', task_ids: ['a', 'b'] },
+      quarantine('a'), // 1 of 2: at 50%, not above
+      { kind: 'tasks_planned', task_ids: ['c', 'd'] },
+      quarantine('b'), // 2 of 4: still at 50%
+    ] as BreakerEvent[]).map(event => breaker.record(event))
+    expect([kinds(actions), breaker.state, breaker.tolerance]).toEqual([['none', 'none', 'none', 'none'], 'closed', { quarantined: 2, total: 4 }])
+    const withoutReplan = replayBreaker([{ kind: 'tasks_planned', task_ids: ['a', 'b'] }, quarantine('a'), quarantine('b')], { tolerated_failure_pct: 50 })
+    expect(withoutReplan.state).toBe('ended')
+  })
+
+  it('merged tasks count in the denominator', () => {
+    const breaker = new SystemicBreaker({ tolerated_failure_pct: 50 })
+    for (const event of [{ kind: 'tasks_planned', task_ids: ['a'] }, merged('m1'), merged('m2'), quarantine('a')] as BreakerEvent[]) breaker.record(event)
+    expect([breaker.state, breaker.tolerance]).toEqual(['closed', { quarantined: 1, total: 3 }])
+  })
+
+  it('a redrive or a re-plan back within tolerance moves an ended milestone on', () => {
+    const redriven = replayBreaker([
+      { kind: 'tasks_planned', task_ids: ['a', 'b'] }, quarantine('a'), quarantine('b'), // 2 of 2: ended
+      { kind: 'task_redriven', task_id: 'a' }, // 1 of 2: within 50%
+    ], { tolerated_failure_pct: 50 })
+    expect([kinds(redriven.actions), redriven.state]).toEqual([['none', 'none', 'end_milestone', 'resume'], 'closed'])
+
+    const replanned = replayBreaker([
+      { kind: 'tasks_planned', task_ids: ['a', 'b'] }, quarantine('a'), quarantine('b'),
+      { kind: 'tasks_planned', task_ids: ['c'] }, // 2 of 3: still above 50%
+      { kind: 'tasks_planned', task_ids: ['d', 'e'] }, // 2 of 5: within
+    ], { tolerated_failure_pct: 50 })
+    expect([kinds(replanned.actions), replanned.state]).toEqual([['none', 'none', 'end_milestone', 'none', 'resume'], 'closed'])
+
+    // A breaker trip pending when the milestone ended is still pending after it moves on.
+    const tripped = replayBreaker([
+      { kind: 'tasks_planned', task_ids: ['a', 'b'] }, { kind: 'base_red', gate: 'verify', digest: 'red' },
+      quarantine('a'), quarantine('b'), { kind: 'task_redriven', task_id: 'b' },
+    ], { tolerated_failure_pct: 50 })
+    expect([kinds(tripped.actions), tripped.state]).toEqual([['none', 'pause', 'none', 'end_milestone', 'none'], 'open'])
   })
 
   it('exceedsTolerance is strict and never ends an empty milestone', () => {
@@ -145,6 +196,16 @@ describe('signatures and policy', () => {
     expect(a).not.toContain('worktrees')
     expect(normalizeDigest('FAIL spec/x.spec.ts')).not.toBe(normalizeDigest('FAIL spec/y.spec.ts'))
     expect(normalizeDigest('x'.repeat(5_000)).length).toBeLessThanOrEqual(240)
+  })
+
+  it('keeps digits that belong to a word, and drops the verify header and worker worktree paths', () => {
+    expect(normalizeDigest('FAIL spec/v1.spec.ts')).not.toBe(normalizeDigest('FAIL spec/v2.spec.ts'))
+    expect(normalizeDigest('ERR code_1 at x.ts:12:4')).not.toBe(normalizeDigest('ERR code_2 at x.ts:40:9'))
+    const body = `FAIL spec/x.spec.ts > ${'boots the server '.repeat(12)}case_A`
+    const run = (exit: number, ms: number, log: string): string => normalizeDigest(`EXIT ${exit} (${ms}ms) | raw_log: .swarm/logs/${log}.log\n${body}`)
+    expect(run(1, 812, 'verify-task-one')).toBe(run(2, 97, 'verify-task-two'))
+    expect(run(1, 812, 'verify-task-one')).toContain('case_A')
+    expect(normalizeDigest('error in .swarm/wt/w-alpha/src/a.ts')).toBe(normalizeDigest('error in .swarm/wt/w-beta/src/a.ts'))
   })
 
   it('refuses a malformed policy with USAGE', () => {

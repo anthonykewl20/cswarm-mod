@@ -14,7 +14,8 @@
 //   milestone ends gracefully with a report (never a throw).
 //
 // While open, further failures are still recorded but raise no second question. The user's answer
-// (`resumed`) closes the breaker and clears the window, so a trip needs N fresh failures.
+// (`resumed`) closes the breaker and clears the window, so a trip needs N fresh failures. An ended
+// milestone moves on when a redrive or a re-plan brings the quarantines back within tolerance.
 //
 // Pure: no fs, no git, no clock, no randomness. The window counts task outcomes (failed or merged),
 // not time, so the same event sequence always gives the same actions.
@@ -85,20 +86,29 @@ export type BreakerState = 'closed' | 'open' | 'ended' | 'stopped'
 
 const SEPARATOR = '␟'
 
+/** Line 1 of a verify failure digest (deterministic-runner.ts `verifyFailureDigest`): exit, timing, log path. */
+const VERIFY_DIGEST_HEADER = /^EXIT -?\d+ \([^)\n]*\) \| raw_log: [^\n]*(?:\n|$)/
+/** A character that continues an id or path token: an id is replaced only where none touches it. */
+const ID_CHAR = 'A-Za-z0-9._-'
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
 /**
- * A failure digest without run-specific noise: worktree and temp paths, the task's own id, hex
- * hashes (and 0x addresses), ISO times and every number become placeholders; whitespace is collapsed and the result
- * cut to SIGNATURE_DIGEST_MAX_CHARS.
+ * A failure digest without run-specific noise: the verify header line (exit, timing, log path) is
+ * dropped; worktree and temp paths, the task's own id (as a whole token), hex hashes and 0x
+ * addresses, ISO times, and standalone numbers (`12`, `:12:4`, `812ms`; never the digit of `v1` or
+ * `t_2`) become placeholders; whitespace is collapsed and the result cut to SIGNATURE_DIGEST_MAX_CHARS.
  */
 export function normalizeDigest(digest: string, taskId?: string): string {
   let text = digest
-  if (taskId !== undefined && taskId !== '') text = text.split(taskId).join('<task>')
+    .replace(VERIFY_DIGEST_HEADER, '')
+    .replace(/(?:\.swarm\/(?:worktrees|wt)|swarm-wt)\/[^\s/]+\//g, '')
+  if (taskId !== undefined && taskId !== '') text = text.replace(new RegExp(`(?<![${ID_CHAR}])${escapeRegExp(taskId)}(?![${ID_CHAR}])`, 'g'), '<task>')
   text = text
-    .replace(/(?:\.swarm\/worktrees|swarm-wt)\/[^\s/]+\//g, '')
     .replace(/(?:\/private)?\/(?:tmp|var\/folders)\/\S*/g, '<tmp>')
     .replace(/\b\d{4}-\d{2}-\d{2}T[\d:.]+Z?\b/g, '<time>')
     .replace(/\b0x[0-9a-f]+\b|\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b/gi, '<hex>')
-    .replace(/\d+(?:\.\d+)?/g, '<n>')
+    .replace(/(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?:(?=m?s\b)|(?![A-Za-z0-9_]))/g, '<n>')
     // eslint-disable-next-line no-control-regex
     .replace(/[\x00-\x1f\x7f]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -169,13 +179,22 @@ export class SystemicBreaker {
     return sorted([...byTask].filter(([, at]) => at > this.outcomes - this.policy.window).map(([id]) => id))
   }
 
-  /** Applies one event and returns what the scheduler must do now. Nothing changes once ended or stopped. */
+  /** Quarantined and planned task counts: the tolerance's numerator and denominator. */
+  get tolerance(): { quarantined: number; total: number } {
+    return { quarantined: this.quarantined.size, total: this.planned.size }
+  }
+
+  /**
+   * Applies one event and returns what the scheduler must do now. Nothing changes once stopped.
+   * Once ended, events are still recorded, and a redrive or a re-plan that brings the quarantines
+   * back within tolerance moves the milestone on (so a replayed log of a redriven milestone resumes).
+   */
   record(event: BreakerEvent): BreakerAction {
-    if (this.status === 'ended' || this.status === 'stopped') return { kind: 'none' }
+    if (this.status === 'stopped') return { kind: 'none' }
     switch (event.kind) {
       case 'tasks_planned':
         for (const id of event.task_ids) this.planned.add(id)
-        return this.checkTolerance()
+        return this.status === 'ended' ? this.reopen() : this.checkTolerance()
       case 'task_merged':
         this.outcomes += 1
         this.planned.add(event.task_id)
@@ -187,28 +206,29 @@ export class SystemicBreaker {
         return this.checkTolerance()
       case 'task_redriven':
         this.quarantined.delete(event.task_id)
-        return { kind: 'none' }
+        return this.status === 'ended' ? this.reopen() : { kind: 'none' }
       case 'task_failed':
         return this.failed(event)
       case 'base_red':
         return this.open({ code: 'BASE_RED', signature: failureSignature(event.gate, event.digest), gate: event.gate, tasks: [] })
       case 'base_green':
-        if (this.status === 'open' && this.tripped?.code === 'BASE_RED') return this.close()
-        return { kind: 'none' }
+        return this.tripped?.code === 'BASE_RED' ? this.close() : { kind: 'none' }
       case 'resumed':
-        return this.status === 'open' ? this.close() : { kind: 'none' }
+        return this.tripped !== undefined ? this.close() : { kind: 'none' }
     }
   }
 
   private failed(event: Extract<BreakerEvent, { kind: 'task_failed' }>): BreakerAction {
-    this.outcomes += 1
     this.planned.add(event.task_id)
     const klass = event.class ?? classOfCode(event.code)
     if (klass === 'INVARIANT') {
       this.status = 'stopped'
       return { kind: 'stop_milestone', code: event.code, task_id: event.task_id }
     }
+    // Retried or paused elsewhere: not an outcome, so a rate-limit storm never empties the window.
     if (klass === 'TRANSIENT' || klass === 'USAGE_WINDOW') return { kind: 'none' }
+    this.outcomes += 1
+    this.prune()
     const signature = failureSignature(event.gate, event.digest, event.task_id)
     const byTask = this.failures.get(signature) ?? new Map<string, number>()
     byTask.set(event.task_id, this.outcomes)
@@ -230,16 +250,38 @@ export class SystemicBreaker {
     return { kind: 'pause', question: { ...trip, tasks: [...trip.tasks], class: 'SYSTEMIC', text } }
   }
 
+  /** Clears the trip and the window. While ended the milestone stays ended: only the trip goes. */
   private close(): BreakerAction {
-    this.status = 'closed'
     this.tripped = undefined
     this.failures.clear()
+    if (this.status === 'ended') return { kind: 'none' }
+    this.status = 'closed'
+    return { kind: 'resume' }
+  }
+
+  /** Drops failures that have left the window, so the map stays bounded by the window. */
+  private prune(): void {
+    const oldest = this.outcomes - this.policy.window
+    for (const [signature, byTask] of this.failures) {
+      for (const [id, at] of byTask) if (at <= oldest) byTask.delete(id)
+      if (byTask.size === 0) this.failures.delete(signature)
+    }
+  }
+
+  /** Ended -> back to where it was (open while a trip is pending, else closed) once within tolerance. */
+  private reopen(): BreakerAction {
+    if (exceedsTolerance(this.quarantined.size, this.planned.size, this.policy.tolerated_failure_pct)) return { kind: 'none' }
+    if (this.tripped !== undefined) {
+      this.status = 'open'
+      return { kind: 'none' }
+    }
+    this.status = 'closed'
     return { kind: 'resume' }
   }
 
   private checkTolerance(): BreakerAction {
     const total = this.planned.size
-    if (!exceedsTolerance(this.quarantined.size, total, this.policy.tolerated_failure_pct)) return { kind: 'none' }
+    if (this.status === 'ended' || !exceedsTolerance(this.quarantined.size, total, this.policy.tolerated_failure_pct)) return { kind: 'none' }
     this.status = 'ended'
     return {
       kind: 'end_milestone',
