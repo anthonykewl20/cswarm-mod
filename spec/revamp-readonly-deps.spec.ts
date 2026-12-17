@@ -53,7 +53,7 @@ describe('linked dependency dirs are guarded in worker worktrees (#140)', () => 
     const run = await runDeterministicCommand({ cmd: 'mkdir node_modules/x && echo hi > node_modules/x/index.js', cwd: worktree, logPath: join(tempDir(), 'write.log') })
     expect(run.exitCode).not.toBe(0)
     expect(run.dependencyWrite).toEqual({ code: DEPENDENCY_DIR_WRITE, changed: ['node_modules/x'] })
-    expectNames(readFileSync(run.logPath, 'utf8'), DEPENDENCY_DIR_WRITE, 'node_modules/x')
+    expectNames(readFileSync(run.logPath, 'utf8'), DEPENDENCY_DIR_WRITE, 'node_modules/x', 'concurrent')
     expectNames(run.excerpt, DEPENDENCY_DIR_WRITE)
     // The guard only looks: the user's dir keeps its mode.
     expect(statSync(realDeps).mode).toBe(modeBefore)
@@ -62,7 +62,7 @@ describe('linked dependency dirs are guarded in worker worktrees (#140)', () => 
   it('detects a new file inside an existing package, inside a scoped package and inside a materialized vendor/ package; a tool cache is exempt', { timeout: SLOW }, async () => {
     const { worktree } = await fixture()
     const run = await runDeterministicCommand({
-      cmd: 'echo 1 > node_modules/pkg/new.js && echo 2 > node_modules/@scope/inner/new.js && echo 3 > vendor/acme/lib/new.php && mkdir -p node_modules/.vite/x',
+      cmd: 'echo 1 > node_modules/pkg/new.js && echo 2 > node_modules/@scope/inner/new.js && echo 3 > vendor/acme/lib/new.php && mkdir -p node_modules/.vite/x node_modules/.tmp node_modules/.vitest && touch node_modules/.tmp/tsconfig.app.tsbuildinfo',
       cwd: worktree,
       logPath: join(tempDir(), 'deep.log'),
     })
@@ -102,6 +102,27 @@ describe('linked dependency dirs are guarded in worker worktrees (#140)', () => 
     const base = repo.git('rev-parse', 'HEAD')
     await expectFailure(
       runRedOnBaseCheck({ repoRoot: repo.root, workerId: 'w1-t4', base, worktree: repo.root, testFiles: ['test/a.test.js'], verifyCmd: 'touch node_modules/pkg/stamp; exit 0', logPath: join(tempDir(), 'red.log') }),
+      DEPENDENCY_DIR_WRITE,
+      ErrorClass.TASK_FAULT,
+    )
+  })
+
+  it('a red check whose control run (restoreFromBase) writes into node_modules is refused, though the overlaid run is red', { timeout: SLOW }, async () => {
+    const { repo } = await fixture('w1-t7')
+    const base = repo.git('rev-parse', 'HEAD')
+    // Only the control (no test overlaid) writes, and it passes; the overlaid run is red and writes nothing.
+    repo.write('test/a.test.js', 'ok\n')
+    await expectFailure(
+      runRedOnBaseCheck({
+        repoRoot: repo.root,
+        workerId: 'w1-t7',
+        base,
+        worktree: repo.root,
+        testFiles: ['test/a.test.js'],
+        restoreFromBase: { commit: base, files: ['test/a.test.js'] },
+        verifyCmd: 'if test -f test/a.test.js; then exit 1; else touch node_modules/pkg/control-stamp; exit 0; fi',
+        logPath: join(tempDir(), 'red-control.log'),
+      }),
       DEPENDENCY_DIR_WRITE,
       ErrorClass.TASK_FAULT,
     )

@@ -6,6 +6,11 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 
+/** Dependency directories a worktree borrows from the primary checkout when they are untracked there. */
+export const DEPENDENCY_LINK_DIRS = ['node_modules', 'vendor'] as const
+/** Names the marker file a materialized vendor/ carries (its content: the source vendor path). */
+export const MATERIALIZED_VENDOR_MARKER = '.cswarm-materialized'
+
 /** Directories discovery never descends into. */
 export const DEPENDENCY_DISCOVERY_SKIP: ReadonlySet<string> = new Set(['.git', '.swarm', 'node_modules', 'vendor', '.venv', 'venv', 'dist', 'build', 'storage'])
 /** Deepest sub-package directory discovery looks at (the repo root is depth 0). */

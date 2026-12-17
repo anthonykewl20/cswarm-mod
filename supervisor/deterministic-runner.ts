@@ -10,7 +10,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, re
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { constants as osConstants } from 'node:os'
 
-import { dependencyRelPath, discoverDependencyRoots, editableSourceDirs } from './dependency-roots'
+import { DEPENDENCY_LINK_DIRS, MATERIALIZED_VENDOR_MARKER, dependencyRelPath, discoverDependencyRoots, editableSourceDirs } from './dependency-roots'
 import { CswarmError } from './support'
 import { thrownText } from '../shared/safe-json'
 
@@ -337,8 +337,15 @@ export function withWorktreeViteCache(cmd: string, cwd: string): string {
 // Those are tool caches every run writes through the link by design: `.cache` and `.vite` (#31,
 // #139 leave them shared outside the recognised vitest / vite forms), `.vite-temp` (Vite's bundled
 // config, the #139 wrapper's included), `.vitest-cache` (Vitest's fs module cache, also written by
-// any Vitest the user runs meanwhile) and `__pycache__` (bytecode). Any other concurrent writer
-// (another worker, the user's own `npm install`) makes every run that overlaps it refused too.
+// any Vitest the user runs meanwhile), `.vitest` (Vitest 0.x's results cache), `.tmp` (where
+// create-vite projects put tsc's `tsBuildInfoFile`) and `__pycache__` (bytecode).
+// Limits:
+// - A concurrent writer refuses every run that overlaps it: the guard cannot tell who wrote, so
+//   another worker's write, or the user's own `npm install` or build in the main checkout, refuses
+//   each run in flight then (the refusal says so and names the paths).
+// - pnpm: a top-level package is a symlink into `node_modules/.pnpm/<name>@<v>/node_modules/<name>`;
+//   the guard lstats the link, never follows it, so a write into a package's real dir under `.pnpm`
+//   is not seen (only `.pnpm`'s own entry list, one level, is).
 // A linked tree the guard cannot read is not silently skipped: the log gets a
 // DEPENDENCY_GUARD_UNAVAILABLE_TAG line and the result `dependencyGuardUnavailable`.
 
@@ -347,11 +354,7 @@ export const DEPENDENCY_DIR_WRITE = 'DEPENDENCY_DIR_WRITE'
 /** The log tag of a linked dependency dir the guard could not snapshot (the run is not protected). */
 export const DEPENDENCY_GUARD_UNAVAILABLE_TAG = '[dependency guard unavailable]'
 /** Root entries of a linked tree the guard ignores: tool caches verify commands share by design. */
-export const DEPENDENCY_GUARD_EXEMPT: ReadonlySet<string> = new Set(['.cache', '.vite', '.vite-temp', '.vitest-cache', '__pycache__'])
-/** worktree-manager's MATERIALIZED_VENDOR_MARKER (importing it would close an import cycle through gates/rules -> anti-slack). */
-const MATERIALIZED_VENDOR_MARKER_NAME = '.cswarm-materialized'
-/** The root dependency dirs every worktree may borrow (worktree-manager DEPENDENCY_LINK_DIRS). */
-const ROOT_DEPENDENCY_DIRS = ['node_modules', 'vendor'] as const
+export const DEPENDENCY_GUARD_EXEMPT: ReadonlySet<string> = new Set(['.cache', '.tmp', '.vite', '.vite-temp', '.vitest', '.vitest-cache', '__pycache__'])
 
 export type DependencyWrite = { code: typeof DEPENDENCY_DIR_WRITE; changed: string[] }
 /** Each linked tree (its worktree-relative path) -> entry path -> its stat fingerprint. */
@@ -408,7 +411,7 @@ export function snapshotDependencyTree(source: string, kind: string): Map<string
 export function snapshotLinkedDependencies(cwd: string): DependencySnapshot | undefined {
   const worktree = swarmWorktreeRoot(cwd)
   if (worktree === undefined) return undefined
-  const rels = new Set<string>(ROOT_DEPENDENCY_DIRS)
+  const rels = new Set<string>(DEPENDENCY_LINK_DIRS)
   try {
     for (const root of discoverDependencyRoots(worktree)) rels.add(dependencyRelPath(root))
   } catch {
@@ -421,7 +424,7 @@ export function snapshotLinkedDependencies(cwd: string): DependencySnapshot | un
     try {
       const stat = lstatSync(at)
       if (stat.isSymbolicLink()) source = realpathSync(at)
-      else if (stat.isDirectory() && existsSync(join(at, MATERIALIZED_VENDOR_MARKER_NAME))) source = readFileSync(join(at, MATERIALIZED_VENDOR_MARKER_NAME), 'utf8').trim()
+      else if (stat.isDirectory() && existsSync(join(at, MATERIALIZED_VENDOR_MARKER))) source = readFileSync(join(at, MATERIALIZED_VENDOR_MARKER), 'utf8').trim()
     } catch (error) {
       // A dangling or unreadable link: nothing of the user's can be reached through it, unless it is unreadable.
       if ((error as { code?: string }).code !== 'ENOENT') snapshot.unavailable.push(`${rel}: ${thrownText(error)}`)
@@ -453,10 +456,16 @@ export function dependencyTreeChanges(before: DependencySnapshot, after: Depende
   return changed.sort()
 }
 
+/** The refusal: the changed paths, and that the writer may be this run or a concurrent one. */
+export function dependencyWriteText(changed: readonly string[], logPath?: string): string {
+  const paths = `${changed.slice(0, 10).join(', ')}${changed.length > 10 ? ` (+${changed.length - 10} more)` : ''}`
+  return `refused: the primary checkout's linked dependency dir(s) changed during the run: ${paths}; the write came from this run or from a concurrent writer (another worker, or the user's own install or build in the main checkout)${logPath === undefined ? '' : ` (log ${logPath})`}`
+}
+
 /** Throws DEPENDENCY_DIR_WRITE when the run wrote into a linked dependency dir (gate callers: never a red or a kill). */
 export function refuseDependencyWrite(run: Pick<DeterministicRunResult, 'dependencyWrite' | 'logPath'>): void {
   if (run.dependencyWrite === undefined) return
-  throw new CswarmError(DEPENDENCY_DIR_WRITE, `the run changed the primary checkout's linked dependency dir(s): ${run.dependencyWrite.changed.slice(0, 10).join(', ')} (log ${run.logPath})`, { changed: run.dependencyWrite.changed })
+  throw new CswarmError(DEPENDENCY_DIR_WRITE, dependencyWriteText(run.dependencyWrite.changed, run.logPath), { changed: run.dependencyWrite.changed })
 }
 
 /**
@@ -916,7 +925,7 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   // #140: the whole group is gone; a run that changed a linked tree is refused (see the guard block).
   const depsAfter = depsBefore === undefined ? undefined : snapshotLinkedDependencies(cwd)
   const depsChanged = depsBefore === undefined || depsAfter === undefined ? [] : dependencyTreeChanges(depsBefore, depsAfter)
-  const depsLine = depsChanged.length === 0 ? '' : `\n[${DEPENDENCY_DIR_WRITE}] refused: the run changed the primary checkout's linked dependency dir(s): ${depsChanged.slice(0, 10).join(', ')}${depsChanged.length > 10 ? ` (+${depsChanged.length - 10} more)` : ''}\n`
+  const depsLine = depsChanged.length === 0 ? '' : `\n[${DEPENDENCY_DIR_WRITE}] ${dependencyWriteText(depsChanged)}\n`
   if (depsLine !== '') writeSync(fd, depsLine)
   closeSync(fd)
   fdOpen = false
