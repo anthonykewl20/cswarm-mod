@@ -377,6 +377,22 @@ describe('#52 reconciler tick: restart is the next tick', () => {
     expect(taskOf(dir, 't1')).toEqual(['IN_QUEUE', 1, 0])
   })
 
+  it('with no git port an open merge intent is left stuck, never settled FAILED and merged again', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    let log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    await tickN(reconciler(log, script({ merge: () => 'hang' }), clock), 4)
+    log.close()
+
+    log = openLog(dir, clock)
+    const b = script()
+    const report = await reconciler(log, b, clock).run()
+    log.close()
+    expect([report.last.stuck, b.calls.merge, taskOf(dir, 't1')]).toEqual([['task:t1:attempt:1:merge'], [], ['IN_QUEUE', 1, 0]])
+    expect([...readEventLog(dir)].filter(event => event.key === 'task:t1:attempt:1:merge').map(event => event.kind)).toEqual(['ACTIVITY_INTENT'])
+  })
+
   it('a question left open by a dead process was asked: three restarts never ask it again', async () => {
     const dir = logDir()
     const clock = fakeClock()
@@ -559,7 +575,32 @@ describe('#52 reconciler tick: failures are routed by class', () => {
     expect([finalStates(dir).tasks, loadMilestone(dir)?.status]).toEqual([{ t1: 'QUARANTINED' }, 'FAILED'])
   })
 
-  it('a merge that fails PREREQUISITE holds the queue IN_QUEUE and asks once under ask-merge', async () => {
+  it('a merge that fails PREREQUISITE holds the queue IN_QUEUE until its ask-merge is answered, then runs its key again and the queue proceeds', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [
+      { number: 1, epic: 10, deps: [] },
+      { number: 2, epic: 10, deps: [] },
+    ])
+    const answer = deferred<unknown>()
+    const s = script({ merge: (id, n) => (id === 't1' && n === 1 ? failure('MISSING_TICKET_SPEC', 'no spec') : undefined), ask: () => answer.promise })
+    const r = reconciler(log, s, clock)
+    await tickN(r, 8)
+    expect([s.calls.merge, s.calls.ask, r.inFlight()]).toEqual([['t1'], ['t1'], ['task:t1:attempt:1:ask-merge']])
+    expect(finalStates(dir).tasks).toEqual({ t1: 'IN_QUEUE', t2: 'IN_QUEUE' })
+
+    answer.resolve({ answered: true })
+    await r.run()
+    log.close()
+    expect([s.calls.merge, s.calls.ask]).toEqual([['t1', 't1', 't2'], ['t1']])
+    expect([taskOf(dir, 't1'), taskOf(dir, 't2')]).toEqual([
+      ['MERGED', 1, 0],
+      ['MERGED', 1, 0],
+    ])
+  })
+
+  it('a held merge runs again only once per answer: failing the same way again it stays held, and restarts neither ask nor merge again', async () => {
     const dir = logDir()
     const clock = fakeClock()
     let log = openLog(dir, clock)
@@ -574,9 +615,49 @@ describe('#52 reconciler tick: failures are routed by class', () => {
     const again = script()
     await tickN(reconciler(log, again, clock), 3)
     log.close()
-    expect([s.calls.merge, s.calls.ask, again.calls.merge, again.calls.ask]).toEqual([['t1'], ['t1'], [], []])
+    expect([s.calls.merge, s.calls.ask, again.calls.merge, again.calls.ask]).toEqual([['t1', 't1'], ['t1'], [], []])
     expect(finalStates(dir).tasks).toEqual({ t1: 'IN_QUEUE', t2: 'IN_QUEUE' })
-    expect([...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_DONE').map(event => event.key)).toContain('task:t1:attempt:1:ask-merge')
+  })
+
+  it('a usage limit a plain Error reports (code ERROR, class USAGE_WINDOW recorded) pauses until the reset it names, without a climb', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    const s = script({ run: (_, attempt) => (attempt === 1 ? new Error('You have hit your usage limit, resets at 2026-12-17T11:00:00Z') : undefined) })
+    await reconciler(log, s, clock).run()
+    log.close()
+    const events = [...readEventLog(dir)]
+    expect(events.find(event => event.kind === 'ACTIVITY_FAILED')?.data).toMatchObject({ class: 'USAGE_WINDOW', code: 'ERROR' })
+    expect(events.filter(event => event.kind === 'PAUSED_UNTIL').map(event => event.data.until)).toEqual(['2026-12-17T11:00:00.000Z'])
+    expect([s.calls.run, taskOf(dir, 't1')]).toEqual([
+      ['t1.a1', 't1.a2'],
+      ['MERGED', 2, 0],
+    ])
+  })
+
+  it('a carried SYSTEMIC class on a code the table does not list asks the person instead of climbing', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    const s = script({ run: () => Object.assign(new Error('the base is red'), { class: 'SYSTEMIC', code: 'BASE_RED_ELSEWHERE' }) })
+    await reconciler(log, s, clock).run()
+    log.close()
+    expect([s.calls.run, s.calls.ask, taskOf(dir, 't1')]).toEqual([['t1.a1'], ['t1'], ['NEEDS_USER', 1, 0]])
+  })
+
+  it('a question whose ask activity fails for good is reported in asks_failed, not asked again', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    const asked = { class: 'PREREQUISITE', code: 'MISSING_SECRET', digest: 'token' } as const
+    const s = script({ run: () => ({ outcomes: [{ type: 'ASK_USER', failure: asked }] }), ask: () => failure('GH_TIMEOUT', 'gh timed out') })
+    const r = reconciler(log, s, clock)
+    const report = await r.run()
+    expect([report.last.asks_failed, r.tick().asks_failed, s.calls.ask]).toEqual([['task:t1:attempt:1:ask'], ['task:t1:attempt:1:ask'], ['t1']])
+    log.close()
   })
 })
 

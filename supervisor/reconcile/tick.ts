@@ -7,16 +7,17 @@
 // What a tick reconciles, in order, until nothing changes (a fixpoint):
 //   1. adopt: an activity intent the log leaves open with no effect running here (a dead process's)
 //      is settled. A merge is settled as start-up recovery settles it (kernel/recover.ts
-//      `mergeAdoption` over `git.mergeCommitsOf`); a question was asked, so it is DONE
+//      `mergeAdoption` over `git.mergeCommitsOf`; with no git port it is left stuck); a question was asked, so it is DONE
 //      `{ adopted: true }` and never asked again; a plan or run is FAILED ACTIVITY_NOT_APPLIED;
 //   2. results: a finished run or merge has its recorded outcomes applied to the task machine. A
-//      failure is routed by its class (design §3.3: a failure costs one task's retry, not the run):
+//      failure is routed by the class the journal recorded (design §3.3: a failure costs one task's retry, not the run):
 //      ACTIVITY_NOT_APPLIED is a restart, not a failure (INTERRUPTED: the ladder step is kept and
 //      the task runs again as a new attempt; a merge or plan runs its key again); USAGE_WINDOW
 //      pauses the milestone (runtime/pause.ts) and runs again once the pause ends, without a climb;
 //      TRANSIENT (runActivity's own retries are spent) and TASK_FAULT climb the ladder (RETRY_FRESH,
 //      then QUARANTINE); PREREQUISITE and SYSTEMIC ask the person (a run: ASK_USER; a merge: the
-//      task stays IN_QUEUE, the queue holds and the question is asked once under `ask-merge`);
+//      task stays IN_QUEUE, the queue holds and the question is asked once under `ask-merge`; once
+//      it is answered the merge runs its key again, once);
 //      INVARIANT quarantines the task and fails the milestone. Retries and backoff inside one
 //      activity are runActivity's (runtime/activity.ts), never the reconciler's;
 //   3. control: the milestone starts (APPROVED -> RUNNING) and pauses or resumes with the usage
@@ -50,7 +51,8 @@ import { cpSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { classifyCode, ErrorClass } from '../../shared/errors'
+import { classify, classifyCode, ERROR_CLASSES, ErrorClass } from '../../shared/errors'
+import type { ErrorClassification } from '../../shared/errors'
 import type { CswarmEvent } from '../../shared/events'
 import { SAFE_TASK_ID } from '../../shared/schemas'
 import { applyTaskTransition, isTaskAwaitingStart, nextStatuses, planTaskTransition, taskOutcomeProblem } from '../../shared/status'
@@ -132,6 +134,7 @@ export type ReconcilerOptions = {
   /** The milestone log, opened by the caller (its single writer). */
   log: EventLog
   activities: ReconcileActivities
+  /** Without it an open merge intent cannot be adopted: it is left stuck, never merged again blind. */
   git?: ReconcileGit
   /** verify/ledger.tsv rows for the footprints (default none). */
   ledgerRows?: readonly FootprintLedgerRow[]
@@ -157,6 +160,8 @@ export type TickReport = {
   in_flight: string[]
   /** Keys whose effect ended with nothing recorded: never adopted or launched again here. */
   stuck: string[]
+  /** Question keys whose ask activity failed for good (not a restart or a usage pause): nobody was asked. */
+  asks_failed: string[]
   window: number
 }
 
@@ -246,11 +251,24 @@ function checkResult(taskId: string, from: TaskState, active: readonly TaskStatu
   return { outcomes: value.outcomes as TaskOutcome[] }
 }
 
-/** A FAILED entry's failure, its class from the error table (`classifyCode`: the code, refined by text for wrapper codes). */
+const isErrorClass = (value: unknown): value is ErrorClass => typeof value === 'string' && (ERROR_CLASSES as readonly string[]).includes(value)
+
+/**
+ * A FAILED entry's failure. Its class is the one the journal recorded (`classify` of the thrown
+ * error: a carried class, or one read from the text, survives a generic code such as ERROR); only a
+ * record with no valid class falls back to the error table (`classifyCode`).
+ */
 function failureOfEntry(entry: JournalEntry): TaskFailure {
   const code = entry.failure?.code ?? 'ERROR'
   const message = entry.failure?.message ?? `${entry.key} failed`
-  return { class: classifyCode(code, message).class, code, digest: message.slice(0, DIGEST_MAX) }
+  const recorded = entry.failure?.class
+  return { class: isErrorClass(recorded) ? recorded : classifyCode(code, message).class, code, digest: message.slice(0, DIGEST_MAX) }
+}
+
+/** The classification a pause is opened with: the recorded class, code and message, so a reset time the message names is kept. */
+function classificationOfEntry(entry: JournalEntry): ErrorClassification {
+  const failure = failureOfEntry(entry)
+  return classify({ class: failure.class, code: failure.code, message: entry.failure?.message ?? failure.digest })
 }
 
 /** A merge result checked: the commit the merge landed. */
@@ -342,15 +360,25 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   const ledgerOf = (): NonNullable<ReturnType<typeof model.state>> => model.state() as NonNullable<ReturnType<typeof model.state>>
   /** A usage-window failure some pause covers: one written after it, or one that outlasted it. */
   const pauseCovers = (entry: JournalEntry): boolean => pause !== undefined && (pauseSeq > (entry.settledSeq ?? 0) || pause.until > (failedAt.get(entry.key) ?? Infinity))
-  /** A FAILED plan, merge or question runs its key again: after a restart, or once the pause its usage window opened has ended. */
+  /** A merge held for a question: its `ask-merge` was answered (DONE) after the merge last failed. Once only: a merge that fails again after the answer stays held. */
+  const answered = (entry: JournalEntry): boolean => {
+    const parts = parseJournalKey(entry.key)
+    if (parts?.step !== RECONCILE_STEPS.merge) return false
+    const ask = journal.entry(journalKey(parts.taskId, parts.attempt, RECONCILE_STEPS.askMerge))
+    return ask?.state === 'DONE' && (ask.settledSeq ?? 0) > (entry.settledSeq ?? 0)
+  }
+  /** A FAILED plan, merge or question runs its key again: after a restart, once the pause its usage window opened has ended, or (a held merge) once its question is answered. */
   const mayRerun = (entry: JournalEntry): boolean => {
     if (entry.state !== 'FAILED') return false
     const route = routeOf(failureOfEntry(entry))
-    return route === 'interrupted' || (route === 'pause' && pauseCovers(entry) && !isPaused())
+    return route === 'interrupted' || (route === 'pause' && pauseCovers(entry) && !isPaused()) || (route === 'ask' && answered(entry))
   }
-  /** May `key` start now: never started, or failed in a way that runs it again; never while running or stuck. */
+  /**
+   * May `key` start now: never started, or failed in a way that runs it again; never while running.
+   * A stuck key needs no check here: its intent stays open, so its entry is never FAILED.
+   */
   const mayLaunch = (key: string): boolean => {
-    if (flights.has(key) || stuck.has(key) || launchedThisTick.has(key)) return false
+    if (flights.has(key) || launchedThisTick.has(key)) return false
     const entry = journal.entry(key)
     return entry === undefined || mayRerun(entry)
   }
@@ -377,6 +405,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   // ---- one round's writes ----
   let launchedThisTick = new Set<string>()
   let startedThisTick: string[] = []
+  let asksFailed = new Set<string>()
 
   function moveTicket(number: number, to: TicketStatus, reason?: string): boolean {
     const ticket = model.ticket(number)
@@ -412,11 +441,18 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
 
   /** The ladder is spent or the failure is final: QUARANTINE (IN_QUEUE has no move there; it goes through RETRYING). */
   function quarantine(id: string, state: TaskState, failure: TaskFailure): void {
+    // Synthetic rung: the task table has no IN_QUEUE -> QUARANTINED move, so a merge that must stop is
+    // written RETRY_FRESH first (to RETRYING, same failure) and quarantined from there in the same
+    // round; RETRY_READY never runs between the two, so the task never starts again.
     if (state.status === 'IN_QUEUE') machine.apply(id, { type: 'RETRY_FRESH', failure })
     machine.apply(id, { type: 'QUARANTINE', failure })
   }
 
-  /** A failed run or merge climbs the ladder: RETRY_FRESH while it may, then QUARANTINE. */
+  /**
+   * A failed run or merge climbs the ladder: RETRY_FRESH while it may, then QUARANTINE. The reconciler
+   * takes only rungs 2 and 4: rung 1 (RETRY_SAME_WORKTREE) belongs to the executor inside one run
+   * (#41), and rung 3 (REDECOMPOSE) to the planner (#64).
+   */
   function climb(id: string, state: TaskState, failure: TaskFailure): void {
     if (state.ladder_step < 2) machine.apply(id, { type: 'RETRY_FRESH', failure })
     else quarantine(id, state, failure)
@@ -425,8 +461,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   /** Opens (or finds) the pause a usage-window failure asks for. */
   function pauseFor(entry: JournalEntry): void {
     if (pauseCovers(entry)) return
-    const failure = entry.failure as NonNullable<JournalEntry['failure']>
-    openPauseGate({ clock, log }).pause(classifyCode(failure.code, failure.message), failure.message)
+    openPauseGate({ clock, log }).pause(classificationOfEntry(entry), entry.failure?.message ?? failureOfEntry(entry).digest)
     catchUp()
   }
 
@@ -478,6 +513,12 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       const parts = parseJournalKey(entry.key)
       if (parts === undefined || !(Object.values(RECONCILE_STEPS) as string[]).includes(parts.step)) continue
       if (parts.step === RECONCILE_STEPS.merge) {
+        // Without the git port there is nothing to tell a merge that landed from one that did not:
+        // left for a person, never settled FAILED and merged again (a double merge).
+        if (options.git === undefined) {
+          stuck.add(entry.key)
+          continue
+        }
         const outcome = mergeAdoption(journal, entry, open, options.git?.mergeCommitsOf(parts.taskId) ?? [], 'the staging branch')
         // Ambiguous (two candidate commits, or two open merges of the task): a person decides.
         if (outcome === undefined) stuck.add(entry.key)
@@ -677,6 +718,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   function launchAsks(): void {
     const ask = (key: string, input: Parameters<ReconcileActivities['ask']>[0]): void => {
       if (mayLaunch(key)) launch(key, signal => activities.ask(input, { signal }))
+      else if (!flights.has(key) && journal.entry(key)?.state === 'FAILED') asksFailed.add(key)
     }
     for (const [id, state] of Object.entries(states())) {
       if (state.status === 'NEEDS_USER') {
@@ -713,6 +755,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     const before = log.nextSeq
     launchedThisTick = new Set()
     startedThisTick = []
+    asksFailed = new Set()
     for (let rounds = 0; ; rounds++) {
       if (rounds >= MAX_ROUNDS) throw new CswarmError('RECONCILE_NO_FIXPOINT', `the reconciler tick kept changing after ${MAX_ROUNDS} rounds`)
       const seq = log.nextSeq
@@ -730,6 +773,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       ...(paused ? { wake_at: (pause as PauseState).until } : {}),
       in_flight: [...flights.keys()].sort(),
       stuck: [...stuck].sort(),
+      asks_failed: [...asksFailed].sort(),
       window: slots.window,
     }
   }
