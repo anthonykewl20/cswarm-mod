@@ -8,7 +8,7 @@ import { anchorHashPreimage, receiptSignedPayload, validateBoardState, validateT
 import type { BoardState, BudgetReceipt, OutcomeAnchor, TaskPacket } from '../shared/schemas'
 import { DETACHED_HEAD_BRANCH, initBoard, readBoard, updateBoard, upsertLedgerEntry } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
-import { findCycle, planWaves } from '../supervisor/plan-waves'
+import { PLAN_DRAFT_FIELDS_DROPPED, findCycle, planWaves } from '../supervisor/plan-waves'
 import type { PlanIssue, PlanOptions } from '../supervisor/plan-waves'
 import { CswarmError, hmacSha256Hex, readReceiptKey, sha256Hex } from '../supervisor/support'
 import { cleanupTemp, forbidNetwork, PLUGIN_ROOT, runCli, tempRepo } from './helpers'
@@ -417,11 +417,28 @@ describe('#242 tolerant draft read', () => {
     const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
     const result = await planWaves(writeInputs(repo, tasks, newerDraft(anchor)))
     expect(result.total_waves).toBe(1)
-    const dropped = (result.warnings ?? []).filter(item => item.code === 'PLAN_DRAFT_FIELDS_DROPPED')
-    expect(dropped.map(item => (item as { ids: string[] }).ids)).toEqual([['$.x_top', '$.mission.x_mission', '$.mission.outcome_anchor.x_anchor_note', '$.outcome_anchor.x_anchor_note']])
+    const paths = ['$.x_top', '$.mission.x_mission', '$.mission.outcome_anchor.x_anchor_note', '$.outcome_anchor.x_anchor_note']
+    const dropped = (result.warnings ?? []).filter(item => item.code === PLAN_DRAFT_FIELDS_DROPPED)
+    expect(dropped.map(item => item.ids)).toEqual([paths])
     const board = JSON.parse(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')) as BoardState & Record<string, unknown>
     expect(validateBoardState(board)).toMatchObject({ ok: true })
     expect([board.x_top, (board.mission as Record<string, unknown>).x_mission, (board.outcome_anchor as Record<string, unknown>).x_anchor_note]).toEqual([undefined, undefined, undefined])
+    // The user sees the drop too: one supervisor decision on the planned board names every dropped path.
+    const decisions = board.decisions.filter(item => item.decision.startsWith(`${PLAN_DRAFT_FIELDS_DROPPED} `))
+    expect(decisions.map(item => [item.by, item.at])).toEqual([['supervisor', NOW.toISOString()]])
+    expect(paths.filter(path => !(decisions[0]?.decision ?? '').includes(path))).toEqual([])
+  })
+
+  it('drops an unknown field nested in a section the plan carries over (decisions, agent_ledger, escalation)', async () => {
+    const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    const kept = { at: '2026-12-09T11:00:00.000Z', by: 'user' as const, decision: 'approved the plan' }
+    const draft = boardDraft(anchor, { decisions: [{ ...kept, x_new: 1 }], escalation: { at: '2026-12-09T11:00:00.000Z', reason: 'asked', x_esc: 'e' } })
+    const result = await planWaves(writeInputs(repo, tasks, draft))
+    expect((result.warnings ?? []).filter(item => item.code === PLAN_DRAFT_FIELDS_DROPPED).map(item => item.ids)).toEqual([['$.decisions[0].x_new', '$.escalation.x_esc']])
+    const board = JSON.parse(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')) as BoardState
+    expect(validateBoardState(board)).toMatchObject({ ok: true })
+    expect(board.decisions[0]).toEqual(kept)
+    expect(board.escalation).toEqual({ at: '2026-12-09T11:00:00.000Z', reason: 'asked' })
   })
 
   it('still refuses a draft past planning, and only for that, when it also has an unknown field', async () => {

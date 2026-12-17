@@ -18,6 +18,7 @@ import {
   anchorHashPreimage,
   checkWaveProofGates,
   compareCodeUnits,
+  dropUnknownBoardFields,
   dropUnknownFields,
   extractBudgetManifestPayload,
   isSafeTaskId,
@@ -49,7 +50,7 @@ import type { EditSlices } from '../shared/edit-slices'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { recordAdvisories } from './advisory-stats'
-import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckAdvisories, planCheckWarnings } from './plan-check'
+import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, PLAN_DRAFT_FIELDS_DROPPED, planCheck, planCheckAdvisories, planCheckWarnings } from './plan-check'
 import type { PlanCheckTask, PlanWarning } from './plan-check'
 import { missionCommandsOf, missionCorpusOf, missionLiteralSetsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { openEventLog, readEventLog } from './kernel/log'
@@ -106,7 +107,7 @@ export type PlanResult = {
   packets_path: string
   plan_path: string
   /** F8 + D4: non-blocking plan-check warnings (literal spray, advisory rules), then the draft's dropped fields (#242); absent when there are none. */
-  warnings?: (PlanWarning | DraftWarning)[]
+  warnings?: PlanWarning[]
   /** v0.2 E7.5 (#65): what the $0 normalizer fixed before the plan check; absent when nothing. */
   normalized?: NormalizeFix[]
 }
@@ -369,17 +370,18 @@ const BOARD_FIELDS = new Set([
 
 type Draft = Record<string, unknown> & { mission: BoardState['mission']; outcome_anchor: OutcomeAnchor }
 
-/** #242: a draft field the tolerant read dropped (as board-store does for the board, #14); the plan is written without it. */
-export const PLAN_DRAFT_FIELDS_DROPPED = 'PLAN_DRAFT_FIELDS_DROPPED'
-/** Shaped as a PlanWarning (`task_id` is never set: the draft is not a task) plus the dropped paths. */
-export type DraftWarning = { code: typeof PLAN_DRAFT_FIELDS_DROPPED; message: string; task_id?: string; ids: string[] }
+export { PLAN_DRAFT_FIELDS_DROPPED }
+
+/** #242: the board sections a plan carries over from the draft as they are; their unknown fields are dropped by the board's own read (#14). */
+const DRAFT_CARRIED_SECTIONS = ['decisions', 'agent_ledger', 'escalation'] as const
 
 const rebase = (fields: readonly string[], at: string): string[] => fields.map(field => field.replace(/^\$/, at))
 
 /**
  * The draft board and the fields its tolerant read dropped (#242, as #14 for the board and #206 for
  * packets): a top-level key, or a field inside the mission or the anchor, that this version does not
- * know is dropped and reported, never a reason to refuse the draft. Every known field is still
+ * know is dropped and reported, never a reason to refuse the draft; so is one nested in a section
+ * the plan carries over (decisions, agent_ledger, escalation). Every known field is still
  * validated strictly, and a draft past planning is still refused.
  */
 function readDraft(path: string, issues: PlanIssue[]): { draft: Draft; dropped: string[] } | undefined {
@@ -397,6 +399,8 @@ function readDraft(path: string, issues: PlanIssue[]): { draft: Draft; dropped: 
     ...rebase(missionRead.dropped, '$.mission'),
     ...rebase(anchorRead.dropped, '$.outcome_anchor'),
   ]
+  const carried = dropUnknownBoardFields(Object.fromEntries(DRAFT_CARRIED_SECTIONS.filter(key => board[key] !== undefined).map(key => [key, board[key]])))
+  dropped.push(...carried.dropped)
   const mission = validateMissionPacket(missionRead.value)
   if (!mission.ok) errors.push(...mission.errors.map(error => error.replace(/^\$/, '$.mission')))
   if (board.status !== undefined && board.status !== 'PROPOSED' && board.status !== 'APPROVED') {
@@ -435,13 +439,20 @@ function readDraft(path: string, issues: PlanIssue[]): { draft: Draft; dropped: 
   if (errors.length > 0) issues.push({ code: 'INVALID_BOARD', message: `the board is invalid: ${errors.join('; ')}` })
   if (errors.length > 0 || !anchor.ok || !mission.ok) return undefined
   const known = Object.fromEntries(Object.entries(board).filter(([key]) => BOARD_FIELDS.has(key)))
-  return { draft: { ...known, mission: mission.value, outcome_anchor: anchor.value }, dropped }
+  return { draft: { ...known, ...(carried.value as Record<string, unknown>), mission: mission.value, outcome_anchor: anchor.value }, dropped }
 }
 
 /** #242: the draft's dropped fields as one plan warning; `[]` when none were dropped. */
-function draftWarnings(dropped: readonly string[]): DraftWarning[] {
+function draftWarnings(dropped: readonly string[]): PlanWarning[] {
   if (dropped.length === 0) return []
   return [{ code: PLAN_DRAFT_FIELDS_DROPPED, ids: [...dropped], message: `the draft board has ${dropped.join(', ')}, field(s) this version does not know; they were dropped and the plan is written without them` }]
+}
+
+/** #242: the board decision that tells the user which draft fields the plan dropped (one line, at most 600 characters). */
+function draftDecision(dropped: readonly string[], at: string): BoardState['decisions'] {
+  if (dropped.length === 0) return []
+  const text = `${PLAN_DRAFT_FIELDS_DROPPED} ${dropped.join(', ')}: field(s) this version does not know, dropped from the draft board when it was planned`
+  return [{ at, by: 'supervisor', decision: text.length > 600 ? `${text.slice(0, 597)}...` : text }]
 }
 
 type Coverage = { task_id: string; satisfies_outcomes: readonly string[]; produces_proofs: readonly string[] }
@@ -1205,7 +1216,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number,
     // Planning itself is a deterministic zero-token step.
     deterministic_zero_token_steps: (typeof draft.deterministic_zero_token_steps === 'number' ? draft.deterministic_zero_token_steps : 0) + 1,
     completed_commits: Array.isArray(draft.completed_commits) ? (draft.completed_commits as string[]) : [],
-    decisions: Array.isArray(draft.decisions) ? (draft.decisions as BoardState['decisions']) : [],
+    decisions: [...(Array.isArray(draft.decisions) ? (draft.decisions as BoardState['decisions']) : []), ...draftDecision(read.dropped, now)],
     review_cycles: typeof draft.review_cycles === 'number' ? draft.review_cycles : 0,
     ...(draft.escalation === undefined ? {} : { escalation: draft.escalation as BoardState['escalation'] }),
     ...(gates.length === 0 ? {} : { wave_proof_gates: gates }),
@@ -1249,7 +1260,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number,
 }
 
 /** The plan-check warnings, then the draft's dropped fields (#242); `{}` when there are none. */
-function withDraftWarnings(plan: { warnings?: PlanWarning[] }, dropped: readonly string[]): { warnings?: (PlanWarning | DraftWarning)[] } {
+function withDraftWarnings(plan: { warnings?: PlanWarning[] }, dropped: readonly string[]): { warnings?: PlanWarning[] } {
   const warnings = [...(plan.warnings ?? []), ...draftWarnings(dropped)]
   return warnings.length === 0 ? {} : { warnings }
 }

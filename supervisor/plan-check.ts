@@ -43,8 +43,13 @@ export type PlanCheckCode =
   | typeof PLAN_CHECK_SPRAYED_LITERALS
 
 export type PlanIssue = { code: PlanCheckCode; message: string; task_id?: string }
-/** F8 + D4: a finding that never blocks (literal spray, or a rule the registry marks advisory); plan_waves returns it beside the written plan. */
-export type PlanWarning = { code: PlanCheckCode; message: string; task_id?: string }
+/** #242: plan_waves' warning that the draft board held fields this version does not know (not a plan-check rule); `ids` lists them. */
+export const PLAN_DRAFT_FIELDS_DROPPED = 'PLAN_DRAFT_FIELDS_DROPPED'
+/**
+ * F8 + D4: a finding that never blocks (literal spray, or a rule the registry marks advisory); plan_waves
+ * returns it beside the written plan, with the draft's dropped fields (#242: `ids`, the dropped paths).
+ */
+export type PlanWarning = { code: PlanCheckCode | typeof PLAN_DRAFT_FIELDS_DROPPED; message: string; task_id?: string; ids?: string[] }
 /**
  * `missionLiterals` are the literals the mission quotes (a dropped one refuses); `heuristicLiterals`
  * (v0.2 E10.7, #30) are the ones guessed from unquoted prose or the ticket context (a dropped one is
