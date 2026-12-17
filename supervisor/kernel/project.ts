@@ -38,10 +38,21 @@
 // partially merged) outcome-matrix rows; each replaces its id's row. They fold into
 // `executor_facts` through `reduceExecutorFacts`, the same reducer the engine folds its own appends
 // with, so a replayed log and a live run never disagree.
+//
+// Review facts (#220): the $0 STALLED triage of a review fix cycle, logged beside the executor facts
+// so a restart between a review FAIL and the next review keeps it. TRIAGE `OPEN` is the snapshot a
+// failed review takes before its fix cycle (the staging tree, the findings, the failed PR-* proofs,
+// the files a DISPUTED citation may name); FIX_DISPOSITION is what one fix task of that cycle was
+// handed (`findings`, when it is made) and what its fixer answered (`dispositions`, the latest
+// wins); TRIAGE `FIXED` marks the fix cycle as run to its end; TRIAGE `CLEARED` drops it (a new
+// wave, or a post-merge gate fix cycle, which is not triaged). One triage at a time: OPEN replaces
+// the last one whole, with its dispositions, so the triage and the dispositions are never out of
+// step. PROOF_FAILURE is the failed PR-* proofs of the latest proof run (`failures` replaces the
+// set). They fold into `review_facts` through `reduceReviewFacts`.
 
 import type { CswarmEvent } from '../../shared/events'
 import { MATRIX_STATUSES } from '../../shared/schemas'
-import type { MatrixEntry, MatrixStatus } from '../../shared/schemas'
+import type { FixDisposition, MatrixEntry, MatrixStatus } from '../../shared/schemas'
 import { applyTaskTransition, isStatus, TaskOutcomeError, transition } from '../../shared/status'
 import type { MilestoneStatus, TaskState, TicketStatus } from '../../shared/status'
 
@@ -63,6 +74,12 @@ export const TICKET_BATCHED_KIND = 'TICKET_BATCHED'
 export const TASK_SIGNALS_KIND = 'TASK_SIGNALS'
 /** Outcome-matrix rows the engine recorded (#15): `{ entries: [{ id, status, evidence }] }`. */
 export const OUTCOME_MATRIX_KIND = 'OUTCOME_MATRIX'
+/** A review fix cycle's triage (#220): `{ action: 'OPEN', wave, cycle, pre_fix_tree, findings, failed_proofs, citable }`, `{ action: 'FIXED', wave, cycle }` or `{ action: 'CLEARED' }`. */
+export const TRIAGE_KIND = 'TRIAGE'
+/** One fix task of the open triage (#220): `{ wave, cycle, task_id, findings? , dispositions? }`. */
+export const FIX_DISPOSITION_KIND = 'FIX_DISPOSITION'
+/** The failed PR-* proofs of the latest proof run (#220): `{ wave, failures: [{ id, exit, digest }] }`. */
+export const PROOF_FAILURE_KIND = 'PROOF_FAILURE'
 export const PROJECTION_CACHE_SCHEMA = 'cswarm-projection/1'
 /** The most UTF-8 bytes of ops one BOARD_WRITE event carries (the event cap is 256 KiB with its envelope). */
 export const BOARD_WRITE_OPS_BUDGET = 192 * 1024
@@ -139,6 +156,38 @@ export type ExecutorFacts = {
   matrix: Record<string, MatrixEntry>
 }
 
+/** A failed PR-* proof: its exit code (null: killed) and its normalized failure digest. */
+export type ProofFailure = { exit: number | null; digest: string }
+
+/** One fix task of a triaged fix cycle: the finding ids it was handed, and its fixer's latest dispositions. */
+export type TriageFix = { findings: string[]; dispositions: FixDisposition[] }
+
+/** What a failed review snapshots before its fix cycle, to triage it at $0 before the next review (#220). */
+export type ReviewTriage = {
+  wave: number
+  cycle: number
+  /** `git -C _staging rev-parse HEAD^{tree}` before the fix cycle. */
+  pre_fix_tree: string
+  /** Every finding id (OC-*, INV-*, PR-*, STD-<n>) the fix cycle was handed, sorted. */
+  findings: string[]
+  /** PR-* proofs that failed before the fix cycle. */
+  failed_proofs: Record<string, ProofFailure>
+  /** The files a DISPUTED citation for each finding may name. */
+  citable: Record<string, string[]>
+  /** The fix cycle's tasks by id: a disposition counts only from the fixer it was handed to. */
+  fixes: Record<string, TriageFix>
+  /** The fix cycle ran to its end (TRIAGE FIXED). */
+  fixed: boolean
+}
+
+/** The review facts the log holds (#220): rebuilt only from TRIAGE / FIX_DISPOSITION / PROOF_FAILURE events. */
+export type ReviewFacts = {
+  /** The pending triage of the last review fix cycle; null when none is pending. */
+  triage: ReviewTriage | null
+  /** The failed PR-* proofs of the latest proof run, by id. */
+  proof_failures: Record<string, ProofFailure>
+}
+
 type PendingWrite = { write: number; parts: number; ops: BoardOp[][] }
 
 export type ProjectionState = {
@@ -154,6 +203,8 @@ export type ProjectionState = {
   milestone_state: MilestoneState | null
   /** Executor facts from TASK_SIGNALS / OUTCOME_MATRIX events (#15). */
   executor_facts: ExecutorFacts
+  /** Review triage, fix dispositions and proof failures from TRIAGE / FIX_DISPOSITION / PROOF_FAILURE events (#220). */
+  review_facts: ReviewFacts
 } & Views
 
 /** The refusal a malformed projection input raises; board-store maps it to a CswarmError. */
@@ -166,11 +217,15 @@ export class ProjectionError extends Error {
 }
 
 export function emptyProjection(): ProjectionState {
-  return { seq: 0, board: null, pending: null, task_states: {}, milestone_state: null, executor_facts: emptyExecutorFacts(), milestone: null, batch: null, tasks: {} }
+  return { seq: 0, board: null, pending: null, task_states: {}, milestone_state: null, executor_facts: emptyExecutorFacts(), review_facts: emptyReviewFacts(), milestone: null, batch: null, tasks: {} }
 }
 
 export function emptyExecutorFacts(): ExecutorFacts {
   return { signals: {}, matrix: {} }
+}
+
+export function emptyReviewFacts(): ReviewFacts {
+  return { triage: null, proof_failures: {} }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -446,6 +501,7 @@ function reduceBoardWrite(state: ProjectionState, event: CswarmEvent): Projectio
     task_states: state.task_states ?? {},
     milestone_state: state.milestone_state ?? null,
     executor_facts: state.executor_facts ?? emptyExecutorFacts(),
+    review_facts: state.review_facts ?? emptyReviewFacts(),
     ...viewsOfBoard(board),
   }
 }
@@ -689,12 +745,119 @@ export function reduceExecutorFacts(facts: ExecutorFacts, event: ExecutorFactEve
   return refuseFact(event, 'not an executor-fact event')
 }
 
+// ---------------------------------------------------------------------------------------------
+// Review facts (#220)
+
+/** Is this one of the review-fact kinds (TRIAGE, FIX_DISPOSITION, PROOF_FAILURE)? */
+export function isReviewFactKind(kind: string): boolean {
+  return kind === TRIAGE_KIND || kind === FIX_DISPOSITION_KIND || kind === PROOF_FAILURE_KIND
+}
+
+const FIX_ACTIONS: readonly string[] = ['FIXED', 'DISPUTED']
+
+function positiveInt(event: ExecutorFactEvent, data: Record<string, unknown>, field: string): number {
+  const value = data[field]
+  if (!(typeof value === 'number' && Number.isSafeInteger(value) && value >= 1)) refuseFact(event, `${field}: expected an integer >= 1`)
+  return value as number
+}
+
+function factText(event: ExecutorFactEvent, data: Record<string, unknown>, field: string): string {
+  const value = data[field]
+  if (typeof value !== 'string' || value.trim() === '') refuseFact(event, `${field}: expected a non-empty string`)
+  return value as string
+}
+
+function proofFailureOf(event: ExecutorFactEvent, raw: unknown, field: string): ProofFailure {
+  const row = isObject(raw as Json) ? (raw as Record<string, unknown>) : undefined
+  const exit = row?.exit
+  if (row === undefined || !(exit === null || (typeof exit === 'number' && Number.isSafeInteger(exit))) || typeof row.digest !== 'string') refuseFact(event, `${field}: expected { exit: integer | null, digest }`)
+  return { exit: exit as number | null, digest: row.digest as string }
+}
+
+function dispositionsOf(event: ExecutorFactEvent, raw: unknown): FixDisposition[] {
+  if (!Array.isArray(raw)) refuseFact(event, 'dispositions: expected a list')
+  return (raw as unknown[]).map(item => {
+    const row = isObject(item as Json) ? (item as Record<string, unknown>) : undefined
+    if (row === undefined || typeof row.finding_id !== 'string' || !FIX_ACTIONS.includes(row.action as string) || typeof row.ref !== 'string' || typeof row.summary !== 'string') {
+      refuseFact(event, 'dispositions: expected { finding_id, action: FIXED | DISPUTED, ref, summary } rows')
+    }
+    return { finding_id: row.finding_id as string, action: row.action as FixDisposition['action'], ref: row.ref as string, summary: row.summary as string }
+  })
+}
+
+/** Is this event about the pending triage (same wave and cycle)? Another cycle's record is ignored. */
+function ofTriage(triage: ReviewTriage | null, event: ExecutorFactEvent): triage is ReviewTriage {
+  const wave = positiveInt(event, event.data, 'wave')
+  const cycle = positiveInt(event, event.data, 'cycle')
+  return triage !== null && triage.wave === wave && triage.cycle === cycle
+}
+
+/**
+ * One TRIAGE / FIX_DISPOSITION / PROOF_FAILURE event folded into the review facts. Pure: neither
+ * argument changes. Throws ProjectionError (INVALID_EVENT) for a malformed record or another kind.
+ * A FIXED or FIX_DISPOSITION record of a cycle other than the pending triage's changes nothing.
+ */
+export function reduceReviewFacts(facts: ReviewFacts, event: ExecutorFactEvent): ReviewFacts {
+  const data = event.data
+  if (event.kind === TRIAGE_KIND) {
+    if (data.action === 'CLEARED') return { ...facts, triage: null }
+    if (data.action === 'FIXED') return ofTriage(facts.triage, event) ? { ...facts, triage: { ...facts.triage, fixed: true } } : facts
+    if (data.action !== 'OPEN') return refuseFact(event, 'action: expected OPEN | FIXED | CLEARED')
+    const failed = data.failed_proofs
+    const citable = data.citable
+    if (!isObject(failed as Json)) refuseFact(event, 'failed_proofs: expected an object of { exit, digest } by proof id')
+    if (!isObject(citable as Json)) refuseFact(event, 'citable: expected an object of file lists by finding id')
+    let failedProofs: Record<string, ProofFailure> = {}
+    for (const [id, raw] of Object.entries(failed as Record<string, unknown>)) failedProofs = withKey(failedProofs, id, proofFailureOf(event, raw, `failed_proofs.${id}`))
+    let files: Record<string, string[]> = {}
+    for (const id of Object.keys(citable as Record<string, unknown>)) files = withKey(files, id, textList(event, citable as Record<string, unknown>, id, true) as string[])
+    return {
+      ...facts,
+      triage: {
+        wave: positiveInt(event, data, 'wave'),
+        cycle: positiveInt(event, data, 'cycle'),
+        pre_fix_tree: factText(event, data, 'pre_fix_tree'),
+        findings: textList(event, data, 'findings', true) as string[],
+        failed_proofs: failedProofs,
+        citable: files,
+        fixes: {},
+        fixed: false,
+      },
+    }
+  }
+  if (event.kind === FIX_DISPOSITION_KIND) {
+    const taskId = factText(event, data, 'task_id')
+    const findings = textList(event, data, 'findings', false)
+    const dispositions = data.dispositions === undefined ? undefined : dispositionsOf(event, data.dispositions)
+    if (!ofTriage(facts.triage, event)) return facts
+    const before = Object.prototype.hasOwnProperty.call(facts.triage.fixes, taskId) ? facts.triage.fixes[taskId] : undefined
+    const fix: TriageFix = { findings: findings ?? before?.findings ?? [], dispositions: dispositions ?? before?.dispositions ?? [] }
+    return { ...facts, triage: { ...facts.triage, fixes: withKey(facts.triage.fixes, taskId, fix) } }
+  }
+  if (event.kind === PROOF_FAILURE_KIND) {
+    positiveInt(event, data, 'wave')
+    const failures = data.failures
+    if (!Array.isArray(failures)) refuseFact(event, 'failures: expected a list of { id, exit, digest }')
+    let next: Record<string, ProofFailure> = {}
+    for (const raw of failures as unknown[]) {
+      const id = isObject(raw as Json) ? (raw as Record<string, unknown>).id : undefined
+      if (typeof id !== 'string' || id.trim() === '') refuseFact(event, 'failures: expected { id, exit, digest } rows')
+      next = withKey(next, id as string, proofFailureOf(event, raw, `failures.${id as string}`))
+    }
+    return { ...facts, proof_failures: next }
+  }
+  return refuseFact(event, 'not a review-fact event')
+}
+
 /** One event applied to a state: pure, never mutates either argument. */
 export function reduce(state: ProjectionState, event: CswarmEvent): ProjectionState {
   if (event.seq <= state.seq) return state
   if (event.kind === BOARD_WRITE_KIND) return reduceBoardWrite(state, event)
   if (event.kind === TASK_TRANSITION_KIND) return reduceTaskTransition(state, event)
   if (isMilestoneKind(event.kind)) return reduceMilestoneEvent(state, event)
+  if (isReviewFactKind(event.kind)) {
+    return { ...state, seq: event.seq, task_states: state.task_states ?? {}, review_facts: reduceReviewFacts(state.review_facts ?? emptyReviewFacts(), event) }
+  }
   if (isExecutorFactKind(event.kind)) {
     return { ...state, seq: event.seq, task_states: state.task_states ?? {}, executor_facts: reduceExecutorFacts(state.executor_facts ?? emptyExecutorFacts(), event) }
   }

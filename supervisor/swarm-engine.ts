@@ -214,8 +214,8 @@ import {
 } from './prompts'
 import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt, ScopeExtension } from './prompts'
 import { SpawnGate } from './spawn-gate'
-import { emptyExecutorFacts, OUTCOME_MATRIX_KIND, reduceExecutorFacts, TASK_SIGNALS_KIND } from './kernel/project'
-import type { ExecutorFacts, TaskSignals } from './kernel/project'
+import { emptyExecutorFacts, emptyReviewFacts, FIX_DISPOSITION_KIND, OUTCOME_MATRIX_KIND, PROOF_FAILURE_KIND, reduceExecutorFacts, reduceReviewFacts, TASK_SIGNALS_KIND, TRIAGE_KIND } from './kernel/project'
+import type { ExecutorFacts, ProofFailure, ReviewFacts, ReviewTriage, TaskSignals } from './kernel/project'
 import { SEAM_SOURCE_MAX_BYTES, checkSeams, reanchorEditSlices, seamDriftLines } from './seam-check'
 import type { SeamDrift, SliceDrift } from './seam-check'
 import { formatPlanScaffoldDigest, missionCorpusOf, preparePlanScaffold } from './plan-prep'
@@ -338,22 +338,6 @@ const VERIFY_GATE_CODES: ReadonlySet<string> = new Set(['VERIFY_FAILED', ...ANTI
 /** A cycle-2 review is skipped when the fix cycle left `_staging` unchanged without verified disputes, or a proof failed identically. */
 export const REVIEW_STALLED_CODES = ['REVIEW_STALLED_NO_DIFF', 'REVIEW_STALLED_IDENTICAL_PROOF_FAILURE'] as const
 
-/** What the supervisor snapshots before a fix cycle, to triage it at $0 before the next Opus review. */
-type ReviewTriage = {
-  wave: number
-  cycle: number
-  /** `git -C _staging rev-parse HEAD^{tree}` before the fix cycle. */
-  preFixTree: string
-  /** Every finding id (OC-*, INV-*, PR-*, STD-<n>) the fix cycle was handed. */
-  findings: string[]
-  /** PR-* proofs that failed before the fix cycle: exit code and normalized failure digest. */
-  failedProofs: Map<string, ProofFailure>
-  /** Which finding ids each fix task was handed: a disposition counts only from its own fixer. */
-  handed: Map<string, Set<string>>
-  /** The files a DISPUTED citation for each finding may name: its fix files and the wave's own files. */
-  citable: Map<string, Set<string>>
-}
-type ProofFailure = { exit: number | null; digest: string }
 export type DispositionVerdict = { finding_id: string; disposition?: FixDisposition; verified: boolean }
 
 export function abortSignalPath(repoRoot: string): string {
@@ -755,6 +739,13 @@ export class SwarmEngine {
    * log on resume, so a resumed run reads what the uninterrupted run would have.
    */
   private facts: ExecutorFacts = emptyExecutorFacts()
+  /**
+   * #220: the review facts as the board log holds them (TRIAGE, FIX_DISPOSITION, PROOF_FAILURE): the
+   * pending $0 triage of the last review fix cycle with its fixers' dispositions, and the failed
+   * PR-* proofs of the latest proof run. Changed only by folding an appended event, and replayed
+   * from the log on resume, so a resumed review triages the fix cycle the killed run finished.
+   */
+  private reviewFacts: ReviewFacts = emptyReviewFacts()
   /** #15: executor-fact events this supervisor run appended (their idempotency keys count on from it). */
   private factCount = 0
   /** The orchestrator answers of the current planning run, for continuation checkpoints. */
@@ -768,14 +759,8 @@ export class SwarmEngine {
   /** `.swarm/proof-ledger.json`, loaded once the board exists (v0.1.13). */
   private proofLedger: ProofLedger | undefined
   private verificationMode: 'standard' | 'disabled' = 'standard'
-  /** Dispositions of the current fix cycle's fixers, by fix task id. */
-  private readonly fixDispositions = new Map<string, FixDisposition[]>()
   /** FIX-LIVE-4b: the inherited seam check whose failure stopped a task's last gate run (its repair may widen its scope). */
   private readonly inheritedFailures = new Map<string, InheritedFailure>()
-  /** Set when a fix cycle runs: checked before the next review. */
-  private triage: ReviewTriage | undefined
-  /** Failed PR-* proofs of the latest runProofs: exit code and failure digest. */
-  private lastProofFailures = new Map<string, ProofFailure>()
   /** Set once this supervisor added (or re-attached) `.swarm/wt/_staging`: it releases it on every exit path. */
   private stagingOwned = false
   /** v0.1.16 Michelin: PLAN_CHECK_* codes a rejected plan_waves call named, by task id (FPY telemetry). */
@@ -1136,7 +1121,9 @@ export class SwarmEngine {
     const resumed = readBoard(this.repoRoot)
     // #15: a resumed run reads the facts the log recorded (never a blanket PASS for merged waves),
     // once here for every resume point (PLAN, WAVE, REVIEW, MERGE, the waves after and the final gates).
-    this.facts = projectBoardLog(this.repoRoot).executor_facts
+    const projected = projectBoardLog(this.repoRoot)
+    this.facts = projected.executor_facts
+    this.reviewFacts = projected.review_facts
     const resumeAt = point
     return this.supervise(async () => {
       if (resumeAt.kind === 'PLAN') {
@@ -2631,11 +2618,14 @@ export class SwarmEngine {
     }
 
     const reviewPolicy = loadPolicy(this.policyPath).policy.opus_reviewer
-    this.triage = undefined
+    // #220: a new wave starts with no triage. A resumed review keeps the recorded triage of this
+    // wave's last fix cycle only when that fix cycle ran to its end (see pendingTriage).
+    const kept = resumeCycle === undefined || resume.merging === true ? undefined : this.pendingTriage(wave, resumeCycle)
+    if (kept === undefined) await this.clearTriage()
     // #13: a wave killed in MERGING already passed its review: it is not paid for again.
     if (resume.merging !== true) for (let cycle = resumeCycle ?? 1; ; cycle++) {
       this.throwIfAborted()
-      const triage = this.takeTriage(wave)
+      const triage = this.pendingTriage(wave, cycle)
       // $0 STALLED triage of the previous fix cycle, before another Opus review is paid for.
       const dispositions = triage === undefined ? undefined : await this.triageNoDiff(triage, cycle)
       const proofs = await this.runProofs(wave)
@@ -2647,8 +2637,8 @@ export class SwarmEngine {
         if (cycle >= reviewPolicy.maxReviewCycles) {
           throw new Stop('BLOCKED', `INTEGRATION_MERGE_VERIFY_FAILED: wave ${wave}: ${oneLine(gate.summary, 300)}; the cycle limit is ${reviewPolicy.maxReviewCycles}`)
         }
-        this.triage = undefined
-        this.fixDispositions.clear()
+        // A post-merge gate fix cycle is not triaged: the next review gets no dispositions.
+        await this.clearTriage()
         await this.runFixCycle(wave, cycle, gate.fixes, { joint: true })
         continue
       }
@@ -2930,9 +2920,18 @@ export class SwarmEngine {
    */
   private async recordFacts(kind: string, data: Record<string, unknown>): Promise<void> {
     reduceExecutorFacts(this.facts, { kind, data })
+    for (const event of await this.appendFact(kind, data)) this.facts = reduceExecutorFacts(this.facts, event)
+  }
+
+  /** #220: appends one review-fact event (TRIAGE, FIX_DISPOSITION, PROOF_FAILURE), planned first like recordFacts. */
+  private async recordReviewFact(kind: string, data: Record<string, unknown>): Promise<void> {
+    reduceReviewFacts(this.reviewFacts, { kind, data })
+    for (const event of await this.appendFact(kind, data)) this.reviewFacts = reduceReviewFacts(this.reviewFacts, event)
+  }
+
+  private async appendFact(kind: string, data: Record<string, unknown>): Promise<ReturnType<typeof appendBoardFacts>> {
     const key = `${kind.toLowerCase()}:${this.runId || this.missionId}:${++this.factCount}`
-    const events = await withBoardLock(this.repoRoot, () => appendBoardFacts(this.repoRoot, this.runId || this.missionId, [{ kind, key, data }]))
-    for (const event of events) this.facts = reduceExecutorFacts(this.facts, event)
+    return withBoardLock(this.repoRoot, () => appendBoardFacts(this.repoRoot, this.runId || this.missionId, [{ kind, key, data }]))
   }
 
   private async discardWorker(lease: SpawnLease, why: string): Promise<void> {
@@ -3774,8 +3773,13 @@ export class SwarmEngine {
     const capped: CappedResult = borrowed ? { ok: true, packet: { ...claims.packet, assumptions: [claims.note, ...(claims.packet.assumptions ?? [])] }, notesTruncated: false } : own
     this.writeResult(runId, { outcome: result.outcome, packet: own.ok ? own.packet : null, rejected: own.ok ? null : own.reason, ...(borrowed ? { claims_from: claims.from } : {}), breaker: result.breaker ?? null })
     // A fixer's dispositions are claims, checked mechanically before the next review.
-    if (role === 'fix_worker') this.fixDispositions.set(taskId, capped.ok ? (capped.packet.dispositions ?? []) : [])
-    else if (capped.ok) {
+    if (role === 'fix_worker') {
+      // #220: logged only for a fix task the pending triage handed findings to (no other one counts).
+      const triage = this.reviewFacts.triage
+      if (triage !== null && Object.prototype.hasOwnProperty.call(triage.fixes, taskId)) {
+        await this.recordReviewFact(FIX_DISPOSITION_KIND, { wave: triage.wave, cycle: triage.cycle, task_id: taskId, dispositions: capped.ok ? (capped.packet.dispositions ?? []) : [] })
+      }
+    } else if (capped.ok) {
       const { files_changed, assumptions, friction_signals } = capped.packet
       await this.recordFacts(TASK_SIGNALS_KIND, { task_id: taskId, files_changed, ...(assumptions === undefined ? {} : { assumptions }), ...(friction_signals === undefined ? {} : { friction_signals }) })
     }
@@ -5027,7 +5031,7 @@ export class SwarmEngine {
     const covered = this.coveredHashes(board)
     markStale(ledger, id => covered(id))
     const last = wave === board.total_waves
-    this.lastProofFailures = new Map()
+    const failures: ({ id: string } & ProofFailure)[] = []
     // FIX-LIVE-4: this wave's own PR-* wait for its declared seam consumer's wave: recorded, never dropped.
     const seamWaves = this.seamProofWaves(board)
     const runAt = seamWaves.runAt(wave)
@@ -5054,6 +5058,7 @@ export class SwarmEngine {
         continue
       }
       const run = await this.runProofCommand(proof, log, wave, hash)
+      if (run.failure !== undefined) failures.push({ id: proof.id, ...run.failure })
       if (run.exitCode !== 0) allPassed = false
       resolved.push(...this.seamResolution(wave, `proof:${proof.id}`, run.exitCode === 0 ? 'PASS' : 'FAIL', `${proof.id} exited ${run.exitCode}`))
       out.push({ id: proof.id, type: proof.type, cmd: proof.cmd, exit_code: run.exitCode, excerpt: run.excerpt, log })
@@ -5065,6 +5070,10 @@ export class SwarmEngine {
       const entry = draft.waves[wave - 1]
       if (entry !== undefined) entry.verify_passed = allPassed
     })
+    // #220: this run's failed PR-* proofs replace the last run's (logged only when they differ).
+    const before = this.reviewFacts.proof_failures
+    const same = failures.length === Object.keys(before).length && failures.every(item => Object.prototype.hasOwnProperty.call(before, item.id) && before[item.id]?.exit === item.exit && before[item.id]?.digest === item.digest)
+    if (!same) await this.recordReviewFact(PROOF_FAILURE_KIND, { wave, failures })
     return out
   }
 
@@ -5089,7 +5098,7 @@ export class SwarmEngine {
    * Runs one anchor proof (its command comes from the anchor-hash-checked board, never from the
    * ledger) and records the result; a failure also keeps its normalized failure digest.
    */
-  private async runProofCommand(proof: ProofContract, log: string, wave: number, coveredHash: string): Promise<{ exitCode: number; excerpt: string }> {
+  private async runProofCommand(proof: ProofContract, log: string, wave: number, coveredHash: string): Promise<{ exitCode: number; excerpt: string; failure?: ProofFailure }> {
     const logPath = join(this.repoRoot, ...log.split('/'))
     const run = await runDeterministicCommand({
       cmd: proof.cmd,
@@ -5134,7 +5143,7 @@ export class SwarmEngine {
       ...(assurance.liveness_verdict === undefined ? {} : { liveness_verdict: assurance.liveness_verdict }),
       ...(assurance.target_files.length === 0 ? {} : { target_files: assurance.target_files }),
     })
-    if (exitCode !== 0) this.lastProofFailures.set(proof.id, { exit: exitCode, digest: exitCode === run.exitCode ? failureDigestOf(readLogForScan(logPath, 512 * 1024)) : 'property-insensitive' })
+    if (exitCode !== 0) return { exitCode, excerpt, failure: { exit: exitCode, digest: exitCode === run.exitCode ? failureDigestOf(readLogForScan(logPath, 512 * 1024)) : 'property-insensitive' } }
     return { exitCode, excerpt }
   }
 
@@ -5295,11 +5304,30 @@ export class SwarmEngine {
     return reviewScopeOf(board, wave, prs)
   }
 
-  /** The pending triage of this wave's last fix cycle, consumed (undefined when no fix cycle ran). */
-  private takeTriage(wave: number): ReviewTriage | undefined {
-    const triage = this.triage
-    this.triage = undefined
-    return triage?.wave === wave ? triage : undefined
+  /**
+   * #220: the recorded triage review cycle `cycle` of wave N runs (undefined: none). It is this
+   * wave's, of an earlier cycle, and its fix cycle ran to its end (TRIAGE FIXED). An uninterrupted
+   * run always meets it at the very next cycle: a review FAIL records the next one (OPEN), a
+   * post-merge gate fix cycle or a new wave clears it.
+   *
+   * What a resumed fix cycle means: the #131 resume path never re-runs a fix cycle; it resumes the
+   * wave's review at the cycle after its last review and its last fix tasks (reviewResumeCycle). So:
+   *   - killed after the fix cycle ran to its end (FIXED; e.g. in the next cycle's proofs, or in its
+   *     review): the resumed review triages that fix cycle exactly as the uninterrupted run did,
+   *     with the same snapshot, dispositions and pre-fix proof failures;
+   *   - stopped before the fix cycle ended (an UNKNOWN_RETRY while measuring a fix task, re-run with
+   *     --rerun-failed): the resumed run re-reviews instead. Its triage is not applied, and cleared:
+   *     the fixes it was handed never ran, so the no-diff check would stop a review an
+   *     uninterrupted run (whose fixers did run) never stops (REVIEW_STALLED_NO_DIFF).
+   */
+  private pendingTriage(wave: number, cycle: number): ReviewTriage | undefined {
+    const triage = this.reviewFacts.triage
+    return triage !== null && triage.wave === wave && triage.cycle < cycle && triage.fixed ? triage : undefined
+  }
+
+  /** #220: drops the recorded triage (one TRIAGE CLEARED event, only when one is recorded). */
+  private async clearTriage(): Promise<void> {
+    if (this.reviewFacts.triage !== null) await this.recordReviewFact(TRIAGE_KIND, { action: 'CLEARED' })
   }
 
   /**
@@ -5311,22 +5339,25 @@ export class SwarmEngine {
     const staging = stagingWorktreePath(this.repoRoot)
     const anchor = readBoard(this.repoRoot).outcome_anchor
     // Only a fixer's answers to the findings it was handed count, in fix-task order.
-    const given = [...this.fixDispositions]
+    const given = Object.entries(triage.fixes)
       .sort(([a], [b]) => compareIds(a, b))
-      .flatMap(([taskId, list]) => list.filter(item => triage.handed.get(taskId)?.has(item.finding_id) === true))
+      .flatMap(([, fix]) => fix.dispositions.filter(item => fix.findings.includes(item.finding_id)))
     const proofIds = anchor.proof_contract.map(proof => proof.id)
     const verdicts: DispositionVerdict[] = triage.findings.map(id => {
       const disposition = given.find(item => item.finding_id === id)
       if (disposition === undefined) return { finding_id: id, verified: false }
-      return { finding_id: id, disposition, verified: verifyCitation(disposition.ref, staging, proofIds, triage.citable.get(id)) }
+      const citable = Object.prototype.hasOwnProperty.call(triage.citable, id) ? new Set(triage.citable[id]) : undefined
+      return { finding_id: id, disposition, verified: verifyCitation(disposition.ref, staging, proofIds, citable) }
     })
     const ledger = this.ledger()
     for (const verdict of verdicts) {
       if (verdict.disposition === undefined || ledger.dispositions.length >= 100) continue
+      // #220: a resumed review triages the same fix cycle again; its rows are kept once.
+      if (ledger.dispositions.some(row => row.wave === triage.wave && row.cycle === triage.cycle && row.finding_id === verdict.finding_id)) continue
       ledger.dispositions.push({ wave: triage.wave, cycle: triage.cycle, finding_id: verdict.finding_id, action: verdict.disposition.action, ref: verdict.disposition.ref, summary: verdict.disposition.summary, verified: verdict.verified })
     }
     this.saveLedger()
-    const unchanged = stagingTreeId(staging) === triage.preFixTree
+    const unchanged = stagingTreeId(staging) === triage.pre_fix_tree
     const disputed = verdicts.every(verdict => verdict.disposition?.action === 'DISPUTED' && verdict.verified)
     if (unchanged && !disputed) {
       const open = verdicts.filter(verdict => !(verdict.disposition?.action === 'DISPUTED' && verdict.verified)).map(verdict => verdict.finding_id)
@@ -5335,14 +5366,14 @@ export class SwarmEngine {
         `REVIEW_STALLED_NO_DIFF: wave ${triage.wave} fix cycle ${triage.cycle} left _staging unchanged and ${open.length} of ${verdicts.length} finding(s) have no verified DISPUTED citation (${open.join(', ')}); review cycle ${cycle} was not run`,
       )
     }
-    this.fixDispositions.clear()
     return renderFixDispositions(verdicts)
   }
 
   /** Stall check 2, after the cycle's proofs: a PR-* failing with the same exit code and failure digest as before the fix. */
   private triageIdenticalProofs(triage: ReviewTriage, cycle: number): void {
-    const same = [...triage.failedProofs].filter(([id, before]) => {
-      const now = this.lastProofFailures.get(id)
+    const latest = this.reviewFacts.proof_failures
+    const same = Object.entries(triage.failed_proofs).filter(([id, before]) => {
+      const now = Object.prototype.hasOwnProperty.call(latest, id) ? latest[id] : undefined
       return now !== undefined && now.exit === before.exit && now.digest === before.digest
     })
     if (same.length === 0) return
@@ -5661,12 +5692,12 @@ export class SwarmEngine {
     if (cycle >= policy.maxReviewCycles) return false
     if (effective.fixes.length === 0) throw new Stop('BLOCKED', `REVIEW_FAILED: wave ${wave} failed review with no actionable fix (${oneLine(reasons.join('; '), 300)})`)
     // Snapshot for the $0 STALLED triage the next cycle runs before its Opus review.
-    const failedProofs = new Map<string, ProofFailure>()
+    const latest = this.reviewFacts.proof_failures
+    const failedProofs: Record<string, ProofFailure> = {}
     for (const proof of proofs) {
       if (proof.type === 'manual_check' || proof.exit_code === 0) continue
-      failedProofs.set(proof.id, this.lastProofFailures.get(proof.id) ?? { exit: proof.exit_code, digest: '' })
+      failedProofs[proof.id] = Object.prototype.hasOwnProperty.call(latest, proof.id) ? (latest[proof.id] as ProofFailure) : { exit: proof.exit_code, digest: '' }
     }
-    this.fixDispositions.clear()
     const waveFiles = entry.task_ids.flatMap(id => {
       const packet = packets.find(item => item.task_id === id)
       return packet === undefined ? [] : [...packet.edit_targets, ...packet.read_only_refs.map(stripLineRange)]
@@ -5677,16 +5708,18 @@ export class SwarmEngine {
       files.add(fix.file.trim().replace(/^\.\//, ''))
       citable.set(fix.outcome_id, files)
     }
-    this.triage = {
+    // #220: logged, so a restart after the fix cycle triages it as an uninterrupted run would.
+    await this.recordReviewFact(TRIAGE_KIND, {
+      action: 'OPEN',
       wave,
       cycle,
-      preFixTree: stagingTreeId(stagingWorktreePath(this.repoRoot)),
+      pre_fix_tree: stagingTreeId(stagingWorktreePath(this.repoRoot)),
       findings: [...new Set(effective.fixes.map(fix => fix.outcome_id))].sort(compareIds),
-      failedProofs,
-      handed: new Map(),
-      citable,
-    }
+      failed_proofs: failedProofs,
+      citable: Object.fromEntries([...citable].map(([id, files]) => [id, [...files]])),
+    })
     await this.runFixCycle(wave, cycle, effective.fixes)
+    await this.recordReviewFact(TRIAGE_KIND, { action: 'FIXED', wave, cycle })
     return false
   }
 
@@ -5851,7 +5884,8 @@ export class SwarmEngine {
         const taskId = `fix-w${wave}-c${cycle}-${start + offset + 1}`
         this.fixOwners.set(taskId, [...new Set(groupOwners.map(item => item.task_id))])
         const findingIds = [...new Set(items.map(fix => fix.outcome_id))].sort(compareIds)
-        if (this.triage?.wave === wave) this.triage.handed.set(taskId, new Set(findingIds))
+        const triage = this.reviewFacts.triage
+        if (triage?.wave === wave && triage.cycle === cycle) await this.recordReviewFact(FIX_DISPOSITION_KIND, { wave, cycle, task_id: taskId, findings: findingIds })
         const contract = truncateDeterministic(
           [
             options.joint === true
