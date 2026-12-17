@@ -22,8 +22,9 @@
 //
 // Predicted files and estimated size are hints from the caller: the import records them on each
 // ticket (#190), and `ledgerHints` (./hints.ts) reads them from the ledger, refusing a batchable
-// ticket that has none. Here a ticket with no hint predicts no files and has size 1. Predicted paths are normalised
-// (`path.posix.normalize`), so `./a.ts` and `a.ts` are one file; hints should be repo-relative.
+// ticket that has none. Here a ticket with no hint predicts no files and has size 1. Predicted
+// paths are normalised (`path.posix.normalize`), so `./a.ts` and `a.ts` are one file; hints should
+// be repo-relative.
 //
 // Batch ids: `B<n>`, numbered on from the highest `B<n>` the milestone has used. The ledger shows
 // only the batches tickets are in now; `assignBatch(numbers, null)` takes tickets out of one, so the

@@ -7,7 +7,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import type { CswarmEvent } from '../shared/events'
 import { project } from '../supervisor/kernel/project'
 import { planBatches } from '../supervisor/milestone/batcher'
-import { HINT_MAX_FILES, ledgerHints, predictedFiles, ticketHints } from '../supervisor/milestone/hints'
+import { HINT_MAX_FILES, LINE_MAX_CHARS, ledgerHints, predictedFiles, ticketHints } from '../supervisor/milestone/hints'
 import { openMilestoneModel } from '../supervisor/milestone/model'
 import type { MilestoneEventSink, MilestoneState } from '../supervisor/milestone/model'
 import { expectFailure, forbidNetwork } from './helpers'
@@ -32,7 +32,8 @@ describe('#190 predicted files from a ticket body', () => {
     const body = [
       'Fix `supervisor/milestone/batcher.ts` and `./README.md`, then supervisor/kernel/project.ts.',
       'Also touch `hints.ts`; see https://github.com/acme/widgets/blob/main/docs/page.md and docs/design.md.',
-      'Not files: `v0.2.0`, `npm run build`, `/etc/passwd`, `../outside.ts`, `src/*.ts`, `owner/name`, e.g. this.',
+      'Not files: `v0.2.0`, `npm run build`, `/etc/app.conf`, `../outside.ts`, `src/*.ts`, `owner/name`, e.g. this.',
+      'A query is no path: https://example.com/view?f=docs/query.md, but `lib/trailing.ts,` is one.',
       '```',
       'scripts/fenced.mjs',
       '```',
@@ -42,6 +43,7 @@ describe('#190 predicted files from a ticket body', () => {
       'README.md',
       'docs/design.md',
       'hints.ts',
+      'lib/trailing.ts',
       'spec/revamp-milestone-hints.spec.ts',
       'supervisor/kernel/project.ts',
       'supervisor/milestone/batcher.ts',
@@ -54,10 +56,23 @@ describe('#190 predicted files from a ticket body', () => {
   })
 
   it('caps the recorded files at HINT_MAX_FILES', () => {
-    const body = Array.from({ length: HINT_MAX_FILES + 20 }, (_, i) => `\`f${String(i).padStart(4, '0')}.ts\``).join(' ')
+    const body = Array.from({ length: HINT_MAX_FILES + 20 }, (_, i) => `\`f${String(i).padStart(4, '0')}.ts\``).join('\n')
     const files = predictedFiles(body)
     expect(files).toHaveLength(HINT_MAX_FILES)
     expect(files[0]).toBe('f0000.ts')
+  })
+
+  it('scans at most LINE_MAX_CHARS of a line, dropping the token the cap cuts', () => {
+    const cut = `${' '.repeat(LINE_MAX_CHARS - 9)}src/cut.tsx src/far.ts`
+    expect(predictedFiles(cut)).toEqual([])
+    expect(predictedFiles(cut.trimStart())).toEqual(['src/cut.tsx', 'src/far.ts'])
+  })
+
+  // #190 review: an unbounded URL scheme rescanned the rest of the line from every word start, so a
+  // 256 KB `a.a.a…` line took about 48 s. Bounded, it is linear: well inside the default test timeout.
+  it('a 256 KB line of word starts is scanned in linear time and names nothing', () => {
+    const line = 'a.'.repeat(128 * 1024)
+    expect(predictedFiles(line, [line.slice(0, 500)])).toEqual([])
   })
 
   it('recovers exactly the files a synthetic milestone ticket edits (#91 generator ground truth)', () => {

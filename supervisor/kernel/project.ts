@@ -19,7 +19,8 @@
 // Milestone model (#72, design §3.1, §3.5): the MILESTONE_* / TICKET_* events fold into
 // `milestone_state`, the durable ticket ledger: the milestone's status and every ticket's
 // {number, title, url, body_path, acceptance[], deps[], parent, epic, hints?, status, attempts,
-// evidence[], batch}. `hints` (#190) is the batcher's predicted files and size, recorded at import. It lives only in the log, so a restart, a lost session or a deleted cache rebuilds it by
+// evidence[], batch}. `hints` (#190) is the batcher's predicted files and size, recorded at
+// import. It lives only in the log, so a restart, a lost session or a deleted cache rebuilds it by
 // replay. Ticket and milestone moves are checked against the one table in shared/status.ts: an
 // illegal move throws INVARIANT, a malformed record ProjectionError (INVALID_EVENT). The writer side
 // (supervisor/milestone/model.ts) plans each event with this same reducer before it appends it.
