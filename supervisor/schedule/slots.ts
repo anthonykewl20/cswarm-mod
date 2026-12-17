@@ -10,11 +10,31 @@
 // marks it started and recomputes the ready-set. `nextToStart` returns at most one task for that
 // reason, and `fillSlots` loops over it, never over a whole ready-set.
 //
+// Admission reservation (#178). Given a priority input (#50), the pick walks the eligible set in
+// rank order instead of taking the ready-set in graph order. An overdue task that cannot start (a
+// running task holds one of its footprint keys, or a higher-ranked overdue task reserved one)
+// reserves its footprint: no task ranked below it starts if it shares a reserved key. The tasks
+// that hold its keys drain and it starts next; tasks that share no reserved key still take the free
+// slots meanwhile. A task that is not overdue reserves nothing.
+//
+// Starvation bound (N slots, `reservationBound`). Count scheduler ticks: each tick releases the
+// slots of the tasks that finished, then fills the free slots, and `now` advances by at least 1 per
+// tick and per start. Let every task hold its slot for at most D ticks, no failure or rate limit
+// shrink the window, and a task Z become eligible at tick t with E tasks eligible then (Z included).
+// Z starts by tick `t + max_wait + E * D`, whatever N:
+//   - Z is overdue by tick t + max_wait (its age grows by at least 1 a tick);
+//   - from then on only the K <= E - 1 overdue tasks ranked above Z (eligible at t already) may
+//     start holding a key of Z or take a slot ahead of it; every other task ranks below Z;
+//   - the tasks holding Z's keys when it went overdue release them within D ticks, and each of the
+//     K tasks above delays Z by at most D more (it holds Z's keys, or took the slot Z was due).
+//
 // Deterministic: no clock, no randomness; the same event sequence always gives the same windows.
 
 import { CswarmError } from '../support'
-import { readySet } from './dag'
+import { eligibleSet, readySet } from './dag'
 import type { ReadyProjection, TaskDag } from './dag'
+import { rankReady } from './priority'
+import type { PriorityInput } from './priority'
 
 export const DEFAULT_MAX_SLOTS = 3
 /** The window a run starts at, before any merge or failure (capped at max_slots). */
@@ -111,26 +131,67 @@ export class SlotWindow {
   }
 }
 
+/** What the admission walk decided: the task to start (if any) and the overdue tasks reserving their footprint ahead of it. */
+export type Admission = {
+  task_id: string | undefined
+  /** Overdue tasks ranked above the pick that cannot start, in rank order; their footprint keys are reserved. */
+  reserved: string[]
+}
+
 /**
- * The one task to start next: the first of the ready-set when a slot is free, else undefined.
+ * The admission walk (header): ranks the eligible set with `rankReady` and returns the first task
+ * that is ready, holds no slot and shares no key reserved by an overdue task ranked above it. Every
+ * eligible task needs a `ready_since` (`trackReadySince`); else PriorityError
+ * (INVALID_PRIORITY_INPUT). Pure.
+ */
+export function admitNext(dag: TaskDag, projection: ReadyProjection, priority: PriorityInput, holding: (taskId: string) => boolean = () => false): Admission {
+  const ready = new Set(readySet(dag, projection))
+  const reservedKeys = new Set<string>()
+  const reserved: string[] = []
+  for (const entry of rankReady(dag, eligibleSet(dag, projection), priority)) {
+    const footprint = dag.nodes.get(entry.task_id)?.footprint ?? []
+    if (ready.has(entry.task_id) && !holding(entry.task_id) && !footprint.some(key => reservedKeys.has(key))) return { task_id: entry.task_id, reserved }
+    if (!entry.overdue) continue
+    reserved.push(entry.task_id)
+    for (const key of footprint) reservedKeys.add(key)
+  }
+  return { task_id: undefined, reserved }
+}
+
+/**
+ * The one task to start next when a slot is free, else undefined. Without `priority`, the first of
+ * the ready-set; with it, the admission walk's pick (`admitNext`), which honours reservations.
  * Never more than one, because ready tasks may share footprint keys (#46): start it, mark it
  * started in the projection, and ask again.
  */
-export function nextToStart(dag: TaskDag, projection: ReadyProjection, slots: SlotWindow): string | undefined {
+export function nextToStart(dag: TaskDag, projection: ReadyProjection, slots: SlotWindow, priority?: PriorityInput): string | undefined {
   if (slots.free === 0) return undefined
+  if (priority !== undefined) return admitNext(dag, projection, priority, id => slots.has(id)).task_id
   return readySet(dag, projection).find(id => !slots.has(id))
 }
 
 /**
- * Starts ready tasks one at a time until the window is full or nothing is ready. `start` must take
- * the task's slot (as SpawnGate.admit does, synchronously) and return the projection with the task
- * started; the ready-set is recomputed against it before the next pick. Returns the started ids.
- * Throws USAGE when `start` takes no slot or leaves the task waiting to start.
+ * With N slots, the latest tick a task starts at, counted from the tick it became eligible, given
+ * `max_wait`, how many tasks (itself included) were eligible then and the most ticks a task holds
+ * its slot. Assumptions and argument in the header; independent of N.
  */
-export function fillSlots(dag: TaskDag, projection: ReadyProjection, slots: SlotWindow, start: (taskId: string) => ReadyProjection): string[] {
+export function reservationBound(maxWait: number, eligibleAtEntry: number, maxRunTicks: number): number {
+  return Math.max(0, maxWait) + Math.max(1, eligibleAtEntry) * Math.max(0, maxRunTicks)
+}
+
+/**
+ * Starts ready tasks one at a time until the window is full or nothing may start. `start` must take
+ * the task's slot (as SpawnGate.admit does, synchronously) and return the projection with the task
+ * started; the ready-set is recomputed against it before the next pick. `priority`, when given, is
+ * asked before every pick for that projection's input (advance `now`, re-track `ready_since`), and
+ * the picks honour reservations. Returns the started ids. Throws USAGE when `start` takes no slot or
+ * leaves the task waiting to start.
+ */
+export function fillSlots(dag: TaskDag, projection: ReadyProjection, slots: SlotWindow, start: (taskId: string) => ReadyProjection, priority?: (current: ReadyProjection) => PriorityInput): string[] {
   const started: string[] = []
   let current = projection
-  for (let id = nextToStart(dag, current, slots); id !== undefined; id = nextToStart(dag, current, slots)) {
+  const pick = (): string | undefined => nextToStart(dag, current, slots, priority?.(current))
+  for (let id = pick(); id !== undefined; id = pick()) {
     current = start(id)
     if (!slots.has(id)) throw new CswarmError('USAGE', `start(${id}) took no slot`)
     if (readySet(dag, current).includes(id)) throw new CswarmError('USAGE', `start(${id}) left the task waiting to start`)

@@ -25,9 +25,9 @@
 // bound is reached: decision `s` starts one task of those E; at most `max_wait - 1` newcomers start
 // before it is overdue; then only overdue tasks eligible at `s` already can rank above it.
 //
-// Not handled here (follow-up): with several slots, a task blocked while an overlapping task holds a
-// slot is guaranteed nothing, however overdue, until admission reserves a slot or its footprint for
-// it; newcomers with free footprints keep starting meanwhile.
+// Several slots: ranking alone guarantees a footprint-blocked task nothing, since newcomers that
+// overlap it keep taking the free slots. The admission reservation in slots.ts (#178) holds them
+// back and states the N-slot bound.
 //
 // Pure: no fs, no git, no clock, no randomness, and no input is changed. O(V + E) for the critical
 // paths, O(R log R) for the ranking.
