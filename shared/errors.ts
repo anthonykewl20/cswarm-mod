@@ -49,6 +49,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'ABORTED',
     // A runtime activity attempt aborted past its wall-clock deadline or its heartbeat idle window (§3.3).
     'ACTIVITY_IDLE',
+    // #12: start-up recovery found that a journaled activity's effect never happened; the key may run again.
+    'ACTIVITY_NOT_APPLIED',
     'ACTIVITY_TIMEOUT',
     'ALREADY_RUNNING',
     'BOARD_LOCK_TIMEOUT',

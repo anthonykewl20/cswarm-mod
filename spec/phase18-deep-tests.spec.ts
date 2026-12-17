@@ -43,7 +43,8 @@ import { measureTask } from '../supervisor/measure-task'
 import { main } from '../supervisor/cli'
 import { runDoctor } from '../supervisor/doctor'
 import { acquireBoardLock, archiveTerminalBoard, boardExists, boardLockPath, readBoard, updateBoard } from '../supervisor/board-store'
-import { stagingWorktreePath, workerBranchName, workerWorktreePath } from '../supervisor/worktree-manager'
+import { commitWorkerEditTargets, createWorkerWorktree, initStagingWorktree, mergeWorkerIntoStaging, stagingWorktreePath, workerBranchName, workerWorktreePath } from '../supervisor/worktree-manager'
+import { loadVerifiedPackets } from '../supervisor/packet-store'
 import { loadInjectedFiles, preInjectedOf } from '../supervisor/prompts'
 import { calledSignatureWindows } from '../shared/edit-slices'
 import { buildSymbolMap } from '../shared/symbol-index'
@@ -1043,5 +1044,41 @@ describe('25. resume and re-run refuse a staging branch holding a merge the boar
       draft.completed_commits.push(merge)
     })
     await expect(engineFor(repo, transport, []).runFromBoard()).resolves.toBeDefined()
+  })
+
+  // #12 (design §3.2): the merges above are refused because nothing proves them (a side commit by
+  // another author). The engine's own merge of the task's own commit is adopted on resume instead.
+  it('resume: the engine\'s own unrecorded merge of T1 is adopted; T1 is not run again and the review sees it', { timeout: SLOW }, async () => {
+    const { repo, transport } = await failedOnce()
+    await updateBoard(repo.root, draft => {
+      draft.status = 'APPROVED'
+      draft.wave_number = 0
+      const wave = draft.waves[0]
+      if (wave !== undefined) wave.phase = 'QUEUED'
+      delete draft.escalation
+      delete draft.supervisor_pid
+      delete draft.supervisor_start_ticks
+    })
+    const board = readBoard(repo.root)
+    const missionId = board.mission.mission_id
+    const task = loadVerifiedPackets(repo.root, board).packets.find(packet => packet.task_id === 'T1') as TaskPacket
+    await initStagingWorktree(repo.root, missionId, board.base_commit, { reuseExisting: true })
+    const worker = await createWorkerWorktree(repo.root, missionId, task.worker_id)
+    writeText(join(worker.worktreePath, 'src/a.js'), "export const a = 'adopted7x'\n")
+    await commitWorkerEditTargets(repo.root, missionId, task)
+    const merged = await mergeWorkerIntoStaging(repo.root, missionId, task)
+    const merge = merged.ok ? merged.mergedCommit : ''
+    const calls = transport.calls.length
+    await expect(engineFor(repo, transport, []).runFromBoard()).resolves.toBeDefined()
+    const after = readBoard(repo.root)
+    expect(after.tasks.T1?.status).toBe('DONE')
+    expect(after.completed_commits).toContain(merge)
+    const resumed = transport.calls.slice(calls)
+    expect(resumed.filter(call => call.role !== 'opus_reviewer' && call.role !== 'opus_orchestrator')).toEqual([])
+    const reviews = resumed.filter(call => call.role === 'opus_reviewer')
+    expect(reviews.length).toBeGreaterThan(0)
+    // Its wave diff (not only the cumulative one) holds the adopted merge: the wave is reviewed from its start.
+    const waveDiffBytes = Number(/current_wave_diff_bytes\\*":(\d+)/.exec(JSON.stringify(reviews[0]?.prompt))?.[1])
+    expect(waveDiffBytes).toBeGreaterThan(0)
   })
 })
