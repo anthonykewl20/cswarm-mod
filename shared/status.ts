@@ -7,6 +7,8 @@
 // Pure TypeScript: no Node built-ins, no npm imports. Runs in the Mod engine and in Node.
 import type { BoardStatus, TaskProgressStatus } from './schemas'
 import type { SwarmPhase } from '../types'
+import { ERROR_CLASSES } from './errors'
+import type { ErrorClass } from './errors'
 
 // ---------------------------------------------------------------------------------------------
 // Status sets
@@ -320,4 +322,232 @@ export function heldAbortHint(status: 'BLOCKED' | 'NEEDS_USER', missionId?: stri
       ? 'answer its question in Main Chat, then /swarm-reset archives it'
       : '/approve re-runs it when it FAILED or hit a rate limit; /swarm-reset archives it'
   return `Not aborted: ${what} already stopped ${status}. Aborting would erase its reason and re-run eligibility; ${next}`
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task outcomes and the retry ladder (#39, design §3.8)
+//
+// A v0.2 task moves only by a typed outcome, and each outcome names the one status it moves the
+// task to; TASK_TRANSITIONS above says from where. `planTaskTransition` and `applyTaskTransition`
+// are the one fold of task moves: the executor's machine (supervisor/exec/task-machine.ts) plans a
+// move before it appends its TASK_TRANSITION event, and the projection (supervisor/kernel/
+// project.ts) applies the same move again on replay. A move the table refuses never reaches the log
+// and never reaches a projected state: it throws INVARIANT.
+
+/**
+ * The retry ladder (design §3.8). `ladder_step` indexes this list: 0 is the first try, 1-4 the rungs
+ * a failure takes. The step never goes down, except that a requeue (redrive, an answer) starts over.
+ */
+export const TASK_LADDER_STEPS = ['FIRST_TRY', 'RETRY_SAME_WORKTREE', 'RETRY_FRESH', 'REDECOMPOSE', 'QUARANTINE'] as const
+export type TaskLadderStep = (typeof TASK_LADDER_STEPS)[number]
+
+/** Each outcome and the status it moves a task to. */
+const TASK_OUTCOME_TARGETS = {
+  /** The planner admitted the task (a new task: no earlier state). */
+  PLANNED: 'QUEUED',
+  /** `/milestone redrive` or an answered question. */
+  REQUEUED: 'QUEUED',
+  DEPS_MERGED: 'READY',
+  /** A retry rung's worker may start. */
+  RETRY_READY: 'READY',
+  /** A worker attempt started: the attempt count goes up by one. */
+  STARTED: 'RUNNING',
+  WORKER_FINISHED: 'GATED',
+  GATES_PASSED: 'IN_QUEUE',
+  MERGED: 'MERGED',
+  RETRY_SAME_WORKTREE: 'RETRYING',
+  RETRY_FRESH: 'RETRYING',
+  REDECOMPOSE: 'REDECOMPOSING',
+  QUARANTINE: 'QUARANTINED',
+  ASK_USER: 'NEEDS_USER',
+  /** The re-decomposed parent ends once its children are planned. */
+  SPLIT: 'CANCELLED',
+  CANCEL: 'CANCELLED',
+} as const satisfies Record<string, TaskStatus>
+
+export type TaskOutcomeType = keyof typeof TASK_OUTCOME_TARGETS
+export const TASK_OUTCOME_TYPES = Object.keys(TASK_OUTCOME_TARGETS) as TaskOutcomeType[]
+
+/** Outcomes that may leave only some of the statuses the table allows into their target. */
+const TASK_OUTCOME_SOURCES: { readonly [O in TaskOutcomeType]?: readonly TaskStatus[] } = {
+  DEPS_MERGED: ['QUEUED'],
+  RETRY_READY: ['RETRYING'],
+  SPLIT: ['REDECOMPOSING'],
+}
+
+/** A failure a ladder rung (or a question) answers: its class (shared/errors.ts), code and digest. */
+export type TaskFailure = { class: ErrorClass; code: string; digest: string }
+type TaskFailureOutcomeType = 'RETRY_SAME_WORKTREE' | 'RETRY_FRESH' | 'REDECOMPOSE' | 'QUARANTINE' | 'ASK_USER'
+
+/** Why a task moved. Every move carries one; the fields each type needs are checked on plan and on replay. */
+export type TaskOutcome =
+  | { type: 'PLANNED' | 'DEPS_MERGED' | 'RETRY_READY' | 'WORKER_FINISHED' | 'GATES_PASSED' }
+  | { type: 'STARTED'; worker_id: string }
+  | { type: 'MERGED'; commit: string }
+  | { type: TaskFailureOutcomeType; failure: TaskFailure }
+  | { type: 'SPLIT'; children: string[] }
+  | { type: 'CANCEL' | 'REQUEUED'; reason: string }
+
+/** One task move, as a TASK_TRANSITION event's `data`. `from` is null only for PLANNED. */
+export type TaskTransition = {
+  task_id: string
+  from: TaskStatus | null
+  to: TaskStatus
+  outcome: TaskOutcome
+  /** The task's attempt and ladder step after the move. */
+  attempt: number
+  ladder_step: number
+}
+
+/** A task as the transitions leave it. */
+export type TaskState = {
+  task_id: string
+  status: TaskStatus
+  /** Worker attempts started (READY -> RUNNING); 0 before the first. Never reset, so attempt-scoped ids never repeat. */
+  attempt: number
+  /** Index into TASK_LADDER_STEPS, and its name. */
+  ladder_step: number
+  ladder: TaskLadderStep
+  /** The outcome of the last move. */
+  outcome: TaskOutcomeType
+  /** The last failure a rung or a question answered; kept until the task is requeued. */
+  failure?: TaskFailure
+  /** Moves so far (PLANNED is the first). */
+  transitions: number
+}
+
+/** A malformed outcome or transition record (a supervisor bug or a damaged log): not a status move. */
+export class TaskOutcomeError extends Error {
+  readonly code = 'INVALID_EVENT' as const
+  constructor(message: string) {
+    super(message)
+    this.name = 'TaskOutcomeError'
+  }
+}
+
+/** A failure that would move the task down the retry ladder. Same INVARIANT class as any illegal move. */
+export class TaskLadderError extends StatusTransitionError {
+  constructor(from: TaskLadderStep, to: TaskLadderStep) {
+    super('task', from, to)
+    this.message = `illegal task ladder move ${from} -> ${to}: the ladder only climbs until a requeue`
+    this.name = 'TaskLadderError'
+  }
+}
+
+const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const OUTCOME_CODE = /^[A-Z][A-Z0-9_]{1,63}$/
+const COMMIT = /^[0-9a-f]{7,64}$/
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isText(value: unknown, max = 2_000): value is string {
+  return typeof value === 'string' && value.trim() !== '' && value.length <= max
+}
+
+function isOutcomeType(value: unknown): value is TaskOutcomeType {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(TASK_OUTCOME_TARGETS, value)
+}
+
+/** Why a value is not a well-formed TaskOutcome, or undefined when it is one. */
+export function taskOutcomeProblem(value: unknown): string | undefined {
+  if (!isPlainRecord(value)) return 'outcome: expected an object'
+  const type = value.type
+  if (!isOutcomeType(type)) return `outcome.type: ${JSON.stringify(type) ?? typeof type} is not a task outcome`
+  switch (type) {
+    case 'STARTED':
+      return isText(value.worker_id, 200) ? undefined : 'outcome.worker_id: expected a non-empty string'
+    case 'MERGED':
+      return typeof value.commit === 'string' && COMMIT.test(value.commit) ? undefined : 'outcome.commit: expected a commit sha'
+    case 'SPLIT':
+      return Array.isArray(value.children) && value.children.length > 0 && value.children.every(child => typeof child === 'string' && TASK_ID.test(child))
+        ? undefined
+        : 'outcome.children: expected one or more task ids'
+    case 'CANCEL':
+    case 'REQUEUED':
+      return isText(value.reason) ? undefined : 'outcome.reason: expected a non-empty string'
+    case 'RETRY_SAME_WORKTREE':
+    case 'RETRY_FRESH':
+    case 'REDECOMPOSE':
+    case 'QUARANTINE':
+    case 'ASK_USER': {
+      const failure = value.failure
+      if (!isPlainRecord(failure)) return 'outcome.failure: expected { class, code, digest }'
+      if (!(ERROR_CLASSES as readonly unknown[]).includes(failure.class)) return `outcome.failure.class: expected one of ${ERROR_CLASSES.join(' | ')}`
+      if (!(typeof failure.code === 'string' && OUTCOME_CODE.test(failure.code))) return 'outcome.failure.code: expected a failure code (A-Z, digits, _)'
+      return typeof failure.digest === 'string' ? undefined : 'outcome.failure.digest: expected a string'
+    }
+    default:
+      return undefined
+  }
+}
+
+/** The ladder rung a failure outcome takes, or undefined for an outcome that is not a rung. */
+function rungOf(type: TaskOutcomeType): number | undefined {
+  const step = (TASK_LADDER_STEPS as readonly string[]).indexOf(type)
+  return step > 0 ? step : undefined
+}
+
+/**
+ * The move `outcome` makes from `current` (undefined: a task with no state yet). Throws
+ * TaskOutcomeError for a malformed outcome or task id, StatusTransitionError (INVARIANT) for a move
+ * the table refuses (staying in place included) and TaskLadderError for a step down the ladder.
+ */
+export function planTaskTransition(current: TaskState | undefined, taskId: string, outcome: TaskOutcome): TaskTransition {
+  if (!(typeof taskId === 'string' && TASK_ID.test(taskId))) throw new TaskOutcomeError(`${JSON.stringify(taskId)} is not a task id`)
+  const problem = taskOutcomeProblem(outcome)
+  if (problem !== undefined) throw new TaskOutcomeError(`task ${taskId}: ${problem}`)
+  if (current !== undefined && current.task_id !== taskId) throw new TaskOutcomeError(`task ${taskId}: the state given is task ${current.task_id}'s`)
+  const to: TaskStatus = TASK_OUTCOME_TARGETS[outcome.type]
+  const from = current?.status ?? null
+  if (from === null) {
+    if (outcome.type !== 'PLANNED') throw new StatusTransitionError('task', 'none', to)
+    return { task_id: taskId, from, to, outcome, attempt: 0, ladder_step: 0 }
+  }
+  const sources = TASK_OUTCOME_SOURCES[outcome.type]
+  if (outcome.type === 'PLANNED' || !nextStatuses('task', from).includes(to) || (sources !== undefined && !sources.includes(from))) {
+    throw new StatusTransitionError('task', from, to)
+  }
+  let ladderStep = current!.ladder_step
+  const rung = rungOf(outcome.type)
+  if (rung !== undefined) {
+    if (rung < ladderStep) throw new TaskLadderError(TASK_LADDER_STEPS[ladderStep] as TaskLadderStep, TASK_LADDER_STEPS[rung] as TaskLadderStep)
+    ladderStep = rung
+  }
+  if (outcome.type === 'REQUEUED') ladderStep = 0
+  const attempt = current!.attempt + (outcome.type === 'STARTED' ? 1 : 0)
+  return { task_id: taskId, from, to, outcome, attempt, ladder_step: ladderStep }
+}
+
+/**
+ * The state a recorded move leaves (`current` undefined: the task had none). The record is checked
+ * as it was planned: its `from` must be the task's status, and its `to`, attempt and ladder step
+ * those the plan gives. Throws as planTaskTransition does; a record that disagrees with the plan is
+ * a TaskOutcomeError. Pure: neither argument is changed.
+ */
+export function applyTaskTransition(current: TaskState | undefined, record: unknown): TaskState {
+  if (!isPlainRecord(record)) throw new TaskOutcomeError('task transition: expected an object')
+  const taskId = record.task_id as string
+  const from = current?.status ?? null
+  if (record.from !== from) {
+    if (record.from !== null && !isStatus('task', record.from)) throw new TaskOutcomeError(`task ${String(taskId)}: from ${JSON.stringify(record.from)} is not a task status`)
+    throw new StatusTransitionError('task', String(record.from ?? 'none'), `${String(record.to)} (the task is ${from ?? 'none'})`)
+  }
+  const planned = planTaskTransition(current, taskId, record.outcome as TaskOutcome)
+  if (record.to !== planned.to || record.attempt !== planned.attempt || record.ladder_step !== planned.ladder_step) {
+    throw new TaskOutcomeError(`task ${taskId}: the record says ${String(record.to)}, attempt ${String(record.attempt)}, ladder step ${String(record.ladder_step)}; the move gives ${planned.to}, ${planned.attempt}, ${planned.ladder_step}`)
+  }
+  const outcome = planned.outcome
+  const failure = 'failure' in outcome ? { ...outcome.failure } : outcome.type === 'REQUEUED' ? undefined : current?.failure
+  return {
+    task_id: taskId,
+    status: planned.to,
+    attempt: planned.attempt,
+    ladder_step: planned.ladder_step,
+    ladder: TASK_LADDER_STEPS[planned.ladder_step] as TaskLadderStep,
+    outcome: outcome.type,
+    ...(failure === undefined ? {} : { failure: { ...failure } }),
+    transitions: (current?.transitions ?? 0) + 1,
+  }
 }
