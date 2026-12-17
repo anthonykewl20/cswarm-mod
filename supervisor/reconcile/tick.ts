@@ -38,6 +38,12 @@
 // question is asked once under `ask-plan`, while the other batches plan and run; PAUSED is FAILED
 // USAGE_WINDOW (the milestone pauses, the batches after it are left unstarted, and all plan again
 // once the pause ends); INVARIANT fails the milestone; the caller's cancel is a restart.
+// Each attempt is journaled under `task:<batch>:attempt:<n>:plan-try`, so the attempt count and the
+// reasons survive a restart (a process that dies mid-attempt spends that attempt). The NEEDS_USER
+// record keeps the newest reasons first and the last attempt's own class as `cause_class`.
+// Planning is serial across one launch: batches made ready in the same tick queue behind each other
+// (each up to K attempts × the attempt deadline), and their tickets show PLANNING while they wait.
+// Planning never blocks running: tasks of planned batches start meanwhile.
 //
 // Activities are ports (`ReconcileActivities`): the executor (#41), the merge queue (E6) and the
 // planner (#64) plug in there. Every one runs journaled (kernel/journal.ts) under
@@ -78,7 +84,7 @@ import { planBatches } from '../milestone/batcher'
 import { ledgerHints } from '../milestone/hints'
 import { openMilestoneModel } from '../milestone/model'
 import type { TicketRecord } from '../milestone/model'
-import { planBatches as planEachBatch, runPlannerActivity } from '../planner/activity'
+import { planBatches as planEachBatch, PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, PLANNER_REASONS_MAX, runPlannerActivity } from '../planner/activity'
 import type { PlannerResult } from '../planner/activity'
 import { systemClock } from '../runtime/activity'
 import type { ActivityClock, RetryPolicy } from '../runtime/activity'
@@ -97,7 +103,7 @@ import { CswarmError, messageOf } from '../support'
 import { attemptWorkerId } from '../worktree-manager'
 
 /** Journal steps the reconciler owns; any other open intent (a worker's worktree, a git step) is left to its owner. */
-export const RECONCILE_STEPS = { plan: 'plan', run: 'run', merge: 'merge', ask: 'ask', askPlan: 'ask-plan', askMerge: 'ask-merge' } as const
+export const RECONCILE_STEPS = { plan: 'plan', planTry: 'plan-try', run: 'run', merge: 'merge', ask: 'ask', askPlan: 'ask-plan', askMerge: 'ask-merge' } as const
 
 const ASK_STEPS: ReadonlySet<string> = new Set([RECONCILE_STEPS.ask, RECONCILE_STEPS.askPlan, RECONCILE_STEPS.askMerge])
 
@@ -105,6 +111,30 @@ const ASK_STEPS: ReadonlySet<string> = new Set([RECONCILE_STEPS.ask, RECONCILE_S
 const MAX_ROUNDS = 1_000
 
 const DIGEST_MAX = 500
+
+/** A PLAN_NEEDS_USER message's size: under the journal's recorded-message cap, so nothing is clipped there. */
+const PLAN_MESSAGE_MAX = 1_900
+
+function clipReason(text: string): string {
+  const line = text.replace(/\s+/g, ' ').trim()
+  return line.length <= PLANNER_REASON_MAX_CHARS ? line : `${line.slice(0, PLANNER_REASON_MAX_CHARS - 1)}…`
+}
+
+/**
+ * A batch's NEEDS_USER message: its reasons newest first, as many as fit PLAN_MESSAGE_MAX (the oldest
+ * are dropped), so the ticket, the journal record and the question's digest (its head) all keep the newest.
+ */
+function needsUserMessage(batch: string, attempts: number, reasons: readonly string[]): string {
+  const head = `batch ${batch} did not plan in ${attempts} attempt(s), newest reason first: `
+  const kept: string[] = []
+  let size = head.length
+  for (const reason of [...reasons].reverse()) {
+    if (kept.length > 0 && size + 3 + reason.length > PLAN_MESSAGE_MAX) break
+    kept.push(reason)
+    size += 3 + reason.length
+  }
+  return `${head}${kept.join(' | ')}`
+}
 
 /** A task as the planner returns it. `deps` are task ids of this or an earlier planned batch. */
 export type PlannedTask = {
@@ -132,6 +162,7 @@ export type ReconcileActivities = {
    * Plans a batch into tasks (the planner, #64): one planning attempt (1-based `attempt`), told why
    * the earlier attempts did not plan. A throw or a plan `checkPlan` refuses is an attempt that did not plan.
    */
+  // `resumes` and `admitted` (the TURNS/TOKENS checkpoint resume) are wired when the real planner is plugged in (#232/#64 follow-up).
   planBatch(input: { batch: string; tickets: TicketRecord[]; attempt: number; reasons: readonly string[] }, ctx: ReconcileContext): Promise<BatchPlanResult>
   /** Runs one worker attempt and its gates (the executor, #41); `ctx.signal` is the task's slot signal. */
   runTask(input: { task_id: string; batch: string; attempt: number; worker_id: string }, ctx: ReconcileContext): Promise<TaskResult>
@@ -531,6 +562,8 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       if (flights.has(entry.key) || stuck.has(entry.key)) continue
       const parts = parseJournalKey(entry.key)
       if (parts === undefined || !(Object.values(RECONCILE_STEPS) as string[]).includes(parts.step)) continue
+      // A planning attempt belongs to its batch's plan: while that runs here, the attempt is its own.
+      if (parts.step === RECONCILE_STEPS.planTry && flights.has(journalKey(parts.taskId, 1, RECONCILE_STEPS.plan))) continue
       if (parts.step === RECONCILE_STEPS.merge) {
         // Without the git port there is nothing to tell a merge that landed from one that did not:
         // left for a person, never settled FAILED and merged again (a double merge).
@@ -672,32 +705,76 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   }
 
   /**
-   * One batch planned by the planner activity (`signal` is its flight's). PLANNED returns the checked
-   * plan, which the journal records; any other end is thrown, classed, so the journal records it as
-   * the failure the next tick routes. `ended` receives the planner's end either way.
+   * A batch's spent planning attempts, rebuilt from the log (`task:<batch>:attempt:<n>:plan-try`),
+   * never from memory: attempts 1..`below`-1 whose record is FAILED (an intent a stopped process left
+   * open is settled FAILED ACTIVITY_NOT_APPLIED first: that attempt was spent). A usage-window failure
+   * did not spend its attempt: it runs again under the same number. Reasons are oldest first.
+   */
+  function spentPlanAttempts(batch: string, below = Infinity): { spent: number; reasons: string[]; causeClass?: string } {
+    const reasons: string[] = []
+    let causeClass: string | undefined
+    for (let n = 1; n < below; n++) {
+      const key = journalKey(batch, n, RECONCILE_STEPS.planTry)
+      let entry = journal.entry(key)
+      if (entry?.state === 'INTENT') {
+        try {
+          entry = journal.settle(key, { state: 'FAILED', error: interrupted(key) })
+        } catch {
+          // Still running in this process past its deadline (runActivity gave up on it): spent all the same.
+          reasons.push(clipReason(`attempt ${n}: ACTIVITY_TIMEOUT: still running past its deadline`))
+          continue
+        }
+      }
+      if (entry?.state !== 'FAILED' || entry.failure === undefined || entry.failure.class === ErrorClass.USAGE_WINDOW) return { spent: n - 1, reasons, ...(causeClass === undefined ? {} : { causeClass }) }
+      reasons.push(clipReason(`attempt ${n}: ${entry.failure.code}: ${entry.failure.message}`))
+      causeClass = entry.failure.class
+    }
+    return { spent: below - 1, reasons, ...(causeClass === undefined ? {} : { causeClass }) }
+  }
+
+  /**
+   * One batch planned by the planner activity (`signal` is its flight's). Each planning attempt runs
+   * journaled under its own `plan-try` key, numbered on from the attempts the log already holds, so a
+   * restart resumes the count (and the reasons) instead of starting again at 1. PLANNED returns the
+   * checked plan, which the journal records; any other end is thrown, classed, so the journal records
+   * it as the failure the next tick routes. `ended` receives the planner's end either way.
    */
   async function planOne(batch: string, tickets: TicketRecord[], signal: AbortSignal, ended: (result: PlannerResult<never>) => void): Promise<BatchPlanResult> {
     let plan: BatchPlanResult | undefined
     const knobs = options.planner ?? {}
-    const result = await runPlannerActivity<never>({
-      key: `batch:${batch}:plan`,
-      // The reconciler keeps no receipt log of its own: each attempt starts with no admitted receipts.
-      checkpoint: () => [],
-      attempt: async ctx => {
-        plan = checkPlan(batch, await activities.planBatch({ batch, tickets, attempt: ctx.attempt, reasons: ctx.reasons }, { signal: ctx.signal }), planned)
-        return { kind: 'PLANNED' }
-      },
-      ...(knobs.maxAttempts === undefined ? {} : { maxAttempts: knobs.maxAttempts }),
-      ...(knobs.retry === undefined ? {} : { retry: knobs.retry }),
-      ...(knobs.timeoutMs === undefined ? {} : { timeoutMs: knobs.timeoutMs }),
-      run: { signal, ...(knobs.clock === undefined ? {} : { clock: knobs.clock }) },
-    })
+    const k = Math.max(1, Math.floor(knobs.maxAttempts ?? PLANNER_MAX_ATTEMPTS))
+    const { spent } = spentPlanAttempts(batch)
+    const result: PlannerResult<never> =
+      spent >= k
+        ? { status: 'NEEDS_USER', attempts: spent, code: 'PLAN_NEEDS_USER', reasons: [] }
+        : await runPlannerActivity<never>({
+            key: `batch:${batch}:plan`,
+            // The reconciler keeps no receipt log of its own: each attempt starts with no admitted receipts.
+            checkpoint: () => [],
+            attempt: async ctx => {
+              const n = spent + ctx.attempt
+              const { reasons } = spentPlanAttempts(batch, n)
+              const value = await journal.withIntent(journalKey(batch, n, RECONCILE_STEPS.planTry), async () =>
+                checkPlan(batch, await activities.planBatch({ batch, tickets, attempt: n, reasons }, { signal: ctx.signal }), planned),
+              )
+              plan = value
+              return { kind: 'PLANNED' }
+            },
+            maxAttempts: k - spent,
+            ...(knobs.retry === undefined ? {} : { retry: knobs.retry }),
+            ...(knobs.timeoutMs === undefined ? {} : { timeoutMs: knobs.timeoutMs }),
+            run: { signal, ...(knobs.clock === undefined ? {} : { clock: knobs.clock }) },
+          })
     ended(result)
     switch (result.status) {
       case 'PLANNED':
         return plan as BatchPlanResult
-      case 'NEEDS_USER':
-        throw new CswarmError(result.code, `batch ${batch} did not plan in ${result.attempts} attempt(s): ${result.reasons.join(' | ')}`)
+      case 'NEEDS_USER': {
+        // The reasons and the attempt count are the log's (every attempt, across restarts), not this run's.
+        const tried = spentPlanAttempts(batch)
+        const reasons = tried.reasons.length === 0 ? result.reasons : tried.reasons.slice(-PLANNER_REASONS_MAX)
+        throw Object.assign(new CswarmError(result.code, needsUserMessage(batch, Math.max(tried.spent, result.attempts), reasons)), tried.causeClass === undefined ? {} : { cause_class: tried.causeClass })
+      }
       case 'PAUSED':
         throw Object.assign(new CswarmError(result.code, result.message), { class: ErrorClass.USAGE_WINDOW })
       case 'FAILED':

@@ -863,12 +863,66 @@ describe('#233 reconciler plans batches through planBatches', () => {
     // Each attempt is told why the earlier ones did not plan.
     expect(seen.filter(call => call.batch === 'B1').map(call => [call.attempt, call.reasons.length])).toEqual(Array.from({ length: k }, (_, i) => [i + 1, i]))
     expect(finalStates(dir)).toMatchObject({ tickets: { 1: 'NEEDS_USER', 3: 'DONE' }, tasks: { t3: 'MERGED' } })
-    const failed = [...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_FAILED' && event.key === 'task:B1:attempt:1:plan').map(event => [event.data.code, event.data.class])
-    expect(failed).toEqual([['PLAN_NEEDS_USER', 'PREREQUISITE']])
+    const failedOf = (key: string) => [...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_FAILED' && event.key === key).map(event => [event.data.code, event.data.class, event.data.cause_class])
+    // Routed as a question (PREREQUISITE); the attempts' own class is kept beside it.
+    expect(failedOf('task:B1:attempt:1:plan')).toEqual([['PLAN_NEEDS_USER', 'PREREQUISITE', 'TASK_FAULT']])
+    // B1 needing the user never stopped B2: its one plan ran through, nothing interrupted it.
+    expect(failedOf('task:B2:attempt:1:plan')).toEqual([])
     const reasons = ticketReasons(dir, 1, 'NEEDS_USER')
     expect(reasons).toHaveLength(1)
     expectNames(reasons[0] as string, 'PLAN_NEEDS_USER', ...Array.from({ length: k }, (_, i) => `refusal${i + 1}`))
     expect(s.calls.ask).toEqual(['B1'])
+  })
+
+  it('a restart resumes the attempt count and the reasons from the log: NEEDS_USER after K attempts in all', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    // Attempt 1 does not plan; attempt 2 is running when the process stops.
+    const s1 = script({ plan: (_, n) => (n === 1 ? failure('INVALID_BATCH_PLAN', 'refusal1') : 'hang') })
+    reconciler(log, s1, clock).tick()
+    await flush()
+    expect(s1.calls.plan).toEqual(['B1', 'B1'])
+    log.close()
+
+    const reopened = openLog(dir, clock)
+    const s2 = script({ plan: (_, n) => failure('INVALID_BATCH_PLAN', `again${n}`) })
+    const seen = recordPlans(s2)
+    await reconciler(reopened, s2, clock).run()
+    reopened.close()
+
+    const k = PLANNER_MAX_ATTEMPTS
+    // Numbered on from the log, told why attempts 1 and 2 did not plan; K attempts in all, not K more.
+    expect(seen.map(call => [call.attempt, call.reasons.length])).toEqual([[k, k - 1]])
+    expectNames(seen[0]?.reasons.join(' ') ?? '', 'refusal1', 'ACTIVITY_NOT_APPLIED')
+    const tries = [...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_FAILED' && String(event.key).endsWith(':plan-try')).map(event => event.key)
+    expect(tries).toEqual(Array.from({ length: k }, (_, i) => `task:B1:attempt:${i + 1}:plan-try`))
+    expect([finalStates(dir).tickets, s2.calls.ask]).toEqual([{ 1: 'NEEDS_USER' }, ['B1']])
+    expectNames(ticketReasons(dir, 1, 'NEEDS_USER').join(' '), 'refusal1', 'again1')
+  })
+
+  it('keeps the newest reasons when they do not all fit: the record and the question both show the last attempt', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, [{ number: 1, epic: 10, deps: [] }])
+    const s = script({ plan: (_, n) => failure('INVALID_BATCH_PLAN', `refusal${n} ${'x'.repeat(380)}`) })
+    const digests: string[] = []
+    const ask = s.activities.ask
+    s.activities.ask = (input, ctx) => {
+      digests.push(input.failure?.digest ?? '')
+      return ask(input, ctx)
+    }
+    await reconciler(log, s, clock, { planner: { maxAttempts: 6 } }).run()
+    log.close()
+
+    expect(s.calls.plan).toHaveLength(6)
+    const recorded = [...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_FAILED' && event.key === 'task:B1:attempt:1:plan').map(event => String(event.data.message))
+    expect(recorded).toHaveLength(1)
+    expect(digests).toHaveLength(1)
+    expectNames(recorded[0] as string, 'refusal6', 'refusal5')
+    expectNames(digests[0] as string, 'refusal6')
   })
 
   it('is idempotent: ticks while a batch is between attempts, and after it is NEEDS_USER, neither re-plan nor re-ask', async () => {
