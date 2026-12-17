@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path'
 
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { thrownText } from '../shared/safe-json'
+import { ErrorClass, classOfCode } from '../shared/errors'
 import { guardSwarmEvent } from '../shared/events'
 import { heldAbortHint, isHeldForUser, isStatus, isTerminal } from '../shared/status'
 import {
@@ -185,7 +186,7 @@ import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { recordAdvisories, taskAdvisories } from './advisory-stats'
 import { planWaves, receiptPath, recordPlanReceipt, replanRemainingWaves, workerIdOf } from './plan-waves'
-import { PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, readPlanCheckpoint, revokePlanReceipts, runPlannerActivity } from './planner/activity'
+import { PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, PLANNER_TRANSIENT_RETRY, readPlanCheckpoint, revokePlanReceipts, runPlannerActivity } from './planner/activity'
 import type { PlannerAttemptContext, PlannerAttemptEnd } from './planner/activity'
 import { candidateOfPacket } from './planner/normalize'
 import type { NormalizeMeasure } from './planner/normalize'
@@ -223,7 +224,7 @@ import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, modelProves, o
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRun, OneWayProofs, OneWayRevert } from './one-way-proof'
 import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
-import { CswarmError, ensureSwarmDir, git, isUsageWindowText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
+import { CswarmError, PLUGIN_ROOT, ensureSwarmDir, git, isUsageWindowText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { confirmReceipt } from './property-receipt'
 import type { ReceiptCheckInput, ReceiptVerdict } from './property-receipt'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
@@ -672,6 +673,18 @@ function describeRefusalUnsafe(source: unknown): string {
 export const PLAN_NEEDS_USER_DECISION = 'PLAN_NEEDS_USER'
 /** The most characters a PLAN_NEEDS_USER stop reason keeps (the old PLAN_NOT_WRITTEN bound). */
 const PLAN_NEEDS_USER_REASON_MAX = 500
+/** #232 review: the exact terminal command that re-runs a planning stop (the mod offers no re-run for one). */
+export function planRerunCommand(repoRoot: string): string {
+  return `node ${JSON.stringify(join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs'))} run --repo ${JSON.stringify(repoRoot)} --rerun-failed`
+}
+/**
+ * #232 review: one planning attempt's wall-clock deadline. The orchestrator never had one (its turn
+ * and context caps end it), so the planner activity gets the longest delay a timer holds, not its
+ * 60-minute default: a timed-out attempt's session could still be cleaning up when the next began.
+ */
+const PLANNING_ATTEMPT_TIMEOUT_MS = 2 ** 31 - 1
+/** The classes a planning tool failure parks at once (design §3.3): only the user can clear them. */
+const PLAN_TOOL_NEEDS_USER_CLASSES: ReadonlySet<string> = new Set([ErrorClass.SYSTEMIC, ErrorClass.PREREQUISITE])
 
 /** The last refusal in time with the turn it came in and the run that received it. */
 function describeLast(last: { runId: string; turn: number; max: number; text: string }): string {
@@ -770,6 +783,8 @@ export class SwarmEngine {
   private resumeSuffix = ''
   /** #232: '-rerun1' when this run re-runs a planning stop (PLAN_NEEDS_USER): initial planning resumes from its receipts under it. */
   private planRerunSuffix = ''
+  /** #232 review: SYSTEMIC / PREREQUISITE failures a planning tool raised, rethrown to the planner activity. */
+  private readonly planToolFailures = new WeakSet<object>()
   /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
   private planRefusals = 0
   private missionRowWritten = false
@@ -1018,12 +1033,14 @@ export class SwarmEngine {
 
   /**
    * v0.2 #13 (design §3.2): the one replay path. `run --from-board` and `run --rerun-failed` are its
-   * aliases: a FAILED run (or a rate limit) is re-run once (rerunFailed), any other board resumes.
+   * aliases: a FAILED run (or a rate limit, or a planning stop) is re-run once (rerunFailed), any other board resumes.
    */
   async resume(): Promise<EngineResult> {
     await this.healBoardFiles()
-    const status = readBoard(this.repoRoot).status
-    return status === 'FAILED' || status === 'BLOCKED' ? this.rerunFailed() : this.runFromBoard()
+    const board = readBoard(this.repoRoot)
+    // #232: a planning stop (NEEDS_USER PLAN_NEEDS_USER) is re-run too; rerunFailed keeps its guards (wave 0, once).
+    const planStop = board.status === 'NEEDS_USER' && failureCodeOf(board.escalation?.reason ?? '') === 'PLAN_NEEDS_USER'
+    return board.status === 'FAILED' || board.status === 'BLOCKED' || planStop ? this.rerunFailed() : this.runFromBoard()
   }
 
   /**
@@ -1930,12 +1947,18 @@ export class SwarmEngine {
     const result = await runPlannerActivity<{ stop: Stop } | { thrown: unknown }>({
       key: `plan:${this.missionId}:${baseId}`,
       maxAttempts: options.maxAttempts ?? PLANNER_MAX_ATTEMPTS,
+      // #232 review: an attempt is one orchestrator session under one run id. The activity never
+      // re-runs it (the session's own model retries handle a TRANSIENT failure), so no ledger row is
+      // written twice; and no wall-clock cap the orchestrator did not have (PLANNING_ATTEMPT_TIMEOUT_MS).
+      retry: { ...PLANNER_TRANSIENT_RETRY, maxAttempts: 1 },
+      timeoutMs: PLANNING_ATTEMPT_TIMEOUT_MS,
       // A receipt log that cannot be read resumes nothing: the attempt re-measures, and its own
       // receipt writes refuse loudly (PLAN_RECEIPT_WRITE_FAILED) if the log is truly broken.
       checkpoint: () => {
         try {
           return readPlanCheckpoint(this.repoRoot, this.missionId, id => ownRun.test(id))
-        } catch {
+        } catch (error) {
+          this.emit({ type: 'PROGRESS', wave_number: 0, message: oneLine(`${baseId}: the plan receipt log is unreadable, so this planning attempt resumes no receipts (${messageOf(error)})`, 200) })
           return []
         }
       },
@@ -1956,6 +1979,9 @@ export class SwarmEngine {
             },
           })
         } catch (error) {
+          // A SYSTEMIC or PREREQUISITE failure inside the planning tools goes to the activity, which
+          // parks planning NEEDS_USER at once (design §3.3): another session would hit it again.
+          if (this.planToolFailures.has(error as object)) throw error
           // The engine's own failures end planning exactly as they always did: thrown to the caller.
           return { kind: 'STOPPED', stop: error instanceof Stop ? { stop: error } : { thrown: error } }
         }
@@ -1985,7 +2011,7 @@ export class SwarmEngine {
     const head = `${baseId}: ${plural(attempts, 'planning attempt')} wrote no plan`
     const next =
       initial.kind === 'INITIAL'
-        ? 'No worker started. Fix the cause in Main Chat if it needs you, then re-run with --rerun-failed (it resumes from the admitted receipts), or /swarm-reset and stage a clean batch.'
+        ? `No worker started. Fix the cause in Main Chat if it needs you, then re-run it from a terminal (it resumes from the admitted receipts; /approve does not re-run a planning stop): ${planRerunCommand(this.repoRoot)}. Or /swarm-reset and stage a clean batch.`
         : 'The merged waves are kept on the staging branch. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch for the rest.'
     // The reason carries the last attempt's why (bounded like every stop reason); the board decision above keeps them all.
     return new Stop('NEEDS_USER', oneLine(`PLAN_NEEDS_USER: ${head}; the last: ${reasons.at(-1) ?? 'no reason recorded'}`, PLAN_NEEDS_USER_REASON_MAX), undefined, undefined, clipAtWord(`${PLAN_NEEDS_USER_DECISION}: ${head}. The last: ${reasons.at(-1) ?? 'no reason recorded'}. ${next}`, 1_500))
@@ -2062,6 +2088,14 @@ export class SwarmEngine {
     // it a tool error it can only spend its turns on.
     const outageStop = new AbortController()
     let outage: Stop | undefined
+    // #232 review: a SYSTEMIC or PREREQUISITE tool failure (an unwritable receipt log) ends this session
+    // at once; the attempt rethrows it so planning parks NEEDS_USER instead of spending more sessions.
+    let toolFailure: CswarmError | undefined
+    const noteToolFailure = (error: unknown): void => {
+      if (!(error instanceof CswarmError) || !PLAN_TOOL_NEEDS_USER_CLASSES.has(classOfCode(error.code)) || this.controller.signal.aborted) return
+      toolFailure ??= error
+      outageStop.abort(error.message)
+    }
     const result = await this.runAgent({
       role: 'opus_orchestrator',
       agentRunId: runId,
@@ -2129,6 +2163,7 @@ export class SwarmEngine {
               outage ??= error
               outageStop.abort(error.reason)
             }
+            noteToolFailure(error)
             throw error
           }
         },
@@ -2145,6 +2180,7 @@ export class SwarmEngine {
               outage ??= error
               outageStop.abort(error.reason)
             }
+            noteToolFailure(error)
             const codes = this.notePlanCheckIssues(error)
             if (codes.length > 0) {
               this.planRefusals++
@@ -2173,6 +2209,10 @@ export class SwarmEngine {
     const entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : unplanned && result.ledgerEntry.lifecycle_status === 'DONE' ? { ...result.ledgerEntry, lifecycle_status: 'FAILED' as const } : result.ledgerEntry
     await this.recordLedger(entry)
     if (planned || result.planned === true) return { kind: 'PLANNED' }
+    if (toolFailure !== undefined && !this.controller.signal.aborted) {
+      this.planToolFailures.add(toolFailure)
+      throw toolFailure
+    }
     if (outage !== undefined && !this.controller.signal.aborted) return stop(outage)
     if (result.planBlocker !== undefined) {
       const blocker = result.planBlocker
@@ -2212,7 +2252,8 @@ export class SwarmEngine {
     })
     this.emit({ type: 'PROGRESS', wave_number: 0, message: oneLine(`${runId} reached its soft cap; a fresh orchestrator continues from its checkpoint`) })
     input.carry({ runId, decisions: carriedDecisions, softCap: true })
-    return { kind: 'EXHAUSTED', limit: 'TURNS', reasons: [oneLine(`${runId} reached its context soft cap${last === undefined ? '' : `; ${describeLast(last)}`}`, PLANNER_REASON_MAX_CHARS)] }
+    // A context soft cap is a token limit: the activity labels the attempt "ran out of tokens".
+    return { kind: 'EXHAUSTED', limit: 'TOKENS', reasons: [oneLine(`${runId} reached its context soft cap${last === undefined ? '' : `; ${describeLast(last)}`}`, PLANNER_REASON_MAX_CHARS)] }
   }
 
   /** v0.1.16 Michelin: orch-w1's `<PLAN_SCAFFOLD>` digest ($0); undefined when it cannot be built. */

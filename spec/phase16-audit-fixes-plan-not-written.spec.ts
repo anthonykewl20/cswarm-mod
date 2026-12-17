@@ -442,7 +442,8 @@ describe('details, attribution and visibility', () => {
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
     // Each attempt's reason names its own session; the refusal names orch-w1, the run that received it.
     const [marker, first, ...rest] = planDecision(run.board).reasons
-    expect(marker).toBe('attempt 1: ran out of turns')
+    // #232 review: a context soft cap is a token limit, not a turn limit.
+    expect(marker).toBe('attempt 1: ran out of tokens')
     expect(readWhy(first)).toEqual({ run: 'orch-w1', noPlan: false, softCap: true, last: { turn: 1, of: 8, run: 'orch-w1', text: expect.any(String) } })
     expect(readRefusal(readWhy(first).last?.text).codes).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
     // The continuations received no refusal, so none is pinned on them.
@@ -824,9 +825,17 @@ describe('end to end on the real transport', () => {
     mkdirSync(join(repo.root, '.swarm', 'plan-receipts'), { recursive: true })
     writeFileSync(join(repo.root, '.swarm', 'plan-receipts', MISSION_ID), 'not a log\n')
     const sdk = scriptedSdk([{ turn: true }, { call: 'measure_task', args: { candidate: cand('T1', { produces_proofs: ['PR-1'] }) } }, { turn: true }], '{"status":"PLANNING"}')
-    const result = await engineFor(repo, new SdkAgentTransport({ sdkQueryFn: sdk.query, mcpServerFactory: sdk.factory }), []).runMission(mission())
-    expect(result.status).toBe('NEEDS_USER')
-    expect(lastCodes(result.reason)).toEqual(['PLAN_RECEIPT_WRITE_FAILED'])
-    expectNames(readStop(result.reason).last!.text, 'T1', 'PLAN_RECEIPT', 'ADMIT')
+    let sessions = 0
+    const query = ((args: never) => { sessions += 1; return sdk.query(args) }) as SdkQueryFn
+    const events: SwarmEvent[] = []
+    const result = await engineFor(repo, new SdkAgentTransport({ sdkQueryFn: query, mcpServerFactory: sdk.factory }), events).runMission(mission())
+    // The unreadable log's checkpoint is reported, not swallowed: one PROGRESS naming the attempt and the log path.
+    expect(ofType(events, 'PROGRESS').filter(event => event.message.startsWith('orch-w1: ') && event.message.includes(join('plan-receipts', MISSION_ID)))).toHaveLength(1)
+    // #232 review: the write failure is SYSTEMIC, so the planner activity parks NEEDS_USER after this one session.
+    expect([result.status, sessions]).toEqual(['NEEDS_USER', 1])
+    const decision = planDecision(readBoard(repo.root))
+    expect(decision.reasons).toHaveLength(1)
+    expect(fieldsOf(/^attempt (\d+): ([A-Z_]+): /, decision.reasons[0])).toEqual(['1', 'PLAN_RECEIPT_WRITE_FAILED'])
+    expectNames(decision.reasons[0] ?? '', 'T1', 'PLAN_RECEIPT', 'ADMIT')
   })
 })

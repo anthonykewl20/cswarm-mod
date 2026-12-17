@@ -2,12 +2,13 @@
 // attempts that run out of turns end the run NEEDS_USER PLAN_NEEDS_USER with each attempt's reasons,
 // never a BLOCKED PLAN_NOT_WRITTEN stop, and --rerun-failed plans again from the PLAN_RECEIPT
 // checkpoint: the re-run's first orchestrator is a continuation that holds the receipts already admitted.
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import { readBoard } from '../supervisor/board-store'
 import { readPlanReceipts } from '../supervisor/plan-waves'
 import { PLANNER_MAX_ATTEMPTS } from '../supervisor/planner/activity'
-import { PLAN_NEEDS_USER_DECISION } from '../supervisor/swarm-engine'
+import { main } from '../supervisor/cli'
+import { PLAN_NEEDS_USER_DECISION, planRerunCommand } from '../supervisor/swarm-engine'
 import type { AgentTransportRequest, AgentTransportResult } from '../supervisor/transport'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, ofType, planVia, repoWith } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
@@ -90,6 +91,32 @@ describe('engine planning goes through the planner activity (#232)', () => {
     const resumed = transport.orchestrators()[3]!.prompt.userMessage
     expect(modeOf(resumed)).toEqual(['CONTINUATION', 'orch-w1-cont2/NO_PLAN'])
     expect((jsonLine(resumed, 'ADMITTED_RECEIPTS') as { task_id: string; receipt_hash: string }[]).map(item => [item.task_id, item.receipt_hash])).toEqual([['T1', hash]])
+    expect(readBoard(repo.root).status).toBe('DONE')
+  })
+
+  // #232 review: `run --rerun-failed` (and the mod's terminal command) go through resume(), which must
+  // send a planning stop to the re-run rather than to the planned-board replay (BOARD_NOT_PLANNED).
+  it.each(['run --rerun-failed', 'resume'])('the CLI `%s` re-runs a planning stop to DONE, the command its question names', { timeout: SLOW }, async command => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const transport = new TurnLimitedTransport(new Set([1, 2, 3]))
+    const events: Parameters<typeof engineFor>[2] = []
+    const first = await engineFor(repo, transport, events).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(first.status).toBe('NEEDS_USER')
+    const question = ofType(events, 'NEEDS_USER')[0]?.question ?? ''
+    expect(question.includes(planRerunCommand(repo.root))).toBe(true)
+    expect(planRerunCommand(repo.root).split(' ').slice(-1)).toEqual(['--rerun-failed'])
+    const argv = command.split(' ')
+    const lines: string[] = []
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => (lines.push(String(chunk)), true))
+    let code: number
+    try {
+      code = await main([argv[0] as string, '--repo', repo.root, ...argv.slice(1), '--offline-fallback'], { transport, cacheStaggerMs: 0, handleSignals: false })
+    } finally {
+      out.mockRestore()
+    }
+    const results = lines.join('').split('\n').filter(line => line.startsWith('{"result"')).map(line => (JSON.parse(line) as { result: unknown }).result)
+    expect([code, results]).toEqual([0, [{ status: 'DONE' }]])
+    expect(transport.ids().slice(3)).toEqual(['orch-w1-rerun1', 'w1-T1-rerun1', 'reviewer-w1'])
     expect(readBoard(repo.root).status).toBe('DONE')
   })
 

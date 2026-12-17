@@ -305,7 +305,7 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
 describe('P1-9-fix F2/F5: setup-time BLOCKED outcomes and re-runs', () => {
   const giveUp = () => new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'BLOCKED', reason: 'no plan' } }) })
 
-  it('P1-9i: re-running a BLOCKED 0-commit mission (v0.1.17 audit: no STAGING_BRANCH_EXISTS) writes a second row, run_seq 2, rejections carried, its own tokens only', { timeout: SLOW }, async () => {
+  it('P1-9i: re-running a NEEDS_USER planning-stop 0-commit mission (v0.1.17 audit: no STAGING_BRANCH_EXISTS) writes a second row, run_seq 2, rejections carried, its own tokens only', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const first = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
     expect(first.result.status).toBe('NEEDS_USER')
@@ -345,7 +345,7 @@ describe('P1-9-fix F1/F7: readers surface mission rows', () => {
     return repo
   }
 
-  it('P1-9k: analyze-telemetry reports a blocked-only mission (never "No telemetry yet") and the line accounting adds up', { timeout: SLOW }, async () => {
+  it('P1-9k: analyze-telemetry reports a planning-stop-only (NEEDS_USER) mission (never "No telemetry yet") and the line accounting adds up', { timeout: SLOW }, async () => {
     const repo = await blockedRepo()
     const report = analyzeTelemetry({ repo: repo.root })
     expect(report.total_records).toBe(0)
@@ -358,7 +358,7 @@ describe('P1-9-fix F1/F7: readers surface mission rows', () => {
     expect(report.raw_lines).toBe((report.total_records ?? 0) + (report.duplicates_dropped ?? 0) + (report.mission_rows ?? 0) + report.malformed_lines)
   })
 
-  it('P1-9l: analyze-telemetry mission FPY and counts cover DONE and BLOCKED missions together', { timeout: SLOW }, async () => {
+  it('P1-9l: analyze-telemetry mission FPY and counts cover DONE and NEEDS_USER missions together', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     await runMission(repo, limiterMission('m-clean'), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
     await runMission(repo, limiterMission('m-blocked'), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
@@ -367,7 +367,7 @@ describe('P1-9-fix F1/F7: readers surface mission rows', () => {
     expect(report.raw_lines).toBe(report.total_records + (report.duplicates_dropped ?? 0) + (report.mission_rows ?? 0) + report.malformed_lines)
   })
 
-  it('P1-9m: the HTML report shows the mission outcome counts for a blocked mission with no attempt rows', { timeout: SLOW }, async () => {
+  it('P1-9m: the HTML report shows the mission outcome counts for a NEEDS_USER planning-stop mission with no attempt rows', { timeout: SLOW }, async () => {
     const repo = await blockedRepo()
     const rows = readTelemetryOutcomes(outcomesPath(repo.root)).missions
     const html = renderRunReport(readBoard(repo.root), [], null, undefined, [], rows)
@@ -400,7 +400,7 @@ const MANUAL = async (): Promise<{ repo: TempRepo; run: Awaited<ReturnType<typeo
 const goodRow = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ record_kind: 'mission', mission_id: 'csv-export', recorded_at: '2026-12-12T10:00:00.000Z', run_seq: 1, terminal_status: 'BLOCKED', failure_code: 'PLAN_NOT_WRITTEN', plan_check_rejections: 0, orch_tokens: 0, first_pass_yield: null, rework_tokens: 0, ...over })
 
 describe('P1-9 fix2 F1: the mission row is written before report.html', () => {
-  it('P1-9n: report.html of a BLOCKED run shows its mission row; of a DONE re-run shows the DONE run 2, not the stale BLOCKED one', { timeout: SLOW }, async () => {
+  it('P1-9n: report.html of a NEEDS_USER planning-stop run shows its mission row; of a DONE re-run shows the DONE run 2, not the stale NEEDS_USER one', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const first = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
     expect(first.result.status).toBe('NEEDS_USER')

@@ -24,7 +24,7 @@ import type { PlannerAttemptContext, PlannerAttemptEnd, PlannerResult } from '..
 import { buildOrchestratorPrompt, waveReplanContextOf } from '../supervisor/prompts'
 import type { ActivityClock } from '../supervisor/runtime/activity'
 import { CswarmError } from '../supervisor/support'
-import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import { cleanupTemp, expectNames, forbidNetwork, tempDir, textOfBytes } from './helpers'
 
 forbidNetwork()
@@ -252,7 +252,9 @@ describe('a MUST_SPLIT revokes the task\'s earlier receipt in the checkpoint', (
     expect(kinds).toEqual(['PLAN_RECEIPT', 'PLAN_RECEIPT_REVOKED', 'PLAN_RECEIPT'])
   })
 
-  it('a revoke that cannot be written leaves the receipt offered to the continuation, as the log still has it', { timeout: SLOW }, async () => {
+  // #232 review: an unwritable receipt log is SYSTEMIC, so planning parks NEEDS_USER at once (no third
+  // session); the --rerun-failed of that stop is offered the receipt, as the log still has it.
+  it('a revoke that cannot be written parks planning NEEDS_USER at once and leaves the receipt offered to the re-run, as the log still has it', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/big.ts': textOfBytes(100_000), 'src/a.ts': 'export const a = 0\n' })
     const t1 = cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })
     const logDir = join(repo.root, '.swarm', 'plan-receipts', MISSION_ID)
@@ -285,9 +287,13 @@ describe('a MUST_SPLIT revokes the task\'s earlier receipt in the checkpoint', (
       },
     })
     const { result } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
-    expect(result.status).toBe('DONE')
+    expect([result.status, result.reason?.split(': ')[0]]).toEqual(['NEEDS_USER', 'PLAN_NEEDS_USER'])
     expect(refusal).toBe('PLAN_RECEIPT_WRITE_FAILED')
-    expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w1-cont', 'orch-w1-cont2'])
+    expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w1-cont'])
+    expect([...readEventLog(logDir)].map(event => event.kind)).toEqual(['PLAN_RECEIPT'])
+    const rerun = await engineFor(repo, transport, []).resume()
+    expect(rerun.status).toBe('DONE')
+    expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w1-cont', 'orch-w1-rerun1'])
     expect(offered).toEqual(['T1'])
     expect([...readEventLog(logDir)].map(event => event.kind)).toEqual(['PLAN_RECEIPT', 'PLAN_RECEIPT'])
   })
