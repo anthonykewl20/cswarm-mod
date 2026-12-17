@@ -163,6 +163,8 @@ import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { recordAdvisories, taskAdvisories } from './advisory-stats'
 import { planWaves, receiptPath, recordPlanReceipt, replanRemainingWaves, workerIdOf } from './plan-waves'
+import { candidateOfPacket } from './planner/normalize'
+import type { NormalizeMeasure } from './planner/normalize'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
 import type { VerifyProbeAdvisory, VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
 import { hunksByPath, reanchorRefs } from './slice-drift'
@@ -1872,6 +1874,8 @@ export class SwarmEngine {
     const lessons = initial.kind === 'WAVE_REPLAN' ? this.lessonsForWave(wave) : repoLessonsBlock(this.repoRoot, [])
     let checkpoint: OrchestratorCheckpoint | undefined
     const admitted = new Map<string, Record<string, unknown>>()
+    // v0.2 E7.5 (#65): a remaining task's receipt is submittable by reference; the plan normalizer re-measures it at the staging head, $0.
+    if (initial.kind === 'WAVE_REPLAN') for (const packet of initial.remaining) admitted.set(packet.task_id, candidateOfPacket(packet as unknown as Record<string, unknown>))
     // v0.1.16 audit P2-15: the literal LAST plan_waves / measure_task refusal in time, across continuations.
     let last: { runId: string; turn: number; max: number; text: string } | undefined
     for (let attempt = 0; attempt <= maxRollovers; attempt++) {
@@ -2222,14 +2226,20 @@ export class SwarmEngine {
       repo: this.repoRoot,
       now: this.now(),
       probe: this.verifyProbeOptions(),
+      normalize: this.normalizeMeasure(),
       ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
     })
-    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), ...(result.warnings === undefined ? {} : { warnings: result.warnings }) }
+    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), ...(result.warnings === undefined ? {} : { warnings: result.warnings }), ...(result.normalized === undefined ? {} : { normalized: result.normalized }) }
   }
 
   private async replan(fromWave: number, tasks: Record<string, unknown>[], stagingHead: string): Promise<unknown> {
-    const result = await replanRemainingWaves({ repoRoot: this.repoRoot, tasks, fromWave, stagingHead, probe: this.verifyProbeOptions(), ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }) })
-    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), removed_task_ids: result.removed_task_ids, ...(result.warnings === undefined ? {} : { warnings: result.warnings }) }
+    const result = await replanRemainingWaves({ repoRoot: this.repoRoot, tasks, fromWave, stagingHead, probe: this.verifyProbeOptions(), normalize: this.normalizeMeasure(), ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }) })
+    return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), removed_task_ids: result.removed_task_ids, ...(result.warnings === undefined ? {} : { warnings: result.warnings }), ...(result.normalized === undefined ? {} : { normalized: result.normalized }) }
+  }
+
+  /** v0.2 E7.5 (#65): the deterministic measure the plan normalizer re-measures with (no model turn). */
+  private normalizeMeasure(): NormalizeMeasure {
+    return (candidate, head) => this.measure(candidate, head, undefined, this.isFixTask(String(candidate.task_id)))
   }
 
   // -------------------------------------------------------------------------------------------

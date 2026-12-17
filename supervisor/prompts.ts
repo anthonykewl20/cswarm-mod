@@ -568,9 +568,11 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
             ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
             ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card }),
             ...(task.edit_slices === undefined ? {} : { edit_slices: task.edit_slices }),
+            receipt_hash: task.receipt_hash,
           })),
         )}`,
-        'Re-measure every remaining task at STAGING_HEAD, split the oversized ones, then call submit_plan with the full remaining set (dependencies on DONE tasks are allowed).',
+        // v0.2 E7.5 (#65, audit F22): the engine re-measures every unchanged remaining task at STAGING_HEAD itself, $0.
+        'Split the oversized tasks and measure_task each part (and any task you edit). Submit every unchanged remaining task by its task_id and receipt_hash as listed: the engine re-measures it at STAGING_HEAD, no turn spent. Then call submit_plan with the full remaining set (dependencies on DONE tasks are allowed).',
       )
       const drift = input.mode.seam_drift ?? []
       const reports = input.mode.seam_reports ?? []
