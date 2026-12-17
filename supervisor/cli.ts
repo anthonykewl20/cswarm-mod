@@ -18,7 +18,7 @@
 //   plan-prep --repo <path> [--mission <json-path | ->] [--json]
 //   lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]
 //   trace <task-id | #ticket | n> --repo <path> [--json]   (a bare n: task n if one exists, else ticket n)
-//   milestone import --repo <owner/name> (--milestone <title|n> | --label <l> | --issues <n,...>) [--id <milestone-id>] [--root <path>] [--gh-user <login>]
+//   milestone import --repo <path> (--milestone <title|n> | --label <l> | --issues <n,...>) [--gh-repo <owner/name>] [--id <milestone-id>] [--gh-user <login>]
 import { execFileSync } from 'node:child_process'
 import { lstatSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -36,6 +36,7 @@ import { preflightAndHydrate, preflightMission } from './preflight'
 import { preflightCodes } from '../shared/preflight'
 import { runScout } from './scout-runner'
 import { runGhRead } from './gh-read'
+import type { GhExec } from './gh-read'
 import { auditDevopsFiles, formatAuditDigest } from './workflow-audit'
 import { verifyMain } from './verify-ledger'
 import { mineLintProposals } from './mine-lints'
@@ -81,7 +82,7 @@ export const USAGE = [
   '       supervisor-cli plan-prep --repo <path> [--mission <json-path | ->] [--json]',
   '       supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]',
   '       supervisor-cli trace <task-id | #ticket | n> --repo <path> [--json]   (bare n: task n if it exists, else ticket #n)',
-  '       supervisor-cli milestone import --repo <owner/name> (--milestone <title|n> | --label <l> | --issues <n,...>) [--id <milestone-id>] [--root <path>] [--gh-user <login>]',
+  '       supervisor-cli milestone import --repo <path> (--milestone <title|n> | --label <l> | --issues <n,...>) [--gh-repo <owner/name>] [--id <milestone-id>] [--gh-user <login>]',
 ].join('\n')
 
 function checkNode(): Check {
@@ -283,7 +284,7 @@ function takeSwitches(argv: readonly string[], switches: readonly string[]): { r
   return { rest, on }
 }
 
-export type CliDeps = { transport?: AgentTransport; cacheStaggerMs?: number; handleSignals?: boolean }
+export type CliDeps = { transport?: AgentTransport; cacheStaggerMs?: number; handleSignals?: boolean; ghExec?: GhExec }
 
 export async function main(argv: readonly string[], deps: CliDeps = {}): Promise<number> {
   const [command, ...rest] = argv
@@ -523,12 +524,13 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       else process.stdout.write(`${formatTrace(trace).join('\n')}\n`)
       return trace.entries.length > 0 ? 0 : 1
     }
-    if (command === 'milestone' && rest[0] === 'import') {
+    if (command === 'milestone') {
       // v0.2 E8.2 (#73), read-only on GitHub: tickets, sub-issues and blocked_by deps into the milestone ledger.
-      // --repo is the GitHub owner/name here; the checkout is --root (default: the working directory).
-      const flags = parseFlags(rest.slice(1), ['--repo', '--milestone', '--label', '--issues', '--id', '--root', '--gh-user'], ['--repo'])
+      if (rest[0] !== 'import') throw new CswarmError('USAGE', `unknown milestone subcommand ${JSON.stringify(rest[0] ?? '')} (milestone import)`)
+      const flags = parseFlags(rest.slice(1), ['--repo', '--milestone', '--label', '--issues', '--gh-repo', '--id', '--gh-user'], ['--repo'])
       const source = importSourceOf(flags['--milestone'], flags['--label'], flags['--issues'])
-      const report = await importMilestone({ repoRoot: resolveRepoRoot(flags['--root'] ?? process.cwd()), repo: flags['--repo'] as string, source, ...(flags['--id'] === undefined ? {} : { id: flags['--id'] }), ...(flags['--gh-user'] === undefined ? {} : { ghUser: flags['--gh-user'] }) })
+      const opt = (flag: string, key: string) => (flags[flag] === undefined ? {} : { [key]: flags[flag] })
+      const report = await importMilestone({ repoRoot: resolveRepoRoot(flags['--repo'] as string), source, ...opt('--gh-repo', 'repo'), ...opt('--id', 'id'), ...opt('--gh-user', 'ghUser'), ...(deps.ghExec === undefined ? {} : { exec: deps.ghExec }) })
       write({ ok: true, ...report })
       return 0
     }

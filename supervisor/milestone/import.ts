@@ -11,12 +11,17 @@
 // The ledger is written only through the milestone model (supervisor/milestone/model.ts): every
 // added or changed ticket is one TICKET_IMPORTED event. A re-import is idempotent: a ticket whose
 // record and body are unchanged writes nothing, and the report names exactly the tickets that changed.
+//
+// Order (#73 review): a ticket's body file is written before its event, so the ledger never points at
+// a missing body_path; a crash in between leaves an orphan body the next import overwrites.
+// Scope: the import never moves a ticket's status. A ticket the source no longer lists is reported in
+// `not_in_source` and left as it is (the reconciler, #52, decides). An open blocker outside the import
+// stays a dep and is reported in `unimported_deps`; the batcher (#74) holds such a ticket back.
 
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { GH_REPO_PATTERN } from '../../shared/gh-policy'
-import { runGhReadJson } from '../gh-read'
+import { resolveRepoSlug, runGhReadJson } from '../gh-read'
 import type { GhExec } from '../gh-read'
 import { ticketFileRel } from '../preflight'
 import { scrubSecrets } from '../scrub'
@@ -28,8 +33,8 @@ export type ImportSource = { kind: 'milestone'; value: string } | { kind: 'label
 
 export type ImportOptions = {
   repoRoot: string
-  /** GitHub `owner/name`. */
-  repo: string
+  /** GitHub `owner/name`; default: the checkout's `upstream`, else `origin` remote (as gh-read resolves it). */
+  repo?: string
   source: ImportSource
   /** The milestone id (a kebab-case slug); default: derived from the source (defaultMilestoneId). */
   id?: string
@@ -38,6 +43,8 @@ export type ImportOptions = {
   exec?: GhExec
   env?: Record<string, string | undefined>
   now?: () => Date
+  /** The cap of one gh answer (default gh-read's GH_JSON_MAX_BYTES). */
+  maxAnswerBytes?: number
 }
 
 /** One changed ticket and the record fields that changed (`body`: the stored body). */
@@ -63,6 +70,8 @@ export type ImportReport = {
 export const ACCEPTANCE_MAX_ITEMS = 100
 export const ACCEPTANCE_ITEM_MAX_CHARS = 500
 const TITLE_MAX_CHARS = 2_000
+/** A milestone or label list asks for this many issues; an answer of this many may be cut, so it is refused. */
+export const ISSUE_LIST_LIMIT = 1000
 const MILESTONE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const MILESTONE_ID_MAX_CHARS = 64
 
@@ -137,9 +146,9 @@ type GhIssue = { number: number; title: string; body: string; url: string; open:
 function readIssue(value: unknown, what: string): GhIssue {
   const raw = (typeof value === 'object' && value !== null ? value : {}) as Record<string, unknown>
   const number = raw.number
-  if (!Number.isSafeInteger(number) || (number as number) < 1 || typeof raw.title !== 'string') throw new CswarmError('GH_ANSWER_INVALID', `${what}: gh answered an issue with no number or title`)
+  if (!Number.isSafeInteger(number) || (number as number) < 1 || typeof raw.title !== 'string') throw new CswarmError('GH_ANSWER_SHAPE', `${what}: gh answered an issue with no number or title`)
   const url = typeof raw.url === 'string' ? raw.url : typeof raw.html_url === 'string' ? raw.html_url : ''
-  if (url === '') throw new CswarmError('GH_ANSWER_INVALID', `${what}: issue #${number as number} has no url`)
+  if (url === '') throw new CswarmError('GH_ANSWER_SHAPE', `${what}: issue #${number as number} has no url`)
   return {
     number: number as number,
     title: raw.title.trim() === '' ? `#${number as number}` : raw.title.slice(0, TITLE_MAX_CHARS),
@@ -152,7 +161,7 @@ function readIssue(value: unknown, what: string): GhIssue {
 
 /** A list answer: one array, or (`--paginate --slurp`) an array of page arrays. */
 function readIssueList(value: unknown, what: string): GhIssue[] {
-  if (!Array.isArray(value)) throw new CswarmError('GH_ANSWER_INVALID', `${what}: gh answered no list`)
+  if (!Array.isArray(value)) throw new CswarmError('GH_ANSWER_SHAPE', `${what}: gh answered no list`)
   const flat = value.every(page => Array.isArray(page)) ? (value as unknown[][]).flat() : value
   return flat.map(item => readIssue(item, what))
 }
@@ -192,8 +201,9 @@ function readStored(path: string): string | undefined {
  */
 export async function importMilestone(options: ImportOptions): Promise<ImportReport> {
   const id = idOf(options)
-  const repo = options.repo
-  if (!GH_REPO_PATTERN.test(repo)) throw new CswarmError('USAGE', `--repo ${JSON.stringify(repo)} must be a GitHub owner/name`)
+  const repo = options.repo ?? (await resolveRepoSlug(options.repoRoot, options.exec, options.env ?? process.env))
+  if (repo === undefined) throw new CswarmError('USAGE', 'the checkout has no GitHub remote: name the repository with --gh-repo <owner/name>')
+  // A repo that is not owner/name is refused by the gh_read policy (GH_INVALID_REPO) before any query runs.
   const query = async (args: string[], what: string): Promise<unknown> => {
     const got = await runGhReadJson({
       repoRoot: options.repoRoot,
@@ -202,6 +212,7 @@ export async function importMilestone(options: ImportOptions): Promise<ImportRep
       ...(options.ghUser === undefined ? {} : { ghUser: options.ghUser }),
       ...(options.exec === undefined ? {} : { exec: options.exec }),
       ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.maxAnswerBytes === undefined ? {} : { maxOutputBytes: options.maxAnswerBytes }),
     })
     if (!got.ok) throw new CswarmError(got.code, `${what}: ${got.message}`)
     return got.value
@@ -218,7 +229,8 @@ export async function importMilestone(options: ImportOptions): Promise<ImportRep
   } else {
     const flag = source.kind === 'milestone' ? '--milestone' : '--label'
     if (source.value.trim() === '') throw new CswarmError('USAGE', `${flag} needs a value`)
-    roots = readIssueList(await query(['issue', 'list', flag, source.value, '--state', 'open', '--limit', '1000', '--json', fields], `${source.kind} ${source.value}`), `${source.kind} ${source.value}`)
+    roots = readIssueList(await query(['issue', 'list', flag, source.value, '--state', 'open', '--limit', String(ISSUE_LIST_LIMIT), '--json', fields], `${source.kind} ${source.value}`), `${source.kind} ${source.value}`)
+    if (roots.length >= ISSUE_LIST_LIMIT) throw new CswarmError('GH_ANSWER_TOO_LARGE', `${source.kind} ${source.value} lists ${ISSUE_LIST_LIMIT} or more open issues; import it by label or issue list in parts`)
   }
 
   // 2. Sub-issues and blockers, breadth first: an open sub-issue joins the import and is walked in turn.
@@ -234,7 +246,7 @@ export async function importMilestone(options: ImportOptions): Promise<ImportRep
     const children = readIssueList(await query(['api', '--paginate', '--slurp', `repos/{owner}/{repo}/issues/${n}/sub_issues`], `sub-issues of #${n}`), `sub-issues of #${n}`)
     for (const child of children.sort((a, b) => a.number - b.number)) {
       if (!ownRepo(child)) {
-        external.push({ ticket: n, relation: 'sub_issue', url: child.url })
+        if (child.open) external.push({ ticket: n, relation: 'sub_issue', url: child.url })
         continue
       }
       if (child.number === n) continue
@@ -298,10 +310,10 @@ export async function importMilestone(options: ImportOptions): Promise<ImportRep
         report.unchanged++
         continue
       }
-      // The event first: a crash before the body is written leaves a stale body the next import rewrites.
-      store.importTicket(ticket)
+      // The body first: the ledger never points at a body that is not there (see the header).
       mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 })
       writeFileAtomic(path, body)
+      store.importTicket(ticket)
       if (prior === undefined) report.added.push(ticket.number)
       else report.changed.push({ number: ticket.number, fields: bodyChanged ? [...fields, 'body'] : fields })
     }
