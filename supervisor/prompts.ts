@@ -22,7 +22,7 @@ import { CSWARM_TOOL_PREFIX, ENGINEERING_CRAFT, MISSION_CONTEXT_MAX_CHARS, OUTCO
 import type { FileMode } from './tier-prompts'
 import { verifyModelBlockForTask } from './verify-model-skill'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock, workerEffortOf } from './spec-card'
-import { PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PROOF_ARTIFACT_GRANT, SLICE_WINDOW_TOO_WIDE, promptTextOf } from './gates/rules'
+import { ADVISORY_RULE_ID, PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PROOF_ARTIFACT_GRANT, SLICE_WINDOW_TOO_WIDE, promptTextOf } from './gates/rules'
 
 export type AgentRole = 'opus_orchestrator' | 'haiku_grunt' | 'sonnet_coder' | 'opus_reviewer'
 
@@ -671,7 +671,7 @@ export function reviewAdvisoryLines(tasks: ReviewWaveScope['tasks'], advisories:
   const seen = new Set<string>()
   const rows: string[] = []
   for (const entry of advisories ?? []) {
-    if (!ids.has(entry.task_id) || !/^[A-Z][A-Z0-9_]*$/.test(entry.rule_id)) continue
+    if (!ids.has(entry.task_id) || !ADVISORY_RULE_ID.test(entry.rule_id)) continue
     const row = `- ${entry.task_id}: ${entry.rule_id}`
     if (seen.has(row)) continue
     seen.add(row)

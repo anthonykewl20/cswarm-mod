@@ -457,16 +457,27 @@ type FetchedTicket = { number: number; title: string; state: string; labels: str
  * neither is PREFLIGHT_UNRESOLVED_TICKETS. Nothing is fetched when the $0 rules already refused.
  */
 export async function preflightAndHydrate(repo: string, input: unknown, extras: PreflightExtras = {}, deps: PreflightDeps = {}): Promise<PreflightResult> {
-  const result = await hydrate(repo, input, extras, deps)
-  // E10.7b (#147): a plan that passes with hedge advisories records them for the mission's next run.
-  if (result.ok) recordAdvisories(resolveRepoRoot(repo), missionIdOf(input), preflightAdvisories(preflightPlanOf(input)).map(advisory => ({ rule_id: advisory.code })))
+  const { result, repoRoot } = await hydrate(repo, input, extras, deps)
+  // E10.7b (#147): a plan that passes with hedge advisories records them for the mission's next run;
+  // telemetry never changes the gate's answer.
+  if (result.ok) {
+    try {
+      recordAdvisories(repoRoot, missionIdOf(input), preflightAdvisories(preflightPlanOf(input)).map(advisory => ({ rule_id: advisory.code })))
+    } catch {
+      // Recording is best effort.
+    }
+  }
   return result
 }
 
 type PreflightDeps = { exec?: GhExec; env?: Record<string, string | undefined>; pathEnv?: string }
 
-async function hydrate(repo: string, input: unknown, extras: PreflightExtras, deps: PreflightDeps): Promise<PreflightResult> {
+async function hydrate(repo: string, input: unknown, extras: PreflightExtras, deps: PreflightDeps): Promise<{ result: PreflightResult; repoRoot: string }> {
   const repoRoot = resolveRepoRoot(repo)
+  return { result: await hydrateAt(repoRoot, input, extras, deps), repoRoot }
+}
+
+async function hydrateAt(repoRoot: string, input: unknown, extras: PreflightExtras, deps: PreflightDeps): Promise<PreflightResult> {
   const result = preflightMission(repoRoot, input, extras, deps.pathEnv ?? process.env.PATH ?? '')
   const missionId = missionIdOf(input)
   const tickets = [...new Set([...preflightPlanOf(input).tickets, ...(extras.tickets ?? [])])].filter(n => Number.isSafeInteger(n) && n > 0).sort((a, b) => a - b)

@@ -739,7 +739,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   mkdirSync(receiptsDir, { recursive: true, mode: 0o700 })
   writeFileAtomic(join(receiptsDir, `${receiptHash}.json`), `${canonicalJson(receipt)}\n`)
   const rawTaskId = (raw as { task_id?: unknown }).task_id
-  recordAdvisories(root, boardMissionId(root), fired.map(rule_id => ({ rule_id, ...(typeof rawTaskId === 'string' && rawTaskId !== '' ? { task_id: rawTaskId } : {}) })))
+  if (fired.length > 0) recordAdvisories(root, boardMissionId(root), fired.map(rule_id => ({ rule_id, ...(typeof rawTaskId === 'string' && rawTaskId !== '' ? { task_id: rawTaskId } : {}) })))
   return receipt
 }
 
