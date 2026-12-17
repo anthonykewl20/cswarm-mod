@@ -52,6 +52,8 @@ import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckAdvisories, planChe
 import type { PlanCheckTask, PlanWarning } from './plan-check'
 import { missionCommandsOf, missionCorpusOf, missionLiteralSetsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { openEventLog, readEventLog } from './kernel/log'
+import { normalizePlan } from './planner/normalize'
+import type { NormalizeFix, NormalizeMeasure, NormalizeResult } from './planner/normalize'
 import type { CswarmEvent } from '../shared/events'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
@@ -91,6 +93,8 @@ export type PlanOptions = {
   templatePath?: string
   /** v0.1.16: dry-run each new verify_cmd on the clean staging tree first (the engine sets this). */
   probe?: VerifyProbeOptions
+  /** v0.2 E7.5 (#65): the deterministic measure_task the $0 normalizer re-measures with; absent, the plan is checked as sent. */
+  normalize?: NormalizeMeasure
 }
 
 export type PlanResult = {
@@ -102,6 +106,8 @@ export type PlanResult = {
   plan_path: string
   /** F8 + D4: non-blocking plan-check warnings (literal spray, advisory rules); absent when there are none. */
   warnings?: PlanWarning[]
+  /** v0.2 E7.5 (#65): what the $0 normalizer fixed before the plan check; absent when nothing. */
+  normalized?: NormalizeFix[]
 }
 
 type Candidate = {
@@ -157,6 +163,59 @@ function readTaskList(path: string): unknown[] {
 function readTasks(path: string, issues: PlanIssue[], env?: VerifyCmdEnv): Candidate[] {
   return parseTasks(readTaskList(path), issues, env)
 }
+
+// ---------------------------------------------------------------------------------------------
+// v0.2 E7.5 (#65): the $0 normalizer's hooks into planning
+
+/**
+ * The commit `raw`'s receipt was measured at when the receipt is genuine and still signs every field
+ * of `raw` (verifyReceipt against the receipt's own head); undefined for a missing, forged, stale-policy
+ * or out-of-date receipt, or a task that does not parse. Only such a receipt is rebound.
+ */
+function genuineReceiptHead(root: string, raw: Record<string, unknown>, keyHex: string, policy: BudgetPolicy, policyHash: string, env: VerifyCmdEnv): string | undefined {
+  const issues: PlanIssue[] = []
+  const [task] = parseTasks([raw], issues, env)
+  if (task === undefined || issues.length > 0) return undefined
+  let head: unknown
+  try {
+    head = (JSON.parse(readFileSync(receiptPath(root, task.receipt_hash), 'utf8')) as { git_head?: unknown }).git_head
+  } catch {
+    return undefined
+  }
+  if (typeof head !== 'string') return undefined
+  return verifyReceipt(task, root, keyHex, policy, policyHash, head).issue === undefined ? head : undefined
+}
+
+/**
+ * Runs the normalizer over `list` at `head` (design §3.6): literal spelling, then every genuine receipt
+ * measured elsewhere (or voided by a literal fix) re-measured at `head`. Undefined, and the plan checked
+ * as sent, when there is nothing to normalize or the receipt key cannot be read (the check reports it).
+ */
+async function normalizeList(root: string, list: readonly unknown[], head: string, mission: BoardState['mission'] | undefined, carriers: readonly PlanCheckTask[], measure: NormalizeMeasure, policyPath: string | undefined): Promise<NormalizeResult | undefined> {
+  const tasks = list.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item))
+  if (tasks.length === 0 || tasks.length !== list.length) return undefined
+  let keyHex: string
+  try {
+    keyHex = readReceiptKey(root)
+  } catch {
+    return undefined
+  }
+  const { policy, policyHash } = loadPolicy(policyPath)
+  const env = verifyCmdEnvOf(root)
+  const missionLiterals = mission === undefined ? [] : missionLiteralSetsOf(root, mission).required
+  return normalizePlan({ tasks, head, missionLiterals, carriers, receiptHeadOf: task => genuineReceiptHead(root, task, keyHex, policy, policyHash, env), measure })
+}
+
+/** A task whose genuine receipt the normalizer re-measured at the plan's head and that no longer fits: a split, the model's call. */
+function unfitIssues(normalized: NormalizeResult | undefined): PlanIssue[] {
+  return (normalized?.unfit ?? []).map(item => ({
+    code: 'RECEIPT_NOT_ADMITTED',
+    task_id: item.task_id,
+    message: `task ${item.task_id}: its receipt was measured at ${item.measured_at.slice(0, 12)}; re-measured at the plan's head it is ${item.verdict}${item.measured_initial === undefined || item.max_initial_allowed === undefined ? '' : ` (${item.measured_initial} of ${item.max_initial_allowed} tokens)`}: split it, measure the parts and submit the plan again`,
+  }))
+}
+
+const normalizedOf = (normalized: NormalizeResult | undefined): { normalized?: NormalizeFix[] } => (normalized === undefined || normalized.fixes.length === 0 ? {} : { normalized: normalized.fixes })
 
 /** The baseline dry run (verify-probe.ts): a refused plan names each broken verify_cmd. */
 async function probeOrFail(list: readonly unknown[], probe: VerifyProbeOptions, env: VerifyCmdEnv): Promise<void> {
@@ -882,7 +941,24 @@ export async function planWaves(options: PlanOptions): Promise<PlanResult> {
     const env = verifyCmdEnvOf(root)
     await probeOrFail(readTaskList(options.tasksPath), { ...options.probe, ...missionCorpusOption(root, options.boardPath) }, env)
   }
-  return withBoardLock(root, () => planWavesLocked(options, root, maxPerWave))
+  const normalized = options.normalize === undefined ? undefined : await normalizeInitial(options, root, options.normalize)
+  return withBoardLock(root, () => planWavesLocked(options, root, maxPerWave, normalized))
+}
+
+/** The normalizer over plan_waves' tasks at the draft board's base commit; undefined when the draft or tasks cannot be read (the locked check reports why). */
+async function normalizeInitial(options: PlanOptions, root: string, measure: NormalizeMeasure): Promise<NormalizeResult | undefined> {
+  let draft: { mission?: unknown; base_commit?: unknown }
+  let list: unknown[]
+  let head: string
+  try {
+    draft = JSON.parse(readFileSync(options.boardPath, 'utf8')) as { mission?: unknown; base_commit?: unknown }
+    list = readTaskList(options.tasksPath)
+    head = resolveCommit(root, typeof draft.base_commit === 'string' ? draft.base_commit : 'HEAD')
+  } catch {
+    return undefined
+  }
+  const mission = typeof draft.mission === 'object' && draft.mission !== null ? (draft.mission as BoardState['mission']) : undefined
+  return normalizeList(root, list, head, mission, [], measure, options.policyPath)
 }
 
 /** The current `.swarm/board.json` when it is a full valid board; undefined when absent or only a draft. */
@@ -895,7 +971,7 @@ function existingBoard(root: string): BoardState | undefined {
   }
 }
 
-function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number): PlanResult {
+function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number, normalized?: NormalizeResult): PlanResult {
   const { policy, policyHash } = loadPolicy(options.policyPath)
   const issues: PlanIssue[] = []
   const existing = existingBoard(root)
@@ -905,7 +981,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
     }
   }
 
-  const tasks = readTasks(options.tasksPath, issues, verifyCmdEnvOf(root))
+  const tasks = normalized === undefined ? readTasks(options.tasksPath, issues, verifyCmdEnvOf(root)) : parseTasks(normalized.tasks, issues, verifyCmdEnvOf(root))
   const draft = readDraft(options.boardPath, issues)
   if (issues.length > 0 || draft === undefined) fail(issues)
   const byId = new Map(tasks.map(task => [task.task_id, task]))
@@ -980,8 +1056,11 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   } catch (error) {
     issues.push({ code: error instanceof CswarmError ? error.code : 'INVALID_RECEIPT_KEY', message: messageOf(error) })
   }
+  issues.push(...unfitIssues(normalized))
+  const unfit = new Set(normalized?.unfit.map(item => item.task_id))
   if (keyHex !== undefined) {
     for (const task of tasks) {
+      if (unfit.has(task.task_id)) continue
       const { receipt, issue } = verifyReceipt(task, root, keyHex, policy, policyHash, baseCommit)
       if (issue !== undefined) issues.push(issue)
       if (receipt !== undefined) receipts.set(task.task_id, receipt)
@@ -1124,6 +1203,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
     packets_path: packetsPath,
     plan_path: planPath,
     ...michelinPlanWarnings(root, board.mission.mission_id, tasks, michelin.advisories),
+    ...normalizedOf(normalized),
   }
 }
 
@@ -1142,6 +1222,8 @@ export type ReplanOptions = {
   policyPath?: string
   /** v0.1.16: dry-run each new verify_cmd on the clean staging tree first. */
   probe?: VerifyProbeOptions
+  /** v0.2 E7.5 (#65): re-measure every task whose genuine receipt is from another head at `stagingHead`, $0; absent, receipts must already be at it. */
+  normalize?: NormalizeMeasure
 }
 
 export type ReplanResult = {
@@ -1150,6 +1232,28 @@ export type ReplanResult = {
   removed_task_ids: string[]
   /** F8 + D4: non-blocking plan-check warnings (literal spray, advisory rules); absent when there are none. */
   warnings?: PlanWarning[]
+  /** v0.2 E7.5 (#65): what the $0 normalizer fixed before the plan check; absent when nothing. */
+  normalized?: NormalizeFix[]
+}
+
+/** The normalizer over a re-plan's tasks at the staging head, merged tasks' packets as literal carriers; undefined when the board or head cannot be read (the locked check reports why). */
+async function normalizeReplan(options: ReplanOptions, root: string, measure: NormalizeMeasure): Promise<NormalizeResult | undefined> {
+  let board: BoardState
+  let head: string
+  try {
+    board = readBoard(root)
+    head = resolveCommit(root, options.stagingHead)
+  } catch {
+    return undefined
+  }
+  const merged = new Set(board.waves.filter(wave => wave.phase === 'MERGED').flatMap(wave => wave.task_ids))
+  let carriers: PlanCheckTask[] = []
+  try {
+    carriers = loadVerifiedPackets(root, board).packets.filter(packet => merged.has(packet.task_id))
+  } catch {
+    carriers = []
+  }
+  return normalizeList(root, options.tasks, head, board.mission, carriers, measure, options.policyPath)
 }
 
 /**
@@ -1168,6 +1272,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     // As planWaves: statically refused commands are skipped by the probe, never run.
     await probeOrFail(options.tasks, { ...options.probe, ...missionCorpusOption(root, join(root, '.swarm', 'board.json')) }, verifyCmdEnvOf(root))
   }
+  const normalized = options.normalize === undefined ? undefined : await normalizeReplan(options, root, options.normalize)
   return withBoardLock(root, () => {
     const { policy, policyHash } = loadPolicy(options.policyPath)
     const previous = readBoard(root)
@@ -1187,7 +1292,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     const removed = previous.waves.slice(from - 1).flatMap(wave => wave.task_ids)
 
     const issues: PlanIssue[] = []
-    const tasks = parseTasks(options.tasks, issues, verifyCmdEnvOf(root))
+    const tasks = parseTasks(normalized?.tasks ?? options.tasks, issues, verifyCmdEnvOf(root))
     for (const task of tasks) {
       if (keptIds.has(task.task_id)) issues.push({ code: 'DUPLICATE_TASK_ID', message: `task ${task.task_id} already ran in a merged wave`, task_id: task.task_id })
     }
@@ -1221,8 +1326,11 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     } catch (error) {
       issues.push({ code: error instanceof CswarmError ? error.code : 'INVALID_RECEIPT_KEY', message: messageOf(error) })
     }
+    issues.push(...unfitIssues(normalized))
+    const unfit = new Set(normalized?.unfit.map(item => item.task_id))
     if (keyHex !== undefined) {
       for (const task of tasks) {
+        if (unfit.has(task.task_id)) continue
         const { receipt, issue } = verifyReceipt(task, root, keyHex, policy, policyHash, stagingHead)
         if (issue !== undefined) issues.push(issue)
         if (receipt !== undefined) receipts.set(task.task_id, receipt)
@@ -1310,6 +1418,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
       })),
       removed_task_ids: removed.filter(id => !byId.has(id)),
       ...michelinPlanWarnings(root, previous.mission.mission_id, tasks, michelin.advisories),
+      ...normalizedOf(normalized),
     }
   })
 }

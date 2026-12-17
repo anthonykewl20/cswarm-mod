@@ -1047,7 +1047,8 @@ describe('3 · plan-check', () => {
       const orchestrator = async (req: AgentTransportRequest, nth: number) => {
         if (nth === 1) return planVia(req, [t1(), t2({ ...SEAM_CARD, verbatim_literals: ['X-Escrow-Fee-Cents'] })])
         try {
-          await planVia(req, [t2({ ...CARD, seam_contract: seam, verbatim_literals: ['X-Fee-Cents'] })])
+          // #65: two tied paraphrases, which the $0 normalizer leaves for the planner (an unambiguous one it re-spells).
+          await planVia(req, [t2({ ...CARD, seam_contract: seam, verbatim_literals: ['X-Fee-Cents', 'X-Escrow-Fee'] })])
         } catch (error) {
           refusals.push({ code: (error as { code: string }).code, issues: (error as { details: unknown }).details })
         }

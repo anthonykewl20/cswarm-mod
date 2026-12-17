@@ -25,7 +25,8 @@ const CARD: SpecCard = {
   why: 'Escrow responses carry the fee header.',
   playbook: 'refactor',
   door_type: 'two_way',
-  verbatim_literals: ['X-Fee-Cents'],
+  // #65: two paraphrases tie, so the $0 normalizer leaves the dropped literal to the planner and plan-check refuses it.
+  verbatim_literals: ['X-Fee-Cents', 'X-Escrow-Fee'],
   boundary_matrix: [{ case: 'zero rate', input: 'rateBps=0', expected: '0' }],
   error_partition: ['otherwise: 500'],
 }
