@@ -35,6 +35,7 @@ import {
   finalizeWaveStagingHead,
   initStagingWorktree,
   mergeWorkerIntoStaging,
+  stagingMerges,
   stagingWorktreePath,
   teardownStagingWorktree,
   worktreeTreeHash,
@@ -834,6 +835,21 @@ describe('spawn-gate', () => {
     expect(merge).toMatchObject({ ok: true, merged: true })
     lease.release()
     expect(await rejectionCode(gate.admit({ taskId: 'T2', waveNumber: 1 }))).toBe('STALE_RECEIPT_COMMIT')
+  })
+
+  it('#40: an attempt-scoped lease names its worker <task>.a<n>, and its merge carries that id', async () => {
+    const fx = await gateFixture()
+    const gate = new SpawnGate({ repoRoot: fx.root })
+    const lease = await gate.admit({ taskId: 'T1', waveNumber: 1, attempt: 2 })
+    expect(lease).toMatchObject({ taskId: 'T1', workerId: 'T1.a2', attempt: 2, packet: { task_id: 'T1', worker_id: 'T1.a2', worktree: '.swarm/wt/T1.a2' } })
+    const worker = await createWorkerWorktree(fx.root, MISSION_ID, lease.workerId)
+    writeFileSync(join(worker.worktreePath, 'src/t1.ts'), 'export const t1 = 2\n')
+    gitIn(worker.worktreePath, 'add', '-A')
+    gitIn(worker.worktreePath, 'commit', '-qm', 't1')
+    expect(await mergeWorkerIntoStaging(fx.root, MISSION_ID, lease.packet)).toMatchObject({ ok: true, merged: true })
+    expect((await stagingMerges(fx.root, MISSION_ID, fx.stagingHead, [])).map(merge => [merge.taskId, merge.workerId])).toEqual([['T1', 'T1.a2']])
+    lease.release()
+    expect(gate.activeCount).toBe(0)
   })
 
   it('#34: a receipt signed under another budget policy is refused as STALE_POLICY_HASH with a re-measure instruction', async () => {

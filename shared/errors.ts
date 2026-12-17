@@ -371,6 +371,9 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     // unknown; only the reconciler may settle it, a retry must not re-run it), a malformed journal key.
     'ACTIVITY_INTENT_UNRESOLVED',
     'INVALID_JOURNAL_KEY',
+    // E4.2 (#40): a worker attempt whose worktree the journal already records as made: attempts are
+    // never reused, so a caller asking for one again is a supervisor bug, not the task's fault.
+    'WORKER_ATTEMPT_REUSED',
     'SUPERVISOR_UNEXPECTED_EXIT',
     // Gate pipeline (supervisor/gates/pipeline.ts): a gate that threw an error whose code this table
     // does not list, or returned a malformed result, is broken for every task; a bad or repeated gate id.
