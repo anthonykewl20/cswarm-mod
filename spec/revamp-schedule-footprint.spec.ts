@@ -96,6 +96,8 @@ describe('E5.2 footprint overlap matrix', () => {
       { property_id: 'm-two', covered_files: ['src/n.ts'], model_export: 'verify/models/m.model.mjs#two' },
     ]
     expect([...taskFootprint(task('M', { edit_targets: ['src/m.ts'] }), rows).rows]).toEqual(['m-one', 'm-two'])
+    // Listed before the row that adds its model: only a closure to a fixpoint reaches it.
+    expect([...taskFootprint(task('M', { edit_targets: ['src/m.ts'] }), [...rows].reverse()).rows].sort()).toEqual(['m-one', 'm-two'])
   })
 })
 

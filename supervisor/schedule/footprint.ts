@@ -73,7 +73,11 @@ export function footprintKeys(tasks: readonly FootprintTask[], rows: readonly Fo
   const footprints = tasks.map(task => ({ id: task.task_id, footprint: taskFootprint(task, rows) }))
   const writers = new Map<string, string[]>()
   for (const { id, footprint } of footprints) {
-    for (const file of footprint.edits) writers.set(file, [...(writers.get(file) ?? []), id])
+    for (const file of footprint.edits) {
+      const ids = writers.get(file)
+      if (ids === undefined) writers.set(file, [id])
+      else ids.push(id)
+    }
   }
   const keys = new Map<string, Set<string>>(footprints.map(({ id }) => [id, new Set<string>()]))
   for (const { id, footprint } of footprints) {
