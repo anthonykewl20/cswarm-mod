@@ -4101,6 +4101,8 @@ export class SwarmEngine {
             stratified: true,
             maxMutants: cap,
             budgetMs: this.mutationBudgetMs,
+            // #27 (M5): the mutants run in a throwaway copy, never in the worker's worktree.
+            checkout: { id: `${lease.workerId}-mt` },
             ...mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined),
           })
           if (this.controller.signal.aborted) return aborted()
@@ -4279,6 +4281,8 @@ export class SwarmEngine {
       cmd: input.cmd,
       baselineMs: input.baselineMs,
       logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${input.logPrefix}-property-mutant-${n}.log`),
+      // #27 (M5): never in the worker's or the staging worktree.
+      checkout: { id: `${input.scope}-pm` },
       signal: this.controller.signal,
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
     })

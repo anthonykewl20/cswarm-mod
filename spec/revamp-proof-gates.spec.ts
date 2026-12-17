@@ -1,0 +1,260 @@
+// #27 (E10.4, audit engine M5): red-on-base, micro-mutation and base replay as gates on the E10.2
+// interface. No proof gate writes a worker, queue or staging worktree: mutants run in a throwaway
+// `_redcheck-*` checkout made by the git activity, and every verify runs there. No model, no network.
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { ErrorClass } from '../shared/errors'
+import { baseReplayGate } from '../supervisor/gates/base-replay'
+import type { BaseReplayFacts } from '../supervisor/gates/base-replay'
+import type { Gate, GateTask } from '../supervisor/gates/gate'
+import { mutantsGate } from '../supervisor/gates/mutants'
+import type { MutantsFacts } from '../supervisor/gates/mutants'
+import { runGates } from '../supervisor/gates/pipeline'
+import type { GateEvent, PipelineResult } from '../supervisor/gates/pipeline'
+import { redOnBaseGate } from '../supervisor/gates/red-on-base'
+import type { RedOnBaseFacts } from '../supervisor/gates/red-on-base'
+import { findMutationSites, runMicroMutation } from '../supervisor/mutation-gate'
+import type { MutationReport } from '../supervisor/mutation-gate'
+import { initStagingWorktree } from '../supervisor/worktree-manager'
+import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
+import type { TempRepo } from './helpers'
+
+const SLOW = 60_000
+const TASK: GateTask = { task_id: 'T7' }
+
+beforeAll(() => forbidNetwork())
+afterAll(() => cleanupTemp())
+
+const BASE_SRC = 'export const f = (a, b) => a === b\n'
+const NEW_SRC = 'export const f = (a, b) => a === b && a >= 1\n'
+const NEW_TEST = [
+  "import { f } from '../src/a.mjs'",
+  "if (f(1, 1) !== true) throw new Error('f(1, 1)')",
+  "if (f(1, 2) !== false) throw new Error('f(1, 2)')",
+  "if (f(0, 0) !== false) throw new Error('f(0, 0)')",
+  '',
+].join('\n')
+
+/** Every verify appends its cwd to `cwds`, so a test sees where each run happened. */
+const stamped = (cwds: string, cmd: string): string => `pwd >> '${cwds}' && ${cmd}`
+
+/** What a worktree holds: its git status plus the bytes of every changed and untracked file. */
+function treeState(root: string, git: (...args: string[]) => string): string {
+  // .swarm/ holds cswarm's own state (logs, throwaway checkouts): not the tree under proof.
+  const status = git('-C', root, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching')
+    .split('\n')
+    .filter(line => !line.slice(3).startsWith('.swarm/'))
+    .join('\n')
+  const files = git('-C', root, 'ls-files', '--cached', '--others', '--exclude-standard').split('\n').filter(Boolean).sort()
+  return [status, ...files.map(file => `${file}\0${readFileSync(join(root, file), 'utf8')}`)].join('\n')
+}
+
+const redcheckDirs = (root: string): string[] => (existsSync(join(root, '.swarm', 'wt')) ? readdirSync(join(root, '.swarm', 'wt')).filter(name => name.startsWith('_redcheck-')) : [])
+
+const cwdsOf = (path: string): string[] => (existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean) : [])
+
+function journal(): { events: GateEvent[]; record: (event: GateEvent) => void } {
+  const events: GateEvent[] = []
+  return { events, record: event => events.push(event) }
+}
+
+function runOne<F>(gate: Gate<GateTask, F>, facts: F): Promise<PipelineResult> {
+  return runGates([gate], { task: TASK, facts, journal: journal(), keyPrefix: 'task:T7:attempt:1' })
+}
+
+/** The failing gate's code and class, or the outcome of every gate that ran. */
+const verdictOf = (result: PipelineResult): unknown => (result.ok ? result.ran.map(run => run.outcome) : { code: result.digest.code, class: result.digest.class })
+
+/** A repo whose staging worktree holds the merged change (src/a.mjs and its new test) as a commit. */
+async function stagingFixture(): Promise<{ repo: TempRepo; staging: string; git: (...args: string[]) => string }> {
+  const repo = tempRepo()
+  repo.write('.gitignore', 'local.cfg\n')
+  repo.write('src/a.mjs', BASE_SRC)
+  const base = repo.commit('base')
+  const { worktreePath: staging } = await initStagingWorktree(repo.root, 'proof-gates', base)
+  writeFileSync(join(staging, 'src/a.mjs'), NEW_SRC)
+  mkdirSync(join(staging, 'test'))
+  writeFileSync(join(staging, 'test/a.test.mjs'), NEW_TEST)
+  repo.git('-C', staging, 'add', '-A')
+  repo.git('-C', staging, 'commit', '-q', '-m', 'merge T7')
+  // An ignored local file, as a developer's checkout has: read by the verify of one test below.
+  writeFileSync(join(staging, 'local.cfg'), 'x\n')
+  return { repo, staging, git: (...args: string[]) => repo.git(...args) }
+}
+
+function mutantsFacts(staging: string, repoRoot: string, verifyCmd: string, onReport?: (report: MutationReport) => void): MutantsFacts {
+  const sites = findMutationSites([{ file: 'src/a.mjs', line: 1, text: NEW_SRC.trimEnd() }])
+  const logs = tempDir()
+  return {
+    mode: 'feature',
+    repoRoot,
+    checkoutId: 'w1-T7-mt',
+    worktree: staging,
+    sites,
+    verifyCmd,
+    baselineMs: 200,
+    logPathOf: n => join(logs, `m${n}.log`),
+    maxMutants: 8,
+    restoreTargets: ['src/a.mjs', 'test/a.test.mjs'],
+    ...(onReport === undefined ? {} : { onReport }),
+  }
+}
+
+describe('the mutants gate never writes the staging worktree (M5)', () => {
+  it('kills every mutant in a throwaway checkout: the staging tree is untouched and no verify ran in it', { timeout: SLOW }, async () => {
+    const { repo, staging, git } = await stagingFixture()
+    const before = treeState(staging, git)
+    const cwds = join(tempDir(), 'cwds.log')
+    let report: MutationReport | undefined
+    const result = await runOne(mutantsGate(), mutantsFacts(staging, repo.root, stamped(cwds, 'node test/a.test.mjs'), r => (report = r)))
+
+    expect(verdictOf(result)).toEqual(['pass'])
+    expect([report?.tested, report?.killed]).toEqual([3, 3])
+    expect(treeState(staging, git)).toBe(before)
+    // The control and the 3 mutants each ran once, all inside a removed throwaway checkout.
+    const ran = cwdsOf(cwds)
+    expect(ran.length).toBe(4)
+    expect(ran.filter(cwd => cwd.startsWith(join(repo.root, '.swarm', 'wt', '_redcheck-w1-T7-mt-')))).toEqual(ran)
+    expect(redcheckDirs(repo.root)).toEqual([])
+  })
+
+  it('weak tests still fail WEAK_TESTS_SURVIVED_ALL_MUTANTS, and a verify that writes files writes only the checkout', { timeout: SLOW }, async () => {
+    const { repo, staging, git } = await stagingFixture()
+    const before = treeState(staging, git)
+    const cwds = join(tempDir(), 'cwds.log')
+    const result = await runOne(mutantsGate(), mutantsFacts(staging, repo.root, stamped(cwds, 'echo ran >> src/a.mjs.log && echo gen > test/a.test.mjs')))
+
+    expect(verdictOf(result)).toEqual({ code: 'WEAK_TESTS_SURVIVED_ALL_MUTANTS', class: ErrorClass.TASK_FAULT })
+    expect(treeState(staging, git)).toBe(before)
+    expect(existsSync(join(staging, 'src/a.mjs.log'))).toBe(false)
+    expect(cwdsOf(cwds).some(cwd => cwd === staging)).toBe(false)
+    expect(redcheckDirs(repo.root)).toEqual([])
+  })
+
+  it('a checkout whose unmutated verify fails is refused PROOF_CHECKOUT_DIVERGED, never counted as kills', { timeout: SLOW }, async () => {
+    const { repo, staging, git } = await stagingFixture()
+    const before = treeState(staging, git)
+    // local.cfg is ignored, so the checkout lacks it: verify fails there with no mutant applied.
+    const result = await runOne(mutantsGate(), mutantsFacts(staging, repo.root, 'test -f local.cfg && node test/a.test.mjs'))
+
+    expect(verdictOf(result)).toEqual({ code: 'PROOF_CHECKOUT_DIVERGED', class: ErrorClass.TASK_FAULT })
+    expect(treeState(staging, git)).toBe(before)
+    expect(redcheckDirs(repo.root)).toEqual([])
+  })
+
+  it('runMicroMutation with `checkout` copies uncommitted worktree bytes in and leaves the worktree untouched', { timeout: SLOW }, async () => {
+    const repo = tempRepo()
+    repo.write('.gitignore', '.swarm/\n')
+    repo.write('src/a.mjs', BASE_SRC)
+    repo.commit('base')
+    // The change under proof is uncommitted, as in a worker's worktree.
+    repo.write('src/a.mjs', NEW_SRC)
+    repo.write('test/a.test.mjs', NEW_TEST)
+    const before = treeState(repo.root, repo.git)
+    const cwds = join(tempDir(), 'cwds.log')
+    const logs = tempDir()
+    const report = await runMicroMutation({
+      repoRoot: repo.root,
+      worktree: repo.root,
+      sites: findMutationSites([{ file: 'src/a.mjs', line: 1, text: NEW_SRC.trimEnd() }]),
+      verifyCmd: stamped(cwds, 'node test/a.test.mjs && echo ok >> verify.out'),
+      baselineMs: 200,
+      logPathOf: n => join(logs, `m${n}.log`),
+      stratified: true,
+      checkout: { id: 'w2-T8-mt' },
+    })
+
+    expect([report.tested, report.killed]).toEqual([3, 3])
+    expect(treeState(repo.root, repo.git)).toBe(before)
+    expect(existsSync(join(repo.root, 'verify.out'))).toBe(false)
+    expect(cwdsOf(cwds).includes(repo.root)).toBe(false)
+    expect(redcheckDirs(repo.root)).toEqual([])
+  })
+})
+
+describe('red-on-base and base replay as gates', () => {
+  const BUG_SRC = 'export const cap = (n) => n\n'
+  const FIXED_SRC = 'export const cap = (n) => Math.min(n, 10)\n'
+  const RED_TEST = "import { cap } from '../src/cap.mjs'\nif (cap(11) !== 10) throw new Error('cap')\n"
+  const GREEN_TEST = "import { cap } from '../src/cap.mjs'\nif (cap(3) !== 3) throw new Error('cap')\n"
+
+  function bugfixRepo(): { repo: TempRepo; base: string } {
+    const repo = tempRepo()
+    repo.write('.gitignore', '.swarm/\n')
+    repo.write('src/cap.mjs', BUG_SRC)
+    const base = repo.commit('base')
+    repo.write('src/cap.mjs', FIXED_SRC)
+    return { repo, base }
+  }
+
+  function redFacts(repo: TempRepo, base: string, cwds: string): RedOnBaseFacts {
+    return {
+      mode: 'bugfix',
+      repoRoot: repo.root,
+      workerId: 'w1-T7',
+      base,
+      worktree: repo.root,
+      editTargets: ['src/cap.mjs', 'test/cap.test.mjs'],
+      verifyCmd: stamped(cwds, 'node test/cap.test.mjs'),
+      logPath: join(tempDir(), 'red.log'),
+    }
+  }
+
+  it('red-on-base: a test that fails on base passes the gate; one that passes there, or none, fails it; the worktree is only read', { timeout: SLOW }, async () => {
+    const { repo, base } = bugfixRepo()
+    const cwds = join(tempDir(), 'cwds.log')
+
+    expect(verdictOf(await runOne(redOnBaseGate(), redFacts(repo, base, cwds)))).toEqual({ code: 'BUGFIX_MISSING_REGRESSION_TEST', class: ErrorClass.TASK_FAULT })
+
+    repo.write('test/cap.test.mjs', RED_TEST)
+    const before = treeState(repo.root, repo.git)
+    expect(verdictOf(await runOne(redOnBaseGate(), redFacts(repo, base, cwds)))).toEqual(['pass'])
+    expect(treeState(repo.root, repo.git)).toBe(before)
+
+    repo.write('test/cap.test.mjs', GREEN_TEST)
+    expect(verdictOf(await runOne(redOnBaseGate(), redFacts(repo, base, cwds)))).toEqual({ code: 'BUGFIX_TEST_PASSED_ON_BASE', class: ErrorClass.TASK_FAULT })
+    expect(verdictOf(await runOne(redOnBaseGate(), { ...redFacts(repo, base, cwds), waived: true }))).toEqual(['waive'])
+    expect(verdictOf(await runOne(redOnBaseGate(), { ...redFacts(repo, base, cwds), mode: 'feature' }))).toEqual([])
+    expect(cwdsOf(cwds).length).toBeGreaterThan(0)
+    expect(cwdsOf(cwds).includes(repo.root)).toBe(false)
+    expect(redcheckDirs(repo.root)).toEqual([])
+  })
+
+  it('base replay: the base test failing against the new source is BASE_REGRESSION_BROKEN; the worktree is only read', { timeout: SLOW }, async () => {
+    const repo = tempRepo()
+    repo.write('.gitignore', '.swarm/\n')
+    repo.write('src/cap.mjs', 'export const LIMIT = 10\n')
+    repo.write('test/cap.test.mjs', "import { LIMIT } from '../src/cap.mjs'\nif (LIMIT !== 10) throw new Error('LIMIT')\n")
+    const base = repo.commit('base')
+    const cwds = join(tempDir(), 'cwds.log')
+    const facts = (): BaseReplayFacts => ({
+      repoRoot: repo.root,
+      checkoutId: 'w1-T7-br',
+      base,
+      worktree: repo.root,
+      editTargets: ['src/cap.mjs', 'test/cap.test.mjs'],
+      verifyCmd: stamped(cwds, 'node test/cap.test.mjs'),
+      logPath: join(tempDir(), 'replay.log'),
+      timeoutMs: 30_000,
+    })
+
+    // Only the source changed: no legacy test was edited, so the gate does not apply.
+    repo.write('src/cap.mjs', 'export const LIMIT = 5\n')
+    expect(verdictOf(await runOne(baseReplayGate(), facts()))).toEqual([])
+
+    repo.write('test/cap.test.mjs', "import { LIMIT } from '../src/cap.mjs'\nif (LIMIT !== 5) throw new Error('LIMIT')\n")
+    const before = treeState(repo.root, repo.git)
+    expect(verdictOf(await runOne(baseReplayGate(), facts()))).toEqual({ code: 'BASE_REGRESSION_BROKEN', class: ErrorClass.TASK_FAULT })
+    expect(verdictOf(await runOne(baseReplayGate(), { ...facts(), breakingTestEditsAllowed: true }))).toEqual(['waive'])
+    expect(treeState(repo.root, repo.git)).toBe(before)
+
+    // A compatible change keeps the base test green.
+    repo.write('src/cap.mjs', 'export const LIMIT = 10\nexport const MIN = 1\n')
+    expect(verdictOf(await runOne(baseReplayGate(), facts()))).toEqual(['pass'])
+    expect(cwdsOf(cwds).length).toBeGreaterThan(0)
+    expect(cwdsOf(cwds).includes(repo.root)).toBe(false)
+    expect(redcheckDirs(repo.root)).toEqual([])
+  })
+})

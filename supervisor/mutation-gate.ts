@@ -11,8 +11,13 @@
 //    when at least 2 completed and none was killed, the tests are too weak to pin the change:
 //    WEAK_TESTS_SURVIVED_ALL_MUTANTS. Every mutated file gets its exact original bytes back, and the
 //    SHA-256 of what is on disk is checked against the snapshot (MUTATION_RESTORE_FAILED).
+//
+// v0.2 E10.4 (#27, audit engine M5): a proof gate never mutates a worker, queue or staging worktree.
+// With `checkout`, the mutants run in a throwaway `_redcheck-<id>-<hex>` checkout (the git activity of
+// E3.5) holding the source worktree's exact bytes; the source is only read. supervisor/gates/ always
+// passes it.
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -23,6 +28,7 @@ import { refuseDependencyWrite, runDeterministicCommand, toolchainEnv } from './
 import type { DeterministicRunResult } from './deterministic-runner'
 import { CswarmError, git, sha256Hex } from './support'
 import { parsePropertyReceipts } from './property-checker'
+import { git as gitActivity } from './runtime/git'
 import { createRedCheckWorktreeAsync, redCheckWorktreePath, removeRedCheckWorktreeAsync } from './worktree-manager'
 
 /** The red-on-base run gets at most this long (or the verify timeout, if shorter). */
@@ -577,7 +583,10 @@ export async function runMicroMutation(input: {
   isKill?: (logPath: string) => boolean
   /** v0.1.16: run exactly these sites (already selected) and never stop at the first kill. */
   stratified?: boolean
+  /** v0.2 #27: run in a throwaway copy of `worktree` (which is then only read), never in it. */
+  checkout?: ProofCheckout
 }): Promise<MutationReport> {
+  if (input.checkout !== undefined) return runMutantsInCheckout(input, input.checkout)
   const snapshot = snapshotFiles(input.worktree, input.restoreTargets ?? [])
   const report: MutationReport = { candidates: input.sites.length, tested: 0, killed: 0, timedOut: 0, survivors: [], mutants: [], earlyExit: false, budgetExhausted: false, weak: false, restored: [] }
   try {
@@ -636,6 +645,135 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
     }
     report.survivors.push(siteLabel(site))
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Throwaway proof checkouts (v0.2 E10.4, #27)
+
+export type ProofCheckout = {
+  /** Names the checkout `_redcheck-<id>-<random hex>` (other characters become `_`). */
+  id: string
+  /** More paths to copy in from the source (assigned edit targets, even when ignored). */
+  editTargets?: readonly string[]
+}
+
+/** The safe checkout id for `id`: a worker-id-shaped prefix plus a random suffix, so two checks never share a checkout. */
+export function proofCheckoutId(id: string): string {
+  const prefix = id.replace(/[^A-Za-z0-9_-]/g, '_').replace(/^[^A-Za-z0-9]+/, '').slice(0, 48) || 'proof'
+  return `${prefix}-${randomBytes(4).toString('hex')}`
+}
+
+/** Paths of `git status --porcelain=v1 -z` output (a rename's source path included). */
+function porcelainPaths(out: string): string[] {
+  const entries = out.split('\0').filter(entry => entry !== '')
+  const paths: string[] = []
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i] as string
+    paths.push(entry.slice(3))
+    if (entry[0] === 'R' || entry[0] === 'C') {
+      const from = entries[i + 1]
+      if (from !== undefined) paths.push(from)
+      i++
+    }
+  }
+  return paths
+}
+
+/** Puts `<from>/<file>` at `<to>/<file>` byte for byte (mode and symlinks kept); absent in `from` means deleted in `to`. */
+function copyPath(from: string, to: string, file: string): void {
+  const src = join(from, ...file.split('/'))
+  const dst = join(to, ...file.split('/'))
+  let kind: 'file' | 'link' | 'dir' | 'none'
+  try {
+    const stat = lstatSync(src)
+    kind = stat.isSymbolicLink() ? 'link' : stat.isDirectory() ? 'dir' : 'file'
+  } catch {
+    kind = 'none'
+  }
+  // A nested repository or submodule is listed as a directory: never copied through.
+  if (kind === 'dir') return
+  rmSync(dst, { force: true })
+  if (kind === 'none') return
+  mkdirSync(dirname(dst), { recursive: true })
+  if (kind === 'link') symlinkSync(readlinkSync(src), dst)
+  else {
+    copyFileSync(src, dst)
+    chmodSync(dst, statSync(src).mode & 0o7777)
+  }
+}
+
+/**
+ * Runs `fn` in a throwaway detached checkout (`.swarm/wt/_redcheck-<id>`, created and removed by the
+ * git activity) of `worktree`'s HEAD with every changed, deleted or untracked path and every
+ * `editTargets` path copied in from `worktree`, which is only read. Each of `files` must then hold the
+ * same bytes as in `worktree`, or the check refuses to run (PROOF_CHECKOUT_DIVERGED): a mutant of a
+ * line the checkout lacks would be skipped, never tested. The checkout is removed in `finally`.
+ */
+export async function withProofCheckout<T>(
+  input: { repoRoot: string; worktree: string; id: string; files: readonly string[]; editTargets?: readonly string[] },
+  fn: (path: string) => Promise<T>,
+): Promise<T> {
+  const head = await gitActivity({ cwd: input.worktree, args: ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'] })
+  if (head.status !== 0) throw new CswarmError('REDCHECK_WORKTREE_FAILED', `${input.worktree} has no HEAD commit to check out: ${head.stderr.trim()}`)
+  const status = await gitActivity({ cwd: input.worktree, args: ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none', '--', ':(top)', ':(top,exclude).swarm'] })
+  if (status.status !== 0) throw new CswarmError('REDCHECK_WORKTREE_FAILED', `git status failed in ${input.worktree}: ${status.stderr.trim()}`)
+  const paths = new Set<string>()
+  for (const spec of [...porcelainPaths(status.stdout), ...(input.editTargets ?? []), ...input.files]) {
+    const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
+    if (parsed.ok && parsed.filePath !== '.swarm' && !parsed.filePath.startsWith('.swarm/')) paths.add(parsed.filePath)
+  }
+  const id = proofCheckoutId(input.id)
+  const path = redCheckWorktreePath(input.repoRoot, id)
+  try {
+    await createRedCheckWorktreeAsync(input.repoRoot, id, head.stdout.trim())
+    for (const file of [...paths].sort()) copyPath(input.worktree, path, file)
+    for (const file of new Set(input.files)) {
+      const read = (root: string): Buffer | null => {
+        try {
+          return readFileSync(join(root, ...file.split('/')))
+        } catch {
+          return null
+        }
+      }
+      const want = read(input.worktree)
+      const got = read(path)
+      if (want === null || got === null || !want.equals(got)) throw new CswarmError('PROOF_CHECKOUT_DIVERGED', `${file} in the throwaway checkout does not hold the bytes of ${input.worktree}`)
+    }
+    return await fn(path)
+  } finally {
+    await removeRedCheckWorktreeAsync(input.repoRoot, id)
+  }
+}
+
+/**
+ * runMicroMutation in a throwaway checkout of `input.worktree`. verify first runs there unmutated
+ * (the control, outside the mutant budget): a checkout that does not pass as the source did would
+ * count every mutant as killed, so a failing control refuses the check (PROOF_CHECKOUT_DIVERGED).
+ */
+async function runMutantsInCheckout(input: MutateInput, checkout: ProofCheckout): Promise<MutationReport> {
+  const { checkout: _isolated, ...rest } = input
+  const files = [...new Set(input.sites.map(site => site.file))]
+  return withProofCheckout({ repoRoot: input.repoRoot, worktree: input.worktree, id: checkout.id, files, editTargets: [...(checkout.editTargets ?? []), ...(input.restoreTargets ?? [])] }, async path => {
+    if (input.sites.length > 0) {
+      const logPath = input.logPathOf(0)
+      const control = await runDeterministicCommand({
+        cmd: input.verifyCmd,
+        cwd: path,
+        logPath,
+        timeoutMs: Math.max(redCheckTimeoutMs(input.baselineMs), input.mutantTimeoutMs ?? mutantTimeoutMs(input.baselineMs)),
+        env: GATE_ENV(),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...toolchainEnv(path, input.repoRoot),
+        ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
+      })
+      refuseDependencyWrite(control)
+      if (control.aborted) return { candidates: input.sites.length, tested: 0, killed: 0, timedOut: 0, survivors: [], mutants: [], earlyExit: false, budgetExhausted: false, weak: false, restored: [] }
+      if (control.exitCode !== 0 || control.timedOut || control.signal !== null) {
+        throw new CswarmError('PROOF_CHECKOUT_DIVERGED', `\`${input.verifyCmd}\` ${control.timedOut ? 'timed out' : `exited ${control.exitCode}`} unmutated in the throwaway checkout of ${input.worktree}, so no mutant there proves anything (log ${logPath})`)
+      }
+    }
+    return runMicroMutation({ ...rest, worktree: path })
+  })
 }
 
 /** Each file's bytes now (null: absent), keyed by its repo path. */
@@ -747,6 +885,8 @@ export async function runPropertySensitivityCheck(input: {
   signal?: AbortSignal
   now?: () => number
   onZeroTokenStep?: () => Promise<void> | void
+  /** v0.2 #27: the mutants run in a throwaway copy of `worktree`, never in it. */
+  checkout?: ProofCheckout
 }): Promise<PropertySensitivity> {
   const changed = (input.changedSites ?? []).filter(site => input.files.includes(site.file))
   const scoped = changed.length >= PROPERTY_MIN_SITES
@@ -767,6 +907,7 @@ export async function runPropertySensitivityCheck(input: {
     ...(input.signal === undefined ? {} : { signal: input.signal }),
     ...(input.now === undefined ? {} : { now: input.now }),
     ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
+    ...(input.checkout === undefined ? {} : { checkout: input.checkout }),
   })
   const completed = report.tested - report.timedOut
   const confirmed = report.killed >= 1
