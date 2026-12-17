@@ -178,6 +178,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PLAN_CHECK_ONE_WAY_NEEDS_CHECK',
     'PLAN_CHECK_REFUSED',
     'PLAN_CHECK_SPRAYED_LITERALS',
+    // #242: a plan warning, never a refusal: the draft board had fields this version does not know.
+    'PLAN_DRAFT_FIELDS_DROPPED',
     'PLAN_NOT_WRITTEN',
     'PLAN_TEST_ONLY_FEATURE_AFTER_FIX',
     'RECEIPT_NOT_ADMITTED',

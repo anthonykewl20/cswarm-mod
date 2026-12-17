@@ -18,6 +18,8 @@ import {
   anchorHashPreimage,
   checkWaveProofGates,
   compareCodeUnits,
+  dropUnknownBoardFields,
+  dropUnknownFields,
   extractBudgetManifestPayload,
   isSafeTaskId,
   receiptSignedPayload,
@@ -48,7 +50,7 @@ import type { EditSlices } from '../shared/edit-slices'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import { recordAdvisories } from './advisory-stats'
-import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckAdvisories, planCheckWarnings } from './plan-check'
+import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, PLAN_DRAFT_FIELDS_DROPPED, planCheck, planCheckAdvisories, planCheckWarnings } from './plan-check'
 import type { PlanCheckTask, PlanWarning } from './plan-check'
 import { missionCommandsOf, missionCorpusOf, missionLiteralSetsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { openEventLog, readEventLog } from './kernel/log'
@@ -104,7 +106,7 @@ export type PlanResult = {
   board_path: string
   packets_path: string
   plan_path: string
-  /** F8 + D4: non-blocking plan-check warnings (literal spray, advisory rules); absent when there are none. */
+  /** F8 + D4: non-blocking plan-check warnings (literal spray, advisory rules), then the draft's dropped fields (#242); absent when there are none. */
   warnings?: PlanWarning[]
   /** v0.2 E7.5 (#65): what the $0 normalizer fixed before the plan check; absent when nothing. */
   normalized?: NormalizeFix[]
@@ -368,7 +370,21 @@ const BOARD_FIELDS = new Set([
 
 type Draft = Record<string, unknown> & { mission: BoardState['mission']; outcome_anchor: OutcomeAnchor }
 
-function readDraft(path: string, issues: PlanIssue[]): Draft | undefined {
+export { PLAN_DRAFT_FIELDS_DROPPED }
+
+/** #242: the board sections a plan carries over from the draft as they are; their unknown fields are dropped by the board's own read (#14). */
+const DRAFT_CARRIED_SECTIONS = ['decisions', 'agent_ledger', 'escalation'] as const
+
+const rebase = (fields: readonly string[], at: string): string[] => fields.map(field => field.replace(/^\$/, at))
+
+/**
+ * The draft board and the fields its tolerant read dropped (#242, as #14 for the board and #206 for
+ * packets): a top-level key, or a field inside the mission or the anchor, that this version does not
+ * know is dropped and reported, never a reason to refuse the draft; so is one nested in a section
+ * the plan carries over (decisions, agent_ledger, escalation). Every known field is still
+ * validated strictly, and a draft past planning is still refused.
+ */
+function readDraft(path: string, issues: PlanIssue[]): { draft: Draft; dropped: string[] } | undefined {
   const raw = readJsonFile(path, 'INVALID_BOARD', 'board')
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     issues.push({ code: 'INVALID_BOARD', message: `${path} must hold a JSON object` })
@@ -376,8 +392,16 @@ function readDraft(path: string, issues: PlanIssue[]): Draft | undefined {
   }
   const board = raw as Record<string, unknown>
   const errors: string[] = []
-  for (const key of Object.keys(board)) if (!BOARD_FIELDS.has(key)) errors.push(`$.${key}: unknown field`)
-  const mission = validateMissionPacket(board.mission)
+  const missionRead = dropUnknownFields(validateMissionPacket, board.mission)
+  const anchorRead = dropUnknownFields(validateOutcomeAnchor, board.outcome_anchor)
+  const dropped = [
+    ...Object.keys(board).filter(key => !BOARD_FIELDS.has(key)).map(key => `$.${key}`),
+    ...rebase(missionRead.dropped, '$.mission'),
+    ...rebase(anchorRead.dropped, '$.outcome_anchor'),
+  ]
+  const carried = dropUnknownBoardFields(Object.fromEntries(DRAFT_CARRIED_SECTIONS.filter(key => board[key] !== undefined).map(key => [key, board[key]])))
+  dropped.push(...carried.dropped)
+  const mission = validateMissionPacket(missionRead.value)
   if (!mission.ok) errors.push(...mission.errors.map(error => error.replace(/^\$/, '$.mission')))
   if (board.status !== undefined && board.status !== 'PROPOSED' && board.status !== 'APPROVED') {
     issues.push({ code: 'BOARD_NOT_PLANNABLE', message: `board status ${JSON.stringify(board.status)} is past planning (only PROPOSED or APPROVED can be planned)` })
@@ -388,20 +412,47 @@ function readDraft(path: string, issues: PlanIssue[]): Draft | undefined {
   if (Array.isArray(board.waves) && board.waves.some(wave => typeof wave !== 'object' || wave === null || (wave as { phase?: unknown }).phase !== 'QUEUED')) {
     issues.push({ code: 'BOARD_NOT_PLANNABLE', message: 'the board has a wave that is no longer QUEUED' })
   }
-  const anchor = validateOutcomeAnchor(board.outcome_anchor)
+  const anchor = validateOutcomeAnchor(anchorRead.value)
   if (!anchor.ok) {
     issues.push({ code: 'INVALID_ANCHOR', message: `board.outcome_anchor is invalid: ${anchor.errors.join('; ')}` })
   } else {
+    // #242 decision: the hash is checked over the anchor as read (fields dropped), against the
+    // anchor_hash its writer stored. The anchor this version plans and writes is the dropped one, so
+    // it must be the anchor the writer signed: a dropped field inside the hashed part (an outcome, an
+    // invariant or a proof) changes what the anchor requires, and planning without it would be
+    // planning another anchor. That is refused as a newer cswarm-mod's anchor (as #206 does for a
+    // packet), never a hand edit; a field dropped outside the hashed part leaves the hash intact.
     const expected = sha256Hex(anchorHashPreimage(anchor.value))
     if (anchor.value.anchor_hash !== expected) {
-      issues.push({ code: 'INVALID_ANCHOR_HASH', message: `board.outcome_anchor.anchor_hash ${anchor.value.anchor_hash} != sha256(canonical anchor) ${expected}: the anchor was edited after it was hashed` })
+      const newer = anchorRead.dropped.length > 0 && sha256Hex(anchorHashPreimage(board.outcome_anchor as OutcomeAnchor)) === anchor.value.anchor_hash
+      issues.push({
+        code: 'INVALID_ANCHOR_HASH',
+        message: newer
+          ? `board.outcome_anchor.anchor_hash covers ${rebase(anchorRead.dropped, '$.outcome_anchor').join(', ')}, field(s) this version does not know, so a newer cswarm-mod wrote the anchor: update the plugin or run /swarm-reset`
+          : `board.outcome_anchor.anchor_hash ${anchor.value.anchor_hash} != sha256(canonical anchor) ${expected}: the anchor was edited after it was hashed`,
+      })
     }
     if (mission.ok && canonicalJson(mission.value.outcome_anchor) !== canonicalJson(anchor.value)) {
       issues.push({ code: 'INVALID_ANCHOR_HASH', message: 'board.outcome_anchor differs from board.mission.outcome_anchor' })
     }
   }
   if (errors.length > 0) issues.push({ code: 'INVALID_BOARD', message: `the board is invalid: ${errors.join('; ')}` })
-  return errors.length === 0 && anchor.ok && mission.ok ? (board as Draft) : undefined
+  if (errors.length > 0 || !anchor.ok || !mission.ok) return undefined
+  const known = Object.fromEntries(Object.entries(board).filter(([key]) => BOARD_FIELDS.has(key)))
+  return { draft: { ...known, ...(carried.value as Record<string, unknown>), mission: mission.value, outcome_anchor: anchor.value }, dropped }
+}
+
+/** #242: the draft's dropped fields as one plan warning; `[]` when none were dropped. */
+function draftWarnings(dropped: readonly string[]): PlanWarning[] {
+  if (dropped.length === 0) return []
+  return [{ code: PLAN_DRAFT_FIELDS_DROPPED, ids: [...dropped], message: `the draft board has ${dropped.join(', ')}, field(s) this version does not know; they were dropped and the plan is written without them` }]
+}
+
+/** #242: the board decision that tells the user which draft fields the plan dropped (one line, at most 600 characters). */
+function draftDecision(dropped: readonly string[], at: string): BoardState['decisions'] {
+  if (dropped.length === 0) return []
+  const text = `${PLAN_DRAFT_FIELDS_DROPPED} ${dropped.join(', ')}: field(s) this version does not know, dropped from the draft board when it was planned`
+  return [{ at, by: 'supervisor', decision: text.length > 600 ? `${text.slice(0, 597)}...` : text }]
 }
 
 type Coverage = { task_id: string; satisfies_outcomes: readonly string[]; produces_proofs: readonly string[] }
@@ -982,8 +1033,9 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number,
   }
 
   const tasks = normalized === undefined ? readTasks(options.tasksPath, issues, verifyCmdEnvOf(root)) : parseTasks(normalized.tasks, issues, verifyCmdEnvOf(root))
-  const draft = readDraft(options.boardPath, issues)
-  if (issues.length > 0 || draft === undefined) fail(issues)
+  const read = readDraft(options.boardPath, issues)
+  if (issues.length > 0 || read === undefined) fail(issues)
+  const draft = read.draft
   const byId = new Map(tasks.map(task => [task.task_id, task]))
 
   const gateErrors: string[] = []
@@ -1164,7 +1216,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number,
     // Planning itself is a deterministic zero-token step.
     deterministic_zero_token_steps: (typeof draft.deterministic_zero_token_steps === 'number' ? draft.deterministic_zero_token_steps : 0) + 1,
     completed_commits: Array.isArray(draft.completed_commits) ? (draft.completed_commits as string[]) : [],
-    decisions: Array.isArray(draft.decisions) ? (draft.decisions as BoardState['decisions']) : [],
+    decisions: [...(Array.isArray(draft.decisions) ? (draft.decisions as BoardState['decisions']) : []), ...draftDecision(read.dropped, now)],
     review_cycles: typeof draft.review_cycles === 'number' ? draft.review_cycles : 0,
     ...(draft.escalation === undefined ? {} : { escalation: draft.escalation as BoardState['escalation'] }),
     ...(gates.length === 0 ? {} : { wave_proof_gates: gates }),
@@ -1202,9 +1254,15 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number,
     board_path: boardPath,
     packets_path: packetsPath,
     plan_path: planPath,
-    ...michelinPlanWarnings(root, board.mission.mission_id, tasks, michelin.advisories),
+    ...withDraftWarnings(michelinPlanWarnings(root, board.mission.mission_id, tasks, michelin.advisories), read.dropped),
     ...normalizedOf(normalized),
   }
+}
+
+/** The plan-check warnings, then the draft's dropped fields (#242); `{}` when there are none. */
+function withDraftWarnings(plan: { warnings?: PlanWarning[] }, dropped: readonly string[]): { warnings?: PlanWarning[] } {
+  const warnings = [...(plan.warnings ?? []), ...draftWarnings(dropped)]
+  return warnings.length === 0 ? {} : { warnings }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -8,7 +8,7 @@ import { anchorHashPreimage, receiptSignedPayload, validateBoardState, validateT
 import type { BoardState, BudgetReceipt, OutcomeAnchor, TaskPacket } from '../shared/schemas'
 import { DETACHED_HEAD_BRANCH, initBoard, readBoard, updateBoard, upsertLedgerEntry } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
-import { findCycle, planWaves } from '../supervisor/plan-waves'
+import { PLAN_DRAFT_FIELDS_DROPPED, findCycle, planWaves } from '../supervisor/plan-waves'
 import type { PlanIssue, PlanOptions } from '../supervisor/plan-waves'
 import { CswarmError, hmacSha256Hex, readReceiptKey, sha256Hex } from '../supervisor/support'
 import { cleanupTemp, forbidNetwork, PLUGIN_ROOT, runCli, tempRepo } from './helpers'
@@ -403,6 +403,66 @@ describe('graph, anchor and coverage gates', () => {
     expect(codes(await issuesOf(() => planWaves(writeInputs(repo, [{ ...t, task_id: '../T-01' }, { ...t, task_id: 'T 2' }], boardDraft(anchor)))))).toEqual(['INVALID_TASK_ID', 'INVALID_TASK_ID'])
     expect(codes(await issuesOf(() => planWaves(writeInputs(repo, [{ ...t, worker_id: 'w9-T-01' }], boardDraft(anchor)))))).toEqual(['INVALID_TASK'])
     expect(codes(await issuesOf(() => planWaves(writeInputs(repo, [t], boardDraft(anchor, { status: 'RUNNING' })))))).toEqual(['BOARD_NOT_PLANNABLE'])
+  })
+})
+
+describe('#242 tolerant draft read', () => {
+  /** The draft a newer cswarm-mod might write: a field this version does not know at the top, in the mission and in the anchor (outside its hashed part). */
+  function newerDraft(anchor: OutcomeAnchor, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    const draft = boardDraft({ ...anchor, x_anchor_note: 'n' } as OutcomeAnchor, { x_top: 1, ...extra })
+    return { ...draft, mission: { ...(draft.mission as Record<string, unknown>), x_mission: true } }
+  }
+
+  it('plans a draft with unknown fields, drops them from the written board and reports each path', async () => {
+    const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    const result = await planWaves(writeInputs(repo, tasks, newerDraft(anchor)))
+    expect(result.total_waves).toBe(1)
+    const paths = ['$.x_top', '$.mission.x_mission', '$.mission.outcome_anchor.x_anchor_note', '$.outcome_anchor.x_anchor_note']
+    const dropped = (result.warnings ?? []).filter(item => item.code === PLAN_DRAFT_FIELDS_DROPPED)
+    expect(dropped.map(item => item.ids)).toEqual([paths])
+    const board = JSON.parse(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')) as BoardState & Record<string, unknown>
+    expect(validateBoardState(board)).toMatchObject({ ok: true })
+    expect([board.x_top, (board.mission as Record<string, unknown>).x_mission, (board.outcome_anchor as Record<string, unknown>).x_anchor_note]).toEqual([undefined, undefined, undefined])
+    // The user sees the drop too: one supervisor decision on the planned board names every dropped path.
+    const decisions = board.decisions.filter(item => item.decision.startsWith(`${PLAN_DRAFT_FIELDS_DROPPED} `))
+    expect(decisions.map(item => [item.by, item.at])).toEqual([['supervisor', NOW.toISOString()]])
+    expect(paths.filter(path => !(decisions[0]?.decision ?? '').includes(path))).toEqual([])
+  })
+
+  it('drops an unknown field nested in a section the plan carries over (decisions, agent_ledger, escalation)', async () => {
+    const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    const kept = { at: '2026-12-09T11:00:00.000Z', by: 'user' as const, decision: 'approved the plan' }
+    const draft = boardDraft(anchor, { decisions: [{ ...kept, x_new: 1 }], escalation: { at: '2026-12-09T11:00:00.000Z', reason: 'asked', x_esc: 'e' } })
+    const result = await planWaves(writeInputs(repo, tasks, draft))
+    expect((result.warnings ?? []).filter(item => item.code === PLAN_DRAFT_FIELDS_DROPPED).map(item => item.ids)).toEqual([['$.decisions[0].x_new', '$.escalation.x_esc']])
+    const board = JSON.parse(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')) as BoardState
+    expect(validateBoardState(board)).toMatchObject({ ok: true })
+    expect(board.decisions[0]).toEqual(kept)
+    expect(board.escalation).toEqual({ at: '2026-12-09T11:00:00.000Z', reason: 'asked' })
+  })
+
+  it('still refuses a draft past planning, and only for that, when it also has an unknown field', async () => {
+    const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    expect(codes(await issuesOf(() => planWaves(writeInputs(repo, tasks, newerDraft(anchor, { status: 'RUNNING' })))))).toEqual(['BOARD_NOT_PLANNABLE'])
+  })
+
+  it('still refuses an invalid or tampered anchor beside an unknown field', async () => {
+    const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    const invalid = { ...newerDraft(anchor), outcome_anchor: { ...anchor, must_be_true: 'OC-1', x_anchor_note: 'n' } }
+    expect(codes(await issuesOf(() => planWaves(writeInputs(repo, tasks, invalid))))).toEqual(['INVALID_ANCHOR'])
+    const tampered = { ...newerDraft(anchor), outcome_anchor: { ...anchor, anchor_hash: 'a'.repeat(64), x_anchor_note: 'n' } }
+    expect(codes(await issuesOf(() => planWaves(writeInputs(repo, tasks, tampered))))).toEqual(['INVALID_ANCHOR_HASH', 'INVALID_ANCHOR_HASH'])
+  })
+
+  it('refuses an anchor whose signed hash covers a field it would drop, naming that field', async () => {
+    const { repo, tasks } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    // A newer writer hashed an outcome with a field this version does not know: dropping it changes the anchor.
+    const base = anchorOf(['OC-1'], ['PR-1'])
+    const body = { ...base, must_be_true: [{ ...base.must_be_true[0], x_weight: 2 }] }
+    const signed = { ...body, anchor_hash: sha256Hex(anchorHashPreimage(body as OutcomeAnchor)) } as OutcomeAnchor
+    const issues = await issuesOf(() => planWaves(writeInputs(repo, tasks, boardDraft(signed))))
+    expect(codes(issues)).toEqual(['INVALID_ANCHOR_HASH'])
+    expect(issues[0]?.message).toContain('$.outcome_anchor.must_be_true[0].x_weight')
   })
 })
 
