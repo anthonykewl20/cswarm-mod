@@ -126,6 +126,8 @@ export function normalizeSeams(tasks: readonly Record<string, unknown>[], import
     const card = isRecord(task.spec_card) ? task.spec_card : undefined
     const seam = isRecord(card?.seam_contract) ? card.seam_contract : undefined
     if (card === undefined || seam === undefined || typeof seam.invariant !== 'string' || seam.invariant.trim() === '') return task
+    // The blank-invariant test above is defensive (the schema refuses an empty invariant, so no genuine
+    // receipt carries one); via !== 'import' is a live guard: a shared-file seam is not derived from imports.
     const gap = seamGap(task as unknown as PlanCheckTask, { tasks: plan, importsOf })
     if (gap === undefined || gap.via !== 'import' || new Set(gap.imports.map(edge => edge.owner)).size !== 1) return task
     const named = strings(seam.upstream_files)

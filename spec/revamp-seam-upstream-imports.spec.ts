@@ -11,7 +11,7 @@ import type { BudgetReceipt, TaskPacket } from '../shared/schemas'
 import { measureTask } from '../supervisor/measure-task'
 import { planWaves } from '../supervisor/plan-waves'
 import type { PlanIssue } from '../supervisor/plan-waves'
-import { normalizeSeams } from '../supervisor/planner/normalize'
+import { normalizePlan, normalizeSeams } from '../supervisor/planner/normalize'
 import type { NormalizeMeasure } from '../supervisor/planner/normalize'
 import { CswarmError } from '../supervisor/support'
 import { anchorOf, missionOf } from './engine-fixtures'
@@ -147,6 +147,28 @@ describe('a task that imports its upstream task\'s file but names another file i
   })
 })
 
+describe('a seam fill whose re-measure at head does not ADMIT', () => {
+  it('is dropped: the task keeps its card and receipt, no seam fix is reported, and the refusal text is today\'s', { timeout: 60_000 }, async () => {
+    const repo = repoOf()
+    const t0 = await admit(repo, taskOf('T0', 'src/rates.js', [], cardOf()))
+    const t1 = await admit(repo, taskOf('T1', 'src/payout.js', ['T0'], cardOf({ upstream_files: ['src/unrelated.js'], invariant: INVARIANT })))
+    const { measure: real, calls } = countingMeasure(repo)
+    const refuseT1: NormalizeMeasure = async (candidate, head) => (candidate.task_id === 'T1' ? { verdict: 'MUST_SPLIT', measured_initial: 900, max_initial_allowed: 800 } : real(candidate, head))
+
+    const head = repo.git('rev-parse', 'HEAD')
+    const direct = await normalizePlan({ tasks: [t0, t1], head, missionLiterals: [], receiptHeadOf: () => head, measure: refuseT1, importsOf: path => (path === 'src/payout.js' ? ['src/rates.js'] : []) })
+    expect(direct.tasks[1]).toBe(t1)
+    expect(direct.fixes.filter(fix => fix.kind === 'seam')).toEqual([])
+    expect(direct.unfit).toEqual([])
+
+    const without = seamRefusals(await plan(repo, [t0, t1]))
+    const refused = await plan(repo, [t0, t1], refuseT1)
+    expect(issuesOf(refused).map(issue => issue.code)).toEqual(['PLAN_CHECK_MISSING_SEAM'])
+    expect(seamRefusals(refused)).toEqual(without)
+    expect(calls).toEqual([])
+  })
+})
+
 describe('normalizeSeams', () => {
   const imports: Record<string, string[]> = { 'src/c.ts': ['src/a.ts', 'src/b.ts', 'src/x.ts'] }
   const importsOf = (path: string): string[] => imports[path] ?? []
@@ -159,6 +181,15 @@ describe('normalizeSeams', () => {
     expect((tasks[1]?.spec_card as { seam_contract?: unknown }).seam_contract).toEqual({ upstream_files: ['src/x.ts', 'src/a.ts', 'src/b.ts'], invariant: INVARIANT })
     expect(tasks[0]).toBe(upstream)
     expect(fixes.map(fix => [fix.task_id, fix.kind])).toEqual([['D', 'seam']])
+  })
+
+  it('leaves a fill that would pass the 8-file upstream_files cap to the model', () => {
+    const upstream = pure('U', ['src/a.ts', 'src/b.ts'], [])
+    const named = ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7'].map(name => `src/${name}.ts`)
+    const task = pure('D', ['src/c.ts'], ['U'], { upstream_files: named, invariant: INVARIANT })
+    const { tasks, fixes } = normalizeSeams([upstream, task], importsOf)
+    expect(tasks[1]).toBe(task)
+    expect(fixes).toEqual([])
   })
 
   it('resolves depends_on through a carrier (a merged task) but never rewrites the carrier', () => {
