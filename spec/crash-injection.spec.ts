@@ -15,7 +15,8 @@ import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { CHILD_DEADLINE_MS, MILESTONE_FILES, bundleKillChild, finalStateOf, killPointText, readTrace, runKillChild } from './support/kill-points'
+import { stagingBranchOf } from '../supervisor/board-store'
+import { CHILD_DEADLINE_MS, MILESTONE_FILES, bundleKillChild, finalStateOf, killPointText, milestoneMission, readTrace, restartKindOf, runKillChild } from './support/kill-points'
 import type { Boundary, FinalState, KillPoint } from './support/kill-points'
 import { repoWith } from './engine-fixtures'
 import { PLUGIN_ROOT, cleanupTemp, tempDir } from './helpers'
@@ -40,6 +41,8 @@ type Outcome = {
   /** The code of a refused restart. */
   code?: string
   state?: FinalState
+  /** For a finished board (restart `finished`): the state the kill left, before the restart's resume. */
+  before?: FinalState
 }
 
 let script: string
@@ -75,6 +78,8 @@ async function killAndRestartIn(root: string, trace: string, point: Exclude<Kill
   const seen = readTrace(trace).map(where)
   const expected = reference.boundaries.slice(0, point.n).map(where)
   if (JSON.stringify(seen) !== JSON.stringify(expected)) return { point: name, problem: `killed at ${seen.at(-1)} after ${seen.length} records, expected ${expected.at(-1)}` }
+  // A finished board's restart runs only the resume prelude: what the kill left is kept to judge it (#228).
+  const before = restartKindOf(root) === 'finished' ? finalStateOf(root) : undefined
   const restarted = await runKillChild(script, ['restart', root])
   if (restarted.hung === true) return { point: name, at: seen.at(-1) as string, problem: `the restart hung past ${CHILD_DEADLINE_MS} ms and was SIGKILLed` }
   const outcome: Outcome = {
@@ -82,6 +87,7 @@ async function killAndRestartIn(root: string, trace: string, point: Exclude<Kill
     at: seen.at(-1) as string,
     ...(restarted.out?.restart === undefined ? {} : { restart: restarted.out.restart }),
     ...(restarted.out?.code === undefined ? {} : { code: restarted.out.code }),
+    ...(before === undefined ? {} : { before }),
   }
   if (restarted.code !== 0) return restarted.out?.code === undefined ? { ...outcome, problem: `the restart exited ${restarted.code ?? restarted.signal}: ${restarted.stderr}` } : outcome
   return { ...outcome, state: finalStateOf(root) }
@@ -205,5 +211,14 @@ describe('#93 crash injection: SIGKILL at every journal boundary, then resume', 
   it('guards that the kill just after the DONE board write is swept, and its restart leaves no staging worktree (#228)', () => {
     const point = `after:${doneWriteOf(reference.boundaries).n}`
     expect(outcomes.filter(outcome => outcome.point === point).map(outcome => ({ point: outcome.point, restart: outcome.restart, state: outcome.state }))).toEqual([{ point, restart: 'finished', state: reference.state }])
+  })
+
+  it('a finished board differs before its restart only by the .swarm/wt/_staging worktree, which the kill after the DONE write leaves (#228)', () => {
+    const staging = `.swarm/wt/_staging refs/heads/${stagingBranchOf(milestoneMission().mission_id)}`
+    const finished = outcomes.filter(outcome => outcome.restart === 'finished')
+    expect(finished.length).toBeGreaterThan(0)
+    expect(finished.map(outcome => outcome.before === undefined ? undefined : { ...outcome.before, worktrees: outcome.before.worktrees.filter(line => line !== staging) })).toEqual(finished.map(() => reference.state))
+    const doneWrite = finished.find(outcome => outcome.point === `after:${doneWriteOf(reference.boundaries).n}`)
+    expect(doneWrite?.before?.worktrees).toContain(staging)
   })
 })

@@ -963,8 +963,9 @@ export class SwarmEngine {
     try {
       const removed = await releaseFinishedStaging({ repoRoot: this.repoRoot, board })
       if (removed !== undefined) process.stderr.write(`cswarm: start-up recovery: removed the finished run's staging worktree ${removed}\n`)
-    } catch {
-      // Best effort, as the run's own release: /swarm-reset still removes it.
+    } catch (error) {
+      // Best effort, as the run's own release; the person is told.
+      process.stderr.write(`cswarm: start-up recovery: could not remove .swarm/wt/_staging: ${oneLine(messageOf(error), 300)}; /swarm-reset removes it\n`)
     }
   }
 
