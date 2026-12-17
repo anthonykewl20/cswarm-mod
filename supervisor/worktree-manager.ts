@@ -1568,20 +1568,25 @@ export type LeftoverWorktree = { path: string; branch: string | null; locked: bo
 const RUN_BRANCH_PREFIXES = ['refs/heads/swarm/', 'refs/heads/swarm-wt/'] as const
 const isRunBranchRef = (ref: string): boolean => RUN_BRANCH_PREFIXES.some(prefix => ref.startsWith(prefix))
 
-/** A `refs/heads/swarm/*` or `refs/heads/swarm-wt/*` branch, named without `refs/heads/`, with the commit it pointed at (to restore it by hand). */
-export type LeftoverBranch = { branch: string; sha: string }
+/**
+ * A `refs/heads/swarm/*` or `refs/heads/swarm-wt/*` branch, named without `refs/heads/`, with the commit it
+ * pointed at (to restore it by hand). `symref`: the ref a symbolic branch points to; such a branch is never deleted.
+ */
+export type LeftoverBranch = { branch: string; sha: string; symref?: string }
 export type SwarmLeftovers = { worktrees: LeftoverWorktree[]; branches: LeftoverBranch[] }
 export type SwarmLeftoverRemoval = {
   removed: { worktrees: string[]; branches: LeftoverBranch[] }
-  /** What was listed but kept, and why (a locked or dirty worktree, a branch still checked out). */
+  /** What was listed but kept, and why (a locked, dirty or mid-operation worktree, a branch still in use, a symbolic ref). */
   kept: { item: string; why: string }[]
+  /** Set when the removal stopped part way (`CODE: message`); `removed` and `kept` hold what was done until then. */
+  error?: string
 }
 
 type ListedWorktree = { path: string; branch: string | null; locked: boolean }
 
 /** `git worktree list --porcelain -z`, every entry (the main checkout first). */
-async function listedWorktrees(repoRoot: string): Promise<ListedWorktree[]> {
-  const out = await git({ cwd: repoRoot, args: ['worktree', 'list', '--porcelain', '-z'] })
+async function listedWorktrees(repoRoot: string, gitOptions: GitOptions = {}): Promise<ListedWorktree[]> {
+  const out = await git({ cwd: repoRoot, args: ['worktree', 'list', '--porcelain', '-z'] }, gitOptions)
   if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git worktree list failed: ${out.stderr.trim()}`)
   const entries: ListedWorktree[] = []
   let current: ListedWorktree | undefined
@@ -1603,15 +1608,40 @@ function realOrResolved(path: string): string {
   }
 }
 
+/** The git-dir files that mark an operation in progress in a worktree (its HEAD may be detached meanwhile). */
+const IN_PROGRESS_MARKERS = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'] as const
+
+/**
+ * The operation in progress in the worktree at `path` (its first marker) and, for a rebase, the branch
+ * being rebased (`refs/heads/...`, which git lists as detached meanwhile). Empty for none or an unreadable one.
+ */
+async function inProgressOf(path: string, gitOptions: GitOptions): Promise<{ marker?: string; headName?: string }> {
+  if (!existsSync(path)) return {}
+  const out = await git({ cwd: path, args: ['rev-parse', '--absolute-git-dir'] }, gitOptions)
+  if (out.status !== 0) return {}
+  const gitDir = out.stdout.trim()
+  const marker = IN_PROGRESS_MARKERS.find(name => existsSync(join(gitDir, name)))
+  let headName: string | undefined
+  for (const dir of ['rebase-merge', 'rebase-apply']) {
+    try {
+      const name = readFileSync(join(gitDir, dir, 'head-name'), 'utf8').trim()
+      if (name.startsWith('refs/heads/')) headName = name
+    } catch {
+      // No rebase of a branch here.
+    }
+  }
+  return { ...(marker === undefined ? {} : { marker }), ...(headName === undefined ? {} : { headName }) }
+}
+
 /**
  * What `reset --force --remove-worktrees` would remove: every worktree git lists strictly under
  * `<repo>/.swarm/wt/` (never the main checkout) and every `refs/heads/swarm/*` and `refs/heads/swarm-wt/*`
  * branch. Read-only. Directories under `.swarm/wt/` that git does not list, and every other branch
  * (`swarmy/*` included), are not listed. The caller must hold the board lock and have ruled out a live supervisor.
  */
-export async function listSwarmLeftovers(repoRootInput: string): Promise<SwarmLeftovers> {
+export async function listSwarmLeftovers(repoRootInput: string, gitOptions: GitOptions = {}): Promise<SwarmLeftovers> {
   const repoRoot = resolveRepoRoot(repoRootInput)
-  const listed = await listedWorktrees(repoRoot)
+  const listed = await listedWorktrees(repoRoot, gitOptions)
   const root = realOrResolved(repoRoot)
   const wtRoot = realOrResolved(worktreesDir(repoRoot))
   const worktrees: LeftoverWorktree[] = []
@@ -1621,13 +1651,13 @@ export async function listSwarmLeftovers(repoRootInput: string): Promise<SwarmLe
     if (index === 0 || real === root || rel === '' || rel.startsWith('..') || isAbsolute(rel)) continue
     worktrees.push({ path: ['.swarm', 'wt', ...rel.split(sep)].join('/'), branch: entry.branch === null ? null : entry.branch.replace(/^refs\/heads\//, ''), locked: entry.locked })
   }
-  const refs = await git({ cwd: repoRoot, args: ['for-each-ref', '--format=%(refname)%00%(objectname)', ...RUN_BRANCH_PREFIXES] })
+  const refs = await git({ cwd: repoRoot, args: ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)', ...RUN_BRANCH_PREFIXES] }, gitOptions)
   if (refs.status !== 0) throw new CswarmError('GIT_FAILED', `git for-each-ref failed: ${refs.stderr.trim()}`)
   const branches: LeftoverBranch[] = []
   for (const line of refs.stdout.split('\n')) {
-    const [ref, sha] = line.split('\0')
+    const [ref, sha, symref] = line.split('\0')
     if (ref === undefined || sha === undefined || !isRunBranchRef(ref)) continue
-    branches.push({ branch: ref.slice('refs/heads/'.length), sha })
+    branches.push({ branch: ref.slice('refs/heads/'.length), sha, ...(symref === undefined || symref === '' ? {} : { symref }) })
   }
   // Code-unit order, as git sorts refs: the same on every locale.
   const byText = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0)
@@ -1638,52 +1668,107 @@ export async function listSwarmLeftovers(repoRootInput: string): Promise<SwarmLe
 
 /**
  * Removes what `listSwarmLeftovers` listed, worktrees first, then branches. Never forces: a locked
- * worktree, one with uncommitted or untracked changes, and a branch still checked out anywhere (the
- * main checkout, a kept worktree) are kept and named in `kept`. Each worktree is checked again against
- * git's own list, so nothing outside `.swarm/wt/` is removed even if `leftovers` was edited.
+ * worktree, one with uncommitted or untracked changes or an operation in progress (rebase, merge,
+ * cherry-pick, revert, bisect), and a branch still checked out or being rebased anywhere (the main
+ * checkout, a kept worktree) are kept and named in `kept`, as is a symbolic ref. Each worktree is
+ * checked again against git's own list, so nothing outside `.swarm/wt/` is removed even if `leftovers`
+ * was edited; with `.swarm/wt` itself a symlink nothing is removed. `git worktree remove` deletes a
+ * clean worktree's git-ignored files with it. Never rejects: a failure part way returns what was done
+ * until then, with `error`.
  */
-export async function removeSwarmLeftovers(repoRootInput: string, leftovers: SwarmLeftovers): Promise<SwarmLeftoverRemoval> {
-  const repoRoot = resolveRepoRoot(repoRootInput)
-  const still = await listSwarmLeftovers(repoRoot)
+export async function removeSwarmLeftovers(repoRootInput: string, leftovers: SwarmLeftovers, gitOptions: GitOptions = {}): Promise<SwarmLeftoverRemoval> {
   const result: SwarmLeftoverRemoval = { removed: { worktrees: [], branches: [] }, kept: [] }
+  try {
+    await removeLeftoversInto(resolveRepoRoot(repoRootInput), leftovers, gitOptions, result)
+  } catch (error) {
+    result.error = error instanceof CswarmError ? `${error.code}: ${error.message}` : `IO_ERROR: ${thrownText(error)}`
+  }
+  return result
+}
+
+/** removeSwarmLeftovers' work, recorded into `result` step by step so a failure keeps what was done. */
+async function removeLeftoversInto(repoRoot: string, leftovers: SwarmLeftovers, gitOptions: GitOptions, result: SwarmLeftoverRemoval): Promise<void> {
+  let wtIsLink = false
+  try {
+    wtIsLink = lstatSync(worktreesDir(repoRoot)).isSymbolicLink()
+  } catch {
+    // Absent: no worktree under it.
+  }
+  if (wtIsLink) {
+    // A symlinked .swarm/wt/ points outside the repo: nothing under it is the run's to remove.
+    for (const item of [...leftovers.worktrees.map(worktree => worktree.path), ...leftovers.branches.map(branch => branch.branch)]) {
+      result.kept.push({ item, why: '.swarm/wt is a symlink' })
+    }
+    return
+  }
+  const still = await listSwarmLeftovers(repoRoot, gitOptions)
+  // Branches being rebased in any worktree (git lists those as detached) stay with it.
+  const inUse = new Set<string>()
+  for (const entry of await listedWorktrees(repoRoot, gitOptions)) {
+    const { headName } = await inProgressOf(entry.path, gitOptions)
+    if (headName !== undefined) inUse.add(headName)
+  }
   for (const worktree of leftovers.worktrees) {
     const current = still.worktrees.find(item => item.path === worktree.path)
     if (current === undefined) {
       result.kept.push({ item: worktree.path, why: 'git no longer lists it under .swarm/wt/' })
       continue
     }
+    // Belt and braces: an unforced `git worktree remove` refuses a locked worktree itself.
     if (current.locked) {
       result.kept.push({ item: current.path, why: 'the worktree is locked' })
       continue
     }
     const path = join(repoRoot, ...current.path.split('/'))
     if (existsSync(path)) {
-      const status = await git({ cwd: path, args: ['status', '--porcelain', '--untracked-files=all'] })
+      // Belt and braces: an unforced `git worktree remove` refuses a dirty worktree itself.
+      const status = await git({ cwd: path, args: ['status', '--porcelain', '--untracked-files=all'] }, gitOptions)
       if (status.status !== 0 || status.stdout.trim() !== '') {
         result.kept.push({ item: current.path, why: status.status !== 0 ? 'git status failed in it' : 'it has uncommitted or untracked changes' })
+        continue
+      }
+      // git does not refuse this one: a rebase stopped on an edit step is clean and detached.
+      const { marker } = await inProgressOf(path, gitOptions)
+      if (marker !== undefined) {
+        result.kept.push({ item: current.path, why: `an operation is in progress in it (${marker})` })
         continue
       }
       // The links first: removal must never walk into <repoRoot>/node_modules or vendor.
       unlinkWorktreeDependencies(path)
     }
-    const out = await git({ cwd: repoRoot, args: ['worktree', 'remove', path] })
-    if (out.status === 0) result.removed.worktrees.push(current.path)
-    else result.kept.push({ item: current.path, why: out.stderr.trim().split('\n')[0] || 'git worktree remove failed' })
+    const out = await git({ cwd: repoRoot, args: ['worktree', 'remove', path] }, gitOptions)
+    if (out.status === 0) {
+      result.removed.worktrees.push(current.path)
+      continue
+    }
+    result.kept.push({ item: current.path, why: out.stderr.trim().split('\n')[0] || 'git worktree remove failed' })
+    // Kept: its dependency links go back, so it works as before.
+    if (existsSync(path)) {
+      try {
+        linkWorktreeDependencies(repoRoot, path)
+      } catch {
+        // Best effort: the worktree itself is intact.
+      }
+    }
   }
-  const checkedOut = new Set((await listedWorktrees(repoRoot)).flatMap(entry => (entry.branch === null ? [] : [entry.branch])))
+  for (const entry of await listedWorktrees(repoRoot, gitOptions)) if (entry.branch !== null) inUse.add(entry.branch)
   for (const branch of leftovers.branches) {
-    if (!isRunBranchRef(`refs/heads/${branch.branch}`) || !still.branches.some(item => item.branch === branch.branch)) {
+    const listed = still.branches.find(item => item.branch === branch.branch)
+    if (!isRunBranchRef(`refs/heads/${branch.branch}`) || listed === undefined) {
       result.kept.push({ item: branch.branch, why: 'it is no longer a swarm/* or swarm-wt/* branch' })
       continue
     }
-    if (checkedOut.has(`refs/heads/${branch.branch}`)) {
-      result.kept.push({ item: branch.branch, why: 'it is checked out in a worktree that stays' })
+    if (branch.symref !== undefined || listed.symref !== undefined) {
+      result.kept.push({ item: branch.branch, why: `it is a symbolic ref to ${listed.symref ?? branch.symref}` })
       continue
     }
-    // Deleted only while it still points where it was listed: a moved branch is kept.
-    const out = await git({ cwd: repoRoot, args: ['update-ref', '-d', `refs/heads/${branch.branch}`, branch.sha] })
+    if (inUse.has(`refs/heads/${branch.branch}`)) {
+      result.kept.push({ item: branch.branch, why: 'it is checked out or being rebased in a worktree that stays' })
+      continue
+    }
+    // Deleted only while it still points where it was listed (a moved branch is kept), and never through a symbolic ref.
+    const out = await git({ cwd: repoRoot, args: ['update-ref', '--no-deref', '-d', `refs/heads/${branch.branch}`, branch.sha] }, gitOptions)
     if (out.status === 0) result.removed.branches.push(branch)
     else result.kept.push({ item: branch.branch, why: out.stderr.trim().split('\n')[0] || 'git update-ref -d failed' })
   }
-  return result
 }

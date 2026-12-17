@@ -46,6 +46,7 @@ import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, r
 import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listSwarmLeftovers, listWorkerBranchIds, listWorkerWorktreeIds, partialDiffPath, removeSwarmLeftovers, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
 import type { SwarmLeftoverRemoval, SwarmLeftovers } from './worktree-manager'
 import { git as gitActivity } from './runtime/git'
+import type { GitOptions } from './runtime/git'
 import { lastEventSeq, openEventLog, readEventLog } from './kernel/log'
 import type { AppendInput } from './kernel/log'
 import type { CswarmEvent } from '../shared/events'
@@ -1276,7 +1277,7 @@ export type QuarantineResult =
       /** The read failure that made the store unreadable (`CODE: message`). */
       reason: string
       /** #237: only with `removeWorktrees`: what was listed before any removal, and what was then removed or kept. */
-      cleanup?: { planned: SwarmLeftovers } & SwarmLeftoverRemoval
+      cleanup?: { planned?: SwarmLeftovers } & SwarmLeftoverRemoval
     }
   /** The store read cleanly again under the lock (a writer healed it): nothing moved. */
   | { quarantined: false; moved: []; reason: string }
@@ -1343,7 +1344,7 @@ function unreadableNow(repoRoot: string): string | undefined {
 export async function quarantineStore(
   repoRootInput: string,
   reason: string,
-  options: { now?: Date; removeWorktrees?: boolean; onCleanupPlan?: (plan: SwarmLeftovers) => void } = {},
+  options: { now?: Date; removeWorktrees?: boolean; onCleanupPlan?: (plan: SwarmLeftovers) => void; git?: GitOptions } = {},
 ): Promise<QuarantineResult> {
   // Sync is safe: one read-only `rev-parse --show-toplevel` at entry, before the board lock; no lock.
   const repoRoot = resolveRepoRoot(repoRootInput)
@@ -1390,9 +1391,16 @@ export async function quarantineStore(
     const result = { quarantined: true as const, quarantine_dir: `.swarm/quarantine/${name}`, moved, reason }
     if (options.removeWorktrees !== true) return result
     // #237: the supervisor is ruled out above and the lock is still held, so no run owns these now.
-    const planned = await listSwarmLeftovers(repoRoot)
-    options.onCleanupPlan?.(planned)
-    return { ...result, cleanup: { planned, ...(await removeSwarmLeftovers(repoRoot, planned)) } }
+    // A failure here never loses the quarantine: the result says what moved, what was removed, and the error.
+    let planned: SwarmLeftovers | undefined
+    try {
+      planned = await listSwarmLeftovers(repoRoot, options.git)
+      options.onCleanupPlan?.(planned)
+    } catch (error) {
+      const why = error instanceof CswarmError ? `${error.code}: ${error.message}` : `IO_ERROR: ${messageOf(error)}`
+      return { ...result, cleanup: { ...(planned === undefined ? {} : { planned }), removed: { worktrees: [], branches: [] }, kept: [], error: why } }
+    }
+    return { ...result, cleanup: { planned, ...(await removeSwarmLeftovers(repoRoot, planned, options.git)) } }
   })
 }
 

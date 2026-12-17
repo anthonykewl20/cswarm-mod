@@ -9,7 +9,7 @@
 // nothing but the store moves; a readable store is archived instead, and the result says nothing was removed.
 // Real git repos and worktrees in temp dirs.
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -206,3 +206,103 @@ describe('reset --force --remove-worktrees (#237)', () => {
     expect(gitState(repo).branches).toEqual(['feature', 'main', 'swarm-wt/m1/w1', 'swarm-wt/m1/w9', 'swarm/m0-old', 'swarm/m1', 'swarm/outside', 'swarmy/x'])
   })
 })
+
+describe('reset --force --remove-worktrees: what it must never remove (#237 review)', () => {
+  type Cleanup = { planned?: SwarmLeftovers; removed: { worktrees: string[]; branches: { branch: string }[] }; kept: { item: string; why: string }[]; error?: string }
+  const cleanupOf = (result: Awaited<ReturnType<typeof quarantineStore>>): Cleanup => (result as { cleanup: Cleanup }).cleanup
+  const keptItems = (cleanup: Cleanup): string[] => cleanup.kept.map(item => item.item)
+
+  it('a swarm/* branch that is a symbolic ref is kept, and the branch it points to is never deleted through it', async () => {
+    const { repo } = leftovers()
+    const main = repo.git('rev-parse', 'refs/heads/main')
+    repo.git('symbolic-ref', 'refs/heads/swarm/alias', 'refs/heads/main')
+    const cleanup = cleanupOf(await quarantineStore(repo.root, 'INVALID_BOARD: torn', { removeWorktrees: true }))
+    expect(cleanup.planned?.branches.find(item => item.branch === 'swarm/alias')?.symref).toBe('refs/heads/main')
+    expect(keptItems(cleanup)).toContain('swarm/alias')
+    expect(cleanup.removed.branches.map(item => item.branch)).not.toContain('swarm/alias')
+    expect(repo.git('rev-parse', 'refs/heads/main')).toBe(main)
+    expect(repo.git('symbolic-ref', 'refs/heads/swarm/alias')).toBe('refs/heads/main')
+  })
+
+  it('a .swarm/wt/ worktree stopped mid-rebase (clean, detached) is kept with the branch it is rebasing', async () => {
+    const { repo } = leftovers()
+    const path = join(repo.root, '.swarm', 'wt', 'rb')
+    repo.git('worktree', 'add', '-q', path, '-b', 'swarm/rb')
+    writeFileSync(join(path, 'rb.txt'), 'rebased\n')
+    repo.git('-C', path, 'add', 'rb.txt')
+    repo.git('-C', path, 'commit', '-q', '-m', 'rb')
+    const tip = repo.git('rev-parse', 'refs/heads/swarm/rb')
+    // An `edit` step stops the rebase with a clean tree and a detached HEAD.
+    repo.git('-C', path, '-c', 'sequence.editor=sed -i -e 1s/^pick/edit/', 'rebase', '-q', '-i', 'HEAD~1')
+    expect(repo.git('-C', path, 'status', '--porcelain')).toBe('')
+    const cleanup = cleanupOf(await quarantineStore(repo.root, 'INVALID_BOARD: torn', { removeWorktrees: true }))
+    expect(cleanup.removed.worktrees).not.toContain('.swarm/wt/rb')
+    expect(keptItems(cleanup)).toEqual(expect.arrayContaining(['.swarm/wt/rb', 'swarm/rb']))
+    expect(existsSync(join(path, 'rb.txt'))).toBe(true)
+    expect(repo.git('rev-parse', 'refs/heads/swarm/rb')).toBe(tip)
+  })
+
+  it('a branch that moves after the plan is kept at its new commit', async () => {
+    const { repo } = leftovers()
+    const moved = repo.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'moved')
+    const cleanup = cleanupOf(
+      await quarantineStore(repo.root, 'INVALID_BOARD: torn', {
+        removeWorktrees: true,
+        onCleanupPlan: () => {
+          repo.git('update-ref', 'refs/heads/swarm/m0-old', moved)
+        },
+      }),
+    )
+    expect(keptItems(cleanup)).toContain('swarm/m0-old')
+    expect(cleanup.removed.branches.map(item => item.branch)).not.toContain('swarm/m0-old')
+    expect(repo.git('rev-parse', 'refs/heads/swarm/m0-old')).toBe(moved)
+  })
+
+  it('a git failure part way keeps the quarantine result, what was already removed, and the error', async () => {
+    const { repo } = leftovers()
+    // A git that refuses `worktree list` once _staging is gone: after the worktree removals, before the branches.
+    const fake = join(tempDir(), 'git-fails-late')
+    const staging = join(repo.root, '.swarm', 'wt', '_staging')
+    writeFileSync(fake, `#!/bin/sh\ncase "$*" in *"worktree list"*) [ -d '${staging}' ] || { echo refused >&2; exit 1; } ;; esac\nexec git "$@"\n`)
+    chmodSync(fake, 0o755)
+    const result = await quarantineStore(repo.root, 'INVALID_BOARD: torn', { removeWorktrees: true, git: { binary: fake } })
+    expect(result).toMatchObject({ quarantined: true, moved: ['board.json'] })
+    expect(existsSync(join(repo.root, (result as { quarantine_dir: string }).quarantine_dir, 'board.json'))).toBe(true)
+    const cleanup = cleanupOf(result)
+    expect(cleanup.removed.worktrees).toEqual(['.swarm/wt/_staging', '.swarm/wt/w1'])
+    expect(cleanup.removed.branches).toEqual([])
+    expect(cleanup.error?.split(':')[0]).toBe('GIT_FAILED')
+    expect(existsSync(staging)).toBe(false)
+  })
+
+  it('a git failure before the plan keeps the quarantine result and reports the error, with nothing planned or removed', async () => {
+    const { repo } = leftovers()
+    const fake = join(tempDir(), 'git-no-refs')
+    writeFileSync(fake, `#!/bin/sh\ncase "$*" in *for-each-ref*) echo refused >&2; exit 1 ;; esac\nexec git "$@"\n`)
+    chmodSync(fake, 0o755)
+    const before = gitState(repo)
+    const result = await quarantineStore(repo.root, 'INVALID_BOARD: torn', { removeWorktrees: true, git: { binary: fake } })
+    expect(result).toMatchObject({ quarantined: true, moved: ['board.json'] })
+    const cleanup = cleanupOf(result)
+    expect(Object.keys(cleanup)).not.toContain('planned')
+    expect(cleanup.removed).toEqual({ worktrees: [], branches: [] })
+    expect(cleanup.error?.split(':')[0]).toBe('GIT_FAILED')
+    expect(gitState(repo)).toEqual(before)
+  })
+
+  it('a .swarm/wt that is itself a symlink: everything is kept and the reason given', async () => {
+    const repo = repoWith()
+    mkdirSync(join(repo.root, '.swarm'), { recursive: true })
+    writeFileSync(boardPath(repo.root), TORN)
+    const target = tempDir()
+    symlinkSync(target, join(repo.root, '.swarm', 'wt'))
+    repo.git('worktree', 'add', '-q', join(repo.root, '.swarm', 'wt', 'w5'), '-b', 'swarm/w5')
+    const cleanup = cleanupOf(await quarantineStore(repo.root, 'INVALID_BOARD: torn', { removeWorktrees: true }))
+    expect(cleanup.planned?.worktrees.map(item => item.path)).toEqual(['.swarm/wt/w5'])
+    expect(cleanup.removed).toEqual({ worktrees: [], branches: [] })
+    expect(keptItems(cleanup)).toEqual(['.swarm/wt/w5', 'swarm/w5'])
+    expect(existsSync(join(target, 'w5', 'src', 'index.ts'))).toBe(true)
+    expect(repo.git('rev-parse', '--verify', '-q', 'refs/heads/swarm/w5')).not.toBe('')
+  })
+})
+

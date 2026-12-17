@@ -8,7 +8,7 @@
 //   resume --repo <path> [--offline-fallback]   (run --from-board and run --rerun-failed are its aliases)
 //   status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]
 //   abort --repo <path> [--json]
-//   reset --repo <path> [--force [--remove-worktrees]] [--json]
+//   reset --repo <path> [--force [--remove-worktrees]] [--json]   (--remove-worktrees: a clean worktree's git-ignored files go with it)
 //   doctor [--repo <path>] [--json]
 //   gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]
 //   mod-log --repo <path> --entries-json <json>
@@ -77,7 +77,7 @@ export const USAGE = [
   '       supervisor-cli resume --repo <path> [--offline-fallback]',
   '       supervisor-cli status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]',
   '       supervisor-cli abort --repo <path> [--json]',
-  '       supervisor-cli reset --repo <path> [--force [--remove-worktrees]] [--json]',
+  '       supervisor-cli reset --repo <path> [--force [--remove-worktrees]] [--json]   (--remove-worktrees: a clean worktree\'s git-ignored files go with it)',
   '       supervisor-cli doctor [--repo <path>] [--json]',
   '       supervisor-cli gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]',
   '       supervisor-cli mod-log --repo <path> --entries-json <json>',
