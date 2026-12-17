@@ -3,9 +3,9 @@
 // engine's inline check decides today, with the same code; every verdict branch (pass, fail, waive,
 // applies=false) is pinned here. No model, no network.
 import { execSync } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { ErrorClass } from '../shared/errors'
 import { coverageGate } from '../supervisor/gates/coverage'
@@ -16,6 +16,7 @@ import type { GateEvent, PipelineResult } from '../supervisor/gates/pipeline'
 import { workflowAuditGate } from '../supervisor/gates/workflow-audit'
 import type { WorkflowAuditFacts } from '../supervisor/gates/workflow-audit'
 import { PROPERTY_MUTANT_MAX } from '../supervisor/mutation-gate'
+import type * as MutationGate from '../supervisor/mutation-gate'
 import type { TaskCheck } from '../supervisor/proof-ledger'
 import { SAMPLED_ONLY } from '../supervisor/proof-ledger'
 import { confirmReceipt } from '../supervisor/property-receipt'
@@ -27,6 +28,21 @@ import { cleanupTemp, expectNames, forbidNetwork, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 const TASK: GateTask = { task_id: 'T7' }
+
+// The real property cross-check runs unless a test sets `sensitivity.fake`: it plants at most
+// PROPERTY_MUTANT_MAX mutants on distinct sites, so a result with more mutants than sites needs a fake.
+const sensitivity = vi.hoisted(() => ({ fake: undefined as ((input: unknown) => unknown) | undefined }))
+vi.mock('../supervisor/mutation-gate', async importOriginal => {
+  const real = await importOriginal<typeof MutationGate>()
+  return {
+    ...real,
+    runPropertySensitivityCheck: (input: Parameters<typeof real.runPropertySensitivityCheck>[0]) =>
+      sensitivity.fake === undefined ? real.runPropertySensitivityCheck(input) : Promise.resolve(sensitivity.fake(input)),
+  }
+})
+afterEach(() => {
+  sensitivity.fake = undefined
+})
 
 beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
@@ -170,12 +186,42 @@ describe('the coverage gate: per-file coverage and PROPERTY_MODEL_INSENSITIVE_TO
   it('without a receipt the logic files are covered as sampled; layout and copy files are waived', async () => {
     const { repo, base } = worktreeOf({ 'src/a.mjs': 'x\n' }, { 'src/a.mjs': 'y\n', 'docs/a.md': '# a\n', 'web/a.html': '<script>x</script>\n', 'test/a.test.mjs': 't\n' })
     const { facts, seen, proof } = coverageFacts(repo, base, { editTargets: ['src/a.mjs', 'docs/a.md', 'web/a.html', 'test/a.test.mjs'], runId: 'w-T7-gatefix' })
-    Object.assign(proof, { red: true, killed: 2, tested: 3, sites: 5 })
+    Object.assign(proof, { red: true, killed: 2, tested: 5, sites: 3 })
     const result = await runOne(coverageGate(), facts)
     expect(verdictOf(result)).toEqual(['pass'])
     expect(seen.waivers).toEqual([['layout_or_copy', 'layout_or_copy_target', ['docs/a.md']]])
-    expect(seen.checks).toEqual([{ task_id: 'T7', assurance_level: 'sampled', files: ['src/a.mjs', 'web/a.html'], red_on_base: true, mutants_killed: 2, mutants: { killed: 2, tested: 3, total_sites: 5, self_healed: true } }])
+    expect(seen.checks).toEqual([{ task_id: 'T7', assurance_level: 'sampled', files: ['src/a.mjs', 'web/a.html'], red_on_base: true, mutants_killed: 2, mutants: { killed: 2, tested: 5, total_sites: 5, self_healed: true } }])
     expect(seen.mutants).toEqual([])
+  })
+
+  it('a non-wiring task that changes only layout and copy files waives them and records no check', async () => {
+    const { repo, base } = worktreeOf({ 'docs/a.md': '# a\n' }, { 'docs/a.md': '# b\n', 'web/a.css': 'a {}\n' })
+    const { facts, seen } = coverageFacts(repo, base, { editTargets: ['docs/a.md', 'web/a.css'] })
+    const result = await runOne(coverageGate(), facts)
+    expect(verdictOf(result)).toEqual(['pass'])
+    expect(seen.waivers).toEqual([['layout_or_copy', 'layout_or_copy_target', ['docs/a.md', 'web/a.css']]])
+    expect(seen.checks).toEqual([])
+  })
+
+  it('reads at most 512 KiB of the verify log: a receipt in the unread middle is no receipt', async () => {
+    const { repo, base, log } = bankWorktree(false)
+    const filler = `${'x'.repeat(1023)}\n`.repeat(300)
+    writeText(log, `${filler}${readFileSync(log, 'utf8')}${filler}`)
+    const { facts, seen } = coverageFacts(repo, base, { logPath: log, verifyCmd: propCmd(false) })
+    const result = await runOne(coverageGate(), facts)
+    expect(verdictOf(result)).toEqual(['pass'])
+    expect(seen.checks.map(check => check.assurance_level)).toEqual(['sampled'])
+    expect(seen.mutants).toEqual([])
+  })
+
+  it('adds the larger of the mutants tested and the sites to the proof facts', async () => {
+    const { repo, base, log } = bankWorktree(false)
+    sensitivity.fake = () => ({ ran: true, scoped: true, confirmed: true, insensitive: false, killed: 1, tested: 2, sites: 1, timedOut: 0, survivors: [] })
+    const { facts, seen, proof } = coverageFacts(repo, base, { logPath: log, verifyCmd: propCmd(false) })
+    const result = await runOne(coverageGate(), facts)
+    expect(verdictOf(result)).toEqual(['pass'])
+    expect(proof).toEqual({ red: false, killed: 1, tested: 2, sites: 2 })
+    expect(seen.checks.map(check => [check.assurance_level, check.mutants])).toEqual([['exhaustive', { killed: 1, tested: 2, total_sites: 2, self_healed: false }]])
   })
 
   it('an exhaustive receipt that kills a property mutant covers its file exhaustively and adds the mutant to the proof facts', { timeout: SLOW }, async () => {
@@ -187,7 +233,7 @@ describe('the coverage gate: per-file coverage and PROPERTY_MODEL_INSENSITIVE_TO
     expect(proof).toEqual({ red: false, killed: 1, tested: 1, sites: 3 })
     expect(seen.checks).toEqual([{ task_id: 'T7', assurance_level: 'exhaustive', files: ['src/bank.mjs'], red_on_base: false, mutants_killed: 1, mutants: { killed: 1, tested: 1, total_sites: 3, self_healed: false } }])
     expect(seen.decisions.map(line => line.split(':')[0])).toEqual(['PROPERTY_MUTANTS T7'])
-    expectNames(seen.decisions[0] ?? '', 'src/bank.mjs')
+    expectNames(seen.decisions[0] ?? '', 'src/bank.mjs', 'changed-line')
     // The mutants ran in a throwaway checkout: the worker's bytes are untouched.
     expect(execSync('git status --porcelain -- src', { cwd: repo.root, encoding: 'utf8' })).toBe(' M src/bank.mjs\n')
   })
@@ -216,8 +262,24 @@ describe('confirmReceipt: the receipt check the engine and the coverage gate sha
     expect(await confirmReceipt({ ...input, run: { ...bounded, level: 'exhaustive' }, allowed: [] }, env)).toEqual({ run: SAMPLED_ONLY })
     expect(await confirmReceipt({ ...input, run: SAMPLED_ONLY }, env)).toEqual({ run: SAMPLED_ONLY })
     expect(decisions).toEqual([])
-    expect(existsSync(log)).toBe(true)
     expect(readdirSync(join(repo.root, '.swarm', 'logs'))).toEqual(['verify.log'])
+  })
+
+  it('an exhaustive receipt whose whole-file mutants all survive is bounded, and a proved liveness becomes undecided_on_bounded', { timeout: SLOW }, async () => {
+    // The worker changed nothing in the bank, so there is no changed-line site: the mutants are
+    // planted over the whole file, and their survival is inconclusive (bounded, not a stop).
+    const { repo, base } = worktreeOf({ 'src/bank.mjs': BANK, 'proofs/blind.model.mjs': model(true) }, {})
+    const decisions: string[] = []
+    const run = { level: 'exhaustive' as const, liveness_verdict: 'proved' as const, target_files: ['src/bank.mjs'], receipt: true, models: ['blind-bank'] }
+    const verdict = await confirmReceipt(
+      { scope: 'T7', cwd: repo.root, base, run, allowed: ['src/bank.mjs'], restore: [], cmd: propCmd(true), baselineMs: 300, logPrefix: 'w-T7' },
+      { repoRoot: repo.root, onDecision: line => void decisions.push(line) },
+    )
+    expect(verdict.stopped).toBeUndefined()
+    expect(verdict.run).toEqual({ ...run, level: 'bounded', liveness_verdict: 'undecided_on_bounded' })
+    expect(verdict.mutants?.killed).toBe(0)
+    expect(decisions.length).toBe(1)
+    expectNames(decisions[0] ?? '', 'PROPERTY_MUTANTS', 'T7', 'whole-file', 'src/bank.mjs')
   })
 
   it("calls the caller's abort check after the mutants, and an aborted signal stops it with ABORTED, never a verdict", { timeout: SLOW }, async () => {

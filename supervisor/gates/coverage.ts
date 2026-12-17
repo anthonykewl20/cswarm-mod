@@ -27,6 +27,11 @@ export const COVERAGE_GATE_ID = 'coverage'
 /** The proof facts the earlier gates gathered for this pass (the engine's GateFacts). */
 export type CoverageProof = { red: boolean; killed: number; tested: number; sites: number }
 
+/**
+ * Callers must pass `afterCheck` (their own abort check, e.g. the engine's throwIfAborted): without
+ * it, an abort during the property mutants surfaces as CswarmError('ABORTED'), which the pipeline
+ * keeps as that code and turns into a Fail of this gate.
+ */
 export type CoverageFacts = ReceiptCheckEnv & {
   /** "no verification" in the brief: the gate is skipped. */
   verificationDisabled?: boolean

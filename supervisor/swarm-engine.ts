@@ -136,7 +136,6 @@ import {
   addWaiver,
   SAMPLED_ONLY,
   assuranceOfLog,
-  propertyTargets,
   changedNonTestFiles,
   commandSha256,
   coveredHashOf,
@@ -5891,7 +5890,7 @@ function verifyLedgerCodeOf(problems: readonly RowStatus[]): (typeof VERIFY_LEDG
 
 const formatRowProblems = (problems: readonly RowStatus[]): string => problems.slice(0, 4).map(item => `${item.verdict} ${item.id} (${item.detail})`).join(', ') + (problems.length > 4 ? ` and ${problems.length - 4} more` : '')
 
-/** v0.1.16 (100x): the planted mutants of one property cross-check. */
+/** v0.1.16 (100x): a `-gatefix` run is a self-healed attempt. */
 const isGatefixRun = (runId: string): boolean => runId.endsWith('-gatefix')
 
 /** v0.1.16 (100x): one gate pass's proof facts: red on base, and the mutants it killed / tested of the mutable sites. */
