@@ -1,7 +1,8 @@
 // Mechanical pre-spawn gate: a worker starts only with a free slot, a task that is due (right
 // wave, every dependency DONE), a receipt whose HMAC, policy, staging commit and manifest all
 // still hold, and the model, effort and tools the policy pins for its tier. Nothing here asks a
-// model anything.
+// model anything. v0.2 (#48): the slots are a SlotWindow, so the adaptive window (not a constant 3)
+// caps how many workers run; each lease carries its slot's abort signal.
 import { auditTaskPacket } from '../shared/task-audit'
 import { acceptsWork } from '../shared/status'
 import { validateBudgetReceipt } from '../shared/schemas'
@@ -12,8 +13,9 @@ import { workerEffortOf } from './spec-card'
 import { planCheckTask } from './plan-check'
 import { repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { CswarmError, git, loadPolicy, resolveRepoRoot } from './support'
+import { DEFAULT_MAX_SLOTS, SlotWindow } from './schedule/slots'
 
-export const DEFAULT_MAX_CONCURRENT_WORKERS = 3
+export const DEFAULT_MAX_CONCURRENT_WORKERS = DEFAULT_MAX_SLOTS
 
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
@@ -57,6 +59,8 @@ export type SpawnLease = {
   readonly stagingHead: string
   readonly receipt: BudgetReceipt
   readonly packet: TaskPacket
+  /** The slot's abort signal (SlotWindow.abort / abortAll). */
+  readonly signal: AbortSignal
   /** Frees the slot. Safe to call any number of times. */
   release(): void
   readonly released: boolean
@@ -64,7 +68,10 @@ export type SpawnLease = {
 
 export type SpawnGateOptions = {
   repoRoot: string
+  /** max_slots: the most the adaptive window may grow to (default 3). Ignored when `slots` is given. */
   maxConcurrentWorkers?: number
+  /** A slot window to share (e.g. with the scheduler that records merges and failures on it). */
+  slots?: SlotWindow
   policyPath?: string
 }
 
@@ -74,17 +81,21 @@ function fail(code: string, message: string, details?: unknown): never {
 
 export class SpawnGate {
   readonly repoRoot: string
-  readonly maxConcurrentWorkers: number
+  /** The adaptive window: it, not a constant, decides how many workers may hold a slot. */
+  readonly slots: SlotWindow
   private readonly policyPath: string | undefined
   /** task_id -> worker_id (undefined until the packet is read) of every reserved or leased slot. */
   private readonly active = new Map<string, string | undefined>()
 
   constructor(options: SpawnGateOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
-    const max = options.maxConcurrentWorkers ?? DEFAULT_MAX_CONCURRENT_WORKERS
-    if (!Number.isSafeInteger(max) || max < 1) throw new CswarmError('USAGE', `maxConcurrentWorkers must be a positive integer, got ${max}`)
-    this.maxConcurrentWorkers = max
+    this.slots = options.slots ?? new SlotWindow(options.maxConcurrentWorkers === undefined ? {} : { maxSlots: options.maxConcurrentWorkers })
     this.policyPath = options.policyPath
+  }
+
+  /** max_slots: the ceiling of the window. */
+  get maxConcurrentWorkers(): number {
+    return this.slots.maxSlots
   }
 
   get activeCount(): number {
@@ -97,30 +108,32 @@ export class SpawnGate {
 
   /**
    * Reserves a slot synchronously (before any await), then validates. Concurrent calls can never
-   * exceed `maxConcurrentWorkers` or run one task or worker twice. Rejects with a CswarmError.
+   * exceed the slot window or run one task or worker twice. Rejects with a CswarmError.
    */
   admit(request: SpawnRequest): Promise<SpawnLease> {
+    let signal: AbortSignal
     try {
-      this.reserve(request.taskId)
+      signal = this.reserve(request.taskId)
     } catch (error) {
       return Promise.reject(error)
     }
-    return this.validate(request).catch((error: unknown) => {
+    return this.validate(request, signal).catch((error: unknown) => {
       this.active.delete(request.taskId)
+      this.slots.release(request.taskId)
       throw error
     })
   }
 
-  private reserve(taskId: string): void {
+  private reserve(taskId: string): AbortSignal {
     if (typeof taskId !== 'string' || taskId === '') fail('UNKNOWN_TASK', 'a task id is required')
     if (this.active.has(taskId)) fail('DUPLICATE_ACTIVE_TASK', `task ${taskId} already holds a worker slot`)
-    if (this.active.size >= this.maxConcurrentWorkers) {
-      fail('MAX_CONCURRENCY_EXCEEDED', `${this.active.size} of ${this.maxConcurrentWorkers} worker slots are in use (${this.activeTaskIds().join(', ')})`)
-    }
+    // The window's own checks (duplicate, full) throw DUPLICATE_ACTIVE_TASK / MAX_CONCURRENCY_EXCEEDED.
+    const { signal } = this.slots.acquire(taskId)
     this.active.set(taskId, undefined)
+    return signal
   }
 
-  private async validate(request: SpawnRequest): Promise<SpawnLease> {
+  private async validate(request: SpawnRequest, signal: AbortSignal): Promise<SpawnLease> {
     const { taskId } = request
     const { policy, policyHash } = loadPolicy(this.policyPath)
     const board = readBoard(this.repoRoot)
@@ -208,10 +221,14 @@ export class SpawnGate {
       stagingHead,
       receipt,
       packet: task,
+      signal,
       release: () => {
         if (released) return
         released = true
-        if (this.active.get(taskId) === task.worker_id) this.active.delete(taskId)
+        if (this.active.get(taskId) === task.worker_id) {
+          this.active.delete(taskId)
+          this.slots.release(taskId)
+        }
       },
       get released() {
         return released
