@@ -1,0 +1,231 @@
+// v0.2 E8.2 (#73) · the GitHub import (design §3.5): a milestone, label or issue list becomes the
+// milestone's ticket ledger, read-only through gh_read. Sub-issues become child tickets, blocked_by
+// issues deps, bodies go whole to the ticket store, and a re-import is idempotent and names exactly
+// the tickets that changed. gh is an injected runner over recorded answers: no network.
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { checkGhReadRequest } from '../shared/gh-policy'
+import { ErrorClass } from '../shared/errors'
+import type { GhExec, GhExecResult } from '../supervisor/gh-read'
+import { readEventLog } from '../supervisor/kernel/log'
+import { acceptanceItems, importMilestone, importSourceOf } from '../supervisor/milestone/import'
+import type { ImportSource } from '../supervisor/milestone/import'
+import { loadMilestone } from '../supervisor/milestone/model'
+import { readTicketPage, ticketFileRel } from '../supervisor/preflight'
+import { cleanupTemp, expectFailure, forbidNetwork, tempDir } from './helpers'
+
+beforeAll(forbidNetwork)
+afterAll(cleanupTemp)
+
+type Fixture = {
+  repo: string
+  milestone: string
+  issue_list: Record<string, unknown>[]
+  sub_issues: Record<string, Record<string, unknown>[][]>
+  blocked_by: Record<string, Record<string, unknown>[][]>
+}
+
+const RECORDED = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'milestone-import-gh.json'), 'utf8')) as Fixture
+
+function fixture(): Fixture {
+  return JSON.parse(JSON.stringify(RECORDED)) as Fixture
+}
+
+/** A gh runner answering from the fixture; every argv it sees is kept. An unknown query exits 1. */
+function recordedGh(gh: Fixture): { exec: GhExec; calls: string[][] } {
+  const calls: string[][] = []
+  const answer = (value: unknown): GhExecResult => ({ code: 0, stdout: JSON.stringify(value), stderr: '' })
+  const exec: GhExec = async (file, args) => {
+    calls.push([file, ...args])
+    if (file !== 'gh') return { code: 1, stdout: '', stderr: 'no git here' }
+    const endpoint = args[args.length - 1] ?? ''
+    const rest = new RegExp(`^repos/${gh.repo}/issues/(\\d+)/(sub_issues|dependencies/blocked_by)$`).exec(endpoint)
+    if (args[0] === 'api' && rest !== null) {
+      const table = rest[2] === 'sub_issues' ? gh.sub_issues : gh.blocked_by
+      const pages = table[rest[1] as string]
+      return pages === undefined ? { code: 1, stdout: '', stderr: 'HTTP 404' } : answer(pages)
+    }
+    if (args[0] === 'issue' && args[1] === 'list' && args.includes('--milestone') && args[args.indexOf('--milestone') + 1] === gh.milestone) return answer(gh.issue_list)
+    if (args[0] === 'issue' && args[1] === 'view') {
+      const issue = gh.issue_list.find(item => String(item.number) === args[2])
+      return issue === undefined ? { code: 1, stdout: '', stderr: 'not found' } : answer(issue)
+    }
+    return { code: 1, stdout: '', stderr: `unrecorded query: ${args.join(' ')}` }
+  }
+  return { exec, calls }
+}
+
+function clock(): () => Date {
+  let tick = 0
+  return () => new Date(Date.UTC(2026, 11, 17, 0, 0, ++tick))
+}
+
+async function runImport(root: string, gh: Fixture, source: ImportSource = { kind: 'milestone', value: gh.milestone }) {
+  const runner = recordedGh(gh)
+  const report = await importMilestone({ repoRoot: root, repo: gh.repo, source, id: 'm1', exec: runner.exec, env: {}, now: clock() })
+  return { report, calls: runner.calls }
+}
+
+const sub = (n: number, title: string, body: string, state = 'open') => ({ number: n, title, body, html_url: `https://github.com/acme/widgets/issues/${n}`, repository_url: 'https://api.github.com/repos/acme/widgets', state })
+
+describe('#73 import: recorded gh answers become the ticket DAG', () => {
+  it('sub-issues become children (nested ones too), open blockers become deps, closed ones are dropped', async () => {
+    const root = tempDir()
+    const gh = fixture()
+    const big = `${'x'.repeat(40_000)}\nThe big body must survive.`
+    ;(gh.issue_list[0] as Record<string, unknown>).body = big
+    const { report, calls } = await runImport(root, gh)
+
+    expect(report.added).toEqual([71, 72, 73, 74, 80])
+    expect(report.changed).toEqual([])
+    const ledger = loadMilestone(join(root, '.swarm', 'milestones', 'm1'))
+    const tickets = Object.values(ledger?.tickets ?? {})
+    expect(tickets.map(t => [t.number, t.parent, t.epic, t.deps])).toEqual([
+      [71, null, null, []],
+      [72, 71, 71, []],
+      [73, 71, 71, [72]],
+      [74, 71, 71, [90]],
+      [80, 74, 71, []],
+    ])
+    expect(tickets.every(t => t.status === 'PENDING')).toBe(true)
+    // The closed sub-issue #75 is neither a ticket nor walked; the cross-repo links are reported, never numbered.
+    expect(calls.some(call => call.some(arg => arg.includes('/issues/75/')))).toBe(false)
+    expect(report.unimported_deps).toEqual([{ ticket: 74, dep: 90 }])
+    expect(report.external.map(link => [link.ticket, link.relation])).toEqual([
+      [73, 'blocked_by'],
+      [74, 'sub_issue'],
+    ])
+    // Bodies go whole to the ticket store read_ticket pages through.
+    expect(ledger?.tickets['71']?.body_path).toBe(ticketFileRel('m1', 71))
+    expect(readFileSync(join(root, ticketFileRel('m1', 71)), 'utf8')).toBe(big)
+    expect(readTicketPage(root, 'm1', 80)).toBe('Shows the batch.')
+    expect(ledger?.tickets['73']?.acceptance).toEqual(['Children imported', 'Deps imported', 'The import must be idempotent.', 'Re-import should report changes.'])
+  })
+
+  it('every query is a gh_read query: REST calls run --method GET on the sub-issue and blocked_by endpoints', async () => {
+    const { calls } = await runImport(tempDir(), fixture())
+    const api = calls.filter(call => call[1] === 'api')
+    expect(api.length).toBe(10)
+    expect(api.every(call => call[2] === '--method' && call[3] === 'GET')).toBe(true)
+    expect(calls.filter(call => call[1] === 'issue').map(call => call.slice(-2))).toEqual([['-R', 'acme/widgets']])
+  })
+
+  it('an issue list imports the named issues and walks them the same way', async () => {
+    const { report } = await runImport(tempDir(), fixture(), { kind: 'issues', numbers: [73, 72] })
+    expect(report.added).toEqual([72, 73])
+    expect(report.unimported_deps).toEqual([])
+  })
+})
+
+describe('#73 re-import is idempotent and names exactly what changed', () => {
+  it('the same answers write no event and report 0 changed', async () => {
+    const root = tempDir()
+    await runImport(root, fixture())
+    const dir = join(root, '.swarm', 'milestones', 'm1')
+    const before = [...readEventLog(dir)].length
+    const { report } = await runImport(root, fixture())
+    expect(report.added).toEqual([])
+    expect(report.changed).toEqual([])
+    expect(report.unchanged).toBe(5)
+    expect([...readEventLog(dir)].length).toBe(before)
+  })
+
+  it('an edited body reports that ticket alone, and rewrites its stored body', async () => {
+    const root = tempDir()
+    await runImport(root, fixture())
+    const gh = fixture()
+    ;(gh.sub_issues['74']?.[0]?.[0] as Record<string, unknown>).body = 'Shows the batch, sorted.'
+    const { report } = await runImport(root, gh)
+    expect(report.changed).toEqual([{ number: 80, fields: ['body'] }])
+    expect(report.unchanged).toBe(4)
+    expect(readTicketPage(root, 'm1', 80)).toBe('Shows the batch, sorted.')
+  })
+
+  it('a new blocked_by dep reports that ticket alone, and the ledger holds the dep', async () => {
+    const root = tempDir()
+    await runImport(root, fixture())
+    const gh = fixture()
+    gh.blocked_by['80'] = [[sub(73, 'GitHub import', '')]]
+    const { report } = await runImport(root, gh)
+    expect(report.changed).toEqual([{ number: 80, fields: ['deps'] }])
+    expect(loadMilestone(join(root, '.swarm', 'milestones', 'm1'))?.tickets['80']?.deps).toEqual([73])
+  })
+
+  it('a ticket the source no longer lists is kept and reported, never deleted', async () => {
+    const root = tempDir()
+    await runImport(root, fixture())
+    const gh = fixture()
+    ;(gh.sub_issues['74']?.[0]?.[0] as Record<string, unknown>).state = 'closed'
+    const { report } = await runImport(root, gh)
+    expect(report.not_in_source).toEqual([80])
+    expect(report.changed).toEqual([])
+    expect(loadMilestone(join(root, '.swarm', 'milestones', 'm1'))?.tickets['80']?.number).toBe(80)
+  })
+
+  it('a gh answer that is not JSON fails GH_ANSWER_INVALID before anything is written', async () => {
+    const root = tempDir()
+    const exec: GhExec = async () => ({ code: 0, stdout: '[{"number": 1,', stderr: '' })
+    await expectFailure(importMilestone({ repoRoot: root, repo: 'acme/widgets', source: { kind: 'label', value: 'bug' }, id: 'm1', exec, env: {} }), 'GH_ANSWER_INVALID', ErrorClass.TRANSIENT)
+    expect(existsSync(join(root, '.swarm', 'milestones', 'm1'))).toBe(false)
+  })
+})
+
+describe('#73 acceptance items', () => {
+  it('takes checkbox lines and must/should lines, once each, and skips headings, comments and code', () => {
+    const body = [
+      '# Must read',
+      '- [ ] Alpha done',
+      '1. [x] Beta done',
+      '  + [ ]   Gamma   done  ',
+      'Retries must stop.',
+      '> * Caches SHOULD expire.',
+      'Mustard is not a keyword.',
+      '- [ ] Alpha done',
+      '```',
+      'code must not count',
+      '```',
+      '<!-- comments should not count -->',
+      '- [] not a box',
+    ].join('\n')
+    expect(acceptanceItems(body)).toEqual(['Alpha done', 'Beta done', 'Gamma done', 'Retries must stop.', 'Caches SHOULD expire.'])
+  })
+
+  it('a body with neither has no items', () => {
+    expect(acceptanceItems('Just context.\n\n## Notes\nNothing to check.')).toEqual([])
+  })
+})
+
+describe('#73 read-only boundary', () => {
+  it('the policy runs the sub-issue and blocked_by endpoints as GET', () => {
+    for (const endpoint of ['repos/acme/widgets/issues/7/sub_issues', 'repos/acme/widgets/issues/7/dependencies/blocked_by']) {
+      const check = checkGhReadRequest(['api', '--paginate', '--slurp', endpoint])
+      expect(check.ok && check.argv.slice(0, 3)).toEqual(['api', '--method', 'GET'])
+    }
+  })
+
+  it('the policy refuses writes to them: another method, or a body', () => {
+    const endpoint = 'repos/acme/widgets/issues/7/sub_issues'
+    const codeOf = (args: string[]) => {
+      const check = checkGhReadRequest(args)
+      return check.ok ? 'ALLOWED' : check.code
+    }
+    expect(codeOf(['api', '-X', 'POST', endpoint])).toBe('GH_API_METHOD')
+    expect(codeOf(['api', '-XDELETE', 'repos/acme/widgets/issues/7/dependencies/blocked_by/3'])).toBe('GH_API_METHOD')
+    expect(codeOf(['api', '--method=PATCH', endpoint])).toBe('GH_API_METHOD')
+    expect(codeOf(['api', endpoint, '-f', 'sub_issue_id=9'])).toBe('GH_API_BODY')
+    expect(codeOf(['api', 'repos/acme/widgets/issues/7/dependencies/blocked_by', '-F', 'issue_id=3'])).toBe('GH_API_BODY')
+  })
+})
+
+describe('#73 CLI source', () => {
+  it('takes exactly one of --milestone, --label or --issues', async () => {
+    expect(importSourceOf('v1', undefined, undefined)).toEqual({ kind: 'milestone', value: 'v1' })
+    expect(importSourceOf(undefined, 'bug', undefined)).toEqual({ kind: 'label', value: 'bug' })
+    expect(importSourceOf(undefined, undefined, '12, #14')).toEqual({ kind: 'issues', numbers: [12, 14] })
+    await expectFailure(() => importSourceOf('v1', 'bug', undefined), 'USAGE', ErrorClass.PREREQUISITE)
+    await expectFailure(() => importSourceOf(undefined, undefined, undefined), 'USAGE', ErrorClass.PREREQUISITE)
+    await expectFailure(() => importSourceOf(undefined, undefined, '12,x'), 'USAGE', ErrorClass.PREREQUISITE)
+  })
+})

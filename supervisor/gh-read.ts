@@ -123,6 +123,28 @@ export async function runGhRead(options: GhReadOptions): Promise<GhReadResult> {
   return { ok: false, code: `GH_EXIT_${ran.code ?? 1}`, message: `gh ${argv.slice(0, 2).join(' ')} exited ${ran.code ?? 1}`, output, ...(hints.length === 0 ? {} : { hint: hints.join('\n') }) }
 }
 
+export type GhReadJsonResult = { ok: true; value: unknown; argv: string[] } | { ok: false; code: string; message: string }
+
+/** The cap of one JSON answer (#73): execFile's own buffer, so a JSON answer is never cut short. */
+export const GH_JSON_MAX_BYTES = MAX_BUFFER
+
+/**
+ * v0.2 E8.2 (#73): one gh_read query whose answer is JSON, for the milestone import. It runs through
+ * runGhRead (the same read-only policy, account and scrub); an answer gh_read had to cut, or one that
+ * does not parse, is GH_ANSWER_INVALID: JSON is never parsed from a truncated answer.
+ */
+export async function runGhReadJson(options: GhReadOptions): Promise<GhReadJsonResult> {
+  const result = await runGhRead({ ...options, maxOutputBytes: options.maxOutputBytes ?? GH_JSON_MAX_BYTES })
+  if (!result.ok) return { ok: false, code: result.code, message: result.output === undefined || result.output === '' ? result.message : `${result.message}: ${result.output.split('\n')[0] ?? ''}` }
+  const query = `gh ${result.argv.slice(0, 2).join(' ')}`
+  if (result.truncated) return { ok: false, code: 'GH_ANSWER_INVALID', message: `${query} answered more than ${options.maxOutputBytes ?? GH_JSON_MAX_BYTES} bytes; narrow the import` }
+  try {
+    return { ok: true, value: JSON.parse(result.output) as unknown, argv: result.argv }
+  } catch {
+    return { ok: false, code: 'GH_ANSWER_INVALID', message: `${query} answered no JSON` }
+  }
+}
+
 /** Whether gh would need the repository: a -R command without one, or an api call with {owner}/{repo}. */
 function needsRepo(argv: readonly string[]): boolean {
   if (argv.some(arg => /^(?:-R|--repo)(?:=|$)/.test(arg))) return false

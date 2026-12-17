@@ -18,6 +18,7 @@
 //   plan-prep --repo <path> [--mission <json-path | ->] [--json]
 //   lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]
 //   trace <task-id | #ticket | n> --repo <path> [--json]   (a bare n: task n if one exists, else ticket n)
+//   milestone import --repo <owner/name> (--milestone <title|n> | --label <l> | --issues <n,...>) [--id <milestone-id>] [--root <path>] [--gh-user <login>]
 import { execFileSync } from 'node:child_process'
 import { lstatSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -42,6 +43,7 @@ import { formatAdvisoryStats } from './advisory-stats'
 import { appendModDebugLog, parseModDebugBatch } from './mod-debug-log'
 import { formatRepoStats, repoStats } from './obs/stats'
 import { formatTrace, parseTraceTarget, traceRepo } from './obs/trace'
+import { importMilestone, importSourceOf } from './milestone/import'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
 import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
@@ -79,6 +81,7 @@ export const USAGE = [
   '       supervisor-cli plan-prep --repo <path> [--mission <json-path | ->] [--json]',
   '       supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]',
   '       supervisor-cli trace <task-id | #ticket | n> --repo <path> [--json]   (bare n: task n if it exists, else ticket #n)',
+  '       supervisor-cli milestone import --repo <owner/name> (--milestone <title|n> | --label <l> | --issues <n,...>) [--id <milestone-id>] [--root <path>] [--gh-user <login>]',
 ].join('\n')
 
 function checkNode(): Check {
@@ -519,6 +522,15 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       if (on.has('--json')) write({ ok: trace.entries.length > 0, ...trace })
       else process.stdout.write(`${formatTrace(trace).join('\n')}\n`)
       return trace.entries.length > 0 ? 0 : 1
+    }
+    if (command === 'milestone' && rest[0] === 'import') {
+      // v0.2 E8.2 (#73), read-only on GitHub: tickets, sub-issues and blocked_by deps into the milestone ledger.
+      // --repo is the GitHub owner/name here; the checkout is --root (default: the working directory).
+      const flags = parseFlags(rest.slice(1), ['--repo', '--milestone', '--label', '--issues', '--id', '--root', '--gh-user'], ['--repo'])
+      const source = importSourceOf(flags['--milestone'], flags['--label'], flags['--issues'])
+      const report = await importMilestone({ repoRoot: resolveRepoRoot(flags['--root'] ?? process.cwd()), repo: flags['--repo'] as string, source, ...(flags['--id'] === undefined ? {} : { id: flags['--id'] }), ...(flags['--gh-user'] === undefined ? {} : { ghUser: flags['--gh-user'] }) })
+      write({ ok: true, ...report })
+      return 0
     }
     throw new CswarmError('USAGE', command === undefined ? 'a command is required' : `unknown command ${JSON.stringify(command)}`)
   } catch (error) {

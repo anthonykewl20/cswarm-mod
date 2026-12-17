@@ -56,6 +56,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'BOARD_LOCK_TIMEOUT',
     'EXACT_COUNT_FAILED',
     'GH_TIMEOUT',
+    // #73: gh answered a JSON query with no JSON, or more than the cap (the milestone import re-runs it).
+    'GH_ANSWER_INVALID',
     'MAX_CONCURRENCY_EXCEEDED',
     'SCOUT_ABORTED',
     'SUPERVISOR_FINISHING',
