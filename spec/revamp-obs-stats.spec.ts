@@ -112,13 +112,14 @@ describe('stats: computed from the recorded events', () => {
   it('fixture events give the failure-code histogram by class, each code with its sources', () => {
     const stats = repoStats(buildRepo())
     expect(stats.failures).toEqual({
-      total: 7,
+      // T1's attempt-1 VERIFY_FAILED is recorded twice (gate, ladder retry): one distinct failure.
+      total: 6,
       classes: [
         {
           class: 'TASK_FAULT',
-          count: 4,
+          count: 3,
           codes: [
-            { class: 'TASK_FAULT', code: 'VERIFY_FAILED', count: 3, by_source: { gate: 1, ladder: 2 } },
+            { class: 'TASK_FAULT', code: 'VERIFY_FAILED', count: 2, by_source: { gate: 1, ladder: 2 } },
             { class: 'TASK_FAULT', code: 'MODEL_RETRIES_EXHAUSTED', count: 1, by_source: { ladder: 1 } },
           ],
         },
@@ -161,19 +162,62 @@ describe('stats: computed from the recorded events', () => {
     ])
   })
 
-  it('--milestone keeps that log and the advisories of its batches only', () => {
+  it('--milestone keeps that log, the boards and ledger runs of its batches, and their advisories', () => {
     const root = buildRepo()
     const all = repoStats(root)
     expect(all.advisories.advisories).toBe(3)
     const m1 = repoStats(root, { milestone: 'm1' })
     expect(m1.failures.classes.map(entry => [entry.class, entry.count])).toEqual([
-      ['TASK_FAULT', 4],
+      ['TASK_FAULT', 3],
       ['TRANSIENT', 1],
     ])
-    expect(m1.roles).toEqual([])
-    expect(m1.batches.map(batch => [batch.batch, batch.board_status, batch.tickets, batch.succeeded])).toEqual([['b1', null, 2, false]])
+    // b2's board, its orchestrator run and the _board BLOCKED are outside m1's batches.
+    expect(m1.roles.map(role => [role.role, role.runs, role.total_tokens])).toEqual([
+      ['reviewer', 1, 500],
+      ['worker', 2, 4_500],
+    ])
+    expect(m1.batches).toEqual([{ batch: 'b1', board_status: 'DONE', tasks: 3, tasks_done: 2, tickets: 2, tickets_done: 1, succeeded: true }])
     expect(m1.advisories.advisories).toBe(2)
-    expect(m1.sources).toEqual(['.swarm/milestones/m1/', '.swarm/telemetry/advisories.jsonl'])
+    expect(m1.sources).toEqual(['.swarm/milestones/m1/', '.swarm/milestones/_board/', '.swarm/telemetry/advisories.jsonl'])
+  })
+
+  it('one failure recorded by its gate, activity and ladder move counts once; the next attempt counts again', () => {
+    const root = tempRepo().root
+    const log = openEventLog(join(root, '.swarm', 'milestones', 'm3'), { runId: 'run-3', now: clock() })
+    const fail = { class: 'TASK_FAULT', code: 'VERIFY_FAILED', files: [], files_omitted: 0, digest: 'exit 1' }
+    const machine = openTaskMachine(log)
+    for (const type of ['PLANNED', 'DEPS_MERGED'] as const) machine.apply('D1', { type })
+    machine.apply('D1', { type: 'STARTED', worker_id: 'w-D1' })
+    machine.apply('D1', { type: 'WORKER_FINISHED' })
+    log.append({ kind: 'GATE_RESULT', key: 'task:D1:attempt:1:gate:verify', data: { gate: 'verify', task_id: 'D1', position: 0, outcome: 'fail', failure: { gate: 'verify', ...fail } } })
+    log.append({ kind: 'ACTIVITY_FAILED', key: 'task:D1:attempt:1:verify', data: { activity: 'verify', class: 'TASK_FAULT', code: 'VERIFY_FAILED', message: 'exit 1' } })
+    machine.apply('D1', { type: 'RETRY_SAME_WORKTREE', failure: { class: 'TASK_FAULT', code: 'VERIFY_FAILED', digest: 'exit 1' } })
+    machine.apply('D1', { type: 'RETRY_READY' })
+    machine.apply('D1', { type: 'STARTED', worker_id: 'w-D1' })
+    machine.apply('D1', { type: 'WORKER_FINISHED' })
+    log.append({ kind: 'GATE_RESULT', key: 'task:D1:attempt:2:gate:verify', data: { gate: 'verify', task_id: 'D1', position: 0, outcome: 'fail', failure: { gate: 'verify', ...fail } } })
+    log.close()
+    const { failures } = repoStats(root)
+    expect(failures.total).toBe(2)
+    expect(failures.classes[0]?.codes).toEqual([{ class: 'TASK_FAULT', code: 'VERIFY_FAILED', count: 2, by_source: { gate: 2, activity: 1, ladder: 1 } }])
+  })
+
+  it('a valid recorded class is kept over the code table', () => {
+    const root = tempRepo().root
+    const log = openEventLog(join(root, '.swarm', 'milestones', 'm4'), { runId: 'run-4', now: clock() })
+    log.append({ kind: 'ACTIVITY_FAILED', key: 'task:G1:attempt:1:merge', data: { activity: 'merge', class: 'TRANSIENT', code: 'GIT_FAILED', message: 'lock held' } })
+    log.close()
+    expect(repoStats(root).failures.classes.map(entry => [entry.class, entry.codes.map(row => row.code)])).toEqual([['TRANSIENT', ['GIT_FAILED']]])
+  })
+
+  it('a board-write part with no open write is skipped and counted', () => {
+    const root = tempRepo().root
+    const log = openEventLog(join(root, '.swarm', 'milestones', '_board'), { runId: 'run-5', now: clock() })
+    log.append({ kind: BOARD_WRITE_KIND, key: 'board:9:1', data: { write: 9, part: 1, parts: 2, ops: [] } })
+    log.close()
+    const stats = repoStats(root)
+    expect(stats.skipped).toBe(1)
+    expect(stats.batches).toEqual([])
   })
 
   it('never writes: the .swarm tree is unchanged after a stats read', () => {
@@ -205,7 +249,8 @@ describe('supervisor-cli stats', () => {
     const { code, out } = await cli(['stats', '--repo', root, '--milestone', 'm1', '--json'])
     expect(code).toBe(0)
     const report = JSON.parse(out) as Record<string, unknown>
-    expect(report).toMatchObject({ ok: true, milestone: 'm1', advisories: 2, failures: { total: 5 }, ladder: { tasks: 3 }, roles: [] })
+    expect(report).toMatchObject({ ok: true, milestone: 'm1', advisories: 2, failures: { total: 4 }, ladder: { tasks: 3 } })
+    expect((report.roles as { role: string }[]).map(row => row.role)).toEqual(['reviewer', 'worker'])
     expect((report.rules as { rule_id: string; pending: number }[]).map(rule => [rule.rule_id, rule.pending])).toEqual([['PLAN_CHECK_DROPPED_HEURISTIC_LITERAL', 2]])
   })
 
@@ -217,7 +262,7 @@ describe('supervisor-cli stats', () => {
       .map(line => /^ {4}([A-Z_]+) (\d+) \(/.exec(line)?.slice(1))
       .filter(row => row !== undefined)
     expect(codes).toEqual([
-      ['VERIFY_FAILED', '3'],
+      ['VERIFY_FAILED', '2'],
       ['MODEL_RETRIES_EXHAUSTED', '1'],
       ['GIT_FAILED', '1'],
       ['ACTIVITY_TIMEOUT', '1'],
@@ -228,7 +273,7 @@ describe('supervisor-cli stats', () => {
   it('--milestone takes a milestone with a log; an unknown or unsafe one is a usage error', async () => {
     const root = buildRepo()
     expect((await cli(['stats', '--repo', root, '--milestone', 'm2'])).code).toBe(0)
-    for (const name of ['nope', '../m1']) {
+    for (const name of ['nope', '../m1', '../milestones/m1', '/tmp']) {
       const { code, out } = await cli(['stats', '--repo', root, '--milestone', name])
       expect(code).toBe(2)
       expect(JSON.parse(out)).toMatchObject({ ok: false, error: { code: 'USAGE' } })

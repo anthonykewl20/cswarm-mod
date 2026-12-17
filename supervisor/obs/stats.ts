@@ -1,10 +1,13 @@
 // v0.2 E13.2 (#100) · `supervisor-cli stats [--milestone <id>]` (design §3.12): what the recorded
 // runs say, computed from recorded data only ($0: no model call, no network, never a write).
 //
-//   - failures: a histogram of failure codes by class (shared/errors.ts), from the kernel events
-//     that carry one: a TASK_TRANSITION ladder rung's `outcome.failure`, a GATE_RESULT fail, an
-//     ACTIVITY_FAILED and a BLOCKED stop. Each source is counted on its own (a gate fail and the
-//     ladder move it causes are two rows of the same code), so `by_source` says where each came from.
+//   - failures: a histogram of distinct failures by code and class (shared/errors.ts), from the
+//     kernel events that carry one: a TASK_TRANSITION ladder rung's `outcome.failure`, a GATE_RESULT
+//     fail, an ACTIVITY_FAILED and a BLOCKED stop. One failure is counted once, keyed by (log dir,
+//     task, failed attempt, code): a gate fail, the activity that failed with it and the ladder move
+//     it causes are one failure. The attempt of a gate or activity event is the `attempt:<n>` part of
+//     its key; a ladder move's is the task's attempt before the move. A BLOCKED stop, and a failure
+//     with no task or attempt, counts once per event. `by_source` counts every event per source.
 //   - ladder: per retry-ladder rung (shared/status.ts TASK_LADDER_STEPS), how many tasks reached it
 //     and the status each task ended in at it (its last TASK_TRANSITION).
 //   - advisories: each advisory rule's precision (supervisor/advisory-stats.ts), its recorded rows
@@ -15,9 +18,10 @@
 //     ledger's tickets in the batch (TICKET_* events).
 //
 // Sources: the kernel event logs under `.swarm/milestones/<dir>/` (every dir, or the one --milestone
-// names), read once and lock-free through the trace's TraceIo, and `.swarm/telemetry/advisories.jsonl`
-// with `outcomes.jsonl`. A record these readers cannot use (a malformed event, a board group whose
-// ops do not apply, a milestone move the table refuses) is skipped and counted, never fatal.
+// names plus the boards and ledger runs of its batches from `_board/`), read once and lock-free
+// through the trace's TraceIo, and `.swarm/telemetry/advisories.jsonl` with `outcomes.jsonl`. A
+// record these readers cannot use (a malformed event, a board part with no open group, a board group
+// whose ops do not apply, a milestone move the table refuses) is skipped and counted, never fatal.
 
 import { join } from 'node:path'
 
@@ -37,7 +41,14 @@ import type { TraceIo } from './trace'
 
 export type FailureSource = 'ladder' | 'gate' | 'activity' | 'blocked'
 
-export type FailureRow = { class: ErrorClass; code: string; count: number; by_source: Partial<Record<FailureSource, number>> }
+export type FailureRow = {
+  class: ErrorClass
+  code: string
+  /** Distinct failures. */
+  count: number
+  /** Events per source (a failure seen by a gate and by the ladder is one in each). */
+  by_source: Partial<Record<FailureSource, number>>
+}
 export type FailureClassRow = { class: ErrorClass; count: number; codes: FailureRow[] }
 
 export type LadderRungRow = {
@@ -86,6 +97,8 @@ export type RepoStats = {
 }
 
 const SEGMENT = /^events(-\d{12})?\.jsonl$/
+const BOARD_DIR = '_board'
+const ATTEMPT_KEY = /^task:([^:]+):attempt:(\d+):/
 const MILESTONE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -131,8 +144,8 @@ function failureOf(event: CswarmEvent): { source: FailureSource; class: ErrorCla
   }
 }
 
-type LedgerRun = { role: string; total_tokens: number; output_tokens: number; ms: number | undefined }
-type TaskLadder = { status: string; step: number; visited: Set<number> }
+type LedgerRun = { mission: string; role: string; total_tokens: number; output_tokens: number; ms: number | undefined }
+type TaskLadder = { status: string; step: number; attempt: number; visited: Set<number> }
 
 /** One log dir's board replay: complete BOARD_WRITE groups applied in order, the touched ledger rows kept. */
 class BoardReplay {
@@ -156,6 +169,7 @@ class BoardReplay {
     else {
       // A part with no open group: the group never committed.
       this.pending = null
+      this.skipped++
       return
     }
     if (this.pending.ops.length < this.pending.parts) return
@@ -190,6 +204,7 @@ class BoardReplay {
       const finished = typeof row.finished_at === 'string' ? Date.parse(row.finished_at) : Number.NaN
       const ms = Number.isFinite(started) && Number.isFinite(finished) && finished >= started ? finished - started : undefined
       this.runs.set(`${mission ?? ''}\u0000${run}`, {
+        mission: mission ?? '',
         role: str(row.role) ?? '?',
         total_tokens: typeof row.total_tokens === 'number' ? row.total_tokens : 0,
         output_tokens: typeof row.output_tokens === 'number' ? row.output_tokens : 0,
@@ -204,7 +219,8 @@ export function repoStats(repoRoot: string, options: { milestone?: string } = {}
   const milestones = join(repoRoot, '.swarm', 'milestones')
   const milestone = options.milestone
   if (milestone !== undefined && !MILESTONE_NAME.test(milestone)) throw new CswarmError('USAGE', `--milestone ${JSON.stringify(milestone)} is not a milestone id`)
-  const names = milestone === undefined ? io.listDir(milestones).sort() : [milestone]
+  // With --milestone: its log, then `_board/` for the boards and ledger runs of its batches only.
+  const names = milestone === undefined ? io.listDir(milestones).sort() : milestone === BOARD_DIR ? [milestone] : [milestone, BOARD_DIR]
   const sources: string[] = []
   const counts = new Map<string, FailureRow>()
   const tasks = new Map<string, TaskLadder>()
@@ -213,22 +229,26 @@ export function repoStats(repoRoot: string, options: { milestone?: string } = {}
   const ledgers: MilestoneState[] = []
   const batchIds = new Set<string>()
   const stats = { filesOpened: 0, bytesRead: 0, skipped: 0 }
+  const seenFailures = new Set<string>()
   let skipped = 0
+  let anonymous = 0
 
   for (const name of names) {
     const dir = join(milestones, name)
     if (!io.listDir(dir).some(file => SEGMENT.test(file))) {
-      if (milestone !== undefined) throw new CswarmError('USAGE', `no milestone log .swarm/milestones/${milestone}/`)
+      if (name === milestone) throw new CswarmError('USAGE', `no milestone log .swarm/milestones/${milestone}/`)
       continue
     }
     sources.push(`.swarm/milestones/${name}/`)
     const replay = new BoardReplay(runs, boards)
     let ledger: MilestoneState | null = null
+    const boardOnly = milestone !== undefined && name !== milestone
     for (const event of io.readLog(dir, { stats })) {
       if (event.kind === BOARD_WRITE_KIND) {
         replay.take(event)
         continue
       }
+      if (boardOnly) continue
       if (isMilestoneKind(event.kind)) {
         try {
           ledger = reduceMilestone(ledger, event)
@@ -241,9 +261,25 @@ export function repoStats(repoRoot: string, options: { milestone?: string } = {}
       if (failure !== undefined) {
         const key = `${failure.class}\u0000${failure.code}`
         const row = counts.get(key) ?? { class: failure.class, code: failure.code, count: 0, by_source: {} }
-        row.count++
         row.by_source[failure.source] = (row.by_source[failure.source] ?? 0) + 1
         counts.set(key, row)
+        // The failed attempt: a ladder move's is the task's attempt before the move; a gate's or an activity's is in its key.
+        const keyed = ATTEMPT_KEY.exec(event.key)
+        let task: string | undefined
+        let attempt: number | undefined
+        if (failure.source === 'ladder') {
+          task = str(event.data.task_id)
+          const before = task === undefined ? undefined : tasks.get(`${name}\u0000${task}`)?.attempt
+          attempt = before ?? (typeof event.data.attempt === 'number' ? event.data.attempt : undefined)
+        } else if (failure.source !== 'blocked' && keyed !== null) {
+          task = str(event.data.task_id) ?? keyed[1]
+          attempt = Number(keyed[2])
+        }
+        const identity = task === undefined || attempt === undefined ? `#${anonymous++}` : `${name}\u0000${task}\u0000${attempt}\u0000${failure.code}`
+        if (!seenFailures.has(identity)) {
+          seenFailures.add(identity)
+          row.count++
+        }
       }
       if (event.kind === TASK_TRANSITION_KIND) {
         const id = str(event.data.task_id)
@@ -256,13 +292,22 @@ export function repoStats(repoRoot: string, options: { milestone?: string } = {}
         const key = `${name}\u0000${id}`
         const visited = tasks.get(key)?.visited ?? new Set<number>()
         visited.add(step)
-        tasks.set(key, { status: to, step, visited })
+        const attempt = typeof event.data.attempt === 'number' ? event.data.attempt : (tasks.get(key)?.attempt ?? 0)
+        tasks.set(key, { status: to, step, attempt, visited })
       }
     }
     skipped += replay.skipped
     if (ledger !== null) ledgers.push(ledger)
   }
   skipped += stats.skipped
+
+  // A scoped run keeps only the boards and ledger runs of the milestone's batches.
+  if (milestone !== undefined && milestone !== BOARD_DIR) {
+    const scoped = new Set<string>()
+    for (const ledger of ledgers) for (const ticket of Object.values(ledger.tickets)) if (ticket.batch !== null) scoped.add(ticket.batch)
+    for (const id of [...boards.keys()]) if (!scoped.has(id)) boards.delete(id)
+    for (const [key, run] of [...runs]) if (!scoped.has(run.mission)) runs.delete(key)
+  }
 
   // Failures: classes by count, codes within a class by count (ties by name).
   const classes = new Map<ErrorClass, FailureClassRow>()
@@ -274,6 +319,7 @@ export function repoStats(repoRoot: string, options: { milestone?: string } = {}
   }
   const classRows = [...classes.values()].sort((a, b) => b.count - a.count || byName(a.class, b.class))
   for (const entry of classRows) entry.codes.sort((a, b) => b.count - a.count || byName(a.code, b.code))
+  // A code seen only as a duplicate of a failure counted under another class keeps its sources, at count 0.
 
   // The ladder: tasks that reached each rung, and where each task ended.
   const rungs: LadderRungRow[] = TASK_LADDER_STEPS.map(rung => ({ rung, reached: 0, ended: {} }))
@@ -358,7 +404,7 @@ function seconds(ms: number): string {
 /** The stats as text: failures by class, ladder rungs, advisory precision, cost by role, batches. */
 export function formatRepoStats(stats: RepoStats, advisoryLines: readonly string[]): string[] {
   const lines: string[] = [`stats${stats.milestone === null ? '' : ` for milestone ${stats.milestone}`}`]
-  lines.push(`failures: ${stats.failures.total}`)
+  lines.push(`failures: ${stats.failures.total} distinct`)
   for (const entry of stats.failures.classes) {
     lines.push(`  ${entry.class} ${entry.count}`)
     for (const row of entry.codes) {
