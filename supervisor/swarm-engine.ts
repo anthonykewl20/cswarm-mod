@@ -4306,13 +4306,19 @@ export class SwarmEngine {
     if (mode === 'wiring' && !oneWayLogic) {
       this.waive(taskId, 'micro_mutation', 'wiring_task')
     } else if (mode === 'feature' || mode === 'bugfix' || oneWayLogic) {
+      // v0.1.16 (100x): the cap adapts to the baseline verify time (12 / 6 / 3 mutants); a one-way door
+      // gets ONE_WAY_DOOR_MUTANT_FLOOR, inside the same time budget. E10.6 (#29): a loaded gate's sized
+      // timing may lower it to the mutants that fit MUTATION_SIZED_WALL_MS (0: the slow_verify_suite waiver).
+      const capped = this.fixedMutantCap ?? mutantCapFor(packet, input.baselineMs ?? 0, fixed !== undefined)
+      const { maxMutants: fitting, ...timing } = mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined, input.timeoutBaselineMs, capped)
+      const cap = fitting ?? capped
       const waiver = constraintsWaiveGate(constraints, 'mutation')
         ? 'constraint_waiver'
         : !isTestRunnerCommand(packet.verify_cmd)
           ? 'non_test_verify_cmd'
           : input.baselineMs === undefined
             ? 'no_baseline_duration'
-            : (this.fixedMutantCap ?? mutantCapFor(packet, input.baselineMs, fixed !== undefined)) === 0
+            : cap === 0
               ? 'slow_verify_suite'
               : undefined
       if (waiver !== undefined) {
@@ -4324,9 +4330,6 @@ export class SwarmEngine {
         const added = addedLinesOfTargets(worktree, own.length === 0 && fixed !== undefined ? board.base_commit : lease.stagingHead, sources)
         // v0.1.16: stratified over files, hunks and lines (boundary flips first), every mutant run.
         const candidates = findMutationSites(added, opaqueLinesOf(worktree, sources), { extended: true })
-        // v0.1.16 (100x): the cap adapts to the baseline verify time (12 / 6 / 3 mutants);
-        // a one-way door gets ONE_WAY_DOOR_MUTANT_FLOOR, inside the same time budget.
-        const cap = this.fixedMutantCap ?? mutantCapFor(packet, input.baselineMs ?? 0, fixed !== undefined)
         const sites = selectStratifiedMutants(candidates, added, cap)
         if (sites.length < 2) this.waive(taskId, 'micro_mutation', 'insufficient_mutable_operators')
         if (sites.length > 0) {
@@ -4347,11 +4350,13 @@ export class SwarmEngine {
             budgetMs: this.mutationBudgetMs,
             // #27 (M5): the mutants run in a throwaway copy, never in the worker's worktree.
             checkout: { id: `${lease.workerId}-mt` },
-            ...mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined, input.timeoutBaselineMs, cap),
+            ...timing,
           })
           if (this.controller.signal.aborted) return aborted()
           // E10.6 (#29) backstop: every tested mutant timed out, so none ran to a verdict and the gate
-          // proved nothing; it takes the slow_verify_suite waiver a cap of 0 takes (refused for a one-way door).
+          // proved nothing; it takes the slow_verify_suite waiver a cap of 0 takes. A one-way door does not
+          // count that waiver (micro_mutation is a gate its per-file proof replaces); it fails on that proof
+          // instead, which needs at least one real kill (ONE_WAY_DOOR_UNPROVEN).
           const inconclusive = report.tested > 0 && report.timedOut === report.tested
           if (inconclusive) this.waive(taskId, 'micro_mutation', 'slow_verify_suite')
           // This attempt's result REPLACES any earlier attempt's (a gatefix re-runs every gate).
@@ -6121,9 +6126,13 @@ export const ONE_WAY_DOOR_SLOW_MUTANTS = 3
  * E10.6 (#29): whether the slow floor applies is the cap (calibrated) baseline's call. A gate whose own
  * run (`timeoutBaselineMs`) was slower than that baseline, far enough that the default timeout's 8 s
  * cap would bite, gets the same sizing from that run for each of its `cap` mutants: an idle-sized cap
- * on a loaded machine must not time out every mutant and prove nothing.
+ * on a loaded machine must not time out every mutant and prove nothing. That sized budget never exceeds
+ * MUTATION_SIZED_WALL_MS: the cap is lowered to the mutants that fit (`maxMutants`), each keeping its
+ * full timeout (never shorter than the run seen); none fitting is `maxMutants: 0` (slow_verify_suite).
  */
-export function mutationTimingFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false, timeoutBaselineMs = baselineMs, cap = mutantCapFor(task, baselineMs, provesDependencyFix)): { mutantTimeoutMs?: number; budgetMs?: number } {
+export const MUTATION_SIZED_WALL_MS = 10 * 60_000
+
+export function mutationTimingFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false, timeoutBaselineMs = baselineMs, cap = mutantCapFor(task, baselineMs, provesDependencyFix)): { mutantTimeoutMs?: number; budgetMs?: number; maxMutants?: number } {
   const sizedFrom = (ms: number) => Math.ceil(ms * 2) + 5_000
   if (adaptiveMutantCap(baselineMs) === 0) {
     if (mutantCapFor(task, baselineMs, provesDependencyFix) === 0) return {}
@@ -6132,7 +6141,8 @@ export function mutationTimingFor(task: Pick<TaskPacket, 'spec_card'>, baselineM
   }
   if (cap === 0 || timeoutBaselineMs <= baselineMs || timeoutBaselineMs * 3 + 1_000 <= MUTANT_TIMEOUT_MAX_MS) return {}
   const mutantTimeoutMs = sizedFrom(timeoutBaselineMs)
-  return { mutantTimeoutMs, budgetMs: cap * mutantTimeoutMs }
+  const fits = Math.min(cap, Math.floor(MUTATION_SIZED_WALL_MS / mutantTimeoutMs))
+  return { mutantTimeoutMs, budgetMs: fits * mutantTimeoutMs, ...(fits < cap ? { maxMutants: fits } : {}) }
 }
 
 function relative(root: string, path: string): string {

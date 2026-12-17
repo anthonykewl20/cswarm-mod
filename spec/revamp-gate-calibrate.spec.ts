@@ -206,6 +206,13 @@ describe('the gate: cap from the calibration, timeouts from the longer of calibr
     // Contrast: an unloaded gate, or a load the default timeout still covers, keeps the defaults.
     expect([mutationTimingFor(packet, 3_000, false, 3_000, 3), mutationTimingFor(packet, 400, false, 2_000, 12)]).toEqual([{}, {}])
   })
+
+  it('the sized budget stays within MUTATION_SIZED_WALL_MS: fewer mutants, each with its full timeout, or none', () => {
+    const packet = { spec_card: undefined } as unknown as Pick<TaskPacket, 'spec_card'>
+    // Calibrated 400 ms (cap 12), a 90 s gate run: 12 x 185 s would be 37 minutes of serial mutants.
+    expect(mutationTimingFor(packet, 400, false, 90_000, 12)).toEqual({ mutantTimeoutMs: 185_000, budgetMs: 3 * 185_000, maxMutants: 3 })
+    expect(mutationTimingFor(packet, 400, false, 300_000, 12)).toEqual({ mutantTimeoutMs: 605_000, budgetMs: 0, maxMutants: 0 })
+  })
 })
 
 describe('only tasks whose gate reads a baseline are calibrated', () => {
@@ -375,8 +382,17 @@ describe("end to end: the cap follows the calibration, not the gate's own timing
       calibrationMs: 3_000,
       calibration: () => ({}),
     })
-    // 8 s mutants: each times out (tested 3, killed 0) and nothing was proven.
+    // Without the sizing: 8 s mutants each time out (tested 3, killed 0) and nothing was proven.
     expect([outcome.status, outcome.tested, outcome.killed, outcome.waivers]).toEqual(['DONE', 3, 3, []])
+  })
+
+  it('a gate run so slow that the sized budget fits fewer mutants tests fewer, and none fitting is the recorded slow_verify_suite waiver', { timeout: 3 * SLOW }, async () => {
+    // Calibrated 300 ms (cap 12). A 90 s gate run fits 3 mutants of 185 s in the wall; a 300 s one fits none.
+    const run = (stepMs: number) => mission({ files: LIMITER, task: featureTask(CMD), worker: TAKE_WORK, stepMs, calibration: () => ({}) })
+    const slow = await run(90_000)
+    const slower = await run(300_000)
+    expect([slow.status, slow.tested, slow.waivers]).toEqual(['DONE', 3, []])
+    expect([slower.status, slower.tested ?? 0, slower.waivers]).toEqual(['DONE', 0, ['slow_verify_suite']])
   })
 
   it('a gate whose every mutant timed out proved nothing: it takes the slow_verify_suite waiver', { timeout: 3 * SLOW }, async () => {
