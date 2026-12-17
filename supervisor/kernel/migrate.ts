@@ -54,7 +54,9 @@ export function migrateBoard(value: unknown, steps: readonly BoardMigrationStep[
     if (out.changes.length > 0) applied.push({ step: step.step, name: step.name, changes: out.changes })
   }
   const migrated = validateBoardState(current)
-  return migrated.ok ? { ok: true, board: migrated.value, applied } : { ok: false, errors: migrated.errors }
+  if (migrated.ok) return { ok: true, board: migrated.value, applied }
+  // The fields a step dropped are named too: a reader sees all a hand edit or newer writer changed.
+  return { ok: false, errors: [...migrated.errors, ...droppedFieldsOf(applied).map(path => `${path}: unknown field (dropped by migration)`)] }
 }
 
 /** Every path a migration dropped, for a reader to report (`$.a.b`). */

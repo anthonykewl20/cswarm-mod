@@ -9,7 +9,7 @@ import { join } from 'node:path'
 
 import { CSWARM_MOD_VERSION } from '../shared/version'
 import { describeDependencyRoots, pythonVenvGaps } from './dependency-roots'
-import { BOARD_LOG_NAME, boardLockPath, boardLogDir, inspectBoard, isPidAlive, isProcessAlive, UNREADABLE_STORE_CODES } from './board-store'
+import { BOARD_LOG_NAME, boardLockPath, boardLogDir, inspectBoard, isPidAlive, isProcessAlive, parseLock, UNREADABLE_STORE_CODES } from './board-store'
 import { readWriterLock } from './kernel/lock'
 import { WRITER_LOCK_FILE } from './kernel/log'
 import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
@@ -285,11 +285,9 @@ function lockHolder(pid: number, startTicks: number | undefined): string {
 export function checkBoardLock(root: string): DoctorCheck {
   const lock = boardLockPath(root)
   if (!existsSync(lock)) return pass('board_lock', 'no board lock')
-  let record: { pid: number; start_ticks?: number } | undefined
+  let record: ReturnType<typeof parseLock>
   try {
-    const value = JSON.parse(readFileSync(lock, 'utf8')) as { pid?: unknown; start_ticks?: unknown }
-    const ticks = typeof value.start_ticks === 'number' && Number.isSafeInteger(value.start_ticks) ? value.start_ticks : undefined
-    record = typeof value.pid === 'number' && Number.isSafeInteger(value.pid) && value.pid > 0 ? { pid: value.pid, ...(ticks === undefined ? {} : { start_ticks: ticks }) } : undefined
+    record = parseLock(readFileSync(lock, 'utf8'))
   } catch {
     record = undefined
   }

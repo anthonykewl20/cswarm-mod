@@ -3,7 +3,9 @@
 // - A v0.1 board (board.json, no log) carrying a field this version does not know loads; its next
 //   write drops the field (kernel/migrate.ts step 1). A board still invalid after migration fails.
 // - Corrupt JSON: `reset` names --force; `reset --force` moves the store to .swarm/quarantine/<ts>/
-//   and a new board starts clean. A store whose supervisor is alive is never moved.
+//   and a new board starts clean. A store whose supervisor is alive (board.json or, when that is
+//   torn, the board log names it) is never moved; one that reads again under the lock stays put.
+// - A dropped field is said once on stderr, as the next write erases it.
 // - doctor FAILs on an unreadable store and names the fix; it WARNs on dropped fields; a lock whose
 //   pid now names another process (start ticks differ) is stale, not held.
 
@@ -14,7 +16,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ErrorClass } from '../shared/errors'
 import type { BoardState } from '../shared/schemas'
-import { boardExists, boardLockPath, boardLogDir, boardPath, initBoard, isProcessAlive, ownProcessStartTicks, quarantineRoot, readBoard, updateBoard } from '../supervisor/board-store'
+import { boardExists, boardLockPath, boardLogDir, boardPath, initBoard, isProcessAlive, ownProcessStartTicks, processStartTicks, quarantineRoot, quarantineStore, readBoard, updateBoard } from '../supervisor/board-store'
 import { main } from '../supervisor/cli'
 import { checkBoardLock, checkStore, runDoctor } from '../supervisor/doctor'
 import { migrateBoard } from '../supervisor/kernel/migrate'
@@ -70,6 +72,19 @@ describe('tolerant board read: a store with an unknown field loads (F32)', () =>
     expect(Object.keys(stored.mission as object)).not.toContain('priority_hint')
   })
 
+  it('a dropped field is said once per path on stderr, on the read the next write starts from', async () => {
+    const repo = await v01Board(withExtraFields)
+    let err = ''
+    vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string) => ((err += chunk), true)) as never)
+    await updateBoard(repo.root, draft => {
+      draft.review_cycles = 1
+    })
+    const notes = err.split('\n').filter(line => line.includes(boardPath(repo.root)))
+    expect(notes.map(line => /\$\.[\w.]+/.exec(line)?.[0]).sort()).toEqual(['$.future_field', '$.mission.priority_hint'])
+    readBoard(repo.root)
+    expect(err.split('\n').filter(line => line.includes(boardPath(repo.root)))).toHaveLength(2)
+  })
+
   it('migration names the dropped paths and still refuses a board whose known fields are wrong', async () => {
     const repo = await v01Board()
     const valid = JSON.parse(readFileSync(boardPath(repo.root), 'utf8')) as Record<string, unknown>
@@ -82,6 +97,9 @@ describe('tolerant board read: a store with an unknown field loads (F32)', () =>
     const wrong = { ...extra, review_cycles: -1 }
     const refused = migrateBoard(wrong)
     expect(refused.ok).toBe(false)
+    // The refusal also names what the migration dropped.
+    const errors = (refused as { errors: string[] }).errors
+    expect(errors.filter(error => error.includes('dropped')).map(error => error.split(':')[0]).sort()).toEqual(['$.future_field', '$.mission.priority_hint'])
     writeFileSync(boardPath(repo.root), JSON.stringify(wrong))
     await expectFailure(() => readBoard(repo.root), 'INVALID_BOARD', ErrorClass.SYSTEMIC)
   })
@@ -140,6 +158,40 @@ describe('reset --force quarantines an unreadable store (F32)', () => {
   })
 })
 
+describe('reset --force: who holds the store, and a store that healed', () => {
+  it('torn board.json with an intact board log naming a live supervisor: refused, nothing moved', async () => {
+    const repo = repoWith()
+    // The parent process is alive and is not this one.
+    await initBoard({ repoRoot: repo.root, mission: missionOf(anchorOf(['OC-1'], [])), supervisor_pid: process.ppid })
+    const torn = '{"schema_version": 1, "mission": '
+    writeFileSync(boardPath(repo.root), torn)
+    const forced = await cli(['reset', '--repo', repo.root, '--force', '--json'])
+    expect(forced.json).toMatchObject({ ok: false, error: { code: 'SWARM_ALREADY_RUNNING' } })
+    expect(readFileSync(boardPath(repo.root), 'utf8')).toBe(torn)
+    expect(existsSync(boardLogDir(repo.root))).toBe(true)
+    expect(existsSync(quarantineRoot(repo.root))).toBe(false)
+  })
+
+  it.skipIf(processStartTicks(process.ppid) === undefined)('a supervisor pid whose start ticks differ is a reused pid, so the store moves', async () => {
+    const repo = repoWith()
+    mkdirSync(join(repo.root, '.swarm'), { recursive: true })
+    const ticks = processStartTicks(process.ppid) as number
+    writeFileSync(boardPath(repo.root), JSON.stringify({ supervisor_pid: process.ppid, supervisor_start_ticks: ticks + 1, status: 42 }))
+    const forced = await cli(['reset', '--repo', repo.root, '--force', '--json'])
+    expect(forced.json).toMatchObject({ ok: true, quarantined: true })
+    expect(existsSync(boardPath(repo.root))).toBe(false)
+  })
+
+  it('a store that reads cleanly once the lock is held is left in place', async () => {
+    const repo = await v01Board()
+    const before = readFileSync(boardPath(repo.root), 'utf8')
+    const result = await quarantineStore(repo.root, 'INVALID_BOARD: seen by an earlier read')
+    expect(result).toMatchObject({ quarantined: false, moved: [] })
+    expect(readFileSync(boardPath(repo.root), 'utf8')).toBe(before)
+    expect(existsSync(quarantineRoot(repo.root))).toBe(false)
+  })
+})
+
 describe('doctor validates the store and the lock (F32, L2)', () => {
   it('FAILs on an unreadable store and names the fix', async () => {
     const repo = await v01Board()
@@ -171,9 +223,8 @@ describe('doctor validates the store and the lock (F32, L2)', () => {
     expect(checkStore(clean.root).status).toBe('PASS')
   })
 
-  it('a lock whose pid now names another process (start ticks differ) is stale, not held', () => {
+  it.skipIf(ownProcessStartTicks() === undefined)('a lock whose pid now names another process (start ticks differ) is stale, not held', () => {
     const ticks = ownProcessStartTicks()
-    expect(ticks, 'Linux /proc start ticks').toBeTypeOf('number')
     const repo = repoWith()
     mkdirSync(join(repo.root, '.swarm'), { recursive: true })
     const lock = (startTicks: number) => writeFileSync(boardLockPath(repo.root), JSON.stringify({ pid: process.pid, token: 'a'.repeat(32), acquired_at_ms: 1, start_ticks: startTicks }))
