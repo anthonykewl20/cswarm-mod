@@ -11,6 +11,7 @@ import { CSWARM_MOD_VERSION } from '../shared/version'
 import { describeDependencyRoots, pythonVenvGaps } from './dependency-roots'
 import { boardLockPath, boardPath, isPidAlive } from './board-store'
 import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
+import { MOD_DEBUG_FILE, readModDebugLog } from './mod-debug-log'
 import { PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
 import { auditDevopsFiles, optionalLinters } from './workflow-audit'
 
@@ -245,6 +246,30 @@ export function checkDevopsTools(root: string, pathEnv = process.env.PATH ?? '')
   return pass('devops_tools', `gh ${mark(tools.gh)} · actionlint ${mark(tools.actionlint)} · zizmor ${mark(tools.zizmor)} (optional)${audit}`)
 }
 
+/** #103: a Mod error newer than this WARNs; older ones only count in the totals (the log never resets). */
+export const MOD_DEBUG_WARN_WINDOW_MS = 24 * 60 * 60 * 1000
+
+/**
+ * #103: the Mod's swallowed errors (`.swarm/mod-debug.json`), or undefined when the Mod never logged
+ * one. The detail names every all-time counter; it WARNs only while the newest logged line is less
+ * than MOD_DEBUG_WARN_WINDOW_MS old, with that line as its issue, so an old error stops warning.
+ */
+export function checkModDebug(root: string, nowMs: number = Date.now()): DoctorCheck | undefined {
+  let log: ReturnType<typeof readModDebugLog>
+  try {
+    log = readModDebugLog(root)
+  } catch (error) {
+    return warn('mod_debug', `.swarm/${MOD_DEBUG_FILE} is unreadable: ${messageOf(error)}`)
+  }
+  if (log === null) return undefined
+  const { dropped_event, failed_wakeup, reattach_error, mod_error } = log.counters
+  const detail = `Mod errors since the log began: ${dropped_event} dropped event(s), ${failed_wakeup} failed wake-up(s), ${reattach_error} reattach error(s), ${mod_error} other (.swarm/${MOD_DEBUG_FILE})`
+  const last = log.lines[log.lines.length - 1]
+  const lastMs = last === undefined ? Number.NaN : Date.parse(last.at)
+  if (last === undefined || !(nowMs - lastMs < MOD_DEBUG_WARN_WINDOW_MS)) return pass('mod_debug', `${detail}; none in the last 24h`)
+  return { ...warn('mod_debug', `${detail}; the newest is under 24h old`), issues: [`newest ${last.kind} at ${last.at}: ${last.text.slice(0, 200)}`] }
+}
+
 function repoChecks(repo: string): DoctorCheck[] {
   let root: string
   try {
@@ -291,6 +316,9 @@ function repoChecks(repo: string): DoctorCheck[] {
     // Discovery is best effort.
   }
   checks.push(checkDevopsTools(root))
+  // #103: only once the Mod has logged, so a repo without a log reads as before.
+  const modDebug = checkModDebug(root)
+  if (modDebug !== undefined) checks.push(modDebug)
   return checks
 }
 

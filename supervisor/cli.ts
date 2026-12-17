@@ -10,6 +10,7 @@
 //   reset --repo <path> [--json]
 //   doctor [--repo <path>] [--json]
 //   gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]
+//   mod-log --repo <path> --entries-json <json>
 //   audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]
 //   verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]
 //   mine-lints --repo <path> [--json]
@@ -35,6 +36,7 @@ import { runGhRead } from './gh-read'
 import { auditDevopsFiles, formatAuditDigest } from './workflow-audit'
 import { verifyMain } from './verify-ledger'
 import { mineLintProposals } from './mine-lints'
+import { appendModDebugLog, parseModDebugBatch } from './mod-debug-log'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
 import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
@@ -64,6 +66,7 @@ export const USAGE = [
   '       supervisor-cli reset --repo <path> [--json]',
   '       supervisor-cli doctor [--repo <path>] [--json]',
   '       supervisor-cli gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]',
+  '       supervisor-cli mod-log --repo <path> --entries-json <json>',
   '       supervisor-cli audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]',
   '       supervisor-cli verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]',
   '       supervisor-cli mine-lints --repo <path> [--json]',
@@ -403,6 +406,13 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       if (on.has('--json')) write({ ...report, line: formatDoctorLine(report) })
       else process.stdout.write(`${formatDoctorText(report)}\n`)
       return report.ok ? 0 : 1
+    }
+    if (command === 'mod-log') {
+      // $0, offline (#103): the Mod (no fs) adds a batch of swallowed errors to .swarm/mod-debug.json (bounded).
+      const flags = parseFlags(rest, ['--repo', '--entries-json'], ['--repo', '--entries-json'])
+      const log = appendModDebugLog(resolveRepoRoot(flags['--repo'] as string), parseModDebugBatch(parseJsonFlag(flags['--entries-json'] as string, '--entries-json', 'USAGE')))
+      write({ ok: true, counters: log.counters, lines: log.lines.length })
+      return 0
     }
     if (command === 'gh-read') {
       // $0, read-only: one gh query through execFile (shared/gh-policy.ts decides what may run).

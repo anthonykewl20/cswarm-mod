@@ -137,8 +137,11 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   const logs: string[] = []
   /** #81: lines sent to the Mod debug log (`to: 'debug'`), kept apart from the transcript's. */
   const debugLogs: string[] = []
-  /** #81: faults to inject; `uiWriteDenials` makes that many next writes of the UI atom reject (a throwing dispatch). */
-  const faults = { uiWriteDenials: 0 }
+  /**
+   * #81: faults to inject; `uiWriteDenials` makes that many next writes of the UI atom reject (a throwing dispatch).
+   * #103: `promptDenials` makes that many next prompt submissions reject (a failed wake-up).
+   */
+  const faults = { uiWriteDenials: 0, promptDenials: 0 }
   const opens: string[] = []
   /** Every ui.open's arguments: the geometry each dashboard open asks for. */
   const openArgs: { id: string; rows?: number; columns?: number }[] = []
@@ -183,7 +186,13 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   on('ui.notice', () => ({ value: undefined }))
   on('ui.open', (_, e) => (opens.push(e.id), openArgs.push({ id: e.id, ...(e.rows === undefined ? {} : { rows: e.rows }), ...(e.columns === undefined ? {} : { columns: e.columns }) }), { value: options.isPlaced === false ? { isPlaced: false, reason: 'no surface' } : { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
-  on('prompt.submit', (_, e) => (origins.push(e.origin), prompts.push({ text: e.text, context: e.context ?? [] }), { text: e.text }))
+  on('prompt.submit', (_, e) => {
+    if (faults.promptDenials > 0) {
+      faults.promptDenials -= 1
+      throw new Error('PROMPT_SUBMIT_FAULT')
+    }
+    return (origins.push(e.origin), prompts.push({ text: e.text, context: e.context ?? [] }), { text: e.text })
+  })
 
   const feed = async (...items: (SwarmEvent | Piece)[]) => {
     for (const item of items) pieces.push('type' in item ? { stream: 'stdout', text: `${canonicalJson(item)}\n` } : item)
@@ -676,6 +685,8 @@ describe('event pump and wake-ups', () => {
 describe('event intake (#81)', () => {
   async function launched($: Engine, on: On) {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
+    // A fresh repo: no board or plan on disk yet (#103 counts only reads that fail for another reason).
+    on('fs.read', () => ({ deny: 'ENOENT' }))
     await start($)
     await say($, 'add csv export')
     okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
@@ -717,6 +728,97 @@ describe('event intake (#81)', () => {
     await h.feed({ stream: 'stdout', text: '{"type":"DO' }, { exit: { code: 0, signal: null } })
     expect(dropNumbers(h.debugLogs)).toEqual(['1', '2', '3'])
     expect(h.logs).toEqual(logsBefore)
+  })
+})
+
+describe('mod debug log and counters (#103)', () => {
+  type Batch = { counts: Partial<Record<string, number>>; lines: { kind: string; text: string }[] }
+  /** Every batch the Mod sent to the supervisor's `mod-log` subcommand, in order. */
+  const modLogs = (runs: string[][]): Batch[] =>
+    runs.filter(argv => argv[2] === 'mod-log').map(argv => JSON.parse(argv[argv.indexOf('--entries-json') + 1] ?? 'null') as Batch)
+  const total = (batches: Batch[], kind: string) => batches.reduce((sum, batch) => sum + (batch.counts[kind] ?? 0), 0)
+  async function launched($: Engine, on: On, answers: Partial<Record<string, CliAnswer>> = {}) {
+    const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, ...answers })
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent)
+    return h
+  }
+
+  test('an injected wake-up failure appears in the counters the Mod sends to the supervisor', async ($, on) => {
+    const h = await launched($, on)
+    expect(modLogs(h.runs)).toEqual([])
+    h.faults.promptDenials = 1
+    await h.feed(doneEvent)
+    await h.clock.settle()
+    expect(h.faults.promptDenials).toBe(0)
+    const batches = modLogs(h.runs)
+    expect(total(batches, 'failed_wakeup')).toBe(1)
+    expect(['dropped_event', 'reattach_error', 'mod_error'].map(kind => total(batches, kind))).toEqual([0, 0, 0])
+    const lines = batches.flatMap(batch => batch.lines)
+    expect(lines.map(line => line.kind)).toEqual(['failed_wakeup'])
+    expect(lines[0]?.text).toContain('DONE')
+    // The same line reaches the debug log, and the batch goes to this repo.
+    expect(h.debugLogs.filter(line => line === lines[0]?.text)).toHaveLength(1)
+    const argv = h.runs.find(run => run[2] === 'mod-log') ?? []
+    expect(argv[argv.indexOf('--repo') + 1]).toBe(CWD)
+  })
+
+  test('a burst of dropped events is counted in full while each batch keeps at most 20 lines', async ($, on) => {
+    const h = await launched($, on)
+    const junk = Array.from({ length: 25 }, (_, i) => ({ stream: 'stdout' as const, text: `junk ${i}\n` }))
+    await h.feed(...junk)
+    await h.clock.settle()
+    const batches = modLogs(h.runs)
+    expect(total(batches, 'dropped_event')).toBe(25)
+    expect(h.debugLogs.filter(line => /dropped line \d+/.test(line))).toHaveLength(25)
+    expect(batches.every(batch => batch.lines.length <= 20)).toBe(true)
+    expect(batches.flatMap(batch => batch.lines).every(line => line.kind === 'dropped_event')).toBe(true)
+  })
+
+  test('a reattach status check that throws is counted as a reattach error', async ($, on) => {
+    const h = harness(on, { status: { throws: 'STATUS_FAULT', json: null } })
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    await h.clock.settle()
+    const batches = modLogs(h.runs)
+    expect(total(batches, 'reattach_error')).toBeGreaterThan(0)
+    expect(batches.flatMap(batch => batch.lines).filter(line => line.text.includes('STATUS_FAULT')).map(line => line.kind)).toContain('reattach_error')
+  })
+
+  test('a reattach poll whose status check throws is counted by the poll itself as a reattach error', async ($, on) => {
+    const alive = { json: { hasBoard: true, isOrphaned: false, supervisorAlive: true, board: { ...ORPHAN_BOARD, run_id: 'run-7' } } }
+    const answers: Partial<Record<string, CliAnswer>> = { status: alive }
+    const h = harness(on, answers)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    await h.clock.settle()
+    expect(h.statuses[h.statuses.length - 1]).toMatch(/^Swarm · /)
+    expect(modLogs(h.runs)).toEqual([])
+    answers.status = { throws: 'STATUS_FAULT', json: null }
+    await h.clock.advance(5_000)
+    await h.clock.settle()
+    await h.clock.settle()
+    const batches = modLogs(h.runs)
+    expect(total(batches, 'reattach_error')).toBe(1)
+    const lines = batches.flatMap(batch => batch.lines)
+    expect(lines.map(line => line.kind)).toEqual(['reattach_error'])
+    // pollAttached's own catch names the status check; the poll timer's fallback would not.
+    expect(lines[0]?.text).toMatch(/\bstatus failed:/)
+  })
+
+  test('a mod-log send that fails is only debug-logged: it is not counted again, so it cannot loop', async ($, on) => {
+    const h = await launched($, on, { 'mod-log': { throws: 'MOD_LOG_FAULT', json: null } })
+    h.faults.promptDenials = 1
+    await h.feed(doneEvent)
+    await h.clock.settle()
+    await h.clock.advance(60_000)
+    await h.clock.settle()
+    expect(cliOf(h.runs).filter(sub => sub === 'mod-log')).toHaveLength(1)
+    expect(h.debugLogs.filter(line => line.includes('MOD_LOG_FAULT'))).toHaveLength(1)
   })
 })
 
