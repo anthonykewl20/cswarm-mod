@@ -13,6 +13,7 @@ import type { ModDebugBatch, ModDebugKind } from '../shared/mod-debug'
 import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
 import type { NdjsonItem } from '../shared/ndjson'
 import { thrownText } from '../shared/safe-json'
+import { FORCE_RESET_HINT, UNREADABLE_STORE_CODES } from '../shared/errors'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
 import { heldAbortHint, heldBoardOfPhase, isResumable, isStatus, isStoppedBoard, isStoppedPhase, isTerminal } from '../shared/status'
@@ -42,6 +43,7 @@ import {
   parseGovernanceMode,
   planPreviewOf,
   reduceUiState,
+  wrapLine,
 } from '../shared/ui-state'
 import type { GovernanceMode, SwarmUiAction, SwarmUiState } from '../shared/ui-state'
 import type { SwarmControl, SwarmGovernance, SwarmPhase, SwarmSessionInfo } from '../types'
@@ -234,6 +236,26 @@ type CliOutcome = {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const messageOf = thrownText
+/** /swarm-reset's reply lines fit 88 columns (as /swarm-doctor's), under the 90-column deny-reason limit. */
+export const RESET_TEXT_WIDTH = 88
+/** #207: the way out of an unreadable store, as its own line that fits the pane (PANE_TEXT_WIDTH). */
+export const RESET_FORCE_HINT = '/swarm-reset --force moves it to .swarm/quarantine/'
+
+/**
+ * /swarm-reset's refusal. An unreadable store (UNREADABLE_STORE_CODES: a store whose board log
+ * cannot be replayed either, #208) names `/swarm-reset --force` in place of the CLI's own
+ * `reset --force` wording; any other refusal reads as the CLI gave it.
+ */
+function resetRefusalText(code: string, message: string, force: boolean): string {
+  if (force || !UNREADABLE_STORE_CODES.has(code)) return `Not reset: ${code}: ${message}`
+  // The CLI writes `<headline>. FORCE_RESET_HINT`, validator details (if any) after it: cut that exact sentence once.
+  const cut = `. ${FORCE_RESET_HINT}`
+  const at = message.indexOf(cut)
+  const cause = (at < 0 ? message : `${message.slice(0, at)}${message.slice(at + cut.length)}`).trim()
+  const lines = wrapLine(`Not reset: ${code}: ${cause}`, RESET_TEXT_WIDTH - 2, 3, true)
+  return [lines[0] ?? '', ...lines.slice(1).map(line => `  ${line}`), `  ${RESET_FORCE_HINT}`].join('\n')
+}
+
 const errorOf = (json: Record<string, unknown> | null): { code: string; message: string } => {
   const error = json?.error
   if (isRecord(error))
@@ -1134,7 +1156,8 @@ export const register: Register = on => {
     await $.command
       .register({
         name: 'swarm-reset',
-        description: 'Archive a finished or orphaned swarm run and reset the panel (0 tokens).',
+        description: 'Archive a finished or orphaned swarm run and reset the panel (0 tokens); --force quarantines an unreadable store.',
+        argumentHint: '[--force]',
         isTerminalOnly: true,
       })
       .catch(swallow($, 'mod_error', 'register command /swarm-reset'))
@@ -1502,7 +1525,12 @@ export const register: Register = on => {
   ))
 
   // Archives a finished (or orphaned) run so the next mission starts clean; never touches a live one.
-  on('command.run', { command: 'swarm-reset' }, async $ => {
+  // #207: `--force` also moves a store nobody can read to .swarm/quarantine/<ts>/ (the CLI's `reset --force`).
+  on('command.run', { command: 'swarm-reset' }, async ($, e) => {
+    // Exact and case-sensitive: a destructive flag is never guessed from `--FORCE` or `--Force`.
+    const arg = e.args.trim()
+    if (arg !== '' && arg !== '--force') return { text: 'Usage: /swarm-reset [--force]', isTextDisplayOnly: true as const }
+    const force = arg === '--force'
     const state = await read($, ui)
     if (live !== null || isRunActive(state))
       return {
@@ -1510,13 +1538,22 @@ export const register: Register = on => {
         isTextDisplayOnly: true as const,
       }
     const cwd = await cwdOf($)
-    const out = await cli($, cwd, ['reset', '--repo', cwd, '--json'])
+    const out = await cli($, cwd, ['reset', '--repo', cwd, ...(force ? ['--force'] : []), '--json'])
     const json = out.json
     if (out.exitCode !== 0 || json === null || json.ok !== true) {
       const { code, message } = errorOf(json)
-      return { text: `Not reset: ${code}: ${message}`, isTextDisplayOnly: true as const }
+      return { text: resetRefusalText(code, message, force), isTextDisplayOnly: true as const }
+    }
+    if (json.quarantined === false) {
+      const lines = wrapLine(`Nothing quarantined: ${String(json.reason ?? 'the store reads cleanly now')}. Run /swarm-reset to archive it`, RESET_TEXT_WIDTH - 2, 4, true)
+      return { text: [lines[0] ?? '', ...lines.slice(1).map(line => `  ${line}`)].join('\n'), isTextDisplayOnly: true as const }
     }
     await dispatch($, { type: 'RESET' })
+    if (json.quarantined === true) {
+      const moved = Array.isArray(json.moved) ? json.moved.map(String) : []
+      const detail = `${moved.length > 0 ? moved.join(', ') : 'the store'} moved to ${String(json.quarantine_dir)}; worktrees and branches kept`
+      return { text: ['Quarantined the unreadable swarm store and reset panel to ready', ...wrapLine(detail, RESET_TEXT_WIDTH - 2, 3, true).map(line => `  ${line}`)].join('\n'), isTextDisplayOnly: true as const }
+    }
     if (json.archived !== true) return { text: 'Nothing to archive; reset panel to ready', isTextDisplayOnly: true as const }
     const diffs = Array.isArray(json.partial_diffs) ? json.partial_diffs.map(String) : []
     // v0.1.17 audit: a 0-commit swarm/<id> is deleted; one with commits is kept and says how many.

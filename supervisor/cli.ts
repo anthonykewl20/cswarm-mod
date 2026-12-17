@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url'
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { validateBudgetPolicy } from '../shared/schemas'
 import { CSWARM_MOD_NAME, CSWARM_MOD_VERSION } from '../shared/version'
+import { FORCE_RESET_HINT } from '../shared/errors'
 import { archiveIfTerminal, archiveTerminalBoard, quarantineStore, saveTerminalEvent, UNREADABLE_STORE_CODES } from './board-store'
 import { formatDoctorLine, formatDoctorText, runDoctor } from './doctor'
 import { writeRunReport } from './html-report'
@@ -421,7 +422,7 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       } catch (error) {
         // #14 (audit F32): a store nobody can read is moved to .swarm/quarantine/<ts>/ with --force, never hand-deleted.
         if (!(error instanceof CswarmError) || !UNREADABLE_STORE_CODES.has(error.code)) throw error
-        if (!on.has('--force')) throw new CswarmError(error.code, `${error.headline}. reset --force moves the unreadable store to .swarm/quarantine/`, error.details)
+        if (!on.has('--force')) throw new CswarmError(error.code, `${error.headline}. ${FORCE_RESET_HINT}`, error.details)
         write({ ok: true, ...(await quarantineStore(repo, `${error.code}: ${error.headline}`)) })
         return 0
       }

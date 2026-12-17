@@ -21,6 +21,7 @@ import {
 import { dirname, join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
+import { UNREADABLE_STORE_CODES } from '../shared/errors'
 import { canTransition, isArchivable, isStatus, StatusTransitionError } from '../shared/status'
 import {
   anchorHashPreimage,
@@ -1257,8 +1258,8 @@ export async function archiveIfTerminal(repoRoot: string, options: { now?: Date 
 // ---------------------------------------------------------------------------------------------
 // #14: quarantine of an unreadable store (`supervisor-cli reset --force`)
 
-/** The codes a read of a store nobody can use fails with; only these let `reset --force` quarantine it. */
-export const UNREADABLE_STORE_CODES: ReadonlySet<string> = new Set(['INVALID_BOARD', 'ANCHOR_HASH_TAMPERED'])
+/** The codes a read of a store nobody can use fails with; only these let `reset --force` quarantine it (shared with the Mod, #207). */
+export { UNREADABLE_STORE_CODES }
 
 /** Where unreadable stores go: `.swarm/quarantine/<compact_utc_ts>[-n]/`, kept for inspection, never read. */
 export function quarantineRoot(repoRoot: string): string {
