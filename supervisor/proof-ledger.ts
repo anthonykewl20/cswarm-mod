@@ -200,43 +200,62 @@ const validTaskMutants = (value: unknown): boolean =>
  * read (readProofLedgerValue) drops it instead.
  */
 type FieldShape = { readonly [field: string]: true | FieldShape | readonly [FieldShape] }
-const TASK_MUTANTS_SHAPE: FieldShape = { killed: true, tested: true, total_sites: true, self_healed: true }
-const PROOF_LEDGER_SHAPE: FieldShape = {
+type FieldTable<T> = Record<keyof T, true | FieldShape | readonly [FieldShape]>
+// Each table `satisfies` its type's keys: a field added to (or removed from) a type but not its table
+// fails the build, so a strict save can never refuse a field this version writes.
+const ENTRY_SHAPE = {
+  proof_id: true,
+  command_sha256: true,
+  status: true,
+  covered_tree_or_files_hash: true,
+  last_verified_wave: true,
+  exit_code: true,
+  duration_ms: true,
+  log_path: true,
+  assurance_level: true,
+  liveness_verdict: true,
+  target_files: true,
+  commit: true,
+  id: true,
+  files_sha256: true,
+  details: true,
+} satisfies Record<keyof ProofLedgerEntry, true>
+const MUTATION_SUMMARY_SHAPE = { tasks_checked: true, mutants_tested: true, mutants_killed: true, red_on_base_verified: true, total_mutable_sites: true } satisfies Record<keyof MutationSummary, true>
+const WAIVER_SHAPE = { scope_id: true, gate: true, reason: true, excused_files: true } satisfies Record<keyof ProofWaiver, true>
+const DISPOSITION_SHAPE = { wave: true, cycle: true, finding_id: true, action: true, ref: true, summary: true, verified: true } satisfies Record<keyof FixDispositionRecord, true>
+const TASK_MUTANTS_SHAPE = { killed: true, tested: true, total_sites: true, self_healed: true } satisfies Record<keyof TaskMutants, true>
+const TASK_CHECK_SHAPE = {
+  task_id: true,
+  assurance_level: true,
+  files: true,
+  red_on_base: true,
+  mutants_killed: true,
+  workflow_audit: true,
+  findings: true,
+  mutants: TASK_MUTANTS_SHAPE,
+} satisfies FieldTable<TaskCheck>
+const COVERAGE_SHAPE = { checked_files: true, uncovered: true } satisfies Record<keyof NonNullable<ProofLedger['coverage']>, true>
+const INTEGRATION_CHECK_SHAPE = { wave: true, cycle: true, gate: true, status: true, detail: true } satisfies Record<keyof IntegrationCheck, true>
+const MUTANT_RESULT_SHAPE = { scope_id: true, killed: true, tested: true, total_sites: true, red_on_base: true, self_healed: true } satisfies Record<keyof MutantResult, true>
+const SEAM_DEFERRAL_SHAPE = { wave: true, scope_id: true, check: true, status: true, deferred_to: true, detail: true } satisfies Record<keyof SeamDeferral, true>
+const PROOF_LEDGER_SHAPE = {
   schema_version: true,
   mission_id: true,
   anchor_hash: true,
-  entries: [
-    {
-      proof_id: true,
-      command_sha256: true,
-      status: true,
-      covered_tree_or_files_hash: true,
-      last_verified_wave: true,
-      exit_code: true,
-      duration_ms: true,
-      log_path: true,
-      assurance_level: true,
-      liveness_verdict: true,
-      target_files: true,
-      commit: true,
-      id: true,
-      files_sha256: true,
-      details: true,
-    },
-  ],
-  mutation_summary: { tasks_checked: true, mutants_tested: true, mutants_killed: true, red_on_base_verified: true, total_mutable_sites: true },
-  waivers: [{ scope_id: true, gate: true, reason: true, excused_files: true }],
+  entries: [ENTRY_SHAPE],
+  mutation_summary: MUTATION_SUMMARY_SHAPE,
+  waivers: [WAIVER_SHAPE],
   cached_reuse_count: true,
-  dispositions: [{ wave: true, cycle: true, finding_id: true, action: true, ref: true, summary: true, verified: true }],
+  dispositions: [DISPOSITION_SHAPE],
   verification_mode: true,
   summary_verdict: true,
-  task_checks: [{ task_id: true, assurance_level: true, files: true, red_on_base: true, mutants_killed: true, workflow_audit: true, findings: true, mutants: TASK_MUTANTS_SHAPE }],
-  coverage: { checked_files: true, uncovered: true },
-  integration_checks: [{ wave: true, cycle: true, gate: true, status: true, detail: true }],
-  mutant_results: [{ scope_id: true, killed: true, tested: true, total_sites: true, red_on_base: true, self_healed: true }],
+  task_checks: [TASK_CHECK_SHAPE],
+  coverage: COVERAGE_SHAPE,
+  integration_checks: [INTEGRATION_CHECK_SHAPE],
+  mutant_results: [MUTANT_RESULT_SHAPE],
   gate_repairs_succeeded: true,
-  seam_deferrals: [{ wave: true, scope_id: true, check: true, status: true, deferred_to: true, detail: true }],
-}
+  seam_deferrals: [SEAM_DEFERRAL_SHAPE],
+} as const satisfies FieldTable<ProofLedger>
 
 /**
  * #243: the paths (`entries[0].x`, `x`) of every field `shape` does not know in `value`, at any depth.

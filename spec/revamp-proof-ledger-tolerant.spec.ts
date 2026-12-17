@@ -100,6 +100,9 @@ describe('proof ledger: an unknown field is dropped and reported (#243)', () => 
 describe('proof ledger: a genuinely invalid value is still refused (#243)', () => {
   it('an invalid known value beside an unknown field: the ledger is started afresh, and doctor does not call it loadable', () => {
     const repo = tempRepo()
+    // The same fixture without the invalid status loads: the invalid value alone starts it afresh.
+    savedWithUnknownFields(repo)
+    expect(loadProofLedger(repo.root, 'm', ANCHOR).entries).toHaveLength(1)
     savedWithUnknownFields(repo, raw => {
       raw.entries[0]!.status = 'MAYBE'
     })
