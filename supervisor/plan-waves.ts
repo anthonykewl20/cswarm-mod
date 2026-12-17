@@ -189,8 +189,9 @@ function genuineReceiptHead(root: string, raw: Record<string, unknown>, keyHex: 
 }
 
 /**
- * Runs the normalizer over `list` at `head` (design §3.6): literal spelling, then every genuine receipt
- * measured elsewhere (or voided by a literal fix) re-measured at `head`. Undefined, and the plan checked
+ * Runs the normalizer over `list` at `head` (design §3.6): literal spelling, seam_contract upstream_files
+ * derived from imports (#225), then every genuine receipt measured elsewhere (or voided by a card fix)
+ * re-measured at `head`. Undefined, and the plan checked
  * as sent, when there is nothing to normalize or the receipt key cannot be read (the check reports it).
  */
 async function normalizeList(root: string, list: readonly unknown[], head: string, mission: BoardState['mission'] | undefined, carriers: readonly PlanCheckTask[], measure: NormalizeMeasure, policyPath: string | undefined): Promise<NormalizeResult | undefined> {
@@ -205,7 +206,7 @@ async function normalizeList(root: string, list: readonly unknown[], head: strin
   const { policy, policyHash } = loadPolicy(policyPath)
   const env = verifyCmdEnvOf(root)
   const missionLiterals = mission === undefined ? [] : missionLiteralSetsOf(root, mission).required
-  return normalizePlan({ tasks, head, missionLiterals, carriers, receiptHeadOf: task => genuineReceiptHead(root, task, keyHex, policy, policyHash, env), measure })
+  return normalizePlan({ tasks, head, missionLiterals, carriers, receiptHeadOf: task => genuineReceiptHead(root, task, keyHex, policy, policyHash, env), measure, importsOf: repoImportsOf(root) })
 }
 
 /** A task whose genuine receipt the normalizer re-measured at the plan's head and that no longer fits: a split, the model's call. */
