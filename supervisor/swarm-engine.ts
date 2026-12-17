@@ -224,6 +224,8 @@ import {
   teardownStagingWorktree,
   workerForkPoint,
 } from './worktree-manager'
+import { RESUME_DECISION, isInterrupted, resumePointOf, reviewResumeCycle, waveTasksMerged } from './kernel/index'
+import type { ResumePoint } from './kernel/index'
 import { judgeStagingMerges, recoverAtStart, recoverySummary } from './kernel/recover'
 
 /**
@@ -587,19 +589,7 @@ export const PARTIAL_WAVE_MERGE_DECISION = 'PARTIAL_WAVE_MERGE'
  * coding merged, so a stop there (phase BLOCKED) came from its review phase, which can resume.
  */
 function reviewResumable(board: BoardState, wave: number, phase: WavePhase): boolean {
-  const entry = board.waves[wave - 1]
-  return entry !== undefined && entry.phase === phase && entry.task_ids.length > 0 && entry.task_ids.every(id => board.tasks[id]?.status === 'DONE')
-}
-
-/** #131: the review cycle a resumed wave starts at: after its last review and its last fix cycle (fix ids never repeat). */
-function reviewResumeCycle(board: BoardState, wave: number): number {
-  const entry = board.waves[wave - 1]
-  let last = entry?.review_cycles ?? 0
-  for (const id of entry?.task_ids ?? []) {
-    const match = /^fix-w(\d+)-c(\d+)-\d+$/.exec(id)
-    if (match !== null && Number(match[1]) === wave) last = Math.max(last, Number(match[2]))
-  }
-  return last + 1
+  return board.waves[wave - 1]?.phase === phase && waveTasksMerged(board, wave)
 }
 
 const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
@@ -936,7 +926,6 @@ export class SwarmEngine {
     return this.runFromBoard()
   }
 
-  /** Mode B: resume a planned board (APPROVED, or between waves). */
   /**
    * v0.2 #12 (design §3.2, audit F33): start-up reconciliation of git with the board. Run only once
    * the board is claimed for this process and found resumable (v0.1.18: the board is claimed under
@@ -986,6 +975,21 @@ export class SwarmEngine {
     this.measureSettings.measurementMode = recorded
   }
 
+  /**
+   * v0.2 #13 (design §3.2): the one replay path. `run --from-board` and `run --rerun-failed` are its
+   * aliases: a FAILED run (or a rate limit) is re-run once (rerunFailed), any other board resumes.
+   */
+  async resume(): Promise<EngineResult> {
+    await this.healBoardFiles()
+    const status = readBoard(this.repoRoot).status
+    return status === 'FAILED' || status === 'BLOCKED' ? this.rerunFailed() : this.runFromBoard()
+  }
+
+  /**
+   * Mode B: resume a board from wherever its run stands (#13: no phase whitelist). A run killed while
+   * planning, coding, gating, in the merge queue, in review or in its final gates goes on from its last
+   * recorded step (kernel/index.ts resumePointOf); a finished or stopped board is refused.
+   */
   async runFromBoard(): Promise<EngineResult> {
     await this.healBoardFiles()
     this.startVerifyGroups()
@@ -1005,20 +1009,12 @@ export class SwarmEngine {
     otherSupervisor(board)
     await this.judgeUnrecordedMerges(board)
     this.adoptMeasurementMode(board)
-    // #131: a re-run after a count outage resumes planning (no wave planned) or the stopped wave's review.
-    const rerun = board.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))
-    const replanning = rerun && board.total_waves < 1 && board.status === 'APPROVED'
-    const resumeReview = rerun && board.status === 'WAVE_ROLLOVER' && board.wave_number > 0 && reviewResumable(board, board.wave_number, 'REVIEWING')
+    // Set inside the setup below (TypeScript does not follow assignments made in a callback).
+    let point = { kind: 'WAVES' } as ResumePoint
     await this.guardSetup(async () => {
-      if (board.total_waves < 1 && !replanning) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
-      if (board.status !== 'APPROVED' && board.status !== 'WAVE_ROLLOVER') {
-        throw new CswarmError('BOARD_NOT_RESUMABLE', `the board is ${board.status} at wave ${board.wave_number}; only an APPROVED board or one between waves can be run`)
-      }
-      if (board.wave_number > 0 && board.waves[board.wave_number - 1]?.phase !== 'MERGED' && !resumeReview) {
-        throw new CswarmError('BOARD_NOT_RESUMABLE', `wave ${board.wave_number} has not merged`)
-      }
+      point = resumePointOf(board)
       // An unplanned board has no packets yet: planning writes them.
-      if (!replanning) loadVerifiedPackets(this.repoRoot, board)
+      if (point.kind !== 'PLAN') loadVerifiedPackets(this.repoRoot, board)
       ensureSwarmDir(this.repoRoot)
       // v0.1.18: the board is claimed under the lock before _staging is touched, so a refused resume
       // (ALREADY_RUNNING) never owns, and never tears down, a live supervisor's staging worktree.
@@ -1035,22 +1031,47 @@ export class SwarmEngine {
       // v0.1.16 (100x): parallel workers' verify/ledger.tsv rows merge line-wise (merge=union).
       ensureLedgerUnionMerge(this.repoRoot)
       this.stagingOwned = true
+      // #13: a killed run's agents carry ids of their own on resume, so its ledger entries stay.
+      const interrupted = this.runSuffix === '' && isInterrupted(readBoard(this.repoRoot))
+      if (interrupted) this.runSuffix = `-resume${readBoard(this.repoRoot).decisions.filter(item => item.decision.startsWith(`${RESUME_DECISION} `)).length + 1}`
       await this.transact(draft => {
         // v0.1.17 audit: a resume is a new run; the entries it starts carry this id, earlier ones keep theirs.
         draft.run_id = this.runId
         // #36: a board from before the pin gets this run's mode, kept by every later resume.
         if (draft.measurement_mode === undefined && this.measureSettings.measurementMode !== undefined) draft.measurement_mode = this.measureSettings.measurementMode
+        // Judged again after recovery, which may have adopted merges the killed run never recorded.
+        point = resumePointOf(draft)
+        if (!interrupted) return
+        const at = this.now().toISOString()
+        // A killed supervisor never closed its agents' rows: their streamed totals are kept as partial.
+        draft.agent_ledger = finalizeActiveLedger(draft.agent_ledger, 'ABORTED', at)
+        // #131: plan-waves takes only a board as initBoard wrote it.
+        if (point.kind === 'PLAN') delete draft.anchor_progress
+        if (point.kind === 'WAVE') {
+          for (const id of point.requeue) {
+            const task = draft.tasks[id]
+            if (task !== undefined) Object.assign(task, { status: 'QUEUED', current_action: '', turn: 0, step_context_tokens: 0 })
+          }
+        }
+        const where = point.kind === 'PLAN' ? 'planning' : point.kind === 'WAVES' ? `after wave ${draft.wave_number}` : point.kind === 'WAVE' ? `wave ${point.wave} coding (queued again: ${point.requeue.join(', ') || 'none'})` : `wave ${point.wave} review from cycle ${point.cycle}`
+        draft.decisions.push({ at, by: 'supervisor', decision: oneLine(`${RESUME_DECISION} ${this.runId}: ${draft.status} run resumed at ${where} on ${draft.staging_branch}`, 600) })
       })
     })
     // #15: a resumed run reads the facts the log recorded (never a blanket PASS for merged waves).
     this.facts = projectBoardLog(this.repoRoot).executor_facts
+    const resumeAt = point
     return this.supervise(async () => {
-      if (replanning) {
+      if (resumeAt.kind === 'PLAN') {
         const planned = (await this.directPlan(board.mission)) ? 'PLANNED' : await this.runOrchestrator(1, { kind: 'INITIAL' })
         if (planned !== 'PLANNED') throw planned
       }
       if (board.wave_number === 0) this.emitPlanReady()
-      if (resumeReview) await this.runWave(board.wave_number, reviewResumeCycle(board, board.wave_number))
+      if (resumeAt.kind === 'WAVE') {
+        // The wave's receipts are measured again at the staging head its merged tasks moved.
+        await this.waveBoundary(resumeAt.wave)
+        await this.runWave(resumeAt.wave)
+      }
+      if (resumeAt.kind === 'REVIEW') await this.runWave(resumeAt.wave, resumeAt.cycle)
       await this.runWaves()
     })
   }
