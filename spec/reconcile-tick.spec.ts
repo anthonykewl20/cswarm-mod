@@ -17,8 +17,9 @@ import { CswarmError } from '../supervisor/support'
 import type { BatchPlanResult, PlannedTask, ReconcileActivities, ReconcilerOptions, TaskResult } from '../supervisor/reconcile/tick'
 import type { MergeRecord } from '../supervisor/kernel/recover'
 import type { ActivityClock } from '../supervisor/runtime/activity'
+import { PLANNER_MAX_ATTEMPTS, PLANNER_TRANSIENT_RETRY } from '../supervisor/planner/activity'
 import { main } from '../supervisor/cli'
-import { forbidNetwork, tempRepo } from './helpers'
+import { expectNames, forbidNetwork, tempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
 
@@ -506,7 +507,7 @@ describe('#52 reconciler tick: restart is the next tick', () => {
 })
 
 describe('#52 reconciler tick: failures are routed by class', () => {
-  it('a plan that fails TRANSIENT (its activity retries spent) is not run again: its tickets ask the person once', async () => {
+  it('a plan that fails TRANSIENT on every planner attempt (its activity retries spent) is not run again: its tickets ask the person once', async () => {
     const dir = logDir()
     const clock = fakeClock()
     const log = openLog(dir, clock)
@@ -515,9 +516,11 @@ describe('#52 reconciler tick: failures are routed by class', () => {
       { number: 3, epic: 20, deps: [] },
     ])
     const s = script({ plan: batch => (batch === 'B1' ? failure('GH_TIMEOUT', 'gh timed out') : undefined) })
-    await reconciler(log, s, clock).run()
+    // #233: planning runs through the planner activity: K attempts, each with its TRANSIENT retries (no backoff here).
+    await reconciler(log, s, clock, { planner: { retry: { ...PLANNER_TRANSIENT_RETRY, initialMs: 0, maxMs: 0 } } }).run()
     log.close()
-    expect([s.calls.plan, s.calls.ask]).toEqual([['B1', 'B2'], ['B1']])
+    const b1 = Array<string>(PLANNER_MAX_ATTEMPTS * PLANNER_TRANSIENT_RETRY.maxAttempts).fill('B1')
+    expect([s.calls.plan, s.calls.ask]).toEqual([[...b1, 'B2'], ['B1']])
     expect(finalStates(dir).tickets).toEqual({ 1: 'NEEDS_USER', 3: 'DONE' })
   })
 
@@ -676,8 +679,10 @@ describe('#52 reconciler tick: scheduling', () => {
       // B1 lands first; B2 (higher risks) lands while y runs, one start decision later than z.
       plan: batch => (batch === 'B1' ? { tasks: [task('y', 1, 5), task('z', 1, 0)] } : later.promise),
       run: id => {
-        if (id === 'y') later.resolve({ tasks: [9, 8, 7, 6, 5].map((risk, i) => task(`p${i + 1}`, 3, risk)) })
-        return undefined
+        if (id !== 'y') return undefined
+        later.resolve({ tasks: [9, 8, 7, 6, 5].map((risk, i) => task(`p${i + 1}`, 3, risk)) })
+        // y finishes only once B2's plan is recorded (#233: the plan settles through the planner activity).
+        return flush().then(() => passed)
       },
     })
     await reconciler(log, s, clock, { maxSlots: 1, maxWait: 3 }).run()
@@ -822,6 +827,106 @@ describe('#52 reconciler tick: pause, cones and questions', () => {
     expect(events.find(event => event.kind === 'ACTIVITY_FAILED' && event.key === 'task:t1:attempt:1:run')?.data).toMatchObject({ code: 'INVALID_ACTIVITY_RESULT', class: 'TASK_FAULT' })
     expect(s.calls.run.filter(id => id.startsWith('t1.'))).toEqual(['t1.a1', 't1.a2'])
     expect(finalStates(dir).tasks.t1).toBe('MERGED')
+  })
+})
+
+describe('#233 reconciler plans batches through planBatches', () => {
+  const TWO: readonly SeedTicket[] = [
+    { number: 1, epic: 10, deps: [] },
+    { number: 3, epic: 20, deps: [] },
+  ]
+  /** Records each planBatch call's attempt and reasons. */
+  function recordPlans(s: Script): { batch: string; attempt: number; reasons: readonly string[] }[] {
+    const seen: { batch: string; attempt: number; reasons: readonly string[] }[] = []
+    const plan = s.activities.planBatch
+    s.activities.planBatch = (input, ctx) => {
+      seen.push({ batch: input.batch, attempt: input.attempt, reasons: [...input.reasons] })
+      return plan(input, ctx)
+    }
+    return seen
+  }
+  const ticketReasons = (dir: string, number: number, to: string): string[] =>
+    [...readEventLog(dir)].filter(event => event.kind === 'TICKET_STATUS' && event.data.number === number && event.data.to === to).map(event => String(event.data.reason))
+
+  it('a batch whose planner fails K times is NEEDS_USER with the reasons; the other batch plans and runs', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, TWO)
+    const s = script({ plan: (batch, n) => (batch === 'B1' ? failure('INVALID_BATCH_PLAN', `refusal${n}`) : undefined) })
+    const seen = recordPlans(s)
+    await reconciler(log, s, clock).run()
+    log.close()
+
+    const k = PLANNER_MAX_ATTEMPTS
+    expect(s.calls.plan).toEqual([...Array<string>(k).fill('B1'), 'B2'])
+    // Each attempt is told why the earlier ones did not plan.
+    expect(seen.filter(call => call.batch === 'B1').map(call => [call.attempt, call.reasons.length])).toEqual(Array.from({ length: k }, (_, i) => [i + 1, i]))
+    expect(finalStates(dir)).toMatchObject({ tickets: { 1: 'NEEDS_USER', 3: 'DONE' }, tasks: { t3: 'MERGED' } })
+    const failed = [...readEventLog(dir)].filter(event => event.kind === 'ACTIVITY_FAILED' && event.key === 'task:B1:attempt:1:plan').map(event => [event.data.code, event.data.class])
+    expect(failed).toEqual([['PLAN_NEEDS_USER', 'PREREQUISITE']])
+    const reasons = ticketReasons(dir, 1, 'NEEDS_USER')
+    expect(reasons).toHaveLength(1)
+    expectNames(reasons[0] as string, 'PLAN_NEEDS_USER', ...Array.from({ length: k }, (_, i) => `refusal${i + 1}`))
+    expect(s.calls.ask).toEqual(['B1'])
+  })
+
+  it('is idempotent: ticks while a batch is between attempts, and after it is NEEDS_USER, neither re-plan nor re-ask', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, TWO)
+    let fail2!: (error: Error) => void
+    const second = new Promise<BatchPlanResult>((_, reject) => {
+      fail2 = reject
+    })
+    const s = script({ plan: (batch, n) => (batch !== 'B1' ? undefined : n === 2 ? second : failure('INVALID_BATCH_PLAN', `refusal${n}`)) })
+    const r = reconciler(log, s, clock)
+    expect(r.tick().started).toEqual(['task:B1:attempt:1:plan', 'task:B2:attempt:1:plan'])
+    await flush()
+    // B1's first attempt did not plan; its second is running; B2 waits its turn.
+    expect(s.calls.plan).toEqual(['B1', 'B1'])
+    const seq = lastEventSeq(dir)
+    const mid = [r.tick(), r.tick()].map(report => [report.started, report.appended])
+    expect([mid, s.calls.plan, lastEventSeq(dir)]).toEqual([[[[], 0], [[], 0]], ['B1', 'B1'], seq])
+
+    fail2(failure('INVALID_BATCH_PLAN', 'refusal2'))
+    await r.run()
+    expect([s.calls.plan, s.calls.ask]).toEqual([['B1', 'B1', 'B1', 'B2'], ['B1']])
+    const end = lastEventSeq(dir)
+    const again = [r.tick(), r.tick()].map(report => [report.started, report.appended])
+    log.close()
+    // A restart is the next tick: it neither plans B1 again nor asks again.
+    const restarted = openLog(dir, clock)
+    const fresh = reconciler(restarted, s, clock).tick()
+    restarted.close()
+    expect([again, [fresh.started, fresh.appended], lastEventSeq(dir)]).toEqual([[[[], 0], [[], 0]], [[], 0], end])
+    expect([s.calls.plan, s.calls.ask, finalStates(dir).tickets]).toEqual([['B1', 'B1', 'B1', 'B2'], ['B1'], { 1: 'NEEDS_USER', 3: 'DONE' }])
+  })
+
+  it('a batch whose planning meets the usage window pauses the milestone and leaves the later batch unstarted until the pause ends', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, TWO)
+    const s = script({ plan: (batch, n) => (batch === 'B1' && n === 1 ? failure('RATE_LIMITED', 'usage limit') : undefined) })
+    await reconciler(log, s, clock).run()
+    log.close()
+    expect(s.calls.plan).toEqual(['B1', 'B1', 'B2'])
+    const milestone = [...readEventLog(dir)].filter(event => event.kind === 'MILESTONE_STATUS').map(event => event.data.to)
+    expect(milestone).toEqual(['APPROVED', 'RUNNING', 'PAUSED', 'RUNNING'])
+    expect(finalStates(dir).tickets).toEqual({ 1: 'DONE', 3: 'DONE' })
+  })
+
+  it('an INVARIANT planning failure fails the milestone and plans no later batch', async () => {
+    const dir = logDir()
+    const clock = fakeClock()
+    const log = openLog(dir, clock)
+    seedMilestone(log, TWO)
+    const s = script({ plan: batch => (batch === 'B1' ? failure('MANIFEST_RECEIPT_MISMATCH', 'forged') : undefined) })
+    await reconciler(log, s, clock).run()
+    log.close()
+    expect([s.calls.plan, loadMilestone(dir)?.status]).toEqual([['B1'], 'FAILED'])
   })
 })
 
