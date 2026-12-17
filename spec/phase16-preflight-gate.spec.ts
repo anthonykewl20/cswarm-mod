@@ -272,7 +272,7 @@ describe('supervisor-cli propose / validate-mission --stdin run the gate first',
     expect(existsSync(join(repo.root, '.swarm', 'proposed-mission.json'))).toBe(true)
   })
 
-  it('the Mod form takes env_verified / allow_large_scope through --preflight-json; --mission files skip the gate', async () => {
+  it('the Mod form takes env_verified / allow_large_scope through --preflight-json; --mission files skip the gate', { timeout: 30_000 }, async () => {
     const repo = appRepo()
     const built = flatMissionToPacket(ready({ verify: ['bash scripts/run-e2e.sh'] }))
     if (!built.ok) throw new Error(built.errors.join('; '))

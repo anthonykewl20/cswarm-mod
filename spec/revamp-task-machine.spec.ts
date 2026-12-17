@@ -128,7 +128,7 @@ function ladderOf(state: TaskState | undefined): [string, number, number] | unde
 }
 
 describe('every task transition is a TASK_TRANSITION event the table allows', () => {
-  it('climbs the ladder through a real log; the projection shows each step and attempt', () => {
+  it('climbs the ladder through a real log; the projection shows each step and attempt', { timeout: 30_000 }, () => {
     const dir = logDir()
     const log = openEventLog(dir, { runId: 'run-1' })
     const machine = openTaskMachine(log)

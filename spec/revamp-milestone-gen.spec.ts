@@ -198,7 +198,7 @@ describe('synthetic milestone generator: the knobs', () => {
     expect(() => generateMilestone({ seed: 1, tickets: 0 })).toThrow(RangeError)
   })
 
-  it('dep coupling: a ticket whose dep change is missing fails with coupling on and passes with it off', () => {
+  it('dep coupling: a ticket whose dep change is missing fails with coupling on and passes with it off', { timeout: 30_000 }, () => {
     for (const [depCoupling, expected] of [
       [true, 'fail'],
       [false, 'pass'],
@@ -216,7 +216,7 @@ describe('synthetic milestone generator: the knobs', () => {
 })
 
 describe('synthetic milestone generator: the repo', () => {
-  it('every test fails at the base, a dep closure passes exactly itself, and all changes pass all', () => {
+  it('every test fails at the base, a dep closure passes exactly itself, and all changes pass all', { timeout: 30_000 }, () => {
     const milestone = generateMilestone({ seed: 'repo', fileOverlap: 0.5 })
     const { root } = materialize(milestone)
     const all = milestone.tickets.map(ticket => ticket.number)

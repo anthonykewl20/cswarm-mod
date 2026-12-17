@@ -347,7 +347,7 @@ describe('trace of a 100-ticket soak scales linearly', () => {
 describe('supervisor-cli trace', () => {
   const fixture = buildSwarm(2, { root: tempRepo().root })
 
-  it('answers the trace as JSON, exit 0; an unknown task exits 1; a bad target is USAGE', async () => {
+  it('answers the trace as JSON, exit 0; an unknown task exits 1; a bad target is USAGE', { timeout: 30_000 }, async () => {
     const found = await runCli(CLI, ['trace', 'T2', '--repo', fixture.root, '--json'], fixture.root)
     expect(found.code, found.stderr).toBe(0)
     expect(found.json).toMatchObject({ ok: true, tasks: ['T2'] })

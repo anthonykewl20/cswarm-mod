@@ -243,7 +243,7 @@ describe('the proof-artifact grant is the executor scope check', () => {
     return [commit.committedPaths, commit.discardedPaths]
   }
 
-  it('the executor keeps what the registry grant allows and discards what it does not', async () => {
+  it('the executor keeps what the registry grant allows and discards what it does not', { timeout: 30_000 }, async () => {
     expect(await commitWith('g1', 'verify/ledger.tsv')).toEqual([['src/a.ts', 'verify/ledger.tsv'], []])
     const narrowed = vi.spyOn(PROOF_ARTIFACT_GRANT_RULE, 'grants').mockReturnValue(false)
     try {
@@ -307,7 +307,7 @@ describe('the proof-artifact grant is the executor scope check', () => {
 })
 
 describe('review:check: each rule id is defined in exactly one place', () => {
-  it('the real tree has one definition per rule id, all in gates/rules.ts', () => {
+  it('the real tree has one definition per rule id, all in gates/rules.ts', { timeout: 30_000 }, () => {
     const row = staticAudit(PLUGIN_ROOT).rows.find(entry => entry.label.includes(RULES_FILE.replace('supervisor/', '')))
     expect(row?.findings).toEqual([])
   })

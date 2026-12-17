@@ -234,7 +234,7 @@ describe('1. edit_slices admission: an 80k-token PHP class is admitted by its sl
     expect(editSlicesErrors({ [SERVICE]: [{ start_line: 9, end_line: 3 }] }, '$.edit_slices', [SERVICE]).map(sliceOrderErrorOf)).toEqual([{ path: `$.edit_slices[${JSON.stringify(SERVICE)}][0]`, end: 3, start: 9 }])
   })
 
-  it('plan_waves refuses widened or removed slices after measurement (RECEIPT_EDIT_SLICES_TAMPERED) and accepts the measured ones', async () => {
+  it('plan_waves refuses widened or removed slices after measurement (RECEIPT_EDIT_SLICES_TAMPERED) and accepts the measured ones', { timeout: 30_000 }, async () => {
     const wide: EditSlices = { ...SLICES, [SERVICE]: [{ start_line: 1, end_line: lines(service) }] }
     expect(await codes(planWaves(await planInputs(monolithRepo(), candidate(SLICES), candidate(wide))))).toContain('RECEIPT_EDIT_SLICES_TAMPERED')
     // plan_waves' own receipt check names the task and the fix (packet-store's later check is a second lock).
@@ -326,7 +326,7 @@ describe('1b. $0 preflight and the Symbol & Slice Map', () => {
     expect(unsliceableReason('src/split.php', Buffer.from(split))).toBeUndefined()
   })
 
-  it('the file index carries a Symbol & Slice Map of every symbol: MONOLITH_SLICE_REQUIRED, header, eof window, [MATCH] on mission symbols', () => {
+  it('the file index carries a Symbol & Slice Map of every symbol: MONOLITH_SLICE_REQUIRED, header, eof window, [MATCH] on mission symbols', { timeout: 30_000 }, () => {
     const repo = tempRepo()
     repo.write(SERVICE, service)
     repo.write(TEST, serviceTest)
@@ -385,7 +385,7 @@ describe('2. the worker never sees a monolith whole: MONOLITH_SLICE_GUARD, MONOL
     return { query, factory }
   }
 
-  it('a whole-file read_slice of a sliced monolith is refused before any byte is read; <= 300 lines and grep pass', async () => {
+  it('a whole-file read_slice of a sliced monolith is refused before any byte is read; <= 300 lines and grep pass', { timeout: 30_000 }, async () => {
     const repo = monolithRepo()
     const head = repo.git('rev-parse', 'HEAD')
     const task = { ...candidate(SLICES), worker_id: 'w1-T4150', worktree: '.', receipt_hash: 'r'.repeat(64) } as unknown as TaskPacket

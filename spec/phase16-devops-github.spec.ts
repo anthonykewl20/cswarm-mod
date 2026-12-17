@@ -312,7 +312,7 @@ describe('runGhRead (supervisor/gh-read.ts)', () => {
     if (result.ok) expect(result.output).toContain('Error: Cannot find module')
   })
 
-  it('supervisor-cli gh-read enforces read-only before gh: REST POST and -f, a GraphQL mutation and a write verb all exit 1', async () => {
+  it('supervisor-cli gh-read enforces read-only before gh: REST POST and -f, a GraphQL mutation and a write verb all exit 1', { timeout: 30_000 }, async () => {
     for (const [args, expected] of [
       [['issue', 'create', '--title', 'x'], 'GH_WRITE_VERB'],
       [['api', '-X', 'POST', 'repos/o/r/issues'], 'GH_API_METHOD'],

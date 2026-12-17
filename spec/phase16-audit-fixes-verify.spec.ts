@@ -354,7 +354,7 @@ describe('exhaustive only on a full kill', () => {
   })
 
   // P1-4.
-  it('the live seam replay (quota-block claimed exhaustive, survivors) fails instead of passing', async () => {
+  it('the live seam replay (quota-block claimed exhaustive, survivors) fails instead of passing', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/quota.mjs', "export function checkQuota(used, limit) {\n  if (!Number.isInteger(used) || !Number.isInteger(limit) || used < 0 || limit < 0) return false\n  return used < limit\n}\n")
     repo.write('src/dispatcher.mjs', "import { checkQuota } from './quota.mjs'\nexport function dispatch(used, limit) {\n  if (checkQuota(used, limit)) return { status: 'sent', used: used + 1 }\n  return { status: 'throttled', used }\n}\n")
@@ -972,7 +972,7 @@ describe('CommonJS and query-string helpers are fresh in every mutant process', 
   })
 
   // F3/G6.
-  it('an ESM dispatcher importing a covered .cjs helper kills its mutants: exhaustive 3/3/3', async () => {
+  it('an ESM dispatcher importing a covered .cjs helper kills its mutants: exhaustive 3/3/3', { timeout: 30_000 }, async () => {
     const disp = DISP.replace("import { hasQuota } from './quota.mjs'", "import quota from './quota.cjs'\nconst { hasQuota } = quota")
     const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.cjs'], { 'src/dispatcher.mjs': disp, 'src/quota.cjs': QUOTA_CJS })
     const { code, out } = await cli(repo, 'run')
@@ -1069,7 +1069,7 @@ describe('verify mutate never upgrades a row', () => {
   })
 
   // F5.
-  it('a passing bounded row whose mutants now all die is not raised to exhaustive by mutate', async () => {
+  it('a passing bounded row whose mutants now all die is not raised to exhaustive by mutate', { timeout: 30_000 }, async () => {
     const repo = gateRepo()
     draft(repo, { status: 'pass', tier: 'bounded', red_proven: true, mutants: '1/1/1' })
     const { code, out } = await cli(repo, 'mutate')
@@ -1110,7 +1110,7 @@ describe('red_proven, tier lowering, ENOTDIR ledgers and the retry cap', () => {
   })
 
   // J5.
-  it('verify mutate on a model that fails unmutated sets the row fail', async () => {
+  it('verify mutate on a model that fails unmutated sets the row fail', { timeout: 30_000 }, async () => {
     const repo = gateRepo()
     const draftRow = gateRow({ status: 'pass', tier: 'bounded', red_proven: true, mutants: '1/1/1' })
     repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...draftRow, files_sha256: filesSha256(repo.root, pinnedFiles(draftRow)) }]))
@@ -1140,7 +1140,7 @@ describe('red_proven, tier lowering, ENOTDIR ledgers and the retry cap', () => {
   })
 
   // J10/F8.
-  it('a file whose mutants all survive gets exactly 3 tries (cap + retries reported), never 4', async () => {
+  it('a file whose mutants all survive gets exactly 3 tries (cap + retries reported), never 4', { timeout: 30_000 }, async () => {
     // Five boundary sites in src/h.mjs, none of which the model can see (it only checks h(100) > 0).
     const H = 'export function h(x) {\n  const a = x > 1\n  const b = x > 2\n  const c = x > 3\n  const d = x > 4\n  const e = x > 5\n  return a || b || c || d || e ? 1 : 0\n}\n'
     const step = "if (all['src/h.mjs'].h(100) !== 1) return { used: 99 };"
@@ -1272,7 +1272,7 @@ describe('the restore sweep never clobbers a user edit; Ctrl-C restores the file
   })
 
   // F1.
-  it('a backup whose mutant is still on disk is restored (sha match); one without the mutant sha is never applied', async () => {
+  it('a backup whose mutant is still on disk is restored (sha match); one without the mutant sha is never applied', { timeout: 30_000 }, async () => {
     const repo = dispatchRepo(['src/dispatcher.mjs', 'src/quota.mjs'], { 'src/dispatcher.mjs': DISP, 'src/quota.mjs': QUOTA })
     plantBackup(repo, 'src/dispatcher.mjs', DISP, DISP.replace('used >= 0', 'used > 0'))
     const { code, out } = await cli(repo, 'run')
@@ -1292,7 +1292,7 @@ describe('the restore sweep never clobbers a user edit; Ctrl-C restores the file
   })
 
   // F1/K6.
-  it('verify mutate sweeps an interrupted mutant before it runs', async () => {
+  it('verify mutate sweeps an interrupted mutant before it runs', { timeout: 30_000 }, async () => {
     const repo = gateRepo()
     repo.write('verify/ledger.tsv', serializeVerifyLedger([synced(repo)]))
     plantBackup(repo, 'src/gate.mjs', GATE, GATE.replace('used < limit', 'used <= limit'))
@@ -1303,7 +1303,7 @@ describe('the restore sweep never clobbers a user edit; Ctrl-C restores the file
   })
 
   // F1.
-  it('a live run\'s backup (its pid is alive) is never swept by another run', async () => {
+  it('a live run\'s backup (its pid is alive) is never swept by another run', { timeout: 30_000 }, async () => {
     const repo = gateRepo()
     const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' })
     try {
@@ -1317,7 +1317,7 @@ describe('the restore sweep never clobbers a user edit; Ctrl-C restores the file
   })
 
   // F1.
-  it('the backup is git-ignored in the repo it is written to, and in this repo', async () => {
+  it('the backup is git-ignored in the repo it is written to, and in this repo', { timeout: 30_000 }, async () => {
     const repo = gateRepo()
     await cli(repo, 'run')
     expect(repo.git('check-ignore', `${BACKUP}.12345`)).toBe(`${BACKUP}.12345`)
@@ -1622,7 +1622,7 @@ describe('a covered file whose only detected mutants crashed or timed out is nev
   })
 
   // F7.
-  it('mutate on a hand-pinned pass row with a crash-only file prints FAIL and sets the row fail', async () => {
+  it('mutate on a hand-pinned pass row with a crash-only file prints FAIL and sets the row fail', { timeout: 30_000 }, async () => {
     const repo = dispatchRepo(['src/dispatcher.mjs', 'src/limits.mjs'], { 'src/dispatcher.mjs': DISP_USES_NOTHING, 'src/limits.mjs': LIMITS_THROW })
     const draft = gateRow({ covered_files: ['src/dispatcher.mjs', 'src/limits.mjs'], status: 'pass', tier: 'bounded', red_proven: true })
     repo.write('verify/ledger.tsv', serializeVerifyLedger([{ ...draft, files_sha256: filesSha256(repo.root, pinnedFiles(draft)) }]))

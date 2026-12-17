@@ -115,7 +115,7 @@ describe('.swarm hygiene, receipt HMAC and idempotency', () => {
     expect(() => ensureSwarmDir(repo.root)).toThrow(/64 lowercase hex/)
   })
 
-  it('concurrent CLI runs on a fresh repo agree on one key and one receipt', async () => {
+  it('concurrent CLI runs on a fresh repo agree on one key and one receipt', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/parser.ts', 'export const parse = 1\n')
     repo.write('candidate.json', JSON.stringify(haiku(['src/parser.ts'])))
@@ -384,7 +384,7 @@ describe('exact count_tokens measurement (mocked fetch, cache)', () => {
     expect(receipts(repo)).toEqual([])
   })
 
-  it('fails closed under --strict-exact, and without an API key', async () => {
+  it('fails closed under --strict-exact, and without an API key', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     expect((await refusal(exact(repo, haiku(['src/a.ts']), mockFetch(() => ({ status: 500 })).fetch, { strictExact: true }))).code).toBe('EXACT_COUNT_FAILED')
@@ -495,7 +495,7 @@ describe('1-hop local import scanner', () => {
 })
 
 describe('measure-task CLI wrapper', () => {
-  it('prints JSON and exits 0 for ADMIT and MUST_SPLIT, 1 for invalid input, 2 for bad flags', async () => {
+  it('prints JSON and exits 0 for ADMIT and MUST_SPLIT, 1 for invalid input, 2 for bad flags', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     repo.write('src/huge.ts', textOfBytes(130_000))

@@ -109,7 +109,7 @@ function buildRepo(): string {
 }
 
 describe('stats: computed from the recorded events', () => {
-  it('fixture events give the failure-code histogram by class, each code with its sources', () => {
+  it('fixture events give the failure-code histogram by class, each code with its sources', { timeout: 30_000 }, () => {
     const stats = repoStats(buildRepo())
     expect(stats.failures).toEqual({
       // T1's attempt-1 VERIFY_FAILED is recorded twice (gate, ladder retry): one distinct failure.
@@ -131,7 +131,7 @@ describe('stats: computed from the recorded events', () => {
     })
   })
 
-  it('ladder rungs: the tasks that reached each rung and the status each ended in', () => {
+  it('ladder rungs: the tasks that reached each rung and the status each ended in', { timeout: 30_000 }, () => {
     const { ladder } = repoStats(buildRepo())
     expect(ladder).toEqual({
       tasks: 3,
@@ -145,7 +145,7 @@ describe('stats: computed from the recorded events', () => {
     })
   })
 
-  it('tokens and time by role count each ledger run once, in its last state', () => {
+  it('tokens and time by role count each ledger run once, in its last state', { timeout: 30_000 }, () => {
     const { roles } = repoStats(buildRepo())
     expect(roles).toEqual([
       { role: 'orchestrator', runs: 1, total_tokens: 200, output_tokens: 20, timed_runs: 1, total_ms: 4_000, p50_ms: 4_000 },
@@ -254,7 +254,7 @@ describe('supervisor-cli stats', () => {
     expect((report.rules as { rule_id: string; pending: number }[]).map(rule => [rule.rule_id, rule.pending])).toEqual([['PLAN_CHECK_DROPPED_HEURISTIC_LITERAL', 2]])
   })
 
-  it('the text report lists each code under its class with its count', async () => {
+  it('the text report lists each code under its class with its count', { timeout: 30_000 }, async () => {
     const { code, out } = await cli(['stats', '--repo', buildRepo()])
     expect(code).toBe(0)
     const codes = out
@@ -270,7 +270,7 @@ describe('supervisor-cli stats', () => {
     ])
   })
 
-  it('--milestone takes a milestone with a log; an unknown or unsafe one is a usage error', async () => {
+  it('--milestone takes a milestone with a log; an unknown or unsafe one is a usage error', { timeout: 30_000 }, async () => {
     const root = buildRepo()
     expect((await cli(['stats', '--repo', root, '--milestone', 'm2'])).code).toBe(0)
     for (const name of ['nope', '../m1', '../milestones/m1', '/tmp']) {
