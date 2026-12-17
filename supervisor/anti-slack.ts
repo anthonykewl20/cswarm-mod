@@ -1,11 +1,13 @@
 // Mechanical anti-slacking checks (0 model tokens): a worker's last edit must be followed by a
 // passing verify, a test command that exits 0 must actually have run tests, and newly added lines
 // of the owned edit targets must carry no unfinished-stub marker.
-import { closeSync, openSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 
 import type { TaskMode } from '../shared/schemas'
 import { stripAnsi } from './deterministic-runner'
 import { isTestFile } from '../shared/edit-slices'
+import { CswarmError, git } from './support'
 
 export type AntiSlackCode = 'UNVERIFIED_FINAL_EDIT' | 'VACUOUS_VERIFY_NO_TESTS' | 'UNFINISHED_STUB_MARKER'
 export const ANTI_SLACK_CODES: readonly AntiSlackCode[] = ['UNVERIFIED_FINAL_EDIT', 'VACUOUS_VERIFY_NO_TESTS', 'UNFINISHED_STUB_MARKER']
@@ -160,6 +162,38 @@ export function addedLinesOfNewFile(file: string, content: string): AddedLine[] 
   const lines = content.split('\n')
   if (lines.at(-1) === '') lines.pop()
   return lines.map((text, index) => ({ file, line: index + 1, text }))
+}
+
+/**
+ * The lines a worker added to its edit targets, against the staging commit it forked from (a new
+ * file: every line; a missing target: none). #26: the gates' copy of the engine's helper of the same
+ * name; the engine keeps its own until the executor wiring (#41) removes it.
+ */
+export function addedLinesOfTargets(worktree: string, base: string, targets: readonly string[]): AddedLine[] {
+  const out: AddedLine[] = []
+  for (const path of targets) {
+    const abs = join(worktree, ...path.split('/'))
+    if (!existsSync(abs)) continue
+    if (git(worktree, ['cat-file', '-e', `${base}:${path}`]).status !== 0) {
+      out.push(...addedLinesOfNewFile(path, readFileSync(abs, 'utf8')))
+      continue
+    }
+    const diff = git(worktree, ['diff', '--no-color', '--no-ext-diff', '-U0', base, '--', path])
+    if (diff.status !== 0) throw new CswarmError('GIT_FAILED', `git diff ${base} -- ${path} failed: ${diff.stderr}`)
+    out.push(...addedLinesOfDiff(diff.stdout.toString('utf8')))
+  }
+  return out
+}
+
+/** A reader of repo paths under `root` (undefined: unreadable). */
+export function readUnder(root: string): (path: string) => string | undefined {
+  return path => {
+    try {
+      return readFileSync(join(root, ...path.split('/')), 'utf8')
+    } catch {
+      return undefined
+    }
+  }
 }
 
 const STUB_MARKERS: readonly RegExp[] = [
