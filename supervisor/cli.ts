@@ -8,7 +8,7 @@
 //   resume --repo <path> [--offline-fallback]   (run --from-board and run --rerun-failed are its aliases)
 //   status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]
 //   abort --repo <path> [--json]
-//   reset --repo <path> [--force] [--json]
+//   reset --repo <path> [--force [--remove-worktrees]] [--json]
 //   doctor [--repo <path>] [--json]
 //   gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]
 //   mod-log --repo <path> --entries-json <json>
@@ -77,7 +77,7 @@ export const USAGE = [
   '       supervisor-cli resume --repo <path> [--offline-fallback]',
   '       supervisor-cli status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]',
   '       supervisor-cli abort --repo <path> [--json]',
-  '       supervisor-cli reset --repo <path> [--force] [--json]',
+  '       supervisor-cli reset --repo <path> [--force [--remove-worktrees]] [--json]',
   '       supervisor-cli doctor [--repo <path>] [--json]',
   '       supervisor-cli gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]',
   '       supervisor-cli mod-log --repo <path> --entries-json <json>',
@@ -436,9 +436,14 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       return 0
     }
     if (command === 'reset') {
-      const { rest: valued, on } = takeSwitches(rest, ['--json', '--force'])
+      const { rest: valued, on } = takeSwitches(rest, ['--json', '--force', '--remove-worktrees'])
       const flags = parseFlags(valued, ['--repo'], ['--repo'])
       const repo = flags['--repo'] as string
+      // #237: opt-in, and only beside --force: a quarantine also removes the run's .swarm/wt/ worktrees and swarm/*, swarm-wt/* branches.
+      // When no quarantine happens (a readable store is archived instead) the result says so: never a silent no-op.
+      const skipped = (detail: string) => (removeWorktrees ? { cleanup: { skipped: 'store_readable', detail } } : {})
+      const removeWorktrees = on.has('--remove-worktrees')
+      if (removeWorktrees && !on.has('--force')) throw new CswarmError('USAGE', 'reset --remove-worktrees needs --force')
       // Ends an orphaned run (partial diffs, PARTIAL_ON_ABORT) or archives a finished one; refuses a live one.
       let result: Awaited<ReturnType<typeof archiveTerminalBoard>>
       try {
@@ -447,10 +452,12 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
         // #14 (audit F32): a store nobody can read is moved to .swarm/quarantine/<ts>/ with --force, never hand-deleted.
         if (!(error instanceof CswarmError) || !UNREADABLE_STORE_CODES.has(error.code)) throw error
         if (!on.has('--force')) throw new CswarmError(error.code, `${error.headline}. ${FORCE_RESET_HINT}`, error.details)
-        write({ ok: true, ...(await quarantineStore(repo, `${error.code}: ${error.headline}`)) })
+        const options = removeWorktrees ? { removeWorktrees, onCleanupPlan: (plan: unknown) => write({ cleanup_plan: plan }) } : {}
+        const quarantined = await quarantineStore(repo, `${error.code}: ${error.headline}`, options)
+        write({ ok: true, ...quarantined, ...(quarantined.quarantined ? {} : skipped('the store read cleanly under the lock, so nothing was quarantined or removed')) })
         return 0
       }
-      write({ ok: true, ...result })
+      write({ ok: true, ...result, ...skipped('the store was readable and was archived, not quarantined; no worktree or branch was removed') })
       return 0
     }
     if (command === 'doctor') {

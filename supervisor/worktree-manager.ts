@@ -1558,3 +1558,132 @@ function* saveWorkerBranchDiffOp(repoRoot: string, missionId: string, workerId: 
   writeFileSync(patchPath, diff, { mode: 0o600 })
   return patchPath
 }
+
+// ---------------------------------------------------------------------------------------------
+// #237: worktrees and branches a quarantined store leaves behind (`reset --force --remove-worktrees`)
+
+/** A worktree git lists under `.swarm/wt/` (repo-relative POSIX path), with the branch it has checked out. */
+export type LeftoverWorktree = { path: string; branch: string | null; locked: boolean }
+/** The branch namespaces a run owns: its staging branch `swarm/<id>` and its workers' `swarm-wt/<id>/<worker>`. */
+const RUN_BRANCH_PREFIXES = ['refs/heads/swarm/', 'refs/heads/swarm-wt/'] as const
+const isRunBranchRef = (ref: string): boolean => RUN_BRANCH_PREFIXES.some(prefix => ref.startsWith(prefix))
+
+/** A `refs/heads/swarm/*` or `refs/heads/swarm-wt/*` branch, named without `refs/heads/`, with the commit it pointed at (to restore it by hand). */
+export type LeftoverBranch = { branch: string; sha: string }
+export type SwarmLeftovers = { worktrees: LeftoverWorktree[]; branches: LeftoverBranch[] }
+export type SwarmLeftoverRemoval = {
+  removed: { worktrees: string[]; branches: LeftoverBranch[] }
+  /** What was listed but kept, and why (a locked or dirty worktree, a branch still checked out). */
+  kept: { item: string; why: string }[]
+}
+
+type ListedWorktree = { path: string; branch: string | null; locked: boolean }
+
+/** `git worktree list --porcelain -z`, every entry (the main checkout first). */
+async function listedWorktrees(repoRoot: string): Promise<ListedWorktree[]> {
+  const out = await git({ cwd: repoRoot, args: ['worktree', 'list', '--porcelain', '-z'] })
+  if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git worktree list failed: ${out.stderr.trim()}`)
+  const entries: ListedWorktree[] = []
+  let current: ListedWorktree | undefined
+  for (const field of out.stdout.split('\0')) {
+    if (field.startsWith('worktree ')) {
+      current = { path: field.slice('worktree '.length), branch: null, locked: false }
+      entries.push(current)
+    } else if (current !== undefined && field.startsWith('branch ')) current.branch = field.slice('branch '.length)
+    else if (current !== undefined && (field === 'locked' || field.startsWith('locked '))) current.locked = true
+  }
+  return entries
+}
+
+function realOrResolved(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
+}
+
+/**
+ * What `reset --force --remove-worktrees` would remove: every worktree git lists strictly under
+ * `<repo>/.swarm/wt/` (never the main checkout) and every `refs/heads/swarm/*` and `refs/heads/swarm-wt/*`
+ * branch. Read-only. Directories under `.swarm/wt/` that git does not list, and every other branch
+ * (`swarmy/*` included), are not listed. The caller must hold the board lock and have ruled out a live supervisor.
+ */
+export async function listSwarmLeftovers(repoRootInput: string): Promise<SwarmLeftovers> {
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const listed = await listedWorktrees(repoRoot)
+  const root = realOrResolved(repoRoot)
+  const wtRoot = realOrResolved(worktreesDir(repoRoot))
+  const worktrees: LeftoverWorktree[] = []
+  for (const [index, entry] of listed.entries()) {
+    const real = realOrResolved(entry.path)
+    const rel = relative(wtRoot, real)
+    if (index === 0 || real === root || rel === '' || rel.startsWith('..') || isAbsolute(rel)) continue
+    worktrees.push({ path: ['.swarm', 'wt', ...rel.split(sep)].join('/'), branch: entry.branch === null ? null : entry.branch.replace(/^refs\/heads\//, ''), locked: entry.locked })
+  }
+  const refs = await git({ cwd: repoRoot, args: ['for-each-ref', '--format=%(refname)%00%(objectname)', ...RUN_BRANCH_PREFIXES] })
+  if (refs.status !== 0) throw new CswarmError('GIT_FAILED', `git for-each-ref failed: ${refs.stderr.trim()}`)
+  const branches: LeftoverBranch[] = []
+  for (const line of refs.stdout.split('\n')) {
+    const [ref, sha] = line.split('\0')
+    if (ref === undefined || sha === undefined || !isRunBranchRef(ref)) continue
+    branches.push({ branch: ref.slice('refs/heads/'.length), sha })
+  }
+  // Code-unit order, as git sorts refs: the same on every locale.
+  const byText = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0)
+  worktrees.sort((a, b) => byText(a.path, b.path))
+  branches.sort((a, b) => byText(a.branch, b.branch))
+  return { worktrees, branches }
+}
+
+/**
+ * Removes what `listSwarmLeftovers` listed, worktrees first, then branches. Never forces: a locked
+ * worktree, one with uncommitted or untracked changes, and a branch still checked out anywhere (the
+ * main checkout, a kept worktree) are kept and named in `kept`. Each worktree is checked again against
+ * git's own list, so nothing outside `.swarm/wt/` is removed even if `leftovers` was edited.
+ */
+export async function removeSwarmLeftovers(repoRootInput: string, leftovers: SwarmLeftovers): Promise<SwarmLeftoverRemoval> {
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const still = await listSwarmLeftovers(repoRoot)
+  const result: SwarmLeftoverRemoval = { removed: { worktrees: [], branches: [] }, kept: [] }
+  for (const worktree of leftovers.worktrees) {
+    const current = still.worktrees.find(item => item.path === worktree.path)
+    if (current === undefined) {
+      result.kept.push({ item: worktree.path, why: 'git no longer lists it under .swarm/wt/' })
+      continue
+    }
+    if (current.locked) {
+      result.kept.push({ item: current.path, why: 'the worktree is locked' })
+      continue
+    }
+    const path = join(repoRoot, ...current.path.split('/'))
+    if (existsSync(path)) {
+      const status = await git({ cwd: path, args: ['status', '--porcelain', '--untracked-files=all'] })
+      if (status.status !== 0 || status.stdout.trim() !== '') {
+        result.kept.push({ item: current.path, why: status.status !== 0 ? 'git status failed in it' : 'it has uncommitted or untracked changes' })
+        continue
+      }
+      // The links first: removal must never walk into <repoRoot>/node_modules or vendor.
+      unlinkWorktreeDependencies(path)
+    }
+    const out = await git({ cwd: repoRoot, args: ['worktree', 'remove', path] })
+    if (out.status === 0) result.removed.worktrees.push(current.path)
+    else result.kept.push({ item: current.path, why: out.stderr.trim().split('\n')[0] || 'git worktree remove failed' })
+  }
+  const checkedOut = new Set((await listedWorktrees(repoRoot)).flatMap(entry => (entry.branch === null ? [] : [entry.branch])))
+  for (const branch of leftovers.branches) {
+    if (!isRunBranchRef(`refs/heads/${branch.branch}`) || !still.branches.some(item => item.branch === branch.branch)) {
+      result.kept.push({ item: branch.branch, why: 'it is no longer a swarm/* or swarm-wt/* branch' })
+      continue
+    }
+    if (checkedOut.has(`refs/heads/${branch.branch}`)) {
+      result.kept.push({ item: branch.branch, why: 'it is checked out in a worktree that stays' })
+      continue
+    }
+    // Deleted only while it still points where it was listed: a moved branch is kept.
+    const out = await git({ cwd: repoRoot, args: ['update-ref', '-d', `refs/heads/${branch.branch}`, branch.sha] })
+    if (out.status === 0) result.removed.branches.push(branch)
+    else result.kept.push({ item: branch.branch, why: out.stderr.trim().split('\n')[0] || 'git update-ref -d failed' })
+  }
+  return result
+}
