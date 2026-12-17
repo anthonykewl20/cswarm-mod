@@ -21,6 +21,7 @@ import { GITHUB_DEVOPS, devopsBlockForTask, isDevOpsOrGitHubScope } from './devo
 import { CSWARM_TOOL_PREFIX, ENGINEERING_CRAFT, MISSION_CONTEXT_MAX_CHARS, OUTCOMES_LINE_MAX_CHARS, REPO_LESSONS_MAX_BYTES, TIER_SYSTEM_PROMPTS, fileFooter, fileHeader, taskFraming, taskModeLine } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
 import { verifyModelBlockForTask } from './verify-model-skill'
+import type { HandoffNote } from './exec/handoff'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor, renderSpecCardBlock, workerEffortOf } from './spec-card'
 import { ADVISORY_RULE_ID, PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PROOF_ARTIFACT_GRANT, SLICE_WINDOW_TOO_WIDE, promptTextOf } from './gates/rules'
 
@@ -999,4 +1000,16 @@ export function buildGateRepairPrompt(prompt: BuiltPrompt, facts: GateRepairFact
   // A gate-repair pass always runs at high effort, whatever its task's door type.
   const effort = prompt.role === 'sonnet_coder' ? workerEffortOf({}, true) : prompt.effort
   return { ...prompt, effort, userMessage: `${prompt.userMessage}\n${head.join('\n')}\n${body}</GATE_REPAIR>\n` }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.2 E11.2 (#35) in-task handoff (`<first run>-handoff<n>`)
+
+/**
+ * The fresh session that continues a task after its previous session reached the context soft cap:
+ * the same system prompt and user message (so the cached prefix is reused), then the capped
+ * `<HANDOFF>` note (supervisor/exec/handoff.ts) as the last part of its turn-1 message.
+ */
+export function buildHandoffPrompt(prompt: BuiltPrompt, note: Pick<HandoffNote, 'text'>): BuiltPrompt {
+  return { ...prompt, userMessage: `${prompt.userMessage}\n${note.text}` }
 }
