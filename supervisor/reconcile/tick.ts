@@ -222,7 +222,7 @@ export type Reconciler = {
   /** Ticks, then sleeps until an activity settles or the timer fires, until nothing is left to wait for or `signal` aborts. */
   run(signal?: AbortSignal): Promise<RunReport>
   inFlight(): string[]
-  /** Each eligible task's rank as the scheduler orders it now (rank 1 starts next); writes nothing. */
+  /** Each eligible task's rank as the scheduler orders it now (the admission walk's order; the first ready, unreserved task starts next); writes nothing. */
   ranked(): ReadyRank[]
 }
 

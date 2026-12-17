@@ -6,7 +6,7 @@
 //   scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]
 //   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]
 //   resume --repo <path> [--offline-fallback]   (run --from-board and run --rerun-failed are its aliases)
-//   status --repo <path> [--json] [--milestone <milestone-id>]
+//   status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]
 //   abort --repo <path> [--json]
 //   reset --repo <path> [--force] [--json]
 //   doctor [--repo <path>] [--json]
@@ -75,7 +75,7 @@ export const USAGE = [
   '       supervisor-cli scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]',
   '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]',
   '       supervisor-cli resume --repo <path> [--offline-fallback]',
-  '       supervisor-cli status --repo <path> [--json] [--milestone <milestone-id>]',
+  '       supervisor-cli status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]',
   '       supervisor-cli abort --repo <path> [--json]',
   '       supervisor-cli reset --repo <path> [--force] [--json]',
   '       supervisor-cli doctor [--repo <path>] [--json]',
@@ -153,9 +153,17 @@ function parseFlags(argv: readonly string[], allowed: readonly string[], require
 export { checkScope, normalizeMissionInput, validateMission } from './mission-validate'
 export type { MissionValidation } from './mission-validate'
 
+const MILESTONE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+/** `--failure-scope`, checked: cone or milestone, or undefined when not given. */
+function failureScopeOf(scope: string | undefined): 'cone' | 'milestone' | undefined {
+  if (scope !== undefined && scope !== 'cone' && scope !== 'milestone') throw new CswarmError('USAGE', `--failure-scope must be cone or milestone, got ${JSON.stringify(scope)}`)
+  return scope
+}
+
 /** An imported milestone's directory (`.swarm/milestones/<id>`); USAGE for a bad id, MILESTONE_NOT_IMPORTED for none there. */
-function milestoneDirOf(repo: string, id: string): string {
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) throw new CswarmError('USAGE', `--milestone ${JSON.stringify(id)} is not a milestone id`)
+function milestoneDirOf(repo: string, id: string, flag = '--milestone'): string {
+  if (!MILESTONE_ID.test(id)) throw new CswarmError('USAGE', `${flag} ${JSON.stringify(id)} is not a milestone id`)
   const dir = join(resolveRepoRoot(repo), '.swarm', 'milestones', id)
   if (milestoneAt(dir) !== 'imported') throw new CswarmError('MILESTONE_NOT_IMPORTED', `no imported milestone log at ${dir}`)
   return dir
@@ -408,10 +416,13 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
     }
     if (command === 'status') {
       const { rest: valued, on } = takeSwitches(rest, ['--json'])
-      const flags = parseFlags(valued, ['--repo', '--milestone'], ['--repo'])
+      const flags = parseFlags(valued, ['--repo', '--milestone', '--failure-scope'], ['--repo'])
+      if (flags['--milestone'] === undefined && flags['--failure-scope'] !== undefined) throw new CswarmError('USAGE', 'status --failure-scope needs --milestone')
       if (flags['--milestone'] !== undefined) {
         // v0.2 E5.9 (#179): the milestone's ready set, ranked as the scheduler ranks it (rank, critical path, overdue).
-        write({ milestone_id: flags['--milestone'], ...milestoneRank(milestoneDirOf(flags['--repo'] as string, flags['--milestone'])) })
+        const dir = milestoneDirOf(flags['--repo'] as string, flags['--milestone'])
+        const scope = failureScopeOf(flags['--failure-scope'])
+        write({ milestone_id: flags['--milestone'], ...milestoneRank(dir, scope === undefined ? {} : { failureScope: scope }) })
         return 0
       }
       // --json: the Mod's form, which also answers when there is no board (hasBoard: false).
@@ -563,12 +574,10 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
         const flags = parseFlags(valued, ['--repo', '--id', '--max-slots', '--failure-scope'], ['--repo', '--id'])
         if (!on.has('--dry-run')) throw new CswarmError('USAGE', 'milestone tick runs only with --dry-run until the executor, merge queue and planner activities land')
         const id = flags['--id'] as string
-        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) throw new CswarmError('USAGE', `--id ${JSON.stringify(id)} is not a milestone id`)
-        const scope = flags['--failure-scope']
-        if (scope !== undefined && scope !== 'cone' && scope !== 'milestone') throw new CswarmError('USAGE', `--failure-scope must be cone or milestone, got ${JSON.stringify(scope)}`)
+        if (!MILESTONE_ID.test(id)) throw new CswarmError('USAGE', `--id ${JSON.stringify(id)} is not a milestone id`)
+        const scope = failureScopeOf(flags['--failure-scope'])
         const maxSlots = flags['--max-slots'] === undefined ? undefined : Number(flags['--max-slots'])
-        const dir = join(resolveRepoRoot(flags['--repo'] as string), '.swarm', 'milestones', id)
-        if (milestoneAt(dir) !== 'imported') throw new CswarmError('MILESTONE_NOT_IMPORTED', `no imported milestone log at ${dir}`)
+        const dir = milestoneDirOf(flags['--repo'] as string, id, '--id')
         const report = dryRunTick(dir, { ...(maxSlots === undefined ? {} : { maxSlots }), ...(scope === undefined ? {} : { failureScope: scope }) })
         write({ ok: true, dry_run: true, ...report })
         return 0
