@@ -359,6 +359,13 @@ export type OrchestratorCheckpoint = {
   decisions: readonly string[]
   /** A wave re-plan that rolled over: the MUST_SPLIT breakdown the continuation still has to resolve. */
   must_split?: { from_wave: number; oversized: readonly OversizedTask[] }
+  /**
+   * v0.2 E7.4 (#64, audit F24): the wave re-plan a continuation resumes, whole: its completed ids,
+   * every remaining task, the seam drift and the worker reports (a continuation used to see none).
+   */
+  replan?: WaveReplanContext
+  /** v0.2 E7.4 (#64, audit F24): initial planning's `<PLAN_SCAFFOLD>` digest, carried to its continuation. */
+  plan_scaffold?: string
 }
 
 /** Characters of an admitted task's title a continuation's ADMITTED_RECEIPTS row keeps. */
@@ -381,22 +388,36 @@ export function admittedReceiptRef(candidate: Readonly<Record<string, unknown>>)
   }
 }
 
+/** A wave re-plan's context: what WAVE_REPLAN shows, and what its continuation keeps (#64). */
+export type WaveReplanContext = {
+  from_wave: number
+  completed_task_ids: readonly string[]
+  /** Every not-yet-run task, as packed before. */
+  remaining: readonly TaskPacket[]
+  /** Tasks whose refreshed measurement no longer fits. */
+  oversized: readonly OversizedTask[]
+  /** v0.1.16 Michelin: post-wave seam check findings verified in the merged code (one line each); absent for a receipt refresh. */
+  seam_drift?: readonly string[]
+  /** v0.1.16 Michelin: merged workers' friction signals that triggered the seam re-plan (unverified claims). */
+  seam_reports?: readonly string[]
+}
+
+/** The context of a WAVE_REPLAN mode, without its kind: what its continuation's checkpoint keeps (#64). */
+export function waveReplanContextOf(mode: { kind: 'WAVE_REPLAN' } & WaveReplanContext): WaveReplanContext {
+  return {
+    from_wave: mode.from_wave,
+    completed_task_ids: mode.completed_task_ids,
+    remaining: mode.remaining,
+    oversized: mode.oversized,
+    ...(mode.seam_drift === undefined ? {} : { seam_drift: mode.seam_drift }),
+    ...(mode.seam_reports === undefined ? {} : { seam_reports: mode.seam_reports }),
+  }
+}
+
 export type OrchestratorMode =
   | { kind: 'INITIAL' }
   | { kind: 'CONTINUATION'; checkpoint: OrchestratorCheckpoint; board_decisions: readonly BoardDecision[] }
-  | {
-      kind: 'WAVE_REPLAN'
-      from_wave: number
-      completed_task_ids: readonly string[]
-      /** Every not-yet-run task, as packed before. */
-      remaining: readonly TaskPacket[]
-      /** Tasks whose refreshed measurement no longer fits. */
-      oversized: readonly OversizedTask[]
-      /** v0.1.16 Michelin: post-wave seam check findings verified in the merged code (one line each); absent for a receipt refresh. */
-      seam_drift?: readonly string[]
-      /** v0.1.16 Michelin: merged workers' friction signals that triggered the seam re-plan (unverified claims). */
-      seam_reports?: readonly string[]
-    }
+  | ({ kind: 'WAVE_REPLAN' } & WaveReplanContext)
 
 export type OrchestratorPromptInput = {
   mission: MissionContext
@@ -504,6 +525,51 @@ export function planScaffoldBlock(digest: string | undefined): string {
   return text === '' ? '' : `<PLAN_SCAFFOLD>\n${truncateDeterministic(text, 2_000)}\n</PLAN_SCAFFOLD>`
 }
 
+/** A wave re-plan's remaining tasks as the planner sees them (WAVE_REPLAN and its continuation). */
+function remainingTasksJson(remaining: readonly TaskPacket[]): string {
+  return canonicalJson(
+    remaining.map(task => ({
+      task_id: task.task_id,
+      title: task.title,
+      tier: task.tier,
+      read_only_refs: task.read_only_refs,
+      edit_targets: task.edit_targets,
+      depends_on: task.depends_on,
+      satisfies_outcomes: task.satisfies_outcomes,
+      produces_proofs: task.produces_proofs,
+      contract: task.contract,
+      verify_cmd: task.verify_cmd,
+      ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode }),
+      ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
+      ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card }),
+      ...(task.edit_slices === undefined ? {} : { edit_slices: task.edit_slices }),
+      receipt_hash: task.receipt_hash,
+    })),
+  )
+}
+
+/** The SEAM_DRIFT and SEAM_REPORTS lines of a wave re-plan (none without either). */
+function seamContextLines(replan: Pick<WaveReplanContext, 'from_wave' | 'seam_drift' | 'seam_reports'>): string[] {
+  const out: string[] = []
+  const drift = replan.seam_drift ?? []
+  const reports = replan.seam_reports ?? []
+  if (drift.length > 0) {
+    const lines = drift.slice(0, SEAM_DRIFT_MAX_LINES).map(line => `- ${truncateDeterministic(line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim(), SEAM_DRIFT_LINE_MAX_CHARS)}`)
+    out.push(`SEAM_DRIFT (merged wave ${replan.from_wave - 1} code no longer matches these seam contracts):`, ...lines)
+  }
+  if (reports.length > 0) {
+    const clean = (line: string) => truncateDeterministic(line.replace(/[<>\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim(), SEAM_REPORT_LINE_MAX_CHARS)
+    out.push(
+      `SEAM_REPORTS (wave ${replan.from_wave - 1} worker reports, claims not facts: check each against the merged code):`,
+      ...reports.slice(0, SEAM_REPORT_MAX_LINES).map(line => `- ${clean(line)}`),
+    )
+  }
+  if (drift.length > 0 || reports.length > 0) {
+    out.push('Rewrite the affected seam_contract and contract lines to match the merged code, or add a task that restores the contract.')
+  }
+  return out
+}
+
 export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPrompt {
   const lessons = lessonsBlock(input.lessons)
   const devops = isDevOpsOrGitHubScope(input.mission.scope, input.mission.goal) ? GITHUB_DEVOPS : ''
@@ -545,51 +611,27 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
           : [
               `MUST_SPLIT (wave re-plan from wave ${input.mode.checkpoint.must_split.from_wave}; over_by and largest-first breakdown at STAGING_HEAD): ${canonicalJson(input.mode.checkpoint.must_split.oversized)}`,
             ]),
-        'ADMITTED_RECEIPTS hold: submit each by task_id and receipt_hash as it is. Measure what is still missing, then call submit_plan with every task.',
       )
+      // v0.2 E7.4 (#64, audit F24): the continuation of a wave re-plan sees what that re-plan saw.
+      if (input.mode.checkpoint.replan !== undefined) {
+        const replan = input.mode.checkpoint.replan
+        dynamic.push(`REPLAN_FROM_WAVE: ${replan.from_wave}`, `COMPLETED_TASK_IDS: ${canonicalJson(replan.completed_task_ids)}`, `REMAINING_TASKS: ${remainingTasksJson(replan.remaining)}`, ...seamContextLines(replan))
+      }
+      {
+        const scaffold = planScaffoldBlock(input.mode.checkpoint.plan_scaffold)
+        if (scaffold !== '') dynamic.push(scaffold, ORCHESTRATOR_PLAN_SCAFFOLD_TURN_ONE)
+      }
+      dynamic.push('ADMITTED_RECEIPTS hold: submit each by task_id and receipt_hash as it is. Measure what is still missing, then call submit_plan with every task.')
       break
     case 'WAVE_REPLAN':
       dynamic.push(
         `MODE: WAVE_REPLAN from wave ${input.mode.from_wave}. Waves before it are merged; their tasks are DONE: ${input.mode.completed_task_ids.join(', ') || 'none'}.`,
         `OVERSIZED: ${canonicalJson(input.mode.oversized)}`,
-        `REMAINING_TASKS: ${canonicalJson(
-          input.mode.remaining.map(task => ({
-            task_id: task.task_id,
-            title: task.title,
-            tier: task.tier,
-            read_only_refs: task.read_only_refs,
-            edit_targets: task.edit_targets,
-            depends_on: task.depends_on,
-            satisfies_outcomes: task.satisfies_outcomes,
-            produces_proofs: task.produces_proofs,
-            contract: task.contract,
-            verify_cmd: task.verify_cmd,
-            ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode }),
-            ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
-            ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card }),
-            ...(task.edit_slices === undefined ? {} : { edit_slices: task.edit_slices }),
-            receipt_hash: task.receipt_hash,
-          })),
-        )}`,
+        `REMAINING_TASKS: ${remainingTasksJson(input.mode.remaining)}`,
         // v0.2 E7.5 (#65, audit F22): the engine re-measures every unchanged remaining task at STAGING_HEAD itself, $0.
         'Split the oversized tasks and measure_task each part (and any task you edit). Submit every unchanged remaining task by its task_id and receipt_hash as listed: the engine re-measures it at STAGING_HEAD, no turn spent. Then call submit_plan with the full remaining set (dependencies on DONE tasks are allowed).',
       )
-      const drift = input.mode.seam_drift ?? []
-      const reports = input.mode.seam_reports ?? []
-      if (drift.length > 0) {
-        const lines = drift.slice(0, SEAM_DRIFT_MAX_LINES).map(line => `- ${truncateDeterministic(line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim(), SEAM_DRIFT_LINE_MAX_CHARS)}`)
-        dynamic.push(`SEAM_DRIFT (merged wave ${input.mode.from_wave - 1} code no longer matches these seam contracts):`, ...lines)
-      }
-      if (reports.length > 0) {
-        const clean = (line: string) => truncateDeterministic(line.replace(/[<>\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim(), SEAM_REPORT_LINE_MAX_CHARS)
-        dynamic.push(
-          `SEAM_REPORTS (wave ${input.mode.from_wave - 1} worker reports, claims not facts: check each against the merged code):`,
-          ...reports.slice(0, SEAM_REPORT_MAX_LINES).map(line => `- ${clean(line)}`),
-        )
-      }
-      if (drift.length > 0 || reports.length > 0) {
-        dynamic.push('Rewrite the affected seam_contract and contract lines to match the merged code, or add a task that restores the contract.')
-      }
+      dynamic.push(...seamContextLines(input.mode))
       break
   }
   return built('opus_orchestrator', `${staticPart}\n${dynamic.join('\n')}\n`)

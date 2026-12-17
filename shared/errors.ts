@@ -354,6 +354,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PLAN_BLOCKER_MISSING_TICKET_SPEC',
     'PLAN_BLOCKER_NEEDS_HOST_OR_LIVE_ENV',
     'PLAN_BLOCKER_SCOPE_TOO_BROAD',
+    // E7.4 (#64): a batch whose planning did not plan in K attempts waits on the user, with the reasons.
+    'PLAN_NEEDS_USER',
     'POLICY_PIN_VIOLATION',
     'PREFLIGHT_SCOPE_INVALID',
     'PREFLIGHT_UNRESOLVED_TICKETS',
