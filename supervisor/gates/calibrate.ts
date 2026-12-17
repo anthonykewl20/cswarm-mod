@@ -4,11 +4,13 @@
 // mutants on an idle box and 0 on a busy one. Now each verify_cmd is calibrated: CALIBRATION_RUNS runs
 // in a throwaway checkout, and the MEDIAN duration is the baseline (one slow outlier never moves it).
 //
-// Where: first before its wave's workers start (no sibling load), in a checkout of the staging head.
-// A command that has no usable baseline there (a task adding the test file it runs) is calibrated
-// lazily at gate time, in a throwaway copy of the worker's tree. Every calibration of the mission
-// holds the store's lock, so two never overlap. The record is kept in a mission-scoped store next to
-// the verify-probe cache and reported once (the engine writes a VERIFY_BASELINE board decision).
+// Where: first before its wave's workers start, in a checkout of the staging head. A command that has
+// no usable baseline there (a task adding the test file it runs) is calibrated lazily at gate time, in
+// a throwaway copy of the worker's tree. Every calibration of the mission holds the store's lock, so
+// two calibrations never overlap; that lock does NOT keep sibling workers or their mutants off the
+// machine, so a gate-time calibration may include their load (its decision says so). The record is
+// kept in a mission-scoped store next to the verify-probe cache and reported once (the engine writes
+// a VERIFY_BASELINE board decision).
 //
 // Only a calibration whose every run passed is a baseline. A run that failed, selected no test, or
 // timed out is reported but never used: a fast failing run (a missing test file exits in 0.4 s) would

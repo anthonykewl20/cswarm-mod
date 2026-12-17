@@ -3,12 +3,15 @@
 //      once per batch and reused, every calibration under one lock; a run that fails, selects no test
 //      or times out is reported and never a baseline;
 //   2. the gate takes its mutant cap from the calibrated baseline, never from its own run's timing,
-//      and sizes its timeouts from the longer of the two; a command whose test file is new is
-//      calibrated at gate time in a copy of the worker's tree;
+//      and sizes its timeouts from the longer of the two (a loaded run past the 8 s mutant cap sizes
+//      each mutant's timeout and the budget); a gate whose every mutant timed out proved nothing and
+//      takes the slow_verify_suite waiver; a command whose test file is new is calibrated at gate time
+//      in a copy of the worker's tree (beside sibling workers: its median may include their load);
 //   3. only tasks whose gate reads a baseline are calibrated;
 //   4. an INCONCLUSIVE red-on-base check that a second try may settle is retried once, then it fails;
 //      each attempt keeps its own log.
 // Calibration runners and clocks are injected: no wall-clock timing is asserted.
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -192,7 +195,16 @@ describe('the gate: cap from the calibration, timeouts from the longer of calibr
     const packet = { spec_card: undefined } as unknown as Pick<TaskPacket, 'spec_card'>
     // A test-only task proving a fix on a 6 s suite gets the slow floor; the gate just saw a 20 s run.
     expect(mutationTimingFor(packet, 6_000, true, 20_000)).toEqual({ mutantTimeoutMs: 45_000, budgetMs: ONE_WAY_DOOR_SLOW_MUTANTS * 45_000 })
-    expect(mutationTimingFor(packet, 400, true, 20_000)).toEqual({})
+    // A fast calibration (cap 12) is no slow floor: a 20 s gate run sizes each of its 12 mutants instead.
+    expect(mutationTimingFor(packet, 400, true, 20_000, 12)).toEqual({ mutantTimeoutMs: 45_000, budgetMs: 12 * 45_000 })
+  })
+
+  it('a gate run slower than the calibration, past the 8 s default cap, sizes every capped mutant from that run', () => {
+    const packet = { spec_card: undefined } as unknown as Pick<TaskPacket, 'spec_card'>
+    // Calibrated 3 s (cap 3), the loaded gate run 9 s: 8 s mutants would all time out.
+    expect(mutationTimingFor(packet, 3_000, false, 9_000, 3)).toEqual({ mutantTimeoutMs: 23_000, budgetMs: 69_000 })
+    // Contrast: an unloaded gate, or a load the default timeout still covers, keeps the defaults.
+    expect([mutationTimingFor(packet, 3_000, false, 3_000, 3), mutationTimingFor(packet, 400, false, 2_000, 12)]).toEqual([{}, {}])
   })
 })
 
@@ -259,7 +271,7 @@ const writes =
   }
 const redcheckDirs = (root: string): string[] => (existsSync(join(root, '.swarm', 'wt')) ? readdirSync(join(root, '.swarm', 'wt')).filter(name => name.startsWith('_redcheck-')) : [])
 
-type Outcome = { status: string; reason: string | undefined; tested: number | undefined; calibrationRuns: number; baselines: string[]; leftover: string[] }
+type Outcome = { status: string; reason: string | undefined; tested: number | undefined; killed: number | undefined; waivers: string[]; calibrationRuns: number; baselines: string[]; leftover: string[] }
 
 /**
  * One mission whose gate verify is timed by a clock advancing `stepMs` per call (9 s: a loaded
@@ -273,6 +285,7 @@ async function mission(input: {
   calibration: (cwd: string, n: number) => Partial<CalibrationRun>
   constraints?: string[]
   engine?: Partial<SwarmEngineOptions>
+  calibrationMs?: number
 }): Promise<Outcome> {
   const repo = repoWith(input.files)
   let t = 0
@@ -286,7 +299,7 @@ async function mission(input: {
     verifyCalibration: {
       runVerify: async run => {
         calibrationRuns += 1
-        return { durationMs: 300, exitCode: 0, timedOut: false, aborted: false, ...input.calibration(run.cwd, calibrationRuns) }
+        return { durationMs: input.calibrationMs ?? 300, exitCode: 0, timedOut: false, aborted: false, ...input.calibration(run.cwd, calibrationRuns) }
       },
     },
     verifyClock: () => (t += input.stepMs),
@@ -299,12 +312,16 @@ async function mission(input: {
   const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: input.task.verify_cmd }]), input.constraints === undefined ? {} : { constraints: input.constraints }))
   const ledger = JSON.parse(readFileSync(proofLedgerPath(repo.root), 'utf8')) as ProofLedger
   const decisions = result.board.decisions.map(item => item.decision).filter(text => text.startsWith('VERIFY_BASELINE '))
+  const row = ledger.mutant_results?.find(item => item.scope_id === 'T1')
   return {
     status: result.status,
     reason: result.reason,
-    tested: ledger.mutant_results?.find(item => item.scope_id === 'T1')?.tested,
+    tested: row?.tested,
+    killed: row?.killed,
+    waivers: ledger.waivers.filter(item => item.scope_id === 'T1' && item.gate === 'micro_mutation').map(item => item.reason),
     calibrationRuns,
-    baselines: decisions.map(text => `${/median (\d+) ms/.exec(text)?.[1] ?? '?'}${/not a baseline/.test(text) ? '!' : ''}`),
+    // `!`: reported, not a baseline; `@`: calibrated at gate time (beside sibling workers).
+    baselines: decisions.map(text => `${/median (\d+) ms/.exec(text)?.[1] ?? '?'}${/not a baseline/.test(text) ? '!' : ''}${/at gate time/.test(text) ? '@' : ''}`),
     leftover: redcheckDirs(repo.root),
   }
 }
@@ -313,7 +330,7 @@ const LIMITER = { ...PKG, 'src/rate-limiter.js': LIMITER_BASE, 'test/rate-limite
 const TAKE_WORK = { 'src/rate-limiter.js': LIMITER_TAKE, 'test/take.test.js': TAKE_ALL_BRANCHES }
 const featureTask = (verify_cmd: string) => ({ verify_cmd, edit_targets: ['src/rate-limiter.js', 'test/take.test.js'], task_mode: 'feature' as const })
 
-describe('end to end: the cap follows the calibration, never the machine load', () => {
+describe("end to end: the cap follows the calibration, not the gate's own timing", () => {
   // Load-free calibration: 3000, an outlier, 2900 -> 3000 ms, cap 3. The gate's own clock says 9 s
   // (cap 0) on the loaded machine and 1 ms (cap 12) on the idle one: either would change `tested`.
   const SCRIPT = [3_000, 9_000, 2_900]
@@ -322,7 +339,7 @@ describe('end to end: the cap follows the calibration, never the machine load', 
     const run = (stepMs: number) => mission({ files: LIMITER, task: featureTask(CMD), worker: TAKE_WORK, stepMs, calibration: (_cwd, n) => ({ durationMs: SCRIPT[n - 1] ?? 3_000 }) })
     const loaded = await run(9_000)
     const idle = await run(1)
-    expect(loaded).toEqual({ status: 'DONE', reason: undefined, tested: 3, calibrationRuns: CALIBRATION_RUNS, baselines: ['3000'], leftover: [] })
+    expect(loaded).toEqual({ status: 'DONE', reason: undefined, tested: 3, killed: 3, waivers: [], calibrationRuns: CALIBRATION_RUNS, baselines: ['3000'], leftover: [] })
     expect(idle).toEqual(loaded)
   })
 
@@ -337,7 +354,7 @@ describe('end to end: the cap follows the calibration, never the machine load', 
       calibration: cwd => (existsSync(join(cwd, 'test', 'take.test.js')) ? { durationMs: SCRIPT[inTree++] ?? 3_000 } : { durationMs: 400, exitCode: 1 }),
     })
     // 0.4 s as the baseline would test 7 (cap 12); the loaded gate timing would test 0 (cap 0).
-    expect(outcome).toEqual({ status: 'DONE', reason: undefined, tested: 3, calibrationRuns: 1 + CALIBRATION_RUNS, baselines: ['400!', '3000'], leftover: [] })
+    expect(outcome).toEqual({ status: 'DONE', reason: undefined, tested: 3, killed: 3, waivers: [], calibrationRuns: 1 + CALIBRATION_RUNS, baselines: ['400!', '3000@'], leftover: [] })
   })
 
   it('a mission whose gate never reads a baseline runs no calibration and records none', { timeout: 3 * SLOW }, async () => {
@@ -346,6 +363,35 @@ describe('end to end: the cap follows the calibration, never the machine load', 
     const waived = await mission({ ...quiet, constraints: ['No new dependencies', 'Mutation testing is waived.'] })
     expect([fixedCap.status, fixedCap.calibrationRuns, fixedCap.baselines]).toEqual(['DONE', 0, []])
     expect([waived.status, waived.calibrationRuns, waived.baselines]).toEqual(['DONE', 0, []])
+  })
+
+  it('a loaded gate whose mutant runs exceed the 8 s default cap still runs its capped mutants to a verdict', { timeout: 180_000 }, async () => {
+    // Calibrated 3 s (cap 3); the gate saw 9 s; each run in the mutants' checkout takes 8.5 s.
+    const outcome = await mission({
+      files: LIMITER,
+      task: featureTask(`case "$PWD" in *-mt-*) sleep 8.5;; esac; ${CMD}`),
+      worker: TAKE_WORK,
+      stepMs: 9_000,
+      calibrationMs: 3_000,
+      calibration: () => ({}),
+    })
+    // 8 s mutants: each times out (tested 3, killed 0) and nothing was proven.
+    expect([outcome.status, outcome.tested, outcome.killed, outcome.waivers]).toEqual(['DONE', 3, 3, []])
+  })
+
+  it('a gate whose every mutant timed out proved nothing: it takes the slow_verify_suite waiver', { timeout: 3 * SLOW }, async () => {
+    // Fast and idle (cap 12), but each mutant hangs: only the unmutated source is quick.
+    const good = createHash('sha1').update(LIMITER_TAKE).digest('hex')
+    const outcome = await mission({
+      files: LIMITER,
+      task: featureTask(`case "$PWD" in *-mt-*) [ "$(sha1sum src/rate-limiter.js | cut -c1-40)" = "${good}" ] || sleep 30;; esac; ${CMD}`),
+      worker: TAKE_WORK,
+      stepMs: 1,
+      calibration: () => ({}),
+      engine: { mutationBudgetMs: 4_000 },
+    })
+    expect([outcome.status, outcome.killed, outcome.waivers]).toEqual(['DONE', 0, ['slow_verify_suite']])
+    expect(outcome.tested).toBeGreaterThan(0)
   })
 
   it('the red-check timeout is sized from the longer of the calibration and the gate run just seen', { timeout: 120_000 }, async () => {

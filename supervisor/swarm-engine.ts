@@ -119,7 +119,7 @@ import { startVerifyGroupJournal } from './runtime/verify-activity'
 import { HANDOFF_MAX_PASSES, HANDOFF_REMAINING_MAX_CHARS, handoffReceipt, handoffRunId, renderHandoffNote, shouldHandOff } from './exec/handoff'
 import { validateMission } from './mission-validate'
 import type { RedCheckResult } from './mutation-gate'
-import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
+import { MUTANT_TIMEOUT_MAX_MS, STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
 import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, rowModelFile, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
@@ -2122,7 +2122,9 @@ export class SwarmEngine {
         ...(this.verifyCalibration === undefined ? {} : { deps: this.verifyCalibration }),
         onRecord: record =>
           this.transact(draft => {
-            draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(describeBaseline(record), 600) })
+            // A gate-time calibration runs beside sibling workers: its median may include their load.
+            const when = 'worktree' in source ? ' (at gate time, may include sibling load)' : ''
+            draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${describeBaseline(record)}${when}`, 600) })
           }),
       })
     } catch (error) {
@@ -3583,8 +3585,10 @@ export class SwarmEngine {
       // A gatefix pass starts its task's mutant row afresh: the first attempt's counts never linger.
       if (isGatefixRun(runId) && (this.ledger().mutant_results ?? []).some(item => item.scope_id === taskId)) this.recordTaskMutants(taskId, runId, facts)
       // E10.6 (#29): the mutant cap comes from the calibrated baseline, never this run's timing; a command
-      // with none yet (its test file is new) is calibrated now in a copy of the worker's tree. The
-      // timeouts take the longer of the calibration and this run.
+      // with none yet (its test file is new) is calibrated now in a copy of the worker's tree. That
+      // gate-time calibration is serialised only against other calibrations: sibling workers may still
+      // load the machine while it runs, so its median can include their load (its decision says so).
+      // The timeouts take the longer of the calibration and this run.
       const gated = devopsOnly === undefined && role !== 'fix_worker'
       if (gated && gateUsesVerifyBaseline({ packet, mode, constraints: board.mission.constraints, fixedMutantCap: this.fixedMutantCap })) {
         await this.calibrateVerifyCmd(packet.verify_cmd, { worktree, label: lease.workerId })
@@ -4343,9 +4347,13 @@ export class SwarmEngine {
             budgetMs: this.mutationBudgetMs,
             // #27 (M5): the mutants run in a throwaway copy, never in the worker's worktree.
             checkout: { id: `${lease.workerId}-mt` },
-            ...mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined, input.timeoutBaselineMs),
+            ...mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined, input.timeoutBaselineMs, cap),
           })
           if (this.controller.signal.aborted) return aborted()
+          // E10.6 (#29) backstop: every tested mutant timed out, so none ran to a verdict and the gate
+          // proved nothing; it takes the slow_verify_suite waiver a cap of 0 takes (refused for a one-way door).
+          const inconclusive = report.tested > 0 && report.timedOut === report.tested
+          if (inconclusive) this.waive(taskId, 'micro_mutation', 'slow_verify_suite')
           // This attempt's result REPLACES any earlier attempt's (a gatefix re-runs every gate).
           input.facts.killed += report.killed
           input.facts.tested += report.tested
@@ -4370,7 +4378,7 @@ export class SwarmEngine {
             draft.decisions.push({
               at: this.now().toISOString(),
               by: 'supervisor',
-              decision: oneLine(`MICRO_MUTATION ${runId}: ${report.killed} killed of ${report.tested} tested (${sites.length} of ${report.candidates === sites.length ? candidates.length : report.candidates} site(s), stratified${report.timedOut > 0 ? `, ${report.timedOut} timed out` : ''}${report.budgetExhausted ? ', budget exhausted' : ''})${report.restored.length > 0 ? `; ${report.restored.join(', ')} regenerated under a mutant and put back in the throwaway checkout (the worktree was never written)` : ''}`, 600),
+              decision: oneLine(`MICRO_MUTATION ${runId}: ${report.killed} killed of ${report.tested} tested (${sites.length} of ${report.candidates === sites.length ? candidates.length : report.candidates} site(s), stratified${report.timedOut > 0 ? `, ${report.timedOut} timed out` : ''}${report.budgetExhausted ? ', budget exhausted' : ''})${inconclusive ? '; every mutant timed out: waived slow_verify_suite' : ''}${report.restored.length > 0 ? `; ${report.restored.join(', ')} regenerated under a mutant and put back in the throwaway checkout (the worktree was never written)` : ''}`, 600),
             })
           })
           // P0-3: a one-way door's repair leads with the kill ratio it needs.
@@ -6068,11 +6076,6 @@ export const ONE_WAY_DOOR_MUTANT_FLOOR = 12
 export const SEAM_REPLAN_MAX_TURNS = 3
 
 /**
- * The micro-mutation cap: the adaptive cap, raised to ONE_WAY_DOOR_MUTANT_FLOOR for a one-way door
- * whose suite is fast enough to mutate at all. A too-slow suite stays 0 (the slow_verify_suite
- * waiver), which oneWayWaiverGate refuses unless a passing block / seam verify model covers the task.
- */
-/**
  * E10.6 (#29): whether a task's proof gates will read a verify baseline, so calibrating its verify_cmd
  * is worth its runs: the red-on-base check of a bugfix (its timeout) unless regression_test is waived,
  * or the micro-mutator (its cap) of a feature, bugfix or one-way-door logic task with a test-runner
@@ -6086,6 +6089,11 @@ export function gateUsesVerifyBaseline(input: { packet: Pick<TaskPacket, 'verify
   return mode === 'feature' || mode === 'bugfix' || oneWayLogic
 }
 
+/**
+ * The micro-mutation cap: the adaptive cap, raised to ONE_WAY_DOOR_MUTANT_FLOOR for a one-way door
+ * whose suite is fast enough to mutate at all. A too-slow suite stays 0 (the slow_verify_suite
+ * waiver), which oneWayWaiverGate refuses unless a passing block / seam verify model covers the task.
+ */
 export function mutantCapFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false): number {
   const cap = adaptiveMutantCap(baselineMs)
   // v0.1.17 live run 23: a test-only task proving an earlier task's fix gets the slow-suite floor too.
@@ -6109,12 +6117,22 @@ export const ONE_WAY_DOOR_SLOW_MUTANTS = 3
  * v0.1.17 live run 23 (#4151 T3 verify 13.1 s): the default mutant timeout (at most 8 s) would time
  * out every mutant of a slow one-way door, proving nothing. Such a door gets a timeout of twice its
  * baseline plus 5 s, and a budget of that for each of its mutants. A fast suite keeps the defaults.
+ *
+ * E10.6 (#29): whether the slow floor applies is the cap (calibrated) baseline's call. A gate whose own
+ * run (`timeoutBaselineMs`) was slower than that baseline, far enough that the default timeout's 8 s
+ * cap would bite, gets the same sizing from that run for each of its `cap` mutants: an idle-sized cap
+ * on a loaded machine must not time out every mutant and prove nothing.
  */
-export function mutationTimingFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false, timeoutBaselineMs = baselineMs): { mutantTimeoutMs?: number; budgetMs?: number } {
-  if (adaptiveMutantCap(baselineMs) > 0 || mutantCapFor(task, baselineMs, provesDependencyFix) === 0) return {}
-  // E10.6 (#29): whether the slow floor applies is the cap baseline's call; the timeout is never shorter than a run just seen.
-  const mutantTimeoutMs = Math.ceil(Math.max(baselineMs, timeoutBaselineMs) * 2) + 5_000
-  return { mutantTimeoutMs, budgetMs: ONE_WAY_DOOR_SLOW_MUTANTS * mutantTimeoutMs }
+export function mutationTimingFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false, timeoutBaselineMs = baselineMs, cap = mutantCapFor(task, baselineMs, provesDependencyFix)): { mutantTimeoutMs?: number; budgetMs?: number } {
+  const sizedFrom = (ms: number) => Math.ceil(ms * 2) + 5_000
+  if (adaptiveMutantCap(baselineMs) === 0) {
+    if (mutantCapFor(task, baselineMs, provesDependencyFix) === 0) return {}
+    const mutantTimeoutMs = sizedFrom(Math.max(baselineMs, timeoutBaselineMs))
+    return { mutantTimeoutMs, budgetMs: ONE_WAY_DOOR_SLOW_MUTANTS * mutantTimeoutMs }
+  }
+  if (cap === 0 || timeoutBaselineMs <= baselineMs || timeoutBaselineMs * 3 + 1_000 <= MUTANT_TIMEOUT_MAX_MS) return {}
+  const mutantTimeoutMs = sizedFrom(timeoutBaselineMs)
+  return { mutantTimeoutMs, budgetMs: cap * mutantTimeoutMs }
 }
 
 function relative(root: string, path: string): string {
