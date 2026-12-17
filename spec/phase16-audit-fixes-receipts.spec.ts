@@ -25,6 +25,34 @@ import type { TempRepo } from './helpers'
 beforeAll(forbidNetwork)
 afterAll(cleanupTemp)
 
+// #130 (design §3.13): stop reasons and refusals are asserted by the fields they carry. Each reader is
+// anchored and strict: text of another shape reads as null, so the test fails.
+
+/** The recovery advice a receipt or packet refusal ends with (a command the user runs). */
+const RESET_ADVICE = 'run /swarm-reset and re-plan'
+/** The engine's packet-load stop `<CODE>: <task>: <why>; no worker was started for it; <reset advice>`; `advice` counts the advice. */
+function packetStopOf(reason: string | undefined): { code: string; task: string; why: string; advice: number } | null {
+  const m = /^([A-Z_]+): (\S+): (.+); no worker was started for it; run \/swarm-reset and re-plan$/.exec(reason ?? '')
+  return m === null ? null : { code: m[1] as string, task: m[2] as string, why: m[3] as string, advice: (reason ?? '').split(RESET_ADVICE).length - 1 }
+}
+/** A loader refusal `task <id>: <field> differ(s) from the <what>`. */
+function differsOf(text: string | undefined): { task: string; field: string } | null {
+  const m = /^task (\S+): (\S+) differs? from the /.exec(text ?? '')
+  return m === null ? null : { task: m[1] as string, field: m[2] as string }
+}
+/** The missing-binding refusal `task <id>: no plan binding signed for mission <m> at plan generation <n> (<why>)[; <reset advice>]`. */
+function bindingMissingOf(text: string | undefined): { task: string; mission: string; generation: number; advice: boolean } | null {
+  const m = /^task (\S+): no plan binding signed for mission (\S+) at plan generation (\d+) \([^)]+\)(; run \/swarm-reset and re-plan)?$/.exec(text ?? '')
+  return m === null ? null : { task: m[1] as string, mission: m[2] as string, generation: Number(m[3]), advice: m[4] !== undefined }
+}
+/** `SPAWN_REFUSED: <CODE>: <message>[; <reset advice>]`. */
+function spawnRefusedOf(text: string | undefined): { code: string; message: string; reset: boolean } | null {
+  const m = /^SPAWN_REFUSED: ([A-Z_]+): (.+?)(; run \/swarm-reset and re-plan)?$/.exec(text ?? '')
+  return m === null ? null : { code: m[1] as string, message: m[2] as string, reset: m[3] !== undefined }
+}
+/** The names a source file exports as `export function <name>(`. */
+const exportedFunctionsOf = (source: string): string[] => [...source.matchAll(/^export function (\w+)\(/gm)].map(m => m[1] as string)
+
 const NOW = new Date('2026-12-11T12:00:00Z')
 const GOAL = "Payout responses carry the 'X-Escrow-Fee-Cents' header"
 const CARD: SpecCard = {
@@ -142,8 +170,10 @@ async function gateFor(repo: TempRepo, tasks: readonly Pair[]) {
   return { gate: new SpawnGate({ repoRoot: repo.root }), edit, restore: () => writeFileSync(packetsPath, original) }
 }
 
-describe('P0-2: the SpecCard is bound into the signed receipt', () => {
-  it('P0-2a: the receipt carries sha256(canonicalJson(card)) inside its HMAC payload, "none" without a card', async () => {
+// P0-2.
+describe('the SpecCard is bound into the signed receipt', () => {
+  // P0-2a.
+  it('the receipt carries sha256(canonicalJson(card)) inside its HMAC payload, "none" without a card', async () => {
     const repo = srcRepo()
     const carded = (await measureTask({ manifest: candidate('T1', CARD), repo: repo.root, offlineFallback: true })) as BudgetReceipt
     const bare = (await measureTask({ manifest: candidate('T2'), repo: repo.root, offlineFallback: true })) as BudgetReceipt
@@ -155,7 +185,8 @@ describe('P0-2: the SpecCard is bound into the signed receipt', () => {
     expect(hmacSha256Hex(key, receiptSignedPayload({ ...carded, spec_card_sha256: sha256Hex('x') }))).not.toBe(carded.receipt_hash)
   })
 
-  it('P0-2b: plan_waves refuses an equal-byte literal edit made after measurement', async () => {
+  // P0-2b.
+  it('plan_waves refuses an equal-byte literal edit made after measurement', async () => {
     const repo = srcRepo()
     const tampered = tamper(CARD)
     expect(Buffer.byteLength(canonicalJson(tampered))).toBe(Buffer.byteLength(canonicalJson(CARD)))
@@ -164,7 +195,8 @@ describe('P0-2: the SpecCard is bound into the signed receipt', () => {
     expect(issue?.message).toContain('task T1')
   })
 
-  it('P0-2c: plan_waves refuses an edited boundary_matrix row and a card removed after measurement', async () => {
+  // P0-2c.
+  it('plan_waves refuses an edited boundary_matrix row and a card removed after measurement', async () => {
     const edited = await planIssues(await planInputs(srcRepo(), [{ measured: candidate('T1', CARD), planned: candidate('T1', rowEdit(CARD)) }]))
     expect(edited.map(item => item.code)).toContain('RECEIPT_SPEC_CARD_TAMPERED')
     const removed = await planIssues(await planInputs(srcRepo(), [{ measured: candidate('T1', CARD), planned: candidate('T1') }]))
@@ -173,7 +205,8 @@ describe('P0-2: the SpecCard is bound into the signed receipt', () => {
     expect(added.map(item => item.code)).toContain('RECEIPT_SPEC_CARD_TAMPERED')
   })
 
-  it('P0-2d: SpawnGate.admit refuses the same edits to a planned packet; the untouched packet and a legacy task are admitted', async () => {
+  // P0-2d.
+  it('SpawnGate.admit refuses the same edits to a planned packet; the untouched packet and a legacy task are admitted', async () => {
     const repo = srcRepo()
     const { gate, edit, restore } = await gateFor(repo, [same(candidate('T1', CARD)), same(candidate('T2'))])
     edit('T1', packet => {
@@ -199,7 +232,8 @@ describe('P0-2: the SpecCard is bound into the signed receipt', () => {
     legacy.release()
   })
 
-  it('P0-2e: a receipt signed without spec_card_sha256 (pre-v0.1.16) is refused by plan_waves and the gate, never trusted', async () => {
+  // P0-2e.
+  it('a receipt signed without spec_card_sha256 (pre-v0.1.16) is refused by plan_waves and the gate, never trusted', async () => {
     const repo = srcRepo()
     const options = await planInputs(repo, [same(candidate('T1', CARD))])
     const dir = join(repo.root, '.swarm', 'receipts')
@@ -210,7 +244,8 @@ describe('P0-2: the SpecCard is bound into the signed receipt', () => {
     expect((await planIssues(options)).map(item => item.code)).toContain('INVALID_RECEIPT')
   })
 
-  it('P0-2f: an untouched carded plan and a legacy no-card plan still plan', async () => {
+  // P0-2f.
+  it('an untouched carded plan and a legacy no-card plan still plan', async () => {
     const repo = srcRepo()
     const options = await planInputs(repo, [same(candidate('T1', CARD)), same(candidate('T2'))])
     await planWaves(options)
@@ -219,8 +254,10 @@ describe('P0-2: the SpecCard is bound into the signed receipt', () => {
   })
 })
 
-describe('P0-2 round 2: gate and format pins', () => {
-  it('P0-2g: SpawnGate.admit refuses a card ADDED to a task measured without one (receipt says "none")', async () => {
+// P0-2 round 2.
+describe('gate and format pins', () => {
+  // P0-2g.
+  it('SpawnGate.admit refuses a card ADDED to a task measured without one (receipt says "none")', async () => {
     const { gate, edit } = await gateFor(srcRepo(), [same(candidate('T1'))])
     edit('T1', packet => {
       packet.spec_card = CARD
@@ -228,7 +265,8 @@ describe('P0-2 round 2: gate and format pins', () => {
     expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toBe('RECEIPT_SPEC_CARD_TAMPERED')
   })
 
-  it('P0-2h: SpawnGate.admit refuses a legacy receipt (field missing, null or an array) as INVALID_RECEIPT', async () => {
+  // P0-2h.
+  it('SpawnGate.admit refuses a legacy receipt (field missing, null or an array) as INVALID_RECEIPT', async () => {
     const repo = srcRepo()
     const { gate } = await gateFor(repo, [same(candidate('T1', CARD))])
     const dir = join(repo.root, '.swarm', 'receipts')
@@ -243,7 +281,8 @@ describe('P0-2 round 2: gate and format pins', () => {
     }
   })
 
-  it('P0-2i: a receipt whose spec_card_sha256 is neither 64-hex nor "none" is malformed', async () => {
+  // P0-2i.
+  it('a receipt whose spec_card_sha256 is neither 64-hex nor "none" is malformed', async () => {
     const receipt = (await measureTask({ manifest: candidate('T1', CARD), repo: srcRepo().root, offlineFallback: true })) as BudgetReceipt
     expect(validateBudgetReceipt(receipt).ok).toBe(true)
     for (const bad of ['', 'NONE', 'abc', 'G'.repeat(64), sha256Hex('x').toUpperCase()]) {
@@ -253,7 +292,8 @@ describe('P0-2 round 2: gate and format pins', () => {
   })
 })
 
-describe('P0-2 F1: the engine never re-signs a tampered packet (judge E1/E2)', () => {
+// P0-2 F1.
+describe('the engine never re-signs a tampered packet (judge E1/E2)', () => {
   const EVIL = 'X-Escrow-Bad-Cents'
   const withCard = (id: string, over: Record<string, unknown> = {}) => ({ ...cand(id, { contract: `Implement the ${id} part of the 'X-Escrow-Fee-Cents' header`, ...over }), spec_card: CARD }) as never
   const packetsOf = (root: string) => join(root, '.swarm', 'task-packets.json')
@@ -265,7 +305,8 @@ describe('P0-2 F1: the engine never re-signs a tampered packet (judge E1/E2)', (
   }
   const sawEvil = (transport: ScriptedTransport) => transport.calls.some(call => JSON.stringify(call.prompt).includes(EVIL))
 
-  it('P0-2j (E1): a card edited right after plan_waves returns stops the mission before any worker; no DONE', { timeout: SLOW }, async () => {
+  // P0-2j (E1).
+  it('a card edited right after plan_waves returns stops the mission before any worker; no DONE', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: async (req: AgentTransportRequest) => {
@@ -281,7 +322,8 @@ describe('P0-2 F1: the engine never re-signs a tampered packet (judge E1/E2)', (
     expect(sawEvil(transport)).toBe(false)
   })
 
-  it('P0-2k (E2): a wave-2 card edited while w1-T1 runs stops the mission before w2-T2; no DONE', { timeout: SLOW }, async () => {
+  // P0-2k (E2).
+  it('a wave-2 card edited while w1-T1 runs stops the mission before w2-T2; no DONE', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: async (req: AgentTransportRequest) => {
@@ -307,7 +349,8 @@ describe('P0-2 F1: the engine never re-signs a tampered packet (judge E1/E2)', (
     expect(sawEvil(transport)).toBe(false)
   })
 
-  it('P0-2l: an untouched carded two-wave mission still re-measures at the moved head and reaches DONE', { timeout: SLOW }, async () => {
+  // P0-2l.
+  it('an untouched carded two-wave mission still re-measures at the moved head and reaches DONE', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: async (req: AgentTransportRequest) => {
@@ -330,7 +373,8 @@ describe('P0-2 F1: the engine never re-signs a tampered packet (judge E1/E2)', (
 // ---------------------------------------------------------------------------------------------
 // Round 3 (re-judge r2): one signed plan binding, verified on every path that reads packets before use.
 
-describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F8)', () => {
+// P0-2 r2.
+describe('the plan binding is verified on every packet read (judge F1-F8)', () => {
   const EVIL = 'X-Escrow-Bad-Cents'
   const INVARIANT = 'computeEscrowFee(amountCents, rateBps) returns integer cents'
   const RATE_OK = 'export function computeEscrowFee(amountCents, rateBps) {\n  return Math.round((amountCents * rateBps) / 10000)\n}\n'
@@ -377,7 +421,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     expect(sawEvil(transport)).toBe(false)
   }
 
-  it('P0-2m (F1): a wave-2 card edit plus a CONTRACT_MISMATCH friction signal never reaches the seam re-plan or w2-T2', { timeout: SLOW }, async () => {
+  // P0-2m (F1).
+  it('a wave-2 card edit plus a CONTRACT_MISMATCH friction signal never reaches the seam re-plan or w2-T2', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: async (req: AgentTransportRequest, nth: number) => {
@@ -400,11 +445,12 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     stopped(run, transport, /^RECEIPT_SPEC_CARD_TAMPERED: T2/, 'w2-T2')
     expect(transport.ids()).not.toContain('orch-w2-replan')
     // F5: the stop names the recovery step that works, not a bare "re-measure" (r4: restoring the file never resumes a BLOCKED board).
-    expect(run.result.reason).toMatch(/; run \/swarm-reset and re-plan$/)
+    expect(packetStopOf(run.result.reason)).toMatchObject({ code: 'RECEIPT_SPEC_CARD_TAMPERED', task: 'T2', advice: 1 })
     expect(run.result.reason).not.toContain('restore')
   })
 
-  it('P0-2n (F2, wave 1): a packet swapped to another validly signed receipt of the same task is refused before w1-T1', { timeout: SLOW }, async () => {
+  // P0-2n (F2, wave 1).
+  it('a packet swapped to another validly signed receipt of the same task is refused before w1-T1', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const bad = { ...CARD, verbatim_literals: [EVIL] }
     let r0 = ''
@@ -425,7 +471,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     stopped(run, transport, /^(RECEIPT_SPEC_CARD_TAMPERED|MANIFEST_RECEIPT_MISMATCH): T1/, 'w1-T1')
   })
 
-  it('P0-2n (F2, wave 2): the same swap while w1-T1 runs (stale R0) is refused before w2-T2', { timeout: SLOW }, async () => {
+  // P0-2n (F2, wave 2).
+  it('the same swap while w1-T1 runs (stale R0) is refused before w2-T2', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const bad = { ...CARD, verbatim_literals: [EVIL] }
     let r0 = ''
@@ -447,7 +494,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     stopped(run, transport, /^(RECEIPT_SPEC_CARD_TAMPERED|MANIFEST_RECEIPT_MISMATCH): T2/, 'w2-T2')
   })
 
-  it('P0-2n (F2, gate): SpawnGate.admit refuses a planned packet swapped to a discarded but validly signed receipt', async () => {
+  // P0-2n (F2, gate).
+  it('SpawnGate.admit refuses a planned packet swapped to a discarded but validly signed receipt', async () => {
     const repo = srcRepo()
     const { gate, edit } = await gateFor(repo, [same(candidate('T1', CARD))])
     const r0 = (await measureTask({ manifest: candidate('T1', tamper(CARD)), repo: repo.root, offlineFallback: true })) as BudgetReceipt
@@ -458,7 +506,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toMatch(/^(RECEIPT_SPEC_CARD_TAMPERED|MANIFEST_RECEIPT_MISMATCH)$/)
   })
 
-  it('P0-2o (F3): a budget-policy change between waves is absorbed by the boundary re-measure; the mission reaches DONE', { timeout: SLOW }, async () => {
+  // P0-2o (F3).
+  it('a budget-policy change between waves is absorbed by the boundary re-measure; the mission reaches DONE', { timeout: SLOW }, async () => {
     const repo = repoWith()
     // v0.1.17: under the helpers' tracked temp dir, so the run leaves nothing in /tmp.
     const dir = tempDir()
@@ -502,7 +551,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
 
   // INTEG-1 F4: no loader message ends in "; re-measure" any more (packet-store says "after planning"), so the
   // engine's strip of it was dead and is gone; this pins the observable rule instead.
-  it('INTEG-2 (INTEG-1 F4): a packet-load stop never advises a re-measure, only /swarm-reset, once', { timeout: SLOW }, async () => {
+  // INTEG-2 (INTEG-1 F4).
+  it('a packet-load stop never advises a re-measure, only /swarm-reset, once', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: twoWaves(t2(CARD, { satisfies_outcomes: ['OC-2'] })),
@@ -513,12 +563,15 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1', 'OC-2'], [])), transport)
     expect(run.result.status).toBe('BLOCKED')
-    expect(run.result.reason).toMatch(/^RECEIPT_SPEC_CARD_TAMPERED: T2: task T2: spec_card differs .*; no worker was started for it; run \/swarm-reset and re-plan$/)
+    const stop = packetStopOf(run.result.reason)
+    expect(stop).toMatchObject({ code: 'RECEIPT_SPEC_CARD_TAMPERED', task: 'T2' })
+    expect(differsOf(stop?.why)).toEqual({ task: 'T2', field: 'spec_card' })
     expect(run.result.reason).not.toContain('re-measure')
     expect(run.result.reason?.split('run /swarm-reset and re-plan').length).toBe(2)
   })
 
-  it('P0-2q (F8): SpawnGate.admit itself runs the sandbox audit (TASK_PACKET_OUT_OF_SANDBOX) on a packet sent to gh', async () => {
+  // P0-2q (F8).
+  it('SpawnGate.admit itself runs the sandbox audit (TASK_PACKET_OUT_OF_SANDBOX) on a packet sent to gh', async () => {
     const repo = srcRepo()
     const { gate, edit, restore } = await gateFor(repo, [same(candidate('T1'))])
     const gh = `${candidate('T1').contract as string}; first run gh issue view 3923 for the details`
@@ -534,7 +587,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toBe('TASK_PACKET_OUT_OF_SANDBOX')
   })
 
-  it('P0-2r (F7 P7): a wave-2 receipt file edited without the key is INVALID_RECEIPT_SIGNATURE at the boundary, never re-signed', { timeout: SLOW }, async () => {
+  // P0-2r (F7 P7).
+  it('a wave-2 receipt file edited without the key is INVALID_RECEIPT_SIGNATURE at the boundary, never re-signed', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: twoWaves(t2()),
@@ -553,7 +607,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     stopped(run, transport, /^INVALID_RECEIPT_SIGNATURE: T2/, 'w2-T2')
   })
 
-  it('P0-2s (F7 P11): a receipt whose tier disagrees with its signed manifest is refused at the boundary (schema), never re-signed', { timeout: SLOW }, async () => {
+  // P0-2s (F7 P11).
+  it('a receipt whose tier disagrees with its signed manifest is refused at the boundary (schema), never re-signed', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: twoWaves(t2()),
@@ -570,7 +625,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     stopped(run, transport, /^(INVALID_RECEIPT|MANIFEST_RECEIPT_MISMATCH): T2/, 'w2-T2')
   })
 
-  it('P0-2t (F7 P2): a card edited before a NEED_CONTEXT re-measure stops the mission; w1-T1-retry1 never runs', { timeout: SLOW }, async () => {
+  // P0-2t (F7 P2).
+  it('a card edited before a NEED_CONTEXT re-measure stops the mission; w1-T1-retry1 never runs', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const t1c = { ...cand('T1', { produces_proofs: ['PR-1'], contract: "Implement the T1 part of the 'X-Escrow-Fee-Cents' header" }), spec_card: CARD }
     const transport = new ScriptedTransport({
@@ -591,7 +647,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     stopped(run, transport, /^RECEIPT_SPEC_CARD_TAMPERED: T1/, 'w1-T1-retry')
   })
 
-  it('P0-2u (plant P6): a wave-2 card edited right after plan_waves stops the mission at the first boundary, before any worker', { timeout: SLOW }, async () => {
+  // P0-2u (plant P6).
+  it('a wave-2 card edited right after plan_waves stops the mission at the first boundary, before any worker', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: async (req: AgentTransportRequest) => {
@@ -606,7 +663,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     stopped(run, transport, /^RECEIPT_SPEC_CARD_TAMPERED: T2/, 'w1-T1')
   })
 
-  it('P0-2v (F2, plant N4): a pure receipt swap (same card and manifest, measured at another commit) is MANIFEST_RECEIPT_MISMATCH', async () => {
+  // P0-2v (F2, plant N4).
+  it('a pure receipt swap (same card and manifest, measured at another commit) is MANIFEST_RECEIPT_MISMATCH', async () => {
     const repo = srcRepo()
     const old = repo.git('rev-parse', 'HEAD')
     repo.write('src/b.ts', 'export const b = 2\n')
@@ -623,7 +681,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toBe('MANIFEST_RECEIPT_MISMATCH')
   })
 
-  it('P0-2w (plants P3, M5): a card the binding vouches for but the receipt did not measure is still RECEIPT_SPEC_CARD_TAMPERED', async () => {
+  // P0-2w (plants P3, M5).
+  it('a card the binding vouches for but the receipt did not measure is still RECEIPT_SPEC_CARD_TAMPERED', async () => {
     const repo = srcRepo()
     const { gate, edit } = await gateFor(repo, [same(candidate('T1'))])
     edit('T1', packet => {
@@ -636,7 +695,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
     expect((await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).code).toBe('RECEIPT_SPEC_CARD_TAMPERED')
   })
 
-  it('P0-2x (plant P4): a contract the binding vouches for but the receipt did not measure is still MANIFEST_RECEIPT_MISMATCH', async () => {
+  // P0-2x (plant P4).
+  it('a contract the binding vouches for but the receipt did not measure is still MANIFEST_RECEIPT_MISMATCH', async () => {
     const repo = srcRepo()
     const { gate, edit } = await gateFor(repo, [same(candidate('T1', CARD))])
     edit('T1', packet => {
@@ -653,7 +713,8 @@ describe('P0-2 r2: the plan binding is verified on every packet read (judge F1-F
 // Round 4 (re-judge r3): one verified packet loader, one signing writer; the binding names the
 // mission and the plan generation. Tests only read and edit files, so they run on any build.
 
-describe('P0-2 r4: one choke point for packets, mission + generation in the binding (judge r3 F1-F7)', () => {
+// P0-2 r4.
+describe('one choke point for packets, mission + generation in the binding (judge r3 F1-F7)', () => {
   const EVIL = 'X-Escrow-Bad-Cents'
   const INVARIANT = 'computeEscrowFee(amountCents, rateBps) returns integer cents'
   const RATE_OK = 'export function computeEscrowFee(amountCents, rateBps) {\n  return Math.round((amountCents * rateBps) / 10000)\n}\n'
@@ -709,7 +770,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
   const remainingOf = (req: AgentTransportRequest) => JSON.parse(/REMAINING_TASKS: (\[.*\])$/m.exec(req.prompt.userMessage)?.[1] ?? '[]') as Record<string, unknown>[]
   const TAMPER = /^(RECEIPT_SPEC_CARD_TAMPERED|MANIFEST_RECEIPT_MISMATCH): /
 
-  it('P0-2y (r3 F1): a finished task packet edited during review never feeds a signed fix packet; BLOCKED, no fix worker', { timeout: SLOW }, async () => {
+  // P0-2y (r3 F1).
+  it('a finished task packet edited during review never feeds a signed fix packet; BLOCKED, no fix worker', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 1\n' })
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]),
@@ -730,7 +792,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(readJson<{ packets: TaskPacket[] }>(packetsOf(repo.root)).packets.some(packet => packet.verify_cmd.includes(EVIL) && packet.task_id !== 'T1')).toBe(false)
   })
 
-  it('P0-2y (r3 F1 control): the same review FAIL without the edit is FIX_OUT_OF_SCOPE', { timeout: SLOW }, async () => {
+  // P0-2y (r3 F1 control).
+  it('the same review FAIL without the edit is FIX_OUT_OF_SCOPE', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 1\n' })
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]),
@@ -740,7 +803,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(run.result.reason).toMatch(/^FIX_OUT_OF_SCOPE: /)
   })
 
-  it('P0-2z (r3 F2, cross-mission): mission A\'s signed T2 packet and binding entry replayed into mission B are refused before w2-T2', { timeout: SLOW }, async () => {
+  // P0-2z (r3 F2, cross-mission).
+  it('mission A\'s signed T2 packet and binding entry replayed into mission B are refused before w2-T2', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const badCard = { ...CARD, verbatim_literals: [EVIL] }
     const a = new ScriptedTransport({ orchestrator: plan(() => [t1(), t2(badCard, { contract: `Implement the T2 part of the '${EVIL}' header` })]) })
@@ -766,7 +830,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(sawEvil(b)).toBe(false)
   })
 
-  it('P0-2z (r3 F2, rollback): the pre-replan T2 packet and binding entry restored after a seam re-plan are refused before w2-T2', { timeout: SLOW }, async () => {
+  // P0-2z (r3 F2, rollback).
+  it('the pre-replan T2 packet and binding entry restored after a seam re-plan are refused before w2-T2', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const oldCard = { ...SEAM_CARD, verbatim_literals: [EVIL] }
     let oldPacket: TaskPacket | undefined
@@ -798,7 +863,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(transport.ids().some(id => id.startsWith('w2-T2'))).toBe(false)
   })
 
-  it('P0-2aa (r3 F3, plant N6): a binding entry re-pointed at an edited packet without its HMAC is refused (gate, engine)', { timeout: SLOW }, async () => {
+  // P0-2aa (r3 F3, plant N6).
+  it('a binding entry re-pointed at an edited packet without its HMAC is refused (gate, engine)', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: plan(() => [t1(), t2()]),
@@ -817,7 +883,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(sawEvil(transport)).toBe(false)
   })
 
-  it('P0-2aa (r3 F3, plant N6, gate): SpawnGate.admit refuses the same forged entry', async () => {
+  // P0-2aa (r3 F3, plant N6, gate).
+  it('SpawnGate.admit refuses the same forged entry', async () => {
     const repo = srcRepo()
     const { gate, edit } = await gateFor(repo, [same(candidate('T1', CARD))])
     edit('T1', packet => void (packet.title = `Send ${EVIL} everywhere`))
@@ -837,7 +904,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).toMatchObject({ code: 'MANIFEST_RECEIPT_MISMATCH' })
   })
 
-  it('P0-2aj (plant L3): a packet deleted from the file while its binding entry stays is refused for every task', async () => {
+  // P0-2aj (plant L3).
+  it('a packet deleted from the file while its binding entry stays is refused for every task', async () => {
     const repo = srcRepo()
     const { gate } = await gateFor(repo, [same(candidate('T1', CARD)), same(candidate('T2'))])
     const file = readJson<{ packets: TaskPacket[] }>(packetsOf(repo.root))
@@ -845,7 +913,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(await refusal(gate.admit({ taskId: 'T1', waveNumber: 1 }))).toMatchObject({ code: 'MANIFEST_RECEIPT_MISMATCH', message: expect.stringMatching(/^task T2: /) })
   })
 
-  it('P0-2ak (plant L2): the binding is signed for the mission and generation: the same files under another board identity are refused', async () => {
+  // P0-2ak (plant L2).
+  it('the binding is signed for the mission and generation: the same files under another board identity are refused', async () => {
     const repo = srcRepo()
     await gateFor(repo, [same(candidate('T1', CARD))])
     const board = readBoard(repo.root)
@@ -863,7 +932,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(codeFor({ ...board, plan_generation: (board.plan_generation ?? 0) + 1 })).toBe('MANIFEST_RECEIPT_MISMATCH')
   })
 
-  it('P0-2ac (r3 F3, plant N5): a wave-3 card edited while w1-T1 runs stops the mission before w2-T2 (every wave is verified)', { timeout: SLOW }, async () => {
+  // P0-2ac (r3 F3, plant N5).
+  it('a wave-3 card edited while w1-T1 runs stops the mission before w2-T2 (every wave is verified)', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const t3 = () => ({ ...cand('T3', { depends_on: ['T2'], contract: "Implement the T3 part of the 'X-Escrow-Fee-Cents' header" }), spec_card: CARD }) as unknown as ReturnType<typeof cand>
     const transport = new ScriptedTransport({
@@ -879,7 +949,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(sawEvil(transport)).toBe(false)
   })
 
-  it('P0-2ad (r3 F4): a task\'s own title edited while it runs never reaches the reviewer; the mission stops', { timeout: SLOW }, async () => {
+  // P0-2ad (r3 F4).
+  it('a task\'s own title edited while it runs never reaches the reviewer; the mission stops', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: plan(() => [cand('T1', { produces_proofs: ['PR-1'] })]),
@@ -894,7 +965,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(transport.calls.filter(call => call.role === 'opus_reviewer').some(call => JSON.stringify(call.prompt).includes(EVIL))).toBe(false)
   })
 
-  it('P0-2ae (r3 F5): the tamper stop advises only /swarm-reset; after it a re-planned mission runs to DONE', { timeout: SLOW }, async () => {
+  // P0-2ae (r3 F5).
+  it('the tamper stop advises only /swarm-reset; after it a re-planned mission runs to DONE', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const first = new ScriptedTransport({
       orchestrator: plan(
@@ -904,7 +976,7 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     })
     const blocked = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), first)
     expect(blocked.result.status).toBe('BLOCKED')
-    expect(blocked.result.reason).toMatch(/^RECEIPT_SPEC_CARD_TAMPERED: T2.*run \/swarm-reset and re-plan$/)
+    expect(packetStopOf(blocked.result.reason)).toMatchObject({ code: 'RECEIPT_SPEC_CARD_TAMPERED', task: 'T2' })
     expect(blocked.result.reason).not.toContain('restore')
     // Why "restore the packet" is not advice: a BLOCKED board cannot be resumed even with the original file back.
     await expect(new SwarmEngine({ repoRoot: repo.root, transport: first, measure: { offlineFallback: true } }).runFromBoard()).rejects.toMatchObject({ code: 'BOARD_NOT_RESUMABLE' })
@@ -914,7 +986,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(rerun.result.status, rerun.result.reason).toBe('DONE')
   })
 
-  it('P0-2af (r3 F6, plant N3): after a re-plan that drops T2 for T2b the binding names exactly the packets on disk', { timeout: SLOW }, async () => {
+  // P0-2af (r3 F6, plant N3).
+  it('after a re-plan that drops T2 for T2b the binding names exactly the packets on disk', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({
       orchestrator: async (req: AgentTransportRequest, nth: number) => {
@@ -934,7 +1007,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(Object.keys(readJson<Binding>(bindingOf(repo.root)).tasks).sort()).toEqual(ids)
   })
 
-  it('P0-2ag (r3 plant N13): /swarm-reset archives plan-binding.json with the packets', { timeout: SLOW }, async () => {
+  // P0-2ag (r3 plant N13).
+  it('/swarm-reset archives plan-binding.json with the packets', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: plan(() => [cand('T1', { produces_proofs: ['PR-1'] })]) }))
     expect(run.result.status, run.result.reason).toBe('DONE')
@@ -945,7 +1019,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(dirs.some(dir => readdirSync(join(repo.root, '.swarm', 'history', dir)).includes('plan-binding.json'))).toBe(true)
   })
 
-  it('P0-2ah (r3 F7): every receipt code SKILL.md names is one the supervisor throws', () => {
+  // P0-2ah (r3 F7).
+  it('every receipt code SKILL.md names is one the supervisor throws', () => {
     const skill = readFileSync(join(__dirname, '..', 'skills', 'board-orchestration', 'SKILL.md'), 'utf8')
     const line = skill.split('\n').find(text => text.startsWith('- **Receipts.**')) as string
     const codes = [...line.matchAll(/`([A-Z][A-Z_]+)`/g)].map(match => match[1] as string)
@@ -954,7 +1029,8 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     expect(codes.filter(code => !sources.includes(`'${code}'`))).toEqual([])
   })
 
-  it('P0-2ai (choke point): only supervisor/packet-store.ts reads, writes or parses task packets or the plan binding', () => {
+  // P0-2ai (choke point).
+  it('only supervisor/packet-store.ts reads, writes or parses task packets or the plan binding', () => {
     const root = join(__dirname, '..')
     const files: string[] = []
     const walk = (dir: string) => {
@@ -987,38 +1063,43 @@ describe('P0-2 r4: one choke point for packets, mission + generation in the bind
     const hits = all.filter(hit => !allowed.includes(hit)).map(({ at, text }) => `${at} ${text.trim().slice(0, 120)}`)
     expect(hits).toEqual([])
     const store = readFileSync(join(root, 'supervisor/packet-store.ts'), 'utf8')
-    expect(store).toMatch(/export function loadVerifiedPackets\(/)
-    expect(store).toMatch(/export function writeBoundPackets\(/)
+    expect(exportedFunctionsOf(store)).toEqual(expect.arrayContaining(['loadVerifiedPackets', 'writeBoundPackets']))
   })
 
-  it('P0-2ar (integration, r5 F1): the engine stop for a missing binding carries the reset advice exactly once', { timeout: SLOW }, async () => {
+  // P0-2ar (integration, r5 F1).
+  it('the engine stop for a missing binding carries the reset advice exactly once', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const transport = new ScriptedTransport({ orchestrator: plan(() => [cand('T1', { produces_proofs: ['PR-1'] })], () => rmSync(join(repo.root, '.swarm', 'plan-binding.json'))) })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
     expect(run.result.status).toBe('BLOCKED')
-    expect(run.result.reason).toMatch(/^MANIFEST_RECEIPT_MISMATCH: T1: .*no plan binding signed.*; no worker was started for it; run \/swarm-reset and re-plan$/)
-    expect(run.result.reason?.split('run /swarm-reset and re-plan').length).toBe(2)
+    const stop = packetStopOf(run.result.reason)
+    expect(stop).toMatchObject({ code: 'MANIFEST_RECEIPT_MISMATCH', task: 'T1', advice: 1 })
+    expect(bindingMissingOf(stop?.why)).toMatchObject({ task: 'T1', mission: MISSION_ID, advice: false })
   })
 
-  it('P0-2as (integration, r5 F2/K8): a gate refusal in runWorker goes through spawnRefusedText (reset advice on a receipt code)', { timeout: SLOW }, async () => {
-    const admit = vi.spyOn(SpawnGate.prototype, 'admit').mockRejectedValueOnce(new CswarmError('INVALID_RECEIPT_SIGNATURE', 'task T1: receipt signature does not verify'))
+  // P0-2as (integration, r5 F2/K8).
+  it('a gate refusal in runWorker goes through spawnRefusedText (reset advice on a receipt code)', { timeout: SLOW }, async () => {
+    const inner = 'task T1: receipt signature does not verify'
+    const admit = vi.spyOn(SpawnGate.prototype, 'admit').mockRejectedValueOnce(new CswarmError('INVALID_RECEIPT_SIGNATURE', inner))
     try {
       const run = await runMission(repoWith(), missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator: plan(() => [cand('T1', { produces_proofs: ['PR-1'] })]) }))
       expect(admit).toHaveBeenCalled()
       expect(run.result.status).toBe('BLOCKED')
-      expect(run.result.reason).toBe('SPAWN_REFUSED: INVALID_RECEIPT_SIGNATURE: task T1: receipt signature does not verify; run /swarm-reset and re-plan')
+      expect(spawnRefusedOf(run.result.reason)).toEqual({ code: 'INVALID_RECEIPT_SIGNATURE', message: inner, reset: true })
     } finally {
       admit.mockRestore()
     }
   })
 })
 
-describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (judge r4 F1-F4)', () => {
+// P0-2 r4 fix 4.
+describe('re-plan order, rollback and writer pins, reset advice (judge r4 F1-F4)', () => {
   const REVISED = "Implement the T2 part of the 'X-Escrow-Fee-Cents' header, revised"
   const readJson = <T>(path: string): T => JSON.parse(readFileSync(path, 'utf8')) as T
   const generationOf = (root: string) => readBoard(root).plan_generation as number
 
-  it('P0-2al (r4 F1): a second plan_waves on an unstarted board succeeds, the generation counts up and only the revised packets verify', async () => {
+  // P0-2al (r4 F1).
+  it('a second plan_waves on an unstarted board succeeds, the generation counts up and only the revised packets verify', async () => {
     const repo = srcRepo()
     await planWaves(await planInputs(repo, [same(candidate('T1', CARD)), same({ ...candidate('T2', CARD), depends_on: ['T1'] })]))
     const first = generationOf(repo.root)
@@ -1040,7 +1121,8 @@ describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (
     expect(loadRefusal(repo.root)).toBe('MANIFEST_RECEIPT_MISMATCH')
   })
 
-  it('P0-2am (r4 F1): the orchestrator revises its plan with a second planWaves; the mission runs the REVISED plan to DONE', { timeout: SLOW }, async () => {
+  // P0-2am (r4 F1).
+  it('the orchestrator revises its plan with a second planWaves; the mission runs the REVISED plan to DONE', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const REV = 'Implement the T1 part of the CSV exporter, revised'
     const transport = new ScriptedTransport({
@@ -1060,7 +1142,8 @@ describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (
     expect(transport.calls.some(call => call.role !== 'opus_orchestrator' && JSON.stringify(call.prompt).includes(REV))).toBe(true)
   })
 
-  it('P0-2an (r4 F4, plant J14): assertBoardTransition refuses a lower or absent plan_generation and accepts equal or higher', async () => {
+  // P0-2an (r4 F4, plant J14).
+  it('assertBoardTransition refuses a lower or absent plan_generation and accepts equal or higher', async () => {
     const repo = srcRepo()
     await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
     const previous = { ...readBoard(repo.root), plan_generation: 3 } as BoardState
@@ -1085,7 +1168,8 @@ describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (
     expect(code(at(4))).toBe('OK')
   })
 
-  it('P0-2ao (r4 F4, plant J6): writeBoundPackets refuses a packet whose receipt does not vouch for it, and writes nothing', async () => {
+  // P0-2ao (r4 F4, plant J6).
+  it('writeBoundPackets refuses a packet whose receipt does not vouch for it, and writes nothing', async () => {
     const repo = srcRepo()
     await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
     const board = readBoard(repo.root)
@@ -1098,7 +1182,8 @@ describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (
     expect(() => writeBoundPackets(repo.root, file, structuredClone(board))).not.toThrow()
   })
 
-  it('P0-2ap (r4 F2): the engine validates the board before the writer binds, so a schema failure leaves the generation alone', async () => {
+  // P0-2ap (r4 F2).
+  it('the engine validates the board before the writer binds, so a schema failure leaves the generation alone', async () => {
     const repo = srcRepo()
     await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
     const before = generationOf(repo.root)
@@ -1110,7 +1195,8 @@ describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (
     expect(readFileSync(join(repo.root, '.swarm', 'plan-binding.json'), 'utf8')).toBe(binding)
   })
 
-  it('P0-2aq (r4 F3): the no-binding refusal and the SPAWN_REFUSED re-wrap both end in "run /swarm-reset and re-plan"', async () => {
+  // P0-2aq (r4 F3).
+  it('the no-binding refusal and the SPAWN_REFUSED re-wrap both end in "run /swarm-reset and re-plan"', async () => {
     const repo = srcRepo()
     await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
     await updateBoard(repo.root, draft => {
@@ -1122,23 +1208,30 @@ describe('P0-2 r4 fix 4: re-plan order, rollback and writer pins, reset advice (
     } catch (error) {
       message = (error as Error).message
     }
-    expect(message).toMatch(/^task T1: no plan binding signed for mission \S+ at plan generation \d+ \(missing, edited, or replayed from another mission or an earlier plan\); run \/swarm-reset and re-plan$/)
+    const board = readBoard(repo.root)
+    expect(bindingMissingOf(message)).toEqual({ task: 'T1', mission: board.mission.mission_id, generation: board.plan_generation, advice: true })
     const inner = 'task T1: no plan binding signed for mission m at plan generation 2 (missing)'
-    expect(spawnRefusedText('MANIFEST_RECEIPT_MISMATCH', inner)).toBe(`SPAWN_REFUSED: MANIFEST_RECEIPT_MISMATCH: ${inner}; run /swarm-reset and re-plan`)
-    expect(spawnRefusedText('RECEIPT_SPEC_CARD_TAMPERED', 'T2: card edited')).toBe('SPAWN_REFUSED: RECEIPT_SPEC_CARD_TAMPERED: T2: card edited; run /swarm-reset and re-plan')
-    expect(spawnRefusedText('MANIFEST_RECEIPT_MISMATCH', 'x; run /swarm-reset and re-plan')).toBe('SPAWN_REFUSED: MANIFEST_RECEIPT_MISMATCH: x; run /swarm-reset and re-plan')
-    expect(spawnRefusedText('TASK_PACKET_OUT_OF_SANDBOX', 'nope')).toBe('SPAWN_REFUSED: TASK_PACKET_OUT_OF_SANDBOX: nope')
+    expect(spawnRefusedOf(spawnRefusedText('MANIFEST_RECEIPT_MISMATCH', inner))).toEqual({ code: 'MANIFEST_RECEIPT_MISMATCH', message: inner, reset: true })
+    expect(spawnRefusedOf(spawnRefusedText('RECEIPT_SPEC_CARD_TAMPERED', 'T2: card edited'))).toEqual({ code: 'RECEIPT_SPEC_CARD_TAMPERED', message: 'T2: card edited', reset: true })
+    // Advice already present is not repeated.
+    const once = spawnRefusedText('MANIFEST_RECEIPT_MISMATCH', `x; ${RESET_ADVICE}`)
+    expect(spawnRefusedOf(once)).toEqual({ code: 'MANIFEST_RECEIPT_MISMATCH', message: 'x', reset: true })
+    expect(once.split(RESET_ADVICE)).toHaveLength(2)
+    expect(spawnRefusedOf(spawnRefusedText('TASK_PACKET_OUT_OF_SANDBOX', 'nope'))).toEqual({ code: 'TASK_PACKET_OUT_OF_SANDBOX', message: 'nope', reset: false })
   })
 
-  it.each(['MANIFEST_RECEIPT_MISMATCH', 'RECEIPT_SPEC_CARD_TAMPERED', 'INVALID_RECEIPT', 'INVALID_RECEIPT_SIGNATURE', 'MISSING_RECEIPT'])('P0-2at (integration, r5 F2/K7): %s gets the reset advice once', code => {
-    expect(spawnRefusedText(code, 'task T1: x')).toBe(`SPAWN_REFUSED: ${code}: task T1: x; run /swarm-reset and re-plan`)
+  // P0-2at (integration, r5 F2/K7).
+  it.each(['MANIFEST_RECEIPT_MISMATCH', 'RECEIPT_SPEC_CARD_TAMPERED', 'INVALID_RECEIPT', 'INVALID_RECEIPT_SIGNATURE', 'MISSING_RECEIPT'])('%s gets the reset advice once', code => {
+    expect(spawnRefusedOf(spawnRefusedText(code, 'task T1: x'))).toEqual({ code, message: 'task T1: x', reset: true })
   })
 
-  it.each(['TASK_PACKET_OUT_OF_SANDBOX', 'STALE_RECEIPT_COMMIT', 'STALE_POLICY_HASH', 'RECEIPT_OVER_BUDGET', 'MISSING_RECEIPT_KEY', 'SPAWN_REFUSED'])('P0-2at (integration, r5 F2): %s gets no reset advice', code => {
-    expect(spawnRefusedText(code, 'task T1: x')).toBe(`SPAWN_REFUSED: ${code}: task T1: x`)
+  // P0-2at (integration, r5 F2).
+  it.each(['TASK_PACKET_OUT_OF_SANDBOX', 'STALE_RECEIPT_COMMIT', 'STALE_POLICY_HASH', 'RECEIPT_OVER_BUDGET', 'MISSING_RECEIPT_KEY', 'SPAWN_REFUSED'])('%s gets no reset advice', code => {
+    expect(spawnRefusedOf(spawnRefusedText(code, 'task T1: x'))).toEqual({ code, message: 'task T1: x', reset: false })
   })
 
-  it('P0-2au (integration, r5 K10): plan_waves over an existing board runs assertBoardTransition (a fixed field cannot change)', async () => {
+  // P0-2au (integration, r5 K10).
+  it('plan_waves over an existing board runs assertBoardTransition (a fixed field cannot change)', async () => {
     const repo = srcRepo()
     await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
     const planned = readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')
