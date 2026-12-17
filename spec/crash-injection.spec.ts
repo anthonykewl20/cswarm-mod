@@ -12,7 +12,7 @@
 //     a generation ahead and resume fails closed.
 //   - STAGING_LEAK_GAP: a kill after the board write that sets DONE, before the run removes
 //     `.swarm/wt/_staging`, leaves that worktree (it holds swarm/<id> checked out); a DONE board is
-//     not resumed, so nothing removes it.
+//     not resumed, so nothing removes it. Tracked in #228.
 
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
