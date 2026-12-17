@@ -35,7 +35,7 @@ import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, pr
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
-import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
+import { cleanupTemp, forbidNetwork, oneShot, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -777,28 +777,33 @@ describe('the first stop cancels every running sibling, edits or not', () => {
     ['a FAILED verify', { outcome: 'FAILED', finalText: 'verify still red' }],
     ['a systemic blocker', { outcome: 'FAILED', blocker: { kind: 'broken_toolchain', summary: 'php cannot load the autoloader in this worktree', requested_paths: [] } }],
   ] as const) {
+    // #211: ordered on events, not wall time (was: T1 failed after a 150 ms sleep, which raced T2's start,
+    // and the run had to end within 7 s of the mission's start, planning and git included; it took 10-15 s
+    // under load). T1 fails once T2 has edited its file; T2 then holds its run open until it is aborted, or
+    // 20 s. "At once" is the abort arriving while the sibling still runs, before that fallback.
     it(`${label}: the sibling that already edited a file is aborted at once and nothing merges`, { timeout: SLOW }, async () => {
       const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
+      const HOLD_MS = 20_000
+      const edited = oneShot()
       let sibling: 'aborted' | 'ran' = 'ran'
       const inner = new ScriptedTransport({
         orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.js'] })]),
         worker: async req => {
           if ((req.task as TaskPacket).task_id === 'T1') {
-            await new Promise(resolve => setTimeout(resolve, 150))
+            await edited.within(HOLD_MS)
             return failing as never
           }
+          const aborted = oneShot()
+          req.signal?.addEventListener('abort', () => aborted.fire(), { once: true })
+          if (req.signal?.aborted === true) aborted.fire()
           writeText(join(req.cwd, 'src/b.js'), 'export const b = 2\n')
-          await new Promise<void>(resolve => {
-            const timer = setTimeout(resolve, 8_000)
-            req.signal?.addEventListener('abort', () => (clearTimeout(timer), (sibling = 'aborted'), resolve()), { once: true })
-          })
+          edited.fire()
+          if (await aborted.within(HOLD_MS)) sibling = 'aborted'
           return sibling === 'aborted' ? ({ outcome: 'ABORTED' } as never) : ({ packet: { status: 'DONE', files_changed: ['src/b.js'], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } } as never)
         },
       })
-      const started = Date.now()
       const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), inner)
       expect(sibling).toBe('aborted')
-      expect(Date.now() - started).toBeLessThan(7_000)
       expect(run.board.tasks.T2?.status).toBe('ABORTED')
       expect(run.board.completed_commits).toHaveLength(0)
     })
@@ -835,6 +840,9 @@ describe('after a fail-fast stop, one re-run of the failed and cancelled tasks f
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
     const done = (path: string) => ({ packet: { status: 'DONE', files_changed: [path], verify: { cmd: 'true', exit_code: 0, passed: true, summary: 'ok' }, notes: '' } })
     let failFirst = true
+    // #211: T2's first attempt holds until it is aborted, or 20 s; ranOut records the fallback (was: the
+    // first run had to end within 7 s of its start, planning and git included; it took 19 s under load).
+    let ranOut = false
     const transport = new ScriptedTransport({
       orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.js'] })]),
       worker: async req => {
@@ -842,7 +850,10 @@ describe('after a fail-fast stop, one re-run of the failed and cancelled tasks f
         const path = id === 'T1' ? 'src/a.js' : 'src/b.js'
         if (id === 'T1' && failFirst) return { outcome: 'FAILED', finalText: 'verify still red' } as never
         if (id === 'T2' && failFirst) {
-          await new Promise<void>(resolve => { const timer = setTimeout(resolve, 8_000); req.signal?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true }) })
+          const aborted = oneShot()
+          req.signal?.addEventListener('abort', () => aborted.fire(), { once: true })
+          if (req.signal?.aborted === true) aborted.fire()
+          if (!(await aborted.within(20_000))) ranOut = true
           return { outcome: 'ABORTED' } as never
         }
         writeText(join(req.cwd, path), `export const ${id === 'T1' ? 'a' : 'b'} = 'done'\n`)
@@ -850,11 +861,11 @@ describe('after a fail-fast stop, one re-run of the failed and cancelled tasks f
       },
     })
     const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }]))
-    const started = Date.now()
     const first = await runMission(repo, mission, transport)
+    // T1 fails at once, while T2 may still sit in admit: T2 never starts with an aborted signal, and a
+    // running T2 is cancelled, never left to run out its own time.
+    expect(ranOut).toBe(false)
     expect(first.result.status).toBe('FAILED')
-    // T1 fails at once, while T2 may still sit in admit: T2 never starts with an aborted signal.
-    expect(Date.now() - started).toBeLessThan(7_000)
     failFirst = false
     const events: SwarmEvent[] = []
     const second = await engineFor(repo, transport, events).rerunFailed()

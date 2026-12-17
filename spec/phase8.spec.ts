@@ -14,6 +14,7 @@ import type { AgentTransportRequest } from '../supervisor/transport'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, ofType, planVia, repoWith, runMission } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { engineFor } from './engine-fixtures'
+import { oneShot } from './helpers'
 import { readBoard } from '../supervisor/board-store'
 import type { SwarmEvent } from '../shared/schemas'
 
@@ -227,27 +228,31 @@ describe('per-tier prompt-cache warm-up barrier', () => {
     const { repo, mission, cands } = twoSonnet()
     const marks: Record<string, number> = {}
     let seq = 0 // marks hold the order of events, not wall-clock times
-    // T1 holds its run open until T2 starts (or 8 s, below the 10 s warm-up timeout), so the order is
-    // decided by the barrier alone and not by how fast a loaded machine schedules a 600 ms sleep.
-    let t2Started = () => {}
-    const t2Start = new Promise<void>(resolve => { t2Started = resolve })
+    // #211: every wait is on an event, with a fallback only a regression reaches, so the order is fixed by
+    // the barrier and not by how fast a loaded machine schedules workers (git worktrees, admission).
+    // - T1 reports its turn-1 usage once H1 has started (was: after a 60 ms sleep, which raced H1's start
+    //   under load). If Haiku waited on the Sonnet leader, H1 starts only after the 20 s fallback's usage.
+    // - T1 then holds its run open until T2 starts, or 20 s (was 8 s), below the 30 s warm-up timeout (was
+    //   10 s): released by a blind timer, T2 starts at 30 s, after T1 ended; released at T1's end, never before.
+    const HOLD_MS = 20_000
+    const started = { 'w1-T2': oneShot(), 'w1-H1': oneShot() }
     const worker = async (request: AgentTransportRequest): Promise<Partial_> => {
       marks[`${request.agentRunId}:start`] = seq++
-      if (request.agentRunId === 'w1-T2') t2Started()
+      started[request.agentRunId as keyof typeof started]?.fire()
       if (request.agentRunId === 'w1-T1') {
-        await sleep(60)
+        await started['w1-H1'].within(HOLD_MS)
         marks['w1-T1:usage'] = seq++
         request.onUsage?.(usageOf(request))
-        await Promise.race([t2Start, sleep(8_000)])
+        await started['w1-T2'].within(HOLD_MS)
       }
       marks[`${request.agentRunId}:end`] = seq++
       return doneWorker(request)
     }
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, cands), worker })
-    const { result } = await runMission(repo, mission, transport, { cacheWarmupTimeoutMs: 10_000 })
+    const { result } = await runMission(repo, mission, transport, { cacheWarmupTimeoutMs: 30_000 })
     expect(result.status).toBe('DONE')
     const at = (key: string) => marks[key] as number
-    // T2 waited for T1's cache write, then started at once (long before T1 ended or the 10 s timeout).
+    // T2 waited for T1's cache write, then started at once (long before T1 ended or the 30 s timeout).
     expect(at('w1-T2:start')).toBeGreaterThanOrEqual(at('w1-T1:usage'))
     expect(at('w1-T2:start')).toBeLessThan(at('w1-T1:end'))
     // Another tier has its own leader: the Haiku worker never waits on the Sonnet one.

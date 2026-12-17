@@ -221,16 +221,23 @@ describe('board-store', () => {
     expect(validateBoardState(readBoard(repo.root)).ok).toBe(true)
   })
 
-  it('serializes concurrent read-modify-write updates under contention: no lost update, no temp files left', async () => {
+  // #211: 944 ms solo. The 25 writers stay contended; under load the last waiter can outlive the default
+  // 5 s lock wait (BOARD_LOCK_TIMEOUT) and the 5 s test default, so both are explicit: a 30 s lock wait
+  // (~30x solo) inside a 60 s test, so a lock that never frees fails as BOARD_LOCK_TIMEOUT, not a timeout.
+  it('serializes concurrent read-modify-write updates under contention: no lost update, no temp files left', { timeout: 60_000 }, async () => {
     const repo = srcRepo()
     await initBoard({ repoRoot: repo.root, mission: mission() })
     const updates = Array.from({ length: 25 }, (_, index) =>
-      updateBoard(repo.root, async draft => {
-        const seen = draft.deterministic_zero_token_steps
-        await sleep(index % 3) // widen the read-modify-write window
-        draft.deterministic_zero_token_steps = seen + 1
-        draft.decisions.push({ at: '2026-12-09T10:00:00Z', by: 'supervisor', decision: `update ${index}` })
-      }),
+      updateBoard(
+        repo.root,
+        async draft => {
+          const seen = draft.deterministic_zero_token_steps
+          await sleep(index % 3) // widen the read-modify-write window
+          draft.deterministic_zero_token_steps = seen + 1
+          draft.decisions.push({ at: '2026-12-09T10:00:00Z', by: 'supervisor', decision: `update ${index}` })
+        },
+        { lockTimeoutMs: 30_000 },
+      ),
     )
     await Promise.all(updates)
     const board = readBoard(repo.root)
@@ -570,7 +577,8 @@ describe('worktree-manager', () => {
     expect(await worktreeTreeHash(repo.root, w.worktreePath, ['src/out.gen.ts'])).not.toBe(before)
   })
 
-  it('a read-only Haiku wave is a no-op merge whose staging HEAD satisfies the MERGED invariant', async () => {
+  // #211: 645 ms solo (two worktrees, two merges, a teardown: all git); it hit the 5 s default under load. 30 s explicit.
+  it('a read-only Haiku wave is a no-op merge whose staging HEAD satisfies the MERGED invariant', { timeout: 30_000 }, async () => {
     const repo = srcRepo()
     const base = repo.git('rev-parse', 'HEAD')
     const scout = packetOf({ id: 'H1', tier: 'haiku' })

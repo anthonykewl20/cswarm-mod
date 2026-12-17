@@ -178,3 +178,26 @@ export function expectNames(text: string, ...names: string[]): void {
     expect(text, `names ${name}`).toContain(name)
   }
 }
+
+/**
+ * #211: a one-shot event, so a spec orders its steps on events, not on how fast a loaded machine runs.
+ * `within(ms)` waits for it, or `ms` at most (a fallback only a regression should reach), clears its
+ * timer, and tells whether the event came (true) or the fallback did (false).
+ */
+export function oneShot(): { fire: () => void; within: (ms: number) => Promise<boolean> } {
+  let fire: () => void = () => undefined
+  let came = false
+  const fired = new Promise<void>(resolve => (fire = resolve))
+  return {
+    fire: () => {
+      came = true
+      fire()
+    },
+    within: async ms => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([fired, new Promise<void>(resolve => (timer = setTimeout(resolve, ms)))])
+      clearTimeout(timer)
+      return came
+    },
+  }
+}
