@@ -113,10 +113,11 @@ export type BreakerSnapshot = {
 
 export const SOFT_CAP_WRAP_UP_MESSAGE = 'SOFT_CAP_REACHED: Tools are locked. Output only your final JSON packet now.'
 /**
- * v0.2 (#35): a Sonnet worker's wrap-up also asks for the handoff facts: its packet notes become the
- * `remaining` line of the note a fresh session continues from (supervisor/exec/handoff.ts).
+ * v0.2 (#35): a Sonnet session's wrap-up also asks for what is done, left and failing. For a first pass or
+ * a handoff session its notes become the `remaining` line of the handoff note (supervisor/exec/handoff.ts);
+ * a fixer or gate-repair session (also sonnet_coder) never hands off, and its notes are just its report.
  */
-export const WORKER_SOFT_CAP_WRAP_UP_MESSAGE = `${SOFT_CAP_WRAP_UP_MESSAGE} In its notes, list what is done, what remains and which checks fail: a fresh session continues from them.`
+export const WORKER_SOFT_CAP_WRAP_UP_MESSAGE = `${SOFT_CAP_WRAP_UP_MESSAGE} In its notes, list what is done, what remains and which checks fail, so the next step can continue from them.`
 
 /** The one wrap-up message the transport pushes at the soft cap: a Sonnet worker's asks for its handoff facts. */
 export function softCapWrapUpMessage(role: string): string {

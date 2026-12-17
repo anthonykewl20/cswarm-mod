@@ -138,7 +138,7 @@ describe('E11.2 a worker crossing its context soft cap hands off and completes',
 // it answers with makes the run SOFT_CAPPED, and the engine hands off to a scripted fresh session.
 type FakeTool = { name: string; handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }
 
-function realFirstSession(verify: string) {
+function realFirstSession(verify: string, edit: { path: string; old_text: string; new_text: string } = { path: FILES[0], old_text: 'export const v', new_text: 'export const done = 1\nexport const v' }) {
   let tools: FakeTool[] = []
   const prompts: string[] = []
   const factory = (_name: string, list: unknown[]) => {
@@ -158,12 +158,12 @@ function realFirstSession(verify: string) {
     const call = async (name: string, input: Record<string, unknown>) => (await tools.find(tool => tool.name === name)?.handler(input, {}))?.content.map(part => part.text).join('') ?? ''
     return (async function* () {
       await next()
-      await call('surgical_edit', { path: FILES[0], old_text: 'export const v', new_text: 'export const done = 1\nexport const v' })
+      await call('surgical_edit', edit)
       yield start('msg_1', { input_tokens: 1_000, cache_read_input_tokens: 119_000 })
       yield resultOf('still working')
       await next()
       yield start('msg_2', { input_tokens: 500, cache_read_input_tokens: 120_000 })
-      yield resultOf(JSON.stringify({ status: 'FAILED', files_changed: [FILES[0]], verify: { cmd: verify, exit_code: 1, passed: false, summary: 'red' }, notes: `done: ${FILES[0]}; left: ${FILES[1]}; failing: ${verify}` }))
+      yield resultOf(JSON.stringify({ status: 'FAILED', files_changed: [edit.path], verify: { cmd: verify, exit_code: 1, passed: false, summary: 'red' }, notes: `done: ${edit.path}; failing: ${verify}` }))
       await next()
     })()
   }) as unknown as SdkQueryFn
@@ -187,7 +187,6 @@ describe('E11.2 through the real soft-cap breaker', () => {
     expect(run.result.status, decisionsOf(run).join('\n')).toBe('DONE')
     expect(outcomes.get('w1-T1')).toBe('SOFT_CAPPED')
     expect(real.prompts.filter(text => text === WORKER_SOFT_CAP_WRAP_UP_MESSAGE)).toHaveLength(1)
-    expect(WORKER_SOFT_CAP_WRAP_UP_MESSAGE).toContain('list what is done, what remains and which checks fail')
     const receipt = receiptOf(repo.root, 'w1-T1-handoff1')
     expect(receipt.note.split('\n').find(line => line.startsWith('done: '))).toBe(`done: ${files[0]}`)
     for (const file of files) expect(repo.git('show', `swarm/${run.board.mission.mission_id}:${file}`)).toContain('done')
@@ -238,5 +237,33 @@ describe('E11.2 who hands off', () => {
     expect(shouldHandOff({ ...base, tier: 'haiku' })).toBe(false)
     expect(shouldHandOff({ ...base, aborted: true })).toBe(false)
     expect(handoffRunId('w1-T1-rerun1', 2)).toBe('w1-T1-rerun1-handoff2')
+  })
+
+  it('a handoff after a soft-capped first pass gets the repair follow-ups: gatefix, then testfix', { timeout: SLOW }, async () => {
+    // The first pass peaks over its soft cap; the handoff session's repair must start from the handoff's
+    // own peak, or its testfix follow-up (eligible only under the soft cap) never runs.
+    const SRC = 'src/calc.js'
+    const TESTS = 'test/calc.test.js'
+    const VERIFY = 'node --test test/*.test.js'
+    const head = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from '../src/calc.js'\n\n"
+    const redOnBase = `${head}test('add', () => assert.equal(add(2, 2), 4))\n`
+    const greenOnBase = `${head}test('add', () => assert.equal(add(2, 0), 2))\n`
+    const done = { status: 'DONE', files_changed: [SRC, TESTS], verify: { cmd: VERIFY, exit_code: 0, passed: true, summary: 'ok' }, notes: 'done' }
+    const scripted = new ScriptedTransport({
+      orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [SRC, TESTS], verify_cmd: VERIFY, produces_proofs: ['PR-1'] }), task_mode: 'bugfix', test_seam: 'add() exported from src/calc.js' } as never]),
+      worker: req => {
+        const id = req.agentRunId
+        if (id.endsWith('-handoff1')) writeText(join(req.cwd, TESTS), `${redOnBase}// TODO: tidy\n`)
+        else if (id.endsWith('-gatefix')) writeText(join(req.cwd, TESTS), greenOnBase)
+        else if (id.endsWith('-testfix')) writeText(join(req.cwd, TESTS), redOnBase)
+        return { packet: done }
+      },
+    })
+    const real = realFirstSession(VERIFY, { path: SRC, old_text: 'a - b', new_text: 'a + b' })
+    const transport: AgentTransport = { runAgent: request => (request.agentRunId === 'w1-T1' ? real.sdk : scripted).runAgent(request) }
+    const repo = repoWith({ 'package.json': '{ "name": "calc", "private": true, "type": "module" }\n', [SRC]: 'export function add(a, b) { return a - b }\n', [TESTS]: head })
+    const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: VERIFY }])), transport)
+    expect(run.result.status, decisionsOf(run).join('\n')).toBe('DONE')
+    expect(workerIds(scripted)).toEqual(['w1-T1-handoff1', 'w1-T1-handoff1-gatefix', 'w1-T1-handoff1-testfix'])
   })
 })

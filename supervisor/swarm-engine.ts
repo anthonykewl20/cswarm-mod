@@ -2840,7 +2840,8 @@ export class SwarmEngine {
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`HANDOFF ${runId}: ${from.runId} reached its context soft cap after ${failureCodeOf(from.stop.reason)}; a fresh session continues in the same worktree (handoff ${used} of ${HANDOFF_MAX_PASSES}, note ${note.bytes} of ${note.cap_bytes} bytes${note.truncated ? ', cut' : ''})`, 600) })
       })
       await this.setTask(taskId, { status: 'ACTIVE', current_action: `handoff ${used} of ${HANDOFF_MAX_PASSES}` }, `${taskId}: handoff (${runId})`)
-      const live = { ...input.live, status: 'ACTIVE' as const }
+      // A fresh session starts a fresh peak: the first pass's (at or over the soft cap) is not this one's.
+      const live = { ...input.live, status: 'ACTIVE' as const, turn: 0, step_context_tokens: 0, peak_step_context_tokens: 0 }
       let result: AgentTransportResult
       try {
         result = await this.runAgent({
@@ -2877,9 +2878,10 @@ export class SwarmEngine {
         return { kind: 'CANCELLED', taskId }
       }
       if (!shouldHandOff({ outcome: result.outcome, stopKind: verdict.stop.kind, planFault: verdict.stop.planFault === true, role, tier: packet.tier, aborted: this.controller.signal.aborted, used })) {
-        // A handoff session that ended under its soft cap gets the same bounded gate repair a first pass does
-        // (the turn-limit and slice continuations stay first-pass only).
-        if (this.gateRepairEligible(verdict as WorkerOutcome, lease, role, probe, { peak_step_context_tokens: Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0) })) return this.runGateRepair({ wave, lease, role, first: verdict.stop, firstRunId: runId, firstResult: result, input: input.input, signal: input.signal, live })
+        // A handoff session that ended under its soft cap gets the same bounded gate repair a first pass does,
+        // follow-ups (testfix, gatefix2) included: the repair starts from this session's peak, not the first
+        // pass's. The turn-limit and slice continuations stay first-pass only.
+        if (this.gateRepairEligible(verdict as WorkerOutcome, lease, role, probe, { peak_step_context_tokens: Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0) })) return this.runGateRepair({ wave, lease, role, first: verdict.stop, firstRunId: runId, firstResult: result, input: input.input, signal: input.signal, live: { ...live, ...peak } })
         if (result.outcome !== 'SOFT_CAPPED' || used < HANDOFF_MAX_PASSES || verdict.stop.kind !== 'FAILED') return verdict
         const stop = verdict.stop
         return { ...verdict, stop: new Stop(stop.kind, `${stop.reason} (context soft cap reached again after ${HANDOFF_MAX_PASSES} handoffs)`, stop.taskId, stop.logPath, stop.question, stop.planFault) }
@@ -3399,7 +3401,9 @@ export class SwarmEngine {
       return { kind: 'STOP', stop: new Stop('FAILED', `${capped.code}: ${runId}: ${capped.reason}`, taskId, logRef) }
     }
     // #35: a soft-capped Sonnet worker that did not report DONE stops here too (its handoff picks it up),
-    // so unfinished work never merges on a green verify. A soft-capped haiku answer or fixer still goes on.
+    // so unfinished work never merges on a green verify. A soft-capped -gatefix / -testfix / -gatefix2 repair
+    // (role worker) that reports non-DONE now fails here terminally: repairs do not hand off. A soft-capped
+    // haiku answer or fixer still goes on.
     if (capped.packet.status !== 'DONE' && (result.outcome !== 'SOFT_CAPPED' || (role === 'worker' && packet.tier === 'sonnet'))) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: reported ${capped.packet.status}`)
       return { kind: 'STOP', stop: new Stop('FAILED', `WORKER_REPORTED_${capped.packet.status}: ${runId}: ${oneLine(capped.packet.notes, 200)}`, taskId, logRef) }
