@@ -25,6 +25,7 @@ import { AGENT_LINT_FILE, fastTscCheck, formatAgentLintFindings, loadAgentLintRu
 import type { AgentLintFinding, AgentLintRule, ChangedFile } from './agent-lint'
 import { EditVerifyTracker, detectVacuousVerify, readLogForScan } from './anti-slack'
 import { runGhRead } from './gh-read'
+import { READ_TICKET_PAGE_CHARS, readTicketPage } from './preflight'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest } from './workflow-audit'
 import type { EditVerifyLedger } from './anti-slack'
 import {
@@ -99,7 +100,7 @@ export function buildAgentChildEnv(repoRoot: string, baseEnv: NodeJS.ProcessEnv 
   return { ...buildSanitizedWorkerEnv(baseEnv), GIT_CEILING_DIRECTORIES: join(repoRoot, '.swarm', 'cache') }
 }
 
-export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'plan_waves' | 'read_staging_slice' | 'gh_read' | 'report_plan_blocker'
+export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'plan_waves' | 'read_staging_slice' | 'gh_read' | 'report_plan_blocker' | 'read_ticket'
 
 /** The tools each role is given (read_staging_slice only when the reviewer's diff was truncated). */
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
@@ -107,7 +108,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
   sonnet_coder: ['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify', 'diff_worktree', 'report_blocker'],
   // gh_read (v0.1.16) is Opus-only: the Haiku/Sonnet worker tool schemas, and so their measured
   // turn-1 prefix, stay exactly as they were.
-  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves', 'gh_read', 'report_plan_blocker'],
+  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves', 'gh_read', 'report_plan_blocker', 'read_ticket'],
   opus_reviewer: ['read_staging_slice', 'gh_read'],
 }
 
@@ -128,6 +129,7 @@ const TOOL_KIND: Readonly<Record<ToolName, ToolKind>> = {
   plan_waves: 'plan',
   gh_read: 'read',
   report_plan_blocker: 'plan',
+  read_ticket: 'read',
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1396,6 +1398,14 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
             for (const candidate of list) out.push(`${typeof candidate.task_id === 'string' ? candidate.task_id : '?'}: ${await measure(session, candidate).catch(error => `${error instanceof CswarmError ? error.code : 'ERROR'}: ${messageOf(error)}`)}`)
             return out.join('\n')
           }),
+      ),
+    read_ticket: () =>
+      defineTool(
+        'read_ticket',
+        `A hydrated ticket's full body (stored untruncated): at most ${READ_TICKET_PAGE_CHARS} chars from offset; a page that stops short names the next offset.`,
+        { n: z.number().int().positive().describe('The ticket number.'), offset: z.number().int().min(0).describe('First char (default 0).').optional(), max_chars: z.number().int().positive().describe(`At most ${READ_TICKET_PAGE_CHARS}.`).optional() },
+        async (args: { n: number; offset?: number; max_chars?: number }) =>
+          guarded(session, 'read_ticket', () => readTicketPage(session.request.repoRoot, session.request.missionId, args.n, args.offset, args.max_chars)),
       ),
     report_plan_blocker: () =>
       defineTool(

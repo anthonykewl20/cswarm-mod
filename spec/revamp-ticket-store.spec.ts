@@ -1,0 +1,143 @@
+// v0.2 E7.1 (#61, F19): ticket bodies are stored untruncated in `.swarm/milestones/<id>/tickets/<n>.md`,
+// the orchestrator's <MISSION_CONTEXT> carries a digest of every ticket, every cut a model sees says
+// how many chars it left out, and the planner's read_ticket tool reads a stored body whole, page by page.
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+
+import type { GhExec } from '../supervisor/gh-read'
+import { CONTEXT_FILE_MAX_CHARS, contextFileRel, preflightAndHydrate, ticketFileRel } from '../supervisor/preflight'
+import { buildOrchestratorPrompt, missionContextBlock } from '../supervisor/prompts'
+import { ROLE_TOOLS, buildSessionTools } from '../supervisor/transport'
+import { anchorOf, missionOf, repoWith } from './engine-fixtures'
+
+/** A fake `gh`: issue view answers from `issues`; everything else is empty. */
+function fakeGh(issues: Record<number, { title: string; body: string }>): GhExec {
+  return async (file, args) => {
+    if (file === 'git') return { code: 0, stdout: 'git@github.com:acme/app.git\n', stderr: '' }
+    if (args[0] === 'issue' && args[1] === 'view') {
+      const issue = issues[Number(args[2])]
+      if (issue === undefined) return { code: 1, stdout: '', stderr: 'not found' }
+      return { code: 0, stdout: JSON.stringify({ number: Number(args[2]), title: issue.title, state: 'OPEN', labels: [], body: issue.body }), stderr: '' }
+    }
+    return { code: 0, stdout: '[]', stderr: '' }
+  }
+}
+
+/** A body of about `chars` chars, every line distinct, so any lost or repeated span changes it. */
+function bodyOf(ticket: number, chars: number): string {
+  const lines: string[] = []
+  for (let i = 1; lines.join('\n').length < chars; i += 1) lines.push(`T${ticket} line ${i}: the handler for case ${i * 7} returns status ${(i * 13) % 500}.`)
+  return lines.join('\n')
+}
+
+/** An explicit cut `<head>\n…N more chars, use read_ticket(n[, offset=K])` as its parts, or null for an uncut text. */
+function cutOf(text: string): { head: string; more: number; ticket?: number; offset?: number } | null {
+  const m = /^([\s\S]*)\n…(\d+) more chars, (?:use read_ticket\((\d+)(?:, offset=(\d+))?\).*|.+)$/.exec(text)
+  if (m === null) return null
+  return { head: m[1] as string, more: Number(m[2]), ...(m[3] === undefined ? {} : { ticket: Number(m[3]) }), ...(m[4] === undefined ? {} : { offset: Number(m[4]) }) }
+}
+
+/** `## #N <title> (state)` sections of a context file, with their bodies. */
+function ticketSectionsOf(context: string): { ticket: number; body: string }[] {
+  return context.split(/^(?=## )/m).flatMap(section => {
+    const m = /^## #(\d+) .+\n\n([\s\S]*?)\n*$/.exec(section)
+    return m === null ? [] : [{ ticket: Number(m[1]), body: m[2] as string }]
+  })
+}
+
+/** A read_ticket handler over the real tool definition, with a pass-through breaker. */
+function readTicketTool(repoRoot: string, missionId: string): (args: { n: number; offset?: number }) => Promise<{ text: string; isError: boolean }> {
+  const breaker = { currentTurn: 1, isFastFailed: false, checkTool: () => ({ allow: true }), boundToolOutput: (text: string) => ({ text, truncated: false, chars: text.length }) }
+  const session = { request: { role: 'opus_orchestrator', repoRoot, missionId }, breaker, startedMs: 0, nowMs: () => 0 }
+  const tool = buildSessionTools(session as never).find(item => item.name === 'read_ticket')
+  if (tool === undefined) throw new Error('the orchestrator has no read_ticket tool')
+  return async args => {
+    const out = (await tool.handler(args as never, undefined as never)) as { content: { text: string }[]; isError?: boolean }
+    // The clock footer rides on every tool result; the page is what precedes it.
+    return { text: (out.content[0]?.text ?? '').replace(/\n\[clock: [^\]]*\]$/, ''), isError: out.isError === true }
+  }
+}
+
+describe('E7.1 · untruncated ticket store and read_ticket (#61)', () => {
+  it('a 30 KB ticket is stored whole and read back whole through read_ticket, page by page', async () => {
+    const repo = repoWith()
+    const body = bodyOf(61, 30 * 1024)
+    const plan = { id: 'big-ticket', goal: 'Implement #61', files: ['src/index.ts'], checks: ['the handler returns each status'], verify: ['true'] }
+    const result = await preflightAndHydrate(repo.root, plan, { tickets: [61] }, { exec: fakeGh({ 61: { title: 'Big ticket', body } }) })
+    expect(result.ok, JSON.stringify(result.failures)).toBe(true)
+    expect(readFileSync(join(repo.root, ...ticketFileRel('big-ticket', 61).split('/')), 'utf8')).toBe(body)
+
+    expect(ROLE_TOOLS.opus_orchestrator).toContain('read_ticket')
+    const read = readTicketTool(repo.root, 'big-ticket')
+    let joined = ''
+    let offset: number | undefined = 0
+    let pages = 0
+    while (offset !== undefined) {
+      const page = await read({ n: 61, offset })
+      expect(page.isError).toBe(false)
+      const cut = cutOf(page.text)
+      joined += cut === null ? page.text : cut.head
+      if (cut !== null) expect(cut.offset).toBe(joined.length)
+      if (cut !== null) expect(cut.more).toBe(body.length - joined.length)
+      offset = cut?.offset
+      pages += 1
+    }
+    expect(joined).toBe(body)
+    expect(pages).toBeGreaterThan(1)
+    // A ticket the mission never fetched is an error, not an empty body.
+    expect(await read({ n: 62 })).toMatchObject({ isError: true })
+  })
+
+  it('the context file digests every ticket of the batch and every cut in it is explicit, even beside a large spec_file', async () => {
+    const tickets = [101, 102, 103, 104, 105]
+    const bodies = Object.fromEntries(tickets.map(n => [n, bodyOf(n, 9_000)]))
+    const spec = `# Batch spec\n\n${bodyOf(1, 40_000)}\n`
+    const repo = repoWith({ '.swarm/specs/batch.md': spec })
+    const plan = { id: 'five-tickets', goal: 'Implement the batch', files: ['src/index.ts'], checks: ['every ticket behaves'], verify: ['true'] }
+    const issues = Object.fromEntries(tickets.map(n => [n, { title: `Ticket ${n}`, body: bodies[n] as string }]))
+    const result = await preflightAndHydrate(repo.root, plan, { tickets, spec_file: '.swarm/specs/batch.md' }, { exec: fakeGh(issues) })
+    expect(result.ok, JSON.stringify(result.failures)).toBe(true)
+    const context = readFileSync(join(repo.root, ...contextFileRel('five-tickets').split('/')), 'utf8')
+    expect(context.length).toBeLessThanOrEqual(CONTEXT_FILE_MAX_CHARS)
+
+    const sections = ticketSectionsOf(context)
+    expect(sections.map(section => section.ticket)).toEqual(tickets)
+    for (const section of sections) {
+      const cut = cutOf(section.body)
+      const whole = bodies[section.ticket] as string
+      expect(cut?.ticket).toBe(section.ticket)
+      expect(whole.startsWith(cut?.head ?? '\u0000')).toBe(true)
+      expect((cut?.head.length ?? 0) + (cut?.more ?? 0)).toBe(whole.length)
+      // Each body is on disk whole, for read_ticket.
+      expect(readFileSync(join(repo.root, ...ticketFileRel('five-tickets', section.ticket).split('/')), 'utf8')).toBe(whole)
+    }
+    const specSection = context.split(/^(?=## )/m).find(section => section.startsWith('## spec_file:')) ?? ''
+    const specCut = cutOf(specSection.trimEnd())
+    expect(specCut?.more).toBeGreaterThan(0)
+
+    // The orchestrator prompt (with a file index at its full share) carries every ticket digest uncut.
+    const anchor = anchorOf(['OC-1'], [])
+    const prompt = buildOrchestratorPrompt({
+      mission: missionOf(anchor),
+      anchor,
+      base_commit: 'a'.repeat(40),
+      staging_head: 'b'.repeat(40),
+      mode: { kind: 'INITIAL' },
+      context,
+      file_index: bodyOf(9, 5_000),
+    })
+    const shown = /<MISSION_CONTEXT>\n([\s\S]*?)\n<\/MISSION_CONTEXT>/.exec(prompt.userMessage)?.[1] ?? ''
+    expect(shown).toBe(context.trim())
+  })
+
+  it('a <MISSION_CONTEXT> cut says how many chars it left out', () => {
+    const text = bodyOf(7, 5_000)
+    const block = missionContextBlock(text, 1_000)
+    const inner = /^<MISSION_CONTEXT>\n([\s\S]*)\n<\/MISSION_CONTEXT>$/.exec(block)?.[1] ?? ''
+    expect(inner.length).toBeLessThanOrEqual(1_000)
+    const cut = cutOf(inner)
+    expect(text.startsWith(cut?.head ?? '\u0000')).toBe(true)
+    expect((cut?.head.length ?? 0) + (cut?.more ?? 0)).toBe(text.length)
+  })
+})
