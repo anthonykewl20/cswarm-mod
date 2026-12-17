@@ -6,7 +6,7 @@
 //   scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]
 //   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]
 //   resume --repo <path> [--offline-fallback]   (run --from-board and run --rerun-failed are its aliases)
-//   status --repo <path> [--json]
+//   status --repo <path> [--json] [--milestone <milestone-id>]
 //   abort --repo <path> [--json]
 //   reset --repo <path> [--force] [--json]
 //   doctor [--repo <path>] [--json]
@@ -49,7 +49,7 @@ import { formatRepoStats, repoStats } from './obs/stats'
 import { formatTrace, parseTraceTarget, traceRepo } from './obs/trace'
 import { importMilestone, importSourceOf } from './milestone/import'
 import { milestoneAt } from './milestone/model'
-import { dryRunTick } from './reconcile/tick'
+import { dryRunTick, milestoneRank } from './reconcile/tick'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
 import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
@@ -75,7 +75,7 @@ export const USAGE = [
   '       supervisor-cli scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]',
   '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]',
   '       supervisor-cli resume --repo <path> [--offline-fallback]',
-  '       supervisor-cli status --repo <path> [--json]',
+  '       supervisor-cli status --repo <path> [--json] [--milestone <milestone-id>]',
   '       supervisor-cli abort --repo <path> [--json]',
   '       supervisor-cli reset --repo <path> [--force] [--json]',
   '       supervisor-cli doctor [--repo <path>] [--json]',
@@ -152,6 +152,14 @@ function parseFlags(argv: readonly string[], allowed: readonly string[], require
 
 export { checkScope, normalizeMissionInput, validateMission } from './mission-validate'
 export type { MissionValidation } from './mission-validate'
+
+/** An imported milestone's directory (`.swarm/milestones/<id>`); USAGE for a bad id, MILESTONE_NOT_IMPORTED for none there. */
+function milestoneDirOf(repo: string, id: string): string {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) throw new CswarmError('USAGE', `--milestone ${JSON.stringify(id)} is not a milestone id`)
+  const dir = join(resolveRepoRoot(repo), '.swarm', 'milestones', id)
+  if (milestoneAt(dir) !== 'imported') throw new CswarmError('MILESTONE_NOT_IMPORTED', `no imported milestone log at ${dir}`)
+  return dir
+}
 
 function readMissionInput(source: string): unknown {
   let text: string
@@ -400,7 +408,12 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
     }
     if (command === 'status') {
       const { rest: valued, on } = takeSwitches(rest, ['--json'])
-      const flags = parseFlags(valued, ['--repo'], ['--repo'])
+      const flags = parseFlags(valued, ['--repo', '--milestone'], ['--repo'])
+      if (flags['--milestone'] !== undefined) {
+        // v0.2 E5.9 (#179): the milestone's ready set, ranked as the scheduler ranks it (rank, critical path, overdue).
+        write({ milestone_id: flags['--milestone'], ...milestoneRank(milestoneDirOf(flags['--repo'] as string, flags['--milestone'])) })
+        return 0
+      }
       // --json: the Mod's form, which also answers when there is no board (hasBoard: false).
       write(on.has('--json') ? modStatus(flags['--repo'] as string) : statusReport(flags['--repo'] as string))
       return 0

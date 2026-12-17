@@ -82,7 +82,7 @@ import { mergeAdoption, mergedCommitOf } from '../kernel/recover'
 import type { MergeRecord } from '../kernel/recover'
 import { planBatches } from '../milestone/batcher'
 import { ledgerHints } from '../milestone/hints'
-import { openMilestoneModel } from '../milestone/model'
+import { loadMilestone, openMilestoneModel } from '../milestone/model'
 import type { TicketRecord } from '../milestone/model'
 import { planBatches as planEachBatch, PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, PLANNER_REASONS_MAX, runPlannerActivity } from '../planner/activity'
 import type { PlannerResult } from '../planner/activity'
@@ -92,12 +92,12 @@ import { openPauseGate, PAUSE_EVENT_KIND, pauseStateOf } from '../runtime/pause'
 import type { PauseState } from '../runtime/pause'
 import { DEFAULT_FAILURE_SCOPE, parkedTasks, planFailureCone } from '../schedule/cones'
 import type { FailureScope } from '../schedule/cones'
-import { buildDag, eligibleSet } from '../schedule/dag'
+import { buildDag, eligibleSet, readySet } from '../schedule/dag'
 import type { ReadyProjection, TaskDag } from '../schedule/dag'
 import { footprintKeys } from '../schedule/footprint'
 import type { FootprintLedgerRow } from '../schedule/footprint'
-import { trackReadySince } from '../schedule/priority'
-import type { PriorityInput } from '../schedule/priority'
+import { rankReady, trackReadySince } from '../schedule/priority'
+import type { PriorityInput, TaskPriority } from '../schedule/priority'
 import { fillSlots, SlotWindow } from '../schedule/slots'
 import { CswarmError, messageOf } from '../support'
 import { attemptWorkerId } from '../worktree-manager'
@@ -222,7 +222,15 @@ export type Reconciler = {
   /** Ticks, then sleeps until an activity settles or the timer fires, until nothing is left to wait for or `signal` aborts. */
   run(signal?: AbortSignal): Promise<RunReport>
   inFlight(): string[]
+  /** Each eligible task's rank as the scheduler orders it now (rank 1 starts next); writes nothing. */
+  ranked(): ReadyRank[]
 }
+
+/** A task the scheduler ranks (`rankReady`) and whether it may start now (no footprint held by a started task). */
+export type ReadyRank = TaskPriority & { ready: boolean }
+
+/** `status --milestone`: the milestone's status and its ranked ready set. */
+export type MilestoneRankReport = { milestone: MilestoneStatus | null; ready: ReadyRank[] }
 
 type Planned = PlannedTask & { batch: string }
 type Flight = { promise: Promise<void>; controller?: AbortController }
@@ -852,28 +860,40 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     })
   }
 
+  /** The task states without the parked ones: what the scheduler may consider. */
+  function viewOutside(parked: ReadonlyMap<string, string>): ReadyProjection {
+    const out: Record<string, TaskState> = {}
+    for (const [id, state] of Object.entries(states())) if (!parked.has(id)) out[id] = state
+    return { task_states: out }
+  }
+
+  /** Priority's input for `projection`: the start-decision clock, each eligible task's `ready_since`, planned risks. */
+  function priorityOf(graph: TaskDag, projection: ReadyProjection): PriorityInput {
+    const derived = new Map<string, number>()
+    for (const id of eligibleSet(graph, projection)) {
+      const deps = graph.nodes.get(id)?.deps ?? []
+      derived.set(id, Math.max(awaitSince.get(id) ?? 0, ...deps.map(dep => mergedAt.get(dep) ?? 0)))
+    }
+    // The clock is the start decisions so far: every start is folded before the next pick.
+    const now = starts
+    const risk = new Map([...planned.values()].filter(task => task.risk !== undefined).map(task => [task.task_id, task.risk as number]))
+    return { now, ready_since: trackReadySince(derived, graph, projection, now), risk, ...(options.maxWait === undefined ? {} : { max_wait: options.maxWait }) }
+  }
+
+  /** The admission walk's ranking (slots.ts `admitNext`) over the log as it stands; writes nothing. */
+  function ranked(): ReadyRank[] {
+    catchUp()
+    const graph = dag()
+    const projection = viewOutside(parkedTasks(graph, { task_states: states() }, scope))
+    const ready = new Set(readySet(graph, projection))
+    return rankReady(graph, eligibleSet(graph, projection), priorityOf(graph, projection)).map(entry => ({ ...entry, ready: ready.has(entry.task_id) }))
+  }
+
   function launchRuns(parked: ReadonlyMap<string, string>): void {
     catchUp()
     const graph = dag()
-    const view = (): ReadyProjection => {
-      const out: Record<string, TaskState> = {}
-      for (const [id, state] of Object.entries(states())) if (!parked.has(id)) out[id] = state
-      return { task_states: out }
-    }
-    const since = (projection: ReadyProjection): Map<string, number> => {
-      const derived = new Map<string, number>()
-      for (const id of eligibleSet(graph, projection)) {
-        const deps = graph.nodes.get(id)?.deps ?? []
-        derived.set(id, Math.max(awaitSince.get(id) ?? 0, ...deps.map(dep => mergedAt.get(dep) ?? 0)))
-      }
-      return derived
-    }
-    const priority = (projection: ReadyProjection): PriorityInput => {
-      // The clock is the start decisions so far: every start below is folded before the next pick.
-      const now = starts
-      const risk = new Map([...planned.values()].filter(task => task.risk !== undefined).map(task => [task.task_id, task.risk as number]))
-      return { now, ready_since: trackReadySince(since(projection), graph, projection, now), risk, ...(options.maxWait === undefined ? {} : { max_wait: options.maxWait }) }
-    }
+    const view = (): ReadyProjection => viewOutside(parked)
+    const priority = (projection: ReadyProjection): PriorityInput => priorityOf(graph, projection)
     fillSlots(
       graph,
       view(),
@@ -994,7 +1014,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     return { ticks, aborted: true, last }
   }
 
-  return { tick, run, inFlight: () => [...flights.keys()].sort() }
+  return { tick, run, inFlight: () => [...flights.keys()].sort(), ranked }
 }
 
 /** Activities that record what they are asked and never settle: a dry run starts nothing real. */
@@ -1003,12 +1023,8 @@ function recordingActivities(): ReconcileActivities {
   return { planBatch: () => never(), runTask: () => never(), mergeHead: () => never(), ask: () => never() }
 }
 
-/**
- * `milestone tick --dry-run`: one tick over a copy of the milestone log (its writer lock left
- * behind), with activities that never run. Reports what a tick would start; the milestone's own log
- * is never written.
- */
-export function dryRunTick(milestoneDir: string, options: { maxSlots?: number; failureScope?: FailureScope } = {}): TickReport {
+/** Runs `use` on a reconciler over a copy of the milestone log (its writer lock left behind), with activities that never run. */
+function overCopy<T>(milestoneDir: string, options: Omit<ReconcilerOptions, 'log' | 'activities' | 'adopt' | 'planner'>, use: (reconciler: Reconciler, copy: string) => T): T {
   const copy = mkdtempSync(join(tmpdir(), 'cswarm-tick-'))
   try {
     cpSync(milestoneDir, copy, { recursive: true, filter: source => !source.endsWith(`/${WRITER_LOCK_FILE}`) })
@@ -1017,11 +1033,28 @@ export function dryRunTick(milestoneDir: string, options: { maxSlots?: number; f
       // Intents a live process holds open are its own: a dry run neither settles nor re-runs them.
       // A planning attempt's deadline never fires either: no timer outlives the dry run.
       const idle: ActivityClock = { now: () => Date.now(), sleep: () => new Promise<void>(() => undefined) }
-      return openReconciler({ log, activities: recordingActivities(), adopt: false, planner: { clock: idle }, ...options }).tick()
+      return use(openReconciler({ log, activities: recordingActivities(), adopt: false, planner: { clock: idle }, ...options }), copy)
     } finally {
       log.close()
     }
   } finally {
     rmSync(copy, { recursive: true, force: true })
   }
+}
+
+/**
+ * `milestone tick --dry-run`: one tick over a copy of the milestone log (its writer lock left
+ * behind), with activities that never run. Reports what a tick would start; the milestone's own log
+ * is never written.
+ */
+export function dryRunTick(milestoneDir: string, options: { maxSlots?: number; failureScope?: FailureScope } = {}): TickReport {
+  return overCopy(milestoneDir, options, reconciler => reconciler.tick())
+}
+
+/**
+ * `status --milestone`: the ready set ranked as the scheduler ranks it (rank, critical path,
+ * overdue), read over a copy of the milestone log without a tick; the milestone's own log is never written.
+ */
+export function milestoneRank(milestoneDir: string, options: { failureScope?: FailureScope; maxWait?: number } = {}): MilestoneRankReport {
+  return overCopy(milestoneDir, options, (reconciler, copy) => ({ milestone: loadMilestone(copy)?.status ?? null, ready: reconciler.ranked() }))
 }
