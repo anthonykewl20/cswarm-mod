@@ -298,8 +298,9 @@ describe('#181 a milestone-scope redrive re-queues the cone-cancelled tasks', ()
     expect(parkedTasks(dag, { task_states: { I: machine.state('I')!, J: machine.state('J')! } }, 'milestone').size).toBe(0)
 
     // An operator's cancel, and a split parent, stay final.
-    machine.apply('J', { type: 'CANCEL', reason: 'operator' })
-    await expectFailure(() => machine.apply('J', { type: 'REQUEUED', reason: 'operator' }), 'INVARIANT', 'INVARIANT')
+    // The reason is longer than the CONE_OF prefix, so only the prefix check refuses it.
+    machine.apply('J', { type: 'CANCEL', reason: 'operator cancel' })
+    await expectFailure(() => machine.apply('J', { type: 'REQUEUED', reason: 'operator cancel' }), 'INVARIANT', 'INVARIANT')
     await expectFailure(() => machine.apply('J', { type: 'REQUEUED', reason: coneReason('A') }), 'INVARIANT', 'INVARIANT')
     const split = openTaskMachine(memorySink())
     split.apply('P', { type: 'PLANNED' })
@@ -321,6 +322,10 @@ describe('#181 a milestone-scope redrive re-queues the cone-cancelled tasks', ()
     // B's root is A; K waits on I, which is now cancelled for a reason no redrive undoes.
     const states = { ...machine.states(), I: { status: 'CANCELLED' as const, cancel_reason: 'operator' } }
     expect(coneRequeues(dag, { task_states: states }, 'A')).toEqual([])
+    // A task cancelled in another root's cone is not requeued by A's redrive.
+    const otherRoot = { ...machine.states(), I: { status: 'CANCELLED' as const, cancel_reason: coneReason('J') } }
+    expect(coneRequeues(dag, { task_states: otherRoot }, 'A')).toEqual([])
+    expect(coneRequeues(dag, { task_states: otherRoot }, 'J')).toEqual(['I'])
     expect(redriveReleases(dag, { task_states: states }, 'A', 'milestone')).toEqual(['B', 'J'])
   })
 
