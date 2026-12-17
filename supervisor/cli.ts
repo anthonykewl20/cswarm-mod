@@ -185,6 +185,9 @@ function latestMission(root: string): PlanScaffoldMission {
 
 const LINT_CLI_MAX_FILE_BYTES = 1024 * 1024
 
+// Sync is safe: `supervisor-cli lint` is a one-shot $0 command, off the supervisor's wave path. Its git
+// calls (diff --name-only, ls-files, show) are read-only and run with optional locks off, so they take
+// no lock and have none to retry.
 function gitOut(root: string, args: string[]): string {
   return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } })
 }

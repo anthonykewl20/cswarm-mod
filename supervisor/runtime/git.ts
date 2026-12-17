@@ -57,6 +57,8 @@ export type GitOptions = {
   journal?: ActivityJournal
   /** Cancels the command: its process group is killed. */
   signal?: AbortSignal
+  /** The most bytes (stdout plus stderr) one command may write; past it git is killed and GIT_FAILED thrown. Default GIT_MAX_BUFFER_BYTES. */
+  maxBytes?: number
 }
 
 /** Inherited variables that would point git at another repository or index. */
@@ -131,7 +133,7 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
 type Spawned = { ok: true; run: GitRun } | { ok: false; error: unknown }
 
 /** One git process in its own group. Never rejects: a spawn error, a timeout or an abort is `ok: false`. */
-function spawnGit(call: GitCall, binary: string, timeoutMs: number, clock: ActivityClock, signal: AbortSignal): Promise<Spawned> {
+function spawnGit(call: GitCall, binary: string, timeoutMs: number, maxBytes: number, clock: ActivityClock, signal: AbortSignal): Promise<Spawned> {
   return new Promise<Spawned>(resolve => {
     const stop = new AbortController()
     let child: ReturnType<typeof spawn>
@@ -166,7 +168,7 @@ function spawnGit(call: GitCall, binary: string, timeoutMs: number, clock: Activ
     const onAbort = (): void => kill(signal.reason ?? new CswarmError('ABORTED', `${describe(call)} was cancelled`))
     const collect = (into: Buffer[]) => (chunk: Buffer): void => {
       bytes += chunk.length
-      if (bytes > GIT_MAX_BUFFER_BYTES) return kill(new CswarmError('GIT_FAILED', `${describe(call)} wrote more than ${GIT_MAX_BUFFER_BYTES} bytes`))
+      if (bytes > maxBytes) return kill(new CswarmError('GIT_FAILED', `${describe(call)} wrote more than ${maxBytes} bytes`))
       into.push(chunk)
     }
     child.stdout?.on('data', collect(out))
@@ -219,6 +221,7 @@ async function gitActivity(call: GitCall, options: GitOptions): Promise<GitRun> 
   const clock = options.clock ?? systemClock
   const binary = options.binary ?? 'git'
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS
+  const maxBytes = options.maxBytes ?? GIT_MAX_BUFFER_BYTES
   const result = await runActivity<Spawned>(
     {
       key: `git ${call.args.find(arg => !arg.startsWith('-') && !arg.includes('=')) ?? ''}`.trim(),
@@ -227,11 +230,11 @@ async function gitActivity(call: GitCall, options: GitOptions): Promise<GitRun> 
       run: async ctx => {
         if (ctx.attempt > 1 && call.undoBeforeRetry !== undefined) {
           const undo: GitCall = { cwd: call.cwd, args: call.undoBeforeRetry, ...(call.env === undefined ? {} : { env: call.env }) }
-          const undone = await spawnGit(undo, binary, timeoutMs, clock, ctx.signal)
+          const undone = await spawnGit(undo, binary, timeoutMs, maxBytes, clock, ctx.signal)
           if (!undone.ok) return undone
           if (isGitLockFailure(undone.run)) throw new GitLockError(undo, undone.run)
         }
-        const spawned = await spawnGit(call, binary, timeoutMs, clock, ctx.signal)
+        const spawned = await spawnGit(call, binary, timeoutMs, maxBytes, clock, ctx.signal)
         if (spawned.ok && isGitLockFailure(spawned.run)) throw new GitLockError(call, spawned.run)
         return spawned
       },
