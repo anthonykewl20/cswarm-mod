@@ -199,11 +199,13 @@ describe('#93 crash injection: SIGKILL at every journal boundary, then resume', 
     expect(new Set(outcomes.map(outcome => outcome.restart))).toEqual(new Set(['run', 'resume', 'finished']))
   })
 
-  it('the kills just before each board write that sets a new plan generation are in the sweep (#226: they converge above)', () => {
+  it('guards that the generation-raising kill points are swept, and each resumes to the unkilled final state (#226)', () => {
     // The orchestrator's plan and the wave-2 rollover: the writer's binding is a generation ahead of the board there.
     const expected = reference.boundaries.filter(raisesGeneration).map(boundary => `before:${boundary.n}`)
     expect(expected).toHaveLength(2)
     expect(points.map(killPointText)).toEqual(expect.arrayContaining(expected))
+    const swept = outcomes.filter(outcome => expected.includes(outcome.point))
+    expect(swept.map(outcome => ({ point: outcome.point, restart: outcome.restart, state: outcome.state }))).toEqual(expected.map(point => ({ point, restart: 'resume', state: reference.state })))
   })
 
   it('the known staging-worktree leak: a kill just after the DONE board write leaves .swarm/wt/_staging, and nothing else differs', () => {
