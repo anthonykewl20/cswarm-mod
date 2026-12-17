@@ -20,6 +20,7 @@
 //   lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]
 //   trace <task-id | #ticket | n> --repo <path> [--json]   (a bare n: task n if one exists, else ticket n)
 //   milestone import --repo <path> (--milestone <title|n> | --label <l> | --issues <n,...>) [--gh-repo <owner/name>] [--id <milestone-id>] [--gh-user <login>]
+//   milestone tick --repo <path> --id <milestone-id> --dry-run [--max-slots <n>] [--failure-scope cone|milestone]
 import { execFileSync } from 'node:child_process'
 import { lstatSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -46,6 +47,8 @@ import { appendModDebugLog, parseModDebugBatch } from './mod-debug-log'
 import { formatRepoStats, repoStats } from './obs/stats'
 import { formatTrace, parseTraceTarget, traceRepo } from './obs/trace'
 import { importMilestone, importSourceOf } from './milestone/import'
+import { milestoneAt } from './milestone/model'
+import { dryRunTick } from './reconcile/tick'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
 import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
@@ -85,6 +88,7 @@ export const USAGE = [
   '       supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]',
   '       supervisor-cli trace <task-id | #ticket | n> --repo <path> [--json]   (bare n: task n if it exists, else ticket #n)',
   '       supervisor-cli milestone import --repo <path> (--milestone <title|n> | --label <l> | --issues <n,...>) [--gh-repo <owner/name>] [--id <milestone-id>] [--gh-user <login>]',
+  '       supervisor-cli milestone tick --repo <path> --id <milestone-id> --dry-run [--max-slots <n>] [--failure-scope cone|milestone]',
 ].join('\n')
 
 function checkNode(): Check {
@@ -538,7 +542,24 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
     }
     if (command === 'milestone') {
       // v0.2 E8.2 (#73), read-only on GitHub: tickets, sub-issues and blocked_by deps into the milestone ledger.
-      if (rest[0] !== 'import') throw new CswarmError('USAGE', `unknown milestone subcommand ${JSON.stringify(rest[0] ?? '')} (milestone import)`)
+      if (rest[0] === 'tick') {
+        // v0.2 E5.7 (#52): one reconciler tick over a copy of the milestone log, with activities that
+        // never run: what the tick would start. The live loop waits on the executor, merge queue and planner.
+        const { rest: valued, on } = takeSwitches(rest.slice(1), ['--dry-run'])
+        const flags = parseFlags(valued, ['--repo', '--id', '--max-slots', '--failure-scope'], ['--repo', '--id'])
+        if (!on.has('--dry-run')) throw new CswarmError('USAGE', 'milestone tick runs only with --dry-run until the executor, merge queue and planner activities land')
+        const id = flags['--id'] as string
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) throw new CswarmError('USAGE', `--id ${JSON.stringify(id)} is not a milestone id`)
+        const scope = flags['--failure-scope']
+        if (scope !== undefined && scope !== 'cone' && scope !== 'milestone') throw new CswarmError('USAGE', `--failure-scope must be cone or milestone, got ${JSON.stringify(scope)}`)
+        const maxSlots = flags['--max-slots'] === undefined ? undefined : Number(flags['--max-slots'])
+        const dir = join(resolveRepoRoot(flags['--repo'] as string), '.swarm', 'milestones', id)
+        if (milestoneAt(dir) !== 'imported') throw new CswarmError('MILESTONE_NOT_IMPORTED', `no imported milestone log at ${dir}`)
+        const report = dryRunTick(dir, { ...(maxSlots === undefined ? {} : { maxSlots }), ...(scope === undefined ? {} : { failureScope: scope }) })
+        write({ ok: true, dry_run: true, ...report })
+        return 0
+      }
+      if (rest[0] !== 'import') throw new CswarmError('USAGE', `unknown milestone subcommand ${JSON.stringify(rest[0] ?? '')} (milestone import | milestone tick)`)
       const flags = parseFlags(rest.slice(1), ['--repo', '--milestone', '--label', '--issues', '--gh-repo', '--id', '--gh-user'], ['--repo'])
       const source = importSourceOf(flags['--milestone'], flags['--label'], flags['--issues'])
       const opt = (flag: string, key: string) => (flags[flag] === undefined ? {} : { [key]: flags[flag] })
