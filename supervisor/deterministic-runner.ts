@@ -772,6 +772,30 @@ export function swarmRelativeLogPath(logPath: string): string {
   return displayLogPath(logPath, dirname(logPath))
 }
 
+/** v0.2 #22: one running command's process group, as handed to the recorder. */
+export type ProcessGroupStart = { pgid: number; cmd: string; cwd: string; logPath: string }
+/** Records a started group; returns the release called once the group is reaped. Must not throw. */
+export type ProcessGroupRecorder = (group: ProcessGroupStart) => (() => void) | undefined
+
+let processGroupRecorder: ProcessGroupRecorder | undefined
+
+/**
+ * v0.2 #22: installs the recorder every run reports its process group to (the verify-group journal of
+ * runtime/verify-activity.ts), so a supervisor killed mid-run leaves a record the next start reaps.
+ */
+export function setProcessGroupRecorder(recorder: ProcessGroupRecorder | undefined): void {
+  processGroupRecorder = recorder
+}
+
+function recordGroup(group: ProcessGroupStart): () => void {
+  try {
+    return processGroupRecorder?.(group) ?? (() => {})
+  } catch {
+    // Best effort: an unrecorded group is still bounded and reaped by this run.
+    return () => {}
+  }
+}
+
 function killGroup(pid: number, signal: NodeJS.Signals): boolean {
   try {
     process.kill(-pid, signal)
@@ -835,6 +859,8 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const pid = child.pid
+  // #22: the group is journaled while it may be alive (released below, once it is reaped).
+  const releaseGroup = pid === undefined ? () => {} : recordGroup({ pgid: pid, cmd: options.cmd, cwd, logPath })
 
   const terminate = (): void => {
     if (pid === undefined || killTimer !== undefined) return
@@ -898,6 +924,11 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   // a grandchild that escaped the group may hold them open forever, so stop reading after that.
   if (pid !== undefined && groupAlive(pid)) killGroup(pid, 'SIGKILL')
   if (killTimer !== undefined) clearTimeout(killTimer)
+  try {
+    releaseGroup()
+  } catch {
+    // A record left behind names a gone group: the next start drops it.
+  }
   await new Promise<void>(resolveDrain => {
     const streams = [child.stdout, child.stderr]
     let open = streams.filter(stream => !stream.readableEnded && !stream.destroyed).length

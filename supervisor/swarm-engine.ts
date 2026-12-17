@@ -113,6 +113,7 @@ import type { FetchLike } from './measure-task'
 import type { ActivityClock, RetryPolicy } from './runtime/activity'
 import { gitStep, runGitOp } from './runtime/git'
 import type { GitOp, GitOptions } from './runtime/git'
+import { startVerifyGroupJournal } from './runtime/verify-activity'
 import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
@@ -773,6 +774,7 @@ export class SwarmEngine {
   /** Mode A: plan a validated mission from scratch, then run every wave. */
   async runMission(raw: unknown): Promise<EngineResult> {
     await this.healBoardFiles()
+    this.startVerifyGroups()
     const check = validateMission(this.repoRoot, raw)
     if (!check.ok) throw new CswarmError('INVALID_MISSION', 'the mission packet is invalid', check.errors)
     const parsed = validateMissionPacket(raw)
@@ -813,6 +815,7 @@ export class SwarmEngine {
    */
   async rerunFailed(): Promise<EngineResult> {
     await this.healBoardFiles()
+    this.startVerifyGroups()
     const board = readBoard(this.repoRoot)
     const refuse = (why: string): never => {
       throw new CswarmError('RERUN_NOT_ALLOWED', `${why}; /swarm-reset and stage the mission again`)
@@ -925,6 +928,7 @@ export class SwarmEngine {
 
   async runFromBoard(): Promise<EngineResult> {
     await this.healBoardFiles()
+    this.startVerifyGroups()
     const board = readBoard(this.repoRoot)
     checkAnchorIntegrity(board)
     this.missionId = board.mission.mission_id
@@ -1100,6 +1104,14 @@ export class SwarmEngine {
         process.off('SIGINT', onSignal)
       })
     }
+  }
+
+  /**
+   * v0.2 #22: verify process groups a SIGKILLed supervisor left running are killed, and this run's
+   * own groups are journaled from here on, so the next start can do the same for them.
+   */
+  private startVerifyGroups(): void {
+    startVerifyGroupJournal(this.repoRoot)
   }
 
   /**
