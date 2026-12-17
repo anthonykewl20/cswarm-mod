@@ -20,7 +20,7 @@ import {
 import { join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
-import { canTransition, isArchivable, isStatus } from '../shared/status'
+import { canTransition, isArchivable, isStatus, StatusTransitionError } from '../shared/status'
 import {
   anchorHashPreimage,
   clampCurrentAction,
@@ -387,14 +387,14 @@ function readCacheRecord(repoRoot: string): CacheRecord | undefined {
   }
 }
 
-/** Replays the whole board log. A malformed BOARD_WRITE fails closed as INVALID_BOARD. */
+/** Replays the whole board log. A malformed BOARD_WRITE or an illegal TASK_TRANSITION fails closed as INVALID_BOARD. */
 export function projectBoardLog(repoRoot: string): ProjectionState {
   const dir = boardLogDir(repoRoot)
   if (!existsSync(dir)) return emptyProjection()
   try {
     return project(readEventLog(dir))
   } catch (error) {
-    if (error instanceof ProjectionError) throw new CswarmError('INVALID_BOARD', `the board log ${dir} cannot be replayed: ${error.message}`)
+    if (error instanceof ProjectionError || error instanceof StatusTransitionError) throw new CswarmError('INVALID_BOARD', `the board log ${dir} cannot be replayed: ${error.message}`)
     throw error
   }
 }

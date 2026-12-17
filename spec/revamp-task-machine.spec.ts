@@ -11,6 +11,7 @@ import { TASK_LADDER_STEPS, TASK_OUTCOME_TYPES, TASK_STATUSES } from '../shared/
 import type { TaskOutcome, TaskOutcomeType, TaskState } from '../shared/status'
 import { openTaskMachine, TASK_TRANSITION_KIND } from '../supervisor/exec/task-machine'
 import type { TaskEventSink } from '../supervisor/exec/task-machine'
+import { boardLogDir, projectBoardLog } from '../supervisor/board-store'
 import { openEventLog, readEventLog } from '../supervisor/kernel/log'
 import { BOARD_WRITE_KIND, project } from '../supervisor/kernel/project'
 import { expectFailure, forbidNetwork } from './helpers'
@@ -181,10 +182,19 @@ describe('every task transition is a TASK_TRANSITION event the table allows', ()
     const machine = openTaskMachine(memorySink())
     for (const type of ['PLANNED', 'DEPS_MERGED', 'STARTED', 'RETRY_FRESH', 'RETRY_READY', 'STARTED'] as const) machine.apply('T1', outcomeOf(type))
     await expectFailure(() => machine.apply('T1', outcomeOf('RETRY_SAME_WORKTREE')), 'INVARIANT', 'INVARIANT')
-    machine.apply('T1', outcomeOf('QUARANTINE'))
+    expect(machine.state('T1')?.failure).toEqual(FAILURE)
+    const quarantined = { class: 'SYSTEMIC', code: 'BASE_RED', digest: 'base fails' } as const
+    machine.apply('T1', { type: 'QUARANTINE', failure: quarantined })
     expect(ladderOf(machine.state('T1'))).toEqual(['QUARANTINED', 2, TASK_LADDER_STEPS.indexOf('QUARANTINE')])
-    for (const type of ['REQUEUED', 'DEPS_MERGED', 'STARTED', 'RETRY_SAME_WORKTREE'] as const) machine.apply('T1', outcomeOf(type))
+    expect(machine.state('T1')?.failure).toEqual(quarantined)
+    // The last failure stays until a requeue clears it, and a later failure sets it again.
+    machine.apply('T1', outcomeOf('REQUEUED'))
+    expect(machine.state('T1')).not.toHaveProperty('failure')
+    for (const type of ['DEPS_MERGED', 'STARTED'] as const) machine.apply('T1', outcomeOf(type))
+    expect(machine.state('T1')).not.toHaveProperty('failure')
+    machine.apply('T1', outcomeOf('RETRY_SAME_WORKTREE'))
     expect(ladderOf(machine.state('T1'))).toEqual(['RETRYING', 3, 1])
+    expect(machine.state('T1')?.failure).toEqual(FAILURE)
   })
 
   it('a malformed outcome is INVALID_EVENT and writes nothing', async () => {
@@ -229,10 +239,29 @@ describe('the projection replays only legal moves', () => {
     // A move recorded from a status the task is not in.
     const stale = transitionEvent(4, { task_id: 'T1', from: 'GATED', to: 'IN_QUEUE', outcome: outcomeOf('GATES_PASSED'), attempt: 1, ladder_step: 0 })
     await expectFailure(() => project([...good, stale]), 'INVARIANT', 'INVARIANT')
+    // A move legal from the task's real status (RUNNING -> CANCELLED) but recorded from another one.
+    const misfiled = transitionEvent(4, { task_id: 'T1', from: 'READY', to: 'CANCELLED', outcome: outcomeOf('CANCEL'), attempt: 1, ladder_step: 0 })
+    expect(project([...good, { ...misfiled, data: { ...misfiled.data, from: 'RUNNING' } }]).task_states.T1?.status).toBe('CANCELLED')
+    await expectFailure(() => project([...good, misfiled]), 'INVARIANT', 'INVARIANT')
     // A legal move whose attempt was rewritten.
     const forged = transitionEvent(4, { task_id: 'T1', from: 'RUNNING', to: 'GATED', outcome: outcomeOf('WORKER_FINISHED'), attempt: 1, ladder_step: 0 })
     expect(project([...good, forged]).task_states.T1?.status).toBe('GATED')
     await expectFailure(() => project([...good, { ...forged, data: { ...forged.data, attempt: 7 } }]), 'INVALID_EVENT', 'SYSTEMIC')
+  })
+
+  it('the board log replay maps an illegal move to INVALID_BOARD', async () => {
+    const root = logDir()
+    const log = openEventLog(boardLogDir(root), { runId: 'run-1' })
+    openTaskMachine(log).apply('T1', outcomeOf('PLANNED'))
+    log.append({ kind: TASK_TRANSITION_KIND, key: 'task:T1:transition:2', data: { task_id: 'T1', from: 'QUEUED', to: 'MERGED', outcome: outcomeOf('MERGED'), attempt: 0, ladder_step: 0 } })
+    log.close()
+    await expectFailure(() => projectBoardLog(root), 'INVALID_BOARD', 'SYSTEMIC')
+  })
+
+  it('a state saved before task_states gets them back from any event', () => {
+    const { task_states: _dropped, ...old } = project([])
+    const other = { seq: 1, at: '2026-12-17T00:00:00Z', run_id: 'run-1', kind: 'DECISION', key: 'decision:D1', data: {}, v: 2 } as CswarmEvent
+    expect(project([other], old as ReturnType<typeof project>).task_states).toEqual({})
   })
 
   it('a board write keeps the task states', () => {
@@ -305,7 +334,10 @@ describe('the projection replays only legal moves', () => {
         })
         try {
           state = project([event], state)
-        } catch {
+        } catch (error) {
+          // A refused event is a refusal (INVARIANT or INVALID_EVENT), never some other crash.
+          const code = (error as { code?: unknown }).code
+          if (code !== 'INVARIANT' && code !== 'INVALID_EVENT') throw error
           continue
         }
         const after = state.task_states.T1!

@@ -373,7 +373,7 @@ export function reduce(state: ProjectionState, event: CswarmEvent): ProjectionSt
   if (event.seq <= state.seq) return state
   if (event.kind === BOARD_WRITE_KIND) return reduceBoardWrite(state, event)
   if (event.kind === TASK_TRANSITION_KIND) return reduceTaskTransition(state, event)
-  return { ...state, seq: event.seq }
+  return { ...state, seq: event.seq, task_states: state.task_states ?? {} }
 }
 
 /** Every event reduced in order from `from` (default: the empty projection). */
