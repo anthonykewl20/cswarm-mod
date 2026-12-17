@@ -19,14 +19,19 @@
 //
 // Starvation bound (N slots, `reservationBound`). Count scheduler ticks: each tick releases the
 // slots of the tasks that finished, then fills the free slots, and `now` advances by at least 1 per
-// tick and per start. Let every task hold its slot for at most D ticks, no failure or rate limit
-// shrink the window, and a task Z become eligible at tick t with E tasks eligible then (Z included).
-// Z starts by tick `t + max_wait + E * D`, whatever N:
+// tick and per start. Let D bound how many ticks a task holds its footprint, from its start until it
+// stops holding it: the slot (freed no later than the footprint) plus any GATED, IN_QUEUE or
+// RETRYING time after it. Let no failure or rate limit shrink the window, and a task Z become
+// eligible at tick t with E tasks eligible then (Z included). Z starts by tick
+// `t + max_wait + (E + 1) * D`, whatever N:
 //   - Z is overdue by tick t + max_wait (its age grows by at least 1 a tick);
 //   - from then on only the K <= E - 1 overdue tasks ranked above Z (eligible at t already) may
 //     start holding a key of Z or take a slot ahead of it; every other task ranks below Z;
 //   - the tasks holding Z's keys when it went overdue release them within D ticks, and each of the
-//     K tasks above delays Z by at most D more (it holds Z's keys, or took the slot Z was due).
+//     K tasks above delays Z by at most D more (it holds Z's keys, or took the slot Z was due);
+//   - a footprint can outlive its slot, so tasks that share no reserved key may fill every slot
+//     before Z's keys free up: Z then waits at most one more D for a slot. (With slot and
+//     footprint always released on one tick this term vanishes, but the bound keeps it.)
 //
 // Deterministic: no clock, no randomness; the same event sequence always gives the same windows.
 
@@ -171,12 +176,13 @@ export function nextToStart(dag: TaskDag, projection: ReadyProjection, slots: Sl
 }
 
 /**
- * With N slots, the latest tick a task starts at, counted from the tick it became eligible, given
- * `max_wait`, how many tasks (itself included) were eligible then and the most ticks a task holds
- * its slot. Assumptions and argument in the header; independent of N.
+ * With N slots, the latest tick a task starts at, counted from the tick it became eligible:
+ * `max_wait + (E + 1) * D`, given `max_wait`, E tasks (itself included) eligible then, and D the
+ * most ticks a task holds its footprint from its start (its slot, freed no later, plus any GATED,
+ * IN_QUEUE or RETRYING time). Assumptions and argument in the header; independent of N.
  */
 export function reservationBound(maxWait: number, eligibleAtEntry: number, maxRunTicks: number): number {
-  return Math.max(0, maxWait) + Math.max(1, eligibleAtEntry) * Math.max(0, maxRunTicks)
+  return Math.max(0, maxWait) + (Math.max(1, eligibleAtEntry) + 1) * Math.max(0, maxRunTicks)
 }
 
 /**
