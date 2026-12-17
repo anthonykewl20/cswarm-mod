@@ -1,16 +1,26 @@
 // v0.1.16 polyglot audit: the $0 baseline dry run. A planner-written verify_cmd that cannot run at
 // all (TS5112 from `tsc file.ts` next to a tsconfig, an unknown option, a missing runner, a
 // Composer bootstrap fatal) used to surface only after a worker spent its turns on it. plan_waves
-// now runs each new verify_cmd once on the clean `_staging` tree (10 s cap, the worktree PATH) and
-// refuses the plan with PLAN_VERIFY_CMD_BROKEN_ON_BASE and the exact output line. An honest red
-// test (bugfix repos start red) passes; a timeout proves nothing and passes.
+// now runs each new verify_cmd on the clean `_staging` tree (10 s cap, the worktree PATH) and
+// refuses the plan with PLAN_VERIFY_CMD_BROKEN_ON_BASE and the exact output line.
+//
+// v0.2 E10.9 (#32, design §3.8, D4): the probe is deterministic. Each run goes through the verify
+// activity (its own process group, deadline and orphan cleanup). A red run is re-run, up to
+// VERIFY_PROBE_MAX_RUNS in all, and the outcome is classified explicitly:
+//   - stable-red: every run red, on the same tests: those tests may refuse the plan (PREEXISTING_RED);
+//   - flaky: a later run is green (or the red tests change between runs): never a refusal, a
+//     VERIFY_PROBE_FLAKY advisory, and the tests are quarantined from the red-on-base proof (a red
+//     there that only they explain proves nothing);
+//   - timeout (or error: the run's activity failed, e.g. a spawn error): VERIFY_PROBE_INCONCLUSIVE,
+//     an advisory and never a pass (verdict inconclusive, no green duration recorded); it is cached
+//     like the rest, so a replan never pays the deadline or repeats the advisory.
 import { existsSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 
 import { auditTaskPacket, classifyBaselineProbe } from '../shared/task-audit'
 import type { BaselineProbeVerdict, VerifyCmdEnv } from '../shared/task-audit'
-import { runDeterministicCommand } from './deterministic-runner'
+import { runVerifyActivity } from './runtime/verify-activity'
 
 export const PLAN_VERIFY_CMD_BROKEN_ON_BASE = 'PLAN_VERIFY_CMD_BROKEN_ON_BASE'
 /**
@@ -18,12 +28,35 @@ export const PLAN_VERIFY_CMD_BROKEN_ON_BASE = 'PLAN_VERIFY_CMD_BROKEN_ON_BASE'
  * task edits no file of that test and the mission never names it: no worker can turn it green.
  */
 export const PLAN_VERIFY_CMD_PREEXISTING_RED = 'PLAN_VERIFY_CMD_PREEXISTING_RED'
+/** E10.9 advisory: the command's red on the base did not repeat; its tests are quarantined, never refused. */
+export const VERIFY_PROBE_FLAKY = 'VERIFY_PROBE_FLAKY'
+/** E10.9 advisory: the dry run timed out, or its activity failed; it proves nothing, so it is neither a pass nor a refusal. */
+export const VERIFY_PROBE_INCONCLUSIVE = 'VERIFY_PROBE_INCONCLUSIVE'
 /** The dry run's cap: long suites are inconclusive, never refused. */
 export const VERIFY_PROBE_TIMEOUT_MS = 10_000
+/** A red dry run is repeated until it is green or this many runs were red. */
+export const VERIFY_PROBE_MAX_RUNS = 3
 
-export type VerifyProbeResult = { verdict: BaselineProbeVerdict; exitCode: number; durationMs: number; evidence?: string; failing?: string[] }
-/** One mission's probe results by `cwd \0 cmd`: each command runs at most once per mission. */
+/** The explicit classification of one command's probe. */
+export type VerifyProbeOutcome = 'ok' | 'stable-red' | 'flaky' | 'broken' | 'timeout' | 'error'
+export type VerifyProbeResult = {
+  /** The baseline verdict: `failing` only for a stable red; a flaky or timed-out probe is `inconclusive`. */
+  verdict: BaselineProbeVerdict
+  outcome: VerifyProbeOutcome
+  /** Runs made (1..VERIFY_PROBE_MAX_RUNS). */
+  runs: number
+  exitCode: number
+  durationMs: number
+  evidence?: string
+  /** stable-red: the tests red in every run. */
+  failing?: string[]
+  /** The tests red in some runs but not all: quarantined from red-on-base. */
+  flaky?: string[]
+}
+/** One mission's classified probe results by `cwd \0 cmd`: each command is probed at most once per mission. */
 export type VerifyProbeCache = Map<string, VerifyProbeResult>
+
+export type VerifyProbeAdvisory = { code: typeof VERIFY_PROBE_FLAKY | typeof VERIFY_PROBE_INCONCLUSIVE; message: string; task_id: string; tests?: string[] }
 
 export type VerifyProbeOptions = {
   /** The clean tree to run in: `.swarm/wt/_staging`. */
@@ -49,6 +82,10 @@ export type VerifyProbeOptions = {
    * lands, stays allowed there for those runners.
    */
   nameNodeAndGo?: boolean
+  /** E10.9: the mission's quarantine; every flaky test id a probe sees is added (red-on-base reads it). */
+  quarantine?: Set<string>
+  /** E10.9: told each advisory (flaky, inconclusive) as it is found. */
+  onAdvisory?: (advisory: VerifyProbeAdvisory) => unknown
 }
 
 export type VerifyProbeIssue = { code: typeof PLAN_VERIFY_CMD_BROKEN_ON_BASE | typeof PLAN_VERIFY_CMD_PREEXISTING_RED; message: string; task_id: string }
@@ -82,7 +119,82 @@ function namesCreatedFile(evidence: string | undefined, path: string): boolean {
   return base !== '' && evidence.includes(base)
 }
 
+/** One dry run, classified on its own; undefined when the caller aborted it. */
+type ProbeRun = { verdict: BaselineProbeVerdict; exitCode: number; durationMs: number; evidence?: string; failing: string[]; timedOut: boolean; error?: string }
+
+async function probeRunOnce(cmd: string, logPath: string, options: VerifyProbeOptions): Promise<ProbeRun | undefined> {
+  const timeoutMs = options.timeoutMs ?? VERIFY_PROBE_TIMEOUT_MS
+  const activity = await runVerifyActivity(
+    {
+      key: 'verify-probe',
+      cmd,
+      cwd: options.cwd,
+      logPath,
+      timeoutMs,
+      ...(options.prependPath === undefined ? {} : { prependPath: options.prependPath }),
+      ...(options.pythonPath === undefined ? {} : { pythonPath: options.pythonPath }),
+    },
+    options.signal === undefined ? {} : { signal: options.signal },
+  )
+  try {
+    await options.afterRun?.()
+  } catch {
+    // Best effort: the gate's own checks still see a dirty tree.
+  }
+  if (options.signal?.aborted === true) return undefined
+  // The activity's own deadline or failure proves nothing about the base: inconclusive, never a pass.
+  // Only its deadline is a timeout; any other failure (spawn, I/O) is named as the error it is.
+  if (!activity.ok) {
+    const timedOut = activity.code === 'ACTIVITY_TIMEOUT'
+    return { verdict: 'inconclusive', exitCode: -1, durationMs: timedOut ? timeoutMs : 0, failing: [], timedOut, ...(timedOut ? {} : { error: [activity.code, activity.message].filter(Boolean).join(': ').slice(0, 300) }) }
+  }
+  const run = activity.value
+  if (run.aborted) return undefined
+  let output = run.excerpt
+  try {
+    output = readFileSync(logPath, 'utf8').slice(0, 512 * 1024)
+  } catch {
+    // The excerpt stands in.
+  }
+  const verdict = classifyBaselineProbe({ exitCode: run.exitCode, timedOut: run.timedOut, output })
+  // v0.1.18: an absolute node:test path is named relative to the repo, as the task's edit targets are.
+  const root = `${options.cwd.replace(/\/+$/, '')}/`
+  const nodeGo = options.nameNodeAndGo !== false
+  const failing = verdict.verdict === 'failing' ? [...failingTestsOf(output, nodeGo).map(name => (name.startsWith(root) ? name.slice(root.length) : name)), ...(nodeGo ? goFailingPackageDirs(output, options.cwd) : [])] : []
+  return { verdict: verdict.verdict, exitCode: run.exitCode, durationMs: run.durationMs, ...(verdict.evidence === undefined ? {} : { evidence: verdict.evidence }), failing, timedOut: run.timedOut }
+}
+
+/**
+ * E10.9: the classification of a command's runs. The first run decides unless it is red; a red one
+ * is repeated (up to VERIFY_PROBE_MAX_RUNS) until a run is not red. Any timeout is `timeout`; a later
+ * run that is not red, or red tests that differ between runs, is `flaky`; only the tests red in every
+ * one of VERIFY_PROBE_MAX_RUNS runs are a stable red.
+ */
+function classifyProbeRuns(runs: readonly ProbeRun[]): VerifyProbeResult {
+  const last = runs[runs.length - 1] as ProbeRun
+  const base = { runs: runs.length, exitCode: last.exitCode, durationMs: last.durationMs, ...(last.evidence === undefined ? {} : { evidence: last.evidence }) }
+  const stuck = runs.find(run => run.verdict === 'inconclusive')
+  if (stuck !== undefined) return { ...base, verdict: 'inconclusive', outcome: stuck.timedOut ? 'timeout' : 'error', ...(stuck.error === undefined ? {} : { evidence: stuck.error }) }
+  const first = runs[0] as ProbeRun
+  if (first.verdict === 'ok') return { ...base, verdict: 'ok', outcome: 'ok' }
+  if (first.verdict === 'broken') return { ...base, verdict: 'broken', outcome: 'broken' }
+  const red = runs.filter(run => run.verdict === 'failing')
+  const seen = [...new Set(red.flatMap(run => run.failing))]
+  const stable = red.length === runs.length && runs.length >= VERIFY_PROBE_MAX_RUNS ? seen.filter(name => red.every(run => run.failing.includes(name))) : []
+  const flaky = seen.filter(name => !stable.includes(name))
+  const consistent = red.length === runs.length && runs.length >= VERIFY_PROBE_MAX_RUNS && (seen.length === 0 || stable.length > 0)
+  if (!consistent) return { ...base, verdict: 'inconclusive', outcome: 'flaky', ...(flaky.length === 0 ? {} : { flaky }) }
+  return { ...base, verdict: 'failing', outcome: 'stable-red', ...(stable.length === 0 ? {} : { failing: stable }), ...(flaky.length === 0 ? {} : { flaky }) }
+}
+
+export type VerifyProbeReport = { issues: VerifyProbeIssue[]; advisories: VerifyProbeAdvisory[] }
+
+/** The blocking issues of probeVerifyCommandsReport (its advisories go to `options.onAdvisory`). */
 export async function probeVerifyCommands(tasks: readonly unknown[], options: VerifyProbeOptions): Promise<VerifyProbeIssue[]> {
+  return (await probeVerifyCommandsReport(tasks, options)).issues
+}
+
+export async function probeVerifyCommandsReport(tasks: readonly unknown[], options: VerifyProbeOptions): Promise<VerifyProbeReport> {
   const byCmd = new Map<string, string[]>()
   const creates = new Map<string, string[]>()
   const editTargets = new Map<string, string[]>()
@@ -98,39 +210,46 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
     editTargets.set(task.task_id, targets)
   }
   const issues: VerifyProbeIssue[] = []
+  const advisories: VerifyProbeAdvisory[] = []
+  const advise = async (advisory: VerifyProbeAdvisory): Promise<void> => {
+    advisories.push(advisory)
+    try {
+      await options.onAdvisory?.(advisory)
+    } catch {
+      // An advisory is telemetry: its sink never fails the probe.
+    }
+  }
   for (const [cmd, ids] of byCmd) {
     const key = cacheKey(options.cwd, cmd)
     let result = options.cache.get(key)
     if (result === undefined) {
       const logPath = join(options.logDir, `verify-probe-${createHash('sha256').update(key).digest('hex').slice(0, 12)}.log`)
-      const run = await runDeterministicCommand({
-        cmd,
-        cwd: options.cwd,
-        logPath,
-        timeoutMs: options.timeoutMs ?? VERIFY_PROBE_TIMEOUT_MS,
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-        ...(options.prependPath === undefined ? {} : { prependPath: options.prependPath }),
-        ...(options.pythonPath === undefined ? {} : { pythonPath: options.pythonPath }),
-      })
-      try {
-        await options.afterRun?.()
-      } catch {
-        // Best effort: the gate's own checks still see a dirty tree.
+      const runs: ProbeRun[] = []
+      let aborted = false
+      while (runs.length < VERIFY_PROBE_MAX_RUNS && (runs.length === 0 || runs[runs.length - 1]?.verdict === 'failing')) {
+        const run = await probeRunOnce(cmd, logPath, options)
+        if (run === undefined) {
+          aborted = true
+          break
+        }
+        runs.push(run)
       }
-      if (run.aborted) continue
-      let output = run.excerpt
-      try {
-        output = readFileSync(logPath, 'utf8').slice(0, 512 * 1024)
-      } catch {
-        // The excerpt stands in.
-      }
-      const verdict = classifyBaselineProbe({ exitCode: run.exitCode, timedOut: run.timedOut, output })
-      // v0.1.18: an absolute node:test path is named relative to the repo, as the task's edit targets are.
-      const root = `${options.cwd.replace(/\/+$/, '')}/`
-      const nodeGo = options.nameNodeAndGo !== false
-      const failing = verdict.verdict === 'failing' ? [...failingTestsOf(output, nodeGo).map(name => (name.startsWith(root) ? name.slice(root.length) : name)), ...(nodeGo ? goFailingPackageDirs(output, options.cwd) : [])] : []
-      result = { verdict: verdict.verdict, exitCode: run.exitCode, durationMs: run.durationMs, ...(verdict.evidence === undefined ? {} : { evidence: verdict.evidence }), ...(failing.length === 0 ? {} : { failing }) }
+      if (aborted) continue
+      result = classifyProbeRuns(runs)
+      // Every classification is kept, a timeout's too: it is inconclusive (never a green duration), and a
+      // replan must neither pay the deadline again nor repeat the advisory.
       options.cache.set(key, result)
+      for (const name of result.flaky ?? []) options.quarantine?.add(name)
+      for (const id of ids) {
+        if (result.outcome === 'error') {
+          await advise({ code: VERIFY_PROBE_INCONCLUSIVE, task_id: id, message: `task ${id}: verify_cmd \`${cmd}\` could not be run on the clean base (${result.evidence ?? 'the run failed'}), so the dry run proves nothing (inconclusive, not a pass)` })
+        } else if (result.outcome === 'timeout') {
+          await advise({ code: VERIFY_PROBE_INCONCLUSIVE, task_id: id, message: `task ${id}: verify_cmd \`${cmd}\` did not finish on the clean base within ${options.timeoutMs ?? VERIFY_PROBE_TIMEOUT_MS} ms, so the dry run proves nothing (inconclusive, not a pass)` })
+        } else if (result.flaky !== undefined || result.outcome === 'flaky') {
+          const tests = result.flaky ?? []
+          await advise({ code: VERIFY_PROBE_FLAKY, task_id: id, message: `task ${id}: verify_cmd \`${cmd}\` was red on the clean base in only some of ${result.runs} runs${tests.length === 0 ? '' : ` (${tests.slice(0, 6).join(', ')}, quarantined from red-on-base)`}; a flaky base test never blocks the plan`, ...(tests.length === 0 ? {} : { tests }) })
+        }
+      }
     }
     if (result.verdict === 'failing' && result.failing !== undefined && options.missionCorpus !== undefined) {
       for (const id of ids) {
@@ -156,7 +275,7 @@ export async function probeVerifyCommands(tasks: readonly unknown[], options: Ve
       })
     }
   }
-  return issues
+  return { issues, advisories }
 }
 
 /** At most this many failing test names are read from one probe log. */

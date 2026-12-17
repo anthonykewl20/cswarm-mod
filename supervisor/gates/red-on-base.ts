@@ -33,6 +33,8 @@ export type RedOnBaseFacts = {
   restoreFromBase?: { commit: string; files: readonly string[] }
   signal?: AbortSignal
   onZeroTokenStep?: () => Promise<void> | void
+  /** E10.9 (#32): the verify probe's quarantine of flaky base tests: a red only they explain is inconclusive. */
+  quarantined?: ReadonlySet<string>
   /** Told the raw result (for the ledger and decisions) before the verdict is returned. */
   onResult?: (result: RedCheckResult, testFiles: readonly string[]) => void
 }
@@ -58,12 +60,15 @@ export function redOnBaseGate<T extends GateTask = GateTask>(): Gate<T, RedOnBas
         ...(facts.restoreFromBase === undefined ? {} : { restoreFromBase: facts.restoreFromBase }),
         ...(facts.signal === undefined ? {} : { signal: facts.signal }),
         ...(facts.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: facts.onZeroTokenStep }),
+        ...(facts.quarantined === undefined ? {} : { quarantined: facts.quarantined }),
       })
       if (red.aborted || facts.signal?.aborted === true) throw new CswarmError('ABORTED', 'the run was stopped during the red-on-base check')
       facts.onResult?.(red, tests)
       if (red.verdict === 'PASSED_ON_BASE') return fail('BUGFIX_TEST_PASSED_ON_BASE', `\`${facts.verifyCmd}\` exited 0 on the base with only ${tests.join(', ')} overlaid (log ${red.logPath})`, tests)
       if (red.verdict === 'INCONCLUSIVE') {
-        const why = red.controlExitCode !== undefined && red.controlExitCode !== 0 ? `the control exited ${red.controlExitCode}` : red.timedOut ? `timed out after ${Math.round(red.durationMs)} ms` : `exited ${red.exitCode}`
+        const why = red.quarantinedRed !== undefined
+          ? `failed only on ${red.quarantinedRed.join(', ')} (quarantined: flaky on the clean base)`
+          : red.controlExitCode !== undefined && red.controlExitCode !== 0 ? `the control exited ${red.controlExitCode}` : red.timedOut ? `timed out after ${Math.round(red.durationMs)} ms` : `exited ${red.exitCode}`
         return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${facts.verifyCmd}\` ${why} on the base with ${tests.join(', ')} overlaid (log ${red.logPath})`, tests)
       }
       return pass()
