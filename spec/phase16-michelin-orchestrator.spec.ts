@@ -1316,14 +1316,11 @@ describe('4 · agent-lint', () => {
         { id: 'no-console', forbid_regex: 'console\\.log', message: 'no console' },
         { id: 'no-any', forbid_regex: ':\\s*any\\b', paths: ['src/'], message: 'no any' },
       ]
-      // The fastest of 3 runs: the budget is the lint's own cost, not the parallel suite's scheduling noise.
-      const runs = [0, 1, 2].map(() => {
-        const started = performance.now()
-        const value = lint(changed, ['X-Escrow-Fee-Cents', 'Retry-After', 'ESCROW_HOLD_EXPIRED', '409'], { rules })
-        return { value, ms: performance.now() - started }
-      })
-      const findings = runs[0]!.value
-      expect(Math.min(...runs.map(run => run.ms))).toBeLessThan(50)
+      // The fastest of 7 runs: the budget is the lint's own cost, not the parallel suite's scheduling noise.
+      // #211: was the fastest of 3, which load broke; the first call is cold (~26 ms solo, warm ~9 ms), so
+      // 3 runs left 2 warm samples. The 50 ms bound is unchanged.
+      const { value: findings, ms } = fastestOf(() => lint(changed, ['X-Escrow-Fee-Cents', 'Retry-After', 'ESCROW_HOLD_EXPIRED', '409'], { rules }), 7)
+      expect(ms).toBeLessThan(50)
       expect(codesOf(findings)).toEqual(['LINT_MISSING_SPEC_LITERAL', 'LINT_MISSING_SPEC_LITERAL', 'LINT_MISSING_SPEC_LITERAL', 'LINT_MISSING_SPEC_LITERAL'])
       const text = formatAgentLintFindings(findings, 160)
       expect(text.length).toBeLessThanOrEqual(160)

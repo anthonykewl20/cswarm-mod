@@ -430,15 +430,18 @@ describe('one lock and schema contract with board-store', () => {
     finished_at: '2026-12-09T11:00:01.000Z',
   })
 
-  it('plans a board initialized by board-store while ledger updates race it, losing neither', async () => {
+  // #211: 325 ms solo. The race stays. Under load the plan can hold the lock past a ledger update's
+  // default 5 s lock wait (BOARD_LOCK_TIMEOUT), and the test the 5 s default: the updates wait up to
+  // 30 s (~90x solo) inside a 60 s test.
+  it('plans a board initialized by board-store while ledger updates race it, losing neither', { timeout: 60_000 }, async () => {
     const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }, { id: 'T-02' }])
     const draft = boardDraft(anchor)
     await initBoard({ repoRoot: repo.root, mission: draft.mission as BoardState['mission'], supervisor_pid: process.pid, now: new Date('2026-12-09T11:00:00Z') })
     const options = writeInputs(repo, tasks, JSON.parse(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')) as Record<string, unknown>)
     const results = await Promise.all([
-      upsertLedgerEntry(repo.root, ledgerEntry('scout-a')),
+      upsertLedgerEntry(repo.root, ledgerEntry('scout-a'), { lockTimeoutMs: 30_000 }),
       planWaves(options),
-      upsertLedgerEntry(repo.root, ledgerEntry('scout-b')),
+      upsertLedgerEntry(repo.root, ledgerEntry('scout-b'), { lockTimeoutMs: 30_000 }),
     ])
     expect(results[1].total_waves).toBe(1)
     const board = readBoard(repo.root)
