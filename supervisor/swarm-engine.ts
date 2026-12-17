@@ -69,6 +69,7 @@ import type {
 } from '../shared/schemas'
 import { formatTokenLedgerReport, initialUiState } from '../shared/ui-state'
 import {
+  appendBoardFacts,
   assertBoardTransition,
   assertBoardValid,
   boardExists,
@@ -77,6 +78,7 @@ import {
   finalizeActiveLedger,
   initBoard,
   newRunId,
+  projectBoardLog,
   runTokenTotals,
   isSupervisorAlive,
   supervisorStartOf,
@@ -184,6 +186,8 @@ import {
 } from './prompts'
 import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt, ScopeExtension } from './prompts'
 import { SpawnGate } from './spawn-gate'
+import { emptyExecutorFacts, OUTCOME_MATRIX_KIND, reduceExecutorFacts, TASK_SIGNALS_KIND } from './kernel/project'
+import type { ExecutorFacts, TaskSignals } from './kernel/project'
 import { SEAM_SOURCE_MAX_BYTES, checkSeams, reanchorEditSlices, seamDriftLines } from './seam-check'
 import type { SeamDrift, SliceDrift } from './seam-check'
 import { formatPlanScaffoldDigest, missionCorpusOf, preparePlanScaffold } from './plan-prep'
@@ -710,8 +714,15 @@ export class SwarmEngine {
   private missionId = ''
   /** Set once DONE, NEEDS_USER or BLOCKED went out: a run ends with exactly one of them. */
   private terminalEmitted = false
-  /** The latest reviewed status of every anchor id. */
-  private readonly matrix = new Map<string, MatrixEntry>()
+  /**
+   * #15: the executor facts as the board log holds them (TASK_SIGNALS, OUTCOME_MATRIX): each task's
+   * latest accepted result packet signals (reviewer + seam check) and the latest reviewed status of
+   * every anchor id. Changed only by folding an appended event (recordFacts), and replayed from the
+   * log on resume, so a resumed run reads what the uninterrupted run would have.
+   */
+  private facts: ExecutorFacts = emptyExecutorFacts()
+  /** #15: executor-fact events this supervisor run appended (their idempotency keys count on from it). */
+  private factCount = 0
   /** The orchestrator answers of the current planning run, for continuation checkpoints. */
   private disposers: (() => void)[] = []
   /** Zero-token outcome telemetry for the running mission (never decides anything). */
@@ -758,8 +769,6 @@ export class SwarmEngine {
   private readonly fixOwners = new Map<string, string[]>()
   /** v0.1.16 Michelin: the first review verdict of each wave. */
   private readonly firstReview = new Map<number, 'PASS' | 'FAIL'>()
-  /** v0.1.16 Michelin: each task's latest accepted result packet signals (reviewer + seam check). */
-  private readonly taskSignals = new Map<string, Pick<ResultPacket, 'task_id' | 'files_changed' | 'assumptions' | 'friction_signals'>>()
 
   constructor(options: SwarmEngineOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
@@ -1033,7 +1042,8 @@ export class SwarmEngine {
         if (draft.measurement_mode === undefined && this.measureSettings.measurementMode !== undefined) draft.measurement_mode = this.measureSettings.measurementMode
       })
     })
-    for (const wave of board.waves.filter(item => item.phase === 'MERGED')) this.recordWaveMatrix(board, wave.wave_number)
+    // #15: a resumed run reads the facts the log recorded (never a blanket PASS for merged waves).
+    this.facts = projectBoardLog(this.repoRoot).executor_facts
     return this.supervise(async () => {
       if (replanning) {
         const planned = (await this.directPlan(board.mission)) ? 'PLANNED' : await this.runOrchestrator(1, { kind: 'INITIAL' })
@@ -2386,7 +2396,7 @@ export class SwarmEngine {
     // The seam check reads wave N+1's cards and a drift re-plan hands every later packet to the orchestrator.
     const nextTasks = next.task_ids.flatMap(id => packets.filter(packet => packet.task_id === id))
     const mergedResults = (board.waves[wave - 1]?.task_ids ?? []).flatMap(id => {
-      const signals = this.taskSignals.get(id)
+      const signals = this.signalsOf(id)
       return signals === undefined ? [] : [signals]
     })
     const seams = nextTasks.filter(task => task.spec_card?.seam_contract !== undefined).length
@@ -2568,7 +2578,7 @@ export class SwarmEngine {
         if (result.merged && !draft.completed_commits.includes(result.mergedCommit)) draft.completed_commits.push(result.mergedCommit)
         draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${PARTIAL_WAVE_MERGE_DECISION} ${id}: verified; merged${result.merged ? ` at ${result.mergedCommit.slice(0, 12)}` : ' (no changes)'} while wave ${wave} stopped on ${failureCodeOf(stop.reason)}`, 600) })
       })
-      this.creditPartialMerge(id, item.lease.packet)
+      await this.creditPartialMerge(id, item.lease.packet)
       const task = readBoard(this.repoRoot).tasks[id] as TaskProgressRecord
       this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`${id}: kept (verified) on the staging branch while the wave stopped`), task })
     }
@@ -2579,7 +2589,7 @@ export class SwarmEngine {
    * so the OC-* / PR-* ids only it claims count as verified in the stop's tallies (they used to read
    * 0/N checks · 0/M verified). Ids another, unmerged task also claims stay open.
    */
-  private creditPartialMerge(taskId: string, packet: TaskPacket): void {
+  private async creditPartialMerge(taskId: string, packet: TaskPacket): Promise<void> {
     let others: TaskPacket[] = []
     try {
       others = this.verifiedPackets().packets.filter(item => item.task_id !== taskId)
@@ -2588,10 +2598,39 @@ export class SwarmEngine {
     }
     const board = readBoard(this.repoRoot)
     const shared = new Set(others.filter(item => board.tasks[item.task_id]?.status !== 'DONE').flatMap(item => [...item.satisfies_outcomes, ...item.produces_proofs]))
-    for (const id of [...packet.satisfies_outcomes, ...packet.produces_proofs]) {
-      if (shared.has(id) || this.matrix.get(id)?.status === 'PASS') continue
-      this.matrix.set(id, { id, status: 'PASS', evidence: `${PARTIAL_WAVE_MERGE_DECISION} ${taskId}: verify and mechanical gates passed; merged before the stop, not yet reviewed` })
+    const entries: MatrixEntry[] = []
+    for (const id of new Set([...packet.satisfies_outcomes, ...packet.produces_proofs])) {
+      if (shared.has(id) || this.matrixEntry(id)?.status === 'PASS') continue
+      entries.push({ id, status: 'PASS', evidence: `${PARTIAL_WAVE_MERGE_DECISION} ${taskId}: verify and mechanical gates passed; merged before the stop, not yet reviewed` })
     }
+    await this.recordMatrix(entries)
+  }
+
+  /** #15: an anchor id's latest recorded matrix row. */
+  private matrixEntry(id: string): MatrixEntry | undefined {
+    return Object.prototype.hasOwnProperty.call(this.facts.matrix, id) ? this.facts.matrix[id] : undefined
+  }
+
+  /** #15: a task's latest accepted result packet signals. */
+  private signalsOf(taskId: string): TaskSignals | undefined {
+    return Object.prototype.hasOwnProperty.call(this.facts.signals, taskId) ? this.facts.signals[taskId] : undefined
+  }
+
+  /** #15: outcome-matrix rows, logged as one OUTCOME_MATRIX event. */
+  private async recordMatrix(entries: readonly MatrixEntry[]): Promise<void> {
+    if (entries.length === 0) return
+    await this.recordFacts(OUTCOME_MATRIX_KIND, { entries: entries.map(({ id, status, evidence }) => ({ id, status, evidence })) })
+  }
+
+  /**
+   * #15: appends one executor-fact event to the board log, then folds it into `facts`. The event is
+   * folded once before it is appended, so a record the projection would refuse is never written.
+   */
+  private async recordFacts(kind: string, data: Record<string, unknown>): Promise<void> {
+    reduceExecutorFacts(this.facts, { kind, data })
+    const key = `${kind.toLowerCase()}:${this.runId || this.missionId}:${++this.factCount}`
+    const events = await withBoardLock(this.repoRoot, () => appendBoardFacts(this.repoRoot, this.runId || this.missionId, [{ kind, key, data }]))
+    for (const event of events) this.facts = reduceExecutorFacts(this.facts, event)
   }
 
   private async discardWorker(lease: SpawnLease, why: string): Promise<void> {
@@ -3436,7 +3475,7 @@ export class SwarmEngine {
     if (role === 'fix_worker') this.fixDispositions.set(taskId, capped.ok ? (capped.packet.dispositions ?? []) : [])
     else if (capped.ok) {
       const { files_changed, assumptions, friction_signals } = capped.packet
-      this.taskSignals.set(taskId, { task_id: taskId, files_changed, ...(assumptions === undefined ? {} : { assumptions }), ...(friction_signals === undefined ? {} : { friction_signals }) })
+      await this.recordFacts(TASK_SIGNALS_KIND, { task_id: taskId, files_changed, ...(assumptions === undefined ? {} : { assumptions }), ...(friction_signals === undefined ? {} : { friction_signals }) })
     }
 
     if (result.activityStop !== undefined && !this.controller.signal.aborted) {
@@ -5335,7 +5374,7 @@ export class SwarmEngine {
       ...this.reviewVerifyEvidence(wave, cycle),
       // v0.1.16 Michelin: what each worker assumed, from its accepted result packet.
       worker_assumptions: entry.task_ids.flatMap(id => {
-        const assumptions = this.taskSignals.get(id)?.assumptions ?? []
+        const assumptions = this.signalsOf(id)?.assumptions ?? []
         return assumptions.length === 0 ? [] : [{ task_id: id, assumptions }]
       }),
       // #147: the plan advisories recorded for this run's wave tasks (taskAdvisories never throws).
@@ -5390,7 +5429,7 @@ export class SwarmEngine {
       for (const lesson of reviewLessons(effective, required, waveTargets, this.missionId)) await this.learn(lesson, reviewLessonTaskId(lesson.edit_targets, wavePackets))
     }
     if (verdict === 'PASS') {
-      for (const item of [...effective.outcome_matrix, ...effective.invariant_matrix, ...effective.proof_matrix]) this.matrix.set(item.id, item)
+      await this.recordMatrix([...effective.outcome_matrix, ...effective.invariant_matrix, ...effective.proof_matrix])
       this.writeResult(runId, { verdict, effective })
       return true
     }
@@ -5676,14 +5715,9 @@ export class SwarmEngine {
   // -------------------------------------------------------------------------------------------
   // Final gate
 
-  private recordWaveMatrix(board: BoardState, wave: number): void {
-    // A resumed run starts from what merged waves proved (their reviews passed every required id).
-    for (const id of this.requiredIds(board, wave)) if (!this.matrix.has(id)) this.matrix.set(id, { id, status: 'PASS', evidence: `wave ${wave} review passed` })
-  }
-
   private anchorProgress(board: BoardState): AnchorProgress {
     const anchor = board.outcome_anchor
-    const passed = (id: string): boolean => this.matrix.get(id)?.status === 'PASS'
+    const passed = (id: string): boolean => this.matrixEntry(id)?.status === 'PASS'
     return {
       oc: { done: anchor.must_be_true.filter(item => passed(item.id)).length, total: anchor.must_be_true.length },
       inv: { done: anchor.must_not_break.filter(item => passed(item.id)).length, total: anchor.must_not_break.length },
@@ -5741,7 +5775,7 @@ export class SwarmEngine {
     const anchor = done.outcome_anchor
     const ids = requiredAnchorIds(anchor)
     const matrixLines = ids.map(id => {
-      const entry = this.matrix.get(id)
+      const entry = this.matrixEntry(id)
       const status: MatrixStatus = entry?.status ?? 'UNPROVEN'
       return `- ${id}: ${status}${entry === undefined ? '' : ` - ${oneLine(entry.evidence, 160)}`}`
     })
@@ -5764,7 +5798,7 @@ export class SwarmEngine {
       staging_branch: done.staging_branch,
       commits: done.completed_commits,
       summary,
-      outcomes_proven: anchor.must_be_true.filter(item => this.matrix.get(item.id)?.status === 'PASS').length,
+      outcomes_proven: anchor.must_be_true.filter(item => this.matrixEntry(item.id)?.status === 'PASS').length,
       outcomes_total: Math.max(1, anchor.must_be_true.length),
       ...(proofSummary === undefined ? {} : { proof_summary: proofSummary }),
       ...(staging === undefined ? {} : { staging }),
