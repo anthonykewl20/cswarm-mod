@@ -373,6 +373,12 @@ const TASK_OUTCOME_TARGETS = {
   WORKER_FINISHED: 'GATED',
   GATES_PASSED: 'IN_QUEUE',
   MERGED: 'MERGED',
+  /**
+   * #52: the process running the attempt (or its merge) stopped and the attempt's effect did not land.
+   * Not a failure: the ladder step and the attempt stay; RETRY_READY then STARTED runs attempt n+1,
+   * so worker ids stay attempt-scoped and a restart never climbs the ladder.
+   */
+  INTERRUPTED: 'RETRYING',
   RETRY_SAME_WORKTREE: 'RETRYING',
   RETRY_FRESH: 'RETRYING',
   REDECOMPOSE: 'REDECOMPOSING',
@@ -390,6 +396,7 @@ export const TASK_OUTCOME_TYPES = Object.keys(TASK_OUTCOME_TARGETS) as TaskOutco
 const TASK_OUTCOME_SOURCES: { readonly [O in TaskOutcomeType]?: readonly TaskStatus[] } = {
   DEPS_MERGED: ['QUEUED'],
   RETRY_READY: ['RETRYING'],
+  INTERRUPTED: ['RUNNING', 'GATED', 'IN_QUEUE'],
   SPLIT: ['REDECOMPOSING'],
 }
 
@@ -421,7 +428,7 @@ export type TaskOutcome =
   | { type: 'MERGED'; commit: string }
   | { type: TaskFailureOutcomeType; failure: TaskFailure }
   | { type: 'SPLIT'; children: string[] }
-  | { type: 'CANCEL' | 'REQUEUED'; reason: string }
+  | { type: 'CANCEL' | 'REQUEUED' | 'INTERRUPTED'; reason: string }
 
 /** One task move, as a TASK_TRANSITION event's `data`. `from` is null only for PLANNED. */
 export type TaskTransition = {
@@ -503,6 +510,7 @@ export function taskOutcomeProblem(value: unknown): string | undefined {
         : 'outcome.children: expected one or more task ids'
     case 'CANCEL':
     case 'REQUEUED':
+    case 'INTERRUPTED':
       return isText(value.reason) ? undefined : 'outcome.reason: expected a non-empty string'
     case 'RETRY_SAME_WORKTREE':
     case 'RETRY_FRESH':

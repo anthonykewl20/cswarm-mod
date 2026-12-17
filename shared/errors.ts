@@ -151,6 +151,10 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'INVALID_PRIORITY_INPUT',
     // The milestone batcher got a ticket twice or a malformed predicted-files/size hint (#74).
     'INVALID_BATCH_INPUT',
+    // #52: the reconciler refused an activity's result: a batch plan (ids, paths, a cyclic graph) or a
+    // run/merge result whose task outcomes the task table refuses or that leave the task where it was.
+    'INVALID_BATCH_PLAN',
+    'INVALID_ACTIVITY_RESULT',
     'INVALID_RECEIPT',
     'INVALID_RUN_ID',
     'INVALID_TASK',
@@ -316,6 +320,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PREFLIGHT_MILESTONE_ID_TAKEN',
     // #198, the reverse: `milestone import` into an id holding a mission's ticket store; the user picks another milestone id.
     'MILESTONE_IMPORT_ID_TAKEN',
+    // #52: `milestone tick` named a milestone with no imported log (run `milestone import` first).
+    'MILESTONE_NOT_IMPORTED',
     // #84: `run --approved-hash` refuses a proposal swapped after check-approval, or one never snapshotted.
     'APPROVAL_SNAPSHOT_MISSING',
     'APPROVED_PLAN_CHANGED',
@@ -381,6 +387,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     // E4.2 (#40): a worker attempt whose worktree the journal already records as made: attempts are
     // never reused, so a caller asking for one again is a supervisor bug, not the task's fault.
     'WORKER_ATTEMPT_REUSED',
+    // #52: a reconciler tick that keeps writing or starting past its round guard (a reconciler bug).
+    'RECONCILE_NO_FIXPOINT',
     'SUPERVISOR_UNEXPECTED_EXIT',
     // Gate pipeline (supervisor/gates/pipeline.ts): a gate that threw an error whose code this table
     // does not list, or returned a malformed result, is broken for every task; a bad or repeated gate id.

@@ -54,6 +54,7 @@ const TARGET: Record<TaskOutcomeType, string> = {
   WORKER_FINISHED: 'GATED',
   GATES_PASSED: 'IN_QUEUE',
   MERGED: 'MERGED',
+  INTERRUPTED: 'RETRYING',
   RETRY_SAME_WORKTREE: 'RETRYING',
   RETRY_FRESH: 'RETRYING',
   REDECOMPOSE: 'REDECOMPOSING',
@@ -77,6 +78,8 @@ function outcomeOf(type: TaskOutcomeType, n = 0): TaskOutcome {
     case 'CANCEL':
     case 'REQUEUED':
       return { type, reason: 'redrive' }
+    case 'INTERRUPTED':
+      return { type, reason: 'restart' }
     case 'RETRY_SAME_WORKTREE':
     case 'RETRY_FRESH':
     case 'REDECOMPOSE':
@@ -195,6 +198,32 @@ describe('every task transition is a TASK_TRANSITION event the table allows', ()
     machine.apply('T1', outcomeOf('RETRY_SAME_WORKTREE'))
     expect(ladderOf(machine.state('T1'))).toEqual(['RETRYING', 3, 1])
     expect(machine.state('T1')?.failure).toEqual(FAILURE)
+  })
+
+  it('#52: a restart (INTERRUPTED) keeps the ladder step, and the next attempt takes a new number', async () => {
+    const machine = openTaskMachine(memorySink())
+    for (const type of ['PLANNED', 'DEPS_MERGED', 'STARTED'] as const) machine.apply('T1', outcomeOf(type))
+    // Two restarts while the worker ran, then one while gated and one while queued: never a ladder rung.
+    const seen = []
+    for (const path of [['INTERRUPTED'], ['RETRY_READY', 'STARTED', 'INTERRUPTED'], ['RETRY_READY', 'STARTED', 'WORKER_FINISHED', 'INTERRUPTED'], ['RETRY_READY', 'STARTED', 'WORKER_FINISHED', 'GATES_PASSED', 'INTERRUPTED']] as const) {
+      for (const type of path) machine.apply('T1', outcomeOf(type))
+      seen.push(ladderOf(machine.state('T1')))
+    }
+    expect(seen).toEqual([
+      ['RETRYING', 1, 0],
+      ['RETRYING', 2, 0],
+      ['RETRYING', 3, 0],
+      ['RETRYING', 4, 0],
+    ])
+    expect(machine.state('T1')).not.toHaveProperty('failure')
+    // A real failure after the restarts still takes the first rung.
+    for (const type of ['RETRY_READY', 'STARTED', 'RETRY_SAME_WORKTREE'] as const) machine.apply('T1', outcomeOf(type))
+    expect(ladderOf(machine.state('T1'))).toEqual(['RETRYING', 5, 1])
+    // Only an attempt or its merge is interrupted: not a task waiting to start.
+    const waiting = openTaskMachine(memorySink())
+    for (const type of ['PLANNED', 'DEPS_MERGED'] as const) waiting.apply('T2', outcomeOf(type))
+    await expectFailure(() => waiting.apply('T2', outcomeOf('INTERRUPTED')), 'INVARIANT', 'INVARIANT')
+    await expectFailure(() => waiting.apply('T2', { type: 'INTERRUPTED' } as unknown as TaskOutcome), 'INVALID_EVENT', 'SYSTEMIC')
   })
 
   it('a malformed outcome is INVALID_EVENT and writes nothing', async () => {

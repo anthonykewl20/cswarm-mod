@@ -44,12 +44,45 @@ import {
 } from '../worktree-manager'
 import type { StagingMerge, StagingRestore } from '../worktree-manager'
 import { journalKey, parseJournalKey } from './journal'
-import type { Journal } from './journal'
+import type { Journal, JournalEntry, SettleOutcome } from './journal'
 
 /** The journal step of a worker's merge into swarm/<id>, of opening its worktree, and of removing it (E4.2). */
 export const MERGE_STEP = 'merge'
 export const WORKTREE_STEP = 'worktree'
 export const WORKTREE_REMOVE_STEP = 'worktree-remove'
+
+/** What a merge step records when its merge landed (start-up recovery and the reconciler alike). */
+export type MergeRecord = { mergedCommit: string }
+
+/** The commit a merge step's recorded result names, or undefined when it names none. */
+export function mergedCommitOf(result: unknown): string | undefined {
+  const commit = typeof result === 'object' && result !== null ? (result as { mergedCommit?: unknown }).mergedCommit : undefined
+  return typeof commit === 'string' && commit !== '' ? commit : undefined
+}
+
+/**
+ * How an open merge intent (`task:<id>:attempt:<n>:merge`) is settled from the merge commits git
+ * shows for its task (`landed`), for start-up recovery and the reconciler (#52) alike. A commit an
+ * earlier attempt's DONE already recorded is not this attempt's. One candidate and no other open
+ * merge intent of the task: DONE `{ mergedCommit }`. None: FAILED ACTIVITY_NOT_APPLIED (it may run
+ * again). Otherwise undefined: ambiguous, left open for a person.
+ */
+export function mergeAdoption(journal: Journal, entry: JournalEntry, open: readonly JournalEntry[], landed: readonly string[], where: string): SettleOutcome | undefined {
+  const parts = parseJournalKey(entry.key)
+  if (parts === undefined || parts.step !== MERGE_STEP) return undefined
+  const earlier = new Set<string>()
+  for (let attempt = 1; attempt < parts.attempt; attempt++) {
+    const done = journal.entry(journalKey(parts.taskId, attempt, MERGE_STEP))
+    const commit = done?.state === 'DONE' ? mergedCommitOf(done.result) : undefined
+    if (commit !== undefined) earlier.add(commit)
+  }
+  const candidates = [...new Set(landed)].filter(sha => !earlier.has(sha))
+  const rivals = open.filter(other => other.key !== entry.key && parseJournalKey(other.key)?.taskId === parts.taskId && parseJournalKey(other.key)?.step === MERGE_STEP)
+  const only = candidates.length === 1 && rivals.length === 0 ? candidates[0] : undefined
+  if (only !== undefined) return { state: 'DONE', result: { mergedCommit: only } satisfies MergeRecord }
+  if (candidates.length === 0) return { state: 'FAILED', error: new CswarmError('ACTIVITY_NOT_APPLIED', `${entry.key}: ${where} holds no merge of ${parts.taskId} for this attempt; it may run again`) }
+  return undefined
+}
 
 /** The decisions a board records for an adopted merge and for what recovery removed (not error codes). */
 export const ADOPTED_MERGE_DECISION = 'ADOPTED_MERGE'
@@ -257,16 +290,9 @@ function settleJournal(journal: Journal, repoRoot: string, board: BoardState, me
     const parts = parseJournalKey(entry.key)
     if (parts !== undefined && parts.step === MERGE_STEP) {
       // A merge carries no attempt: one already recorded by an earlier attempt's DONE is not this one's.
-      const earlier = new Set<unknown>()
-      for (let attempt = 1; attempt < parts.attempt; attempt++) {
-        const done = journal.entry(journalKey(parts.taskId, attempt, MERGE_STEP))
-        if (done?.state === 'DONE' && typeof done.result === 'object' && done.result !== null) earlier.add((done.result as { mergedCommit?: unknown }).mergedCommit)
-      }
-      const candidates = merges.filter(merge => merge.taskId === parts.taskId && !earlier.has(merge.sha))
-      const rivals = open.filter(other => other.key !== entry.key && parseJournalKey(other.key)?.taskId === parts.taskId && parseJournalKey(other.key)?.step === MERGE_STEP)
-      const only = candidates.length === 1 && rivals.length === 0 ? candidates[0] : undefined
-      if (only !== undefined) settle(entry.key, { state: 'DONE', result: { mergedCommit: only.sha } })
-      else if (candidates.length === 0) settle(entry.key, { state: 'FAILED', error: new CswarmError('ACTIVITY_NOT_APPLIED', `${entry.key}: ${board.staging_branch} holds no merge of ${parts.taskId} for this attempt; it may run again`) })
+      const landed = merges.filter(merge => merge.taskId === parts.taskId).map(merge => merge.sha)
+      const outcome = mergeAdoption(journal, entry, open, landed, board.staging_branch)
+      if (outcome !== undefined) settle(entry.key, outcome)
       else report.unresolved.push(entry.key)
     } else if (parts !== undefined && (parts.step === WORKTREE_STEP || parts.step === WORKTREE_REMOVE_STEP)) {
       // Only once nothing of the worker is left: a worktree or branch recovery could not remove keeps it open.
