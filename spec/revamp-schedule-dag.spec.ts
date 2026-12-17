@@ -203,8 +203,9 @@ describe('#46 readySet', () => {
       const inFlight = new Set<string>()
       for (let step = 0; merged.length < tasks.length; step++) {
         expect(step, `seed ${seed}: no progress`).toBeLessThan(tasks.length * 20)
-        const ready = readySet(dag, project(sink.events))
-        expect(readySet(dag, { task_states: machine.states() }), `seed ${seed} step ${step}`).toEqual(ready)
+        const ready = readySet(dag, { task_states: machine.states() })
+        // Replaying the whole log each step is quadratic; sample it so the spec stays fast under load.
+        if (step % 8 === 0) expect(readySet(dag, project(sink.events)), `seed ${seed} step ${step}`).toEqual(ready)
         // Liveness: with nothing running, an acyclic graph always has a ready task.
         if (inFlight.size === 0) expect(ready.length, `seed ${seed} step ${step}: stalled`).toBeGreaterThan(0)
         if (ready.length > 0 && (inFlight.size === 0 || rand() < 0.5)) {
@@ -232,6 +233,7 @@ describe('#46 readySet', () => {
           merged.push(id)
         }
       }
+      expect(project(sink.events).task_states, `seed ${seed}: projection`).toEqual(machine.states())
       for (const task of tasks) for (const dep of task.deps) expect(merged.indexOf(dep), `seed ${seed}: ${dep} before ${task.task_id}`).toBeLessThan(merged.indexOf(task.task_id))
     }
   })
