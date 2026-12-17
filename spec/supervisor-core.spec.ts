@@ -23,6 +23,7 @@ import { measureTask } from '../supervisor/measure-task'
 import { loadVerifiedPackets, writeBoundPackets } from '../supervisor/packet-store'
 import { ROOT_GREP_EXCLUDE_GLOB, buildSanitizedWorkerEnv, checkScoutToolUse, runScout } from '../supervisor/scout-runner'
 import type { SdkQueryFn } from '../supervisor/scout-runner'
+import { SlotWindow } from '../supervisor/schedule/slots'
 import { SpawnGate } from '../supervisor/spawn-gate'
 import type { SpawnLease } from '../supervisor/spawn-gate'
 import { CswarmError, sha256Hex } from '../supervisor/support'
@@ -899,6 +900,42 @@ describe('spawn-gate', () => {
     expect(await rejectionCode(gate.admit({ taskId: 'T1', waveNumber: 1 }))).toBe('MAX_CONCURRENCY_EXCEEDED')
     for (const lease of [...leases.slice(1), fourth]) lease.release()
     expect(gate.activeCount).toBe(0)
+  })
+
+  it('#48: the adaptive slot window, not a constant 3, caps a burst; a lease carries its slot abort signal', async () => {
+    const fx = await gateFixture()
+    // max_slots 4: the window starts at 3, a failure halves it to 1.
+    const gate = new SpawnGate({ repoRoot: fx.root, maxConcurrentWorkers: 4 })
+    gate.slots.record('failed')
+    const narrow = await Promise.allSettled(['T1', 'T2'].map(taskId => gate.admit({ taskId, waveNumber: 1 })))
+    expect(narrow.map(item => item.status)).toEqual(['fulfilled', 'rejected'])
+    expect(codeOf((narrow[1] as PromiseRejectedResult).reason)).toBe('MAX_CONCURRENCY_EXCEEDED')
+    const only = (narrow[0] as PromiseFulfilledResult<SpawnLease>).value
+    gate.slots.abort('T1', 'stop')
+    expect(only.signal.aborted).toBe(true)
+    only.release()
+    expect(gate.slots.activeCount).toBe(0)
+
+    // Three clean merges grow it 1 -> 4 (past the old constant 3): four of five start.
+    for (let i = 0; i < 3; i++) gate.slots.record('merged')
+    const wide = await Promise.allSettled(['T1', 'T2', 'T3', 'T4', 'H1'].map(taskId => gate.admit({ taskId, waveNumber: 1 })))
+    expect(wide.map(item => item.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled', 'fulfilled', 'rejected'])
+    expect(gate.activeTaskIds()).toEqual(['T1', 'T2', 'T3', 'T4'])
+    const leases = wide.slice(0, 4).map(item => (item as PromiseFulfilledResult<SpawnLease>).value)
+    expect(leases.map(lease => lease.signal.aborted)).toEqual([false, false, false, false])
+    for (const lease of leases) lease.release()
+    expect(gate.slots.activeCount).toBe(0)
+
+    // A shared window carries its own max_slots: passing a second max as well is refused.
+    const shared = new SlotWindow({ maxSlots: 5 })
+    expect(new SpawnGate({ repoRoot: fx.root, slots: shared }).maxConcurrentWorkers).toBe(5)
+    let both: unknown
+    try {
+      new SpawnGate({ repoRoot: fx.root, slots: shared, maxConcurrentWorkers: 4 })
+    } catch (error) {
+      both = error
+    }
+    expect(codeOf(both)).toBe('USAGE')
   })
 })
 
