@@ -12,12 +12,13 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
 import { canTransition, isArchivable, isStatus, StatusTransitionError } from '../shared/status'
@@ -46,7 +47,7 @@ import { git as gitActivity } from './runtime/git'
 import { lastEventSeq, openEventLog, readEventLog } from './kernel/log'
 import type { AppendInput } from './kernel/log'
 import type { CswarmEvent } from '../shared/events'
-import { droppedFieldsOf, migrateBoard } from './kernel/migrate'
+import { boardLogSeed, droppedFieldsOf, migrateBoard, V1_BOARD_ARCHIVE_FILE } from './kernel/migrate'
 import { applyOps, BOARD_WRITE_KIND, boardFileText, boardWriteParts, emptyProjection, PROJECTION_CACHE_SCHEMA, project, ProjectionError, projectionCacheText, viewsOfBoard } from './kernel/project'
 import type { JsonObject, ProjectionState } from './kernel/project'
 
@@ -317,6 +318,8 @@ export function assertBoardValid(board: BoardState): void {
  */
 export function writeBoardAtomic(repoRoot: string, board: BoardState): void {
   assertBoardValid(board)
+  // #205: a pre-log board.json is archived and seeded into the log before any write replaces it.
+  migratePreLogStore(repoRoot)
   const data = boardFileText(board as unknown as JsonObject)
   const seq = logBoardWrite(repoRoot, board, data)
   writeBoardFile(repoRoot, data)
@@ -325,7 +328,11 @@ export function writeBoardAtomic(repoRoot: string, board: BoardState): void {
 
 /** board.json (the legacy view's cache): temp file, fsync, rename. */
 function writeBoardFile(repoRoot: string, data: string): void {
-  const target = boardPath(repoRoot)
+  writeFileDurable(boardPath(repoRoot), data)
+}
+
+/** `target`: temp file, fsync, rename, then its directory fsynced. */
+function writeFileDurable(target: string, data: string): void {
   const temp = `${target}.tmp.${process.pid}.${++writeSeq}`
   let fd: number | undefined
   try {
@@ -340,7 +347,7 @@ function writeBoardFile(repoRoot: string, data: string): void {
     tryUnlink(temp)
     throw new CswarmError('IO_ERROR', `cannot write ${target}: ${messageOf(error)}`)
   }
-  fsyncDir(join(repoRoot, '.swarm'))
+  fsyncDir(dirname(target))
 }
 
 /** Recomputes the anchor's hash, and checks the mission carries the very same anchor. */
@@ -535,20 +542,112 @@ function writeProjectionCache(repoRoot: string, seq: number, data: string): void
 /**
  * Under the board lock, rewrites board.json and milestone.json from the log when they are not its
  * current pair (after they were deleted, or after a crash between a logged write and its files).
- * The supervisor calls it when it starts or resumes a run. Returns the board, or undefined when
- * there is no board log or no board.
+ * A pre-log store (board.json alone) is first migrated into a board log (#205). The supervisor
+ * calls it when it starts or resumes a run. Returns the board, or undefined when there is no board.
  */
 export async function rebuildBoardCache(repoRoot: string, options: LockOptions = {}): Promise<BoardState | undefined> {
-  if (!existsSync(boardLogDir(repoRoot))) return undefined
+  if (!existsSync(boardLogDir(repoRoot)) && !existsSync(boardPath(repoRoot))) return undefined
   return withBoardLock(
     repoRoot,
     () => {
+      migratePreLogStore(repoRoot)
       syncBoardFiles(repoRoot)
       const text = currentBoardText(repoRoot)
       return text === undefined ? undefined : parseBoard(repoRoot, text)
     },
     options,
   )
+}
+
+// ---------------------------------------------------------------------------------------------
+// #205: a pre-log (v0.1) store, board.json alone, becomes a log-backed store (kernel/migrate.ts step 2)
+
+/** Where the seeded log is built before it is renamed into place (outside `.swarm/milestones/`, so no reader takes it for a log). */
+export function boardLogMigrationDir(repoRoot: string): string {
+  return join(repoRoot, '.swarm', '.board-log-migration')
+}
+
+/**
+ * #205: when the store is board.json alone (no board log), seeds the board log from it so the
+ * legacy projection rebuilds the same board, and keeps the file's original bytes as
+ * `<board log>/v1-board.json`. Returns whether it migrated. The caller must hold the board lock.
+ *
+ * Crash-safe: the log (archive, seeded events, projection cache) is built and fsynced in a staging
+ * directory, then renamed into place in one step; until that rename board.json is untouched and
+ * still the whole store (a leftover staging directory is rebuilt from it next time). After the
+ * rename, board.json is rewritten from the log; a crash before that leaves the v1 bytes in
+ * board.json, which the next call (`finishPreLogMigration`) replaces from the log. A second run is
+ * a no-op. A board.json that cannot be read is left as it is (reads report it; `reset --force`
+ * quarantines it).
+ */
+function migratePreLogStore(repoRoot: string): boolean {
+  const dir = boardLogDir(repoRoot)
+  if (existsSync(dir)) {
+    // A staging directory left beside a log already in place is a crashed rebuild's: the log stands.
+    rmSync(boardLogMigrationDir(repoRoot), { recursive: true, force: true })
+    finishPreLogMigration(repoRoot)
+    return false
+  }
+  const text = readText(boardPath(repoRoot))
+  if (text === undefined) return false
+  let board: BoardState
+  try {
+    board = parseBoard(repoRoot, text)
+  } catch (error) {
+    if (error instanceof CswarmError && UNREADABLE_STORE_CODES.has(error.code)) return false
+    throw error
+  }
+  const seed = boardLogSeed(board)
+  const staging = boardLogMigrationDir(repoRoot)
+  try {
+    rmSync(staging, { recursive: true, force: true })
+    mkdirSync(staging, { recursive: true, mode: 0o700 })
+    writeFileDurable(join(staging, V1_BOARD_ARCHIVE_FILE), text)
+    const log = openEventLog(staging, { runId: board.run_id ?? board.mission.mission_id, rotateBytes: BOARD_LOG_ROTATE_BYTES })
+    let seq: number
+    try {
+      for (const event of seed.events) log.append(event)
+      seq = log.nextSeq - 1
+    } finally {
+      log.close()
+    }
+    writeFileDurable(join(staging, PROJECTION_CACHE_FILE), projectionCacheText(seq, sha256Hex(seed.data), viewsOfBoard(JSON.parse(seed.data) as JsonObject)))
+    mkdirSync(dirname(dir), { recursive: true, mode: 0o700 })
+    renameSync(staging, dir)
+    fsyncDir(dirname(dir))
+  } catch (error) {
+    if (error instanceof CswarmError) throw error
+    throw new CswarmError('IO_ERROR', `cannot seed the board log ${dir} from ${boardPath(repoRoot)}: ${messageOf(error)}`)
+  }
+  writeBoardFile(repoRoot, seed.data)
+  return true
+}
+
+/**
+ * A crash after the seeded log was renamed into place, before board.json was rewritten, leaves
+ * board.json holding exactly the archived v1 bytes while the log holds only the seed: board.json is
+ * rewritten from the log (not logged again as a hand edit).
+ */
+function finishPreLogMigration(repoRoot: string): void {
+  const dir = boardLogDir(repoRoot)
+  // Fast path for every write on a migrated store: board.json no longer holds the v1 bytes when its size differs.
+  const archivePath = join(dir, V1_BOARD_ARCHIVE_FILE)
+  let sizes: [number, number]
+  try {
+    sizes = [statSync(archivePath).size, statSync(boardPath(repoRoot)).size]
+  } catch {
+    return
+  }
+  if (sizes[0] !== sizes[1]) return
+  const archived = readText(archivePath)
+  if (archived === undefined || readText(boardPath(repoRoot)) !== archived) return
+  const cache = readCacheRecord(repoRoot)
+  if (cache === undefined || cache.board_sha256 === sha256Hex(archived)) return
+  const state = projectBoardLog(repoRoot)
+  if (state.board === null || cache.seq !== state.seq || sha256Hex(boardFileText(state.board)) !== cache.board_sha256) return
+  // Only the seed is in the log: its events are the whole log.
+  if (boardLogSeed(state.board as unknown as BoardState).events.length !== state.seq) return
+  writeBoardFile(repoRoot, boardFileText(state.board))
 }
 
 /** #14: the board and the fields its tolerant read dropped (`$.a.b`; empty when it was stored valid). */
@@ -1023,7 +1122,9 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     chmodSync(dir, 0o700)
     const swarm = join(repoRoot, '.swarm')
     const moved: string[] = []
-    // v0.2 #10: the board's log goes first: a board.json left behind is then read as a pre-log board, never re-projected.
+    // v0.2 #10: the board's log goes first. A crash here leaves board.json behind without its log: it
+    // reads as a pre-log board, and the next open or write migrates it into a fresh log (#205), whose
+    // retried archive then moves both (the v1 bytes stay in that log's v1-board.json).
     const log = boardLogDir(repoRoot)
     if (existsSync(log)) {
       try {
@@ -1223,7 +1324,7 @@ export async function quarantineStore(repoRootInput: string, reason: string, opt
         throw new CswarmError('IO_ERROR', `cannot quarantine .swarm/${label}: ${messageOf(error)}`)
       }
     }
-    // The log first, as when archiving: a board.json left behind then reads as a pre-log board.
+    // The log first, as when archiving: a board.json left behind then reads as a pre-log board (migrated into a fresh log on the next open, #205).
     if (existsSync(boardLogDir(repoRoot))) {
       mkdirSync(join(dir, 'milestones'), { mode: 0o700 })
       move(boardLogDir(repoRoot), join(dir, 'milestones', BOARD_LOG_NAME), `milestones/${BOARD_LOG_NAME}/`)

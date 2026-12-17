@@ -6,10 +6,16 @@
 // is unchanged (board-store's `assertBoardValid` stays closed-world), so a migrated board's next
 // write stores it in this version's shape.
 //
+// #205 adds the store's numbered steps: step 2 seeds the board event log from a pre-log board.json
+// (board-store.ts does its I/O, crash-safely, under the board lock).
+//
 // Pure: no Node built-ins; it only reshapes values.
 
 import { dropUnknownBoardFields, validateBoardState } from '../../shared/schemas'
 import type { BoardState } from '../../shared/schemas'
+import type { AppendInput } from './log'
+import { BOARD_WRITE_KIND, boardFileText, boardWriteParts } from './project'
+import type { JsonObject } from './project'
 
 /** One numbered step: reshapes a stored board toward this version's schema, naming what it changed. */
 export type BoardMigrationStep = {
@@ -62,4 +68,38 @@ export function migrateBoard(value: unknown, steps: readonly BoardMigrationStep[
 /** Every path a migration dropped, for a reader to report (`$.a.b`). */
 export function droppedFieldsOf(applied: readonly AppliedMigration[]): string[] {
   return applied.filter(item => item.name === 'drop-unknown-fields').flatMap(item => item.changes)
+}
+
+// ---------------------------------------------------------------------------------------------
+// #205 · numbered steps of the store (design §3.2): a pre-log (v0.1) board.json into the board log
+
+/** One numbered step of the store as a whole (the steps above reshape one board value). */
+export type StoreMigrationStep = { readonly step: number; readonly name: string }
+
+/**
+ * Step 2: a store holding only `board.json` (written before v0.2 had a board event log) gets one,
+ * seeded with a single BOARD_WRITE group that sets the board whole, so the legacy projection
+ * rebuilds that board. The v1 file's bytes are archived in the log's directory as
+ * V1_BOARD_ARCHIVE_FILE (never deleted: archiving or quarantining the store moves it with the log).
+ * board-store.ts runs it under the board lock (`migratePreLogStore`).
+ */
+export const SEED_BOARD_LOG_STEP: StoreMigrationStep = { step: 2, name: 'seed-board-log' }
+
+/** The v1 board's original bytes, kept in the board log's directory once the log is seeded from it. */
+export const V1_BOARD_ARCHIVE_FILE = 'v1-board.json'
+
+/** What seeds a fresh board log from a v1 board: the events to append (seq 1 on) and the board text they project to. */
+export type BoardLogSeed = { data: string; events: AppendInput[] }
+
+/**
+ * The seed of a fresh board log for `board` (already read and migrated by `migrateBoard`): the
+ * same BOARD_WRITE group board-store logs for a first write (keys `board:1:<part>`, write 1), so a
+ * replay of the seeded log is this board exactly.
+ */
+export function boardLogSeed(board: BoardState): BoardLogSeed {
+  const data = boardFileText(board as unknown as JsonObject)
+  const parts = boardWriteParts(null, JSON.parse(data) as JsonObject)
+  const write = 1
+  const events = parts.map((ops, part) => ({ kind: BOARD_WRITE_KIND, key: `board:${write}:${part}`, data: { write, part, parts: parts.length, ops } }))
+  return { data, events }
 }
