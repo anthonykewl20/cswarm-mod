@@ -50,7 +50,11 @@ export type OneWayRunners = {
   checkout: (paths: readonly string[]) => Promise<void>
   /** agent-lint over the task's changed non-JS files (see agentLintRunner). */
   lint: (files: readonly OneWayLintFile[]) => readonly OneWayLint[]
-  /** git in the worktree; support.ts git by default. */
+  /**
+   * git in the worktree; support.ts git by default. It covers only this module's own git calls (base
+   * texts, the fence's status, the revert's base bytes): the mutation-gate and anti-slack helpers it
+   * uses (changedEditTargets, addedLinesOfTargets) run git in the worktree directly.
+   */
   git?: (args: readonly string[]) => GitResult
 }
 
@@ -87,8 +91,12 @@ export type OneWayFacts = {
   onSeamDeferrals?: SeamDeferralSink
   /** Told the ONE_WAY_DOOR decision of a proven door, one line of at most 600 characters. */
   onDecision?: (decision: string) => Promise<void> | void
-  /** Told a refusal before the Fail is returned: `planFault` = no worker edit can fix it (no gatefix pass). */
-  onRefused?: (refusal: { code: string; detail: string; planFault: boolean }) => void
+  /**
+   * Told a refusal before the Fail is returned: `planFault` = no worker edit can fix it. The Fail
+   * does not carry it, so the engine (#41) must read it here: a plan fault gets no gatefix pass
+   * (swarm-engine.ts Stop.planFault).
+   */
+  onRefused?: (refusal: { code: string; detail: string; planFault: boolean }) => Promise<void> | void
 }
 
 /** A file's text at `base`, or null when absent there. */
@@ -111,7 +119,7 @@ const abs = (worktree: string, path: string): string => join(worktree, ...path.s
 const gitIn = (facts: OneWayFacts): ((args: readonly string[]) => GitResult) => facts.runners.git ?? (args => git(facts.worktree, args))
 
 /** The changed edit targets that need a proof (neutral ones dropped), each with its sites and own mutant tally. */
-export function oneWayFilesOf(facts: OneWayFacts): OneWayFile[] {
+function oneWayFilesOf(facts: OneWayFacts): OneWayFile[] {
   const { worktree, base } = facts
   const gitOf = gitIn(facts)
   const files: OneWayFile[] = []
@@ -157,7 +165,7 @@ function oneWayAudit(facts: OneWayFacts, changed: readonly string[]): OneWayAudi
  * P0-3 fence: run `cmd` in the worktree; an edit target or tracked file it changed is restored
  * (`modified`), an untracked file it left is deleted (`removed`).
  */
-export async function fencedRun(facts: OneWayFacts, cmd: string, log: string, timeoutMs?: number): Promise<OneWayCommandResult & { modified: string[]; removed: string[] }> {
+async function fencedRun(facts: OneWayFacts, cmd: string, log: string, timeoutMs?: number): Promise<OneWayCommandResult & { modified: string[]; removed: string[] }> {
   const { worktree } = facts
   const gitOf = gitIn(facts)
   const status = (): Set<string> => new Set(gitOf(['status', '--porcelain', '-uall', '-z']).stdout.toString('utf8').split('\0').filter(line => line !== ''))
@@ -186,7 +194,7 @@ export async function fencedRun(facts: OneWayFacts, cmd: string, log: string, ti
  * P0-3: a revert mutant: `paths` restored to base (absent there: removed), then verify_cmd and
  * each task-owned PR-* (fenced) until one fails; the worker's bytes come back either way.
  */
-export async function oneWayRevert(facts: OneWayFacts, taskId: string, paths: readonly string[]): Promise<OneWayRevert> {
+async function oneWayRevert(facts: OneWayFacts, taskId: string, paths: readonly string[]): Promise<OneWayRevert> {
   await facts.onProgress?.(`one-way door: revert ${paths.join(', ')}`, `${taskId}: one-way revert`)
   const { worktree } = facts
   const gitOf = gitIn(facts)
@@ -209,7 +217,7 @@ export async function oneWayRevert(facts: OneWayFacts, taskId: string, paths: re
 }
 
 /** P0-3: agent-lint on the task's final changed bytes; a finding counts on a file the task changed, or a missing spec literal. */
-export function oneWayLint(facts: OneWayFacts, changed: readonly string[]): OneWayLint[] {
+function oneWayLint(facts: OneWayFacts, changed: readonly string[]): OneWayLint[] {
   const gitOf = gitIn(facts)
   const read = (path: string): string => readOrNull(abs(facts.worktree, path))?.toString('utf8') ?? ''
   const files = changed.map(path => ({ path, before: baseTextOf(gitOf, facts.base, path) ?? '', after: read(path) }))
@@ -217,7 +225,11 @@ export function oneWayLint(facts: OneWayFacts, changed: readonly string[]): OneW
   return facts.runners.lint(files).filter(finding => finding.code === 'LINT_MISSING_SPEC_LITERAL' || touched.has(finding.file))
 }
 
-/** The production lint runner: the in-loop agent-lint rules of `repoRoot`, spec literals from the task's card. */
+/**
+ * The production lint runner: the in-loop agent-lint rules of `repoRoot`, spec literals from the
+ * task's card. #41 must pass the engine's own large-file value as `allowLargeFile` (the one its
+ * inline oneWayLint gives runAgentLint), not a constant.
+ */
 export function agentLintRunner(input: { repoRoot: string; worktree: string; specLiterals: readonly string[]; allowLargeFile: boolean; editSlices?: EditSlices }): OneWayRunners['lint'] {
   return files =>
     runAgentLint({
@@ -268,7 +280,7 @@ export function oneWayGate<T extends GateTask = GateTask>(): Gate<T, OneWayFacts
         await facts.onDecision?.(gateLine(`ONE_WAY_DOOR ${taskId}: proven${verdict.notes.length === 0 ? '' : `; ${verdict.notes.join('; ')}`}`, 600))
         return pass()
       }
-      facts.onRefused?.({ code: verdict.code, detail: verdict.detail, planFault: verdict.planFault })
+      await facts.onRefused?.({ code: verdict.code, detail: verdict.detail, planFault: verdict.planFault })
       return fail(verdict.code, gateLine(verdict.detail, 400), paths)
     },
   }

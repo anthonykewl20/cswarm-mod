@@ -20,7 +20,7 @@ import type { OneWayFacts } from '../supervisor/gates/one-way'
 import { runGates } from '../supervisor/gates/pipeline'
 import type { PipelineResult } from '../supervisor/gates/pipeline'
 import { oneWayOwnProofs } from '../supervisor/one-way-proof'
-import type { OneWayContractProof, OneWayMutants } from '../supervisor/one-way-proof'
+import type { OneWayContractProof, OneWayLint, OneWayMutants } from '../supervisor/one-way-proof'
 import { emptyProofLedger, recordSeamDeferral } from '../supervisor/proof-ledger'
 import type { ProofLedger, SeamDeferral } from '../supervisor/proof-ledger'
 import type { SeamPlanTask } from '../supervisor/seam-deferral'
@@ -92,6 +92,9 @@ type Scenario = {
   plan?: SeamPlanTask[]
   deferrals?: SeamDeferral[]
   wave?: number
+  revertTimeoutMs?: number
+  /** Gate side only: these findings in place of agent-lint (the engine has no lint seam). */
+  lintFindings?: OneWayLint[]
 }
 
 function ledgerOf(scenario: Scenario): ProofLedger {
@@ -132,7 +135,7 @@ function bareEngine(logRoot: string, scenario: Scenario, ledger: ProofLedger): B
     now: () => new Date(0),
     controller: new AbortController(),
     gitOptions: {},
-    revertTimeoutMs: undefined,
+    revertTimeoutMs: scenario.revertTimeoutMs,
     inheritedFailures: new Map(),
     seamPlan: () => scenario.plan ?? [],
     saveLedger: () => undefined,
@@ -185,12 +188,13 @@ async function gateSide(root: string, base: string, scenario: Scenario): Promise
     proofs: oneWayOwnProofs({ taskId: TASK.task_id, producesProofs: scenario.produces ?? [], tasks: board.tasks, contract: board.outcome_anchor.proof_contract }),
     plan: scenario.plan ?? [],
     deferrals: () => ledger.seam_deferrals ?? [],
+    ...(scenario.revertTimeoutMs === undefined ? {} : { revertTimeoutMs: scenario.revertTimeoutMs }),
     runners: {
       run: async (cmd, log, timeoutMs) => runDeterministicCommand({ cmd, cwd: root, ...(timeoutMs === undefined ? {} : { timeoutMs }), logPath: join(logRoot, '.swarm', 'logs', `${log}.log`), ...toolchainEnv(root, logRoot) }),
       checkout: async paths => {
         for (const path of paths) git(root, ['checkout', '--', path])
       },
-      lint: agentLintRunner({ repoRoot: logRoot, worktree: root, specLiterals: scenario.specLiterals ?? [], allowLargeFile: false }),
+      lint: scenario.lintFindings !== undefined ? () => scenario.lintFindings ?? [] : agentLintRunner({ repoRoot: logRoot, worktree: root, specLiterals: scenario.specLiterals ?? [], allowLargeFile: false }),
     },
     onProgress: (action, note) => void side.progress.push(`${action} | ${note}`),
     onSeamDeferrals: (rows, decisions) => {
@@ -198,7 +202,10 @@ async function gateSide(root: string, base: string, scenario: Scenario): Promise
       side.decisions.push(...decisions)
     },
     onDecision: decision => void side.decisions.push(decision),
-    onRefused: refusal => void (side.planFault = refusal.planFault),
+    onRefused: async refusal => {
+      await Promise.resolve()
+      side.planFault = refusal.planFault
+    },
   }
   const result = await runGates([oneWayGate()], { task: TASK, facts, journal: { record: () => undefined }, keyPrefix: 'task:T7:attempt:1' })
   side.reason = result.ok ? undefined : `${result.digest.code}: ${TASK.task_id}: ${result.digest.detail}`
@@ -262,6 +269,12 @@ describe('the one-way door gate decides what the engine decides', () => {
     expect(verdictOf((await parity(loose, { editTargets: [CI], verifyCmd: 'true' })).result)).toMatchObject({ code: 'ONE_WAY_DOOR_UNPROVEN' })
   })
 
+  it('a cswarm-waive line the base already held is still refused, as predating the task', async () => {
+    const wt = worktreeOf({ [CI]: CI_WAIVED }, { [CI]: CI_WAIVED.replace('timeout-minutes: 10', 'timeout-minutes: 15') })
+    const { result } = await parity(wt, { editTargets: [CI], verifyCmd: 'true' })
+    expect(verdictOf(result)).toEqual({ code: 'ONE_WAY_DOOR_WAIVER_REFUSED', class: ErrorClass.TASK_FAULT, files: [CI] })
+  })
+
   it('a JS file with no mutable changed line rests on its revert mutant, which verify_cmd detects; the worker\'s bytes come back', async () => {
     const wt = worktreeOf({ 'src/msg.mjs': MSG }, { 'src/msg.mjs': MSG_NEW })
     const { result, engine } = await parity(wt, { editTargets: ['src/msg.mjs'], verifyCmd: 'grep -q bye src/msg.mjs' })
@@ -269,6 +282,12 @@ describe('the one-way door gate decides what the engine decides', () => {
     expect(engine.logs).toEqual(['T7-oneway-revert-1.log'])
     expect(engine.tree).toEqual({ 'src/msg.mjs': MSG_NEW })
     expect(engine.progress.map(line => line.split(' | ')[1])).toEqual(['T7: one-way revert'])
+  })
+
+  it('a revert check past the revert timeout is no kill: the revert survives', async () => {
+    const wt = worktreeOf({ 'src/msg.mjs': MSG }, { 'src/msg.mjs': MSG_NEW })
+    const { result } = await parity(wt, { editTargets: ['src/msg.mjs'], verifyCmd: 'sleep 3', revertTimeoutMs: 200 })
+    expect(verdictOf(result)).toMatchObject({ code: 'ONE_WAY_DOOR_UNPROVEN' })
   })
 
   it('a surviving revert is ONE_WAY_DOOR_UNPROVEN in feature mode and a labelled note in refactor mode', async () => {
@@ -326,6 +345,13 @@ describe('the one-way door gate decides what the engine decides', () => {
     expect(engine.logs).toEqual(['T7-oneway-PR-1.log', 'T7-oneway-revert-1.log', 'T7-oneway-revert-2.log'])
   })
 
+  it('a task-owned PR-* whose command is verify_cmd runs once as a proof, not again on the revert', async () => {
+    const wt = worktreeOf({ 'src/msg.mjs': MSG }, { 'src/msg.mjs': MSG_NEW })
+    const { result, engine } = await parity(wt, { editTargets: ['src/msg.mjs'], verifyCmd: 'true', produces: ['PR-1'], contract: [{ id: 'PR-1', type: 'command', cmd: ' true ' }] })
+    expect(verdictOf(result)).toMatchObject({ code: 'ONE_WAY_DOOR_UNPROVEN' })
+    expect(engine.logs).toEqual(['T7-oneway-PR-1.log', 'T7-oneway-revert-1.log'])
+  })
+
   it('a PR-* that writes an edit target or a tracked file is a plan fault, its bytes restored; a failing one is repairable', async () => {
     const writes = [
       { id: 'PR-1', type: 'command', cmd: 'echo gone > src/msg.mjs' },
@@ -350,6 +376,16 @@ describe('the one-way door gate decides what the engine decides', () => {
     const lint = await parity(worktreeOf({ 'deploy/app.yml': 'replicas: 1\n' }, { 'deploy/app.yml': 'replicas: 2\n' }), { editTargets: ['deploy/app.yml'], verifyCmd: 'true', specLiterals: ['maxSurge'] })
     expect(verdictOf(lint.result)).toEqual({ code: 'ONE_WAY_DOOR_UNPROVEN', class: ErrorClass.TASK_FAULT, files: ['deploy/app.yml'] })
     expect(lint.engine.logs).toEqual([])
+  })
+
+  // agent-lint reports only on files whose bytes changed, so the engine cannot reach this: gate side only.
+  it('an injected lint finding counts on a changed file, not on a file the task left alone', async () => {
+    const run = async (file: string): Promise<PipelineResult> => {
+      const wt = worktreeOf({ 'deploy/app.yml': 'replicas: 1\n' }, { 'deploy/app.yml': 'replicas: 2\n' })
+      return (await gateSide(wt.root, wt.base, { editTargets: ['deploy/app.yml', 'test/app.test.mjs'], verifyCmd: 'true', lintFindings: [{ code: 'LINT_RULE_X', file }] })).result
+    }
+    expect((await run('deploy/other.yml')).ok).toBe(true)
+    expect(verdictOf(await run('deploy/app.yml'))).toMatchObject({ code: 'ONE_WAY_DOOR_UNPROVEN' })
   })
 
   it('a deleted file is neutral; a deletion beside a JS change still proves the JS file', async () => {
@@ -381,6 +417,22 @@ describe('the one-way door gate decides what the engine decides', () => {
     const { result, engine } = await parity(wt, { editTargets: ['src/cmp.mjs'], verifyCmd: 'true', plan: seamPlan, deferrals, perFile: { 'src/cmp.mjs': { killed: 1, tested: 1, timedOut: 0 } } })
     expect(result.ok).toBe(true)
     expect(engine.deferrals.map(row => [row.check, row.status])).toEqual([['one-way:src/cmp.mjs', 'PASS']])
+  })
+
+  it('a passing seam-deferred row still proves nothing here: the door waits with it', async () => {
+    const passing = vrow({ ...seamRow, status: 'pass', tier: 'exhaustive', red_proven: true })
+    const wt = worktreeOf({ ...seamFiles, [VERIFY_LEDGER_PATH]: serializeVerifyLedger([passing]) }, { 'src/cmp.mjs': CMP_NEW })
+    const { result, engine } = await parity(wt, { editTargets: ['src/cmp.mjs'], verifyCmd: 'true', plan: seamPlan })
+    expect(result.ok).toBe(true)
+    expect(engine.deferrals.map(row => [row.check, row.status])).toEqual([['one-way:src/cmp.mjs', 'DEFERRED']])
+  })
+
+  it('a door also pinned by a row that is not deferred does not wait: it is judged here', async () => {
+    const local = vrow({ property_id: 'local-cmp', covered_files: ['src/cmp.mjs'] })
+    const wt = worktreeOf({ ...seamFiles, [VERIFY_LEDGER_PATH]: serializeVerifyLedger([seamRow, local]) }, { 'src/cmp.mjs': CMP_NEW })
+    const { result, engine } = await parity(wt, { editTargets: ['src/cmp.mjs'], verifyCmd: 'true', plan: seamPlan })
+    expect(verdictOf(result)).toMatchObject({ code: 'ONE_WAY_DOOR_UNPROVEN', files: ['src/cmp.mjs'] })
+    expect(engine.deferrals).toEqual([])
   })
 })
 
