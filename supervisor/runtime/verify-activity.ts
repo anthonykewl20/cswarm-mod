@@ -6,9 +6,11 @@
 //
 //   - the verify-group journal: while a command's group may be alive, a record of it sits in
 //     `.swarm/verify-groups/<pgid>.json` (its owner's pid and start ticks, the group leader's start
-//     ticks). The runner removes the record once it has reaped the group. A supervisor's start calls
+//     ticks, the boot, and a random marker every process of the run carries in its environment). The
+//     runner removes the record once it has reaped the group. A supervisor's start calls
 //     `startVerifyGroupJournal(repoRoot)`, which kills the groups that dead owners left behind and then
-//     journals this process's own runs (any run whose cwd is inside the repo);
+//     journals this process's own runs (any run whose cwd is inside the repo). A group is killed only
+//     when it is positively the recorded one: never on its id alone;
 //   - `runVerifyActivity`: the runner inside runActivity, with a deadline past the runner's own and a
 //     caller cancel that kills the group. A verify is never retried here (red is the task's fault).
 //
@@ -17,13 +19,14 @@
 import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { isProcessAlive, ownProcessStartTicks, processStartTicks } from '../board-store'
-import { DEFAULT_TIMEOUT_MS, KILL_GRACE_MS, runDeterministicCommand, setProcessGroupRecorder } from '../deterministic-runner'
+import { DEFAULT_TIMEOUT_MS, KILL_GRACE_MS, VERIFY_GROUP_MARKER_ENV, runDeterministicCommand, setProcessGroupRecorder } from '../deterministic-runner'
 import type { DeterministicRunOptions, DeterministicRunResult, ProcessGroupStart } from '../deterministic-runner'
 import { DEFAULT_NON_RETRYABLE, runActivity } from './activity'
 import type { Activity, ActivityResult, RetryPolicy, RunOptions } from './activity'
 
 export const VERIFY_GROUPS_DIR = 'verify-groups'
-export const VERIFY_GROUP_SCHEMA = 'cswarm-verify-group/1'
+export const VERIFY_GROUP_SCHEMA = 'cswarm-verify-group/2'
+const MARKER = /^[0-9a-f]{32}$/
 /** The activity's deadline runs this long past the runner's own timeout, so the runner's timeout (exit 124, its digest) rules. */
 export const VERIFY_ACTIVITY_GRACE_MS = KILL_GRACE_MS + 5_000
 /** One attempt: a red verify is the task's fault, and a timed-out one would only time out again. */
@@ -32,8 +35,12 @@ export const VERIFY_RETRY: RetryPolicy = { initialMs: 0, factor: 1, maxMs: 0, ma
 export type VerifyGroupRecord = {
   schema: typeof VERIFY_GROUP_SCHEMA
   pgid: number
-  /** Linux: the group leader's start ticks, so a reused pid is told apart. */
+  /** The `CSWARM_VERIFY_GROUP` value every process of the run inherits. */
+  marker: string
+  /** Linux: the group leader's start ticks, so a reused pid is told apart. Without them nothing is ever killed. */
   leader_start_ticks?: number
+  /** Linux: the boot the record was made in; a record of another boot names no live process. */
+  boot_id?: string
   owner_pid: number
   owner_start_ticks?: number
   cmd: string
@@ -48,8 +55,10 @@ export type VerifyGroupReap = {
   killed: number[]
   /** Records of a live owner (another running supervisor), kept. */
   live: number[]
-  /** Records dropped without a kill: the group is gone, its id was reused, or the record is unreadable. */
+  /** Records dropped without a kill: the group is gone or not positively the recorded one, or the record is unreadable. */
   cleared: string[]
+  /** Entries that could not be read or removed (left in place; the rest of the reap goes on). */
+  failed: string[]
 }
 
 /** `<repo>/.swarm/verify-groups`. */
@@ -65,13 +74,56 @@ function realOrResolved(path: string): string {
   }
 }
 
-function groupExists(pgid: number): boolean {
+function bootId(): string | undefined {
   try {
-    process.kill(-pgid, 0)
-    return true
-  } catch (error) {
-    return (error as { code?: string }).code === 'EPERM'
+    return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || undefined
+  } catch {
+    return undefined
   }
+}
+
+/** Live (non-zombie) members of process group `pgid`, from /proc (none where /proc is absent). */
+function groupMembers(pgid: number): number[] {
+  let names: string[]
+  try {
+    names = readdirSync('/proc')
+  } catch {
+    return []
+  }
+  const members: number[] = []
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue
+    try {
+      const stat = readFileSync(`/proc/${name}/stat`, 'utf8')
+      // Fields 3.. follow comm's last ')': state, ppid, pgrp.
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+      if (fields[0] !== 'Z' && Number(fields[2]) === pgid) members.push(Number(name))
+    } catch {
+      // Gone, or not ours to read.
+    }
+  }
+  return members
+}
+
+function carriesMarker(pid: number, marker: string): boolean {
+  try {
+    return readFileSync(`/proc/${pid}/environ`, 'latin1').split('\0').includes(`${VERIFY_GROUP_MARKER_ENV}=${marker}`)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The recorded group is positively alive: its leader is the very process recorded (pid and start
+ * ticks), or a live member of the group carries the run's marker. With no recorded ticks (no /proc)
+ * the group can never be told apart from a stranger reusing its id, so it is never judged ours.
+ */
+function isRecordedGroup(record: VerifyGroupRecord): boolean {
+  if (record.leader_start_ticks === undefined) return false
+  const boot = bootId()
+  if (record.boot_id !== undefined && boot !== undefined && record.boot_id !== boot) return false
+  if (processStartTicks(record.pgid) === record.leader_start_ticks) return true
+  return groupMembers(record.pgid).some(pid => carriesMarker(pid, record.marker))
 }
 
 export function parseVerifyGroupRecord(text: string): VerifyGroupRecord | undefined {
@@ -86,18 +138,20 @@ export function parseVerifyGroupRecord(text: string): VerifyGroupRecord | undefi
   const positive = (field: unknown): boolean => Number.isSafeInteger(field) && (field as number) > 1
   const ticks = (field: unknown): boolean => field === undefined || (Number.isSafeInteger(field) && (field as number) >= 0)
   if (record.schema !== VERIFY_GROUP_SCHEMA || !positive(record.pgid) || !positive(record.owner_pid)) return undefined
+  if (typeof record.marker !== 'string' || !MARKER.test(record.marker)) return undefined
+  if (record.boot_id !== undefined && typeof record.boot_id !== 'string') return undefined
   if (!ticks(record.leader_start_ticks) || !ticks(record.owner_start_ticks)) return undefined
   return record as unknown as VerifyGroupRecord
 }
 
 /**
- * Kills the verify groups that dead owners left in `dir`. A record whose owner still runs is kept; one
- * whose group is gone, or whose leader pid now names another process (the group died and the id was
- * reused), is only dropped. A group id cannot be reused while any member of the group lives, so a group
- * that still exists under a dead or matching leader is the recorded one.
+ * Kills the verify groups that dead owners left in `dir`. A record whose owner still runs is kept. A
+ * record of a dead owner is always dropped, and its group is killed only when it is positively the
+ * recorded one (isRecordedGroup); a group id reused by an unrelated process group is never signalled.
+ * One bad entry never stops the reap of the others.
  */
 export function reapLeftoverVerifyGroups(dir: string, kill: (pgid: number) => void = pgid => process.kill(-pgid, 'SIGKILL')): VerifyGroupReap {
-  const reap: VerifyGroupReap = { killed: [], live: [], cleared: [] }
+  const reap: VerifyGroupReap = { killed: [], live: [], cleared: [], failed: [] }
   let names: string[]
   try {
     names = readdirSync(dir)
@@ -105,44 +159,51 @@ export function reapLeftoverVerifyGroups(dir: string, kill: (pgid: number) => vo
     return reap
   }
   for (const name of names.sort()) {
-    const path = join(dir, name)
-    if (!name.endsWith('.json')) {
-      // A temp file of a write the owner never renamed: only a dead owner leaves one behind for long.
-      if (name.includes('.tmp-') && !isProcessAlive(Number(name.split('.tmp-')[1]))) rmSync(path, { force: true })
-      continue
-    }
-    let record: VerifyGroupRecord | undefined
     try {
-      record = parseVerifyGroupRecord(readFileSync(path, 'utf8'))
+      reapEntry(dir, name, kill, reap)
     } catch {
-      record = undefined
+      reap.failed.push(name)
     }
-    if (record === undefined) {
-      rmSync(path, { force: true })
-      reap.cleared.push(name)
-      continue
-    }
-    if (isProcessAlive(record.owner_pid, record.owner_start_ticks)) {
-      reap.live.push(record.pgid)
-      continue
-    }
-    const leaderTicks = processStartTicks(record.pgid)
-    const reused = record.leader_start_ticks !== undefined && leaderTicks !== undefined && leaderTicks !== record.leader_start_ticks
-    if (!reused && groupExists(record.pgid)) {
-      try {
-        kill(record.pgid)
-        reap.killed.push(record.pgid)
-      } catch {
-        // Gone between the check and the kill.
-      }
-    }
-    if (!reap.killed.includes(record.pgid)) reap.cleared.push(name)
-    rmSync(path, { force: true })
   }
   return reap
 }
 
-/** Repo roots (real paths) whose `.swarm/verify-groups` journals this process's runs. */
+function reapEntry(dir: string, name: string, kill: (pgid: number) => void, reap: VerifyGroupReap): void {
+  const path = join(dir, name)
+  if (!name.endsWith('.json')) {
+    // A temp file of a write the owner never renamed: only a dead owner leaves one behind for long.
+    if (name.includes('.tmp-') && !isProcessAlive(Number(name.split('.tmp-')[1]))) rmSync(path, { force: true })
+    return
+  }
+  const record = parseVerifyGroupRecord(readFileSync(path, 'utf8'))
+  if (record === undefined) {
+    rmSync(path, { force: true })
+    reap.cleared.push(name)
+    return
+  }
+  if (isProcessAlive(record.owner_pid, record.owner_start_ticks)) {
+    reap.live.push(record.pgid)
+    return
+  }
+  let killed = false
+  if (isRecordedGroup(record)) {
+    try {
+      kill(record.pgid)
+      killed = true
+    } catch {
+      // Gone between the check and the kill.
+    }
+  }
+  rmSync(path, { force: true })
+  if (killed) reap.killed.push(record.pgid)
+  else reap.cleared.push(name)
+}
+
+/**
+ * Repo roots (real paths) whose `.swarm/verify-groups` journals this process's runs. Like the runner's
+ * recorder it only grows for the life of the process: a supervisor runs one repo, and a root whose
+ * `.swarm` is gone is skipped at record time (no directory is ever recreated there).
+ */
 const journaledRoots = new Set<string>()
 
 function journalOf(cwd: string): string | undefined {
@@ -165,10 +226,13 @@ function recordVerifyGroup(group: ProcessGroupStart): (() => void) | undefined {
   }
   const ownerTicks = ownProcessStartTicks()
   const leaderTicks = processStartTicks(group.pgid)
+  const boot = bootId()
   const record: VerifyGroupRecord = {
     schema: VERIFY_GROUP_SCHEMA,
     pgid: group.pgid,
+    marker: group.marker,
     ...(leaderTicks === undefined ? {} : { leader_start_ticks: leaderTicks }),
+    ...(boot === undefined ? {} : { boot_id: boot }),
     owner_pid: process.pid,
     ...(ownerTicks === undefined ? {} : { owner_start_ticks: ownerTicks }),
     cmd: group.cmd.slice(0, 500),
@@ -193,7 +257,7 @@ function recordVerifyGroup(group: ProcessGroupStart): (() => void) | undefined {
  * journals every later run of this process whose cwd is inside `repoRoot`. Never throws.
  */
 export function startVerifyGroupJournal(repoRoot: string, kill?: (pgid: number) => void): VerifyGroupReap {
-  let reap: VerifyGroupReap = { killed: [], live: [], cleared: [] }
+  let reap: VerifyGroupReap = { killed: [], live: [], cleared: [], failed: [] }
   try {
     reap = reapLeftoverVerifyGroups(verifyGroupDir(repoRoot), kill)
   } catch {

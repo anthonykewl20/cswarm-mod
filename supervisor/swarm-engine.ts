@@ -1111,7 +1111,9 @@ export class SwarmEngine {
    * own groups are journaled from here on, so the next start can do the same for them.
    */
   private startVerifyGroups(): void {
-    startVerifyGroupJournal(this.repoRoot)
+    const reap = startVerifyGroupJournal(this.repoRoot)
+    // Said on stderr (stdout stays the command's): a start that killed processes is never silent.
+    if (reap.killed.length > 0) process.stderr.write(`cswarm: killed ${reap.killed.length} leftover verify process group(s) of a dead supervisor: pgid ${reap.killed.join(', ')}\n`)
   }
 
   /**

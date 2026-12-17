@@ -5,7 +5,7 @@
 // stripping, framework-frame folding, a <=160-byte pass receipt and a <=2,000-byte failure digest
 // that always points at the raw 0600 log.
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { constants as osConstants } from 'node:os'
@@ -772,8 +772,14 @@ export function swarmRelativeLogPath(logPath: string): string {
   return displayLogPath(logPath, dirname(logPath))
 }
 
+/**
+ * v0.2 #22: every process of a journaled run carries `CSWARM_VERIFY_GROUP=<marker>` in its environment
+ * (children inherit it), so a reaper can tell the recorded group from an unrelated one that reuses its id.
+ */
+export const VERIFY_GROUP_MARKER_ENV = 'CSWARM_VERIFY_GROUP'
+
 /** v0.2 #22: one running command's process group, as handed to the recorder. */
-export type ProcessGroupStart = { pgid: number; cmd: string; cwd: string; logPath: string }
+export type ProcessGroupStart = { pgid: number; marker: string; cmd: string; cwd: string; logPath: string }
 /** Records a started group; returns the release called once the group is reaped. Must not throw. */
 export type ProcessGroupRecorder = (group: ProcessGroupStart) => (() => void) | undefined
 
@@ -852,15 +858,18 @@ export async function runDeterministicCommand(options: DeterministicRunOptions):
   let killTimer: ReturnType<typeof setTimeout> | undefined
   let fdOpen = true
 
+  // #22: a marker only while a recorder journals the run; otherwise the env is unchanged.
+  const marker = processGroupRecorder === undefined ? undefined : randomBytes(16).toString('hex')
+  const env = withWorktreeUvNoSync(withPythonPathPrefix(withPathPrefix(buildRunnerEnv(options.env ?? process.env, cwd), options.prependPath ?? []), options.pythonPath ?? []), cwd)
   const child = spawn('/bin/sh', ['-c', withWorktreeViteCache(options.cmd, cwd)], {
     cwd,
     detached: true,
-    env: withWorktreeUvNoSync(withPythonPathPrefix(withPathPrefix(buildRunnerEnv(options.env ?? process.env, cwd), options.prependPath ?? []), options.pythonPath ?? []), cwd),
+    env: marker === undefined ? env : { ...env, [VERIFY_GROUP_MARKER_ENV]: marker },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const pid = child.pid
   // #22: the group is journaled while it may be alive (released below, once it is reaped).
-  const releaseGroup = pid === undefined ? () => {} : recordGroup({ pgid: pid, cmd: options.cmd, cwd, logPath })
+  const releaseGroup = pid === undefined || marker === undefined ? () => {} : recordGroup({ pgid: pid, marker, cmd: options.cmd, cwd, logPath })
 
   const terminate = (): void => {
     if (pid === undefined || killTimer !== undefined) return
