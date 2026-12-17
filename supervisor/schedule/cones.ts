@@ -8,13 +8,22 @@
 // - started and unfinished (it holds its footprint): it is cancelled, `CANCEL { reason: CONE_OF <root> }`.
 //   With the DAG ready-set's discipline this happens only under `milestone` scope: a dependent cannot
 //   start before the root merges, and no task overlapping the root can start while the root holds its
-//   footprint, which it does until it fails. CANCELLED is final in the #39 table.
-//   So under `milestone` scope a cone-cancelled task, and every task depending on it, cannot run again
-//   after the root's redrive; re-queueing them is #181.
+//   footprint, which it does until it fails.
+//   The root's redrive re-queues them (#181): `coneRequeues` names every task cancelled `CONE_OF
+//   <root>`, and each moves CANCELLED -> QUEUED by `REQUEUED { reason: CONE_OF <root> }`.
 // - not started (QUEUED, READY): it is parked. Parking is derived, never written: a not-started task
 //   is parked while some failed task's cone covers it, so `readyOutsideCones` holds it back. The
 //   root's redrive (`/milestone redrive`, QUARANTINED -> QUEUED; an answer, NEEDS_USER -> QUEUED) is
 //   therefore all it takes to re-queue its cone: `redriveReleases` names what it frees.
+//
+// Decision (#181): a reason-gated CANCELLED -> QUEUED move, not re-planning the tasks as new ones.
+// Re-planning would mint new task ids, so every dependent's `deps`, the DAG, the footprint index and
+// the batch's task list would need rewriting, and the cancelled task's attempt count (which keeps
+// attempt-scoped ids unique) would restart. The move keeps the task's id and history, so its
+// dependents wait on it unchanged. It stays out of the status table (shared/status.ts): CANCELLED is
+// still terminal and not resumable, so a cone-cancelled task never opens a cone (`opensCone`) and
+// every other CANCELLED (an operator's CANCEL, a SPLIT parent, another root's cone) stays final;
+// only the task state's `cancel_reason`, matched by the REQUEUED reason, opens the way out.
 //
 // Overlap is the DAG's: two tasks overlap when they share a footprint key (dag.ts `DagTask.footprint`,
 // built by footprint.ts `footprintKeys`, which encodes `footprintsConflict` as shared keys).
@@ -22,8 +31,8 @@
 // Pure: no fs, no git, no clock, no randomness, and no input is changed. Every list follows the order
 // the graph was built in, so the same input always gives the same output.
 
-import { holdsTaskFootprint, isActive, isResumable, isTaskAwaitingStart } from '../../shared/status'
-import type { TaskStatus } from '../../shared/status'
+import { coneCancelReason, holdsTaskFootprint, isActive, isConeRequeueable, isResumable, isTaskAwaitingStart } from '../../shared/status'
+import type { TaskState, TaskStatus } from '../../shared/status'
 import { readySet } from './dag'
 import type { ReadyProjection, TaskDag } from './dag'
 
@@ -32,7 +41,10 @@ export type FailureScope = 'cone' | 'milestone'
 export const DEFAULT_FAILURE_SCOPE: FailureScope = 'cone'
 
 /** The reason a cone member is cancelled or parked with. */
-export const coneReason = (root: string): string => `CONE_OF ${root}`
+export const coneReason = (root: string): string => coneCancelReason(root)
+
+/** What a redrive reads: the ready projection plus each task's cancel reason (the kernel projection has both). */
+export type ConeProjection = { readonly task_states: Readonly<Record<string, Pick<TaskState, 'status' | 'cancel_reason'>>> }
 
 /** A cone asked for a task the graph does not have. */
 export class ConeError extends Error {
@@ -153,14 +165,50 @@ export function readyOutsideCones(dag: TaskDag, projection: ReadyProjection, sco
 }
 
 /**
- * The parked tasks that redriving (or answering) `root` frees, in graph order: parked now, and not
- * parked once the root is QUEUED again. A task another failed task's cone also covers stays parked.
- * Empty when the root is not QUARANTINED or NEEDS_USER. Throws ConeError for an unknown root.
+ * The tasks cancelled `CONE_OF <root>` (a `milestone` scope fail-fast, `planFailureCone`'s `cancel`)
+ * that the root's redrive re-queues, in graph order: each takes `REQUEUED { reason: coneReason(root) }`
+ * (CANCELLED -> QUEUED). Whatever the root's status now, so it may be asked before or after the
+ * root's own requeue. Throws ConeError for an unknown root.
  */
-export function redriveReleases(dag: TaskDag, projection: ReadyProjection, root: string, scope: FailureScope = DEFAULT_FAILURE_SCOPE): string[] {
+export function coneRequeues(dag: TaskDag, projection: ConeProjection, root: string): string[] {
+  if (!dag.nodes.has(root)) throw new ConeError(root)
+  const reason = coneReason(root)
+  const states = projection.task_states as Readonly<Record<string, Pick<TaskState, 'status' | 'cancel_reason'> | undefined>>
+  return dag.order.filter(id => {
+    const state = Object.prototype.hasOwnProperty.call(states, id) ? states[id] : undefined
+    return state !== undefined && isConeRequeueable(state, reason)
+  })
+}
+
+/** Tasks that can never start: a dependency, direct or transitive, is CANCELLED (final). O(V + E). */
+function blockedForever(dag: TaskDag, projection: ReadyProjection): Set<string> {
+  const dependents = dependentsOf(dag)
+  const blocked = new Set<string>()
+  const stack = dag.order.filter(id => statusIn(projection, id) === 'CANCELLED').flatMap(id => dependents.get(id) ?? [])
+  while (stack.length > 0) {
+    const id = stack.pop() as string
+    if (blocked.has(id)) continue
+    blocked.add(id)
+    stack.push(...(dependents.get(id) ?? []))
+  }
+  return blocked
+}
+
+/**
+ * The parked tasks that redriving (or answering) `root` frees, in graph order: parked now, not
+ * parked once the root and its `coneRequeues` are QUEUED again, and able to start then: no
+ * dependency, direct or transitive, stays CANCELLED (#181). A task another failed task's cone also
+ * covers stays parked. Empty when the root is not QUARANTINED or NEEDS_USER. Throws ConeError for an
+ * unknown root.
+ */
+export function redriveReleases(dag: TaskDag, projection: ConeProjection, root: string, scope: FailureScope = DEFAULT_FAILURE_SCOPE): string[] {
   if (!dag.nodes.has(root)) throw new ConeError(root)
   if (!opensCone(statusIn(projection, root))) return []
   const before = parkedTasks(dag, projection, scope)
-  const after = parkedTasks(dag, { task_states: { ...projection.task_states, [root]: { status: 'QUEUED' } } }, scope)
-  return [...before.keys()].filter(id => !after.has(id))
+  const requeued: Record<string, { status: TaskStatus }> = { [root]: { status: 'QUEUED' } }
+  for (const id of coneRequeues(dag, projection, root)) requeued[id] = { status: 'QUEUED' }
+  const afterProjection: ReadyProjection = { task_states: { ...projection.task_states, ...requeued } }
+  const after = parkedTasks(dag, afterProjection, scope)
+  const blocked = blockedForever(dag, afterProjection)
+  return [...before.keys()].filter(id => !after.has(id) && !blocked.has(id))
 }

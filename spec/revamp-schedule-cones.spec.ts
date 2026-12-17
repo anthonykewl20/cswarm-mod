@@ -2,16 +2,16 @@
 // task states: a failed task's cone is exactly its transitive dependents plus the tasks sharing a
 // footprint key with it, and nothing outside the cone is cancelled or parked. Driven through the real
 // task machine: independent tasks keep running, a redrive re-queues the cone, `milestone` scope is
-// fail-fast. No model, no network, no clock.
+// fail-fast, and its redrive re-queues the cone-cancelled tasks (#181). No model, no network, no clock.
 import { beforeAll, describe, expect, it } from 'vitest'
 
 import type { CswarmEvent } from '../shared/events'
-import { TASK_STATUSES } from '../shared/status'
+import { canTransition, isResumable, TASK_STATUSES } from '../shared/status'
 import type { TaskStatus } from '../shared/status'
 import { openTaskMachine } from '../supervisor/exec/task-machine'
 import type { TaskEventSink, TaskMachine } from '../supervisor/exec/task-machine'
 import { project } from '../supervisor/kernel/project'
-import { failureCone, parkedTasks, planFailureCone, readyOutsideCones, redriveReleases } from '../supervisor/schedule/cones'
+import { coneReason, coneRequeues, failureCone, parkedTasks, planFailureCone, readyOutsideCones, redriveReleases } from '../supervisor/schedule/cones'
 import type { FailureScope } from '../supervisor/schedule/cones'
 import { buildDag, readySet } from '../supervisor/schedule/dag'
 import type { DagTask } from '../supervisor/schedule/dag'
@@ -244,5 +244,110 @@ describe('#49 failure cones on the task machine', () => {
     expect(readyOutsideCones(dag, { task_states: machine.states() }, 'milestone')).toEqual([])
     // The default scope leaves I running.
     expect(planFailureCone(dag, projection, 'A').cancel).toEqual([])
+  })
+})
+
+describe('#181 a milestone-scope redrive re-queues the cone-cancelled tasks', () => {
+  // A fails under milestone scope while I runs: I is cancelled CONE_OF A, and K depends on I.
+  const graph: DagTask[] = [
+    { task_id: 'A', deps: [], footprint: ['k:a'] },
+    { task_id: 'B', deps: ['A'], footprint: ['k:b'] },
+    { task_id: 'I', deps: [], footprint: ['k:i'] },
+    { task_id: 'J', deps: [], footprint: ['k:j'] },
+    { task_id: 'K', deps: ['I'], footprint: ['k:k'] },
+  ]
+
+  function failFast(): { dag: ReturnType<typeof buildDag>; machine: TaskMachine; sink: ReturnType<typeof memorySink> } {
+    const dag = buildDag(graph)
+    const sink = memorySink()
+    const machine = openTaskMachine(sink)
+    for (const task of graph) machine.apply(task.task_id, { type: 'PLANNED' })
+    start(machine, 'A')
+    start(machine, 'I')
+    machine.apply('A', { type: 'QUARANTINE', failure: FAILURE })
+    const plan = planFailureCone(dag, project(sink.events), 'A', 'milestone')
+    expect(plan.cancel).toEqual(['I'])
+    for (const id of plan.cancel) machine.apply(id, { type: 'CANCEL', reason: plan.reason })
+    return { dag, machine, sink }
+  }
+
+  it('the redrive re-queues every CONE_OF task, it runs again, and its dependents start', () => {
+    const { dag, machine, sink } = failFast()
+    expect(coneRequeues(dag, project(sink.events), 'A')).toEqual(['I'])
+    expect(redriveReleases(dag, project(sink.events), 'A', 'milestone')).toEqual(['B', 'J', 'K'])
+
+    machine.apply('A', { type: 'REQUEUED', reason: 'redrive' })
+    for (const id of coneRequeues(dag, { task_states: machine.states() }, 'A')) machine.apply(id, { type: 'REQUEUED', reason: coneReason('A') })
+    expect(machine.state('I')).toMatchObject({ status: 'QUEUED', attempt: 1, ladder_step: 0 })
+    expect(machine.state('I')).not.toHaveProperty('cancel_reason')
+    // The log replays the same requeue.
+    expect(project(sink.events).task_states.I).toEqual(machine.state('I'))
+    expect(readyOutsideCones(dag, { task_states: machine.states() }, 'milestone')).toEqual(['A', 'I', 'J'])
+
+    start(machine, 'I')
+    merge(machine, 'I')
+    expect(machine.state('I')?.attempt).toBe(2)
+    expect(readyOutsideCones(dag, { task_states: machine.states() }, 'milestone')).toEqual(['A', 'J', 'K'])
+  })
+
+  it('only a CONE_OF cancel of the redriven root leaves CANCELLED; every other CANCELLED stays final', async () => {
+    const { dag, machine } = failFast()
+    // A cone-cancelled task is not a cone root: CANCELLED is still terminal and not resumable.
+    expect(isResumable('task', 'CANCELLED')).toBe(false)
+    expect(canTransition('task', 'CANCELLED', 'QUEUED')).toBe(false)
+    expect(parkedTasks(dag, { task_states: { I: machine.state('I')!, J: machine.state('J')! } }, 'milestone').size).toBe(0)
+
+    // An operator's cancel, and a split parent, stay final.
+    // The reason is longer than the CONE_OF prefix, so only the prefix check refuses it.
+    machine.apply('J', { type: 'CANCEL', reason: 'operator cancel' })
+    await expectFailure(() => machine.apply('J', { type: 'REQUEUED', reason: 'operator cancel' }), 'INVARIANT', 'INVARIANT')
+    await expectFailure(() => machine.apply('J', { type: 'REQUEUED', reason: coneReason('A') }), 'INVARIANT', 'INVARIANT')
+    const split = openTaskMachine(memorySink())
+    split.apply('P', { type: 'PLANNED' })
+    start(split, 'P')
+    split.apply('P', { type: 'REDECOMPOSE', failure: FAILURE })
+    split.apply('P', { type: 'SPLIT', children: ['P-1'] })
+    await expectFailure(() => split.apply('P', { type: 'REQUEUED', reason: coneReason('A') }), 'INVARIANT', 'INVARIANT')
+    expect(coneRequeues(dag, { task_states: machine.states() }, 'A')).toEqual(['I'])
+
+    // The cone-cancelled task needs its own root's reason, then moves.
+    await expectFailure(() => machine.apply('I', { type: 'REQUEUED', reason: coneReason('J') }), 'INVARIANT', 'INVARIANT')
+    await expectFailure(() => machine.apply('I', { type: 'REQUEUED', reason: 'redrive' }), 'INVARIANT', 'INVARIANT')
+    expect(machine.apply('I', { type: 'REQUEUED', reason: coneReason('A') }).status).toBe('QUEUED')
+    expect(machine.state('J')?.status).toBe('CANCELLED')
+  })
+
+  it('redriveReleases leaves out a task whose dependency stays CANCELLED', () => {
+    const { dag, machine } = failFast()
+    // B's root is A; K waits on I, which is now cancelled for a reason no redrive undoes.
+    const states = { ...machine.states(), I: { status: 'CANCELLED' as const, cancel_reason: 'operator' } }
+    expect(coneRequeues(dag, { task_states: states }, 'A')).toEqual([])
+    // A task cancelled in another root's cone is not requeued by A's redrive.
+    const otherRoot = { ...machine.states(), I: { status: 'CANCELLED' as const, cancel_reason: coneReason('J') } }
+    expect(coneRequeues(dag, { task_states: otherRoot }, 'A')).toEqual([])
+    expect(coneRequeues(dag, { task_states: otherRoot }, 'J')).toEqual(['I'])
+    expect(redriveReleases(dag, { task_states: states }, 'A', 'milestone')).toEqual(['B', 'J'])
+  })
+
+  it('property: every released task can start once its deps merge; no released task has a CANCELLED dependency after the redrive', () => {
+    for (let seed = 1; seed <= 300; seed++) {
+      const rand = prng(seed)
+      const tasks = randomDag(rand)
+      const dag = buildDag(tasks)
+      const states: Record<string, { status: TaskStatus; cancel_reason?: string }> = randomStates(rand, tasks)
+      const root = pick(rand, tasks).task_id
+      states[root] = { status: 'QUARANTINED' }
+      for (const id of dag.order) if (states[id]?.status === 'CANCELLED' && rand() < 0.5) states[id] = { status: 'CANCELLED', cancel_reason: `CONE_OF ${root}` }
+      const scope: FailureScope = rand() < 0.5 ? 'milestone' : 'cone'
+      const requeue = coneRequeues(dag, { task_states: states }, root)
+      expect(requeue, `seed ${seed}`).toEqual(dag.order.filter(id => states[id]?.cancel_reason === `CONE_OF ${root}`))
+      const after: Record<string, { status: TaskStatus }> = { ...states, [root]: { status: 'QUEUED' } }
+      for (const id of requeue) after[id] = { status: 'QUEUED' }
+      const byId = new Map(tasks.map(task => [task.task_id, task]))
+      const stuck = (id: string): boolean => (byId.get(id)?.deps ?? []).some(dep => after[dep]?.status === 'CANCELLED' || stuck(dep))
+      const parkedAfter = parkedTasks(dag, { task_states: after }, scope)
+      const expected = [...parkedTasks(dag, { task_states: states }, scope).keys()].filter(id => !parkedAfter.has(id) && !stuck(id))
+      expect(redriveReleases(dag, { task_states: states }, root, scope), `seed ${seed}`).toEqual(expected)
+    }
   })
 })
