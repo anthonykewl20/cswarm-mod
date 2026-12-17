@@ -5,9 +5,13 @@
 //   - receipt rebinding and re-measure at a new head: a task whose signed receipt is genuine but was
 //     measured at another commit (every remaining task after a merge), or whose card the literal fix
 //     changed, is measured again at the plan's head by the deterministic measure_task (no model) and
-//     planned under its fresh receipt.
+//     planned under its fresh receipt;
+//   - v0.2 E7.13 (#225): a seam_contract whose upstream_files miss the one upstream task a file it
+//     edits imports from gets that task's imported files added (then re-measured like a literal fix).
 // Judgement calls stay with the model: an ambiguous paraphrase is left for DROPPED_LITERAL to refuse,
-// and a task that no longer fits at the head is reported as unfit (it must be split).
+// a seam with no invariant, more than one possible upstream owner or no import edge is left for
+// MISSING_SEAM to refuse, and a task that no longer fits at the head is reported as unfit (it must be split).
+import { seamGap } from '../gates/rules'
 import type { PlanCheckTask } from '../gates/rules'
 import { droppedLiteralParaphrases } from '../plan-check'
 
@@ -26,10 +30,12 @@ export type NormalizeInput = {
   /** The commit `task`'s receipt was measured at when every signed field still matches it; undefined when it is missing, forged or the task was edited after it. */
   receiptHeadOf(task: Record<string, unknown>): string | undefined
   measure: NormalizeMeasure
+  /** A file's 1-hop local imports (repoImportsOf); absent means no seam_contract is filled in. */
+  importsOf?: (path: string) => readonly string[]
 }
 
-/** One mechanical fix: `literal` re-spelled `from` -> `to`; `receipt` re-measured at `to` (the head), `from` the commit it was measured at. */
-export type NormalizeFix = { task_id: string; kind: 'literal' | 'receipt'; field?: string; from: string; to: string }
+/** One mechanical fix: `literal` re-spelled `from` -> `to`; `seam` upstream_files `from` -> `to` (comma-joined); `receipt` re-measured at `to` (the head), `from` the commit it was measured at. */
+export type NormalizeFix = { task_id: string; kind: 'literal' | 'seam' | 'receipt'; field?: string; from: string; to: string }
 
 /** A task whose genuine receipt was measured at another commit and that no longer fits at the head. */
 export type UnfitAtHead = { task_id: string; measured_at: string; verdict: string; measured_initial?: number; max_initial_allowed?: number }
@@ -102,9 +108,40 @@ export function normalizeLiterals(tasks: readonly Record<string, unknown>[], mis
   return { tasks: out, fixes }
 }
 
+/** shared/schemas.ts's cap on seam_contract.upstream_files: a fill that would pass it is left to the model. */
+const SEAM_UPSTREAM_MAX = 8
+
 /**
- * The normalized plan: literal spelling first, then every task whose genuine receipt was measured at
- * another commit, or whose fields the literal fix changed, measured again at `head` and bound to its
+ * v0.2 E7.13 (#225, audit F22): fills in seam_contract.upstream_files where MISSING_SEAM would refuse
+ * a seam it found through imports alone and every import edge leads to one upstream task: that
+ * task's imported files are added to what the card names. The invariant is the model's call, so a
+ * task with no seam_contract or a blank invariant is left as it is, as is a seam found through a
+ * shared file, one with more than one possible upstream owner, or one past the upstream_files cap.
+ * `carriers` resolve depends_on (merged or unfixable tasks) but are never rewritten.
+ */
+export function normalizeSeams(tasks: readonly Record<string, unknown>[], importsOf: (path: string) => readonly string[], carriers: readonly PlanCheckTask[] = []): { tasks: Record<string, unknown>[]; fixes: NormalizeFix[] } {
+  const plan = [...carriers, ...(tasks as unknown as PlanCheckTask[])]
+  const fixes: NormalizeFix[] = []
+  const out = tasks.map(task => {
+    const card = isRecord(task.spec_card) ? task.spec_card : undefined
+    const seam = isRecord(card?.seam_contract) ? card.seam_contract : undefined
+    if (card === undefined || seam === undefined || typeof seam.invariant !== 'string' || seam.invariant.trim() === '') return task
+    // The blank-invariant test above is defensive (the schema refuses an empty invariant, so no genuine
+    // receipt carries one); via !== 'import' is a live guard: a shared-file seam is not derived from imports.
+    const gap = seamGap(task as unknown as PlanCheckTask, { tasks: plan, importsOf })
+    if (gap === undefined || gap.via !== 'import' || new Set(gap.imports.map(edge => edge.owner)).size !== 1) return task
+    const named = strings(seam.upstream_files)
+    const upstream = [...new Set([...named, ...gap.imports.map(edge => edge.file)])]
+    if (upstream.length > SEAM_UPSTREAM_MAX) return task
+    fixes.push({ task_id: idOf(task), kind: 'seam', field: 'spec_card.seam_contract.upstream_files', from: named.join(', '), to: upstream.join(', ') })
+    return { ...task, spec_card: { ...card, seam_contract: { ...seam, upstream_files: upstream } } }
+  })
+  return { tasks: out, fixes }
+}
+
+/**
+ * The normalized plan: literal spelling first, then seam_contract upstream_files derived from imports, then every task whose genuine receipt was measured at
+ * another commit, or whose fields the literal or seam fix changed, measured again at `head` and bound to its
  * fresh receipt. A task whose receipt is not genuine is never touched (the plan check refuses it as
  * before), and a literal fix whose re-measure does not ADMIT is dropped. Measures run one at a time,
  * in plan order.
@@ -113,8 +150,11 @@ export async function normalizePlan(input: NormalizeInput): Promise<NormalizeRes
   const heads = input.tasks.map(task => input.receiptHeadOf(task))
   // Only a task the engine can rebind is respelled: a fix it could not re-measure would void a receipt that held.
   const fixable = input.tasks.filter((_task, index) => heads[index] !== undefined)
-  const respelled = normalizeLiterals(fixable, input.missionLiterals, [...input.carriers ?? [], ...(input.tasks.filter((_task, index) => heads[index] === undefined) as unknown as PlanCheckTask[])])
-  const fixedById = new Map(respelled.tasks.map(task => [idOf(task), task]))
+  const unfixable = input.tasks.filter((_task, index) => heads[index] === undefined) as unknown as PlanCheckTask[]
+  const respelled = normalizeLiterals(fixable, input.missionLiterals, [...input.carriers ?? [], ...unfixable])
+  const seamed = input.importsOf === undefined ? { tasks: respelled.tasks, fixes: [] } : normalizeSeams(respelled.tasks, input.importsOf, [...input.carriers ?? [], ...unfixable])
+  const cardFixes = [...respelled.fixes, ...seamed.fixes]
+  const fixedById = new Map(seamed.tasks.map(task => [idOf(task), task]))
   const fixes: NormalizeFix[] = []
   const unfit: UnfitAtHead[] = []
   const out: Record<string, unknown>[] = []
@@ -122,8 +162,8 @@ export async function normalizePlan(input: NormalizeInput): Promise<NormalizeRes
     const at = heads[index]
     const id = idOf(task)
     const fixed = fixedById.get(id) ?? task
-    const literalFixes = respelled.fixes.filter(fix => fix.task_id === id)
-    if (at === undefined || (at === input.head && literalFixes.length === 0)) {
+    const taskFixes = cardFixes.filter(fix => fix.task_id === id)
+    if (at === undefined || (at === input.head && taskFixes.length === 0)) {
       out.push(task)
       continue
     }
@@ -131,12 +171,12 @@ export async function normalizePlan(input: NormalizeInput): Promise<NormalizeRes
     const measured = await input.measure(candidate, input.head)
     if (measured.verdict === 'ADMIT' && typeof measured.receipt_hash === 'string') {
       out.push({ ...fixed, receipt_hash: measured.receipt_hash })
-      fixes.push(...literalFixes)
+      fixes.push(...taskFixes)
       if (at !== input.head) fixes.push({ task_id: id, kind: 'receipt', from: at, to: input.head })
       continue
     }
     if (at === input.head) {
-      // Only the literal fix needed a measure, and it no longer fits: the task stays as measured.
+      // Only the literal or seam fix needed a measure, and it no longer fits: the task stays as measured.
       out.push(task)
       continue
     }

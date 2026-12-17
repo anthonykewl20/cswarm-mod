@@ -183,6 +183,22 @@ function upstreamSources(closure: readonly PlanCheckTask[]): Set<string> {
 }
 
 /**
+ * v0.2 E7.13 (#225): a missing seam as data. `owner` and `files` are the seam the refusal names;
+ * `via` says how it was found (`edit`: the task edits or reads a file a dependency edits; `import`:
+ * a file it edits imports one). For `import`, `imports` lists every 1-hop import edge into a file
+ * its depends_on closure edits, one row per (file, owning task), so a caller can tell a seam with a
+ * single upstream task from an ambiguous one.
+ */
+export type SeamGap = {
+  task_id: string
+  owner: string
+  files: readonly string[]
+  via: 'edit' | 'import'
+  imports: readonly { file: string; owner: string }[]
+  message: string
+}
+
+/**
  * The first seam a task crosses (source files only): (b) a task in its depends_on closure edits a
  * source file it edits or reads, then (a) a source file it edits imports, 1 hop only, a source file
  * such a task edits. Docs, manifests, lockfiles, json/yml and .d.ts never are. A seam_contract
@@ -190,7 +206,7 @@ function upstreamSources(closure: readonly PlanCheckTask[]): Set<string> {
  * v0.2 E7.9 (#69, audit F26): computed on the dependency graph only, never on wave placement, so
  * re-packing a plan (a seam_contract's bytes change its measured size) cannot add or remove a seam.
  */
-function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly PlanCheckTask[]): string | undefined {
+export function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly PlanCheckTask[] = ctx.tasks ?? []): SeamGap | undefined {
   const id = task.task_id
   const named = task.spec_card?.seam_contract
   const closure = dependsOnClosure(task, tasks)
@@ -206,23 +222,43 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
   const touched = [...new Set([...list(task.edit_targets), ...list(task.read_only_refs)].map(filePathOf))].filter(isSource)
   for (const item of closure) {
     const shared = list(item.edit_targets).map(filePathOf).filter(path => isSource(path) && touched.includes(path))
-    if (shared.length > 0) return gap(`builds on ${item.task_id}'s ${shared.slice(0, 3).join(', ')}`, item.task_id, shared.slice(0, 3))
-  }
-  if (ctx.importsOf === undefined) return undefined
-  const editsOf = new Map<string, string>()
-  for (const item of closure) for (const path of list(item.edit_targets).map(filePathOf)) if (isSource(path) && !editsOf.has(path)) editsOf.set(path, item.task_id)
-  if (editsOf.size === 0) return undefined
-  for (const file of list(task.edit_targets).map(filePathOf).filter(isSource)) {
-    for (const imported of ctx.importsOf(file)) {
-      const owner = editsOf.get(imported)
-      if (owner === undefined) continue
-      // v0.1.17 live: an import alone is no dependency. When the task's own depends_on put it after the
-      // owner, dropping that edge is a one-turn fix (receipts do not bind depends_on: no re-measure).
-      const drop = list(task.depends_on).includes(owner) ? `; or, if ${id} uses nothing ${owner} changes, drop ${owner} from depends_on (no re-measure: file-disjoint tasks share a wave)` : ''
-      return `${gap(`${file} imports ${imported}, which its dependency ${owner} edits,`, owner, [imported])}${drop}`
+    if (shared.length > 0) {
+      const files = shared.slice(0, 3)
+      return { task_id: id, owner: item.task_id, files, via: 'edit', imports: [], message: gap(`builds on ${item.task_id}'s ${files.join(', ')}`, item.task_id, files) }
     }
   }
-  return undefined
+  if (ctx.importsOf === undefined) return undefined
+  const editsOf = new Map<string, string[]>()
+  for (const item of closure) {
+    for (const path of list(item.edit_targets).map(filePathOf)) {
+      if (!isSource(path)) continue
+      const owners = editsOf.get(path) ?? []
+      if (!owners.includes(item.task_id)) editsOf.set(path, [...owners, item.task_id])
+    }
+  }
+  if (editsOf.size === 0) return undefined
+  const imports: { file: string; owner: string; importer: string }[] = []
+  for (const file of list(task.edit_targets).map(filePathOf).filter(isSource)) {
+    for (const imported of ctx.importsOf(file)) {
+      for (const owner of editsOf.get(imported) ?? []) {
+        if (!imports.some(edge => edge.file === imported && edge.owner === owner)) imports.push({ file: imported, owner, importer: file })
+      }
+    }
+  }
+  const first = imports[0]
+  if (first === undefined) return undefined
+  const { file: imported, owner, importer } = first
+  // v0.1.17 live: an import alone is no dependency. When the task's own depends_on put it after the
+  // owner, dropping that edge is a one-turn fix (receipts do not bind depends_on: no re-measure).
+  const drop = list(task.depends_on).includes(owner) ? `; or, if ${id} uses nothing ${owner} changes, drop ${owner} from depends_on (no re-measure: file-disjoint tasks share a wave)` : ''
+  return {
+    task_id: id,
+    owner,
+    files: [imported],
+    via: 'import',
+    imports: imports.map(edge => ({ file: edge.file, owner: edge.owner })),
+    message: `${gap(`${importer} imports ${imported}, which its dependency ${owner} edits,`, owner, [imported])}${drop}`,
+  }
 }
 
 /** A repo path without its `:start-end` range, canonical when possible. */
@@ -273,13 +309,13 @@ export const INCOMPLETE_ERROR_PARTITION_RULE = rule<CardFacts, true>({
 
 // v0.1.16 audit (P0-1a, W1-A F1, F19): only source code is a seam: a file a depends_on upstream
 // edits, or a 1-hop import of a file such an upstream edits, listed or not (#69: never by wave).
-export const MISSING_SEAM_RULE = rule<CardFacts, string>({
+export const MISSING_SEAM_RULE = rule<CardFacts, SeamGap>({
   id: PLAN_CHECK_MISSING_SEAM,
   kind: 'invariant',
   sites: [...CARD_SITES, 'planner-prompt'],
   applies: facts => carded(facts) && facts.ctx.tasks !== undefined,
   check: ({ task, ctx }) => seamGap(task, ctx, ctx.tasks ?? []),
-  message: (_facts, gap) => gap,
+  message: (_facts, gap) => gap.message,
   promptText: `seam_contract ${SPEC_CARD_SEAM_SHAPE} when it builds on an earlier task (upstream_files: that task's edited source files it relies on, not tests; invariant: the contract it relies on; checks over its files then run in its wave, not the earlier one)`,
 })
 
