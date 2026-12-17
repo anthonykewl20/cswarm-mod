@@ -14,7 +14,7 @@
 //   audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]
 //   verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]
 //   mine-lints --repo <path> [--json]
-//   stats --repo <path> [--json]
+//   stats --repo <path> [--milestone <id>] [--json]
 //   plan-prep --repo <path> [--mission <json-path | ->] [--json]
 //   lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]
 //   trace <task-id | #ticket | n> --repo <path> [--json]   (a bare n: task n if one exists, else ticket n)
@@ -38,8 +38,9 @@ import { runGhRead } from './gh-read'
 import { auditDevopsFiles, formatAuditDigest } from './workflow-audit'
 import { verifyMain } from './verify-ledger'
 import { mineLintProposals } from './mine-lints'
-import { advisoryStats, formatAdvisoryStats } from './advisory-stats'
+import { formatAdvisoryStats } from './advisory-stats'
 import { appendModDebugLog, parseModDebugBatch } from './mod-debug-log'
+import { formatRepoStats, repoStats } from './obs/stats'
 import { formatTrace, parseTraceTarget, traceRepo } from './obs/trace'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
@@ -74,7 +75,7 @@ export const USAGE = [
   '       supervisor-cli audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]',
   '       supervisor-cli verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]',
   '       supervisor-cli mine-lints --repo <path> [--json]',
-  '       supervisor-cli stats --repo <path> [--json]',
+  '       supervisor-cli stats --repo <path> [--milestone <id>] [--json]',
   '       supervisor-cli plan-prep --repo <path> [--mission <json-path | ->] [--json]',
   '       supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]',
   '       supervisor-cli trace <task-id | #ticket | n> --repo <path> [--json]   (bare n: task n if it exists, else ticket #n)',
@@ -465,13 +466,15 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       return 0
     }
     if (command === 'stats') {
-      // $0, offline, read-only (v0.2 E10.7b, #147): each advisory rule's precision, from
-      // .swarm/telemetry/advisories.jsonl against outcomes.jsonl. Never writes a file.
+      // $0, offline, read-only (v0.2 E10.7b #147, E13.2 #100): each advisory rule's precision, from
+      // .swarm/telemetry/advisories.jsonl against outcomes.jsonl, and from the kernel event logs the
+      // failure codes by class, ladder rung outcomes, cost by role and per-batch success. Never writes a file.
       const { rest: valued, on } = takeSwitches(rest, ['--json'])
-      const flags = parseFlags(valued, ['--repo'], ['--repo'])
-      const stats = advisoryStats(resolveRepoRoot(flags['--repo'] as string))
-      if (on.has('--json')) write({ ok: true, advisories: stats.advisories, malformed_lines: stats.malformed_lines, rules: stats.rules })
-      else process.stdout.write(`${formatAdvisoryStats(stats).join('\n')}\n`)
+      const flags = parseFlags(valued, ['--repo', '--milestone'], ['--repo'])
+      const stats = repoStats(resolveRepoRoot(flags['--repo'] as string), flags['--milestone'] === undefined ? {} : { milestone: flags['--milestone'] })
+      const { advisories, ...report } = stats
+      if (on.has('--json')) write({ ok: true, advisories: advisories.advisories, malformed_lines: advisories.malformed_lines, rules: advisories.rules, ...report })
+      else process.stdout.write(`${formatRepoStats(stats, formatAdvisoryStats(advisories)).join('\n')}\n`)
       return 0
     }
     if (command === 'plan-prep') {
