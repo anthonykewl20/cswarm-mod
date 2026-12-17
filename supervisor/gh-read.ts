@@ -164,7 +164,7 @@ export async function runGhReadJson(options: GhReadOptions): Promise<GhReadJsonR
   const { result, secrets } = await ghQuery({ ...options, maxOutputBytes: max }, true)
   if (!result.ok) return { ok: false, code: result.code, message: result.output === undefined || result.output === '' ? result.message : `${result.message}: ${result.output.split('\n')[0] ?? ''}` }
   const query = `gh ${result.argv.slice(0, 2).join(' ')}`
-  if (result.truncated) return { ok: false, code: 'GH_ANSWER_TOO_LARGE', message: `${query} answered more than ${max} bytes; narrow the import` }
+  if (result.truncated) return { ok: false, code: 'GH_ANSWER_TOO_LARGE', message: `${query} answered more than ${max} bytes; narrow the query` }
   let value: unknown
   try {
     value = JSON.parse(result.output) as unknown
