@@ -8,6 +8,7 @@
 
 import { classOfCode, ERROR_CLASSES } from '../../shared/errors'
 import type { ErrorClass } from '../../shared/errors'
+import { truncateDeterministic } from '../circuit-breaker'
 
 /** The least a task must carry for the pipeline: its id names it in events. */
 export type GateTask = { task_id: string }
@@ -50,6 +51,13 @@ export function fail(code: string, digest: string, files: readonly string[] = []
 }
 
 export const waive = (reason: string): Waive => ({ outcome: 'waive', reason })
+
+/** #26: text on one line (control and bidi characters as spaces), cut to `max` as the engine's stop reasons are. */
+export function gateLine(text: string, max: number): string {
+  // eslint-disable-next-line no-control-regex
+  const flat = text.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim()
+  return truncateDeterministic(flat === '' ? '-' : flat, max)
+}
 
 /** Why a value is not a well-formed GateResult, or undefined when it is one. */
 export function gateResultProblem(value: unknown): string | undefined {
