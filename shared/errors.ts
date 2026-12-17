@@ -62,6 +62,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     // measure-task in exact mode: count_tokens still failed after its retries; measure again (#36).
     'UNKNOWN_RETRY',
     'VERIFY_LOCKED',
+    // #27: a proof gate's unmutated control run timed out in its throwaway checkout (load, not the task).
+    'PROOF_CONTROL_TIMEOUT',
   ],
   USAGE_WINDOW: [
     'RATE_LIMITED',
@@ -358,6 +360,9 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'GATE_INVALID_RESULT',
     'GATE_THREW',
     'INVALID_GATE_PIPELINE',
+    // #27: a proof gate's verify is red unmutated in its throwaway checkout (an ignored file, git
+    // state): no mutant there proves anything, and every task of the repo would stop the same way.
+    'PROOF_CHECKOUT_DIVERGED',
     'E2E_MUST_SPLIT',
     'E2E_NO_TOOLS',
     'E2E_UNEXPECTED_AGENT',

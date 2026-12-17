@@ -2699,6 +2699,16 @@ export class SwarmEngine {
       else if (error instanceof Stop) verdict = { kind: 'STOP', stop: error }
       // #140: a gate run wrote into the main checkout's linked dependency dir: a re-runnable task fault, not BLOCKED.
       else if (error instanceof CswarmError && error.code === 'DEPENDENCY_DIR_WRITE') verdict = { kind: 'STOP', stop: new Stop('FAILED', `DEPENDENCY_DIR_WRITE: ${taskId}: ${oneLine(message, 300)}`, taskId) }
+      // #27: a proof gate's unmutated control run was red in its throwaway checkout (SYSTEMIC: the verify
+      // needs something a fresh copy lacks): BLOCKED, never a pass, and the worker's worktree is kept
+      // for inspection (/swarm-reset removes it).
+      else if (error instanceof CswarmError && error.code === 'PROOF_CHECKOUT_DIVERGED') {
+        keepWorktree = true
+        verdict = { kind: 'STOP', stop: new Stop('BLOCKED', `PROOF_CHECKOUT_DIVERGED: ${taskId}: ${oneLine(message, 300)}; the worktree .swarm/wt/${lease.workerId} is kept`, taskId) }
+      }
+      // #27: the control run timed out there (TRANSIENT: load, not the task): a re-runnable stop, never a
+      // pass. The worktree goes (its partial diff is saved) so --rerun-failed can make it again.
+      else if (error instanceof CswarmError && error.code === 'PROOF_CONTROL_TIMEOUT') verdict = { kind: 'STOP', stop: new Stop('FAILED', `PROOF_CONTROL_TIMEOUT: ${taskId}: ${oneLine(message, 300)}; re-run with --rerun-failed`, taskId) }
       else if (isUsageWindowText(message)) verdict = { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, message), taskId) }
       else verdict = { kind: 'STOP', stop: new Stop('BLOCKED', `WORKER_ERROR: ${taskId}: ${oneLine(message, 300)}`, taskId) }
       // Never leave the faulting task ACTIVE / VERIFYING on the board.
@@ -4101,6 +4111,8 @@ export class SwarmEngine {
             stratified: true,
             maxMutants: cap,
             budgetMs: this.mutationBudgetMs,
+            // #27 (M5): the mutants run in a throwaway copy, never in the worker's worktree.
+            checkout: { id: `${lease.workerId}-mt` },
             ...mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined),
           })
           if (this.controller.signal.aborted) return aborted()
@@ -4128,7 +4140,7 @@ export class SwarmEngine {
             draft.decisions.push({
               at: this.now().toISOString(),
               by: 'supervisor',
-              decision: oneLine(`MICRO_MUTATION ${runId}: ${report.killed} killed of ${report.tested} tested (${sites.length} of ${report.candidates === sites.length ? candidates.length : report.candidates} site(s), stratified${report.timedOut > 0 ? `, ${report.timedOut} timed out` : ''}${report.budgetExhausted ? ', budget exhausted' : ''})${report.restored.length > 0 ? `; restored ${report.restored.join(', ')} to the verified bytes` : ''}`, 600),
+              decision: oneLine(`MICRO_MUTATION ${runId}: ${report.killed} killed of ${report.tested} tested (${sites.length} of ${report.candidates === sites.length ? candidates.length : report.candidates} site(s), stratified${report.timedOut > 0 ? `, ${report.timedOut} timed out` : ''}${report.budgetExhausted ? ', budget exhausted' : ''})${report.restored.length > 0 ? `; ${report.restored.join(', ')} regenerated under a mutant and put back in the throwaway checkout (the worktree was never written)` : ''}`, 600),
             })
           })
           // P0-3: a one-way door's repair leads with the kill ratio it needs.
@@ -4279,6 +4291,8 @@ export class SwarmEngine {
       cmd: input.cmd,
       baselineMs: input.baselineMs,
       logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${input.logPrefix}-property-mutant-${n}.log`),
+      // #27 (M5): never in the worker's or the staging worktree.
+      checkout: { id: `${input.scope}-pm` },
       signal: this.controller.signal,
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
     })

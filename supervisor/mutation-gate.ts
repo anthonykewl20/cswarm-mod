@@ -11,8 +11,18 @@
 //    when at least 2 completed and none was killed, the tests are too weak to pin the change:
 //    WEAK_TESTS_SURVIVED_ALL_MUTANTS. Every mutated file gets its exact original bytes back, and the
 //    SHA-256 of what is on disk is checked against the snapshot (MUTATION_RESTORE_FAILED).
+//
+// v0.2 E10.4 (#27, audit engine M5): a proof gate never mutates a worker, queue or staging worktree.
+// With `checkout`, the mutants run in a throwaway `_redcheck-<id>-<hex>` checkout (the git activity of
+// E3.5) holding the source worktree's exact bytes; the source is only read. supervisor/gates/ always
+// passes it. The copy holds HEAD plus every changed, deleted, untracked, skip-worktree and
+// assume-unchanged path; files staged as new are intent-to-add in its index, so `git ls-files` lists
+// them. Known gap: ignored files (a local .env, build output) are not copied. A verify that needs one
+// fails its unmutated control run in the copy and the check stops with PROOF_CHECKOUT_DIVERGED
+// (SYSTEMIC); a control run that times out stops with PROOF_CONTROL_TIMEOUT (TRANSIENT). Neither is a
+// pass.
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -21,8 +31,9 @@ import type { AddedLine } from './anti-slack'
 import { isTestFilePath } from './anti-slack'
 import { refuseDependencyWrite, runDeterministicCommand, toolchainEnv } from './deterministic-runner'
 import type { DeterministicRunResult } from './deterministic-runner'
-import { CswarmError, git, sha256Hex } from './support'
+import { CswarmError, git, messageOf, sha256Hex } from './support'
 import { parsePropertyReceipts } from './property-checker'
+import { git as gitActivity } from './runtime/git'
 import { createRedCheckWorktreeAsync, redCheckWorktreePath, removeRedCheckWorktreeAsync } from './worktree-manager'
 
 /** The red-on-base run gets at most this long (or the verify timeout, if shorter). */
@@ -577,7 +588,10 @@ export async function runMicroMutation(input: {
   isKill?: (logPath: string) => boolean
   /** v0.1.16: run exactly these sites (already selected) and never stop at the first kill. */
   stratified?: boolean
+  /** v0.2 #27: run in a throwaway copy of `worktree` (which is then only read), never in it. */
+  checkout?: ProofCheckout
 }): Promise<MutationReport> {
+  if (input.checkout !== undefined) return runMutantsInCheckout(input, input.checkout)
   const snapshot = snapshotFiles(input.worktree, input.restoreTargets ?? [])
   const report: MutationReport = { candidates: input.sites.length, tested: 0, killed: 0, timedOut: 0, survivors: [], mutants: [], earlyExit: false, budgetExhausted: false, weak: false, restored: [] }
   try {
@@ -636,6 +650,194 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
     }
     report.survivors.push(siteLabel(site))
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Throwaway proof checkouts (v0.2 E10.4, #27)
+
+export type ProofCheckout = {
+  /** Names the checkout `_redcheck-<id>-<random hex>` (other characters become `_`). */
+  id: string
+  /** More paths to copy in from the source (assigned edit targets, even when ignored). */
+  editTargets?: readonly string[]
+}
+
+/** The safe checkout id for `id`: a worker-id-shaped prefix plus a random suffix, so two checks never share a checkout. */
+export function proofCheckoutId(id: string): string {
+  const prefix = id.replace(/[^A-Za-z0-9_-]/g, '_').replace(/^[^A-Za-z0-9]+/, '').slice(0, 48) || 'proof'
+  return `${prefix}-${randomBytes(4).toString('hex')}`
+}
+
+/** Paths of `git status --porcelain=v1 -z` output (a rename's source path included). */
+function porcelainPaths(out: string): string[] {
+  const entries = out.split('\0').filter(entry => entry !== '')
+  const paths: string[] = []
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i] as string
+    paths.push(entry.slice(3))
+    if (entry[0] === 'R' || entry[0] === 'C') {
+      const from = entries[i + 1]
+      if (from !== undefined) paths.push(from)
+      i++
+    }
+  }
+  return paths
+}
+
+/** Removes whatever is at `path` (file, link or directory tree); nothing there, or a parent that is a file, is fine. */
+function removePath(path: string): void {
+  try {
+    lstatSync(path)
+  } catch {
+    return
+  }
+  rmSync(path, { recursive: true, force: true })
+}
+
+/**
+ * Puts `<from>/<file>` at `<to>/<file>` byte for byte (mode and symlinks kept); absent in `from` means
+ * deleted in `to`. A path whose type changed (a directory that became a file or the reverse) is
+ * replaced whole. A copy that still fails is REDCHECK_WORKTREE_FAILED, never a raw fs error.
+ */
+function copyPath(from: string, to: string, file: string): void {
+  const src = join(from, ...file.split('/'))
+  const dst = join(to, ...file.split('/'))
+  let kind: 'file' | 'link' | 'dir' | 'none'
+  try {
+    const stat = lstatSync(src)
+    kind = stat.isSymbolicLink() ? 'link' : stat.isDirectory() ? 'dir' : 'file'
+  } catch {
+    kind = 'none'
+  }
+  try {
+    if (kind === 'dir') {
+      // A nested repository or submodule, or a file that became a directory: its contents are never
+      // copied through (listed files inside it are copied one by one), but a file there must go.
+      let dstIsDir = false
+      try {
+        dstIsDir = lstatSync(dst).isDirectory()
+      } catch {
+        dstIsDir = false
+      }
+      if (!dstIsDir) {
+        removePath(dst)
+        mkdirSync(dst, { recursive: true })
+      }
+      return
+    }
+    removePath(dst)
+    if (kind === 'none') return
+    mkdirSync(dirname(dst), { recursive: true })
+    if (kind === 'link') symlinkSync(readlinkSync(src), dst)
+    else {
+      copyFileSync(src, dst)
+      chmodSync(dst, statSync(src).mode & 0o7777)
+    }
+  } catch (error) {
+    throw new CswarmError('REDCHECK_WORKTREE_FAILED', `could not copy ${file} into the throwaway checkout ${to}: ${messageOf(error)}`)
+  }
+}
+
+/** Paths of `git ls-files -v -z` output marked skip-worktree (S, s) or assume-unchanged (lower case). */
+function hiddenChangePaths(out: string): string[] {
+  return out
+    .split('\0')
+    .filter(entry => entry.length > 2 && (/^[Ss] /.test(entry) || /^[a-z] /.test(entry)))
+    .map(entry => entry.slice(2))
+}
+
+/**
+ * Runs `fn` in a throwaway detached checkout (`.swarm/wt/_redcheck-<id>`, created and removed by the
+ * git activity) of `worktree`'s HEAD with every changed, deleted, untracked, skip-worktree and
+ * assume-unchanged path and every `editTargets` path copied in from `worktree`, which is only read. Each of `files` must then hold the
+ * same bytes as in `worktree`, or the check refuses to run (PROOF_CHECKOUT_DIVERGED): a mutant of a
+ * line the checkout lacks would be skipped, never tested. The checkout is removed in `finally`.
+ */
+export async function withProofCheckout<T>(
+  input: { repoRoot: string; worktree: string; id: string; files: readonly string[]; editTargets?: readonly string[] },
+  fn: (path: string) => Promise<T>,
+): Promise<T> {
+  const gitRead = async (args: string[], what: string): Promise<string> => {
+    const run = await gitActivity({ cwd: input.worktree, args: ['--no-optional-locks', ...args] })
+    if (run.status !== 0) throw new CswarmError('REDCHECK_WORKTREE_FAILED', `${what} failed in ${input.worktree}: ${run.stderr.trim()}`)
+    return run.stdout
+  }
+  const NOT_SWARM = ['--', ':(top)', ':(top,exclude).swarm']
+  const head = (await gitRead(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], 'resolving HEAD')).trim()
+  const status = await gitRead(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none', ...NOT_SWARM], 'git status')
+  // A skip-worktree or assume-unchanged file's edits are invisible to git status: copied as well.
+  const hidden = hiddenChangePaths(await gitRead(['ls-files', '-v', '-z', ...NOT_SWARM], 'git ls-files -v'))
+  // Files staged as new: listed by `git ls-files` in the source, so in the copy's index too.
+  const stagedNew = (await gitRead(['diff', '--cached', '--name-only', '-z', '--diff-filter=A', '--no-renames', 'HEAD', ...NOT_SWARM], 'git diff --cached')).split('\0').filter(Boolean)
+  const keep = (spec: string): string | undefined => {
+    const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
+    return parsed.ok && parsed.filePath !== '.swarm' && !parsed.filePath.startsWith('.swarm/') ? parsed.filePath : undefined
+  }
+  const paths = new Set<string>()
+  for (const spec of [...porcelainPaths(status), ...hidden, ...(input.editTargets ?? []), ...input.files]) {
+    const file = keep(spec)
+    if (file !== undefined) paths.add(file)
+  }
+  const id = proofCheckoutId(input.id)
+  const path = redCheckWorktreePath(input.repoRoot, id)
+  try {
+    await createRedCheckWorktreeAsync(input.repoRoot, id, head)
+    for (const file of [...paths].sort()) copyPath(input.worktree, path, file)
+    const intent = stagedNew.map(keep).filter((file): file is string => file !== undefined && existsSync(join(path, ...file.split('/'))))
+    if (intent.length > 0) {
+      const added = await gitActivity({ cwd: path, args: ['add', '--intent-to-add', '--', ...intent] })
+      if (added.status !== 0) throw new CswarmError('REDCHECK_WORKTREE_FAILED', `git add --intent-to-add failed in the throwaway checkout ${path}: ${added.stderr.trim()}`)
+    }
+    for (const file of new Set(input.files)) {
+      const read = (root: string): Buffer | null => {
+        try {
+          return readFileSync(join(root, ...file.split('/')))
+        } catch {
+          return null
+        }
+      }
+      const want = read(input.worktree)
+      const got = read(path)
+      if (want === null || got === null || !want.equals(got)) throw new CswarmError('PROOF_CHECKOUT_DIVERGED', `${file} in the throwaway checkout does not hold the bytes of ${input.worktree}`)
+    }
+    return await fn(path)
+  } finally {
+    await removeRedCheckWorktreeAsync(input.repoRoot, id)
+  }
+}
+
+/**
+ * runMicroMutation in a throwaway checkout of `input.worktree`. verify first runs there unmutated
+ * (the control, outside the mutant budget): a checkout that does not pass as the source did would
+ * count every mutant as killed, so a failing control refuses the check (PROOF_CHECKOUT_DIVERGED).
+ */
+async function runMutantsInCheckout(input: MutateInput, checkout: ProofCheckout): Promise<MutationReport> {
+  const { checkout: _isolated, ...rest } = input
+  const files = [...new Set(input.sites.map(site => site.file))]
+  return withProofCheckout({ repoRoot: input.repoRoot, worktree: input.worktree, id: checkout.id, files, editTargets: [...(checkout.editTargets ?? []), ...(input.restoreTargets ?? [])] }, async path => {
+    if (input.sites.length > 0) {
+      const logPath = input.logPathOf(0)
+      const control = await runDeterministicCommand({
+        cmd: input.verifyCmd,
+        cwd: path,
+        logPath,
+        timeoutMs: Math.max(redCheckTimeoutMs(input.baselineMs), input.mutantTimeoutMs ?? mutantTimeoutMs(input.baselineMs)),
+        env: GATE_ENV(),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...toolchainEnv(path, input.repoRoot),
+        ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
+      })
+      refuseDependencyWrite(control)
+      if (control.aborted) return { candidates: input.sites.length, tested: 0, killed: 0, timedOut: 0, survivors: [], mutants: [], earlyExit: false, budgetExhausted: false, weak: false, restored: [] }
+      if (control.timedOut) {
+        throw new CswarmError('PROOF_CONTROL_TIMEOUT', `\`${input.verifyCmd}\` timed out unmutated in the throwaway checkout of ${input.worktree}, so its mutants were not run (log ${logPath})`)
+      }
+      if (control.exitCode !== 0 || control.signal !== null) {
+        throw new CswarmError('PROOF_CHECKOUT_DIVERGED', `\`${input.verifyCmd}\` exited ${control.exitCode}${control.signal === null ? '' : ` (${control.signal})`} unmutated in the throwaway checkout of ${input.worktree}: it depends on something the copy lacks (an ignored file, git state), so no mutant there proves anything (log ${logPath})`)
+      }
+    }
+    return runMicroMutation({ ...rest, worktree: path })
+  })
 }
 
 /** Each file's bytes now (null: absent), keyed by its repo path. */
@@ -747,6 +949,8 @@ export async function runPropertySensitivityCheck(input: {
   signal?: AbortSignal
   now?: () => number
   onZeroTokenStep?: () => Promise<void> | void
+  /** v0.2 #27: the mutants run in a throwaway copy of `worktree`, never in it. */
+  checkout?: ProofCheckout
 }): Promise<PropertySensitivity> {
   const changed = (input.changedSites ?? []).filter(site => input.files.includes(site.file))
   const scoped = changed.length >= PROPERTY_MIN_SITES
@@ -767,6 +971,7 @@ export async function runPropertySensitivityCheck(input: {
     ...(input.signal === undefined ? {} : { signal: input.signal }),
     ...(input.now === undefined ? {} : { now: input.now }),
     ...(input.onZeroTokenStep === undefined ? {} : { onZeroTokenStep: input.onZeroTokenStep }),
+    ...(input.checkout === undefined ? {} : { checkout: input.checkout }),
   })
   const completed = report.tested - report.timedOut
   const confirmed = report.killed >= 1
