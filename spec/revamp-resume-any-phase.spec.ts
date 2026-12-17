@@ -13,9 +13,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { BoardState, MissionPacket, TaskPacket } from '../shared/schemas'
-import { readBoard, updateBoard } from '../supervisor/board-store'
+import { appendBoardFacts, readBoard, updateBoard } from '../supervisor/board-store'
 import { main } from '../supervisor/cli'
 import { RESUME_DECISION } from '../supervisor/kernel/index'
+import { OUTCOME_MATRIX_KIND } from '../supervisor/kernel/project'
 import { ADOPTED_MERGE_DECISION } from '../supervisor/kernel/recover'
 import { loadVerifiedPackets } from '../supervisor/packet-store'
 import { loadProofLedger, recordTaskCheck, saveProofLedger } from '../supervisor/proof-ledger'
@@ -225,12 +226,15 @@ describe('#13 a run killed in each phase resumes to completion', () => {
       const wave = draft.waves[0] as BoardState['waves'][number]
       Object.assign(wave, { review_cycles: 1, review_verdict: 'PASS', phase: 'MERGING' })
     })
+    // The PASS review's outcome rows, on the log before the kill: the resumed merge reads them back.
+    appendBoardFacts(repo.root, 'r-kill', [{ kind: OUTCOME_MATRIX_KIND, key: 'outcome_matrix:r-kill:1', data: { entries: [{ id: 'OC-1', status: 'PASS', evidence: 'review' }] } }])
 
     const second = new ScriptedTransport({ orchestrator: plan })
     const result = await engineFor(repo, second, []).runFromBoard()
     expect(result.status, result.reason).toBe('DONE')
     expect(second.calls).toEqual([])
     expect(readBoard(repo.root).waves[0]?.phase).toBe('MERGED')
+    expect(readBoard(repo.root).anchor_progress?.oc).toEqual({ done: 1, total: 1 })
     await endFirst(run, kill)
   })
 
