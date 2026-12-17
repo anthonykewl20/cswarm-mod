@@ -201,10 +201,9 @@ export class SpawnGate {
     const audit = auditTaskPacket(task)
     if (audit[0] !== undefined) fail(audit[0].code, audit.map(issue => issue.message).join('; '))
     // v0.1.16 Michelin: the task's spec_card passes the per-task plan check (no card: nothing to check).
-    // v0.1.16 audit: the board's waves and the repo's 1-hop imports, so an import seam is checked too;
-    // W1-A r2: the edited files' content signals, so the door check runs here as in plan_waves.
-    const waveOf = new Map(board.waves.flatMap(wave => wave.task_ids.map(id => [id, wave.wave_number] as const)))
-    const planIssues = planCheckTask(task, { tasks: packets, importsOf: repoImportsOf(this.repoRoot), oneWaySignals: repoOneWaySignals(this.repoRoot), refactorDoorSignals: repoRefactorDoorSignals(this.repoRoot), waveOf: id => waveOf.get(id) })
+    // v0.1.16 audit: the repo's 1-hop imports, so an import seam is checked too (on the depends_on
+    // graph, not the board's waves: #69); W1-A r2: the edited files' content signals, so the door check runs here as in plan_waves.
+    const planIssues = planCheckTask(task, { tasks: packets, importsOf: repoImportsOf(this.repoRoot), oneWaySignals: repoOneWaySignals(this.repoRoot), refactorDoorSignals: repoRefactorDoorSignals(this.repoRoot) })
     if (planIssues.length > 0) fail('PLAN_CHECK_FAILED', planIssues.map(issue => `${issue.code}: ${issue.message}`).join('; '))
 
     const stagingHead = this.stagingHead(board.staging_branch)

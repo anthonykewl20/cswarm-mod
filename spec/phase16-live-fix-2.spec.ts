@@ -116,8 +116,9 @@ describe('FIX-LIVE-2 · the orchestrator is told the seam_contract shape, and a 
     const upstream = { ...cand('T1-quota', { edit_targets: ['src/quota.ts'] }), spec_card: CARD } as unknown as PlanCheckTask
     const { seam_contract: _none, ...bare } = dispatcherCandidate(undefined).spec_card as Record<string, unknown>
     const viaDepends = { ...dispatcherCandidate(undefined), spec_card: bare } as unknown as PlanCheckTask
-    const viaImport = { ...viaDepends, read_only_refs: [], depends_on: [] } as PlanCheckTask
-    const ctx = { missionLiterals: [], importsOf: repoImportsOf(repo.root), waveOf: (id: string) => (id === 'T1-quota' ? 1 : 2) }
+    // #69: the import edge counts through depends_on (the graph), not through a later wave.
+    const viaImport = { ...viaDepends, read_only_refs: [] } as PlanCheckTask
+    const ctx = { missionLiterals: [], importsOf: repoImportsOf(repo.root) }
     for (const task of [viaDepends, viaImport]) {
       const seams = planCheck({ ...ctx, tasks: [upstream, task] }).filter(issue => issue.code === PLAN_CHECK_MISSING_SEAM)
       expect(seams).toHaveLength(1)
@@ -157,8 +158,8 @@ describe('FIX-LIVE-2b · rule 2c states the spec_card enums and caps; a wrong-fi
     const upstream = { ...cand('T1-quota', { edit_targets: ['src/quota.ts', 'src/quota.test.ts'] }), spec_card: CARD } as unknown as PlanCheckTask
     const wrong = (files: string[], over: Partial<PlanCheckTask> = {}) =>
       ({ ...dispatcherCandidate({ upstream_files: files, invariant: 'checkQuota returns QuotaResult' }), ...over }) as unknown as PlanCheckTask
-    const ctx = { missionLiterals: [], importsOf: repoImportsOf(r.root), waveOf: (id: string) => (id === 'T1-quota' ? 1 : 2) }
-    for (const task of [wrong(['src/dispatcher.ts']), wrong(['src/quota.test.ts']), wrong(['src/dispatcher.ts'], { read_only_refs: [], depends_on: [] })]) {
+    const ctx = { missionLiterals: [], importsOf: repoImportsOf(r.root) }
+    for (const task of [wrong(['src/dispatcher.ts']), wrong(['src/quota.test.ts']), wrong(['src/dispatcher.ts'], { read_only_refs: [] })]) {
       const seams = planCheck({ ...ctx, tasks: [upstream, task] }).filter(issue => issue.code === PLAN_CHECK_MISSING_SEAM)
       expect(seams).toHaveLength(1)
       const message = seams[0]!.message

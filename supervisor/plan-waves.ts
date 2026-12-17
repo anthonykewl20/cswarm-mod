@@ -804,12 +804,10 @@ function michelinPlanWarnings(root: string, missionId: string, tasks: readonly C
 /** The plan check over the new tasks: blocking issues refuse the plan; advisories ride along as warnings. */
 type MichelinCheck = { issues: PlanIssue[]; advisories: PlanWarning[] }
 
-function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks: readonly Candidate[], merged: readonly PlanCheckTask[] = [], waves?: readonly (readonly string[])[]): MichelinCheck {
+function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks: readonly Candidate[], merged: readonly PlanCheckTask[] = []): MichelinCheck {
   const checked = checkedOf(tasks)
   if (!checked.some(task => task.spec_card !== undefined)) return { issues: [], advisories: [] }
   const ids = new Set(checked.map(task => task.task_id))
-  const waveById = new Map<string, number>(merged.map(task => [task.task_id, 0]))
-  waves?.forEach((ids, index) => ids.forEach(id => waveById.set(id, index + 1)))
   // v0.2 E10.7 (#30): a quoted literal dropped refuses; a guessed one dropped is an advisory.
   const literals = missionLiteralSetsOf(root, mission)
   const input = {
@@ -820,7 +818,6 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
     refactorDoorSignals: repoRefactorDoorSignals(root),
     modelPinned: repoModelPinned(root),
     importsOf: repoImportsOf(root),
-    ...(waves === undefined ? {} : { waveOf: (id: string) => waveById.get(id) }),
   }
   const own = <T extends { task_id?: string }>(issue: T): boolean => issue.task_id === undefined || ids.has(issue.task_id)
   const issues = planCheck(input).filter(own).map(issue => ({
@@ -976,7 +973,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   // partitions, seams and door types). A plan with no spec_card passes unchanged.
   const admitted = new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial]))
   const planned = graphOk ? packedOrUndefined(tasks, maxPerWave, admitted) : undefined
-  const michelin = michelinPlanIssues(root, draft.mission, tasks, [], planned)
+  const michelin = michelinPlanIssues(root, draft.mission, tasks, [])
   issues.push(...michelin.issues)
   if (issues.length > 0) fail(issues)
 
@@ -1211,7 +1208,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     const packable = tasks.map(task => ({ ...task, depends_on: deps.get(task.task_id) ?? [] }))
     const admitted = new Map([...receipts].map(([id, receipt]) => [id, receipt.measured_initial]))
     const planned = graphOk ? packedOrUndefined(packable, maxPerWave, admitted) : undefined
-    const michelin = michelinPlanIssues(root, previous.mission, tasks, keptPackets, planned)
+    const michelin = michelinPlanIssues(root, previous.mission, tasks, keptPackets)
     issues.push(...michelin.issues)
     if (issues.length > 0) fail(issues)
 

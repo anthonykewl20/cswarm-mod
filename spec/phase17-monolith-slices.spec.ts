@@ -556,14 +556,12 @@ describe('4. live run 1 (orch-w1 6/6 turns, PLAN_CHECK_MISSING_SEAM): each waste
     const card = { why: 'w', error_partition: ['otherwise: unchanged'] } as unknown as PlanCheckTask['spec_card']
     const t1: PlanCheckTask = { task_id: 'T1', contract: 'c', edit_targets: [SERVICE], read_only_refs: [], depends_on: [], spec_card: card }
     const t2: PlanCheckTask = { task_id: 'T2', contract: 'c', edit_targets: [JOB], read_only_refs: [], depends_on: ['T1'], spec_card: card }
-    const ctx = { tasks: [t1, t2], importsOf: (path: string) => (path === JOB ? [SERVICE] : []), waveOf: (id: string) => (id === 'T1' ? 1 : 2) }
+    const ctx = { tasks: [t1, t2], importsOf: (path: string) => (path === JOB ? [SERVICE] : []) }
     const seam = planCheckTask(t2, ctx).find(issue => issue.code === 'PLAN_CHECK_MISSING_SEAM')
     expect(seamDropOf(seam?.message)).toEqual({ task: 'T2', owner: 'T1', drop: 'T1' })
-    // Placed later by plan_waves alone (no depends_on of its own): only the seam_contract fix applies.
-    const placed = planCheckTask({ ...t2, depends_on: [] }, ctx).find(issue => issue.code === 'PLAN_CHECK_MISSING_SEAM')
-    expect(placed?.message).not.toContain('drop T1')
-    expect(placed?.code).toBe('PLAN_CHECK_MISSING_SEAM')
-    expect(seamDropOf(placed?.message)).toBeNull()
+    // #69: with the edge dropped, T1 is not upstream, so the import is no seam (wave placement is never read).
+    const dropped = planCheckTask({ ...t2, depends_on: [] }, ctx).find(issue => issue.code === 'PLAN_CHECK_MISSING_SEAM')
+    expect(dropped).toBeUndefined()
   })
 
   it('the plan scaffold no longer calls an imported file "wave 1": importers wait only to use what changes', () => {

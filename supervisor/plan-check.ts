@@ -4,6 +4,10 @@
 // which needs the whole plan).
 // v0.2 E10.1 (#24): the rules themselves (ids, checks, messages, prompt text) live in gates/rules.ts;
 // this module runs them over a plan. An advisory rule's finding never refuses (planCheckAdvisories).
+// v0.2 E7.9 (#69, audit F26): the seam check runs on the dependency graph, never on wave placement.
+// A seam is a source file shared with a task in the depends_on closure, or a 1-hop import of a file
+// such a task edits. Packing follows measured spec-card bytes, so a wave-based seam let a new
+// seam_contract re-pack the plan and raise a new refusal; a context's `waveOf` is dropped here.
 import { literalCandidatesOf, nearMissOf } from './agent-lint'
 import { extractLiterals } from './plan-prep'
 import { DROPPED_HEURISTIC_LITERAL_RULE, DROPPED_LITERAL_RULE, PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_HEURISTIC_LITERAL, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PLAN_CHECK_ONE_WAY_NEEDS_CHECK, PLAN_CHECK_SPRAYED_LITERALS, SPRAYED_LITERALS_RULE, cardFindings, evaluateRule, isBlocking } from './gates/rules'
@@ -48,16 +52,24 @@ export type PlanWarning = { code: PlanCheckCode; message: string; task_id?: stri
  * (v0.2 E10.7, #30) are the ones guessed from unquoted prose or the ticket context (a dropped one is
  * an advisory). A literal in both is held as a mission literal.
  */
-export type PlanCheckInput = { tasks: PlanCheckTask[]; missionLiterals: string[]; heuristicLiterals?: string[] } & Omit<PlanCheckContext, 'tasks'>
+export type PlanCheckInput = { tasks: PlanCheckTask[]; missionLiterals: string[]; heuristicLiterals?: string[] } & Omit<PlanCheckContext, 'tasks' | 'waveOf'>
+/** What the plan check reads of a plan and its repo: everything but wave placement (#69). */
+export type DagPlanCheckContext = Omit<PlanCheckContext, 'waveOf'>
 
 const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
 
 type KindedIssue = PlanIssue & { kind: RuleKind }
 const issueOf = ({ kind, ...issue }: KindedIssue): PlanIssue => issue
 
+/** #69: the context without wave placement, so the seam rule reads the depends_on graph only (even from an untyped caller). */
+function onGraph(ctx: PlanCheckContext): DagPlanCheckContext {
+  const { waveOf: _placement, ...rest } = ctx
+  return rest
+}
+
 /** Every spec-card rule's finding on one task, invariant or advisory. */
 function cardIssues(task: PlanCheckTask, ctx: PlanCheckContext): KindedIssue[] {
-  return cardFindings({ task, ctx }).map(finding => ({ code: finding.id as PlanCheckCode, task_id: finding.task_id, message: finding.message, kind: finding.kind }))
+  return cardFindings({ task, ctx: onGraph(ctx) }).map(finding => ({ code: finding.id as PlanCheckCode, task_id: finding.task_id, message: finding.message, kind: finding.kind }))
 }
 
 /** F3 + F8: the literal-spray finding (SPRAYED_LITERALS_RULE, an advisory) over a plan's carded tasks. */
@@ -74,7 +86,7 @@ export function planCheckWarnings(input: Pick<PlanCheckInput, 'tasks'> & Partial
 }
 
 /** The per-task card checks (all but DROPPED_LITERAL) whose rule is an invariant; a task without a spec_card has none. */
-export function planCheckTask(task: PlanCheckTask, ctx: PlanCheckContext = {}): PlanIssue[] {
+export function planCheckTask(task: PlanCheckTask, ctx: DagPlanCheckContext = {}): PlanIssue[] {
   return cardIssues(task, ctx).filter(isBlocking).map(issueOf)
 }
 
