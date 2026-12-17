@@ -345,6 +345,9 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'WORKER_BLOCKER_MISSING_ENV_OR_CRED',
     'WORKER_BRANCH_EXISTS',
     'WORKER_WORKTREE_EXISTS',
+    // #51: quarantines rose above the milestone's tolerated_failure_pct; it ended with a report, and
+    // only the user's redrive or a new approval moves it on.
+    'TOLERATED_FAILURES_EXCEEDED',
   ],
   SYSTEMIC: [
     'BUILD_MISSING',
@@ -402,6 +405,10 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'VERIFY_RUNNER_MISSING',
     'WORKER_BLOCKER_BROKEN_TOOLCHAIN',
     'WORKER_WORKTREE_FAILED',
+    // #51 (supervisor/schedule/breaker.ts): the base went red, or N tasks failed with one signature in
+    // the window. Admission pauses and one question is raised.
+    'BASE_RED',
+    'CORRELATED_FAILURES',
   ],
   INVARIANT: [
     'ANCHOR_HASH_TAMPERED',
