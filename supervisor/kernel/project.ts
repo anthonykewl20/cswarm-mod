@@ -14,8 +14,15 @@
 // very bytes board-store writes.
 //
 // Views: a single-mission run is a one-batch milestone (§3.1), so the milestone, batch and task
-// views are derived from the legacy board for now. MILESTONE_*/TICKET_* (#72) events add their own
-// reducers here; a kind this module does not know only advances `seq`.
+// views are derived from the legacy board for now. A kind this module does not know only advances `seq`.
+//
+// Milestone model (#72, design §3.1, §3.5): the MILESTONE_* / TICKET_* events fold into
+// `milestone_state`, the durable ticket ledger: the milestone's status and every ticket's
+// {number, title, url, body_path, acceptance[], deps[], parent, epic, status, attempts, evidence[],
+// batch}. It lives only in the log, so a restart, a lost session or a deleted cache rebuilds it by
+// replay. Ticket and milestone moves are checked against the one table in shared/status.ts: an
+// illegal move throws INVARIANT, a malformed record ProjectionError (INVALID_EVENT). The writer side
+// (supervisor/milestone/model.ts) plans each event with this same reducer before it appends it.
 //
 // Task machine (#39): each TASK_TRANSITION event is one v0.2 task move (shared/status.ts
 // TaskTransition). `task_states` holds every task's status, attempt and retry-ladder step, folded by
@@ -24,11 +31,23 @@
 // malformed one ProjectionError.
 
 import type { CswarmEvent } from '../../shared/events'
-import { applyTaskTransition, TaskOutcomeError } from '../../shared/status'
-import type { TaskState } from '../../shared/status'
+import { applyTaskTransition, isStatus, TaskOutcomeError, transition } from '../../shared/status'
+import type { MilestoneStatus, TaskState, TicketStatus } from '../../shared/status'
 
 export const BOARD_WRITE_KIND = 'BOARD_WRITE'
 export const TASK_TRANSITION_KIND = 'TASK_TRANSITION'
+/** A milestone ledger began: `{ id, title }`. The first milestone event of a log, and only once. */
+export const MILESTONE_CREATED_KIND = 'MILESTONE_CREATED'
+/** The milestone moved: `{ from, to, reason? }` (shared/status.ts milestone table). */
+export const MILESTONE_STATUS_KIND = 'MILESTONE_STATUS'
+/** A ticket was imported, or re-imported with fresh metadata: its status, attempts, evidence and batch are kept. */
+export const TICKET_IMPORTED_KIND = 'TICKET_IMPORTED'
+/** A ticket moved: `{ number, from, to, reason? }` (shared/status.ts ticket table). PLANNING -> RUNNING starts an attempt. */
+export const TICKET_STATUS_KIND = 'TICKET_STATUS'
+/** Evidence was recorded on a ticket: `{ number, kind, ref, note? }`. */
+export const TICKET_EVIDENCE_KIND = 'TICKET_EVIDENCE'
+/** Tickets were put in a batch, or taken out of one (`batch: null`): `{ numbers, batch }`. */
+export const TICKET_BATCHED_KIND = 'TICKET_BATCHED'
 export const PROJECTION_CACHE_SCHEMA = 'cswarm-projection/1'
 /** The most UTF-8 bytes of ops one BOARD_WRITE event carries (the event cap is 256 KiB with its envelope). */
 export const BOARD_WRITE_OPS_BUDGET = 192 * 1024
@@ -54,6 +73,41 @@ export type BatchView = {
 export type TaskView = { task_id: string; batch: string; wave: number; status: string; worker_id: string; depends_on: string[] }
 export type Views = { milestone: MilestoneView | null; batch: BatchView | null; tasks: Record<string, TaskView> }
 
+/** One piece of evidence on a ticket (a commit, a verify ledger row, a quarantine reason), and when it was logged. */
+export type TicketEvidence = { kind: string; ref: string; note?: string; at: string }
+
+/** A ticket as the log leaves it (design §3.1). */
+export type TicketRecord = {
+  number: number
+  title: string
+  url: string
+  /** The untruncated body, written at import (`.swarm/milestones/<id>/tickets/<n>.md`). */
+  body_path: string
+  acceptance: string[]
+  /** Tickets this one waits on. */
+  deps: number[]
+  parent: number | null
+  epic: number | null
+  status: TicketStatus
+  /** Runs started (PLANNING -> RUNNING); never reset, so a redrive counts on. */
+  attempts: number
+  evidence: TicketEvidence[]
+  batch: string | null
+}
+
+/** The milestone ledger: rebuilt only from the log's MILESTONE_* / TICKET_* events. */
+export type MilestoneState = {
+  id: string
+  title: string
+  status: MilestoneStatus
+  /** Tickets by number (as a string key, so they serialize in number order). */
+  tickets: Record<string, TicketRecord>
+  created_at: string
+  updated_at: string
+  /** Milestone events folded so far (MILESTONE_CREATED is 1): the writer keys its next event by it. */
+  revision: number
+}
+
 type PendingWrite = { write: number; parts: number; ops: BoardOp[][] }
 
 export type ProjectionState = {
@@ -65,6 +119,8 @@ export type ProjectionState = {
   pending: PendingWrite | null
   /** v0.2 task machine states by task id, from TASK_TRANSITION events. */
   task_states: Record<string, TaskState>
+  /** The milestone ledger from MILESTONE_* / TICKET_* events; null before MILESTONE_CREATED. */
+  milestone_state: MilestoneState | null
 } & Views
 
 /** The refusal a malformed projection input raises; board-store maps it to a CswarmError. */
@@ -77,7 +133,7 @@ export class ProjectionError extends Error {
 }
 
 export function emptyProjection(): ProjectionState {
-  return { seq: 0, board: null, pending: null, task_states: {}, milestone: null, batch: null, tasks: {} }
+  return { seq: 0, board: null, pending: null, task_states: {}, milestone_state: null, milestone: null, batch: null, tasks: {} }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -346,7 +402,7 @@ function reduceBoardWrite(state: ProjectionState, event: CswarmEvent): Projectio
   if (pending.ops.length < pending.parts) return { ...state, seq: event.seq, pending }
   const board = applyOps(state.board, pending.ops.flat())
   if (!isObject(board)) throw new ProjectionError(`event ${event.seq} ${BOARD_WRITE_KIND}: the board is not an object`)
-  return { seq: event.seq, board, pending: null, task_states: state.task_states ?? {}, ...viewsOfBoard(board) }
+  return { seq: event.seq, board, pending: null, task_states: state.task_states ?? {}, milestone_state: state.milestone_state ?? null, ...viewsOfBoard(board) }
 }
 
 function reduceTaskTransition(state: ProjectionState, event: CswarmEvent): ProjectionState {
@@ -368,11 +424,159 @@ function reduceTaskTransition(state: ProjectionState, event: CswarmEvent): Proje
   return { ...state, seq: event.seq, task_states: taskStates }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Milestone model (#72)
+
+const MILESTONE_KINDS: ReadonlySet<string> = new Set([
+  MILESTONE_CREATED_KIND,
+  MILESTONE_STATUS_KIND,
+  TICKET_IMPORTED_KIND,
+  TICKET_STATUS_KIND,
+  TICKET_EVIDENCE_KIND,
+  TICKET_BATCHED_KIND,
+])
+
+/** Is this one of the milestone model's event kinds? */
+export function isMilestoneKind(kind: string): boolean {
+  return MILESTONE_KINDS.has(kind)
+}
+
+const MILESTONE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+function refuse(event: CswarmEvent, problem: string): never {
+  throw new ProjectionError(`event ${event.seq} ${event.kind}: ${problem}`)
+}
+
+function textField(event: CswarmEvent, data: Record<string, unknown>, field: string, max = 2_000): string {
+  const value = data[field]
+  if (typeof value !== 'string' || value.trim() === '' || value.length > max) refuse(event, `${field}: expected a non-empty string of at most ${max} chars`)
+  return value
+}
+
+function ticketNumber(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 1
+}
+
+function numberField(event: CswarmEvent, data: Record<string, unknown>, field: string): number {
+  const value = data[field]
+  if (!ticketNumber(value)) refuse(event, `${field}: expected a ticket number (integer >= 1)`)
+  return value
+}
+
+function optionalNumberField(event: CswarmEvent, data: Record<string, unknown>, field: string): number | null {
+  return data[field] === undefined || data[field] === null ? null : numberField(event, data, field)
+}
+
+function batchField(event: CswarmEvent, data: Record<string, unknown>): string | null {
+  const value = data.batch
+  if (value === null) return null
+  if (typeof value !== 'string' || !MILESTONE_ID.test(value)) refuse(event, 'batch: expected a batch id or null')
+  return value
+}
+
+function ticketOf(event: CswarmEvent, state: MilestoneState, number: number): TicketRecord {
+  const key = String(number)
+  if (!hasOwn(state.tickets, key)) refuse(event, `ticket #${number} was never imported`)
+  return state.tickets[key] as TicketRecord
+}
+
+function withTicket(state: MilestoneState, event: CswarmEvent, ticket: TicketRecord): MilestoneState {
+  const tickets: Record<string, TicketRecord> = { ...state.tickets }
+  Object.defineProperty(tickets, String(ticket.number), { value: ticket, writable: true, enumerable: true, configurable: true })
+  return { ...state, tickets, updated_at: event.at, revision: state.revision + 1 }
+}
+
+function readImport(event: CswarmEvent, data: Record<string, unknown>) {
+  const number = numberField(event, data, 'number')
+  const list = (field: string): unknown[] => {
+    const value = data[field]
+    if (value === undefined) return []
+    if (!Array.isArray(value)) refuse(event, `${field}: expected a list`)
+    return value
+  }
+  const acceptance = list('acceptance').map(item => {
+    if (typeof item !== 'string' || item.trim() === '') refuse(event, 'acceptance: expected non-empty strings')
+    return item
+  })
+  const deps = list('deps').map(dep => {
+    if (!ticketNumber(dep) || dep === number) refuse(event, 'deps: expected ticket numbers other than the ticket itself')
+    return dep
+  })
+  return {
+    number,
+    title: textField(event, data, 'title'),
+    url: textField(event, data, 'url'),
+    body_path: textField(event, data, 'body_path'),
+    acceptance,
+    deps: [...new Set(deps)],
+    parent: optionalNumberField(event, data, 'parent'),
+    epic: optionalNumberField(event, data, 'epic'),
+  }
+}
+
+/**
+ * One MILESTONE_* / TICKET_* event folded into the ledger (null: none yet). Pure: neither argument
+ * changes. Throws ProjectionError (INVALID_EVENT) for a malformed record or one out of order, and
+ * StatusTransitionError (INVARIANT) for a move the shared/status.ts table refuses.
+ */
+export function reduceMilestone(state: MilestoneState | null, event: CswarmEvent): MilestoneState {
+  const data = event.data as Record<string, unknown>
+  if (event.kind === MILESTONE_CREATED_KIND) {
+    if (state !== null) refuse(event, `milestone ${state.id} already exists in this log`)
+    const id = data.id
+    if (typeof id !== 'string' || !MILESTONE_ID.test(id)) refuse(event, 'id: expected a milestone id')
+    return { id, title: textField(event, data, 'title'), status: 'PROPOSED', tickets: {}, created_at: event.at, updated_at: event.at, revision: 1 }
+  }
+  if (state === null) refuse(event, `no ${MILESTONE_CREATED_KIND} before it`)
+  switch (event.kind) {
+    case MILESTONE_STATUS_KIND: {
+      if (data.from !== state.status) refuse(event, `from ${JSON.stringify(data.from)}: the milestone is ${state.status}`)
+      if (!isStatus('milestone', data.to)) refuse(event, `to ${JSON.stringify(data.to)} is not a milestone status`)
+      return { ...state, status: transition('milestone', state.status, data.to), updated_at: event.at, revision: state.revision + 1 }
+    }
+    case TICKET_IMPORTED_KIND: {
+      const fields = readImport(event, data)
+      const key = String(fields.number)
+      const known = hasOwn(state.tickets, key) ? (state.tickets[key] as TicketRecord) : undefined
+      return withTicket(state, event, { ...fields, status: known?.status ?? 'PENDING', attempts: known?.attempts ?? 0, evidence: known?.evidence ?? [], batch: known?.batch ?? null })
+    }
+    case TICKET_STATUS_KIND: {
+      const ticket = ticketOf(event, state, numberField(event, data, 'number'))
+      if (data.from !== ticket.status) refuse(event, `from ${JSON.stringify(data.from)}: ticket #${ticket.number} is ${ticket.status}`)
+      if (!isStatus('ticket', data.to)) refuse(event, `to ${JSON.stringify(data.to)} is not a ticket status`)
+      const to = transition('ticket', ticket.status, data.to)
+      const attempts = ticket.attempts + (ticket.status === 'PLANNING' && to === 'RUNNING' ? 1 : 0)
+      return withTicket(state, event, { ...ticket, status: to, attempts })
+    }
+    case TICKET_EVIDENCE_KIND: {
+      const ticket = ticketOf(event, state, numberField(event, data, 'number'))
+      const note = data.note === undefined ? undefined : textField(event, data, 'note')
+      const evidence: TicketEvidence = { kind: textField(event, data, 'kind', 200), ref: textField(event, data, 'ref'), ...(note === undefined ? {} : { note }), at: event.at }
+      return withTicket(state, event, { ...ticket, evidence: [...ticket.evidence, evidence] })
+    }
+    case TICKET_BATCHED_KIND: {
+      const numbers = data.numbers
+      if (!Array.isArray(numbers) || numbers.length === 0 || !numbers.every(ticketNumber)) refuse(event, 'numbers: expected one or more ticket numbers')
+      const batch = batchField(event, data)
+      let next: MilestoneState = state
+      for (const number of new Set(numbers as number[])) next = withTicket(next, event, { ...ticketOf(event, next, number), batch })
+      return { ...next, revision: state.revision + 1 }
+    }
+    default:
+      return refuse(event, 'not a milestone event')
+  }
+}
+
+function reduceMilestoneEvent(state: ProjectionState, event: CswarmEvent): ProjectionState {
+  return { ...state, seq: event.seq, task_states: state.task_states ?? {}, milestone_state: reduceMilestone(state.milestone_state ?? null, event) }
+}
+
 /** One event applied to a state: pure, never mutates either argument. */
 export function reduce(state: ProjectionState, event: CswarmEvent): ProjectionState {
   if (event.seq <= state.seq) return state
   if (event.kind === BOARD_WRITE_KIND) return reduceBoardWrite(state, event)
   if (event.kind === TASK_TRANSITION_KIND) return reduceTaskTransition(state, event)
+  if (isMilestoneKind(event.kind)) return reduceMilestoneEvent(state, event)
   return { ...state, seq: event.seq, task_states: state.task_states ?? {} }
 }
 
