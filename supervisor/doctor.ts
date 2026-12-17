@@ -15,6 +15,7 @@ import { WRITER_LOCK_FILE } from './kernel/log'
 import { lessonsFileDroppedFields, lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
 import { MOD_DEBUG_FILE, readModDebugLog } from './mod-debug-log'
 import { inspectTaskPackets } from './packet-store'
+import { inspectProofLedger } from './proof-ledger'
 import { CswarmError, PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
 import { auditDevopsFiles, optionalLinters } from './workflow-audit'
 
@@ -378,6 +379,22 @@ export function checkStore(root: string): DoctorCheck {
   return { ...warn('board', `${summary}; it loads only by ignoring ${read.dropped.length} unknown field(s), dropped at the next write`), issues: read.dropped.slice(0, 6) }
 }
 
+/**
+ * #243: the proof ledger, read as loadProofLedger reads it (never written). Only when it loads by
+ * dropping fields this version does not know (WARN); a ledger that is invalid even without them is
+ * ignored and started afresh where it is loaded, as before.
+ */
+export function checkProofLedger(root: string): DoctorCheck | undefined {
+  let read: ReturnType<typeof inspectProofLedger>
+  try {
+    read = inspectProofLedger(root)
+  } catch {
+    return undefined
+  }
+  if (read === undefined || read.errors.length > 0 || read.dropped.length === 0) return undefined
+  return warn('proof_ledger', unknownFieldsIssue('.swarm/proof-ledger.json', read.dropped, 'dropped at the next ledger write'))
+}
+
 function repoChecks(repo: string): DoctorCheck[] {
   let root: string
   try {
@@ -390,7 +407,7 @@ function repoChecks(repo: string): DoctorCheck[] {
   if (writerLock !== undefined) checks.push(writerLock)
   checks.push(checkStore(root))
   // #206: only when a store loads by dropping unknown fields, so a repo without one reads as before.
-  for (const check of [checkTaskPackets(root), checkArchivedBoard(root)]) if (check !== undefined) checks.push(check)
+  for (const check of [checkTaskPackets(root), checkArchivedBoard(root), checkProofLedger(root)]) if (check !== undefined) checks.push(check)
   checks.push(checkLessons(root))
   const toolchains = detectToolchains(root)
   checks.push(toolchains.length > 0 ? pass('toolchains', toolchains.join(', ')) : warn('toolchains', 'no package.json, composer.json, go.mod, pyproject.toml or Cargo.toml at the root'))

@@ -194,10 +194,79 @@ const DETAILS_MAX = 300
 const validTaskMutants = (value: unknown): boolean =>
   isObject(value) && isInt(value.killed) && isInt(value.tested) && isInt(value.total_sites) && value.killed <= value.tested && value.tested <= value.total_sites && typeof value.self_healed === 'boolean'
 
+/**
+ * #243: every field this version knows, at each depth: `true` a value, an object a nested object, a
+ * one-shape tuple an array of such objects. proofLedgerErrors refuses any other field; the tolerant
+ * read (readProofLedgerValue) drops it instead.
+ */
+type FieldShape = { readonly [field: string]: true | FieldShape | readonly [FieldShape] }
+const TASK_MUTANTS_SHAPE: FieldShape = { killed: true, tested: true, total_sites: true, self_healed: true }
+const PROOF_LEDGER_SHAPE: FieldShape = {
+  schema_version: true,
+  mission_id: true,
+  anchor_hash: true,
+  entries: [
+    {
+      proof_id: true,
+      command_sha256: true,
+      status: true,
+      covered_tree_or_files_hash: true,
+      last_verified_wave: true,
+      exit_code: true,
+      duration_ms: true,
+      log_path: true,
+      assurance_level: true,
+      liveness_verdict: true,
+      target_files: true,
+      commit: true,
+      id: true,
+      files_sha256: true,
+      details: true,
+    },
+  ],
+  mutation_summary: { tasks_checked: true, mutants_tested: true, mutants_killed: true, red_on_base_verified: true, total_mutable_sites: true },
+  waivers: [{ scope_id: true, gate: true, reason: true, excused_files: true }],
+  cached_reuse_count: true,
+  dispositions: [{ wave: true, cycle: true, finding_id: true, action: true, ref: true, summary: true, verified: true }],
+  verification_mode: true,
+  summary_verdict: true,
+  task_checks: [{ task_id: true, assurance_level: true, files: true, red_on_base: true, mutants_killed: true, workflow_audit: true, findings: true, mutants: TASK_MUTANTS_SHAPE }],
+  coverage: { checked_files: true, uncovered: true },
+  integration_checks: [{ wave: true, cycle: true, gate: true, status: true, detail: true }],
+  mutant_results: [{ scope_id: true, killed: true, tested: true, total_sites: true, red_on_base: true, self_healed: true }],
+  gate_repairs_succeeded: true,
+  seam_deferrals: [{ wave: true, scope_id: true, check: true, status: true, deferred_to: true, detail: true }],
+}
+
+/**
+ * #243: the paths (`entries[0].x`, `x`) of every field `shape` does not know in `value`, at any depth.
+ * With `drop`, each is also deleted from `value`. A known field of the wrong type is left for the
+ * strict checks to refuse.
+ */
+function unknownFields(value: unknown, shape: FieldShape, at: string, drop: boolean): string[] {
+  if (!isObject(value)) return []
+  const out: string[] = []
+  for (const key of Object.keys(value)) {
+    const path = at === '' ? key : `${at}.${key}`
+    const known = Object.prototype.hasOwnProperty.call(shape, key) ? shape[key] : undefined
+    if (known === undefined) {
+      out.push(path)
+      if (drop) delete value[key]
+    } else if (Array.isArray(known)) {
+      const item = (known as readonly [FieldShape])[0]
+      const list = value[key]
+      if (Array.isArray(list)) list.forEach((element, index) => out.push(...unknownFields(element, item, `${path}[${index}]`, drop)))
+    } else if (known !== true) {
+      out.push(...unknownFields(value[key], known as FieldShape, path, drop))
+    }
+  }
+  return out
+}
+
 /** Every reason `value` is not a ProofLedger ([] when it is). */
 export function proofLedgerErrors(value: unknown): string[] {
   if (!isObject(value)) return ['not a JSON object']
-  const errors: string[] = []
+  const errors: string[] = unknownFields(value, PROOF_LEDGER_SHAPE, '', false).map(path => `${path}: unknown field`)
   if (value.schema_version !== 1) errors.push('schema_version: 1')
   if (typeof value.mission_id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.mission_id)) errors.push('mission_id: a mission slug')
   if (typeof value.anchor_hash !== 'string' || !HEX64.test(value.anchor_hash)) errors.push('anchor_hash: 64 hex')
@@ -332,28 +401,76 @@ export function proofLedgerTracked(repoRoot: string): boolean {
   return out.status !== 0 || out.stdout.toString('utf8').trim() !== ''
 }
 
+export type ProofLedgerRead = { ok: true; ledger: ProofLedger; dropped: string[] } | { ok: false; errors: string[]; dropped: string[] }
+
+/**
+ * #243 (as #14 for the board, #206 for the other stores): a stored ledger as this version reads it.
+ * A field it does not know (written by a newer Mod, or by hand), at the top, in `entries[]` or in
+ * any other array or object, is dropped (`dropped`: `$.x`, `$.entries[0].x`), never a reason to
+ * ignore the ledger; every known field is still validated strictly, so an invalid value is still
+ * refused. The input is never changed.
+ */
+export function readProofLedgerValue(value: unknown): ProofLedgerRead {
+  const copy: unknown = value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+  const dropped = unknownFields(copy, PROOF_LEDGER_SHAPE, '', true).map(path => `$.${path}`)
+  const errors = proofLedgerErrors(copy)
+  return errors.length > 0 ? { ok: false, errors, dropped } : { ok: true, ledger: copy as ProofLedger, dropped }
+}
+
+const notedDroppedFields = new Set<string>()
+
+/**
+ * #243 (as board-store's note for #14): a field the tolerant read dropped is said once per ledger
+ * and path on stderr, since the next ledger write stores it without the field.
+ */
+function noteDroppedFields(path: string, dropped: readonly string[]): void {
+  for (const field of dropped) {
+    const key = `${path}\u0000${field}`
+    if (notedDroppedFields.has(key)) continue
+    notedDroppedFields.add(key)
+    process.stderr.write(`cswarm proofs: ${path} has ${field}, a field this version does not know; it is dropped, and the next ledger write stores it without the field\n`)
+  }
+}
+
 /**
  * The ledger of this mission and anchor, or a fresh one: a missing, malformed, foreign (another
- * mission or anchor) or git-tracked file is never trusted.
+ * mission or anchor) or git-tracked file is never trusted. A field this version does not know is
+ * dropped (#243), so the next save never writes it back.
  */
 export function loadProofLedger(repoRoot: string, missionId: string, anchorHash: string): ProofLedger {
   const fresh = emptyProofLedger(missionId, anchorHash)
+  const path = proofLedgerPath(repoRoot)
   let text: string
   try {
-    text = readFileSync(proofLedgerPath(repoRoot), 'utf8')
+    text = readFileSync(path, 'utf8')
   } catch (error) {
     if (errnoOf(error) === 'ENOENT') return fresh
     return fresh
   }
   try {
     if (proofLedgerTracked(repoRoot)) return fresh
-    const parsed = JSON.parse(text) as unknown
-    if (proofLedgerErrors(parsed).length > 0) return fresh
-    const ledger = parsed as ProofLedger
-    return ledger.mission_id === missionId && ledger.anchor_hash === anchorHash ? ledger : fresh
+    const read = readProofLedgerValue(JSON.parse(text) as unknown)
+    if (!read.ok) return fresh
+    if (read.ledger.mission_id !== missionId || read.ledger.anchor_hash !== anchorHash) return fresh
+    noteDroppedFields(path, read.dropped)
+    return read.ledger
   } catch {
     return fresh
   }
+}
+
+/**
+ * #243: doctor's read of `.swarm/proof-ledger.json`, as loadProofLedger reads it but for any mission
+ * and never written: the fields its tolerant read drops, and the strict errors left (non-empty: the
+ * ledger is ignored and started afresh). Undefined when there is none or git tracks it (never
+ * trusted, so nothing of it is read); throws on an unreadable file or invalid JSON.
+ */
+export function inspectProofLedger(repoRoot: string): { dropped: string[]; errors: string[] } | undefined {
+  const path = proofLedgerPath(repoRoot)
+  if (!existsSync(path)) return undefined
+  if (proofLedgerTracked(repoRoot)) return undefined
+  const read = readProofLedgerValue(JSON.parse(readFileSync(path, 'utf8')) as unknown)
+  return { dropped: read.dropped, errors: read.ok ? [] : read.errors }
 }
 
 /**
