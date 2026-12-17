@@ -406,6 +406,49 @@ describe('graph, anchor and coverage gates', () => {
   })
 })
 
+describe('#242 tolerant draft read', () => {
+  /** The draft a newer cswarm-mod might write: a field this version does not know at the top, in the mission and in the anchor (outside its hashed part). */
+  function newerDraft(anchor: OutcomeAnchor, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    const draft = boardDraft({ ...anchor, x_anchor_note: 'n' } as OutcomeAnchor, { x_top: 1, ...extra })
+    return { ...draft, mission: { ...(draft.mission as Record<string, unknown>), x_mission: true } }
+  }
+
+  it('plans a draft with unknown fields, drops them from the written board and reports each path', async () => {
+    const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    const result = await planWaves(writeInputs(repo, tasks, newerDraft(anchor)))
+    expect(result.total_waves).toBe(1)
+    const dropped = (result.warnings ?? []).filter(item => item.code === 'PLAN_DRAFT_FIELDS_DROPPED')
+    expect(dropped.map(item => (item as { ids: string[] }).ids)).toEqual([['$.x_top', '$.mission.x_mission', '$.mission.outcome_anchor.x_anchor_note', '$.outcome_anchor.x_anchor_note']])
+    const board = JSON.parse(readFileSync(join(repo.root, '.swarm', 'board.json'), 'utf8')) as BoardState & Record<string, unknown>
+    expect(validateBoardState(board)).toMatchObject({ ok: true })
+    expect([board.x_top, (board.mission as Record<string, unknown>).x_mission, (board.outcome_anchor as Record<string, unknown>).x_anchor_note]).toEqual([undefined, undefined, undefined])
+  })
+
+  it('still refuses a draft past planning, and only for that, when it also has an unknown field', async () => {
+    const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    expect(codes(await issuesOf(() => planWaves(writeInputs(repo, tasks, newerDraft(anchor, { status: 'RUNNING' })))))).toEqual(['BOARD_NOT_PLANNABLE'])
+  })
+
+  it('still refuses an invalid or tampered anchor beside an unknown field', async () => {
+    const { repo, tasks, anchor } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    const invalid = { ...newerDraft(anchor), outcome_anchor: { ...anchor, must_be_true: 'OC-1', x_anchor_note: 'n' } }
+    expect(codes(await issuesOf(() => planWaves(writeInputs(repo, tasks, invalid))))).toEqual(['INVALID_ANCHOR'])
+    const tampered = { ...newerDraft(anchor), outcome_anchor: { ...anchor, anchor_hash: 'a'.repeat(64), x_anchor_note: 'n' } }
+    expect(codes(await issuesOf(() => planWaves(writeInputs(repo, tasks, tampered))))).toEqual(['INVALID_ANCHOR_HASH', 'INVALID_ANCHOR_HASH'])
+  })
+
+  it('refuses an anchor whose signed hash covers a field it would drop, naming that field', async () => {
+    const { repo, tasks } = await setup([{ id: 'T-01', pr: ['PR-1'] }])
+    // A newer writer hashed an outcome with a field this version does not know: dropping it changes the anchor.
+    const base = anchorOf(['OC-1'], ['PR-1'])
+    const body = { ...base, must_be_true: [{ ...base.must_be_true[0], x_weight: 2 }] }
+    const signed = { ...body, anchor_hash: sha256Hex(anchorHashPreimage(body as OutcomeAnchor)) } as OutcomeAnchor
+    const issues = await issuesOf(() => planWaves(writeInputs(repo, tasks, boardDraft(signed))))
+    expect(codes(issues)).toEqual(['INVALID_ANCHOR_HASH'])
+    expect(issues[0]?.message).toContain('$.outcome_anchor.must_be_true[0].x_weight')
+  })
+})
+
 describe('one lock and schema contract with board-store', () => {
   const ledgerEntry = (id: string) => ({
     agent_run_id: id,
