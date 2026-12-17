@@ -102,6 +102,22 @@ function blockOf(prompt: string | undefined, tag: string): string[] {
 }
 
 /** The message a pending call is refused with; throws when it is not refused. */
+/** v0.2 E7.2 (#62): the message of the `code` advisory an ADMIT receipt carries in its warnings. */
+async function advisoryOf(pending: Promise<{ verdict: string; warnings: readonly string[] }>, code: string): Promise<string> {
+  const result = await pending
+  const line = result.verdict === 'ADMIT' ? result.warnings.find(item => item.startsWith(`${code}: `)) : undefined
+  if (line === undefined) throw new Error(`expected an ADMIT with a ${code} advisory`)
+  return line.slice(code.length + 2)
+}
+
+/** v0.2 E7.2 (#62): the message of the `code` refusal a MUST_SPLIT measurement carries (never a throw). */
+async function mustSplitOf(pending: Promise<{ verdict: string; refusals?: readonly { code: string; message: string }[] }>, code: string): Promise<string> {
+  const result = await pending
+  const refusal = result.verdict === 'MUST_SPLIT' ? result.refusals?.find(item => item.code === code) : undefined
+  if (refusal === undefined) throw new Error(`expected a MUST_SPLIT with a ${code} refusal`)
+  return refusal.message
+}
+
 async function refusalOf(pending: Promise<unknown>): Promise<string> {
   try {
     await pending
@@ -208,15 +224,8 @@ describe('SLICE_WINDOW_TOO_WIDE: a half-file window is refused with the narrow-s
 
   it('ProbeSiteHealthJobTest.php:1-1310 is SLICE_WINDOW_TOO_WIDE naming the window, its size, the symbols inside and the fix', async () => {
     const repo = monolithRepo()
-    let error: unknown
-    try {
-      await measureTask({ manifest: candidate({ [FEATURE]: [{ start_line: 1, end_line: 1_270, label: 'half the file' }] }), repo: repo.root, offlineFallback: true })
-    } catch (caught) {
-      error = caught
-    }
-    expect(error).toBeInstanceOf(CswarmError)
-    expect((error as CswarmError).code).toBe(SLICE_WINDOW_TOO_WIDE)
-    const message = (error as CswarmError).message
+    // v0.2 E7.2 (#62): a MUST_SPLIT verdict carrying the refusal, not a thrown error.
+    const message = await mustSplitOf(measureTask({ manifest: candidate({ [FEATURE]: [{ start_line: 1, end_line: 1_270, label: 'half the file' }] }), repo: repo.root, offlineFallback: true }), SLICE_WINDOW_TOO_WIDE)
     // `<task>: <path>:<a>-<b> is N lines (~tokens; caps) holding K symbols (<name> L<a>-<b>, …). <advice>`
     const [task, path, from, to, size, held, inside, advice] = fieldsOf(/(T\w+): (\S+):(\d+)-(\d+) is (\d+) lines \([^)]*\) holding (\d+) symbols \(([^)]*)\)\. (.+)$/, message)
     expect([task, path, from, to, size]).toEqual(['T2', FEATURE, '1', '1310', '1310'])
@@ -873,8 +882,8 @@ describe('re-run in the Mod: /approve with no staged plan re-runs a FAILED (or r
 })
 
 // 17. live gate #4150/#4151 (T1 failed 3 times at 46,511 of 46,848).
-describe('a task over two sliced monoliths with no room to work is refused at measure time', () => {
-  it(`ADMIT up to ${Math.round(CROWDED_SLICED_RATIO * 100)}% of the cap; above it ${TASK_TOO_CROWDED} names each file's cost and how to split`, { timeout: SLOW }, async () => {
+describe('a task over two sliced monoliths with no room to work is advised at measure time', () => {
+  it(`ADMIT up to ${Math.round(CROWDED_SLICED_RATIO * 100)}% of the cap; above it a ${TASK_TOO_CROWDED} advisory names each file's cost and how to split`, { timeout: SLOW }, async () => {
     const SVC = 'app/Services/SiteHealthService.php'
     const TEST = 'tests/Unit/Services/SiteHealthServiceTest.php'
     const repo = repoWith({ [SVC]: phpServiceMonolith(160_000), [TEST]: phpTestMonolith(110_000) })
@@ -887,18 +896,20 @@ describe('a task over two sliced monoliths with no room to work is refused at me
     // v0.1.17 live run 25: the last window is partial, so the context grows ~40 lines a step (signature
     // windows of the called public methods add ~1k tokens; whole 250-line steps jumped past the 85% band).
     const windows = (lines: number, label: string) => Array.from({ length: Math.ceil(lines / 250) }, (_, index) => ({ start_line: index * 400 + 1, end_line: index * 400 + Math.min(250, lines - index * 250), label: `${label}${index}` }))
+    // v0.2 E7.2 (#62): TASK_TOO_CROWDED is an advisory: the crowded task is admitted with it in its warnings.
     let admitted = 0
-    let crowded: CswarmError | undefined
+    let crowded: { message: string } | undefined
     for (let lines = 100; lines <= 4000 && crowded === undefined; lines += 40) {
-      try {
-        const result = await measureTask({ manifest: manifest(lines), repo: repo.root, offlineFallback: true })
-        if (result.verdict === 'MUST_SPLIT') break
-        expect(result.measured_initial).toBeLessThanOrEqual(Math.floor(result.max_initial_allowed * CROWDED_SLICED_RATIO))
-        admitted++
-      } catch (error) {
-        if (!(error instanceof CswarmError) || error.code !== TASK_TOO_CROWDED) throw error
-        crowded = error
+      const result = await measureTask({ manifest: manifest(lines), repo: repo.root, offlineFallback: true })
+      if (result.verdict === 'MUST_SPLIT') break
+      const line = result.warnings.find(item => item.startsWith(`${TASK_TOO_CROWDED}: `))
+      if (line !== undefined) {
+        expect(result.measured_initial).toBeGreaterThan(Math.floor(result.max_initial_allowed * CROWDED_SLICED_RATIO))
+        crowded = { message: line }
+        continue
       }
+      expect(result.measured_initial).toBeLessThanOrEqual(Math.floor(result.max_initial_allowed * CROWDED_SLICED_RATIO))
+      admitted++
     }
     expect(admitted).toBeGreaterThan(0)
     expect(crowded?.message).toMatch(new RegExp(`T1 edits 2 sliced monoliths \\(${SVC.replace(/\//g, '\\/')} ~\\d+ tokens, ${TEST.replace(/\//g, '\\/')} ~\\d+ tokens\\) and its starting context measures \\d+ of the \\d+-token context window allowance`))
@@ -907,19 +918,19 @@ describe('a task over two sliced monoliths with no room to work is refused at me
 })
 
 // 18. live gate run 15 (T1 at 35,008 tokens, a 401-word contract, out of turns).
-describe('a sonnet contract over the live work limit is refused at measure time', () => {
+describe('a sonnet contract over the live work limit is advised at measure time', () => {
   // Live runs: every sonnet task that finished had a contract of <= 243 words; every one that ran out
   // of its 8 turns had >= 320 (320, 391, 401). Size in tokens did not separate them; contract work did.
   const task = (words: number) => ({
     task_id: 'T1', title: 'confirm application_health', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [],
     verify_cmd: 'true', contract: Array.from({ length: words }, (_, index) => `word${index}`).join(' '),
   })
-  it(`ADMIT at ${CONTRACT_WORK_MAX_WORDS} words; ${TASK_TOO_MUCH_WORK} above it, asking for a split, not shorter prose`, async () => {
+  it(`ADMIT at ${CONTRACT_WORK_MAX_WORDS} words; a ${TASK_TOO_MUCH_WORK} advisory above it, asking for a split, not shorter prose`, async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
-    expect((await measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
-    const refused = measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true })
-    await expect(refused).rejects.toMatchObject({ code: TASK_TOO_MUCH_WORK })
-    const message = await refusalOf(measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true }))
+    const at = await measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS), repo: repo.root, offlineFallback: true })
+    expect([at.verdict, at.warnings.filter(item => item.startsWith(`${TASK_TOO_MUCH_WORK}: `))]).toEqual(['ADMIT', []])
+    // v0.2 E7.2 (#62): over the limit the task is admitted with the advisory.
+    const message = await advisoryOf(measureTask({ manifest: task(CONTRACT_WORK_MAX_WORDS + 1), repo: repo.root, offlineFallback: true }), TASK_TOO_MUCH_WORK)
     expect(fieldsOf(/(T\w+)'s contract is (\d+) words \(over (\d+)\): more work than one (\d+)-turn worker/, message)).toEqual(['T1', String(CONTRACT_WORK_MAX_WORDS + 1), String(CONTRACT_WORK_MAX_WORDS), '8'])
     // prose-pin-ok: the advice is the planner's instruction (live run 15: split the work, never shorten the contract).
     expect(message).toMatch(/split the work .* do not shorten the contract/)
@@ -1178,18 +1189,19 @@ describe('a repair pass is measured for its own turns, never more than the tier 
 })
 
 // 28. live runs 13/15/19/21 (#4150 T1 out of turns at 220-401 words).
-describe('a sonnet contract with more input->outcome rules than any finished task is refused', () => {
+describe('a sonnet contract with more input->outcome rules than any finished task is advised', () => {
   // Live data: every finished sonnet task had <= 5 "X -> Y" rules; every #4150 task that ran out of
   // turns had 8-10. Words did not separate them (run 21 T1: 220 words, 8 rules).
   const task = (rules: number) => ({
     task_id: 'T1', title: 'confirm', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [], verify_cmd: 'true',
     contract: `Change a. ${Array.from({ length: rules }, (_, index) => `case ${index} -> result ${index}`).join('; ')}.`,
   })
-  it(`ADMIT at ${CONTRACT_MAX_OUTCOME_RULES} rules; ${TASK_TOO_MANY_BEHAVIOURS} above, naming the count and asking for tasks chained by depends_on`, async () => {
+  it(`ADMIT at ${CONTRACT_MAX_OUTCOME_RULES} rules; a ${TASK_TOO_MANY_BEHAVIOURS} advisory above, naming the count and asking for tasks chained by depends_on`, async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
-    expect((await measureTask({ manifest: task(CONTRACT_MAX_OUTCOME_RULES), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
-    await expect(measureTask({ manifest: task(CONTRACT_MAX_OUTCOME_RULES + 1), repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: TASK_TOO_MANY_BEHAVIOURS })
-    const message = await refusalOf(measureTask({ manifest: task(8), repo: repo.root, offlineFallback: true }))
+    const at = await measureTask({ manifest: task(CONTRACT_MAX_OUTCOME_RULES), repo: repo.root, offlineFallback: true })
+    expect([at.verdict, at.warnings.filter(item => item.startsWith(`${TASK_TOO_MANY_BEHAVIOURS}: `))]).toEqual(['ADMIT', []])
+    await advisoryOf(measureTask({ manifest: task(CONTRACT_MAX_OUTCOME_RULES + 1), repo: repo.root, offlineFallback: true }), TASK_TOO_MANY_BEHAVIOURS)
+    const message = await advisoryOf(measureTask({ manifest: task(8), repo: repo.root, offlineFallback: true }), TASK_TOO_MANY_BEHAVIOURS)
     expect(fieldsOf(/(T\w+)'s contract specifies (\d+) input->outcome rules \(over (\d+)\): no (\d+)-turn worker .*each later task (depends_on) /, message)).toEqual(['T1', '8', '6', '8', 'depends_on'])
     // A haiku or opus contract is not limited by this rule.
     expect((await measureTask({ manifest: { ...task(8), tier: 'haiku', edit_targets: [], read_only_refs: ['src/a.js'] }, repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
@@ -1233,14 +1245,15 @@ describe('the engine-built review fix task is not held to the planner\'s split g
   it('measureTask({ engineAuthored: true }) skips only the planner\'s split advice; the context-window verdict still applies', async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
     const manifest = { task_id: 'fix-w1-c1-1', title: 'fix', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [], verify_cmd: 'true', contract: Array.from({ length: 9 }, (_, index) => `case ${index} -> result ${index}`).join('; ') }
-    await expect(measureTask({ manifest, repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: TASK_TOO_MANY_BEHAVIOURS })
-    expect((await measureTask({ manifest, repo: repo.root, offlineFallback: true, engineAuthored: true })).verdict).toBe('ADMIT')
+    await advisoryOf(measureTask({ manifest, repo: repo.root, offlineFallback: true }), TASK_TOO_MANY_BEHAVIOURS)
+    const fix = await measureTask({ manifest, repo: repo.root, offlineFallback: true, engineAuthored: true })
+    expect([fix.verdict, fix.warnings.filter(item => item.startsWith(`${TASK_TOO_MANY_BEHAVIOURS}: `))]).toEqual(['ADMIT', []])
   })
 })
 
 // 31. live run 23 (the fix contract's "8 rules" were 3 rules and 5 PHP calls: $site->forceDelete(), DB::table('jobs')->count()).
 describe('a member access is code, not an input->outcome rule', () => {
-  it('counts "X -> Y" and "X → Y" rules, not PHP member access; a planner contract over 6 real rules is still refused', async () => {
+  it('counts "X -> Y" and "X → Y" rules, not PHP member access; a planner contract over 6 real rules is still advised', async () => {
     expect(countOutcomeRules("calls $site->forceDelete(), runs runWorker(), asserts DB::table('jobs')->count() === 0 and $this->app->make(X)")).toBe(0)
     expect(countOutcomeRules('newest critical -> unknown; two critical -> critical; ok → keep; seeds critical -> ok')).toBe(4)
     // Known limit: an unspaced word->word reads as member access (no live contract wrote a rule that way).
@@ -1250,7 +1263,7 @@ describe('a member access is code, not an input->outcome rule', () => {
     const contract = (rules: number, calls: number) => `${Array.from({ length: rules }, (_, index) => `case ${index} -> result ${index}`).join('; ')}. ${Array.from({ length: calls }, (_, index) => `$site->call${index}()`).join(', ')}`
     const manifest = (c: string) => ({ task_id: 'T3', title: 't', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [], verify_cmd: 'true', contract: c })
     expect((await measureTask({ manifest: manifest(contract(3, 5)), repo: repo.root, offlineFallback: true })).verdict).toBe('ADMIT')
-    await expect(measureTask({ manifest: manifest(contract(7, 0)), repo: repo.root, offlineFallback: true })).rejects.toMatchObject({ code: TASK_TOO_MANY_BEHAVIOURS })
+    await advisoryOf(measureTask({ manifest: manifest(contract(7, 0)), repo: repo.root, offlineFallback: true }), TASK_TOO_MANY_BEHAVIOURS)
   })
 })
 

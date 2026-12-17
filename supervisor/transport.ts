@@ -1238,6 +1238,8 @@ function summarizeMeasurement(result: unknown): string {
     measured_initial: r.measured_initial,
     max_initial_allowed: r.max_initial_allowed,
     ...(r.over_by === undefined ? {} : { over_by: r.over_by }),
+    // v0.2 E7.2 (#62): a task-level MUST_SPLIT names its refusals (code and fix), never a thrown error.
+    ...(Array.isArray(r.refusals) ? { refusals: r.refusals } : {}),
     largest_first_breakdown: breakdown,
     unlisted_imports: imports,
     warnings: Array.isArray(r.warnings) ? (r.warnings as unknown[]).slice(0, 3) : [],

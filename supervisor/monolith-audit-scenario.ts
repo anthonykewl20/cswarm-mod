@@ -348,9 +348,12 @@ export async function runMonolithAuditScenario(dir: string): Promise<MonolithAud
   }))
 
   // 3. The live run's half-file window.
+  // v0.2 E7.2 (#62): the refusal is a MUST_SPLIT verdict carrying it, not a thrown error.
   let tooWide = { code: 'ADMITTED', names_window: false, advice: false }
   try {
-    await measureTask({ manifest: candidate({ [AUDIT_FEATURE]: [{ start_line: 1, end_line: 1_270, label: 'half the file' }] }), repo: mono, offlineFallback: true })
+    const wide = (await measureTask({ manifest: candidate({ [AUDIT_FEATURE]: [{ start_line: 1, end_line: 1_270, label: 'half the file' }] }), repo: mono, offlineFallback: true })) as { verdict: string; refusals?: { code: string; message: string }[] }
+    const refusal = wide.refusals?.[0]
+    if (wide.verdict === 'MUST_SPLIT' && refusal !== undefined) tooWide = { code: refusal.code, names_window: refusal.message.includes(`${AUDIT_FEATURE}:1-1310 is 1310 lines`), advice: refusal.message.includes('instead of splitting into T2a/T2b/T2c with the same half-file block') }
   } catch (error) {
     const message = messageOf(error)
     tooWide = { code: error instanceof CswarmError ? error.code : 'ERROR', names_window: message.includes(`${AUDIT_FEATURE}:1-1310 is 1310 lines`), advice: message.includes('instead of splitting into T2a/T2b/T2c with the same half-file block') }

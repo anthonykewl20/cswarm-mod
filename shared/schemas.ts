@@ -2566,8 +2566,14 @@ export type BudgetMeasurement = {
   worst_case_tokens: number
   soft_cap: number
   hard_cap: number
-  /** Present iff verdict is MUST_SPLIT: measured_initial - max_initial_allowed. */
+  /** Present iff verdict is MUST_SPLIT over budget: measured_initial - max_initial_allowed. */
   over_by?: number
+  /**
+   * v0.2 E7.2 (#62): the task-level refusals (an invariant rule's code and message, a missing
+   * read_only_ref) that make this a MUST_SPLIT whatever its size; never on an ADMIT. A MUST_SPLIT
+   * within budget carries at least one.
+   */
+  refusals?: MeasureRefusal[]
   /** Every piece, largest contribution first. */
   largest_first_breakdown: MeasuredPiece[]
   new_edit_targets: string[]
@@ -2575,6 +2581,9 @@ export type BudgetMeasurement = {
   unlisted_imports: UnlistedImport[]
   warnings: string[]
 }
+
+/** v0.2 E7.2 (#62): one task-level refusal of a measurement: the rule or failure code and its message. */
+export type MeasureRefusal = { code: string; message: string }
 
 /** An ADMIT measurement, signed: what `.swarm/receipts/<receipt_hash>.json` holds. */
 export type BudgetReceipt = BudgetMeasurement & { verdict: 'ADMIT'; receipt_hash: string }
@@ -2649,7 +2658,7 @@ const MEASUREMENT_FIELDS = [
 ] as const
 
 function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy | undefined, signed: boolean): void {
-  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason', 'edit_slices_sha256', 'max_turns'] : ['fallback_reason', 'over_by', 'edit_slices_sha256', 'max_turns'])
+  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason', 'edit_slices_sha256', 'max_turns'] : ['fallback_reason', 'over_by', 'edit_slices_sha256', 'max_turns', 'refusals'])
   if (m === undefined) return
   if (m.receipt_version !== undefined && m.receipt_version !== 1) {
     errors.push(`$.receipt_version: expected 1, got ${JSON.stringify(m.receipt_version) ?? describe(m.receipt_version)}`)
@@ -2696,13 +2705,25 @@ function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy |
   if (mode === 'pessimistic_fallback' && base !== undefined && bytes !== undefined && measured !== undefined && measured !== base + Math.ceil(bytes / 2)) {
     errors.push(`$.measured_initial: ${measured} != base_prompt_tokens + ceil(injected_bytes / 2) = ${base + Math.ceil(bytes / 2)}`)
   }
+  // v0.2 E7.2 (#62): a task-level refusal makes a MUST_SPLIT whatever the size.
+  const refusals = readArray(m.refusals, '$.refusals', errors, { nonEmpty: true })
+  refusals?.forEach((item, index) => {
+    const p = `$.refusals[${index}]`
+    const refusal = readObject(item, p, errors, ['code', 'message'], [])
+    if (refusal === undefined) return
+    readString(refusal.code, `${p}.code`, errors, { pattern: /^[A-Z][A-Z0-9_]*$/, patternName: 'failure code' })
+    readString(refusal.message, `${p}.message`, errors, { nonEmpty: true })
+  })
+  if (verdict === 'ADMIT' && m.refusals !== undefined) errors.push('$.refusals: only a MUST_SPLIT measurement has them')
   if (verdict !== undefined && measured !== undefined && maxInitial !== undefined) {
     const admits = measured <= maxInitial
-    if (admits !== (verdict === 'ADMIT')) errors.push(`$.verdict: ${JSON.stringify(verdict)} contradicts ${measured} ${admits ? '<=' : '>'} ${maxInitial}`)
+    const refused = refusals !== undefined && refusals.length > 0
+    if (verdict === 'ADMIT' && !admits) errors.push(`$.verdict: "ADMIT" contradicts ${measured} > ${maxInitial}`)
+    if (verdict === 'MUST_SPLIT' && admits && !refused) errors.push(`$.verdict: "MUST_SPLIT" contradicts ${measured} <= ${maxInitial} with no refusals`)
     if (verdict === 'MUST_SPLIT' && !admits && overBy !== measured - maxInitial) {
       errors.push(`$.over_by: must be measured_initial - max_initial_allowed = ${measured - maxInitial}`)
     }
-    if (verdict === 'ADMIT' && m.over_by !== undefined) errors.push('$.over_by: only a MUST_SPLIT measurement has one')
+    if (m.over_by !== undefined && (verdict === 'ADMIT' || admits)) errors.push('$.over_by: only an over-budget MUST_SPLIT measurement has one')
   }
 
   const pieces = readArray(m.largest_first_breakdown, '$.largest_first_breakdown', errors)
