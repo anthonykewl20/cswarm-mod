@@ -2,7 +2,8 @@
 // Every validator fails closed: unknown fields, wrong types and broken invariants are errors,
 // each reported as `<path>: <reason>` with a JSONPath-like path rooted at `$`. The one exception is a
 // tolerant event read (`validateSwarmEvent(value, { tolerant: true })`), which keeps unknown fields, and
-// a tolerant board read (`dropUnknownBoardFields`, #14), which removes them before strict validation.
+// a tolerant store read (`dropUnknownFields`: the board #14, task packets #206), which removes them
+// before strict validation.
 
 import type {
   AgentTokenLedgerEntry,
@@ -194,7 +195,7 @@ function readObject(
 let keepUnknownFields = false
 
 /**
- * Set only while `dropUnknownBoardFields` runs (#14): each field this version does not know, at any
+ * Set only while `dropUnknownFields` runs (#14, #206): each field this version does not know, at any
  * depth, is deleted from the value being read and its path collected here instead of refused.
  */
 let droppedUnknownFields: string[] | undefined
@@ -2124,12 +2125,22 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
  * the copy strictly afterwards. The input is never changed.
  */
 export function dropUnknownBoardFields(value: unknown): { value: unknown; dropped: string[] } {
+  return dropUnknownFields(validateBoardState, value)
+}
+
+/**
+ * #206: the tolerant read of #14 for any stored value whose validator here checks its fields (a task
+ * packet: `validateTaskPacket`): a copy with every field `validate` does not know removed, at any
+ * depth, and the paths removed (`$.a.b`). Known fields are not checked here: the caller validates
+ * the copy strictly afterwards. The input is never changed.
+ */
+export function dropUnknownFields(validate: (value: unknown) => unknown, value: unknown): { value: unknown; dropped: string[] } {
   // A JSON round trip: the value was read from JSON, and this file stays free of host globals.
   const copy: unknown = value === undefined ? undefined : JSON.parse(JSON.stringify(value))
   const dropped: string[] = []
   droppedUnknownFields = dropped
   try {
-    validateBoardState(copy)
+    validate(copy)
   } finally {
     droppedUnknownFields = undefined
   }

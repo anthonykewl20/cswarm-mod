@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
-import { extractBudgetManifestPayload, receiptSignedPayload, validateBudgetReceipt, validateTaskPacket } from '../shared/schemas'
+import { dropUnknownFields, extractBudgetManifestPayload, receiptSignedPayload, validateBudgetReceipt, validateTaskPacket } from '../shared/schemas'
 import type { BoardState, BudgetManifestPayload, BudgetReceipt, TaskPacket } from '../shared/schemas'
 import { readBoard } from './board-store'
 import { CswarmError, errnoOf, hexDigestsEqual, hmacSha256Hex, messageOf, readReceiptKey, sha256Hex, specCardSha256, editSlicesSha256, writeFileAtomic } from './support'
@@ -113,7 +113,15 @@ function validatePackets(items: readonly unknown[], errors: string[]): TaskPacke
   return packets
 }
 
-function parsePacketsFile(path: string): TaskPacketsFile {
+const PACKETS_FILE_FIELDS: ReadonlySet<string> = new Set(['schema_version', 'base_commit', 'packets'])
+
+/**
+ * #206 (as #14 for the board): the packets file and the fields its tolerant read dropped (`$.x`,
+ * `$.packets[i].x`; empty when it was stored valid). A field this version does not know, at any
+ * depth, is dropped, never a reason to refuse the file; every known field is still validated
+ * strictly, and the dropped packet must still match the hash its plan binding signed.
+ */
+function parsePacketsRead(path: string): { file: TaskPacketsFile; dropped: string[] } {
   let text: string
   try {
     text = readFileSync(path, 'utf8')
@@ -129,14 +137,38 @@ function parsePacketsFile(path: string): TaskPacketsFile {
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) fail('INVALID_TASK_PACKETS', `${path} must hold a JSON object`)
   const file = parsed as Record<string, unknown>
-  const errors = Object.keys(file)
-    .filter(key => key !== 'schema_version' && key !== 'base_commit' && key !== 'packets')
-    .map(key => `$.${key}: unknown field`)
+  const dropped = Object.keys(file)
+    .filter(key => !PACKETS_FILE_FIELDS.has(key))
+    .map(key => `$.${key}`)
+  const errors: string[] = []
   if (file.schema_version !== 1) errors.push(`$.schema_version: expected 1, got ${JSON.stringify(file.schema_version)}`)
   if (typeof file.base_commit !== 'string' || !COMMIT.test(file.base_commit)) errors.push('$.base_commit: expected a full git commit id')
-  const packets = Array.isArray(file.packets) ? validatePackets(file.packets, errors) : (errors.push('$.packets: expected array'), [])
-  if (errors.length > 0) fail('INVALID_TASK_PACKETS', `${path} fails validation`, errors)
-  return { base_commit: file.base_commit as string, packets }
+  const items = Array.isArray(file.packets)
+    ? file.packets.map((item: unknown, index) => {
+        const read = dropUnknownFields(validateTaskPacket, item)
+        dropped.push(...read.dropped.map(field => field.replace(/^\$/, `$.packets[${index}]`)))
+        return read.value
+      })
+    : undefined
+  const packets = items !== undefined ? validatePackets(items, errors) : (errors.push('$.packets: expected array'), [])
+  // The fields a read dropped are named too: a reader sees all a hand edit or newer writer changed.
+  if (errors.length > 0) fail('INVALID_TASK_PACKETS', `${path} fails validation`, [...errors, ...dropped.map(field => `${field}: unknown field (dropped)`)])
+  return { file: { base_commit: file.base_commit as string, packets }, dropped }
+}
+
+function parsePacketsFile(path: string): TaskPacketsFile {
+  return parsePacketsRead(path).file
+}
+
+/**
+ * #206: doctor's read of the current packets file: validated as loadVerifiedPackets parses it (no
+ * receipt or binding check, nothing written). Undefined when there is none; throws what the
+ * loader throws for an unreadable or invalid one.
+ */
+export function inspectTaskPackets(repoRoot: string): { dropped: string[] } | undefined {
+  const path = taskPacketsPath(repoRoot)
+  if (!existsSync(path)) return undefined
+  return { dropped: parsePacketsRead(path).dropped }
 }
 
 function readBindingEntries(path: string): Record<string, Partial<BindingEntry>> {
