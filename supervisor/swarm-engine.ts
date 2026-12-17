@@ -224,7 +224,7 @@ import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, modelProves, o
 import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRun, OneWayProofs, OneWayRevert } from './one-way-proof'
 import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
-import { CswarmError, PLUGIN_ROOT, ensureSwarmDir, git, isUsageWindowText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
+import { CswarmError, PLUGIN_ROOT, ensureSwarmDir, shellQuote, git, isUsageWindowText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
 import { confirmReceipt } from './property-receipt'
 import type { ReceiptCheckInput, ReceiptVerdict } from './property-receipt'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
@@ -385,6 +385,8 @@ export type SwarmEngineOptions = {
   mutationBudgetMs?: number
   /** A one-way revert mutant's per-check timeout (tests shrink it); defaults to the runner's. */
   revertTimeoutMs?: number
+  /** One planning attempt's wall-clock deadline (a spec seam); defaults to PLANNING_ATTEMPT_TIMEOUT_MS. */
+  planningAttemptTimeoutMs?: number
   /** v0.1.18: a fixed micro-mutation cap in place of the adaptive one (a spec seam: the measured baseline varies with load). */
   mutantCap?: number
   /**
@@ -673,16 +675,24 @@ function describeRefusalUnsafe(source: unknown): string {
 export const PLAN_NEEDS_USER_DECISION = 'PLAN_NEEDS_USER'
 /** The most characters a PLAN_NEEDS_USER stop reason keeps (the old PLAN_NOT_WRITTEN bound). */
 const PLAN_NEEDS_USER_REASON_MAX = 500
-/** #232 review: the exact terminal command that re-runs a planning stop (the mod offers no re-run for one). */
+/**
+ * #232 review: the exact terminal command that re-runs a planning stop (the mod offers no re-run for
+ * one). Every path is one single-quoted shell word, so `$`, backticks, `!` and spaces stay literal.
+ */
 export function planRerunCommand(repoRoot: string): string {
-  return `node ${JSON.stringify(join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs'))} run --repo ${JSON.stringify(repoRoot)} --rerun-failed`
+  return `node ${shellQuote(join(PLUGIN_ROOT, 'dist', 'supervisor-cli.mjs'))} run --repo ${shellQuote(repoRoot)} --rerun-failed`
 }
 /**
  * #232 review: one planning attempt's wall-clock deadline. The orchestrator never had one (its turn
  * and context caps end it), so the planner activity gets the longest delay a timer holds, not its
  * 60-minute default: a timed-out attempt's session could still be cleaning up when the next began.
  */
-const PLANNING_ATTEMPT_TIMEOUT_MS = 2 ** 31 - 1
+export const PLANNING_ATTEMPT_TIMEOUT_MS = 2 ** 31 - 1
+/**
+ * #232 review: an attempt is one orchestrator session under one run id. The activity never re-runs
+ * it (the session's own model retries handle a TRANSIENT failure), so no run id is used twice.
+ */
+export const PLANNING_ATTEMPT_RETRY: RetryPolicy = { ...PLANNER_TRANSIENT_RETRY, maxAttempts: 1 }
 /** The classes a planning tool failure parks at once (design §3.3): only the user can clear them. */
 const PLAN_TOOL_NEEDS_USER_CLASSES: ReadonlySet<string> = new Set([ErrorClass.SYSTEMIC, ErrorClass.PREREQUISITE])
 
@@ -730,6 +740,7 @@ export class SwarmEngine {
   private readonly now: () => Date
   private readonly mutationBudgetMs: number
   private readonly revertTimeoutMs: number | undefined
+  private readonly planningAttemptTimeoutMs: number
   private readonly gitOptions: GitOptions
   private readonly fixedMutantCap: number | undefined
   private readonly controller = new AbortController()
@@ -814,6 +825,7 @@ export class SwarmEngine {
     this.now = options.now ?? (() => new Date())
     this.mutationBudgetMs = options.mutationBudgetMs ?? STRATIFIED_BUDGET_MS
     this.revertTimeoutMs = options.revertTimeoutMs
+    this.planningAttemptTimeoutMs = options.planningAttemptTimeoutMs ?? PLANNING_ATTEMPT_TIMEOUT_MS
     this.fixedMutantCap = options.mutantCap
     this.verifyCalibration = options.verifyCalibration
     this.verifyClock = options.verifyClock ?? Date.now
@@ -1947,11 +1959,10 @@ export class SwarmEngine {
     const result = await runPlannerActivity<{ stop: Stop } | { thrown: unknown }>({
       key: `plan:${this.missionId}:${baseId}`,
       maxAttempts: options.maxAttempts ?? PLANNER_MAX_ATTEMPTS,
-      // #232 review: an attempt is one orchestrator session under one run id. The activity never
-      // re-runs it (the session's own model retries handle a TRANSIENT failure), so no ledger row is
-      // written twice; and no wall-clock cap the orchestrator did not have (PLANNING_ATTEMPT_TIMEOUT_MS).
-      retry: { ...PLANNER_TRANSIENT_RETRY, maxAttempts: 1 },
-      timeoutMs: PLANNING_ATTEMPT_TIMEOUT_MS,
+      // #232 review: one session per attempt, never re-run (PLANNING_ATTEMPT_RETRY), and no
+      // wall-clock cap the orchestrator did not have (PLANNING_ATTEMPT_TIMEOUT_MS).
+      retry: PLANNING_ATTEMPT_RETRY,
+      timeoutMs: this.planningAttemptTimeoutMs,
       // A receipt log that cannot be read resumes nothing: the attempt re-measures, and its own
       // receipt writes refuse loudly (PLAN_RECEIPT_WRITE_FAILED) if the log is truly broken.
       checkpoint: () => {
@@ -2005,16 +2016,23 @@ export class SwarmEngine {
    * with --rerun-failed; a re-plan after merged waves is not (the re-run would resume past it).
    */
   private async planNeedsUser(baseId: string, initial: OrchestratorMode, attempts: number, reasons: readonly string[]): Promise<Stop> {
+    let merged = 0
     await this.transact(draft => {
+      merged = draft.wave_number
       draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: `${PLAN_NEEDS_USER_DECISION} ${canonicalJson({ from: baseId, attempts, reasons })}` })
     })
     const head = `${baseId}: ${plural(attempts, 'planning attempt')} wrote no plan`
+    // Initial planning names its re-run command on a fenced line of its own, so a wake-up never wraps it.
+    const rerun = initial.kind === 'INITIAL' ? `\n\`\`\`\n${planRerunCommand(this.repoRoot)}\n\`\`\`` : ''
     const next =
       initial.kind === 'INITIAL'
-        ? `No worker started. Fix the cause in Main Chat if it needs you, then re-run it from a terminal (it resumes from the admitted receipts; /approve does not re-run a planning stop): ${planRerunCommand(this.repoRoot)}. Or /swarm-reset and stage a clean batch.`
-        : 'The merged waves are kept on the staging branch. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch for the rest.'
+        ? 'No worker started. Fix the cause in Main Chat if it needs you, then re-run it from a terminal with the command below; it resumes from the admitted receipts (/approve does not re-run a planning stop):'
+        : merged > 0
+          ? 'The merged waves are kept on the staging branch. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch for the rest.'
+          : 'No wave merged, and a re-plan is not re-run. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch.'
     // The reason carries the last attempt's why (bounded like every stop reason); the board decision above keeps them all.
-    return new Stop('NEEDS_USER', oneLine(`PLAN_NEEDS_USER: ${head}; the last: ${reasons.at(-1) ?? 'no reason recorded'}`, PLAN_NEEDS_USER_REASON_MAX), undefined, undefined, clipAtWord(`${PLAN_NEEDS_USER_DECISION}: ${head}. The last: ${reasons.at(-1) ?? 'no reason recorded'}. ${next}`, 1_500))
+    const question = clipAtWord(`${PLAN_NEEDS_USER_DECISION}: ${head}. The last: ${reasons.at(-1) ?? 'no reason recorded'}. ${next}`, 1_500 - rerun.length)
+    return new Stop('NEEDS_USER', oneLine(`PLAN_NEEDS_USER: ${head}; the last: ${reasons.at(-1) ?? 'no reason recorded'}`, PLAN_NEEDS_USER_REASON_MAX), undefined, undefined, `${question}${rerun}`)
   }
 
   /** One planning attempt: one orchestrator run, its end told as the planner activity reads it. */
@@ -2565,7 +2583,9 @@ export class SwarmEngine {
         return fresh === undefined ? (packets.find(packet => packet.task_id === id) as TaskPacket) : { ...fresh.packet, receipt_hash: fresh.receipt_hash }
       })
     const completed = board.waves.slice(0, wave - 1).flatMap(item => item.task_ids)
-    const outcome = await this.runOrchestrator(wave, { kind: 'WAVE_REPLAN', from_wave: wave, completed_task_ids: completed, remaining, oversized })
+    // #232 review: wave 1's re-plan gets ids of its own: `orch-w1` is initial planning's family, whose
+    // receipts (measured at the old head) the re-plan must not be offered.
+    const outcome = await this.runOrchestrator(wave, { kind: 'WAVE_REPLAN', from_wave: wave, completed_task_ids: completed, remaining, oversized }, wave === 1 ? { runIdSuffix: '-split' } : {})
     if (outcome !== 'PLANNED') throw outcome
     const after = readBoard(this.repoRoot)
     this.emit({

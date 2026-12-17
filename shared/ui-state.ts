@@ -2371,6 +2371,15 @@ export const WAKE_NEXT_STEP_TOOLCHAIN =
 export const WAKE_NEXT_STEP_SCOPE =
   'Next: the task needs a file outside the mission scope (named in the reason above). Read it in Main Chat, confirm the change belongs to this mission, add it to the edit targets of the task that needs it, run /swarm-reset, then re-stage the batch.'
 
+/** #232: the Next step after a planning stop that names its terminal re-run command (no reset: the re-run resumes the board). */
+export const WAKE_NEXT_STEP_PLAN_RERUN =
+  'Next: fix the planning cause above in Main Chat if it needs you, then run the re-run command above from a terminal; it resumes from the admitted receipts. /approve does not re-run a planning stop.'
+
+/** The Next step of a NEEDS_USER wake-up: a planning stop with a fenced re-run command has its own. */
+export function wakeNextStepForQuestion(question: string): string {
+  return question.startsWith('PLAN_NEEDS_USER: ') && question.includes('\n```\n') ? WAKE_NEXT_STEP_PLAN_RERUN : WAKE_NEXT_STEP
+}
+
 /** v0.1.17 re-run: the wake-up line when /approve (no plan staged) would re-run the stopped tasks. */
 export const WAKE_RERUN_HINT = 'Or: /approve with no plan staged re-runs the failed and cancelled task(s) once, from the staging branch (one re-run per mission).'
 
@@ -2579,7 +2588,7 @@ export function formatWakePrompt(event: Extract<SwarmEvent, { type: 'DONE' | 'BL
       break
     }
     case 'NEEDS_USER':
-      lines.push(`Swarm paused ${mission}: it needs your answer.`, formatStagingLine(staging, branch), '', `Question: ${event.question}`, '', WAKE_NEXT_STEP, '', anchors)
+      lines.push(`Swarm paused ${mission}: it needs your answer.`, formatStagingLine(staging, branch), '', `Question: ${event.question}`, '', wakeNextStepForQuestion(event.question), '', anchors)
       break
     case 'BLOCKED':
     case 'SUPERVISOR_UNEXPECTED_EXIT': {

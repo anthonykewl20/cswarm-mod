@@ -14,7 +14,7 @@ import type { SwarmUiState } from '../shared/ui-state'
 import { truncateDeterministic } from '../supervisor/circuit-breaker'
 import { SdkAgentTransport } from '../supervisor/transport'
 import type { SdkQueryFn } from '../supervisor/transport'
-import { PLAN_NEEDS_USER_DECISION, describeRefusal, describeSplit } from '../supervisor/swarm-engine'
+import { PLAN_NEEDS_USER_DECISION, describeRefusal, describeSplit, planRerunCommand } from '../supervisor/swarm-engine'
 import { PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS } from '../supervisor/planner/activity'
 import type { AgentTransportRequest, AgentTransportResult } from '../supervisor/transport'
 import { MISSION_ID, SLOW, ScriptedTransport, engineFor, anchorOf, cand, missionOf, ofType, planVia, repoWith, runMission } from './engine-fixtures'
@@ -637,15 +637,23 @@ describe('safe text', () => {
 
   // P2-15-r4-controls.
   it('C0, C1, bidi overrides and line separators never reach the reason, the board or the wake-up', { timeout: SLOW }, async () => {
-    const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: BLOCKED_ORCH('a\u009bb\u202ec\u2066d\u2069e\u2028f\u0007g\u2029h\u007fi\u0085j\u202ak\u202dl') }))
+    const repo = repoWith()
+    const run = await runMission(repo, mission(), new ScriptedTransport({ orchestrator: BLOCKED_ORCH('a\u009bb\u202ec\u2066d\u2069e\u2028f\u0007g\u2029h\u007fi\u0085j\u202ak\u202dl') }))
     const reason = run.result.reason!
     expect(reason).not.toMatch(HIDDEN_CONTROLS)
     expect(reason).toContain('a b c d e f g h i j k l')
     expect(run.board.escalation?.reason).not.toMatch(HIDDEN_CONTROLS)
-    expect(run.board.escalation?.question).not.toMatch(HIDDEN_CONTROLS)
+    // #232 review: the question ends with its re-run command on a fenced line of its own (the only line
+    // breaks it holds, all the engine's own); the text before it is one clean line.
+    const fence = `\n\`\`\`\n${planRerunCommand(repo.root)}\n\`\`\``
+    const unfenced = (question: string | undefined): string => {
+      expect(question?.endsWith(fence)).toBe(true)
+      return (question ?? '').slice(0, -fence.length)
+    }
+    expect(unfenced(run.board.escalation?.question)).not.toMatch(HIDDEN_CONTROLS)
     expect(planDecision(run.board).reasons.join(' ')).not.toMatch(HIDDEN_CONTROLS)
     const asked = ofType(run.events, 'NEEDS_USER').at(-1)!
-    expect(asked.question).not.toMatch(HIDDEN_CONTROLS)
+    expect(unfenced(asked.question)).not.toMatch(HIDDEN_CONTROLS)
     expect(asked.question).toContain('a b c d e f g h i j k l')
     expect(formatWakePrompt(asked, stateAfter(run.events), 'n0nce')).not.toMatch(/[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/)
   })

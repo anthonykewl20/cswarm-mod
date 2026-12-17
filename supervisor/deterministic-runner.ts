@@ -11,7 +11,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'no
 import { constants as osConstants } from 'node:os'
 
 import { DEPENDENCY_LINK_DIRS, MATERIALIZED_VENDOR_MARKER, dependencyRelPath, discoverDependencyRoots, editableSourceDirs } from './dependency-roots'
-import { CswarmError } from './support'
+import { CswarmError, shellQuote } from './support'
 import { thrownText } from '../shared/safe-json'
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60_000
@@ -275,10 +275,6 @@ export function viteCacheConfigSource(userConfig: string | undefined, cacheDir: 
     '}',
     '',
   ].join('\n')
-}
-
-function shellQuote(text: string): string {
-  return `'${text.replace(/'/g, `'\\''`)}'`
 }
 
 /**
