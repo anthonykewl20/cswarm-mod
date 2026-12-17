@@ -481,7 +481,9 @@ export const SLICE_WINDOW_TOO_WIDE_RULE = rule<{ taskId: string; windows: readon
 })
 
 // ---------------------------------------------------------------------------------------------
-// Measure's planner gates (v0.1.17 live runs): work, behaviours and crowding of an admitted task
+// Measure's planner gates (v0.1.17 live runs): work, behaviours and crowding of an admitted task.
+// v0.2 E7.2 (#62, D4): their limits were tuned on 21 tasks in one repo, so they are advisories: the
+// task is admitted and the finding is shown with its receipt and recorded in advisory telemetry.
 
 /** v0.1.17: the share of max_initial_allowed a task over 2+ sliced monoliths may fill (TASK_TOO_CROWDED above it). */
 export const CROWDED_SLICED_RATIO = 0.85
@@ -491,6 +493,7 @@ export const CONTRACT_WORK_MAX_WORDS = 280
  * v0.1.17 live runs 13/15/19/21: the most "X -> Y" input->outcome rules a sonnet contract may
  * specify. Every finished sonnet task had <= 5; every #4150 task that ran out of turns had 8-10
  * (run 21's T1 at only 220 words had 8). A heuristic from 21 live tasks, between the two groups.
+ * v0.2 E7.2 (#62): counted as distinct X -> Y changes (countOutcomeRules in measure-task).
  */
 export const CONTRACT_MAX_OUTCOME_RULES = 6
 
@@ -514,7 +517,7 @@ const plannerSonnet = (facts: WorkloadFacts): boolean => facts.plannerGated && f
 
 export const TASK_TOO_MUCH_WORK_RULE = rule<WorkloadFacts, number>({
   id: TASK_TOO_MUCH_WORK,
-  kind: 'invariant',
+  kind: 'advisory',
   sites: ['measure'],
   applies: plannerSonnet,
   check: ({ contractWords }) => (contractWords > CONTRACT_WORK_MAX_WORDS ? contractWords : undefined),
@@ -524,7 +527,7 @@ export const TASK_TOO_MUCH_WORK_RULE = rule<WorkloadFacts, number>({
 
 export const TASK_TOO_MANY_BEHAVIOURS_RULE = rule<WorkloadFacts, number>({
   id: TASK_TOO_MANY_BEHAVIOURS,
-  kind: 'invariant',
+  kind: 'advisory',
   sites: ['measure'],
   applies: plannerSonnet,
   check: ({ outcomeRules }) => (outcomeRules > CONTRACT_MAX_OUTCOME_RULES ? outcomeRules : undefined),
@@ -534,7 +537,7 @@ export const TASK_TOO_MANY_BEHAVIOURS_RULE = rule<WorkloadFacts, number>({
 
 export const TASK_TOO_CROWDED_RULE = rule<WorkloadFacts, true>({
   id: TASK_TOO_CROWDED,
-  kind: 'invariant',
+  kind: 'advisory',
   sites: ['measure'],
   applies: facts => facts.plannerGated && facts.sliced.length >= 2,
   check: ({ measuredInitial, maxInitialAllowed }) => (measuredInitial > Math.floor(maxInitialAllowed * CROWDED_SLICED_RATIO) ? true : undefined),

@@ -210,7 +210,7 @@ describe('a rule toggled in the registry changes plan-check and spawn-gate toget
     })
   })
 
-  it('measure: an advisory workload rule becomes a receipt warning instead of a refusal', { timeout: 60_000 }, async () => {
+  it('measure: an advisory workload rule is a receipt warning; as an invariant it is a MUST_SPLIT refusal', { timeout: 60_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/a.js', 'export const a = 1\n')
     repo.commit('src')
@@ -218,10 +218,12 @@ describe('a rule toggled in the registry changes plan-check and spawn-gate toget
       task_id: 'T1', title: 'one long contract', tier: 'sonnet', edit_targets: ['src/a.js'], read_only_refs: [], depends_on: [], verify_cmd: 'true',
       contract: Array.from({ length: CONTRACT_WORK_MAX_WORDS + 1 }, (_, index) => `word${index}`).join(' '),
     }
-    expect(await codeOf(measureTask({ manifest, repo: repo.root, offlineFallback: true }))).toBe(TASK_TOO_MUCH_WORK)
-    const receipt = (await withKind(TASK_TOO_MUCH_WORK, 'advisory', () => measureTask({ manifest, repo: repo.root, offlineFallback: true }))) as BudgetReceipt
+    // v0.2 E7.2 (#62): TASK_TOO_MUCH_WORK is an advisory; an invariant answers MUST_SPLIT with its reason, never a throw.
+    const receipt = (await measureTask({ manifest, repo: repo.root, offlineFallback: true })) as BudgetReceipt
     expect(receipt.verdict).toBe('ADMIT')
     expect(receipt.warnings.filter(line => line.startsWith(`${TASK_TOO_MUCH_WORK}:`))).toHaveLength(1)
+    const refused = await withKind(TASK_TOO_MUCH_WORK, 'invariant', () => measureTask({ manifest, repo: repo.root, offlineFallback: true }))
+    expect([refused.verdict, refused.refusals?.map(item => item.code), 'receipt_hash' in refused]).toEqual(['MUST_SPLIT', [TASK_TOO_MUCH_WORK], false])
   })
 })
 

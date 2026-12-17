@@ -30,6 +30,7 @@ import type {
   BudgetMeasurement,
   BudgetPolicy,
   BudgetReceipt,
+  MeasureRefusal,
   MeasuredPiece,
   MeasurementMode,
   SpecCard,
@@ -373,9 +374,11 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const warnings: string[] = []
   // E10.7b (#147): the advisory rules that fired, recorded in the advisory telemetry when the task is admitted.
   const fired: string[] = []
+  // v0.2 E7.2 (#62): task-level refusals answer MUST_SPLIT with their reasons instead of throwing.
+  const refusals: MeasureRefusal[] = []
   if (specCard?.door_type === 'two_way') {
     const task = { task_id: typeof (raw as Record<string, unknown>).task_id === 'string' ? ((raw as Record<string, unknown>).task_id as string) : 'candidate', edit_targets: manifest.edit_targets, contract: manifest.contract, spec_card: specCard }
-    enforce(evaluateRule(DOWNGRADED_ONE_WAY_DOOR_RULE, { task: task as PlanCheckTask, ctx: { oneWaySignals: repoOneWaySignals(root), refactorDoorSignals: repoRefactorDoorSignals(root) } }), warnings, fired, ', then measure again')
+    enforce(evaluateRule(DOWNGRADED_ONE_WAY_DOOR_RULE, { task: task as PlanCheckTask, ctx: { oneWaySignals: repoOneWaySignals(root), refactorDoorSignals: repoRefactorDoorSignals(root) } }), warnings, fired, refusals, ', then measure again')
   }
   const reader: RepoReader = options.commit === undefined ? new WorkingTreeReader(root) : new GitObjectReader(root, gitHead)
 
@@ -483,7 +486,8 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     if (kind === 'directory') throw new CswarmError('IS_DIRECTORY', `read_only_ref ${spec} is a directory`)
     if (kind === 'missing') {
       if (!upstreamSet.has(path)) {
-        throw new CswarmError('MISSING_READ_ONLY_REF', `read_only_ref ${spec} does not exist at ${gitHead}; list it in upstream_creations if an earlier task creates it`)
+        refusals.push({ code: 'MISSING_READ_ONLY_REF', message: `read_only_ref ${spec} does not exist at ${gitHead}; list it in upstream_creations if an earlier task creates it` })
+        continue
       }
       if (!assumed.includes(path)) assumed.push(path)
       pieces.push(makePiece({ kind: 'upstream_reserve', spec, content: reservePlaceholder(UPSTREAM_CREATION_RESERVE_BYTES) }, 'read', path, range))
@@ -533,7 +537,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const card = specCard === undefined ? '' : renderSpecCardBlock(specCard)
   if (card !== '') pieces.push({ kind: 'spec_card', spec: SPEC_CARD_SPEC, bytes: Buffer.byteLength(card, 'utf8'), tokens: 0, content: card, frame: '', cacheKey: sha256Hex(card) })
   // v0.1.17 audit: a half-file window is not a slice, whether or not it fits the budget.
-  enforce(evaluateRule(SLICE_WINDOW_TOO_WIDE_RULE, { taskId, windows: sliceWindows }), warnings, fired)
+  enforce(evaluateRule(SLICE_WINDOW_TOO_WIDE_RULE, { taskId, windows: sliceWindows }), warnings, fired, refusals)
 
   // v0.1.17: the <EDIT_SLICES> block workerMessage injects for a sliced task, byte for byte.
   const slicesBlock = renderEditSlicesBlock(editSlices, path => (files.has(path) ? lineStarts((files.get(path) as Loaded).text).length : 0))
@@ -656,8 +660,8 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
 
   const dynamicReserve = dynamicReserveOf(policy, manifest.tier, options.maxTurns)
   const maxInitialAllowed = tierPolicy.softCap - dynamicReserve
-  const verdict = measuredInitial <= maxInitialAllowed ? 'ADMIT' : 'MUST_SPLIT'
-  if (verdict === 'MUST_SPLIT') {
+  const fits = measuredInitial <= maxInitialAllowed
+  if (!fits) {
     // v0.1.17: a monolith edit target is split by slicing it, never by moving its code out.
     for (const path of manifest.edit_targets) {
       const file = files.get(path)
@@ -666,7 +670,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     }
     // v0.1.17 audit: a sliced task over budget names its widest monolith windows and how to narrow them.
     const widest = [...sliceWindows].filter(window => window.fileTokens > SLICE_WINDOW_FILE_MIN_TOKENS).sort((a, b) => b.tokens - a.tokens || a.start - b.start).slice(0, 2)
-    if (widest.length > 0) warnings.push(`${SLICE_WINDOW_TOO_WIDE}: ${sliceWindowTooWideMessage(taskId, widest)}`)
+    if (widest.length > 0 && !refusals.some(refusal => refusal.code === SLICE_WINDOW_TOO_WIDE)) warnings.push(`${SLICE_WINDOW_TOO_WIDE}: ${sliceWindowTooWideMessage(taskId, widest)}`)
     const split = splitSuggestion(taskId, manifest.edit_targets, pieces, measuredInitial, maxInitialAllowed)
     if (split !== undefined) warnings.push(split)
   }
@@ -679,7 +683,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const workload: WorkloadFacts = {
     taskId,
     tier: manifest.tier,
-    plannerGated: options.engineAuthored !== true && verdict === 'ADMIT',
+    plannerGated: options.engineAuthored !== true && fits,
     // v0.2 (#34): the turns the live work limits were calibrated on (the reserve's budgeted turns), not
     // the maxTurns backstop: the refusal text names the worker those live runs used.
     maxTurns: reserveTurnsOf(tierPolicy),
@@ -690,7 +694,10 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     maxInitialAllowed,
     crowdedSplitAdvice: CROWDED_SPLIT_ADVICE,
   }
-  for (const entry of WORKLOAD_RULES) enforce(evaluateRule(entry, workload), warnings, fired)
+  for (const entry of WORKLOAD_RULES) enforce(evaluateRule(entry, workload), warnings, fired, refusals)
+  const verdict = fits && refusals.length === 0 ? 'ADMIT' : 'MUST_SPLIT'
+  // A refusal leads the warnings (as `CODE: message`), so a reader of the warnings alone still sees why.
+  warnings.unshift(...refusals.map(refusal => `${refusal.code}: ${refusal.message}`))
   const breakdown: MeasuredPiece[] = pieces
     .map(({ content: _content, frame: _frame, cacheKey: _cacheKey, ...piece }) => piece)
     .sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes || compareCodeUnits(a.spec, b.spec))
@@ -717,7 +724,8 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     worst_case_tokens: measuredInitial + dynamicReserve,
     soft_cap: tierPolicy.softCap,
     hard_cap: tierPolicy.hardCap,
-    ...(verdict === 'MUST_SPLIT' ? { over_by: measuredInitial - maxInitialAllowed } : {}),
+    ...(fits ? {} : { over_by: measuredInitial - maxInitialAllowed }),
+    ...(refusals.length === 0 ? {} : { refusals }),
     largest_first_breakdown: breakdown,
     new_edit_targets: newEditTargets.sort(compareCodeUnits),
     assumed_upstream_creations: assumed.sort(compareCodeUnits),
@@ -792,27 +800,52 @@ export { CONTRACT_MAX_OUTCOME_RULES, CONTRACT_WORK_MAX_WORDS, CROWDED_SLICED_RAT
 const CROWDED_SPLIT_ADVICE =
   'split it by behavior, each task keeping its source slice and the test that proves it; put new tests in a new test file rather than the existing monolith test file (never split a bugfix from its test: the test must fail on the base without the fix), then measure each'
 
-/** A registry finding: an invariant refuses the measure (its id is the code); an advisory one is a warning. */
-function enforce(finding: RuleFinding | undefined, warnings: string[], fired: string[], suffix = ''): void {
+/**
+ * A registry finding: an invariant one is a task-level refusal (its id is the code: the measure answers
+ * MUST_SPLIT with it, v0.2 E7.2 #62); an advisory one is a warning, recorded when the task is admitted.
+ */
+function enforce(finding: RuleFinding | undefined, warnings: string[], fired: string[], refusals: MeasureRefusal[], suffix = ''): void {
   if (finding === undefined) return
-  if (isBlocking(finding)) throw new CswarmError(finding.id, `${finding.message}${suffix}`)
+  if (isBlocking(finding)) {
+    refusals.push({ code: finding.id, message: `${finding.message}${suffix}` })
+    return
+  }
   warnings.push(`${finding.id}: ${finding.message}`)
   fired.push(finding.id)
 }
 
+/** Quotes, brackets and punctuation around an arrow's operand. */
+const OPERAND_EDGES = /^[`'"([{<*_]+|[`'"\])}>*_.,;:!?]+$/g
+/** A `NAME=` / `NAME:` prefix on an operand (`PRICE=300`): the change is to the value. */
+const OPERAND_NAME = /^[A-Za-z_$][\w.$-]*[=:](?=.)/
+
+/** An arrow's operand, normalized: edges and any `NAME=` prefix stripped, lower-cased. */
+function outcomeOperand(token: string): string {
+  return token.replace(OPERAND_EDGES, '').replace(OPERAND_NAME, '').replace(OPERAND_EDGES, '').toLowerCase()
+}
+
 /**
- * The "X -> Y" input->outcome rules a contract specifies. v0.1.17 live run 23: a member access written
- * in the contract (PHP `$site->forceDelete()`, `DB::table('jobs')->count()`) is code, not a rule: an
- * arrow right after an identifier, `)`, `]` or quote and right before a name is not counted.
+ * The distinct "X -> Y" input->outcome rules a contract specifies. v0.1.17 live run 23: a member access
+ * written in the contract (PHP `$site->forceDelete()`, `DB::table('jobs')->count()`) is code, not a
+ * rule: an arrow right after an identifier, `)`, `]` or quote and right before a name is not counted.
+ * v0.2 E7.2 (#62): a rule is the pair of operands next to its arrow (the word before, the word after,
+ * normalized by outcomeOperand), counted once however many places repeat it: one constant changed
+ * 300 -> 500 in 7 files is 1 rule, not 7.
+ * Known limit: an operand is only the one word next to the arrow, so distinct rules that share those
+ * words merge (`missing token -> 401; expired token -> 401` counts 1). It feeds an advisory only, so an
+ * undercount is a missed advisory, never a refused task.
  */
 export function countOutcomeRules(contract: string): number {
-  let count = 0
+  const pairs = new Set<string>()
   for (const match of contract.matchAll(/->|→/g)) {
     const at = match.index ?? 0
     const memberAccess = match[0] === '->' && /[\w)\]'"]/.test(contract[at - 1] ?? '') && /[A-Za-z_$]/.test(contract[at + 2] ?? '')
-    if (!memberAccess) count += 1
+    if (memberAccess) continue
+    const before = contract.slice(0, at).trimEnd().split(/\s+/).pop() ?? ''
+    const after = contract.slice(at + match[0].length).trimStart().split(/\s+/)[0] ?? ''
+    pairs.add(`${outcomeOperand(before)}\u0000${outcomeOperand(after)}`)
   }
-  return count
+  return pairs.size
 }
 
 /** Manifests one --batch call measures. */
