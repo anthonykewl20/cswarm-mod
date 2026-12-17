@@ -361,19 +361,32 @@ export function readReceiptKey(repoRoot: string): string {
 export type GitResult = { status: number; stdout: Buffer; stderr: string }
 
 /**
- * Sync, for read-only queries (v0.2 #150): rev-parse, symbolic-ref, ls-files, ls-tree, cat-file, diff,
- * log, show, --version. With optional locks off they take no lock, so there is nothing to retry. Git
- * that changes a repository belongs in an async git activity (supervisor/runtime/git: timeout,
- * process-group kill, lock retry). The swarm engine's few writes through this helper (the ledger-sync
- * add/commit/reset, the staging reset/clean, a checkout) are not migrated yet: issue #162 (E3.5d).
- * This helper has no timeout either, so until #162 lands those writes can still hang.
+ * The hard timeout of one `git()` read: runtime/git's GIT_TIMEOUT_MS (10 minutes). A copy, not an
+ * import: runtime/git imports this module.
  */
-export function git(repo: string, args: readonly string[]): GitResult {
-  const run = spawnSync('git', ['--literal-pathspecs', '-C', repo, ...args], {
+export const SUPPORT_GIT_TIMEOUT_MS = 10 * 60_000
+
+/**
+ * Sync, for read-only queries (v0.2 #150): rev-parse, symbolic-ref, ls-files, ls-tree, cat-file, diff,
+ * log, show, status, --version. With optional locks off they take no lock, so there is nothing to
+ * retry. Git that changes a repository belongs in supervisor/runtime/git (timeout, process-group kill,
+ * lock retry); since #162 (E3.5d) the swarm engine's writes run there, and every remaining caller of
+ * this helper, on the wave path or not, is a read. #162: a read that passes `timeoutMs` (a repo's
+ * fsmonitor hook, a stalled filesystem) is killed (SIGTERM, as gitSync) and throws ACTIVITY_TIMEOUT.
+ * `binary` and `timeoutMs` are spec seams.
+ */
+export function git(repo: string, args: readonly string[], options: { timeoutMs?: number; binary?: string } = {}): GitResult {
+  const timeoutMs = options.timeoutMs ?? SUPPORT_GIT_TIMEOUT_MS
+  const run = spawnSync(options.binary ?? 'git', ['--literal-pathspecs', '-C', repo, ...args], {
     maxBuffer: 256 * 1024 * 1024,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+    timeout: timeoutMs,
+    killSignal: 'SIGTERM',
   })
-  if (run.error !== undefined) throw new CswarmError('INVALID_GIT_REPO', `cannot run git: ${run.error.message}`)
+  if (run.error !== undefined) {
+    if ((run.error as { code?: string }).code === 'ETIMEDOUT') throw new CswarmError('ACTIVITY_TIMEOUT', `git ${args.join(' ')} in ${repo} passed its ${timeoutMs}ms timeout; it was killed`)
+    throw new CswarmError('INVALID_GIT_REPO', `cannot run git: ${run.error.message}`)
+  }
   return { status: run.status ?? 1, stdout: run.stdout, stderr: run.stderr.toString('utf8').trim() }
 }
 
