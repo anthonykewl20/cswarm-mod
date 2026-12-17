@@ -12,8 +12,14 @@
 // tracked file or edit target. A mutant that crashed or timed out is detected, never a real kill
 // (mutantOutcome, shared with verify run/mutate).
 // Pure: the engine gathers the facts and runs the revert mutants.
+//
+// v0.2 E10.13 (#219): the door's own bookkeeping, pure as well, shared by the one-way door gate
+// (gates/one-way.ts) and, until #41, mirrored by the engine's inline copy: which PR-* a task owns,
+// which doors wait with a seam-deferred row (FIX-LIVE-4b), the seam-deferral rows that record them,
+// how a door deferred to a task resolves, and the revert mutant's checks run through an injected runner.
 
 import { isTestFilePath } from './anti-slack'
+import type { SeamDeferral } from './proof-ledger'
 
 export type OneWayClass = 'js' | 'non-js' | 'neutral'
 /** `crashed`: of `killed`, the mutants whose check died without an assertion verdict (counted killed, never a real kill). */
@@ -344,4 +350,125 @@ export async function judgeOneWayDoor(input: {
   if (input.files.length === 0) notes.push('neutral-only: no file needs a proof')
   if (deferred.length > 0) notes.push(`deferred with its seam model row: ${listOf(deferred)}`)
   return deferred.length === 0 ? { ok: true, notes } : { ok: true, notes, deferred }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.2 E10.13 (#219): the door's bookkeeping (the engine's oneWayOwnProofs, doorDeferrals,
+// noteDoorDeferrals, resolveDoorDeferrals and oneWayRevert's check loop), pure.
+
+/** A runnable proof command: a PR-* id (or `verify_cmd`) and its command. */
+export type OneWayCheck = { id: string; cmd: string }
+/** A proof of the outcome anchor's contract as the door reads it. */
+export type OneWayContractProof = { id: string; type: string; cmd: string }
+
+/** P0-3: the runnable PR-* commands this task produces alone; a PR-* another board task lists is shared (the post-merge wave gate runs it). */
+export function oneWayOwnProofs(input: { taskId: string; producesProofs: readonly string[]; tasks: Readonly<Record<string, { produces_proofs?: readonly string[] }>>; contract: readonly OneWayContractProof[] }): { own: OneWayCheck[]; shared: string[] } {
+  const ids = new Set(input.producesProofs)
+  const others = new Set(Object.entries(input.tasks).filter(([id]) => id !== input.taskId).flatMap(([, task]) => task.produces_proofs ?? []))
+  const runnable = input.contract.filter(proof => ids.has(proof.id) && proof.type !== 'manual_check' && proof.cmd.trim() !== '')
+  return { own: runnable.filter(proof => !others.has(proof.id)).map(proof => ({ id: proof.id, cmd: proof.cmd })), shared: runnable.filter(proof => others.has(proof.id)).map(proof => proof.id) }
+}
+
+/** A block / seam ledger row as door deferral reads it: its id and the files it pins. */
+export type DoorModelRow = { property_id: string; pinned: readonly string[] }
+/** A door that waits: the deferred rows pinning its file and the consumer they wait for. */
+export type DoorWait = { rows: string[]; to: string }
+
+/**
+ * FIX-LIVE-4b: `rows`: the block / seam rows the task's declared seam defers (`own`; they never ran
+ * on its tree); `files`: its edit targets every block / seam row pinning which is such a row, to one
+ * consumer (the door on them can only be proven by those rows, at the consumer they wait for).
+ */
+export function doorDeferralsOf(models: readonly DoorModelRow[], own: ReadonlyMap<string, { to: string }>, editTargets: readonly string[]): { rows: Set<string>; files: Map<string, DoorWait> } {
+  const files = new Map<string, DoorWait>()
+  if (models.length === 0) return { rows: new Set(), files }
+  for (const path of new Set(editTargets.map(target => target.replace(/:\d+(?:-\d+)?$/, '')))) {
+    const pinning = models.filter(row => row.pinned.includes(path))
+    const to = own.get(pinning[0]?.property_id ?? '')?.to
+    if (to !== undefined && pinning.every(row => own.get(row.property_id)?.to === to)) files.set(path, { rows: pinning.map(row => row.property_id), to })
+  }
+  return { rows: new Set(own.keys()), files }
+}
+
+/** FIX-LIVE-4b: the record of each deferred door (`one-way:<file>`); a file proven on a later pass of the same task clears its deferral. */
+export function doorDeferralRecords(input: { wave: number; taskId: string; waiting: ReadonlyMap<string, DoorWait>; deferred: readonly string[]; earlier: readonly SeamDeferral[] }): { rows: SeamDeferral[]; decisions: string[] } {
+  const { wave, taskId } = input
+  const rows: SeamDeferral[] = []
+  const decisions: string[] = []
+  for (const [file, wait] of input.waiting) {
+    const check = `one-way:${file}`
+    if (input.deferred.includes(file)) {
+      const detail = `one-way door on ${file} deferred with ${wait.rows.map(id => `model:${id}`).join(', ')} to ${wait.to}`
+      rows.push({ wave, scope_id: taskId, check, status: 'DEFERRED', deferred_to: wait.to, detail })
+      decisions.push(`SEAM_DEFERRED ${taskId}: ${detail}`)
+    } else if (input.earlier.some(item => item.scope_id === taskId && item.check === check && item.status === 'DEFERRED')) {
+      rows.push({ wave, scope_id: taskId, check, status: 'PASS', deferred_to: '-', detail: `one-way door on ${file} proven by ${taskId} itself` })
+    }
+  }
+  return { rows, decisions }
+}
+
+/** A door deferred to this task that it did not prove: the file, the task that deferred it and the rows pinning it. */
+export type DoorFailureOf<R> = { file: string; from: string; rows: R[] }
+
+/**
+ * FIX-LIVE-4b: the one-way doors deferred to this task resolve as the door rule would have: a
+ * passing block / seam row pinning the file that proves it (modelProves) satisfies the door,
+ * anything else fails it. Recorded PASS / FAIL; the first failure is returned. FIX-LIVE-4c: only a
+ * row that RAN and passed (`ran`) proves a door; when every row pinning the file is deferred again
+ * by this task (`own`, to one consumer), the door goes with them. `rows`: the ledger's block / seam rows.
+ */
+export function resolveDoorDeferralRecords<R extends Omit<OneWayLedgerRow, 'pinned'>>(input: {
+  wave: number
+  taskId: string
+  deferrals: readonly SeamDeferral[]
+  rows: readonly R[]
+  pinned: (row: R) => readonly string[]
+  violated: string | undefined
+  ran: ReadonlySet<string>
+  own: ReadonlyMap<string, { to: string }>
+}): { rows: SeamDeferral[]; decisions: string[]; failed: DoorFailureOf<R> | undefined } {
+  const { wave, taskId, own } = input
+  const rows: SeamDeferral[] = []
+  const decisions: string[] = []
+  let failed: DoorFailureOf<R> | undefined
+  const doors = input.deferrals.filter(item => item.status === 'DEFERRED' && item.deferred_to === taskId && item.check.startsWith('one-way:'))
+  if (doors.length === 0) return { rows, decisions, failed }
+  const models = input.rows.filter(row => row.kind === 'block' || row.kind === 'seam')
+  for (const door of doors) {
+    const file = door.check.slice('one-way:'.length)
+    const pinning = models.filter(row => input.pinned(row).includes(file))
+    const by = pinning.map(row => `model:${row.property_id}`).join(', ') || 'no block/seam row'
+    const to = own.get(pinning[0]?.property_id ?? '')?.to
+    if (to !== undefined && pinning.every(row => own.get(row.property_id)?.to === to)) {
+      const detail = `one-way door on ${file} (deferred by ${door.scope_id}) deferred again with ${by} to ${to}`
+      rows.push({ wave, scope_id: taskId, check: door.check, status: 'DEFERRED', deferred_to: to, detail })
+      decisions.push(`SEAM_DEFERRED ${taskId}: ${detail}`)
+      continue
+    }
+    const proven = input.violated === undefined && oneWayModelRows(input.rows.map(row => ({ ...row, pinned: input.pinned(row) })), [file]).some(model => model.files.includes(file) && input.ran.has(model.id) && modelProves(model))
+    rows.push({ wave, scope_id: taskId, check: door.check, status: proven ? 'PASS' : 'FAIL', deferred_to: '-', detail: `one-way door on ${file} ${proven ? 'proven' : 'unproven'} by ${by} (deferred by ${door.scope_id})` })
+    if (!proven) failed ??= { file, from: door.scope_id, rows: pinning }
+  }
+  return { rows, decisions, failed }
+}
+
+/** The checks a revert mutant runs, in order: verify_cmd, then each task-owned PR-* that is not verify_cmd itself. */
+export function revertChecksOf(verifyCmd: string, own: readonly OneWayCheck[]): OneWayCheck[] {
+  return [{ id: 'verify_cmd', cmd: verifyCmd }, ...own.filter(proof => proof.cmd.trim() !== verifyCmd.trim())]
+}
+
+/**
+ * P0-3: a revert mutant's verdict: its checks run in order (through `run`, the paths already
+ * restored to base) until one fails an assertion; F4: a crash or a hang is counted, never a kill.
+ */
+export async function runRevertChecks(checks: readonly OneWayCheck[], run: (check: OneWayCheck, index: number) => Promise<{ exitCode: number; timedOut: boolean }>): Promise<OneWayRevert> {
+  const dead = { crashed: 0, timedOut: 0 }
+  for (const [n, check] of checks.entries()) {
+    const outcome = revertOutcome(await run(check, n))
+    if (outcome === 'killed') return { detected: true, by: check.id, ...dead }
+    if (outcome === 'crashed') dead.crashed += 1
+    if (outcome === 'timed_out') dead.timedOut += 1
+  }
+  return { detected: false, by: '', ...dead }
 }
