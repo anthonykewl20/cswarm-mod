@@ -155,10 +155,10 @@ import { rowSeamDeferral, waveSeamTargets } from './seam-deferral'
 import type { SeamPlanTask } from './seam-deferral'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
-import { taskAdvisories } from './advisory-stats'
+import { recordAdvisories, taskAdvisories } from './advisory-stats'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
-import type { VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
+import type { VerifyProbeAdvisory, VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
 import { hunksByPath, reanchorRefs } from './slice-drift'
 import {
   FIX_DISPOSITIONS_MAX_BYTES,
@@ -723,6 +723,8 @@ export class SwarmEngine {
   private readonly planCheckCodes = new Map<string, Set<string>>()
   /** v0.1.16: each verify_cmd's baseline dry run on the clean staging tree, once per mission. */
   private readonly verifyProbeCache: VerifyProbeCache = new Map()
+  /** E10.9 (#32): the base's flaky test ids the verify probe found; red-on-base never counts a red only they explain. */
+  private readonly verifyProbeQuarantine = new Set<string>()
   /** '' for a first run; '-rerun1' for the one re-run of a stopped wave (rerunFailed). */
   private runSuffix = ''
   /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
@@ -2060,7 +2062,17 @@ export class SwarmEngine {
 
   private verifyProbeOptions(): VerifyProbeOptions {
     const cwd = stagingWorktreePath(this.repoRoot)
-    return { cwd, cache: this.verifyProbeCache, logDir: join(this.repoRoot, '.swarm', 'logs'), ...toolchainEnv(cwd, this.repoRoot), signal: this.controller.signal, afterRun: () => restoreCleanWorktree(cwd) }
+    return {
+      cwd,
+      cache: this.verifyProbeCache,
+      logDir: join(this.repoRoot, '.swarm', 'logs'),
+      ...toolchainEnv(cwd, this.repoRoot),
+      signal: this.controller.signal,
+      afterRun: () => restoreCleanWorktree(cwd),
+      quarantine: this.verifyProbeQuarantine,
+      // E10.9 (#32, D4): a flaky or inconclusive probe is an advisory, recorded with the plan's others.
+      onAdvisory: (advisory: VerifyProbeAdvisory) => recordAdvisories(this.repoRoot, this.missionId, [{ rule_id: advisory.code, task_id: advisory.task_id }]),
+    }
   }
 
   private async planInitial(runId: string, tasks: Record<string, unknown>[]): Promise<unknown> {
@@ -4078,6 +4090,7 @@ export class SwarmEngine {
           ...(fixed === undefined ? {} : { restoreFromBase: { commit: board.base_commit, files: [...new Set([...fixed.targets, ...tests])].sort() } }),
           signal: this.controller.signal,
           onZeroTokenStep: zeroTokenStep,
+          quarantined: this.verifyProbeQuarantine,
         })
         if (red.aborted || this.controller.signal.aborted) return aborted()
         const logRel = relative(this.repoRoot, logPath)
@@ -4089,6 +4102,9 @@ export class SwarmEngine {
         if (red.verdict === 'INCONCLUSIVE') {
           if (fixed !== undefined && red.controlExitCode !== undefined && red.controlExitCode !== 0) {
             return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` exited ${red.controlExitCode} on ${onBase} before ${tests.join(', ')} were overlaid, so a red would not be this task's tests': a test-only task's verify_cmd runs only test files that exist before ${fixed.taskIds.join(', ')} (log ${logRel})`, logRel)
+          }
+          if (red.quarantinedRed !== undefined) {
+            return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` failed on ${onBase} only on ${red.quarantinedRed.join(', ')}, which the verify probe found flaky on the clean base (quarantined), so the red is not ${tests.join(', ')}'s; narrow verify_cmd to the task's own tests (log ${logRel})`, logRel)
           }
           const why = red.timedOut ? `timed out after ${Math.round(red.durationMs)} ms` : `exited ${red.exitCode} (the command could not run)`
           return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` ${why} on ${onBase} with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})`, logRel)

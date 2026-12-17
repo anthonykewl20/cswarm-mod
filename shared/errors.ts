@@ -396,6 +396,9 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'STAGING_WORKTREE_MISSING',
     'TASK_PACKETS_MISSING',
     'UNEXPECTED_NETWORK_IN_DRY_RUN',
+    // E10.9 (#32): verify-probe advisories (never thrown): a flaky base test, a dry run that proved nothing.
+    'VERIFY_PROBE_FLAKY',
+    'VERIFY_PROBE_INCONCLUSIVE',
     'VERIFY_RUNNER_MISSING',
     'WORKER_BLOCKER_BROKEN_TOOLCHAIN',
     'WORKER_WORKTREE_FAILED',

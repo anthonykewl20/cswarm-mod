@@ -34,6 +34,7 @@ import type { DeterministicRunResult } from './deterministic-runner'
 import { CswarmError, git, messageOf, sha256Hex } from './support'
 import { parsePropertyReceipts } from './property-checker'
 import { git as gitActivity } from './runtime/git'
+import { failingTestsOf } from './verify-probe'
 import { createRedCheckWorktreeAsync, redCheckWorktreePath, removeRedCheckWorktreeAsync } from './worktree-manager'
 
 /** The red-on-base run gets at most this long (or the verify timeout, if shorter). */
@@ -124,6 +125,24 @@ export type RedCheckResult = {
   cleanedUp: boolean
   /** v0.1.17: with restoreFromBase, verify's exit on that base before the overlay (must be 0 for a RED to count). */
   controlExitCode?: number | null
+  /** E10.9 (#32): the red was only quarantined flaky tests (none overlaid), so the verdict is INCONCLUSIVE. */
+  quarantinedRed?: string[]
+}
+
+const stemOf = (path: string): string => (path.split('/').pop() ?? path).replace(/\.[^.]+$/, '')
+
+/**
+ * E10.9 (#32): the failing tests a red-on-base log names when every one of them is a quarantined
+ * flaky test of the base and none is an overlaid file; undefined otherwise (no names read, or one
+ * the quarantine does not explain). Such a red is the flake, not the task's tests.
+ */
+export function quarantinedOnlyRed(output: string, root: string, overlaid: readonly string[], quarantined: ReadonlySet<string>): string[] | undefined {
+  if (quarantined.size === 0) return undefined
+  const prefix = `${root.replace(/\/+$/, '')}/`
+  const names = failingTestsOf(output).map(name => (name.startsWith(prefix) ? name.slice(prefix.length) : name))
+  if (names.length === 0) return undefined
+  const overlaidName = (name: string): boolean => overlaid.some(file => file === name || stemOf(file) === stemOf(name))
+  return names.every(name => quarantined.has(name) && !overlaidName(name)) ? names : undefined
 }
 
 /** Exit codes a shell gives when the command itself could not run (126 not executable, 127 not found or spawn error). */
@@ -165,6 +184,8 @@ export async function runRedOnBaseCheck(input: {
   restoreFromBase?: { commit: string; files: readonly string[] }
   signal?: AbortSignal
   onZeroTokenStep?: () => Promise<void> | void
+  /** E10.9 (#32): the base's flaky test ids (the verify probe's quarantine): a red only they explain is INCONCLUSIVE. */
+  quarantined?: ReadonlySet<string>
 }): Promise<RedCheckResult> {
   const path = redCheckWorktreePath(input.repoRoot, input.workerId)
   let run: DeterministicRunResult | undefined
@@ -218,13 +239,25 @@ export async function runRedOnBaseCheck(input: {
   // #140: a run that wrote into a linked dependency dir proves nothing red: refused, never RED.
   if (control !== undefined) refuseDependencyWrite(control)
   refuseDependencyWrite(run)
+  const verdict = control !== undefined && redCheckVerdict(run) === 'RED' && (control.exitCode !== 0 || control.timedOut || control.aborted) ? 'INCONCLUSIVE' : redCheckVerdict(run)
+  let quarantinedRed: string[] | undefined
+  if (verdict === 'RED' && input.quarantined !== undefined && input.quarantined.size > 0) {
+    let output = run.excerpt
+    try {
+      output = readFileSync(input.logPath, 'utf8').slice(0, 512 * 1024)
+    } catch {
+      // The excerpt stands in.
+    }
+    quarantinedRed = quarantinedOnlyRed(output, path, input.testFiles, input.quarantined)
+  }
   return {
     exitCode: run.exitCode,
     timedOut: run.timedOut,
     aborted: run.aborted,
     durationMs: run.durationMs,
     passedOnBase: run.exitCode === 0 && !run.timedOut && !run.aborted,
-    verdict: control !== undefined && redCheckVerdict(run) === 'RED' && (control.exitCode !== 0 || control.timedOut || control.aborted) ? 'INCONCLUSIVE' : redCheckVerdict(run),
+    verdict: quarantinedRed === undefined ? verdict : 'INCONCLUSIVE',
+    ...(quarantinedRed === undefined ? {} : { quarantinedRed }),
     logPath: input.logPath,
     overlaid: [...input.testFiles],
     cleanedUp,

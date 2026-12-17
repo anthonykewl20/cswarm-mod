@@ -320,13 +320,14 @@ describe('P1-2 · probeVerifyCommands: a $0 dry run on the clean staging tree', 
       [PLAN_VERIFY_CMD_BROKEN_ON_BASE, 'T8'],
     ])
     expect(issues[0]?.message).toContain('error TS5112: tsconfig.json is present')
-    expect(runs).toBe(6)
+    // 6 commands, and E10.9 (#32): the red one is re-run until it is classified (3 runs in all).
+    expect(runs).toBe(8)
     expect(probedDurationMs(cache, repo.root, 'sh bin/green')).toBeGreaterThanOrEqual(0)
     expect(probedDurationMs(cache, repo.root, 'sh bin/red-test')).toBeUndefined()
     expect(existsSync(join(repo.root, 'probe-artifact.txt'))).toBe(false)
     // A second call reuses the cache: nothing runs again.
     await probeVerifyCommands([task('T7', 'sh bin/green')], { cwd: repo.root, cache, logDir, afterRun: () => runs++ })
-    expect(runs).toBe(6)
+    expect(runs).toBe(8)
   })
 
   it('a statically refused command is never executed (no npx download)', async () => {
