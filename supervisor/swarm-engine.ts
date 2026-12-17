@@ -1815,7 +1815,8 @@ export class SwarmEngine {
   }
 
   /** `signal` (#131): a narrower cancel than the run's (a wave sibling's slot); the run signal always applies. */
-  private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number, engineAuthored = false, signal?: AbortSignal): Promise<BudgetMeasurement> {
+  /** `countSplit` false (#65): a $0 normalizer re-measure is no planner split, so splits_before_admit does not count it. */
+  private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number, engineAuthored = false, signal?: AbortSignal, countSplit = true): Promise<BudgetMeasurement> {
     let result: BudgetMeasurement
     try {
       result = await this.measureOnce(candidate, commit, maxTurns, engineAuthored, signal ?? this.controller.signal)
@@ -1833,7 +1834,7 @@ export class SwarmEngine {
       throw error
     }
     const id = candidate.task_id
-    if (result.verdict === 'MUST_SPLIT' && typeof id === 'string') this.splits.set(id, (this.splits.get(id) ?? 0) + 1)
+    if (countSplit && result.verdict === 'MUST_SPLIT' && typeof id === 'string') this.splits.set(id, (this.splits.get(id) ?? 0) + 1)
     return result
   }
 
@@ -1958,6 +1959,11 @@ export class SwarmEngine {
             } catch (error) {
               refused(describeRefusal(error))
               this.recordPlanAttempt(runId, turnNow, 'submit_plan', tasks, describeRefusal(error), true)
+              // #65: the plan normalizer measures too; a count outage there ends planning as measure_task's does (#131).
+              if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY' && !this.controller.signal.aborted) {
+                outage ??= error
+                outageStop.abort(error.reason)
+              }
               const codes = this.notePlanCheckIssues(error)
               if (codes.length > 0) {
                 this.planRefusals++
@@ -2239,7 +2245,11 @@ export class SwarmEngine {
 
   /** v0.2 E7.5 (#65): the deterministic measure the plan normalizer re-measures with (no model turn). */
   private normalizeMeasure(): NormalizeMeasure {
-    return (candidate, head) => this.measure(candidate, head, undefined, this.isFixTask(String(candidate.task_id)))
+    return async (candidate, head) => {
+      const measured = await this.measure(candidate, head, undefined, this.isFixTask(String(candidate.task_id)), undefined, false)
+      await recordZeroTokenStep(this.repoRoot, { now: this.now() })
+      return measured
+    }
   }
 
   // -------------------------------------------------------------------------------------------
@@ -2326,7 +2336,15 @@ export class SwarmEngine {
     }
     // A task no longer fits at the new staging head: a fresh orchestrator splits and re-packs.
     this.emit({ type: 'PROGRESS', wave_number: wave - 1, message: oneLine(`receipt refresh before wave ${wave}: ${oversized.map(item => `${item.task_id} over by ${item.over_by}`).join(', ')}; re-planning`) })
-    const remaining = board.waves.slice(wave - 1).flatMap(item => item.task_ids).map(id => packets.find(packet => packet.task_id === id) as TaskPacket)
+    // #65: a task the refresh re-anchored and ADMITted is handed over under that receipt (it signs the moved
+    // ranges), so the planner can submit it by reference as it is; the old receipt signs the old ranges.
+    const remaining = board.waves
+      .slice(wave - 1)
+      .flatMap(item => item.task_ids)
+      .map(id => {
+        const fresh = refreshed.get(id)
+        return fresh === undefined ? (packets.find(packet => packet.task_id === id) as TaskPacket) : { ...fresh.packet, receipt_hash: fresh.receipt_hash }
+      })
     const completed = board.waves.slice(0, wave - 1).flatMap(item => item.task_ids)
     const outcome = await this.runOrchestrator(wave, { kind: 'WAVE_REPLAN', from_wave: wave, completed_task_ids: completed, remaining, oversized })
     if (outcome !== 'PLANNED') throw outcome

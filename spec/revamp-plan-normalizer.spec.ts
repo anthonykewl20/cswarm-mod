@@ -2,21 +2,25 @@
 // mechanical slip, the engine fixes it: a dropped quoted literal carried only as an unambiguous
 // paraphrase is re-spelled, and every genuine receipt measured at another head is re-measured at the
 // plan's head by the deterministic measure_task (offline here; never a model or the network).
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import type { BudgetReceipt, TaskPacket } from '../shared/schemas'
-import { updateBoard } from '../supervisor/board-store'
+import { readBoard, updateBoard } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
+import type { FetchLike } from '../supervisor/measure-task'
 import { planWaves, receiptPath, replanRemainingWaves } from '../supervisor/plan-waves'
 import type { PlanIssue } from '../supervisor/plan-waves'
 import type { NormalizeMeasure } from '../supervisor/planner/normalize'
 import { buildOrchestratorPrompt } from '../supervisor/prompts'
+import type { ActivityClock } from '../supervisor/runtime/activity'
 import { CswarmError } from '../supervisor/support'
-import { SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission } from './engine-fixtures'
-import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
+import { SwarmEngine } from '../supervisor/swarm-engine'
+import { resolvePlanRefs } from '../supervisor/transport'
+import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import { cleanupTemp, forbidNetwork, tempRepo, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -143,6 +147,17 @@ describe('a dropped quoted literal carried only as a paraphrase', () => {
     expect(named).toEqual([tied])
     expect(calls).toEqual(['T0'])
   })
+
+  it('is left for the model when one paraphrase is the nearest of two dropped literals', { timeout: 60_000 }, async () => {
+    const shared = 'X-Fee-Centz'
+    const repo = repoOf()
+    const t0 = await admit(repo, taskOf('T0', fileOf(0), { spec_card: cardOf([shared]), contract: `Set the ${shared} header on payout responses` }))
+    const { measure, calls } = countingMeasure(repo)
+    const dropped = (await plan(repo, [t0], measure, "Payouts carry the 'X-Fee-Cents' and the 'X-Fee-Cent' headers")) as PlanIssue[]
+    const named = dropped.filter(issue => issue.code === 'PLAN_CHECK_DROPPED_LITERAL').map(issue => /mission literal "([^"]+)"/.exec(issue.message)?.[1])
+    expect(named.sort()).toEqual(['X-Fee-Cent', 'X-Fee-Cents'])
+    expect(calls).toEqual([])
+  })
 })
 
 describe('a wave re-plan after a merge moved the staging head', () => {
@@ -213,6 +228,115 @@ describe('the engine', () => {
     expect(run.result.status, run.result.reason).toBe('DONE')
     expect(plans).toBe(1)
     expect(packetsOf(repo).map(packet => packet.spec_card?.verbatim_literals)).toEqual([[CANONICAL]])
+  })
+})
+
+/** A count_tokens endpoint (~chars / 4) that answers 529 while it is down. */
+function switchable(): { fetch: FetchLike; set: (up: boolean) => void } {
+  let up = true
+  const fetch: FetchLike = (_url, init) => (up ? Promise.resolve({ status: 200, json: async () => ({ input_tokens: Math.ceil(init.body.length / 4) }) }) : Promise.resolve({ status: 529, json: async () => ({}) }))
+  return { fetch, set: value => { up = value } }
+}
+
+/** Backoff sleeps settle on the next macrotask, never waited out. */
+function fakeClock(): ActivityClock {
+  let now = 0
+  return {
+    now: () => now,
+    sleep: (ms, signal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted === true) return reject(signal.reason)
+        const timer = setImmediate(() => {
+          now += ms
+          resolve()
+        })
+        signal?.addEventListener('abort', () => {
+          clearImmediate(timer)
+          reject(signal.reason)
+        }, { once: true })
+      }),
+  }
+}
+
+describe('the engine at a wave re-plan', () => {
+  it('re-plans remaining tasks submitted by reference: a re-anchored one as refreshed, a later one re-measured', { timeout: SLOW }, async () => {
+    const lines = (prefix: string, count: number) => Array.from({ length: count }, (_, n) => `export const ${prefix}${n} = ${n}\n`).join('')
+    const repo = repoWith({ 'src/big.ts': textOfBytes(2_000), 'src/a.ts': 'export const a = 0\n', 'src/b.ts': lines('b', 40), 'src/c.ts': 'export const c = 0\n', 'src/d.ts': 'export const d = 0\n' })
+    const t3 = cand('T3', { edit_targets: ['src/c.ts'], read_only_refs: ['src/b.ts:10-20'], depends_on: ['T1'], satisfies_outcomes: ['OC-2'] })
+    const transport = new ScriptedTransport({
+      orchestrator: async (req, nth) => {
+        if (nth === 1) {
+          return planVia(req, [
+            cand('T1', { edit_targets: ['src/big.ts', 'src/b.ts'], verify_cmd: 'test -s src/big.ts', produces_proofs: ['PR-1'] }),
+            cand('T2', { edit_targets: ['src/a.ts'], read_only_refs: ['src/big.ts'], depends_on: ['T1'], satisfies_outcomes: ['OC-2'] }),
+            t3,
+            cand('T4', { edit_targets: ['src/d.ts'], depends_on: ['T3'], satisfies_outcomes: ['OC-2'] }),
+          ])
+        }
+        // The planner splits T2 and submits T3 and T4 as listed: by task_id and receipt_hash only.
+        const tools = req.orchestrator
+        if (tools === undefined) throw new Error('no orchestrator tools')
+        const listed = JSON.parse(/REMAINING_TASKS: (\[.*\])$/m.exec(req.prompt.userMessage)?.[1] ?? '[]') as { task_id: string; receipt_hash: string }[]
+        const parts: Record<string, unknown>[] = []
+        for (const part of [
+          cand('T2a', { edit_targets: ['src/a.ts'], read_only_refs: ['src/big.ts:1-500'], satisfies_outcomes: ['OC-2'] }),
+          cand('T2b', { edit_targets: ['src/e.ts'], read_only_refs: ['src/big.ts:501-1000'], satisfies_outcomes: ['OC-2'] }),
+        ]) {
+          parts.push({ ...part, receipt_hash: ((await tools.measureTask({ ...part })) as { receipt_hash?: string }).receipt_hash })
+        }
+        const seeded = new Map((tools.admitted ?? []).map(item => [String(item.task_id), item]))
+        const refs = listed.filter(task => task.task_id !== 'T2').map(task => ({ task_id: task.task_id, receipt_hash: task.receipt_hash }))
+        await tools.planWaves([...parts, ...resolvePlanRefs(seeded, refs)])
+        return { packet: { status: 'PLANNED', total_waves: 2, task_ids: ['T2a', 'T2b', 'T3', 'T4'] }, planned: true }
+      },
+      worker: req => {
+        if (req.taskId !== 'T1') return doneWorker(req)
+        // T1 grows big.ts past the budget (T2 must split) and moves the lines T3 reads.
+        writeText(join(req.cwd, 'src/big.ts'), textOfBytes(100_000))
+        writeText(join(req.cwd, 'src/b.ts'), lines('p', 5) + lines('b', 40))
+        return { packet: { status: 'DONE', files_changed: ['src/big.ts', 'src/b.ts'], verify: { cmd: 'test -s src/big.ts', exit_code: 0, passed: true, summary: 'ok' }, notes: 'grown' } }
+      },
+    })
+    const { result, board } = await runMission(repo, missionOf(anchorOf(['OC-1', 'OC-2'], [])), transport)
+    expect(result.status, result.reason).toBe('DONE')
+    expect(transport.ids()).toContain('orch-w2')
+    expect(['T3', 'T4'].map(id => board.tasks[id]?.status)).toEqual(['DONE', 'DONE'])
+    expect(packetsOf(repo).find(packet => packet.task_id === 'T3')?.read_only_refs).toEqual(['src/b.ts:15-25'])
+  })
+
+  it('ends planning FAILED UNKNOWN_RETRY when count_tokens is down for a normalizer re-measure', { timeout: SLOW }, async () => {
+    const card = { ...cardOf(['X-Fee-Cents']), boundary_matrix: [{ case: 'zero rate', input: 'rateBps=0', expected: '0' }], error_partition: ['otherwise: 500'] }
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    let submits = 0
+    const transport = new ScriptedTransport({
+      orchestrator: async req => {
+        const tools = req.orchestrator
+        if (tools === undefined) throw new Error('no orchestrator tools')
+        const task = { ...cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), spec_card: card }
+        const measured = (await tools.measureTask({ ...task })) as { receipt_hash?: string }
+        // The receipt held; count_tokens goes down before the plan, whose paraphrase the normalizer re-measures.
+        counts.set(false)
+        rmSync(join(repo.root, '.swarm', 'cache'), { recursive: true, force: true })
+        // A planner that resubmits a refused plan on every turn, as a model given the tool error would.
+        for (let turn = 0; turn < 20; turn++) {
+          if (req.signal?.aborted === true) return { outcome: 'ABORTED' }
+          try {
+            submits++
+            await tools.planWaves([{ ...task, receipt_hash: measured.receipt_hash }])
+            return { packet: { status: 'PLANNED', total_waves: 1, task_ids: ['T1'] }, planned: true }
+          } catch {
+            // The tool error goes back to the model, which tries again.
+          }
+        }
+        return { packet: { status: 'BLOCKED', reason: 'submit_plan kept failing' } }
+      },
+      worker: req => doneWorker(req),
+    })
+    const engine = new SwarmEngine({ repoRoot: repo.root, transport, cacheWarmupTimeoutMs: 0, measure: { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock: fakeClock(), random: () => 0.5 } })
+    const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }]), { goal: "Report the fee in the 'X-Escrow-Fee-Cents' header" }))
+    expect([result.status, result.reason?.split(':')[0], submits]).toEqual(['FAILED', 'UNKNOWN_RETRY', 1])
+    expect(readBoard(repo.root).total_waves).toBe(0)
   })
 })
 
