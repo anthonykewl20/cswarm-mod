@@ -10,7 +10,7 @@ import { anchorHashPreimage, validateSwarmEvent } from '../shared/schemas'
 import type { BoardState, MissionPacket, OutcomeAnchor, ProofContract, ReviewPacket, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { readBoard, updateBoard } from '../supervisor/board-store'
 import { loadVerifiedPackets } from '../supervisor/packet-store'
-import { CircuitBreaker, SOFT_CAP_WRAP_UP_MESSAGE, capResultPacket, stepContextOf } from '../supervisor/circuit-breaker'
+import { CircuitBreaker, SOFT_CAP_WRAP_UP_MESSAGE, WORKER_SOFT_CAP_WRAP_UP_MESSAGE, capResultPacket, stepContextOf } from '../supervisor/circuit-breaker'
 import {
   ORCHESTRATOR_SYSTEM_PROMPT,
   boundReviewDiff,
@@ -614,14 +614,14 @@ describe('SdkAgentTransport (fake SDK)', () => {
       expect((await call('surgical_edit', { path: 'src/a.ts', old_text: 'a = 1', new_text: 'a = 2' })).text).toBe(SOFT_CAP_WRAP_UP_MESSAGE)
       expect((await call('read_slice', { path: 'src/b.ts' })).isError).toBe(false)
       yield resultOf('still thinking about it')
-      expect(await next()).toBe(SOFT_CAP_WRAP_UP_MESSAGE)
+      expect(await next()).toBe(WORKER_SOFT_CAP_WRAP_UP_MESSAGE)
       yield start('msg_2', { input_tokens: 500, cache_read_input_tokens: 120_000 })
       yield resultOf('{"status":"FAILED","files_changed":[],"verify":{"cmd":"","exit_code":null,"passed":false,"summary":""},"notes":"soft capped"}')
       expect(await next()).toBeUndefined()
     })
     const transport = new SdkAgentTransport({ sdkQueryFn: fake.query, mcpServerFactory: fake.factory })
     const result = await transport.runAgent(workerRequest(repo, sonnetPacket()))
-    expect(fake.seen[0]?.prompts.filter(text => text === SOFT_CAP_WRAP_UP_MESSAGE)).toHaveLength(1)
+    expect(fake.seen[0]?.prompts.filter(text => text === WORKER_SOFT_CAP_WRAP_UP_MESSAGE)).toHaveLength(1)
     expect(result.outcome).toBe('SOFT_CAPPED')
     expect(result.ledgerEntry).toMatchObject({ lifecycle_status: 'SOFT_CAPPED', cap_status: 'SOFT_CAPPED', accounting_source: 'RECONCILED_MODEL_USAGE' })
     expect(readFileSync(join(repo.root, 'src/a.ts'), 'utf8')).toBe('export const a = 1\n')

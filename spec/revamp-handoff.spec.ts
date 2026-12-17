@@ -6,9 +6,11 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { HANDOFF_MAX_PASSES, HANDOFF_NOTE_MAX_BYTES, handoffRunId, renderHandoffNote, shouldHandOff } from '../supervisor/exec/handoff'
+import { WORKER_SOFT_CAP_WRAP_UP_MESSAGE } from '../supervisor/circuit-breaker'
+import { HANDOFF_MAX_PASSES, HANDOFF_NOTE_MAX_BYTES, HANDOFF_REMAINING_MAX_CHARS, handoffRunId, renderHandoffNote, shouldHandOff } from '../supervisor/exec/handoff'
 import type { HandoffReceipt } from '../supervisor/exec/handoff'
-import type { AgentTransportRequest } from '../supervisor/transport'
+import { SdkAgentTransport } from '../supervisor/transport'
+import type { AgentTransport, AgentTransportRequest, SdkQueryFn } from '../supervisor/transport'
 import { SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork } from './helpers'
 
@@ -17,8 +19,13 @@ afterAll(() => cleanupTemp())
 
 const FILES = ['src/alpha.js', 'src/beta.js', 'src/gamma.js', 'src/delta.js'] as const
 
-/** One session per file: session n appends `done` to FILES[n]; all but the last session of `sessions` soft-cap. */
-function longTask(sessions: number) {
+/**
+ * One session per file: session n appends `done` to FILES[n]; all but the last session of `sessions`
+ * soft-cap with a FAILED packet. `green`: every session writes `done` into all files, so verify is
+ * green and only the FAILED packet says the work is unfinished. `stub`: the last session leaves a
+ * TODO marker that its gate repair (`-gatefix`) removes.
+ */
+function longTask(sessions: number, opts: { green?: boolean; stub?: boolean } = {}) {
   const files = FILES.slice(0, Math.max(sessions, 2))
   const verify = files.map(file => `grep -q done ${file}`).join(' && ')
   const sessionOf = (req: AgentTransportRequest): number => {
@@ -29,8 +36,14 @@ function longTask(sessions: number) {
     orchestrator: req => planVia(req, [{ ...cand('T1', { edit_targets: [...files], verify_cmd: verify, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'alpha' } as never]),
     worker: req => {
       const n = sessionOf(req)
-      const path = files[n]
-      if (path !== undefined) writeText(join(req.cwd, path), `${readFileSync(join(req.cwd, path), 'utf8')}export const done = ${n + 1}\n`)
+      if (req.agentRunId.endsWith('-gatefix')) {
+        for (const file of files) writeText(join(req.cwd, file), readFileSync(join(req.cwd, file), 'utf8').replace(' // TODO: tidy', ''))
+        return { packet: { status: 'DONE', files_changed: [...files], verify: { cmd: verify, exit_code: 0, passed: true, summary: 'ok' }, notes: 'fixed' } }
+      }
+      const last = n + 1 >= sessions
+      for (const path of opts.green === true ? files : [files[n]]) {
+        if (path !== undefined) writeText(join(req.cwd, path), `${readFileSync(join(req.cwd, path), 'utf8')}export const done = ${n + 1}${last && opts.stub === true ? ' // TODO: tidy' : ''}\n`)
+      }
       const left = files.slice(n + 1)
       if (n + 1 < sessions) return { outcome: 'SOFT_CAPPED', packet: { status: 'FAILED', files_changed: files.slice(0, n + 1), verify: { cmd: verify, exit_code: 1, passed: false, summary: 'red' }, notes: `left: ${left.join(' ')}` } }
       return { packet: { status: 'DONE', files_changed: [...files], verify: { cmd: verify, exit_code: 0, passed: true, summary: 'ok' }, notes: 'done' } }
@@ -60,8 +73,10 @@ describe('E11.2 a worker crossing its context soft cap hands off and completes',
     expect(note.endsWith('</HANDOFF>\n')).toBe(true)
     const lines = note.split('\n')
     expect(lines.find(line => line.startsWith('done: '))).toBe(`done: ${files[0]}`)
-    expect(lines.find(line => line.startsWith('remaining: '))).toBe(`remaining: left: ${files[1]}`)
-    expect(lines.find(line => line.startsWith('failing: '))?.startsWith('failing: VERIFY_FAILED: T1:')).toBe(true)
+    // The worker's own notes, verbatim, after the field name.
+    expect(lines.find(line => line.startsWith('remaining: '))?.slice('remaining: '.length)).toBe(`left: ${files[1]}`)
+    // A soft-capped worker that did not report DONE stops at its packet: the note's failing line says so.
+    expect(lines.find(line => line.startsWith('failing: '))?.startsWith('failing: WORKER_REPORTED_FAILED: w1-T1:')).toBe(true)
     // The same worktree: the second session's cwd is the first's.
     expect(second?.cwd).toBe(first?.cwd)
     // The receipt measures the note against its cap.
@@ -80,7 +95,7 @@ describe('E11.2 a worker crossing its context soft cap hands off and completes',
     expect(workerIds(transport)).toEqual(['w1-T1', 'w1-T1-handoff1', 'w1-T1-handoff2'])
     const second = receiptOf(repo.root, 'w1-T1-handoff2')
     expect(second).toMatchObject({ from_run_id: 'w1-T1-handoff1', pass: 2 })
-    expect(second.note.split('\n').find(line => line.startsWith('done: '))).toBe(`done: ${files[0]}, ${files[1]}`)
+    expect(second.note.split('\n').find(line => line.startsWith('done: '))?.slice('done: '.length).split(', ')).toEqual([files[0], files[1]])
     for (const file of files) expect(repo.git('show', `swarm/${run.board.mission.mission_id}:${file}`)).toContain('done')
   })
 
@@ -89,7 +104,93 @@ describe('E11.2 a worker crossing its context soft cap hands off and completes',
     const run = await runMission(repo, mission, transport)
     expect(run.result.status).toBe('FAILED')
     expect(workerIds(transport)).toEqual(['w1-T1', 'w1-T1-handoff1', 'w1-T1-handoff2'])
-    expect(run.result.reason?.startsWith('VERIFY_FAILED: T1:')).toBe(true)
+    expect(run.result.reason?.startsWith('WORKER_REPORTED_FAILED: w1-T1-handoff2:')).toBe(true)
+    expect(run.result.reason?.endsWith('(context soft cap reached again after 2 handoffs)')).toBe(true)
+  })
+
+  it('a green verify with a FAILED packet still hands off: unfinished work never merges on a green verify', { timeout: SLOW }, async () => {
+    const { transport, repo, mission } = longTask(2, { green: true })
+    const run = await runMission(repo, mission, transport)
+    expect(run.result.status, decisionsOf(run).join('\n')).toBe('DONE')
+    expect(workerIds(transport)).toEqual(['w1-T1', 'w1-T1-handoff1'])
+  })
+
+  it('handoffs exhausted on a green verify with FAILED packets: the task fails and nothing merges', { timeout: SLOW }, async () => {
+    const { transport, repo, mission, files } = longTask(4, { green: true })
+    const run = await runMission(repo, mission, transport)
+    expect(run.result.status).toBe('FAILED')
+    expect(workerIds(transport)).toEqual(['w1-T1', 'w1-T1-handoff1', 'w1-T1-handoff2'])
+    expect(run.result.reason?.startsWith('WORKER_REPORTED_FAILED: w1-T1-handoff2:')).toBe(true)
+    const merged = repo.git('ls-tree', '-r', '--name-only', `swarm/${run.board.mission.mission_id}`).split('\n')
+    for (const file of files) expect(merged.includes(file) ? repo.git('show', `swarm/${run.board.mission.mission_id}:${file}`) : '').not.toContain('done')
+  })
+
+  it('a handoff session that ends under its soft cap with a repairable gate stop gets the bounded gate repair', { timeout: SLOW }, async () => {
+    const { transport, repo, mission } = longTask(2, { stub: true })
+    const run = await runMission(repo, mission, transport)
+    expect(run.result.status, decisionsOf(run).join('\n')).toBe('DONE')
+    expect(workerIds(transport)).toEqual(['w1-T1', 'w1-T1-handoff1', 'w1-T1-handoff1-gatefix'])
+  })
+})
+
+// The first session runs on the real SDK transport (a scripted `query`): its usage crosses the soft
+// cap, the breaker locks the tools and the transport pushes the worker wrap-up; the FAILED packet
+// it answers with makes the run SOFT_CAPPED, and the engine hands off to a scripted fresh session.
+type FakeTool = { name: string; handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }
+
+function realFirstSession(verify: string) {
+  let tools: FakeTool[] = []
+  const prompts: string[] = []
+  const factory = (_name: string, list: unknown[]) => {
+    tools = list as FakeTool[]
+    return { type: 'sdk', name: 'cswarm-tools', instance: {} } as never
+  }
+  const start = (id: string, usage: Record<string, number>) => ({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id, usage } } })
+  const resultOf = (text: string) => ({ type: 'result', subtype: 'success', is_error: false, result: text, modelUsage: {} })
+  const query = ((args: { prompt: AsyncIterable<{ message: { content: string } }> }) => {
+    const iterator = args.prompt[Symbol.asyncIterator]()
+    const next = async (): Promise<string | undefined> => {
+      const item = await iterator.next()
+      if (item.done === true) return undefined
+      prompts.push(item.value.message.content)
+      return item.value.message.content
+    }
+    const call = async (name: string, input: Record<string, unknown>) => (await tools.find(tool => tool.name === name)?.handler(input, {}))?.content.map(part => part.text).join('') ?? ''
+    return (async function* () {
+      await next()
+      await call('surgical_edit', { path: FILES[0], old_text: 'export const v', new_text: 'export const done = 1\nexport const v' })
+      yield start('msg_1', { input_tokens: 1_000, cache_read_input_tokens: 119_000 })
+      yield resultOf('still working')
+      await next()
+      yield start('msg_2', { input_tokens: 500, cache_read_input_tokens: 120_000 })
+      yield resultOf(JSON.stringify({ status: 'FAILED', files_changed: [FILES[0]], verify: { cmd: verify, exit_code: 1, passed: false, summary: 'red' }, notes: `done: ${FILES[0]}; left: ${FILES[1]}; failing: ${verify}` }))
+      await next()
+    })()
+  }) as unknown as SdkQueryFn
+  return { sdk: new SdkAgentTransport({ sdkQueryFn: query, mcpServerFactory: factory }), prompts }
+}
+
+describe('E11.2 through the real soft-cap breaker', () => {
+  it('the transport pushes the worker wrap-up at the soft cap, and the engine hands off to a fresh session', { timeout: SLOW }, async () => {
+    const { transport: scripted, repo, mission, files } = longTask(2)
+    const verify = files.map(file => `grep -q done ${file}`).join(' && ')
+    const real = realFirstSession(verify)
+    const outcomes = new Map<string, string>()
+    const transport: AgentTransport = {
+      runAgent: async request => {
+        const result = await (request.agentRunId === 'w1-T1' ? real.sdk : scripted).runAgent(request)
+        outcomes.set(request.agentRunId, result.outcome)
+        return result
+      },
+    }
+    const run = await runMission(repo, mission, transport)
+    expect(run.result.status, decisionsOf(run).join('\n')).toBe('DONE')
+    expect(outcomes.get('w1-T1')).toBe('SOFT_CAPPED')
+    expect(real.prompts.filter(text => text === WORKER_SOFT_CAP_WRAP_UP_MESSAGE)).toHaveLength(1)
+    expect(WORKER_SOFT_CAP_WRAP_UP_MESSAGE).toContain('list what is done, what remains and which checks fail')
+    const receipt = receiptOf(repo.root, 'w1-T1-handoff1')
+    expect(receipt.note.split('\n').find(line => line.startsWith('done: '))).toBe(`done: ${files[0]}`)
+    for (const file of files) expect(repo.git('show', `swarm/${run.board.mission.mission_id}:${file}`)).toContain('done')
   })
 })
 
@@ -106,6 +207,14 @@ describe('E11.2 the handoff note is capped', () => {
     const lines = note.text.split('\n')
     expect(lines.filter(line => line.startsWith('failing: '))).toHaveLength(1)
     expect(lines.some(line => line.startsWith('failing: SECOND'))).toBe(false)
+  })
+
+  it('the remaining line is cut by whole code points, never through a surrogate pair', () => {
+    const note = renderHandoffNote({ task_id: 'T1', from_run_id: 'w1-T1', pass: 1, verify_cmd: 'npm test', done: [], remaining: '\u{1F600}'.repeat(HANDOFF_REMAINING_MAX_CHARS + 50), failing: [] }, 10_000)
+    const line = note.text.split('\n').find(text => text.startsWith('remaining: ')) ?? ''
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(line)).toBe(false)
+    expect([...line.slice('remaining: '.length)]).toHaveLength(HANDOFF_REMAINING_MAX_CHARS)
+    expect(note.truncated).toBe(true)
   })
 
   it('a forged closing tag in the worker notes cannot end the block early', () => {

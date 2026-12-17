@@ -16,7 +16,7 @@ export const HANDOFF_MAX_PASSES = 2
 /** The `<HANDOFF>` block's byte cap: the facts are cut to fit, never the instruction. */
 export const HANDOFF_NOTE_MAX_BYTES = 2_048
 
-/** The worker's own words in the note (its packet notes or last text), at most this many characters. */
+/** The worker's own words in the note (its packet notes or last text), at most this many code points. */
 export const HANDOFF_REMAINING_MAX_CHARS = 600
 
 /** The verify command quoted in the instruction, at most this many bytes (so the instruction always fits). */
@@ -128,13 +128,14 @@ function clipBytes(text: string, max: number): string {
 export function renderHandoffNote(facts: HandoffFacts, cap = HANDOFF_NOTE_MAX_BYTES): HandoffNote {
   const head = [
     '<HANDOFF>',
-    `You continue task ${clean(facts.task_id)} from session ${clean(facts.from_run_id)}, which reached its context soft cap (handoff ${facts.pass} of ${HANDOFF_MAX_PASSES}). Its edits are in this worktree: do not redo them. Read what you need, finish what remains, make the failing checks pass, call run_verify on the final bytes (\`${clipBytes(clean(facts.verify_cmd), HANDOFF_VERIFY_CMD_MAX_BYTES)}\`) and report DONE.`,
+    `You continue task ${clean(facts.task_id)} from session ${clean(facts.from_run_id)}, which reached its context soft cap (handoff ${facts.pass} of ${HANDOFF_MAX_PASSES}). Its edits are in this worktree: do not redo them. Read what you need, finish what remains, make the failing checks pass (do not weaken, skip or focus tests), call run_verify on the final bytes (\`${clipBytes(clean(facts.verify_cmd), HANDOFF_VERIFY_CMD_MAX_BYTES)}\`) and report DONE.`,
   ].join('\n')
   const tail = '</HANDOFF>\n'
-  const remaining = clean(facts.remaining)
+  // Whole code points: a cut never splits a surrogate pair.
+  const remaining = [...clean(facts.remaining)]
   const lines = [
     `done: ${facts.done.length === 0 ? 'no file changed yet' : facts.done.map(clean).join(', ')}`,
-    `remaining: ${remaining === '' ? 'not stated' : remaining.length > HANDOFF_REMAINING_MAX_CHARS ? `${remaining.slice(0, HANDOFF_REMAINING_MAX_CHARS - 1)}…` : remaining}`,
+    `remaining: ${remaining.length === 0 ? 'not stated' : remaining.length > HANDOFF_REMAINING_MAX_CHARS ? `${remaining.slice(0, HANDOFF_REMAINING_MAX_CHARS - 1).join('')}…` : remaining.join('')}`,
     ...facts.failing.map(line => `failing: ${clean(line)}`),
   ]
   let truncated = remaining.length > HANDOFF_REMAINING_MAX_CHARS

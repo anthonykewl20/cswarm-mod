@@ -32,9 +32,9 @@ import {
   CircuitBreaker,
   HARD_CAP_ABORT_REASON,
   NEED_CONTEXT_ABORT_REASON,
-  SOFT_CAP_WRAP_UP_MESSAGE,
   WRAP_UP_EXCEEDED_ABORT_REASON,
   capResultPacket,
+  softCapWrapUpMessage,
   truncateDeterministic,
 } from './circuit-breaker'
 import type { BreakerSnapshot, StepUsage, ToolKind } from './circuit-breaker'
@@ -1652,7 +1652,7 @@ export class SdkAgentTransport implements AgentTransport {
             const needsWrapUp = breaker.isSoftCapped && !breaker.isHardCapped && !wrapUpSent && !hasFinalPacket(request.role, finalText, request.taskId)
             if (needsWrapUp) {
               wrapUpSent = true
-              prompt.push(SOFT_CAP_WRAP_UP_MESSAGE)
+              prompt.push(softCapWrapUpMessage(request.role))
             } else {
               prompt.close()
             }

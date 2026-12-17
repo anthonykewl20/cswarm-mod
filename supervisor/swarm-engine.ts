@@ -458,7 +458,8 @@ function* checkoutPathsOp(worktree: string, paths: readonly string[]): GitOp<voi
 /**
  * v0.2 (#18, #34): a run its agent activity stopped failed; it was not a user abort. The stop names
  * ACTIVITY_TIMEOUT or ACTIVITY_IDLE (re-runnable FAILED) or ACTIVITY_TOKEN_BUDGET (a worker's token
- * budget: until the in-task handoff, #35, its first pass takes the turn-limit continuation instead).
+ * budget: its first pass takes the turn-limit continuation, not the #35 handoff: the stop aborts the
+ * session with no wrap-up turn, so there is no packet saying what is left).
  */
 function activityStopReason(runId: string, result: AgentTransportResult): string {
   const stop = result.activityStop
@@ -2713,7 +2714,7 @@ export class SwarmEngine {
       // v0.2 (#35): a first pass that reached its context soft cap and did not get through the gates
       // hands off to a fresh session in this worktree (at most HANDOFF_MAX_PASSES), not to a continuation.
       if (verdict.kind === 'STOP' && shouldHandOff({ outcome: result.outcome, stopKind: verdict.stop.kind, planFault: verdict.stop.planFault === true, role, tier: lease.packet.tier, aborted: this.controller.signal.aborted, used: 0 })) {
-        verdict = await this.runHandoffs({ wave, lease, role, firstRunId: runId, firstResult: result, first: verdict.stop, input, signal, live })
+        verdict = await this.runHandoffs({ wave, lease, role, firstRunId: runId, firstResult: result, first: verdict.stop, input, signal, live, slot })
         keepWorktree = verdict.kind === 'READY'
         return verdict
       }
@@ -2721,7 +2722,8 @@ export class SwarmEngine {
       const spent = Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0)
       // v0.1.17 live gate (run 5): a first pass that hit its turn limit with edits gets one bounded continuation.
       const eligible = verdict.kind === 'STOP' && !this.controller.signal.aborted && role === 'worker' && lease.packet.tier === 'sonnet' && spent < lease.softCap
-      // v0.2 (#34): a first pass stopped at its token budget takes the same continuation until #35 lands.
+      // v0.2 (#34): a first pass stopped at its token budget still takes this continuation, not the #35
+      // handoff: the budget stop aborts the session with no wrap-up turn, so no packet says what is left.
       const turnLimited = eligible && verdict.kind === 'STOP' && failureCodeOf(verdict.stop.reason) === 'WORKER_FAILED' && (TURN_LIMIT_ERROR.test((result.error ?? '').trim()) || result.activityStop?.code === 'ACTIVITY_TOKEN_BUDGET')
       // v0.1.17 live run 18: a worker that reports FAILED because verify fails in a test outside its
       // edit_slices gets the same bounded window continuation; any other FAILED report stands.
@@ -2810,11 +2812,15 @@ export class SwarmEngine {
     input: Parameters<typeof buildSonnetCoderPrompt>[0]
     signal: AbortSignal
     live: TaskProgressRecord
+    slot: SiblingSlot | undefined
   }): Promise<WorkerOutcome> {
     const { wave, lease, role } = input
     const taskId = lease.taskId
     const packet = lease.packet
     const quality = this.qualityOf(taskId)
+    // Budget: each handoff session runs on a fresh per-session token / wall-clock budget (the first
+    // pass's own limits), so a task spends at most 1 + HANDOFF_MAX_PASSES sessions' worth; there is no
+    // separate task-level cap. HANDOFF_MAX_PASSES is what bounds it.
     let from = { runId: input.firstRunId, result: input.firstResult, stop: input.first }
     let used = 0
     for (;;) {
@@ -2863,9 +2869,17 @@ export class SwarmEngine {
       await this.recordLedger(result.ledgerEntry)
       quality.totalTokens += billedOf(result.ledgerEntry)
       const peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: result.breaker?.peak_step_context_tokens ?? 0 }
-      const verdict = await this.postWorkerGate(wave, lease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role)
+      const probe: GateProbe = { verifyExit: null, verifyDurationMs: null }
+      const verdict = await this.postWorkerGate(wave, lease, runId, result, peak, probe, role)
       if (verdict.kind !== 'STOP') return verdict
+      if (isCancelled(input.slot) && !this.controller.signal.aborted) {
+        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first', ...peak }, `${taskId}: cancelled in its handoff's gates (sibling stop)`)
+        return { kind: 'CANCELLED', taskId }
+      }
       if (!shouldHandOff({ outcome: result.outcome, stopKind: verdict.stop.kind, planFault: verdict.stop.planFault === true, role, tier: packet.tier, aborted: this.controller.signal.aborted, used })) {
+        // A handoff session that ended under its soft cap gets the same bounded gate repair a first pass does
+        // (the turn-limit and slice continuations stay first-pass only).
+        if (this.gateRepairEligible(verdict as WorkerOutcome, lease, role, probe, { peak_step_context_tokens: Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0) })) return this.runGateRepair({ wave, lease, role, first: verdict.stop, firstRunId: runId, firstResult: result, input: input.input, signal: input.signal, live })
         if (result.outcome !== 'SOFT_CAPPED' || used < HANDOFF_MAX_PASSES || verdict.stop.kind !== 'FAILED') return verdict
         const stop = verdict.stop
         return { ...verdict, stop: new Stop(stop.kind, `${stop.reason} (context soft cap reached again after ${HANDOFF_MAX_PASSES} handoffs)`, stop.taskId, stop.logPath, stop.question, stop.planFault) }
@@ -3384,7 +3398,9 @@ export class SwarmEngine {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: ${capped.code}`)
       return { kind: 'STOP', stop: new Stop('FAILED', `${capped.code}: ${runId}: ${capped.reason}`, taskId, logRef) }
     }
-    if (capped.packet.status !== 'DONE' && result.outcome !== 'SOFT_CAPPED') {
+    // #35: a soft-capped Sonnet worker that did not report DONE stops here too (its handoff picks it up),
+    // so unfinished work never merges on a green verify. A soft-capped haiku answer or fixer still goes on.
+    if (capped.packet.status !== 'DONE' && (result.outcome !== 'SOFT_CAPPED' || (role === 'worker' && packet.tier === 'sonnet'))) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '', ...peak }, `${taskId}: reported ${capped.packet.status}`)
       return { kind: 'STOP', stop: new Stop('FAILED', `WORKER_REPORTED_${capped.packet.status}: ${runId}: ${oneLine(capped.packet.notes, 200)}`, taskId, logRef) }
     }
