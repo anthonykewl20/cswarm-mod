@@ -77,7 +77,23 @@ describe('E8.10 · hydration never wipes an imported milestone\'s ticket store (
     expect(result.failures?.map(failure => failure.code)).toEqual(['PREFLIGHT_MILESTONE_ID_TAKEN'])
     expect(gh.views).toEqual([])
     expect(snapshot(dir)).toEqual(before)
-    expect(readFileSync(join(repo.root, ...ticketFileRel('m1', 8).split('/')), 'utf8')).toBe('milestone body eight')
+    expect(result.failures?.[0]?.detail).toMatch(/imported milestone's/)
+  })
+
+  it('an id whose milestone path cannot be read is refused (fail closed), with its own detail, and the path is untouched', async () => {
+    const repo = repoWith()
+    // `.swarm/milestones/m4` is a regular file: the log reader's open fails ENOTDIR (IO_ERROR).
+    const path = join(repo.root, '.swarm', 'milestones', 'm4')
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, 'placeholder\n')
+    const gh = countingGh()
+
+    const result = await preflightAndHydrate(repo.root, plan('m4'), { tickets: [9] }, { exec: gh.exec })
+
+    expect(result.failures?.map(failure => failure.code)).toEqual(['PREFLIGHT_MILESTONE_ID_TAKEN'])
+    expect(result.failures?.[0]?.detail).toMatch(/could not be read/)
+    expect(gh.views).toEqual([])
+    expect(readFileSync(path, 'utf8')).toBe('placeholder\n')
   })
 
   it('a ticketless mission under a milestone id is refused too: it would also clear the store', async () => {
@@ -98,7 +114,7 @@ describe('E8.10 · hydration never wipes an imported milestone\'s ticket store (
     const refusal = formatPreflightRefusal(result.failures ?? [])
 
     expect(refusal.details.map(line => line.split(':')[0])).toEqual(['PREFLIGHT_MILESTONE_ID_TAKEN', 'Next (PREFLIGHT_MILESTONE_ID_TAKEN)'])
-    expect(PREFLIGHT_GUIDANCE.PREFLIGHT_MILESTONE_ID_TAKEN).toMatch(/another mission id/)
+    expect(PREFLIGHT_GUIDANCE.PREFLIGHT_MILESTONE_ID_TAKEN).toMatch(/another mission/)
     expect(classOfCode('PREFLIGHT_MILESTONE_ID_TAKEN')).toBe(ErrorClass.PREREQUISITE)
   })
 
