@@ -6,8 +6,9 @@
 //     symbol of both listed in the file index;
 //   - SLICE_WINDOW_TOO_WIDE on the live run's 1-1310 half-file window;
 //   - MONOLITH_SLICE_GUARD on a whole-file read and LINT_EDIT_OUTSIDE_SLICE on an out-of-slice hunk;
-//   - a re-run after a 0-commit PLAN_NOT_WRITTEN stop: no STAGING_BRANCH_EXISTS, run 1 archived whole
-//     to .swarm/history, and per-run (never cumulative) orch_tokens in outcomes.jsonl.
+//   - a re-run after a 0-commit PLAN_NEEDS_USER stop (#232: no planning attempt wrote a plan): no
+//     STAGING_BRANCH_EXISTS, run 1 archived whole to .swarm/history, and per-run (never cumulative)
+//     orch_tokens in outcomes.jsonl.
 // No model, no network: the agents are scripted with fixed token counts.
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
@@ -20,6 +21,7 @@ import { runAgentLint } from './agent-lint'
 import { readBoard } from './board-store'
 import { measureTask } from './measure-task'
 import { SLICE_WINDOW_MAX_LINES } from './plan-check'
+import { PLANNER_MAX_ATTEMPTS } from './planner/activity'
 import { buildFileIndex } from './preflight'
 import { CswarmError, loadPolicy, messageOf, sha256Hex } from './support'
 import { SwarmEngine } from './swarm-engine'
@@ -370,7 +372,7 @@ export async function runMonolithAuditScenario(dir: string): Promise<MonolithAud
   outside.splice(400, 1, '        $weight = 99;')
   const lint = (after: string) => runAgentLint({ cwd: mono, changedFiles: [{ path: AUDIT_SERVICE, before: service, after }], specLiterals: [], rules: [], editSlices: { [AUDIT_SERVICE]: slices[AUDIT_SERVICE] } }).map(finding => finding.code)
 
-  // 5. A 0-commit PLAN_NOT_WRITTEN stop, then a re-run of the same mission.
+  // 5. A 0-commit PLAN_NEEDS_USER stop (#232), then a re-run of the same mission.
   const rerun = join(dir, 'rerun')
   initRepo(rerun, {
     'package.json': '{ "name": "limiter", "private": true, "type": "module" }\n',
@@ -442,10 +444,11 @@ export function monolithAuditExpectations(facts: MonolithAuditFacts): Array<[str
     ['a <= 300-line read_slice passes', facts.guard.slice_read_allowed, true],
     ['an out-of-slice hunk is LINT_EDIT_OUTSIDE_SLICE', facts.lint.outside, ['LINT_EDIT_OUTSIDE_SLICE']],
     ['an in-slice hunk passes lint', facts.lint.inside, []],
-    ['run 1 stops PLAN_NOT_WRITTEN with 0 commits', [facts.rerun.run1.status, facts.rerun.run1.failure_code, facts.rerun.run1.ahead], ['BLOCKED', 'PLAN_NOT_WRITTEN', 0]],
+    ['run 1 stops PLAN_NEEDS_USER with 0 commits', [facts.rerun.run1.status, facts.rerun.run1.failure_code, facts.rerun.run1.ahead], ['NEEDS_USER', 'PLAN_NEEDS_USER', 0]],
     ['the re-run is DONE', [facts.rerun.run2.status, facts.rerun.run2.failure_code], ['DONE', null]],
     ['no STAGING_BRANCH_EXISTS', facts.rerun.staging_branch_exists, 0],
     ['run 1 archived whole to .swarm/history (board + logs)', [facts.rerun.history_dirs, facts.rerun.history_has_board, facts.rerun.history_has_run1_log], [1, true, true]],
-    ['orch_tokens per run, stamped with each run_id', [facts.rerun.orch_tokens, facts.rerun.run_ids_match, facts.rerun.cumulative], [[5_800, 5_800], true, false]],
+    // #232: run 1 is PLANNER_MAX_ATTEMPTS orchestrator sessions of 5,800 tokens each; run 2 plans on its first.
+    ['orch_tokens per run, stamped with each run_id', [facts.rerun.orch_tokens, facts.rerun.run_ids_match, facts.rerun.cumulative], [[PLANNER_MAX_ATTEMPTS * 5_800, 5_800], true, false]],
   ]
 }

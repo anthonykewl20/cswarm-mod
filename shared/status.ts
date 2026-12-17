@@ -100,7 +100,9 @@ export type StatusOf<D extends StatusDomain> = {
 // - ABORTING -> ABORTED | FAILED | BLOCKED | NEEDS_USER: finishStopped may end an aborting run.
 // - FAILED | BLOCKED -> APPROVED | WAVE_ROLLOVER: rerunFailed rewinds the stopped wave (FAILED, or
 //   BLOCKED by a rate limit; the engine checks the reason).
-// - DONE, NEEDS_USER, ABORTED: final. BLOCKED and NEEDS_USER never become ABORTED: aborting a run
+// - NEEDS_USER -> APPROVED: #232, rerunFailed plans again from the PLAN_RECEIPT checkpoint when
+//   initial planning wrote no plan in K attempts (PLAN_NEEDS_USER; the engine checks the reason).
+// - DONE, ABORTED: final; NEEDS_USER otherwise. BLOCKED and NEEDS_USER never become ABORTED: aborting a run
 //   that already stopped would erase its blocker, its question and its re-run eligibility
 //   (audit F17). /swarm-reset archives them as they are.
 //
@@ -118,7 +120,7 @@ const BOARD_TRANSITIONS: TransitionTable<'board'> = {
   ABORTING: ['ABORTED', 'FAILED', 'BLOCKED', 'NEEDS_USER'],
   FAILED: ['APPROVED', 'WAVE_ROLLOVER'],
   BLOCKED: ['APPROVED', 'WAVE_ROLLOVER'],
-  NEEDS_USER: [],
+  NEEDS_USER: ['APPROVED'],
   ABORTED: [],
   DONE: [],
 }
@@ -251,8 +253,13 @@ export function isActive<D extends StatusDomain>(domain: D, status: StatusOf<D>)
   return isStatus(domain, status) && !isTerminal(domain, status)
 }
 
-/** A terminal status a person's action can move on (re-run, redrive, answer): it has a way out. */
+/**
+ * A terminal status a person's action can move on (re-run, redrive, answer): it has a way out.
+ * #232: a NEEDS_USER board's one way out (APPROVED) is conditional on its reason (only a
+ * PLAN_NEEDS_USER planning stop re-runs; the engine checks), so the status alone is not resumable.
+ */
 export function isResumable<D extends StatusDomain>(domain: D, status: StatusOf<D>): boolean {
+  if (domain === 'board' && status === 'NEEDS_USER') return false
   return isTerminal(domain, status) && nextStatuses(domain, status).length > 0
 }
 

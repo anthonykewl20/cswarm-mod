@@ -15,6 +15,7 @@ import { mineLintProposals } from '../supervisor/mine-lints'
 import { SwarmEngine, failureCodeOf, requestAbort } from '../supervisor/swarm-engine'
 import { appendMissionOutcome, outcomesPath, readTelemetryOutcomes, summarizeFpy } from '../supervisor/telemetry'
 import type { AgentTransportRequest } from '../supervisor/transport'
+import { PLANNER_MAX_ATTEMPTS } from '../supervisor/planner/activity'
 import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
@@ -172,18 +173,20 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
     expect(missionRows(repo.root).find(row => row.mission_id === 'other-mission')).toMatchObject({ first_pass_yield: 0, rework_tokens: 5_800 })
   })
 
-  it('P1-9b: plan_check_rejections counts PLAN_CHECK_* refusals only: 2 plan-check refusals + 1 receipt refusal => 2 (PLAN_NOT_WRITTEN)', { timeout: SLOW }, async () => {
+  // #232: planning that wrote no plan runs K = 3 attempts, then ends NEEDS_USER PLAN_NEEDS_USER.
+  it('P1-9b: plan_check_rejections counts PLAN_CHECK_* refusals only: 3 attempts x (2 plan-check refusals + 1 receipt refusal) => 6 (PLAN_NEEDS_USER)', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const run = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
-    expect(run.result.status).toBe('BLOCKED')
+    expect(run.result.status).toBe('NEEDS_USER')
     const rows = missionRows(repo.root)
     expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({ terminal_status: 'BLOCKED', failure_code: 'PLAN_NOT_WRITTEN', first_pass_yield: null, plan_check_rejections: 2, rework_tokens: 0, run_seq: 1 })
+    expect(rows[0]).toMatchObject({ terminal_status: 'NEEDS_USER', failure_code: 'PLAN_NEEDS_USER', first_pass_yield: null, plan_check_rejections: 2 * PLANNER_MAX_ATTEMPTS, rework_tokens: 0, run_seq: 1 })
     expect(rows[0]?.orch_tokens).toBe(orchLedger(run))
+    expect(rows[0]?.orch_tokens).toBe(5_800 * PLANNER_MAX_ATTEMPTS)
     expect(readTelemetryOutcomes(outcomesPath(repo.root)).rows).toHaveLength(0)
     // Live Suite 2: each refusal is on the board with its codes, so a lost orch turn can be audited.
     const refusals = planRefusalDecisions(repo.root)
-    expect(refusals).toHaveLength(2)
+    expect(refusals).toHaveLength(2 * PLANNER_MAX_ATTEMPTS)
     for (const text of refusals) expect(text).toMatch(/^PLAN_CHECK_REFUSED: \S+ PLAN_CHECK_[A-Z_]+/)
   })
 
@@ -200,7 +203,7 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
       },
     })
     await runMission(repo, mission, transport)
-    expect(missionRows(repo.root)[0]).toMatchObject({ terminal_status: 'BLOCKED', plan_check_rejections: 0 })
+    expect(missionRows(repo.root)[0]).toMatchObject({ terminal_status: 'NEEDS_USER', failure_code: 'PLAN_NEEDS_USER', plan_check_rejections: 0 })
     expect(planRefusalDecisions(repo.root)).toEqual([])
   })
 
@@ -236,8 +239,8 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
     repo.write('.swarm/telemetry', 'a file where the telemetry dir should be\n')
     const transport = new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'BLOCKED', reason: 'no plan' } }) })
     const run = await runMission(repo, mission, transport)
-    expect(run.result.status).toBe('BLOCKED')
-    expect(run.result.reason).toMatch(/^PLAN_NOT_WRITTEN/)
+    expect(run.result.status).toBe('NEEDS_USER')
+    expect(run.result.reason).toMatch(/^PLAN_NEEDS_USER/)
   })
 
   it('P1-9f: readers treat mission rows as neither malformed nor attempts', { timeout: SLOW }, async () => {
@@ -302,16 +305,16 @@ describe('P1-9: mission-level terminal rows in outcomes.jsonl', () => {
 describe('P1-9-fix F2/F5: setup-time BLOCKED outcomes and re-runs', () => {
   const giveUp = () => new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'BLOCKED', reason: 'no plan' } }) })
 
-  it('P1-9i: re-running a BLOCKED 0-commit mission (v0.1.17 audit: no STAGING_BRANCH_EXISTS) writes a second row, run_seq 2, rejections carried, its own tokens only', { timeout: SLOW }, async () => {
+  it('P1-9i: re-running a NEEDS_USER planning-stop 0-commit mission (v0.1.17 audit: no STAGING_BRANCH_EXISTS) writes a second row, run_seq 2, rejections carried, its own tokens only', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const first = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
-    expect(first.result.status).toBe('BLOCKED')
+    expect(first.result.status).toBe('NEEDS_USER')
     const second = await runMission(repo, limiterMission(), giveUp())
-    expect(second.result.status).toBe('BLOCKED')
+    expect(second.result.status).toBe('NEEDS_USER')
     const lines = allMissionLines(repo.root)
     expect(lines).toHaveLength(2)
-    expect(lines[0]).toMatchObject({ run_seq: 1, failure_code: 'PLAN_NOT_WRITTEN', plan_check_rejections: 2 })
-    expect(lines[1]).toMatchObject({ run_seq: 2, terminal_status: 'BLOCKED', failure_code: 'PLAN_NOT_WRITTEN', plan_check_rejections: 2, orch_tokens: 5_800, run_id: second.board.run_id })
+    expect(lines[0]).toMatchObject({ run_seq: 1, failure_code: 'PLAN_NEEDS_USER', plan_check_rejections: 2 * PLANNER_MAX_ATTEMPTS })
+    expect(lines[1]).toMatchObject({ run_seq: 2, terminal_status: 'NEEDS_USER', failure_code: 'PLAN_NEEDS_USER', plan_check_rejections: 2 * PLANNER_MAX_ATTEMPTS, orch_tokens: 5_800 * PLANNER_MAX_ATTEMPTS, run_id: second.board.run_id })
     // readers keep the latest run per mission
     const read = readTelemetryOutcomes(outcomesPath(repo.root))
     expect(read.missions).toHaveLength(1)
@@ -342,34 +345,34 @@ describe('P1-9-fix F1/F7: readers surface mission rows', () => {
     return repo
   }
 
-  it('P1-9k: analyze-telemetry reports a blocked-only mission (never "No telemetry yet") and the line accounting adds up', { timeout: SLOW }, async () => {
+  it('P1-9k: analyze-telemetry reports a planning-stop-only (NEEDS_USER) mission (never "No telemetry yet") and the line accounting adds up', { timeout: SLOW }, async () => {
     const repo = await blockedRepo()
     const report = analyzeTelemetry({ repo: repo.root })
     expect(report.total_records).toBe(0)
-    expect(report.missions).toMatchObject({ total: 1, by_status: { BLOCKED: 1 }, by_failure_code: { PLAN_NOT_WRITTEN: 1 }, plan_check_rejections: 2, first_pass_yield: null })
+    expect(report.missions).toMatchObject({ total: 1, by_status: { NEEDS_USER: 1 }, by_failure_code: { PLAN_NEEDS_USER: 1 }, plan_check_rejections: 2 * PLANNER_MAX_ATTEMPTS, first_pass_yield: null })
     expect(report.mission_rows).toBe(1)
     const md = renderMarkdown(report)
     expect(md).not.toContain('No telemetry yet')
-    expect(md).toContain('PLAN_NOT_WRITTEN')
+    expect(md).toContain('PLAN_NEEDS_USER')
     expect(md).toContain('1 mission row(s)')
     expect(report.raw_lines).toBe((report.total_records ?? 0) + (report.duplicates_dropped ?? 0) + (report.mission_rows ?? 0) + report.malformed_lines)
   })
 
-  it('P1-9l: analyze-telemetry mission FPY and counts cover DONE and BLOCKED missions together', { timeout: SLOW }, async () => {
+  it('P1-9l: analyze-telemetry mission FPY and counts cover DONE and NEEDS_USER missions together', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     await runMission(repo, limiterMission('m-clean'), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
     await runMission(repo, limiterMission('m-blocked'), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
     const report = analyzeTelemetry({ repo: repo.root })
-    expect(report.missions).toMatchObject({ total: 2, by_status: { DONE: 1, BLOCKED: 1 }, plan_check_rejections: 2, first_pass_yield: 1 })
+    expect(report.missions).toMatchObject({ total: 2, by_status: { DONE: 1, NEEDS_USER: 1 }, plan_check_rejections: 2 * PLANNER_MAX_ATTEMPTS, first_pass_yield: 1 })
     expect(report.raw_lines).toBe(report.total_records + (report.duplicates_dropped ?? 0) + (report.mission_rows ?? 0) + report.malformed_lines)
   })
 
-  it('P1-9m: the HTML report shows the mission outcome counts for a blocked mission with no attempt rows', { timeout: SLOW }, async () => {
+  it('P1-9m: the HTML report shows the mission outcome counts for a NEEDS_USER planning-stop mission with no attempt rows', { timeout: SLOW }, async () => {
     const repo = await blockedRepo()
     const rows = readTelemetryOutcomes(outcomesPath(repo.root)).missions
     const html = renderRunReport(readBoard(repo.root), [], null, undefined, [], rows)
     expect(html).toContain('First-pass yield')
-    expect(html).toContain('PLAN_NOT_WRITTEN')
+    expect(html).toContain('PLAN_NEEDS_USER')
     expect(html).toContain('plan-check rejections')
   })
 })
@@ -397,17 +400,17 @@ const MANUAL = async (): Promise<{ repo: TempRepo; run: Awaited<ReturnType<typeo
 const goodRow = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ record_kind: 'mission', mission_id: 'csv-export', recorded_at: '2026-12-12T10:00:00.000Z', run_seq: 1, terminal_status: 'BLOCKED', failure_code: 'PLAN_NOT_WRITTEN', plan_check_rejections: 0, orch_tokens: 0, first_pass_yield: null, rework_tokens: 0, ...over })
 
 describe('P1-9 fix2 F1: the mission row is written before report.html', () => {
-  it('P1-9n: report.html of a BLOCKED run shows its mission row; of a DONE re-run shows the DONE run 2, not the stale BLOCKED one', { timeout: SLOW }, async () => {
+  it('P1-9n: report.html of a NEEDS_USER planning-stop run shows its mission row; of a DONE re-run shows the DONE run 2, not the stale NEEDS_USER one', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const first = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
-    expect(first.result.status).toBe('BLOCKED')
-    expect(reportOf(repo.root)).toContain('Mission outcome: <b>BLOCKED</b> (<code>PLAN_NOT_WRITTEN</code>) · run 1 · 2 plan-check rejections')
+    expect(first.result.status).toBe('NEEDS_USER')
+    expect(reportOf(repo.root)).toContain('Mission outcome: <b>NEEDS_USER</b> (<code>PLAN_NEEDS_USER</code>) · run 1 · 6 plan-check rejections')
     freshRun(repo)
     const second = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
     expect(second.result.status, second.result.reason).toBe('DONE')
     const html = reportOf(repo.root)
-    expect(html).toContain('Mission outcome: <b>DONE</b> · run 2 · 2 plan-check rejections')
-    expect(html).not.toContain('<b>BLOCKED</b>')
+    expect(html).toContain('Mission outcome: <b>DONE</b> · run 2 · 6 plan-check rejections')
+    expect(html).not.toContain('<b>NEEDS_USER</b>')
   })
 
   it('P1-9n2: a DONE run and a NEEDS_USER run show their own mission line in the file; another mission\'s row never appears', { timeout: SLOW }, async () => {
@@ -580,15 +583,15 @@ describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accountin
 })
 
 describe('P1-9 fix3: abort token coverage, three runs, FPY labels', () => {
-  it('P1-9x: BLOCKED (PLAN_NOT_WRITTEN, 5,800 tokens) then requestAbort => refused (#4, audit F17): the BLOCKED row stays the only one; a FAILED board\'s abort adds no row', { timeout: SLOW }, async () => {
+  it('P1-9x: NEEDS_USER (PLAN_NEEDS_USER, #232) then requestAbort => refused (#4, audit F17): the NEEDS_USER row stays the only one; a FAILED board\'s abort adds no row', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const run = await runMission(repo, limiterMission(), new ScriptedTransport({ orchestrator: refusedThenPlan('give-up') }))
-    expect(run.result.status).toBe('BLOCKED')
+    expect(run.result.status).toBe('NEEDS_USER')
     const before = allMissionLines(repo.root)
     expect((before[0] as MissionOutcome).orch_tokens).toBeGreaterThan(0)
-    await expect(requestAbort(repo.root)).rejects.toMatchObject({ code: 'ABORT_REFUSED', message: expect.stringContaining('BLOCKED') })
+    await expect(requestAbort(repo.root)).rejects.toMatchObject({ code: 'ABORT_REFUSED', message: expect.stringContaining('NEEDS_USER') })
     expect(allMissionLines(repo.root)).toEqual(before)
-    expect(readBoard(repo.root).status).toBe('BLOCKED')
+    expect(readBoard(repo.root).status).toBe('NEEDS_USER')
 
     // An already-terminal FAILED board: the abort is a no-op that writes no second outcome row.
     const failed = setup()

@@ -46,7 +46,7 @@ const EXPECTED: { [D in StatusDomain]: Record<string, string[]> } = {
     ABORTING: ['ABORTED', 'FAILED', 'BLOCKED', 'NEEDS_USER'],
     FAILED: ['APPROVED', 'WAVE_ROLLOVER'],
     BLOCKED: ['APPROVED', 'WAVE_ROLLOVER'],
-    NEEDS_USER: [],
+    NEEDS_USER: ['APPROVED'],
     ABORTED: [],
     DONE: [],
   },

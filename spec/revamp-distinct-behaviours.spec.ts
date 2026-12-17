@@ -112,7 +112,7 @@ describe('measure answers a task-level problem with MUST_SPLIT and its reasons, 
     }
     const run = await runMission(repoWith(), missionOf(anchorOf(['OC-1'], [])), new ScriptedTransport({ orchestrator }))
     const last = /last refusal \(turn \d+ of \d+, [\w-]+\): MUST_SPLIT: ([\w-]+): ([A-Z][A-Z0-9_]*): /.exec(run.result.reason ?? '')
-    expect([run.result.reason?.split(':')[0], last?.slice(1)]).toEqual(['PLAN_NOT_WRITTEN', ['T1', 'MISSING_READ_ONLY_REF']])
+    expect([run.result.status, run.result.reason?.split(':')[0], last?.slice(1)]).toEqual(['NEEDS_USER', 'PLAN_NEEDS_USER', ['T1', 'MISSING_READ_ONLY_REF']])
   })
 
   // A guard, not a regression test: malformed input was never a task-level problem and still throws.

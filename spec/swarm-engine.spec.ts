@@ -838,14 +838,21 @@ describe('swarm engine', () => {
     expect(ofType(events, 'DONE')).toHaveLength(1)
   })
 
-  it('more than two orchestrator rollovers blocks the run', { timeout: SLOW }, async () => {
+  it('a third soft-capped orchestrator session ends the planning NEEDS_USER PLAN_NEEDS_USER (#232), with each attempt as a reason', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
     const transport = new ScriptedTransport({ orchestrator: () => ({ outcome: 'SOFT_CAPPED', packet: { status: 'CHECKPOINT', decisions: [], next: 'more' } }) })
-    const { result, events } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
-    expect(result.status).toBe('BLOCKED')
-    expect(result.reason).toMatch(/^ORCHESTRATOR_ROLLOVER_LIMIT/)
+    const { result, events, board } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(result.status).toBe('NEEDS_USER')
+    expect(result.reason?.split(': ').slice(0, 2)).toEqual(['PLAN_NEEDS_USER', 'orch-w1'])
     expect(transport.ids()).toEqual(['orch-w1', 'orch-w1-cont', 'orch-w1-cont2'])
-    expect(ofType(events, 'BLOCKED')).toHaveLength(1)
+    expect(ofType(events, 'NEEDS_USER')).toHaveLength(1)
+    expect(ofType(events, 'BLOCKED')).toHaveLength(0)
+    const stops = board.decisions.filter(decision => decision.decision.startsWith('PLAN_NEEDS_USER '))
+    expect(stops).toHaveLength(1)
+    const stop = JSON.parse(stops[0]?.decision.slice('PLAN_NEEDS_USER '.length) ?? '{}') as { from: string; attempts: number; reasons: string[] }
+    expect([stop.from, stop.attempts, stop.reasons.length]).toEqual(['orch-w1', 3, 6])
+    expect(stop.reasons.filter((_, index) => index % 2 === 0).map(reason => /^attempt (\d): /.exec(reason)?.[1])).toEqual(['1', '2', '3'])
+    expect(stop.reasons.filter((_, index) => index % 2 === 1).map(reason => /^([\w-]+) reached its context soft cap/.exec(reason)?.[1])).toEqual(['orch-w1', 'orch-w1-cont', 'orch-w1-cont2'])
   })
 
   it('review overrides: a proof that exits non-zero fails the wave over the reviewer PASS', { timeout: SLOW }, async () => {

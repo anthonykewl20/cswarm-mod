@@ -214,6 +214,11 @@ export function readJsonFile(path: string, code: string, what: string): unknown 
 }
 
 /** An error's message; validator details an error carries are appended when its message lacks them. */
+/** One POSIX shell word: `text` single-quoted, so `$`, backticks, `!` and spaces stay literal. */
+export function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`
+}
+
 export function messageOf(error: unknown): string {
   try {
     return messageText(error)

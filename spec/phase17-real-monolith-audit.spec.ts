@@ -272,7 +272,7 @@ describe('SLICE_WINDOW_TOO_WIDE: a half-file window is refused with the narrow-s
   })
 })
 
-// ---- a two-run mission: run 1 stops PLAN_NOT_WRITTEN with 0 commits, run 2 plans and finishes.
+// ---- a two-run mission: run 1 stops NEEDS_USER PLAN_NEEDS_USER (#232) with 0 commits, run 2 plans and finishes.
 const VERIFY = 'node --test test/*.test.js'
 const BASE = ['export function createBucket(capacity = 10) {', '  return { capacity, tokens: capacity }', '}', ''].join('\n')
 const TAKE = [BASE.trimEnd(), '', 'export function take(bucket, cost = 1) {', "  if (cost < 0) throw new RangeError('cost must be non-negative')", '  if (cost === 0) return true', '  if (bucket.tokens >= cost) {', '    bucket.tokens = bucket.tokens - cost', '    return true', '  }', '  return false', '}', ''].join('\n')
@@ -337,10 +337,11 @@ describe('a 0-commit swarm/<id> never blocks a re-run, and every run keeps its o
     expect(fieldsOf(/ already exists with (\d+) (commits?) not on ([0-9a-f]+);/, message)).toEqual(['1', 'commit', head.slice(0, 12)])
   })
 
-  it('a re-run after a 0-commit PLAN_NOT_WRITTEN stop succeeds (no STAGING_BRANCH_EXISTS) and run 1 is archived whole in .swarm/history', { timeout: SLOW }, async () => {
+  it('a re-run after a 0-commit PLAN_NEEDS_USER stop succeeds (no STAGING_BRANCH_EXISTS) and run 1 is archived whole in .swarm/history', { timeout: SLOW }, async () => {
     const repo = limiterRepo()
     const first = await runMission(repo, mission(), giveUp())
-    expect(first.result.status).toBe('BLOCKED')
+    expect(first.result.status).toBe('NEEDS_USER')
+    expect(first.result.reason).toMatch(/^PLAN_NEEDS_USER: /)
     expect(repo.git('rev-list', '--count', `HEAD..${STAGING}`)).toBe('0')
     const run1 = first.board.run_id as string
     expect(run1).toMatch(/^r\d{8}T\d{6}Z-[0-9a-f]{6}$/)
@@ -354,7 +355,7 @@ describe('a 0-commit swarm/<id> never blocks a re-run, and every run keeps its o
     expect(second.result.reason).toBeUndefined()
     expect(second.result.status).toBe('DONE')
     expect(second.board.run_id).not.toBe(run1)
-    expect(missionLines(repo.root).map(row => row.terminal_status)).toEqual(['BLOCKED', 'DONE'])
+    expect(missionLines(repo.root).map(row => row.terminal_status)).toEqual(['NEEDS_USER', 'DONE'])
     expect(missionLines(repo.root).some(row => row.failure_code === 'STAGING_BRANCH_EXISTS')).toBe(false)
 
     const history = join(repo.root, '.swarm', 'history')
@@ -1127,7 +1128,10 @@ describe('a bugfix split from its test is refused at plan time, and the crowded-
     expect(fieldsOf(/^([A-Z_]+): (T\w+) is a bugfix with no test file among its (\w+): /, seen[0])).toEqual(['PLAN_BUGFIX_WITHOUT_TEST', 'T1', 'edit_targets'])
     // prose-pin-ok: the rule the planner must follow (live run 17 split a fix from its test on the crowded-split advice).
     expect(seen[0]).toContain('never split a fix from its test')
-    expect(transport.calls.some(call => call.agentRunId.startsWith('w1-'))).toBe(false)
+    // #232: the refused attempt is a planning attempt, not a stop: no worker runs on it, and the next attempt (the same
+    // task with its test) is planned and run.
+    expect(seen).toHaveLength(1)
+    expect(transport.calls.map(call => call.agentRunId)).toEqual(['orch-w1', 'orch-w1-cont', 'w1-T1', 'reviewer-w1'])
     // v0.1.17 live run 20: every planning call is kept, refused or not, for diagnosis.
     const attempts = readFileSync(join(repo.root, '.swarm', 'logs', 'orch-w1-attempts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { tool: string; refused: boolean; answer: string; tasks: { task_id: string; edit_targets: string[] }[] })
     expect(attempts.map(item => item.tool)).toEqual(expect.arrayContaining(['measure_task', 'submit_plan']))

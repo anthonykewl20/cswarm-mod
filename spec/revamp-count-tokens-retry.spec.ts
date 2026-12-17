@@ -432,7 +432,7 @@ describe('#131 count_tokens outage edges: review phase, planning, abort and the 
     expect(refused?.message).toContain('PARTIAL_WAVE_MERGE')
   })
 
-  it('a seam re-plan outage is a BLOCKED PLAN_NOT_WRITTEN stop that --rerun-failed refuses, not a resume past the seam check', { timeout: SLOW }, async () => {
+  it('a seam re-plan outage is a NEEDS_USER PLAN_NEEDS_USER stop (#232) that --rerun-failed refuses, not a resume past the seam check', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const counts = switchable()
     const invariant = 'computeEscrowFee(amountCents, rateBps) returns integer cents'
@@ -455,12 +455,14 @@ describe('#131 count_tokens outage edges: review phase, planning, abort and the 
     })
     const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [])))
     expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w2-replan'])
-    expect(first.status, first.reason).toBe('BLOCKED')
-    expect(first.reason?.split(':')[0]).toBe('PLAN_NOT_WRITTEN')
+    expect(first.status, first.reason).toBe('NEEDS_USER')
+    expect(first.reason?.split(': ').slice(0, 2)).toEqual(['PLAN_NEEDS_USER', 'orch-w2-replan'])
+    expect(first.reason).toContain('UNKNOWN_RETRY')
     expect(first.reason).not.toContain('--rerun-failed')
     counts.set(true)
     const refused = await engineOf(repo.root, transport, exactWith(counts)).rerunFailed().then(() => undefined, (error: unknown) => error as { code?: string })
     expect(refused?.code).toBe('RERUN_NOT_ALLOWED')
+    expect(readBoard(repo.root).status).toBe('NEEDS_USER')
     expect(transport.ids()).not.toContain('w2-T2')
   })
 
