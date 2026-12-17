@@ -11,8 +11,9 @@
 //   - flaky: a later run is green (or the red tests change between runs): never a refusal, a
 //     VERIFY_PROBE_FLAKY advisory, and the tests are quarantined from the red-on-base proof (a red
 //     there that only they explain proves nothing);
-//   - timeout: VERIFY_PROBE_INCONCLUSIVE, an advisory and never a pass (no green duration recorded);
-//     it is not cached, so a later probe runs it again.
+//   - timeout (or error: the run's activity failed, e.g. a spawn error): VERIFY_PROBE_INCONCLUSIVE,
+//     an advisory and never a pass (verdict inconclusive, no green duration recorded); it is cached
+//     like the rest, so a replan never pays the deadline or repeats the advisory.
 import { existsSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
@@ -29,7 +30,7 @@ export const PLAN_VERIFY_CMD_BROKEN_ON_BASE = 'PLAN_VERIFY_CMD_BROKEN_ON_BASE'
 export const PLAN_VERIFY_CMD_PREEXISTING_RED = 'PLAN_VERIFY_CMD_PREEXISTING_RED'
 /** E10.9 advisory: the command's red on the base did not repeat; its tests are quarantined, never refused. */
 export const VERIFY_PROBE_FLAKY = 'VERIFY_PROBE_FLAKY'
-/** E10.9 advisory: the dry run timed out (or its activity failed); it proves nothing, so it is neither a pass nor a refusal. */
+/** E10.9 advisory: the dry run timed out, or its activity failed; it proves nothing, so it is neither a pass nor a refusal. */
 export const VERIFY_PROBE_INCONCLUSIVE = 'VERIFY_PROBE_INCONCLUSIVE'
 /** The dry run's cap: long suites are inconclusive, never refused. */
 export const VERIFY_PROBE_TIMEOUT_MS = 10_000
@@ -37,7 +38,7 @@ export const VERIFY_PROBE_TIMEOUT_MS = 10_000
 export const VERIFY_PROBE_MAX_RUNS = 3
 
 /** The explicit classification of one command's probe. */
-export type VerifyProbeOutcome = 'ok' | 'stable-red' | 'flaky' | 'broken' | 'timeout'
+export type VerifyProbeOutcome = 'ok' | 'stable-red' | 'flaky' | 'broken' | 'timeout' | 'error'
 export type VerifyProbeResult = {
   /** The baseline verdict: `failing` only for a stable red; a flaky or timed-out probe is `inconclusive`. */
   verdict: BaselineProbeVerdict
@@ -52,7 +53,7 @@ export type VerifyProbeResult = {
   /** The tests red in some runs but not all: quarantined from red-on-base. */
   flaky?: string[]
 }
-/** One mission's classified probe results by `cwd \0 cmd`. A timeout is never cached: it is probed again. */
+/** One mission's classified probe results by `cwd \0 cmd`: each command is probed at most once per mission. */
 export type VerifyProbeCache = Map<string, VerifyProbeResult>
 
 export type VerifyProbeAdvisory = { code: typeof VERIFY_PROBE_FLAKY | typeof VERIFY_PROBE_INCONCLUSIVE; message: string; task_id: string; tests?: string[] }
@@ -119,7 +120,7 @@ function namesCreatedFile(evidence: string | undefined, path: string): boolean {
 }
 
 /** One dry run, classified on its own; undefined when the caller aborted it. */
-type ProbeRun = { verdict: BaselineProbeVerdict; exitCode: number; durationMs: number; evidence?: string; failing: string[] }
+type ProbeRun = { verdict: BaselineProbeVerdict; exitCode: number; durationMs: number; evidence?: string; failing: string[]; timedOut: boolean; error?: string }
 
 async function probeRunOnce(cmd: string, logPath: string, options: VerifyProbeOptions): Promise<ProbeRun | undefined> {
   const timeoutMs = options.timeoutMs ?? VERIFY_PROBE_TIMEOUT_MS
@@ -142,7 +143,11 @@ async function probeRunOnce(cmd: string, logPath: string, options: VerifyProbeOp
   }
   if (options.signal?.aborted === true) return undefined
   // The activity's own deadline or failure proves nothing about the base: inconclusive, never a pass.
-  if (!activity.ok) return { verdict: 'inconclusive', exitCode: -1, durationMs: timeoutMs, failing: [] }
+  // Only its deadline is a timeout; any other failure (spawn, I/O) is named as the error it is.
+  if (!activity.ok) {
+    const timedOut = activity.code === 'ACTIVITY_TIMEOUT'
+    return { verdict: 'inconclusive', exitCode: -1, durationMs: timedOut ? timeoutMs : 0, failing: [], timedOut, ...(timedOut ? {} : { error: [activity.code, activity.message].filter(Boolean).join(': ').slice(0, 300) }) }
+  }
   const run = activity.value
   if (run.aborted) return undefined
   let output = run.excerpt
@@ -156,7 +161,7 @@ async function probeRunOnce(cmd: string, logPath: string, options: VerifyProbeOp
   const root = `${options.cwd.replace(/\/+$/, '')}/`
   const nodeGo = options.nameNodeAndGo !== false
   const failing = verdict.verdict === 'failing' ? [...failingTestsOf(output, nodeGo).map(name => (name.startsWith(root) ? name.slice(root.length) : name)), ...(nodeGo ? goFailingPackageDirs(output, options.cwd) : [])] : []
-  return { verdict: verdict.verdict, exitCode: run.exitCode, durationMs: run.durationMs, ...(verdict.evidence === undefined ? {} : { evidence: verdict.evidence }), failing }
+  return { verdict: verdict.verdict, exitCode: run.exitCode, durationMs: run.durationMs, ...(verdict.evidence === undefined ? {} : { evidence: verdict.evidence }), failing, timedOut: run.timedOut }
 }
 
 /**
@@ -168,7 +173,8 @@ async function probeRunOnce(cmd: string, logPath: string, options: VerifyProbeOp
 function classifyProbeRuns(runs: readonly ProbeRun[]): VerifyProbeResult {
   const last = runs[runs.length - 1] as ProbeRun
   const base = { runs: runs.length, exitCode: last.exitCode, durationMs: last.durationMs, ...(last.evidence === undefined ? {} : { evidence: last.evidence }) }
-  if (runs.some(run => run.verdict === 'inconclusive')) return { ...base, verdict: 'inconclusive', outcome: 'timeout' }
+  const stuck = runs.find(run => run.verdict === 'inconclusive')
+  if (stuck !== undefined) return { ...base, verdict: 'inconclusive', outcome: stuck.timedOut ? 'timeout' : 'error', ...(stuck.error === undefined ? {} : { evidence: stuck.error }) }
   const first = runs[0] as ProbeRun
   if (first.verdict === 'ok') return { ...base, verdict: 'ok', outcome: 'ok' }
   if (first.verdict === 'broken') return { ...base, verdict: 'broken', outcome: 'broken' }
@@ -230,11 +236,14 @@ export async function probeVerifyCommandsReport(tasks: readonly unknown[], optio
       }
       if (aborted) continue
       result = classifyProbeRuns(runs)
-      // A timeout proves nothing and is never kept: the next probe runs it again.
-      if (result.outcome !== 'timeout') options.cache.set(key, result)
+      // Every classification is kept, a timeout's too: it is inconclusive (never a green duration), and a
+      // replan must neither pay the deadline again nor repeat the advisory.
+      options.cache.set(key, result)
       for (const name of result.flaky ?? []) options.quarantine?.add(name)
       for (const id of ids) {
-        if (result.outcome === 'timeout') {
+        if (result.outcome === 'error') {
+          await advise({ code: VERIFY_PROBE_INCONCLUSIVE, task_id: id, message: `task ${id}: verify_cmd \`${cmd}\` could not be run on the clean base (${result.evidence ?? 'the run failed'}), so the dry run proves nothing (inconclusive, not a pass)` })
+        } else if (result.outcome === 'timeout') {
           await advise({ code: VERIFY_PROBE_INCONCLUSIVE, task_id: id, message: `task ${id}: verify_cmd \`${cmd}\` did not finish on the clean base within ${options.timeoutMs ?? VERIFY_PROBE_TIMEOUT_MS} ms, so the dry run proves nothing (inconclusive, not a pass)` })
         } else if (result.flaky !== undefined || result.outcome === 'flaky') {
           const tests = result.flaky ?? []

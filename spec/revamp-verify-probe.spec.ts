@@ -11,6 +11,8 @@ import { ErrorClass } from '../shared/errors'
 import { runGates } from '../supervisor/gates/pipeline'
 import type { PipelineResult } from '../supervisor/gates/pipeline'
 import { redOnBaseGate } from '../supervisor/gates/red-on-base'
+import { runRedOnBaseCheck } from '../supervisor/mutation-gate'
+import { engineRedCheckFailure, engineRedCheckOptions } from '../supervisor/swarm-engine'
 import type { RedOnBaseFacts } from '../supervisor/gates/red-on-base'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, VERIFY_PROBE_FLAKY, VERIFY_PROBE_INCONCLUSIVE, VERIFY_PROBE_MAX_RUNS, probeVerifyCommands, probedDurationMs } from '../supervisor/verify-probe'
 import type { VerifyProbeAdvisory, VerifyProbeCache } from '../supervisor/verify-probe'
@@ -60,7 +62,7 @@ async function probe(reds: string, options: { hang?: boolean; vary?: boolean; ca
     missionCorpus: CORPUS,
     quarantine,
     onAdvisory: advisory => advisories.push(advisory),
-    ...(options.hang === true ? { timeoutMs: 300 } : {}),
+    ...(options.hang === true ? { timeoutMs: 2_000 } : {}),
   })
   const runs = (): number => {
     try {
@@ -101,18 +103,20 @@ describe('E10.9 · the verify probe classifies stable red, flaky and timeout', (
     expect([...run.quarantine].sort()).toEqual(['test/base1.test.js', 'test/base2.test.js', 'test/base3.test.js'])
   })
 
-  it('hang: a timeout is INCONCLUSIVE, never a pass, and is probed again next time (not cached)', { timeout: SLOW }, async () => {
+  it('hang: a timeout is INCONCLUSIVE, never a pass; it is cached, so a replan neither re-runs it nor repeats the advisory', { timeout: SLOW }, async () => {
     const repo = probeRepo()
     const counter = join(tempDir(), 'runs')
     const cache: VerifyProbeCache = new Map()
     const first = await probe('', { hang: true, cache, counter, repo })
     expect(first.issues).toEqual([])
+    expect(first.runs()).toBe(1)
     expect(first.advisories.map(advisory => [advisory.code, advisory.task_id])).toEqual([[VERIFY_PROBE_INCONCLUSIVE, 'T1']])
+    expect(cache.get(`${repo.root}\0${first.cmd}`)).toMatchObject({ outcome: 'timeout', verdict: 'inconclusive' })
     expect(probedDurationMs(cache, repo.root, first.cmd)).toBeUndefined()
-    expect(cache.size).toBe(0)
     const second = await probe('', { hang: true, cache, counter, repo })
-    expect(second.runs()).toBe(2)
-    expect(second.advisories.map(advisory => advisory.code)).toEqual([VERIFY_PROBE_INCONCLUSIVE])
+    expect(second.runs()).toBe(1)
+    expect(second.issues).toEqual([])
+    expect(second.advisories).toEqual([])
   })
 })
 
@@ -123,12 +127,14 @@ describe('E10.9 · red-on-base never counts a red that only a quarantined flaky 
   const GREEN_TEST = "import { cap } from '../src/cap.mjs'\nif (cap(3) !== 3) throw new Error('cap')\n"
   // The suite: the task's test, then the base's flaky test, here on a red run.
   const SUITE = ['#!/bin/sh', 'st=0', 'node test/cap.test.mjs >/dev/null 2>&1 || { echo " FAIL  test/cap.test.mjs"; st=1; }', 'echo " FAIL  test/flaky.test.js"', 'exit 1', ''].join('\n')
+  // The task's test alone: red only when it fails.
+  const OWN_SUITE = ['#!/bin/sh', 'node test/cap.test.mjs >/dev/null 2>&1 || { echo " FAIL  test/cap.test.mjs"; exit 1; }', 'exit 0', ''].join('\n')
 
-  function facts(test: string, quarantined?: ReadonlySet<string>): RedOnBaseFacts {
+  function facts(test: string, quarantined?: ReadonlySet<string>, suite = SUITE): RedOnBaseFacts {
     const repo = tempRepo()
     repo.write('.gitignore', '.swarm/\n')
     repo.write('src/cap.mjs', BUG_SRC)
-    repo.write('bin/suite', SUITE)
+    repo.write('bin/suite', suite)
     const base = repo.commit('base')
     repo.write('src/cap.mjs', FIXED_SRC)
     repo.write('test/cap.test.mjs', test)
@@ -152,5 +158,20 @@ describe('E10.9 · red-on-base never counts a red that only a quarantined flaky 
     expect(verdictOf(await run(facts(GREEN_TEST, quarantined)))).toEqual({ code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', class: ErrorClass.TASK_FAULT })
     // The overlaid test's own red still proves the fix, quarantine or not.
     expect(verdictOf(await run(facts(RED_TEST, quarantined)))).toEqual(['pass'])
+  })
+
+  it('a quarantined id that is the task\'s own overlaid test never excuses its red: the red still proves the fix', { timeout: SLOW }, async () => {
+    expect(verdictOf(await run(facts(RED_TEST, new Set(['test/cap.test.mjs']), OWN_SUITE)))).toEqual(['pass'])
+  })
+
+  it('the engine runs red-on-base with the mission quarantine: a quarantined-only red is its BUGFIX_RED_CHECK_INCONCLUSIVE', { timeout: SLOW }, async () => {
+    const quarantine = new Set(['test/flaky.test.js'])
+    const engineRun = async (test: string): Promise<ReturnType<typeof engineRedCheckFailure>> => {
+      const f = facts(test)
+      const red = await runRedOnBaseCheck(engineRedCheckOptions({ repoRoot: f.repoRoot, workerId: f.workerId, base: f.base, worktree: f.worktree, testFiles: ['test/cap.test.mjs'], verifyCmd: f.verifyCmd, logPath: f.logPath, quarantine }))
+      return engineRedCheckFailure(red, { verifyCmd: f.verifyCmd, onBase: 'the staging base', tests: ['test/cap.test.mjs'], logRel: 'red.log' })
+    }
+    expect((await engineRun(GREEN_TEST))?.code).toBe('BUGFIX_RED_CHECK_INCONCLUSIVE')
+    expect(await engineRun(RED_TEST)).toBeUndefined()
   })
 })

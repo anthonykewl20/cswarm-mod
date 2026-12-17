@@ -115,6 +115,7 @@ import { gitStep, runGitOp } from './runtime/git'
 import type { GitOp, GitOptions } from './runtime/git'
 import { startVerifyGroupJournal } from './runtime/verify-activity'
 import { validateMission } from './mission-validate'
+import type { RedCheckResult } from './mutation-gate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
 import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, rowModelFile, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
@@ -4077,38 +4078,27 @@ export class SwarmEngine {
         }
         await this.setTask(taskId, { status: 'VERIFYING', current_action: `red-on-base: ${tests.length} test file(s) on the staging base` }, `${taskId}: red-on-base check`)
         const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-redcheck.log`)
-        const red = await runRedOnBaseCheck({
-          repoRoot: this.repoRoot,
-          workerId: lease.workerId,
-          base: lease.stagingHead,
-          worktree,
-          testFiles: tests,
-          verifyCmd: packet.verify_cmd,
-          logPath,
-          verifyTimeoutMs: DEFAULT_TIMEOUT_MS,
-          timeoutMs: slowTimeoutMs,
-          ...(fixed === undefined ? {} : { restoreFromBase: { commit: board.base_commit, files: [...new Set([...fixed.targets, ...tests])].sort() } }),
-          signal: this.controller.signal,
-          onZeroTokenStep: zeroTokenStep,
-          quarantined: this.verifyProbeQuarantine,
-        })
+        const red = await runRedOnBaseCheck(
+          engineRedCheckOptions({
+            repoRoot: this.repoRoot,
+            workerId: lease.workerId,
+            base: lease.stagingHead,
+            worktree,
+            testFiles: tests,
+            verifyCmd: packet.verify_cmd,
+            logPath,
+            timeoutMs: slowTimeoutMs,
+            ...(fixed === undefined ? {} : { restoreFromBase: { commit: board.base_commit, files: [...new Set([...fixed.targets, ...tests])].sort() } }),
+            signal: this.controller.signal,
+            onZeroTokenStep: zeroTokenStep,
+            quarantine: this.verifyProbeQuarantine,
+          }),
+        )
         if (red.aborted || this.controller.signal.aborted) return aborted()
         const logRel = relative(this.repoRoot, logPath)
         const onBase = fixed === undefined ? 'the staging base' : `the staging base with ${fixed.targets.join(', ')} at the mission base (before ${fixed.taskIds.join(', ')})`
-        if (red.verdict === 'PASSED_ON_BASE') {
-          const hint = fixed === undefined ? '' : `; a task that only updates existing tests for ${fixed.taskIds.join(', ')}'s new behaviour is task_mode refactor`
-          return fail('BUGFIX_TEST_PASSED_ON_BASE', `\`${packet.verify_cmd}\` exited 0 on ${onBase} with only ${tests.join(', ')} overlaid, so the test does not catch the bug: add the new tests your contract asks for, which must fail without the fix (re-seeding existing tests does not)${hint} (log ${logRel})`, logRel)
-        }
-        if (red.verdict === 'INCONCLUSIVE') {
-          if (fixed !== undefined && red.controlExitCode !== undefined && red.controlExitCode !== 0) {
-            return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` exited ${red.controlExitCode} on ${onBase} before ${tests.join(', ')} were overlaid, so a red would not be this task's tests': a test-only task's verify_cmd runs only test files that exist before ${fixed.taskIds.join(', ')} (log ${logRel})`, logRel)
-          }
-          if (red.quarantinedRed !== undefined) {
-            return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` failed on ${onBase} only on ${red.quarantinedRed.join(', ')}, which the verify probe found flaky on the clean base (quarantined), so the red is not ${tests.join(', ')}'s; narrow verify_cmd to the task's own tests (log ${logRel})`, logRel)
-          }
-          const why = red.timedOut ? `timed out after ${Math.round(red.durationMs)} ms` : `exited ${red.exitCode} (the command could not run)`
-          return fail('BUGFIX_RED_CHECK_INCONCLUSIVE', `\`${packet.verify_cmd}\` ${why} on ${onBase} with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})`, logRel)
-        }
+        const refused = engineRedCheckFailure(red, { verifyCmd: packet.verify_cmd, onBase, tests, logRel, ...(fixed === undefined ? {} : { fixedTaskIds: fixed.taskIds }) })
+        if (refused !== undefined) return fail(refused.code, refused.detail, logRel)
         input.facts.red = true
         this.recordTaskMutants(taskId, runId, input.facts)
         await this.transact(draft => {
@@ -5792,6 +5782,33 @@ export function coupledFixGroups(files: readonly string[], editSets: readonly (r
 }
 
 /** The stop code of a worker's report_blocker that halts the wave. */
+/** E10.9 (#32): the engine's red-on-base run: the verify default cap and the mission's quarantine of flaky base tests. */
+export function engineRedCheckOptions(input: Omit<Parameters<typeof runRedOnBaseCheck>[0], 'verifyTimeoutMs' | 'quarantined'> & { quarantine: ReadonlySet<string> }): Parameters<typeof runRedOnBaseCheck>[0] {
+  const { quarantine, ...run } = input
+  return { ...run, verifyTimeoutMs: DEFAULT_TIMEOUT_MS, quarantined: quarantine }
+}
+
+/** The engine's stop for a red-on-base result that proves nothing (passed on base, inconclusive); undefined for a RED. */
+export function engineRedCheckFailure(
+  red: RedCheckResult,
+  ctx: { verifyCmd: string; onBase: string; tests: readonly string[]; logRel: string; fixedTaskIds?: readonly string[] },
+): { code: 'BUGFIX_TEST_PASSED_ON_BASE' | 'BUGFIX_RED_CHECK_INCONCLUSIVE'; detail: string } | undefined {
+  const { verifyCmd, onBase, tests, logRel, fixedTaskIds } = ctx
+  if (red.verdict === 'PASSED_ON_BASE') {
+    const hint = fixedTaskIds === undefined ? '' : `; a task that only updates existing tests for ${fixedTaskIds.join(', ')}'s new behaviour is task_mode refactor`
+    return { code: 'BUGFIX_TEST_PASSED_ON_BASE', detail: `\`${verifyCmd}\` exited 0 on ${onBase} with only ${tests.join(', ')} overlaid, so the test does not catch the bug: add the new tests your contract asks for, which must fail without the fix (re-seeding existing tests does not)${hint} (log ${logRel})` }
+  }
+  if (red.verdict !== 'INCONCLUSIVE') return undefined
+  if (fixedTaskIds !== undefined && red.controlExitCode !== undefined && red.controlExitCode !== 0) {
+    return { code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', detail: `\`${verifyCmd}\` exited ${red.controlExitCode} on ${onBase} before ${tests.join(', ')} were overlaid, so a red would not be this task's tests': a test-only task's verify_cmd runs only test files that exist before ${fixedTaskIds.join(', ')} (log ${logRel})` }
+  }
+  if (red.quarantinedRed !== undefined) {
+    return { code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', detail: `\`${verifyCmd}\` failed on ${onBase} only on ${red.quarantinedRed.join(', ')}, which the verify probe found flaky on the clean base (quarantined), so the red is not ${tests.join(', ')}'s; narrow verify_cmd to the task's own tests (log ${logRel})` }
+  }
+  const why = red.timedOut ? `timed out after ${Math.round(red.durationMs)} ms` : `exited ${red.exitCode} (the command could not run)`
+  return { code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', detail: `\`${verifyCmd}\` ${why} on ${onBase} with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})` }
+}
+
 /**
  * v0.1.16: a verify_cmd is the planner's own invention when the mission names verify commands and
  * it is not made of them (each `&&` step one of mission.verify). A mission with none has nothing
