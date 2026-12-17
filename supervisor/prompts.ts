@@ -83,11 +83,11 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   `- ${CSWARM_TOOL_PREFIX}report_plan_blocker(code, reason, missing_items): ends planning with no worker started and hands the mission back to the user (codes MISSING_TICKET_SPEC, NEEDS_HOST_OR_LIVE_ENV, SCOPE_TOO_BROAD, AMBIGUOUS_REQUIREMENT).`,
   `- ${CSWARM_TOOL_PREFIX}gh_read(args, gh_user?, repo?): read-only GitHub queries (issues, PRs, CI runs, rulesets, GraphQL reads) at no model cost.`,
   `- ${CSWARM_TOOL_PREFIX}read_ticket(n, offset?): a ticket's full body; each page fits one turn's tool-result budget.`,
-  `- ${CSWARM_TOOL_PREFIX}plan_waves(tasks): checks receipts, 100% OC-*/PR-* coverage and the dependency graph, packs the waves and writes the board. Answers ok (with any warnings to act on) or the issues to fix.`,
+  `- ${CSWARM_TOOL_PREFIX}submit_plan(tasks): the plan by reference, one {task_id, receipt_hash, depends_on} per task (never the task JSON again): plans each task exactly as measured, checks receipts, 100% OC-*/PR-* coverage and the dependency graph, packs the waves and writes the board. Answers ok (with any warnings to act on) or the issues to fix.`,
   'Feasibility first (turn 1):',
-  `0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds a digest of every hydrated ticket and the spec; a cut ends "…N more chars" and read_ticket(n) gives that ticket's full body. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1; but when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task (no files shared with the others), so its worker reports the blocker at run time and the other tasks still merge. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most ${ORCHESTRATOR_MAX_TURNS} turns: survey, measure all candidates in one call, plan_waves; from turn ${ORCHESTRATOR_FREEZE_TURN} only measure_task, plan_waves and report_plan_blocker answer.`,
+  `0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds a digest of every hydrated ticket and the spec; a cut ends "…N more chars" and read_ticket(n) gives that ticket's full body. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1; but when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task (no files shared with the others), so its worker reports the blocker at run time and the other tasks still merge. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most ${ORCHESTRATOR_MAX_TURNS} turns: survey, measure all candidates in one call, submit_plan; from turn ${ORCHESTRATOR_FREEZE_TURN} only measure_task, submit_plan and report_plan_blocker answer.`,
   'Task budgeting rules:',
-  '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
+  '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; to change anything in a task but depends_on (tier, refs, contract, spec_card, ...), re-measure it and submit the new receipt_hash.',
   `2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations", "exclusive_resources" and "edit_slices" ({"<path>":[{start_line,end_line,label}]} from the Symbol & Slice Map; required for [MONOLITH_SLICE_REQUIRED] files, whose code never moves out; ${promptTextOf(SLICE_WINDOW_TOO_WIDE)}). task_id is a slug (letters, digits, - or _); title is 5..90 chars.`,
   '2b. Give every sonnet candidate "task_mode" (feature | bugfix | refactor | wiring; default feature) and "test_seam": one line of at most 160 chars naming the public interface the tests cross (exported API, CLI command, endpoint or package boundary), agreed before coding. wiring tasks prove themselves with build or typecheck; their verify_cmd runs no unit test. A test-only task after a source task is bugfix if its tests must fail without that fix (its verify_cmd runs only tests that exist before it), else refactor.',
   `2c. Give every sonnet candidate a "spec_card" {${SPEC_CARD_PROMPT_FIELDS}, verbatim_literals, ${promptTextOf(PLAN_CHECK_MISSING_BOUNDARIES)}, ${promptTextOf(PLAN_CHECK_INCOMPLETE_ERROR_PARTITION)}, ${promptTextOf(PLAN_CHECK_MISSING_SEAM)}, allow_large_file to grow a big file}. ${promptTextOf(PLAN_CHECK_DROPPED_LITERAL)}; ${promptTextOf(PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR)}`,
@@ -95,7 +95,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   '4. On MUST_SPLIT shrink by over_by, largest piece first: narrow whole-file refs to ":start-end" slices; scope the contract to one symbol; or split into sequential subtasks, where a later task lists a file an earlier one creates in upstream_creations and the creator in depends_on.',
   '5. For each unlisted_imports entry, add the slice the worker needs to read_only_refs and re-measure, or say in the contract why it is not needed.',
   'Board orchestration rules:',
-  '6. Never order waves by hand: call plan_waves with every admitted task. It refuses missing or stale receipts, uncovered OC-*/PR-* ids, unknown dependencies, cycles and unproduced upstream creations: fix every issue and call it again until it answers ok.',
+  '6. Never order waves by hand: call submit_plan with the receipt of every admitted task. It refuses missing or stale receipts, uncovered OC-*/PR-* ids, unknown dependencies, cycles and unproduced upstream creations: fix every issue and call it again until it answers ok.',
   '7. Every OC-* must be satisfied by a task and every PR-* produced by a task. Two tasks share a wave only if neither edits what the other edits or reads; at most 3 per wave.',
   '8. If a tool answers SOFT_CAP_REACHED, stop and output a CHECKPOINT packet; a fresh orchestrator continues from it.',
   '9. <REPO_LESSONS> are this repo\'s past mistakes: plan around them (refs workers lacked, verify_cmds that ran no test). Work silently: no narration between tool calls.',
@@ -361,6 +361,26 @@ export type OrchestratorCheckpoint = {
   must_split?: { from_wave: number; oversized: readonly OversizedTask[] }
 }
 
+/** Characters of an admitted task's title a continuation's ADMITTED_RECEIPTS row keeps. */
+export const ADMITTED_RECEIPT_TITLE_MAX_CHARS = 90
+
+/**
+ * v0.2 E7.3 (#63, audit M8): one admitted candidate as a continuation sees it: the reference
+ * submit_plan takes plus what coverage and dependencies need, never its contract, refs or spec_card,
+ * so the row's size does not grow with the task's JSON.
+ */
+export function admittedReceiptRef(candidate: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const ids = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
+  return {
+    task_id: candidate.task_id,
+    receipt_hash: candidate.receipt_hash,
+    ...(typeof candidate.title === 'string' ? { title: truncateDeterministic(candidate.title, ADMITTED_RECEIPT_TITLE_MAX_CHARS) } : {}),
+    depends_on: ids(candidate.depends_on),
+    satisfies_outcomes: ids(candidate.satisfies_outcomes),
+    produces_proofs: ids(candidate.produces_proofs),
+  }
+}
+
 export type OrchestratorMode =
   | { kind: 'INITIAL' }
   | { kind: 'CONTINUATION'; checkpoint: OrchestratorCheckpoint; board_decisions: readonly BoardDecision[] }
@@ -443,19 +463,19 @@ export function fileIndexBlock(index: string | undefined): string {
 
 /**
  * Turn 1 of initial planning (v0.1.16 100x planning): plan from <FILE_INDEX> and <MISSION_CONTEXT>,
- * then one batched measure and plan_waves, so planning takes about 2-3 turns, not 6.
+ * then one batched measure and submit_plan, so planning takes about 2-3 turns, not 6.
  */
-export const ORCHESTRATOR_INITIAL_TURN_ONE = 'Check feasibility, split the mission into self-contained tasks, measure them all in one measure_task call, then call plan_waves with all of them.'
+export const ORCHESTRATOR_INITIAL_TURN_ONE = 'Check feasibility, split the mission into self-contained tasks, measure them all in one measure_task call, then call submit_plan with all their receipts.'
 export const ORCHESTRATOR_FILE_INDEX_TURN_ONE =
-  'Turn 1: <FILE_INDEX> already holds each file\'s line count, exports (name:line), local imports and verify cover, so do not survey with list_files or whole-file reads: read_slice only a range the index lacks. Then at once make ONE batched measure_task call (candidates: every task; the measure-task --batch path), fix any MUST_SPLIT, and call plan_waves: about 2-3 turns in total. A stateful file marked NO RULE or a STALE row: give its sonnet task a contract line to add or refresh its verify/models block model and verify/ledger.tsv row.'
+  'Turn 1: <FILE_INDEX> already holds each file\'s line count, exports (name:line), local imports and verify cover, so do not survey with list_files or whole-file reads: read_slice only a range the index lacks. Then at once make ONE batched measure_task call (candidates: every task; the measure-task --batch path), fix any MUST_SPLIT, and call submit_plan: about 2-3 turns in total. A stateful file marked NO RULE or a STALE row: give its sonnet task a contract line to add or refresh its verify/models block model and verify/ledger.tsv row.'
 
 /** v0.1.16 P2-5: a scope of at most this many files, this many bytes in all, is inlined in orch-w1's turn 1. */
 export const SCOPE_INLINE_MAX_FILES = 4
 export const SCOPE_INLINE_MAX_BYTES = 8_192
-export const ORCHESTRATOR_SCOPE_FILES_TURN_ONE = '<SCOPE_FILES> holds every scope file whole at STAGING_HEAD: do not read_slice them; measure and plan_waves at once.'
+export const ORCHESTRATOR_SCOPE_FILES_TURN_ONE = '<SCOPE_FILES> holds every scope file whole at STAGING_HEAD: do not read_slice them; measure and submit_plan at once.'
 /** v0.1.16 P2-5: verify_cmds come from the probed mission.verify commands (a broken one is refused before SpawnGate). */
 export const ORCHESTRATOR_VERIFY_CMD_TURN_ONE =
-  'verify_cmd: reuse the MISSION verify commands (plan_waves dry-runs each on base and refuses a broken one); never pass files to tsc when a tsconfig.json applies, never npx a package that is not installed.'
+  'verify_cmd: reuse the MISSION verify commands (submit_plan dry-runs each on base and refuses a broken one); never pass files to tsc when a tsconfig.json applies, never npx a package that is not installed.'
 
 /**
  * The `<SCOPE_FILES>` block for a small scope (at most SCOPE_INLINE_MAX_FILES files and
@@ -518,13 +538,14 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
         `MODE: CONTINUATION of ${input.mode.checkpoint.from_agent_run_id}, retired at its context soft cap.`,
         `BOARD_DECISIONS: ${canonicalJson(input.mode.board_decisions.map(decision => decision.decision))}`,
         `CHECKPOINT_DECISIONS: ${canonicalJson(input.mode.checkpoint.decisions)}`,
-        `ADMITTED_CANDIDATES: ${canonicalJson(input.mode.checkpoint.admitted)}`,
+        // v0.2 E7.3 (#63): receipts by reference, not the candidates' JSON: submit_plan resolves them as measured.
+        `ADMITTED_RECEIPTS: ${canonicalJson(input.mode.checkpoint.admitted.map(admittedReceiptRef))}`,
         ...(input.mode.checkpoint.must_split === undefined
           ? []
           : [
               `MUST_SPLIT (wave re-plan from wave ${input.mode.checkpoint.must_split.from_wave}; over_by and largest-first breakdown at STAGING_HEAD): ${canonicalJson(input.mode.checkpoint.must_split.oversized)}`,
             ]),
-        'Keep the admitted candidates unchanged (their receipts hold), add what is still missing, then call plan_waves with all tasks.',
+        'ADMITTED_RECEIPTS hold: submit each by task_id and receipt_hash as it is. Measure what is still missing, then call submit_plan with every task.',
       )
       break
     case 'WAVE_REPLAN':
@@ -549,7 +570,7 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
             ...(task.edit_slices === undefined ? {} : { edit_slices: task.edit_slices }),
           })),
         )}`,
-        'Re-measure every remaining task at STAGING_HEAD, split the oversized ones, then call plan_waves with the full remaining set (dependencies on DONE tasks are allowed).',
+        'Re-measure every remaining task at STAGING_HEAD, split the oversized ones, then call submit_plan with the full remaining set (dependencies on DONE tasks are allowed).',
       )
       const drift = input.mode.seam_drift ?? []
       const reports = input.mode.seam_reports ?? []

@@ -495,7 +495,7 @@ describe('one-way door signals skip artifacts and tests and need real domain evi
 
 // P0-1d.
 describe('error details never print [object Object]', () => {
-  const Y3 = 'T1: edits .github/workflows/release.yml (prod-deploy) but its spec_card says two_way; mark it one_way; fix the spec_card (or contract), re-measure and plan_waves again'
+  const Y3 = 'T1: edits .github/workflows/release.yml (prod-deploy) but its spec_card says two_way; mark it one_way; fix the spec_card (or contract), re-measure and submit the plan again'
 
   // P0-1d.
   it('the p1-oneway Y3 shape (PlanIssue details) renders readably', () => {

@@ -962,7 +962,7 @@ describe('3 · plan-check', () => {
       expect(issues).toEqual([
         {
           code: 'PLAN_CHECK_DROPPED_LITERAL',
-          message: 'mission literal "X-Escrow-Fee-Cents" is in no task\'s spec_card.verbatim_literals or contract; "X-Fee-Cents" looks like a paraphrase of it; fix the spec_card (or contract), re-measure and plan_waves again',
+          message: 'mission literal "X-Escrow-Fee-Cents" is in no task\'s spec_card.verbatim_literals or contract; "X-Fee-Cents" looks like a paraphrase of it; fix the spec_card (or contract), re-measure and submit the plan again',
         },
       ])
 
@@ -981,7 +981,7 @@ describe('3 · plan-check', () => {
       const message = issues[0]?.message ?? ''
       expect(message.split(': ')[0]).toBe('T2')
       // It names the JS file, an example test target, and every field that fixes it; never the spec_card.
-      expectNames(message, 'one_way', 'src/t2.ts', 'edit_targets', 'test/t2.test.ts', 'verify_cmd', 'produces_proofs', 'PR-*', 'plan_waves')
+      expectNames(message, 'one_way', 'src/t2.ts', 'edit_targets', 'test/t2.test.ts', 'verify_cmd', 'produces_proofs', 'PR-*', 're-measure', 'submit')
       expect(message).not.toContain('spec_card')
       const fixed = await planWaves(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json', 'src/t2.ts'])]))
       expect(fixed.total_waves).toBeGreaterThanOrEqual(1)
@@ -1061,7 +1061,7 @@ describe('3 · plan-check', () => {
           issues: [
             {
               code: 'PLAN_CHECK_DROPPED_LITERAL',
-              message: 'mission literal "X-Escrow-Fee-Cents" is in no task\'s spec_card.verbatim_literals or contract; "X-Fee-Cents" looks like a paraphrase of it; fix the spec_card (or contract), re-measure and plan_waves again',
+              message: 'mission literal "X-Escrow-Fee-Cents" is in no task\'s spec_card.verbatim_literals or contract; "X-Fee-Cents" looks like a paraphrase of it; fix the spec_card (or contract), re-measure and submit the plan again',
             },
           ],
         },

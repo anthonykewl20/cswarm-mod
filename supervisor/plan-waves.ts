@@ -51,6 +51,8 @@ import { recordAdvisories } from './advisory-stats'
 import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckAdvisories, planCheckWarnings } from './plan-check'
 import type { PlanCheckTask, PlanWarning } from './plan-check'
 import { missionCommandsOf, missionCorpusOf, missionLiteralSetsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
+import { openEventLog, readEventLog } from './kernel/log'
+import type { CswarmEvent } from '../shared/events'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
   CswarmError,
@@ -430,6 +432,41 @@ export function receiptPath(repoRoot: string, receiptHash: string): string {
   return join(repoRoot, '.swarm', 'receipts', `${receiptHash}.json`)
 }
 
+/** v0.2 E7.3 (#63): the event kind of one ADMIT receipt a planner was given (design §3.6, checkpointing). */
+export const PLAN_RECEIPT_KIND = 'PLAN_RECEIPT'
+
+/** One PLAN_RECEIPT: the candidate exactly as measured ADMIT, its receipt, the planning run and the head it was measured at. */
+export type PlanReceiptRecord = { task_id: string; receipt_hash: string; agent_run_id: string; staging_head: string; candidate: Record<string, unknown> }
+
+/** `<repo>/.swarm/plan-receipts/<mission_id>/`: the mission's PLAN_RECEIPT event log (kernel/log.ts). */
+export function planReceiptLogDir(repoRoot: string, missionId: string): string {
+  return join(repoRoot, '.swarm', 'plan-receipts', missionId)
+}
+
+/**
+ * Appends one PLAN_RECEIPT event (fsynced) under the key `receipt:<task_id>:<receipt_hash>`, so the
+ * admitted candidates outlive the planner session that measured them: a plan references them by
+ * receipt and a later planning attempt resumes from them. Throws INVALID_TASK_ID for an unsafe id.
+ */
+export function recordPlanReceipt(repoRoot: string, missionId: string, runId: string, record: PlanReceiptRecord): CswarmEvent {
+  if (!isSafeTaskId(record.task_id)) throw new CswarmError('INVALID_TASK_ID', `PLAN_RECEIPT needs a safe task_id, got ${JSON.stringify(record.task_id)}`)
+  const log = openEventLog(planReceiptLogDir(repoRoot, missionId), { runId })
+  try {
+    return log.append({ kind: PLAN_RECEIPT_KIND, key: `receipt:${record.task_id}:${record.receipt_hash}`, data: { ...record } })
+  } finally {
+    log.close()
+  }
+}
+
+/** The mission's PLAN_RECEIPT events in log order (an absent log is none), each with the run that wrote it. */
+export function readPlanReceipts(repoRoot: string, missionId: string): (PlanReceiptRecord & { run_id: string })[] {
+  const dir = planReceiptLogDir(repoRoot, missionId)
+  if (!existsSync(dir)) return []
+  const out: (PlanReceiptRecord & { run_id: string })[] = []
+  for (const event of readEventLog(dir)) if (event.kind === PLAN_RECEIPT_KIND) out.push({ ...(event.data as PlanReceiptRecord), run_id: event.run_id })
+  return out
+}
+
 function verifyReceipt(
   task: Candidate,
   repoRoot: string,
@@ -795,7 +832,7 @@ function checkedOf(tasks: readonly Candidate[]): PlanCheckTask[] {
  * recorded in the advisory telemetry for the mission's run.
  */
 function michelinPlanWarnings(root: string, missionId: string, tasks: readonly Candidate[], advisories: readonly PlanWarning[] = []): { warnings?: PlanWarning[] } {
-  const warnings = [...planCheckWarnings({ tasks: checkedOf(tasks) }), ...advisories].map(item => ({ ...item, message: `${item.message}; the plan is written: to apply this, fix those spec_cards, re-measure and plan_waves again` }))
+  const warnings = [...planCheckWarnings({ tasks: checkedOf(tasks) }), ...advisories].map(item => ({ ...item, message: `${item.message}; the plan is written: to apply this, fix those spec_cards, re-measure and submit the plan again` }))
   recordAdvisories(root, missionId, warnings.map(item => ({ rule_id: item.code, ...(item.task_id === undefined ? {} : { task_id: item.task_id }) })))
   return warnings.length === 0 ? {} : { warnings }
 }
@@ -822,7 +859,7 @@ function michelinPlanIssues(root: string, mission: BoardState['mission'], tasks:
   const issues = planCheck(input).filter(own).map(issue => ({
     code: issue.code,
     // F2: a missing one-way check is fixed in edit_targets, verify_cmd or produces_proofs, not the card.
-    message: `${issue.message}; ${issue.code === PLAN_CHECK_ONE_WAY_NEEDS_CHECK ? 'fix edit_targets, verify_cmd or produces_proofs' : 'fix the spec_card (or contract)'}, re-measure and plan_waves again`,
+    message: `${issue.message}; ${issue.code === PLAN_CHECK_ONE_WAY_NEEDS_CHECK ? 'fix edit_targets, verify_cmd or produces_proofs' : 'fix the spec_card (or contract)'}, re-measure and submit the plan again`,
     ...(issue.task_id === undefined ? {} : { task_id: issue.task_id }),
   }))
   return { issues, advisories: planCheckAdvisories(input).filter(own) }
@@ -885,7 +922,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
   if (!constraintsWaiveGate(draft.mission.constraints ?? [], 'regression_test') && !briefSaysNoVerification(draft.mission)) {
     for (const task of tasks) {
       if (task.raw.task_mode !== 'bugfix' || task.payload.edit_targets.some(path => isTestFilePath(path))) continue
-      issues.push({ code: PLAN_BUGFIX_WITHOUT_TEST, task_id: task.task_id, message: `${task.task_id} is a bugfix with no test file among its edit_targets: its regression test belongs in the same task, which must fail on the base without the fix. Add the test to this task (a new test file costs far less of the context window than an existing monolith test file); never split a fix from its test. Re-measure and plan_waves again` })
+      issues.push({ code: PLAN_BUGFIX_WITHOUT_TEST, task_id: task.task_id, message: `${task.task_id} is a bugfix with no test file among its edit_targets: its regression test belongs in the same task, which must fail on the base without the fix. Add the test to this task (a new test file costs far less of the context window than an existing monolith test file); never split a fix from its test. Re-measure and submit the plan again` })
     }
   }
 
@@ -908,7 +945,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
       queue.push(...dep.depends_on)
     }
     if (fixes.length === 0) continue
-    issues.push({ code: PLAN_TEST_ONLY_FEATURE_AFTER_FIX, task_id: task.task_id, message: `${task.task_id} edits only test files after ${fixes.sort().join(', ')}: give it task_mode bugfix if it adds tests that must fail without that fix (checked on the base before it; its verify_cmd runs only test files that exist before it), or refactor if it only updates existing tests for the new behaviour. Re-measure is not needed; plan_waves again` })
+    issues.push({ code: PLAN_TEST_ONLY_FEATURE_AFTER_FIX, task_id: task.task_id, message: `${task.task_id} edits only test files after ${fixes.sort().join(', ')}: give it task_mode bugfix if it adds tests that must fail without that fix (checked on the base before it; its verify_cmd runs only test files that exist before it), or refactor if it only updates existing tests for the new behaviour. Re-measure it and submit the plan again` })
   }
 
   // Dependencies: unknown ids first, then cycles.

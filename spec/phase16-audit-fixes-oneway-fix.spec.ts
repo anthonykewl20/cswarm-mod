@@ -715,8 +715,8 @@ describe('non-JS-only one-way doors plan and pass on the four gates; mixed tasks
   })
 
   // FIX-FINAL.
-  it('the orchestrator\'s plan_waves description states the plan-time rule in one sentence', () => {
-    const tool = buildSessionTools({ request: { role: 'opus_orchestrator' } } as never).find(item => item.name === 'plan_waves')
+  it('the orchestrator\'s submit_plan description states the plan-time rule in one sentence', () => {
+    const tool = buildSessionTools({ request: { role: 'opus_orchestrator' } } as never).find(item => item.name === 'submit_plan')
     // prose-pin-ok: the planner-facing tool description is a documented one-sentence rule; its wording is the contract
     expect(tool?.description).toContain('A one_way task editing JS and non-JS files needs a test file in its edit_targets, a test-runner verify_cmd or a PR-* only it produces.')
   })

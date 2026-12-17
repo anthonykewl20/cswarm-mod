@@ -35,7 +35,7 @@ import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, pr
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, reviewPacket, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { phpFeatureTestMonolith, phpServiceMonolith, phpTestMonolith } from './fixtures/php-monolith'
-import { cleanupTemp, forbidNetwork, oneShot, tempRepo } from './helpers'
+import { cleanupTemp, forbidNetwork, oneShot, stripClock, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
@@ -414,7 +414,7 @@ describe('outcomes.jsonl tokens are per run (run_id) and match the wake-up token
 
 // 4. live gate run 1 (PLAN_NOT_WRITTEN).
 describe('a card edited after measurement never voids the last-turn plan', () => {
-  // Live #4150/#4151 run 1: T2 and T4 were ADMITted, then plan_waves on turn 6 of 6 resent their
+  // Live #4150/#4151 run 1: T2 and T4 were ADMITted, then plan_waves (now submit_plan) on turn 6 of 6 resent their
   // spec_cards with an invented literal_note field -> INVALID_TASK, no turn left, 237k tokens, 0 code.
   const CARD = { why: 'Prove deleted-site jobs are discarded.', playbook: 'feature', door_type: 'one_way', data_shape: 'queued job rows', verbatim_literals: [], boundary_matrix: [], error_partition: ['missing model: deleted'] }
   const candidate = { task_id: 'T4', title: 'Discard jobs whose site is gone', tier: 'sonnet', read_only_refs: [], edit_targets: ['backend/app/Jobs/TrackableJob.php'], contract: 'deleteWhenMissingModels = true', verify_cmd: 'php vendor/bin/phpunit', depends_on: [], satisfies_outcomes: ['OC-1'], produces_proofs: ['PR-1'], spec_card: CARD }
@@ -446,23 +446,28 @@ describe('a card edited after measurement never voids the last-turn plan', () =>
     return { call, planned }
   }
 
-  it('plan_waves restores the measured spec_card (and says so) when the resent card was edited after ADMIT', async () => {
+  // v0.2 E7.3 (#63): the plan references receipts; an edit made after ADMIT is refused by name, never silently restored.
+  it('submit_plan plans the measured card by reference and refuses a card edited after ADMIT, naming the field', async () => {
     const { call, planned } = sessionTools()
     const measured = await call('measure_task', { candidate })
     expect(measured.text).toContain('ADMIT')
-    const edited = { ...candidate, receipt_hash: 'a'.repeat(64), spec_card: { ...CARD, literal_note: 'cite queue.dlq.threshold_breached in the docblock' } }
-    const out = await call('plan_waves', { tasks: [edited] })
-    expect(out.isError).toBe(false)
+    const edited = await call('submit_plan', { tasks: [{ task_id: 'T4', receipt_hash: 'a'.repeat(64), spec_card: { ...CARD, literal_note: 'cite queue.dlq.threshold_breached in the docblock' } }] })
+    expect(edited.isError).toBe(false)
+    const refusal = JSON.parse(stripClock(edited.text)) as { ok: boolean; error: { code: string; details: { issues: { code: string; task_id: string; field?: string }[] } } }
+    expect(refusal.ok).toBe(false)
+    expect(refusal.error.code).toBe('PLAN_REFS_REFUSED')
+    expect(refusal.error.details.issues).toEqual([expect.objectContaining({ code: 'PLAN_REF_UNMEASURED_FIELD', task_id: 'T4', field: 'spec_card' })])
+    expect(planned).toHaveLength(0)
+    const byRef = await call('submit_plan', { tasks: [{ task_id: 'T4', receipt_hash: 'a'.repeat(64) }] })
+    expect((JSON.parse(stripClock(byRef.text)) as { ok: boolean }).ok).toBe(true)
     expect(planned[0]?.[0]?.spec_card).toEqual(CARD)
-    expect(out.text).toContain('RECEIPT_FIELDS_RESTORED')
-    expect(out.text).toContain('T4: spec_card')
   })
 
-  it('a task with no matching admitted receipt is sent as is (the validator still names its errors)', async () => {
+  it('a task with no admitted receipt is refused as unmeasured; nothing is planned', async () => {
     const { call, planned } = sessionTools()
-    const unmeasured = { ...candidate, receipt_hash: 'b'.repeat(64), spec_card: { ...CARD, literal_note: 'x' } }
-    await call('plan_waves', { tasks: [unmeasured] })
-    expect((planned[0]?.[0]?.spec_card as Record<string, unknown>).literal_note).toBe('x')
+    const out = JSON.parse(stripClock((await call('submit_plan', { tasks: [{ task_id: 'T4', receipt_hash: 'b'.repeat(64) }] })).text)) as { error: { details: { issues: { code: string; task_id: string }[] } } }
+    expect(out.error.details.issues).toEqual([expect.objectContaining({ code: 'PLAN_REF_NOT_MEASURED', task_id: 'T4' })])
+    expect(planned).toHaveLength(0)
   })
 })
 
@@ -1125,8 +1130,8 @@ describe('a bugfix split from its test is refused at plan time, and the crowded-
     expect(transport.calls.some(call => call.agentRunId.startsWith('w1-'))).toBe(false)
     // v0.1.17 live run 20: every planning call is kept, refused or not, for diagnosis.
     const attempts = readFileSync(join(repo.root, '.swarm', 'logs', 'orch-w1-attempts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { tool: string; refused: boolean; answer: string; tasks: { task_id: string; edit_targets: string[] }[] })
-    expect(attempts.map(item => item.tool)).toEqual(expect.arrayContaining(['measure_task', 'plan_waves']))
-    const refusedPlan = attempts.find(item => item.tool === 'plan_waves' && item.refused)
+    expect(attempts.map(item => item.tool)).toEqual(expect.arrayContaining(['measure_task', 'submit_plan']))
+    const refusedPlan = attempts.find(item => item.tool === 'submit_plan' && item.refused)
     expect(refusedPlan?.answer).toMatch(/^PLAN_BUGFIX_WITHOUT_TEST: /)
     expect(refusedPlan?.tasks[0]).toMatchObject({ task_id: 'T1', edit_targets: ['src/a.js'] })
   })
@@ -1249,7 +1254,7 @@ describe('the orchestrator has 8 turns and freezes its survey tools from turn 7'
     expect(orchestratorToolFrozen('opus_orchestrator', 7, 'read_slice')).toBe(true)
     expect(orchestratorToolFrozen('opus_orchestrator', 8, 'measure_task')).toBe(false)
     const [turns, freeze, open] = fieldsOf(/Plan in at most (\d+) turns: survey, .*?; from turn (\d+) only (\w+(?:, \w+)* and \w+) answer/, ORCHESTRATOR_SYSTEM_PROMPT)
-    expect([turns, freeze, (open as string).split(/, | and /)]).toEqual(['8', '7', ['measure_task', 'plan_waves', 'report_plan_blocker']])
+    expect([turns, freeze, (open as string).split(/, | and /)]).toEqual(['8', '7', ['measure_task', 'submit_plan', 'report_plan_blocker']])
   })
 })
 

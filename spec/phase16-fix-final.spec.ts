@@ -171,9 +171,9 @@ describe('FIX-FINAL F1/F3 · the replayed drafts: T4 needs no test target, the s
 describe('FIX-FINAL F3 · prompt and tool text: verbatim_literals holds only the task\'s own literals; the prompt stays < 6,000 tokens', () => {
   const tools = buildSessionTools({ request: { role: 'opus_orchestrator' } } as never)
   const schemas = tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: z.toJSONSchema(z.object(tool.inputSchema as never)) }))
-  it('rule 2c, plan_waves and the candidate spec_card say it', () => {
+  it('rule 2c, submit_plan and the candidate spec_card say it', () => {
     expect(ORCHESTRATOR_SYSTEM_PROMPT).toContain('verbatim_literals: ONLY the mission literals the files this task edits must contain, copied exactly;')
-    expect(tools.find(item => item.name === 'plan_waves')?.description).toContain('Each spec_card.verbatim_literals holds only the literals the files of that task must contain.')
+    expect(tools.find(item => item.name === 'submit_plan')?.description).toContain('Each spec_card.verbatim_literals holds only the literals the files of that task must contain.')
     expect(JSON.stringify(schemas.find(item => item.name === 'measure_task'))).toContain("verbatim_literals: only the mission literals this task's own edited files must contain.")
   })
 

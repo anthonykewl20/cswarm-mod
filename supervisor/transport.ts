@@ -100,7 +100,7 @@ export function buildAgentChildEnv(repoRoot: string, baseEnv: NodeJS.ProcessEnv 
   return { ...buildSanitizedWorkerEnv(baseEnv), GIT_CEILING_DIRECTORIES: join(repoRoot, '.swarm', 'cache') }
 }
 
-export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'plan_waves' | 'read_staging_slice' | 'gh_read' | 'report_plan_blocker' | 'read_ticket'
+export type ToolName = 'read_slice' | 'grep_repo' | 'list_files' | 'surgical_edit' | 'write_target' | 'run_verify' | 'diff_worktree' | 'report_blocker' | 'measure_task' | 'submit_plan' | 'read_staging_slice' | 'gh_read' | 'report_plan_blocker' | 'read_ticket'
 
 /** The tools each role is given (read_staging_slice only when the reviewer's diff was truncated). */
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
@@ -108,7 +108,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly ToolName[]>> = {
   sonnet_coder: ['read_slice', 'grep_repo', 'list_files', 'surgical_edit', 'write_target', 'run_verify', 'diff_worktree', 'report_blocker'],
   // gh_read (v0.1.16) is Opus-only: the Haiku/Sonnet worker tool schemas, and so their measured
   // turn-1 prefix, stay exactly as they were.
-  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'plan_waves', 'gh_read', 'report_plan_blocker', 'read_ticket'],
+  opus_orchestrator: ['read_slice', 'grep_repo', 'list_files', 'measure_task', 'submit_plan', 'gh_read', 'report_plan_blocker', 'read_ticket'],
   opus_reviewer: ['read_staging_slice', 'gh_read'],
 }
 
@@ -126,7 +126,7 @@ const TOOL_KIND: Readonly<Record<ToolName, ToolKind>> = {
   diff_worktree: 'read',
   report_blocker: 'verify',
   measure_task: 'plan',
-  plan_waves: 'plan',
+  submit_plan: 'plan',
   gh_read: 'read',
   report_plan_blocker: 'plan',
   read_ticket: 'read',
@@ -146,10 +146,21 @@ export type ProgressPatch = {
 /** `passed` is exit 0 with real tests: a vacuous test run (`vacuous`) exits 0 yet never passes. */
 export type VerifyRecord = { cmd: string; exitCode: number; passed: boolean; excerpt: string; logPath: string; fingerprint: string; vacuous?: boolean; /** Wall-clock ms of the run (the micro-mutator's baseline). */ durationMs?: number; /** v0.1.16: in-loop agent-lint codes that failed this run (empty or absent when clean). */ lintCodes?: string[] }
 
-/** In-process planning hooks the orchestrator's measure_task / plan_waves call (no shell, no skill dir). */
+/** In-process planning hooks the orchestrator's measure_task / submit_plan call (no shell, no skill dir). */
 export type OrchestratorTools = {
   measureTask(candidate: Record<string, unknown>): Promise<unknown>
+  /** submit_plan's tasks, each resolved from its ADMIT receipt to the candidate as measured. */
   planWaves(tasks: Record<string, unknown>[]): Promise<unknown>
+  /**
+   * v0.2 E7.3 (#63): candidates an earlier run of this planning measured ADMIT (the checkpoint's
+   * receipts), each with its receipt_hash: submit_plan resolves references to them as to its own.
+   */
+  admitted?: readonly Record<string, unknown>[]
+  /**
+   * v0.2 E7.3 (#63): submit_plan refused its references before planWaves ran (PLAN_REFS_REFUSED), so
+   * the engine records the refusal as it records a planWaves one. Best effort: it never changes the answer.
+   */
+  onRefused?(refs: readonly Record<string, unknown>[], error: CswarmError): void | Promise<void>
 }
 
 export type AgentTransportRequest = {
@@ -202,7 +213,7 @@ export type AgentTransportResult = {
   blocker?: WorkerBlocker
   /** Orchestrator: candidates measured ADMIT during this run, with their receipt_hash. */
   admitted?: Record<string, unknown>[]
-  /** Orchestrator: plan_waves answered ok during this run. */
+  /** Orchestrator: submit_plan answered ok during this run. */
   planned?: boolean
   /** Orchestrator (v0.1.16): report_plan_blocker ended planning; no worker may start. */
   planBlocker?: PlanBlocker
@@ -744,9 +755,9 @@ function progress(session: Session, patch: ProgressPatch): void {
 
 /** Gate, run and bound one tool call. Denials and errors go back to the model as error text. */
 async function guarded(session: Session, name: ToolName, run: () => Promise<string> | string): Promise<CallToolResult> {
-  // v0.1.16: from turn 5 the orchestrator may only finish: measure, plan_waves or report_plan_blocker.
+  // v0.1.16: from turn 5 the orchestrator may only finish: measure, submit_plan or report_plan_blocker.
   if (orchestratorToolFrozen(session.request.role, session.breaker.currentTurn, name)) {
-    return text(`TURN_FREEZE: turn ${session.breaker.currentTurn} of ${ORCHESTRATOR_MAX_TURNS}; ${name} is closed. Call plan_waves with the admitted tasks now, or report_plan_blocker.${sessionClock(session)}`, true)
+    return text(`TURN_FREEZE: turn ${session.breaker.currentTurn} of ${ORCHESTRATOR_MAX_TURNS}; ${name} is closed. Call submit_plan with the admitted receipts now, or report_plan_blocker.${sessionClock(session)}`, true)
   }
   const gate = session.breaker.checkTool(TOOL_KIND[name])
   if (!gate.allow) return text(gate.reason, true)
@@ -1205,7 +1216,7 @@ function reportBlocker(session: Session, args: { kind: string; summary: string; 
 
 /** v0.1.16: from ORCHESTRATOR_FREEZE_TURN the orchestrator's survey tools close; only finishing ones answer. */
 export function orchestratorToolFrozen(role: AgentRole, turn: number, name: ToolName): boolean {
-  return role === 'opus_orchestrator' && turn >= ORCHESTRATOR_FREEZE_TURN && name !== 'measure_task' && name !== 'plan_waves' && name !== 'report_plan_blocker'
+  return role === 'opus_orchestrator' && turn >= ORCHESTRATOR_FREEZE_TURN && name !== 'measure_task' && name !== 'submit_plan' && name !== 'report_plan_blocker'
 }
 
 /** report_plan_blocker: the orchestrator stops planning; the engine ends the run NEEDS_USER with 0 workers. */
@@ -1263,44 +1274,74 @@ async function measure(session: Session, candidate: Record<string, unknown>): Pr
 /** v0.1.17 live gate: the fields a budget receipt signs (manifest hash, spec_card_sha256, edit_slices_sha256). */
 export const RECEIPT_BOUND_FIELDS = [...BUDGET_MANIFEST_FIELDS, 'spec_card', 'edit_slices'] as const
 
-/**
- * v0.1.17 live gate (run 1, PLAN_NOT_WRITTEN on turn 6 of 6): a task resent to plan_waves under the
- * receipt_hash this session admitted gets back the exact signed fields it was measured with; an edit
- * made after ADMIT (an invented spec_card.literal_note) was unmeasured and would void the receipt on
- * the last turn. Each restored field is named in the result. Unmatched tasks are sent unchanged.
- */
-export function restoreReceiptBoundFields(admitted: ReadonlyMap<string, Record<string, unknown>>, tasks: readonly Record<string, unknown>[]): { tasks: Record<string, unknown>[]; restored: string[] } {
-  const restored: string[] = []
-  const out = tasks.map(task => {
-    const id = typeof task.task_id === 'string' ? task.task_id : undefined
-    const measured = id === undefined ? undefined : admitted.get(id)
-    if (measured === undefined || measured.receipt_hash !== task.receipt_hash) return task
-    const next: Record<string, unknown> = { ...task }
-    const fields: string[] = []
-    for (const key of RECEIPT_BOUND_FIELDS) {
-      if (canonicalJson(task[key] ?? null) === canonicalJson(measured[key] ?? null)) continue
-      fields.push(key)
-      if (measured[key] === undefined) delete next[key]
-      else next[key] = measured[key]
-    }
-    if (fields.length > 0) restored.push(`${id}: ${fields.join(', ')}`)
-    return next
-  })
-  return { tasks: out, restored }
+/** v0.2 E7.3 (#63): what one submit_plan entry holds: a reference to an ADMIT receipt, and the task's dependencies. */
+export const PLAN_REF_FIELDS = ['task_id', 'receipt_hash', 'depends_on'] as const
+
+/** The session's receipt map, seeded with the candidates an earlier run of this planning admitted. */
+function seededReceipts(admitted: readonly Record<string, unknown>[] | undefined): Map<string, Record<string, unknown>> {
+  const out = new Map<string, Record<string, unknown>>()
+  for (const item of admitted ?? []) if (typeof item.task_id === 'string' && typeof item.receipt_hash === 'string') out.set(item.task_id, item)
+  return out
 }
 
-async function plan(session: Session, tasks: Record<string, unknown>[]): Promise<string> {
+export type PlanRefIssue = { code: 'PLAN_REF_NOT_MEASURED' | 'PLAN_REF_STALE_RECEIPT' | 'PLAN_REF_UNMEASURED_FIELD'; task_id: string; field?: string; message: string }
+
+const shortHash = (value: unknown): string => (typeof value === 'string' ? value.slice(0, 12) : JSON.stringify(value) ?? 'none')
+
+/**
+ * v0.2 E7.3 (#63, audit F27): submit_plan's references resolved to the candidates measure_task
+ * admitted, so the plan never re-sends a task's JSON. Each entry names a task_id and the receipt_hash
+ * its latest ADMIT returned; depends_on (unsigned) may be given to rewire it. Any other field that
+ * differs from what was measured was edited after ADMIT: it is refused naming the field (re-measure
+ * it), never silently reverted to the measured value. Throws PLAN_REFS_REFUSED listing every issue.
+ */
+export function resolvePlanRefs(admitted: ReadonlyMap<string, Record<string, unknown>>, refs: readonly Record<string, unknown>[]): Record<string, unknown>[] {
+  const issues: PlanRefIssue[] = []
+  const tasks: Record<string, unknown>[] = []
+  for (const ref of refs) {
+    const id = typeof ref.task_id === 'string' ? ref.task_id : String(ref.task_id)
+    const measured = admitted.get(id)
+    if (measured === undefined) {
+      issues.push({ code: 'PLAN_REF_NOT_MEASURED', task_id: id, message: `${id} has no ADMIT receipt in this planning: measure_task it, then submit its receipt_hash` })
+      continue
+    }
+    if (measured.receipt_hash !== ref.receipt_hash) {
+      issues.push({ code: 'PLAN_REF_STALE_RECEIPT', task_id: id, field: 'receipt_hash', message: `${id}: receipt_hash ${shortHash(ref.receipt_hash)} is not its latest ADMIT (${shortHash(measured.receipt_hash)}); submit the latest one` })
+      continue
+    }
+    const edited = Object.keys(ref)
+      .filter(key => !(PLAN_REF_FIELDS as readonly string[]).includes(key))
+      .filter(key => canonicalJson(ref[key] ?? null) !== canonicalJson(measured[key] ?? null))
+      .sort()
+    for (const field of edited) {
+      issues.push({ code: 'PLAN_REF_UNMEASURED_FIELD', task_id: id, field, message: `${id}.${field} differs from the candidate measure_task admitted: measure_task the edited ${id}, then submit its new receipt_hash` })
+    }
+    if (edited.length > 0) continue
+    tasks.push(ref.depends_on === undefined ? { ...measured } : { ...measured, depends_on: ref.depends_on })
+  }
+  if (issues.length > 0) {
+    throw new CswarmError('PLAN_REFS_REFUSED', `${issues.length} submit_plan reference(s) refused: ${issues.map(issue => `${issue.code}: ${issue.message}`).join('; ')}`, { issues })
+  }
+  return tasks
+}
+
+async function plan(session: Session, refs: Record<string, unknown>[]): Promise<string> {
   const tools = session.request.orchestrator
-  if (tools === undefined) throw new CswarmError('NO_PLANNER', 'plan_waves is not available to this agent')
-  progress(session, { current_action: `planning waves for ${tasks.length} task(s)` })
-  const bound = restoreReceiptBoundFields(session.admitted, tasks)
-  const note = bound.restored.length === 0 ? {} : { RECEIPT_FIELDS_RESTORED: `edited after ADMIT, sent as measured: ${bound.restored.join('; ')}` }
+  if (tools === undefined) throw new CswarmError('NO_PLANNER', 'submit_plan is not available to this agent')
+  progress(session, { current_action: `planning waves for ${refs.length} task(s)` })
   try {
-    const result = await tools.planWaves(bound.tasks)
+    let tasks: Record<string, unknown>[]
+    try {
+      tasks = resolvePlanRefs(session.admitted, refs)
+    } catch (error) {
+      if (error instanceof CswarmError) await Promise.resolve(tools.onRefused?.(refs, error)).catch(() => undefined)
+      throw error
+    }
+    const result = await tools.planWaves(tasks)
     session.planned = true
-    return canonicalJson({ ok: true, result, ...note })
+    return canonicalJson({ ok: true, result })
   } catch (error) {
-    if (error instanceof CswarmError) return canonicalJson({ ok: false, error: { code: error.code, message: error.message, details: error.details ?? null }, ...note })
+    if (error instanceof CswarmError) return canonicalJson({ ok: false, error: { code: error.code, message: error.message, details: error.details ?? null } })
     throw error
   }
 }
@@ -1334,6 +1375,14 @@ const candidateShape = {
   spec_card: z.object({}).loose().describe('Rule 2c card; the worker gets it as <SPEC_CARD>. verbatim_literals: only the mission literals this task\'s own edited files must contain. boundary_matrix rows {case,input,expected,kind?}: kind "on_point" | "off_point" (or on_point/on-point/on point anywhere in the row) marks a threshold side; else >= 2 rows with distinct input and expected.').optional(),
 }
 const candidateArg = z.object(candidateShape).loose()
+/** v0.2 E7.3 (#63): one submit_plan entry. Loose, so a resent field reaches resolvePlanRefs, which names it. */
+const planRefArg = z
+  .object({
+    task_id: z.string().min(1).describe('The task_id measure_task admitted.'),
+    receipt_hash: z.string().min(1).describe('The receipt_hash of its latest ADMIT, unchanged.'),
+    depends_on: idList('Task ids this task waits for.').optional(),
+  })
+  .loose()
 /** Candidates one batched measure_task call takes. */
 export const MEASURE_BATCH_MAX = 12
 
@@ -1416,8 +1465,13 @@ export function buildSessionTools(session: Session): SdkMcpToolDefinition[] {
         { code: z.enum(PLAN_BLOCKER_CODES as unknown as [string, ...string[]]), reason: z.string().min(1).max(2_000), missing_items: z.array(z.string()).max(20).optional() },
         async (args: { code: string; reason: string; missing_items?: string[] }) => guarded(session, 'report_plan_blocker', () => reportPlanBlocker(session, args)),
       ),
-    plan_waves: () =>
-      defineTool('plan_waves', 'Verify receipts, coverage and dependencies of every admitted task, pack them into waves and write the board. A one_way task editing JS and non-JS files needs a test file in its edit_targets, a test-runner verify_cmd or a PR-* only it produces. Each spec_card.verbatim_literals holds only the literals the files of that task must contain.', { tasks: z.array(candidateArg).min(1).describe('Every admitted task, each with its receipt_hash.') }, async (args: { tasks: Record<string, unknown>[] }) => guarded(session, 'plan_waves', () => plan(session, args.tasks))),
+    submit_plan: () =>
+      defineTool(
+        'submit_plan',
+        'Submit the plan by reference: one entry per task, its task_id and the receipt_hash its latest measure_task ADMIT returned, plus depends_on. The engine plans each task exactly as measured, verifies receipts, coverage and dependencies, packs the waves and writes the board. Change anything else in a task: measure_task it again first. A one_way task editing JS and non-JS files needs a test file in its edit_targets, a test-runner verify_cmd or a PR-* only it produces. Each spec_card.verbatim_literals holds only the literals the files of that task must contain.',
+        { tasks: z.array(planRefArg).min(1).describe('Every task of the plan, by reference.') },
+        async (args: { tasks: Record<string, unknown>[] }) => guarded(session, 'submit_plan', () => plan(session, args.tasks)),
+      ),
   }
   return names.map(name => defs[name]())
 }
@@ -1527,7 +1581,7 @@ export class SdkAgentTransport implements AgentTransport {
     if (ROLE_TIER[request.role] !== request.prompt.tier) throw new CswarmError('USAGE', `role ${request.role} runs at tier ${ROLE_TIER[request.role]}, not ${request.prompt.tier}`)
     const breaker = new CircuitBreaker({ policy, tier: request.prompt.tier, agentRunId: request.agentRunId, repoRoot: request.repoRoot, abortController })
     const maxTurns = request.maxTurns ?? breaker.limits.maxTurns
-    const session: Session = { request, breaker, abortController, verifyRuns: [], editVerify: new EditVerifyTracker(), reads: new ReadLedger(), admitted: new Map(), planned: false, startedMs: Date.parse(startedAt), ...(maxTurns === undefined ? {} : { maxTurns }) }
+    const session: Session = { request, breaker, abortController, verifyRuns: [], editVerify: new EditVerifyTracker(), reads: new ReadLedger(), admitted: seededReceipts(request.orchestrator?.admitted), planned: false, startedMs: Date.parse(startedAt), ...(maxTurns === undefined ? {} : { maxTurns }) }
     const tools = buildSessionTools(session)
     const registered = tools.map(tool => tool.name)
     const factory: McpServerFactory =
