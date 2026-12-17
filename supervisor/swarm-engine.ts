@@ -1942,14 +1942,20 @@ export class SwarmEngine {
                 refused(why)
                 this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], why, true)
                 // v0.2 E7.4 (#64): a task measured MUST_SPLIT after an ADMIT no longer holds its receipt: a resumed attempt is not offered it.
-                if (typeof candidate.task_id === 'string' && (admitted.has(candidate.task_id) || receipted.has(candidate.task_id))) {
+                if (typeof candidate.task_id === 'string') {
+                  // Only a receipt this planning wrote is revoked in the log; the durable write goes first,
+                  // so a failed write leaves the in-memory checkpoint as the log still has it.
+                  if (receipted.has(candidate.task_id)) {
+                    try {
+                      revokePlanReceipts(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, agent_run_id: runId, reason: why })
+                    } catch (error) {
+                      throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured MUST_SPLIT, but revoking its PLAN_RECEIPT in the receipt log failed: ${messageOf(error)}`)
+                    }
+                  }
+                  // Intended for every task, receipted or not: a WAVE_REPLAN remaining task seeded into
+                  // `admitted` (no receipt in this log) is no longer offered by reference once it measures MUST_SPLIT.
                   admitted.delete(candidate.task_id)
                   receipted.delete(candidate.task_id)
-                  try {
-                    revokePlanReceipts(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, agent_run_id: runId, reason: why })
-                  } catch (error) {
-                    throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured MUST_SPLIT, but revoking its PLAN_RECEIPT in the receipt log failed: ${messageOf(error)}`)
-                  }
                 }
               } else {
                 this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], `ADMIT ${measured.measured_initial} of ${measured.max_initial_allowed}`, false)

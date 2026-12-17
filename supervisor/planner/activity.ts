@@ -8,6 +8,11 @@
 //   - EXHAUSTED: turns or tokens ran out; the next attempt resumes from the PLAN_RECEIPT checkpoint;
 //   - STOPPED: something that is not a planning failure (an abort, a hard cap, a plan blocker, an
 //     outage) ends the activity as the caller's own stop.
+// A thrown failure is routed by its class (design §3.3, as the reconciler routes a task's): TASK_FAULT
+// and TRANSIENT (runActivity's retries spent) count as an attempt that did not plan (a turn or token
+// budget code as EXHAUSTED); PREREQUISITE and SYSTEMIC park the batch NEEDS_USER at once, since only
+// the user can clear them; USAGE_WINDOW pauses planning until the window resets; only INVARIANT and
+// the caller's own cancel end the activity FAILED.
 // Every attempt's checkpoint is rebuilt from the receipt log (`checkpoint()`), never carried in
 // memory, so a fresh process resumes where the last one stopped. After `maxAttempts` attempts that
 // did not plan, the batch is NEEDS_USER with every attempt's reasons; `planBatches` then goes on
@@ -34,6 +39,16 @@ export const PLANNER_REASONS_MAX = 12
 export const PLANNER_REASON_MAX_CHARS = 400
 /** The wall-clock deadline of one planning attempt; the agent's own caps end it sooner. */
 export const PLANNER_ATTEMPT_TIMEOUT_MS = 60 * 60 * 1000
+/** Thrown codes that mean an attempt ran out of turns or tokens: the next attempt resumes as EXHAUSTED. */
+export const PLANNER_EXHAUSTION_CODES: ReadonlyMap<string, 'TURNS' | 'TOKENS'> = new Map([
+  ['WORKER_TURN_LIMIT', 'TURNS'],
+  ['WORKER_REPORTED_SOFT_CAPPED', 'TURNS'],
+  ['SOFT_CAP_LOCKOUT', 'TURNS'],
+  ['ORCHESTRATOR_ROLLOVER_LIMIT', 'TURNS'],
+  ['ACTIVITY_TOKEN_BUDGET', 'TOKENS'],
+  ['HARD_CAP_BREACH', 'TOKENS'],
+  ['WORKER_REPORTED_HARD_CAPPED', 'TOKENS'],
+])
 /** TRANSIENT throws inside one planning attempt: retried by runActivity with backoff. */
 export const PLANNER_TRANSIENT_RETRY: RetryPolicy = { initialMs: 2_000, factor: 2, maxMs: 30_000, maxAttempts: 3, nonRetryable: DEFAULT_NON_RETRYABLE }
 
@@ -114,9 +129,12 @@ export type PlannerAttemptEnd<S> =
 export type PlannerResult<S> =
   | { status: 'PLANNED'; attempts: number }
   /** `maxAttempts` attempts did not plan: the batch waits on the user, with why. */
+  /** Also a PREREQUISITE or SYSTEMIC throw, at once: only the user can clear it. */
   | { status: 'NEEDS_USER'; attempts: number; code: 'PLAN_NEEDS_USER'; reasons: string[] }
   | { status: 'STOPPED'; attempts: number; stop: S }
-  /** An attempt threw something no retry fixes (not a task fault): the runtime's classification. */
+  /** A usage window with no admission gate to wait it out: planning resumes once it resets (`reset_at`, when known). */
+  | { status: 'PAUSED'; attempts: number; code: string; reset_at?: string; message: string }
+  /** An INVARIANT throw or the caller's own cancel: the runtime's classification. */
   | { status: 'FAILED'; attempts: number; failure: Extract<ActivityResult<unknown>, { ok: false }> }
 
 export type PlannerActivityInput<S> = {
@@ -139,8 +157,8 @@ function clip(text: string): string {
 
 /**
  * Plans one batch: attempts until one plans, stops, or `maxAttempts` attempts did not plan
- * (NEEDS_USER with their reasons). A thrown TASK_FAULT counts as an attempt that did not plan; any
- * other throw the runtime did not retry away ends it FAILED. Never throws for a planning failure.
+ * (NEEDS_USER with their reasons). A throw is routed by class (see the file header): only INVARIANT
+ * or the caller's cancel ends it FAILED. Never throws for a planning failure.
  */
 export async function runPlannerActivity<S>(input: PlannerActivityInput<S>): Promise<PlannerResult<S>> {
   const maxAttempts = Math.max(1, Math.floor(input.maxAttempts ?? PLANNER_MAX_ATTEMPTS))
@@ -160,9 +178,13 @@ export async function runPlannerActivity<S>(input: PlannerActivityInput<S>): Pro
       input.run,
     )
     if (!result.ok) {
-      if (result.class !== ErrorClass.TASK_FAULT) return { status: 'FAILED', attempts: attempt, failure: result }
-      reasons.push(clip(`attempt ${attempt}: ${result.code === undefined ? '' : `${result.code}: `}${result.message}`))
-      resumes = 'REFUSED'
+      const why = clip(`attempt ${attempt}: ${result.code === undefined ? '' : `${result.code}: `}${result.message}`)
+      if (result.class === ErrorClass.INVARIANT || input.run?.signal?.aborted === true) return { status: 'FAILED', attempts: attempt, failure: result }
+      if (result.class === ErrorClass.USAGE_WINDOW) return { status: 'PAUSED', attempts: attempt, code: result.code ?? 'RATE_LIMITED', ...(result.resetAt === undefined ? {} : { reset_at: result.resetAt }), message: why }
+      reasons.push(why)
+      if (result.class === ErrorClass.PREREQUISITE || result.class === ErrorClass.SYSTEMIC) return { status: 'NEEDS_USER', attempts: attempt, code: 'PLAN_NEEDS_USER', reasons: reasons.slice(-PLANNER_REASONS_MAX) }
+      // TASK_FAULT, and TRANSIENT once runActivity's retries are spent: an attempt that did not plan.
+      resumes = result.code !== undefined && PLANNER_EXHAUSTION_CODES.has(result.code) ? 'EXHAUSTED' : 'REFUSED'
       continue
     }
     const end = result.value
@@ -186,14 +208,16 @@ export type BatchPlanOutcome<S> = PlannerResult<S> & {
 
 export type BatchesPlanned<S> = {
   outcomes: BatchPlanOutcome<S>[]
-  /** Batches never planned because a STOPPED or FAILED attempt ended planning first. */
+  /** Batches never planned because a STOPPED, PAUSED or FAILED batch ended planning first. */
   not_started: string[]
 }
 
 /**
- * Plans each batch in turn. A batch whose planning ends NEEDS_USER is parked with its reasons and
- * the next batch is planned all the same; only a STOPPED or FAILED result (an abort, a hard cap,
- * a broken log: nothing a batch did) stops the batches after it.
+ * Plans each batch in turn. A batch whose planning ends NEEDS_USER (K attempts that did not plan, or
+ * a PREREQUISITE/SYSTEMIC failure) is parked with its reasons and the next batch is planned all the
+ * same. Only these stop the batches after it: STOPPED (the caller's own stop: an abort, a hard cap),
+ * PAUSED (the usage window is shared, so every later batch would hit it too) and FAILED (an
+ * INVARIANT or the caller's cancel).
  */
 export async function planBatches<S>(batches: readonly string[], plan: (batch: string) => Promise<PlannerResult<S>>): Promise<BatchesPlanned<S>> {
   const outcomes: BatchPlanOutcome<S>[] = []
@@ -201,7 +225,7 @@ export async function planBatches<S>(batches: readonly string[], plan: (batch: s
     const result = await plan(batch)
     const to: BatchStatus = result.status === 'PLANNED' ? 'AWAITING_APPROVAL' : result.status === 'NEEDS_USER' ? 'NEEDS_USER' : 'PLANNING'
     outcomes.push({ ...result, batch, batch_status: transition('batch', 'PLANNING', to) })
-    if (result.status === 'STOPPED' || result.status === 'FAILED') return { outcomes, not_started: batches.slice(index + 1) }
+    if (result.status === 'STOPPED' || result.status === 'PAUSED' || result.status === 'FAILED') return { outcomes, not_started: batches.slice(index + 1) }
   }
   return { outcomes, not_started: [] }
 }

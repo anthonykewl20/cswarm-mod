@@ -3,6 +3,7 @@
 // K attempts that did not plan park the batch NEEDS_USER while the other batches are planned. A
 // continuation sees the remaining tasks, completed ids, seam drift and plan scaffold. Every planner
 // here is scripted: no model is called.
+import { chmodSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, describe, expect, it } from 'vitest'
@@ -20,7 +21,7 @@ import {
   runPlannerActivity,
 } from '../supervisor/planner/activity'
 import type { PlannerAttemptContext, PlannerAttemptEnd, PlannerResult } from '../supervisor/planner/activity'
-import { buildOrchestratorPrompt } from '../supervisor/prompts'
+import { buildOrchestratorPrompt, waveReplanContextOf } from '../supervisor/prompts'
 import type { ActivityClock } from '../supervisor/runtime/activity'
 import { CswarmError } from '../supervisor/support'
 import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
@@ -116,6 +117,24 @@ describe('a planner that runs out of turns resumes from the PLAN_RECEIPT checkpo
     const stopped = await scripted(root, [() => ({ kind: 'STOPPED', stop: 'HARD_CAP' })]).run()
     expect(stopped).toEqual({ status: 'STOPPED', attempts: 1, stop: 'HARD_CAP' })
   })
+
+  it('a thrown turn or token budget code resumes the next attempt as EXHAUSTED, not REFUSED', async () => {
+    const root = tempDir()
+    const planner = scripted(root, [
+      () => {
+        throw new CswarmError('WORKER_TURN_LIMIT', 'orch-w1 used 40/40 turns')
+      },
+      () => {
+        throw new CswarmError('ACTIVITY_TOKEN_BUDGET', 'orch-w1-cont spent its tokens')
+      },
+      () => {
+        throw new CswarmError('PLAN_CHECK_FAILED', 'T1 refused')
+      },
+    ])
+    const result = await planner.run()
+    expect(result.status).toBe('NEEDS_USER')
+    expect(planner.seen.map(ctx => ctx.resumes)).toEqual([undefined, 'EXHAUSTED', 'EXHAUSTED'])
+  })
 })
 
 describe('K failed planning attempts park the batch, never the milestone', () => {
@@ -144,6 +163,53 @@ describe('K failed planning attempts park the batch, never the milestone', () =>
     const parked = planned.outcomes[1]
     expect(parked?.status === 'NEEDS_USER' ? parked.code : undefined).toBe('PLAN_NEEDS_USER')
     expectNames((parked?.status === 'NEEDS_USER' ? parked.reasons : []).join('\n'), 'B2-T1', 'B2-T3', 'PLAN_CHECK_MISSING_SEAM')
+  })
+
+  /** B1..B3 planned in turn; B2's every attempt throws `fault`. */
+  async function plannedWithB2Throwing(fault: () => Error) {
+    const root = tempDir()
+    const attempts = new Map<string, number>()
+    const planned = await planBatches<string>(['B1', 'B2', 'B3'], batch =>
+      runPlannerActivity<string>({
+        key: `${batch}:plan`,
+        checkpoint: () => readPlanCheckpoint(root, MISSION_ID),
+        attempt: async ctx => {
+          attempts.set(batch, ctx.attempt)
+          if (batch === 'B2') throw fault()
+          return { kind: 'PLANNED' }
+        },
+        run: { clock },
+      }),
+    )
+    return { planned, attempts, rows: planned.outcomes.map(item => [item.batch, item.status, item.attempts]) }
+  }
+
+  it('a TRANSIENT failure whose retries are spent counts as an attempt: B2 is NEEDS_USER after K, B3 still plans', async () => {
+    const { planned, rows } = await plannedWithB2Throwing(() => new CswarmError('GH_TIMEOUT', 'gh timed out'))
+    expect(rows).toEqual([['B1', 'PLANNED', 1], ['B2', 'NEEDS_USER', PLANNER_MAX_ATTEMPTS], ['B3', 'PLANNED', 1]])
+    expect(planned.not_started).toEqual([])
+  })
+
+  it('a PREREQUISITE failure parks B2 NEEDS_USER after one attempt with its reason, and B3 plans', async () => {
+    const { planned, attempts, rows } = await plannedWithB2Throwing(() => new CswarmError('MISSION_HASH_MISMATCH', 'the plan changed after approval'))
+    expect(rows).toEqual([['B1', 'PLANNED', 1], ['B2', 'NEEDS_USER', 1], ['B3', 'PLANNED', 1]])
+    expect(attempts.get('B2')).toBe(1)
+    const parked = planned.outcomes[1]
+    expectNames((parked?.status === 'NEEDS_USER' ? parked.reasons : []).join('\n'), 'MISSION_HASH_MISMATCH')
+  })
+
+  it('a usage window pauses planning with its reset time; the batches after it wait, never FAILED', async () => {
+    const { planned, rows } = await plannedWithB2Throwing(() => new CswarmError('RATE_LIMITED', 'Claude AI usage limit reached|1760000000'))
+    expect(rows).toEqual([['B1', 'PLANNED', 1], ['B2', 'PAUSED', 1]])
+    const paused = planned.outcomes[1]
+    expect(paused?.status === 'PAUSED' ? [paused.code, paused.reset_at] : undefined).toEqual(['RATE_LIMITED', '2025-10-09T08:53:20.000Z'])
+    expect(planned.not_started).toEqual(['B3'])
+  })
+
+  it('an INVARIANT failure still stops the batches after it', async () => {
+    const { planned, rows } = await plannedWithB2Throwing(() => new CswarmError('INVARIANT', 'tampered'))
+    expect(rows).toEqual([['B1', 'PLANNED', 1], ['B2', 'FAILED', 1]])
+    expect(planned.not_started).toEqual(['B3'])
   })
 
   it('a STOPPED batch (an abort, a hard cap) stops the batches after it', async () => {
@@ -185,6 +251,46 @@ describe('a MUST_SPLIT revokes the task\'s earlier receipt in the checkpoint', (
     const kinds = [...readEventLog(join(repo.root, '.swarm', 'plan-receipts', MISSION_ID))].map(event => event.kind)
     expect(kinds).toEqual(['PLAN_RECEIPT', 'PLAN_RECEIPT_REVOKED', 'PLAN_RECEIPT'])
   })
+
+  it('a revoke that cannot be written leaves the receipt offered to the continuation, as the log still has it', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/big.ts': textOfBytes(100_000), 'src/a.ts': 'export const a = 0\n' })
+    const t1 = cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })
+    const logDir = join(repo.root, '.swarm', 'plan-receipts', MISSION_ID)
+    const setMode = (mode: number): void => {
+      for (const name of readdirSync(logDir)) chmodSync(join(logDir, name), mode)
+    }
+    let refusal = ''
+    let offered: string[] = []
+    const transport = new ScriptedTransport({
+      orchestrator: async (req, nth) => {
+        const tools = req.orchestrator!
+        if (nth === 1) {
+          // orch-w1 admits T1 and hands it to its continuation in the checkpoint.
+          const measured = (await tools.measureTask({ ...t1 })) as { receipt_hash: string }
+          return { outcome: 'SOFT_CAPPED', admitted: [{ ...t1, receipt_hash: measured.receipt_hash }], packet: { status: 'CHECKPOINT', decisions: [], next: 'check T1' } }
+        }
+        if (nth === 2) {
+          setMode(0o400)
+          try {
+            await tools.measureTask({ ...t1, read_only_refs: ['src/big.ts'] })
+          } catch (error) {
+            refusal = String((error as { code?: unknown }).code)
+          } finally {
+            setMode(0o600)
+          }
+          return { outcome: 'SOFT_CAPPED', packet: { status: 'CHECKPOINT', decisions: [], next: 'submit T1' } }
+        }
+        offered = (tools.admitted ?? []).map(item => String(item.task_id))
+        return planVia(req, [t1])
+      },
+    })
+    const { result } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(result.status).toBe('DONE')
+    expect(refusal).toBe('PLAN_RECEIPT_WRITE_FAILED')
+    expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w1-cont', 'orch-w1-cont2'])
+    expect(offered).toEqual(['T1'])
+    expect([...readEventLog(logDir)].map(event => event.kind)).toEqual(['PLAN_RECEIPT', 'PLAN_RECEIPT'])
+  })
 })
 
 describe('a continuation sees the remaining tasks, completed ids, seam drift and scaffold (F24)', () => {
@@ -214,18 +320,49 @@ describe('a continuation sees the remaining tasks, completed ids, seam drift and
     expectNames(prompt, 'SEAM_DRIFT', 'exportedName', 'SEAM_REPORTS', 'parseFee', '<PLAN_SCAFFOLD>', 'X-Fee-Cents')
   })
 
-  it('a wave re-plan that rolls over hands its remaining tasks and completed ids to orch-w2-cont', { timeout: SLOW }, async () => {
+  it('waveReplanContextOf keeps the seam drift and seam reports', () => {
+    const context = waveReplanContextOf({ kind: 'WAVE_REPLAN', from_wave: 2, completed_task_ids: ['T1'], remaining: [packet('T2')], oversized: [], seam_drift: ['drift-x'], seam_reports: ['report-y'] })
+    expect([context.seam_drift, context.seam_reports]).toEqual([['drift-x'], ['report-y']])
+  })
+
+  it('an initial planner that rolls over hands its plan scaffold to orch-w1-cont', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.ts': 'export const a = 0\n' })
+    let continuation = ''
+    const transport = new ScriptedTransport({
+      orchestrator: async (req, nth) => {
+        if (nth === 1) {
+          expectNames(req.prompt.userMessage, '<PLAN_SCAFFOLD>')
+          return { outcome: 'SOFT_CAPPED', packet: { status: 'CHECKPOINT', decisions: [], next: 'measure T1' } }
+        }
+        continuation = req.prompt.userMessage
+        return planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })])
+      },
+    })
+    const { result } = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(result.status).toBe('DONE')
+    expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w1-cont'])
+    expectNames(continuation, 'CONTINUATION', '<PLAN_SCAFFOLD>')
+  })
+
+  /** T1 grows src/big.ts, so the re-plan from wave 2 must split T2; orch-w2 rolls over to orch-w2-cont. */
+  async function waveReplanRollover(measureT2: boolean) {
     const repo = repoWith({ 'src/big.ts': textOfBytes(2_000), 'src/a.ts': 'export const a = 0\n' })
     const cands = [
       cand('T1', { edit_targets: ['src/big.ts'], verify_cmd: 'test -s src/big.ts', produces_proofs: ['PR-1'] }),
       cand('T2', { edit_targets: ['src/a.ts'], read_only_refs: ['src/big.ts'], depends_on: ['T1'], satisfies_outcomes: ['OC-2'] }),
     ]
     let continuation = ''
+    let offered: string[] = []
+    const verdicts: string[] = []
     const transport = new ScriptedTransport({
       orchestrator: async (req, nth) => {
         if (nth === 1) return planVia(req, cands)
-        if (nth === 2) return { outcome: 'SOFT_CAPPED', packet: { status: 'CHECKPOINT', decisions: [], next: 'split T2' } }
+        if (nth === 2) {
+          if (measureT2) verdicts.push(((await req.orchestrator!.measureTask({ ...cands[1]! })) as { verdict: string }).verdict)
+          return { outcome: 'SOFT_CAPPED', packet: { status: 'CHECKPOINT', decisions: [], next: 'split T2' } }
+        }
         continuation = req.prompt.userMessage
+        offered = (req.orchestrator!.admitted ?? []).map(item => String(item.task_id))
         return planVia(req, [
           cand('T2a', { edit_targets: ['src/a.ts'], read_only_refs: ['src/big.ts:1-500'], satisfies_outcomes: ['OC-2'] }),
           cand('T2b', { edit_targets: ['src/c.ts'], read_only_refs: ['src/big.ts:501-1000'], satisfies_outcomes: ['OC-2'] }),
@@ -240,11 +377,28 @@ describe('a continuation sees the remaining tasks, completed ids, seam drift and
       },
     })
     const { result, board } = await runMission(repo, missionOf(anchorOf(['OC-1', 'OC-2'], [])), transport)
+    const kinds = [...readEventLog(join(repo.root, '.swarm', 'plan-receipts', MISSION_ID))].map(event => event.kind)
+    return { result, board, transport, continuation, offered, verdicts, kinds }
+  }
+
+  it('a wave re-plan that rolls over hands its remaining tasks and completed ids to orch-w2-cont', { timeout: SLOW }, async () => {
+    const { result, board, transport, continuation } = await waveReplanRollover(false)
     expect(result.status).toBe('DONE')
     expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w2', 'orch-w2-cont'])
     expect(lineOf(continuation, 'REPLAN_FROM_WAVE')).toBe(2)
     expect(lineOf(continuation, 'COMPLETED_TASK_IDS')).toEqual(['T1'])
     expect((lineOf(continuation, 'REMAINING_TASKS') as { task_id: string }[]).map(task => task.task_id)).toEqual(['T2'])
     expect(board.waves[1]?.task_ids.sort()).toEqual(['T2a', 'T2b'])
+  })
+
+  it('a wave re-plan that measures a remaining task MUST_SPLIT writes no revoke and stops offering it by reference', { timeout: SLOW }, async () => {
+    const { result, continuation, offered, verdicts, kinds } = await waveReplanRollover(true)
+    expect(result.status).toBe('DONE')
+    expect(verdicts).toEqual(['MUST_SPLIT'])
+    // orch-w2 wrote no receipt for T2, so nothing is revoked; orch-w1's receipts stand in the log.
+    expect(kinds.filter(kind => kind === 'PLAN_RECEIPT_REVOKED')).toEqual([])
+    expect(offered).toEqual([])
+    expect((lineOf(continuation, 'ADMITTED_RECEIPTS') as { task_id: string }[]).map(row => row.task_id)).toEqual([])
+    expect((lineOf(continuation, 'REMAINING_TASKS') as { task_id: string }[]).map(task => task.task_id)).toEqual(['T2'])
   })
 })
