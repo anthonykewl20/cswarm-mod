@@ -122,7 +122,7 @@ import { startVerifyGroupJournal } from './runtime/verify-activity'
 import { HANDOFF_MAX_PASSES, HANDOFF_REMAINING_MAX_CHARS, handoffReceipt, handoffRunId, renderHandoffNote, shouldHandOff } from './exec/handoff'
 import { validateMission } from './mission-validate'
 import type { RedCheckResult } from './mutation-gate'
-import { MUTANT_TIMEOUT_MAX_MS, STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
+import { MUTANT_TIMEOUT_MAX_MS, STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
 import { VERIFY_LEDGER_HEADER, ensureLedgerUnionMerge, filesSha256, parseVerifyLedger, pinnedFiles, readVerifyLedger, rowModelFile, serializeVerifyLedger, touchedRowProblems, verifyMutate, verifyRun, writeVerifyLedger } from './verify-ledger'
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
@@ -198,6 +198,8 @@ import type { OneWayAudit, OneWayFile, OneWayModel, OneWayMutants, OneWayProofRu
 import { loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { SpawnLease } from './spawn-gate'
 import { CswarmError, ensureSwarmDir, git, isUsageWindowText, loadPolicy, messageOf, rateLimitReason, readFilePrefix, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
+import { confirmReceipt } from './property-receipt'
+import type { ReceiptCheckInput, ReceiptVerdict } from './property-receipt'
 import { auditDevopsFiles, devopsAuditKind, formatAuditDigest, isDevopsConfigPath } from './workflow-audit'
 import type { AuditReport } from './workflow-audit'
 import { TelemetryRecorder, appendMissionOutcome, classifyNeedContext, estimateModeOf, failureCategoryOfCode, failureCategoryOfReview, fileExtensionsOf, outcomesPath, readTelemetryOutcomes, summarizeMissionFpy, taskQualityOf } from './telemetry'
@@ -4576,71 +4578,20 @@ export class SwarmEngine {
   }
 
   /**
-   * What a passing command's receipt really proves. Its target files count only when they are
-   * `allowed` changed code inside `cwd` (else the receipt is no evidence: sampled). An exhaustive
-   * receipt stays exhaustive only when a mutant of those files makes the same model fail; with no
-   * such kill it is bounded, and a conclusive survivor stops the task (PROPERTY_MODEL_INSENSITIVE_TO_MUTANTS).
+   * What a passing command's receipt really proves (property-receipt.ts, shared with the coverage
+   * gate since #28): an exhaustive receipt must kill a production mutant of the files it bound to.
    */
-  private async confirmReceipt(input: {
-    scope: string
-    cwd: string
-    base: string
-    run: RunAssurance
-    allowed: readonly string[]
-    restore: readonly string[]
-    cmd: string
-    baselineMs: number
-    logPrefix: string
-  }): Promise<{ run: RunAssurance; stopped?: string; mutants?: SensitivityMutants }> {
-    if (!input.run.receipt) return { run: input.run }
-    const targets = propertyTargets(input.cwd, input.run.target_files, input.allowed)
-    if (targets.length === 0) return { run: SAMPLED_ONLY }
-    const run: RunAssurance = { ...input.run, target_files: targets }
-    if (run.level !== 'exhaustive') return { run }
-    const check = await this.checkPropertySensitivity({ ...input, files: targets, models: run.models ?? [] })
-    const mutants = check.mutants
-    if (check.stopped !== undefined) return { run, stopped: check.stopped, ...(mutants === undefined ? {} : { mutants }) }
-    if (check.confirmed) return { run, ...(mutants === undefined ? {} : { mutants }) }
-    return { run: { ...run, level: 'bounded', ...(run.liveness_verdict === 'proved' ? { liveness_verdict: 'undecided_on_bounded' as const } : {}) }, ...(mutants === undefined ? {} : { mutants }) }
-  }
-
-  /** The property-vs-mutant cross-check of an exhaustive receipt over `files` in `cwd`. */
-  private async checkPropertySensitivity(input: {
-    scope: string
-    cwd: string
-    base: string
-    files: readonly string[]
-    models: readonly string[]
-    restore: readonly string[]
-    cmd: string
-    baselineMs: number
-    logPrefix: string
-  }): Promise<{ confirmed: boolean; stopped?: string; mutants?: SensitivityMutants }> {
-    const changedSites = findMutationSites(addedLinesOfTargets(input.cwd, input.base, input.files), opaqueLinesOf(input.cwd, input.files))
-    const check = await runPropertySensitivityCheck({
+  private confirmReceipt(input: ReceiptCheckInput): Promise<ReceiptVerdict> {
+    return confirmReceipt(input, {
       repoRoot: this.repoRoot,
-      worktree: input.cwd,
-      files: input.files,
-      models: input.models,
-      changedSites,
-      restoreTargets: input.restore,
-      cmd: input.cmd,
-      baselineMs: input.baselineMs,
-      logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${input.logPrefix}-property-mutant-${n}.log`),
-      // #27 (M5): never in the worker's or the staging worktree.
-      checkout: { id: `${input.scope}-pm` },
       signal: this.controller.signal,
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+      afterCheck: () => this.throwIfAborted(),
+      onDecision: decision =>
+        this.transact(draft => {
+          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision })
+        }).then(() => undefined),
     })
-    this.throwIfAborted()
-    if (!check.ran) return { confirmed: false }
-    // v0.1.16 (100x): the caller records these per scope (replaced on a re-run, never added up).
-    const mutants: SensitivityMutants = { killed: check.killed, tested: check.tested, sites: check.sites }
-    await this.transact(draft => {
-      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`PROPERTY_MUTANTS ${input.scope}: ${check.killed} killed of ${check.tested} tested (${check.sites} ${check.scoped ? 'changed-line' : 'whole-file'} site(s) in ${input.files.join(', ')})`, 600) })
-    })
-    if (check.insensitive) return { confirmed: false, mutants, stopped: `the exhaustive property check \`${oneLine(input.cmd, 120)}\` still passed with ${check.survivors.join(', ')} mutated in the files it claims to prove` }
-    return { confirmed: check.confirmed, mutants }
   }
 
   /**
@@ -5941,8 +5892,6 @@ function verifyLedgerCodeOf(problems: readonly RowStatus[]): (typeof VERIFY_LEDG
 const formatRowProblems = (problems: readonly RowStatus[]): string => problems.slice(0, 4).map(item => `${item.verdict} ${item.id} (${item.detail})`).join(', ') + (problems.length > 4 ? ` and ${problems.length - 4} more` : '')
 
 /** v0.1.16 (100x): the planted mutants of one property cross-check. */
-type SensitivityMutants = { killed: number; tested: number; sites: number }
-
 const isGatefixRun = (runId: string): boolean => runId.endsWith('-gatefix')
 
 /** v0.1.16 (100x): one gate pass's proof facts: red on base, and the mutants it killed / tested of the mutable sites. */
