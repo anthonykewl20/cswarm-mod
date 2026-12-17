@@ -13,6 +13,7 @@ import { runGhRead } from './gh-read'
 import type { GhExec } from './gh-read'
 import { discoverRepoProfile } from './repo-profile'
 import { scrubSecrets } from './scrub'
+import { wholeCodePoints } from './circuit-breaker'
 import { CswarmError, git, resolveRepoRoot } from './support'
 import { ORCHESTRATOR_MISSION_CONTEXT_MIN_CHARS, cutExplicit } from './prompts'
 import { readVerifyLedger, verifyCover, verifyStatus } from './verify-ledger'
@@ -367,12 +368,10 @@ export function preflightMission(repo: string, input: unknown, extras: Preflight
 export type PreflightExtras = { env_verified?: string; allow_large_scope?: boolean; tickets?: readonly number[]; spec_file?: string }
 
 /**
- * The hydrated context file's caps (v0.2 E7.1, #61): one ticket's digest, all ticket digests together,
- * and the whole file, which fits the orchestrator prompt's share so the prompt never cuts it again.
+ * The hydrated context file's caps (v0.2 E7.1, #61): one ticket's digest, and the whole file, which fits the orchestrator prompt's share so the prompt never cuts it again.
  * Ticket bodies themselves are never cut: they live whole in the ticket store (read_ticket).
  */
 export const TICKET_DIGEST_MAX_CHARS = 6_000
-export const TICKET_DIGESTS_MAX_CHARS = 12_000
 export const CONTEXT_FILE_MAX_CHARS = ORCHESTRATOR_MISSION_CONTEXT_MIN_CHARS
 /** A ticket fetch's answer cap: gh_read's 24 KB default would cut a large body's JSON (#61). */
 export const TICKET_FETCH_MAX_BYTES = 1024 * 1024
@@ -400,11 +399,11 @@ export function readTicketPage(repoRoot: string, missionId: string, n: number, o
   try {
     body = readFileSync(join(repoRoot, ...ticketFileRel(missionId, n).split('/')), 'utf8')
   } catch {
-    throw new CswarmError('FILE_NOT_FOUND', `#${n} is not in this mission's ticket store (only fetched tickets are; a spec_file ticket is in <MISSION_CONTEXT>)`)
+    throw new CswarmError('FILE_NOT_FOUND', `#${n} is not in this mission's ticket store: only the tickets propose_mission fetched from GitHub are stored, not the ones spec_file documents`)
   }
   const start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0
   if (start >= body.length && body.length > 0) throw new CswarmError('USAGE', `offset ${start} is past the end of #${n} (${body.length} chars)`)
-  const page = body.slice(start, start + Math.max(1, Math.min(READ_TICKET_PAGE_CHARS, Number.isSafeInteger(maxChars) ? maxChars : READ_TICKET_PAGE_CHARS)))
+  const page = wholeCodePoints(body.slice(start, start + Math.max(2, Math.min(READ_TICKET_PAGE_CHARS, Number.isSafeInteger(maxChars) ? maxChars : READ_TICKET_PAGE_CHARS))))
   const more = body.length - start - page.length
   return more > 0 ? `${page}\n…${more} more chars, use read_ticket(${n}, offset=${start + page.length})` : page
 }
@@ -509,22 +508,34 @@ export async function preflightAndHydrate(repo: string, input: unknown, extras: 
   const bodies = fetched.map(ticket => scrubSecrets(ticket.body).trim())
   if (fetched.length > 0) mkdirSync(store, { recursive: true, mode: 0o700 })
   fetched.forEach((ticket, i) => writeFileSync(join(store, `${ticket.number}.md`), bodies[i] as string, { mode: 0o600 }))
-  // Every ticket gets a digest within an even share of TICKET_DIGESTS_MAX_CHARS; the spec gets what is left.
-  const share = Math.floor(TICKET_DIGESTS_MAX_CHARS / Math.max(1, fetched.length))
-  const ticketParts = fetched.flatMap((ticket, i) => {
-    const heading = `## #${ticket.number} ${ticket.title.replace(/\s+/g, ' ').trim()} (${ticket.state.toLowerCase()}${ticket.labels.length > 0 ? `; ${ticket.labels.join(', ')}` : ''})`
-    const body = bodies[i] as string
-    const digest = body === '' ? '(no description)' : cutExplicit(body, Math.min(TICKET_DIGEST_MAX_CHARS, Math.max(0, share - heading.length - 3)), `use read_ticket(${ticket.number})`)
-    return [heading, '', digest.replace(/^\n/, ''), '']
-  })
-  const parts = [`# Mission context: ${missionId}`, '', 'Hydrated by propose_mission (Main Chat). Workers cannot read GitHub: copy the concrete files, symbols and behavior each task needs into its contract.', '']
-  if (spec !== undefined) {
-    const heading = `## spec_file: ${extras.spec_file?.trim()}`
-    const room = CONTEXT_FILE_MAX_CHARS - [...parts, ...ticketParts].join('\n').length - heading.length - 4
-    parts.push(heading, '', cutExplicit(scrubSecrets(spec).trim(), Math.max(0, room), 'the rest of spec_file is not shown'), '')
+  // The file within CONTEXT_FILE_MAX_CHARS, by priority: every ticket's heading and read_ticket line
+  // (its body is pageable), then the spec_file (its rest is readable nowhere), then the digests.
+  const headings = fetched.map(ticket => `## #${ticket.number} ${ticket.title.replace(/\s+/g, ' ').trim()} (${ticket.state.toLowerCase()}${ticket.labels.length > 0 ? `; ${ticket.labels.join(', ')}` : ''})`)
+  const digestOf = (i: number, max: number): string => ((bodies[i] as string) === '' ? '(no description)' : cutExplicit(bodies[i] as string, Math.min(TICKET_DIGEST_MAX_CHARS, max), `use read_ticket(${(fetched[i] as FetchedTicket).number})`))
+  const render = (specShown: string | undefined, digests: readonly string[]): string => {
+    const parts = [`# Mission context: ${missionId}`, '', 'Hydrated by propose_mission (Main Chat). Workers cannot read GitHub: copy the concrete files, symbols and behavior each task needs into its contract.', '']
+    if (specShown !== undefined) parts.push(`## spec_file: ${extras.spec_file?.trim()}`, '', specShown, '')
+    headings.forEach((heading, i) => parts.push(heading, '', digests[i] as string, ''))
+    return `${parts.join('\n').trimEnd()}\n`
   }
-  parts.push(...ticketParts)
-  const text = `${cutExplicit(parts.join('\n'), CONTEXT_FILE_MAX_CHARS - 1, 'use read_ticket(n) for a ticket\'s full body').trimEnd()}\n`
+  const digests = fetched.map((_, i) => digestOf(i, 0))
+  let specShown: string | undefined
+  if (spec !== undefined) {
+    const whole = scrubSecrets(spec).trim()
+    specShown = cutExplicit(whole, Math.max(0, CONTEXT_FILE_MAX_CHARS - render('', digests).length), 'the rest of spec_file is not shown (Main Chat can split it into smaller batches)')
+  }
+  // The room left goes to the digests, shortest body first, each taking at most an even share of what remains.
+  let left = CONTEXT_FILE_MAX_CHARS - render(specShown, digests).length
+  const order = fetched.map((_, i) => i).sort((a, b) => (bodies[a] as string).length - (bodies[b] as string).length)
+  order.forEach((i, k) => {
+    const minimal = digests[i] as string
+    const grown = digestOf(i, minimal.length + Math.max(0, Math.floor(left / (order.length - k))))
+    if (grown.length >= minimal.length && grown.length - minimal.length <= left) {
+      left -= grown.length - minimal.length
+      digests[i] = grown
+    }
+  })
+  const text = render(specShown, digests)
   mkdirSync(join(repoRoot, '.swarm', 'context'), { recursive: true, mode: 0o700 })
   writeFileSync(abs, text, { mode: 0o600 })
   return { ...result, summary: { ...result.summary, context: { path: rel, tickets, bytes: Buffer.byteLength(text) } } }

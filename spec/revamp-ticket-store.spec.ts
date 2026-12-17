@@ -33,9 +33,9 @@ function bodyOf(ticket: number, chars: number): string {
 
 /** An explicit cut `<head>\n…N more chars, use read_ticket(n[, offset=K])` as its parts, or null for an uncut text. */
 function cutOf(text: string): { head: string; more: number; ticket?: number; offset?: number } | null {
-  const m = /^([\s\S]*)\n…(\d+) more chars, (?:use read_ticket\((\d+)(?:, offset=(\d+))?\).*|.+)$/.exec(text)
+  const m = /^(?:([\s\S]*)\n)?…(\d+) more chars, (?:use read_ticket\((\d+)(?:, offset=(\d+))?\).*|.+)$/.exec(text)
   if (m === null) return null
-  return { head: m[1] as string, more: Number(m[2]), ...(m[3] === undefined ? {} : { ticket: Number(m[3]) }), ...(m[4] === undefined ? {} : { offset: Number(m[4]) }) }
+  return { head: m[1] ?? '', more: Number(m[2]), ...(m[3] === undefined ? {} : { ticket: Number(m[3]) }), ...(m[4] === undefined ? {} : { offset: Number(m[4]) }) }
 }
 
 /** `## #N <title> (state)` sections of a context file, with their bodies. */
@@ -89,10 +89,14 @@ describe('E7.1 · untruncated ticket store and read_ticket (#61)', () => {
     expect(await read({ n: 62 })).toMatchObject({ isError: true })
   })
 
-  it('the context file digests every ticket of the batch and every cut in it is explicit, even beside a large spec_file', async () => {
+  // The unbroken spec (no whitespace near its cut) once filled the file to the last char, and the
+  // file's own cut then took the last ticket's read_ticket line (review of #61, fix 1).
+  it.each([
+    { kind: 'worded', spec: `# Batch spec\n\n${bodyOf(1, 40_000)}\n`, ticketChars: 9_000 },
+    { kind: 'unbroken', spec: 'x'.repeat(40_000), ticketChars: 16 * 1024 },
+  ])('the context file digests every ticket of the batch and every cut in it is explicit, beside a large $kind spec_file', async ({ spec, ticketChars }) => {
     const tickets = [101, 102, 103, 104, 105]
-    const bodies = Object.fromEntries(tickets.map(n => [n, bodyOf(n, 9_000)]))
-    const spec = `# Batch spec\n\n${bodyOf(1, 40_000)}\n`
+    const bodies = Object.fromEntries(tickets.map(n => [n, bodyOf(n, ticketChars)]))
     const repo = repoWith({ '.swarm/specs/batch.md': spec })
     const plan = { id: 'five-tickets', goal: 'Implement the batch', files: ['src/index.ts'], checks: ['every ticket behaves'], verify: ['true'] }
     const issues = Object.fromEntries(tickets.map(n => [n, { title: `Ticket ${n}`, body: bodies[n] as string }]))
@@ -113,8 +117,10 @@ describe('E7.1 · untruncated ticket store and read_ticket (#61)', () => {
       expect(readFileSync(join(repo.root, ...ticketFileRel('five-tickets', section.ticket).split('/')), 'utf8')).toBe(whole)
     }
     const specSection = context.split(/^(?=## )/m).find(section => section.startsWith('## spec_file:')) ?? ''
-    const specCut = cutOf(specSection.trimEnd())
+    const specCut = cutOf(specSection.replace(/^## spec_file: .+\n\n/, '').trimEnd())
     expect(specCut?.more).toBeGreaterThan(0)
+    // The spec's rest is readable nowhere, so it comes before the digests (tickets page through read_ticket).
+    expect(specCut?.head.length).toBeGreaterThan(15_000)
 
     // The orchestrator prompt (with a file index at its full share) carries every ticket digest uncut.
     const anchor = anchorOf(['OC-1'], [])
@@ -129,6 +135,23 @@ describe('E7.1 · untruncated ticket store and read_ticket (#61)', () => {
     })
     const shown = /<MISSION_CONTEXT>\n([\s\S]*?)\n<\/MISSION_CONTEXT>/.exec(prompt.userMessage)?.[1] ?? ''
     expect(shown).toBe(context.trim())
+  })
+
+  it('a re-proposal drops the earlier plan\'s tickets; a spec_file ticket is not in the store; only the orchestrator has read_ticket', async () => {
+    const repo = repoWith({ '.swarm/specs/s.md': '# Spec\n\n## #303 Documented here\n\nThe badge reads warn.\n' })
+    const plan = { id: 'shrinking', goal: 'Implement the batch', files: ['src/index.ts'], checks: ['every ticket behaves'], verify: ['true'] }
+    const exec = fakeGh({ 301: { title: 'One', body: bodyOf(301, 500) }, 302: { title: 'Two', body: bodyOf(302, 500) } })
+    expect((await preflightAndHydrate(repo.root, plan, { tickets: [301, 302] }, { exec })).ok).toBe(true)
+    const read = readTicketTool(repo.root, 'shrinking')
+    expect(await read({ n: 302 })).toMatchObject({ isError: false })
+    expect((await preflightAndHydrate(repo.root, plan, { tickets: [301, 303], spec_file: '.swarm/specs/s.md' }, { exec })).ok).toBe(true)
+    expect(await read({ n: 301 })).toMatchObject({ isError: false })
+    for (const n of [302, 303]) {
+      const answer = await read({ n })
+      expect(answer.isError).toBe(true)
+      expect(answer.text.split(':')[0]).toBe('FILE_NOT_FOUND')
+    }
+    expect(['haiku_grunt', 'sonnet_coder', 'opus_orchestrator', 'opus_reviewer'].filter(role => ROLE_TOOLS[role as keyof typeof ROLE_TOOLS].includes('read_ticket'))).toEqual(['opus_orchestrator'])
   })
 
   it('a <MISSION_CONTEXT> cut says how many chars it left out', () => {

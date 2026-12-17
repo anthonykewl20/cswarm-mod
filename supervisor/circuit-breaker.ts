@@ -341,7 +341,8 @@ function paths(value: unknown, allowLineRange: boolean): string[] {
 }
 
 /** v0.1.16 audit P2-15: a cut that ends on a high surrogate drops it, so no lone half of an emoji is written out. */
-function wholeCodePoints(text: string): string {
+/** `text` without a trailing lone high surrogate, so a cut never splits a code point. */
+export function wholeCodePoints(text: string): string {
   const last = text.charCodeAt(text.length - 1)
   return last >= 0xd800 && last <= 0xdbff ? text.slice(0, -1) : text
 }

@@ -9,7 +9,7 @@ import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS } from '../shared/task
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { SPEC_CARD_PROMPT_FIELDS, briefSaysNoVerification, compareCodeUnits, extractBudgetManifestPayload, taskModeOf } from '../shared/schemas'
 import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPacket, VerificationMode, WorkerTier } from '../shared/schemas'
-import { truncateDeterministic } from './circuit-breaker'
+import { truncateDeterministic, wholeCodePoints } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
 import { decodeText, sliceLines } from './measure-task'
 import { calledSignatureWindows, injectedSliceWindows, isTestFile, renderEditSlicesBlock, slicedReadRanges } from '../shared/edit-slices'
@@ -81,7 +81,7 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   `- ${CSWARM_TOOL_PREFIX}measure_task(candidate | candidates): measures each candidate's exact turn-1 context and answers ADMIT with a receipt_hash, or MUST_SPLIT with over_by and a largest-first breakdown. Pass every candidate at once in candidates: one call, one turn.`,
   `- ${CSWARM_TOOL_PREFIX}report_plan_blocker(code, reason, missing_items): ends planning with no worker started and hands the mission back to the user (codes MISSING_TICKET_SPEC, NEEDS_HOST_OR_LIVE_ENV, SCOPE_TOO_BROAD, AMBIGUOUS_REQUIREMENT).`,
   `- ${CSWARM_TOOL_PREFIX}gh_read(args, gh_user?, repo?): read-only GitHub queries (issues, PRs, CI runs, rulesets, GraphQL reads) at no model cost.`,
-  `- ${CSWARM_TOOL_PREFIX}read_ticket(n, offset?, max_chars?): a hydrated ticket's full body, untruncated on disk, a page at a time.`,
+  `- ${CSWARM_TOOL_PREFIX}read_ticket(n, offset?): a ticket's full body; each page fits one turn's tool-result budget.`,
   `- ${CSWARM_TOOL_PREFIX}plan_waves(tasks): checks receipts, 100% OC-*/PR-* coverage and the dependency graph, packs the waves and writes the board. Answers ok (with any warnings to act on) or the issues to fix.`,
   'Feasibility first (turn 1):',
   `0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds a digest of every hydrated ticket and the spec; a cut ends "…N more chars" and read_ticket(n) gives that ticket's full body. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1; but when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task (no files shared with the others), so its worker reports the blocker at run time and the other tasks still merge. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most ${ORCHESTRATOR_MAX_TURNS} turns: survey, measure all candidates in one call, plan_waves; from turn ${ORCHESTRATOR_FREEZE_TURN} only measure_task, plan_waves and report_plan_blocker answer.`,
@@ -420,10 +420,11 @@ export function cutExplicit(text: string, max: number, hint: string): string {
   if (text.length <= max) return text
   const marker = (more: number): string => `\n…${more} more chars, ${hint}`
   const room = Math.max(0, max - marker(text.length).length)
-  const cut = text.slice(0, room)
+  const cut = wholeCodePoints(text.slice(0, room))
   const at = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf(' '))
   const head = (at > room / 2 ? cut.slice(0, at) : cut).trimEnd()
-  return `${head}${marker(text.length - head.length)}`
+  // A cut that shows nothing is the marker line alone.
+  return head === '' ? marker(text.length).slice(1) : `${head}${marker(text.length - head.length)}`
 }
 
 /** The `<MISSION_CONTEXT>` block, or '' when there is none. A cut is explicit (cutExplicit). */
