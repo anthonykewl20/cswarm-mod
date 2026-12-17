@@ -127,6 +127,10 @@ export type RedCheckResult = {
   controlExitCode?: number | null
   /** E10.9 (#32): the red was only quarantined flaky tests (none overlaid), so the verdict is INCONCLUSIVE. */
   quarantinedRed?: string[]
+  /** E10.6 (#29): how many times the check ran (2: an INCONCLUSIVE first try was retried). */
+  attempts?: number
+  /** E10.6 (#29): the run was ended by a signal (a kill under load, not a timeout). */
+  killed?: boolean
 }
 
 const stemOf = (path: string): string => (path.split('/').pop() ?? path).replace(/\.[^.]+$/, '')
@@ -161,10 +165,38 @@ export function redCheckVerdict(run: Pick<DeterministicRunResult, 'exitCode' | '
 }
 
 /**
+ * E10.6 (#29): an INCONCLUSIVE red check that may say something on a second try is run once more: a
+ * timeout or a kill (load), a failing control, a red only quarantined flaky tests explain. A stop
+ * (abort) and a command that could not run at all (126, 127, a spawn error) are final: a second run
+ * would repeat them. This is the red-on-base gate's own retry; the plan-time verify probe (#32) keeps
+ * its separate red re-runs.
+ */
+export function redCheckRetryable(result: Pick<RedCheckResult, 'verdict' | 'aborted' | 'timedOut' | 'exitCode' | 'killed'>): boolean {
+  if (result.verdict !== 'INCONCLUSIVE' || result.aborted) return false
+  if (result.timedOut || result.killed === true) return true
+  return result.exitCode === null || !(CANNOT_RUN_EXITS.has(result.exitCode) || result.exitCode < 0)
+}
+
+/** A red check is run at most this many times (the first try plus one retry of an INCONCLUSIVE one). */
+export const REDCHECK_MAX_ATTEMPTS = 2
+
+/**
  * Runs `verifyCmd` on `.swarm/wt/_redcheck-<workerId>` (detached at `base`) with ONLY `testFiles`
  * copied in from the worker's worktree. The checkout is removed in `finally`, whatever happened.
+ * E10.6 (#29): a retryable INCONCLUSIVE result (redCheckRetryable) is retried once, in a fresh
+ * checkout; the second verdict is final (`attempts` says how many ran).
  */
-export async function runRedOnBaseCheck(input: {
+export async function runRedOnBaseCheck(input: RedCheckInput): Promise<RedCheckResult> {
+  let result = await runRedOnBaseCheckOnce(input)
+  let attempts = 1
+  while (attempts < REDCHECK_MAX_ATTEMPTS && redCheckRetryable(result) && input.signal?.aborted !== true) {
+    result = await runRedOnBaseCheckOnce(input)
+    attempts += 1
+  }
+  return { ...result, attempts }
+}
+
+export type RedCheckInput = {
   repoRoot: string
   workerId: string
   base: string
@@ -186,7 +218,9 @@ export async function runRedOnBaseCheck(input: {
   onZeroTokenStep?: () => Promise<void> | void
   /** E10.9 (#32): the base's flaky test ids (the verify probe's quarantine): a red only they explain is INCONCLUSIVE. */
   quarantined?: ReadonlySet<string>
-}): Promise<RedCheckResult> {
+}
+
+async function runRedOnBaseCheckOnce(input: RedCheckInput): Promise<RedCheckResult> {
   const path = redCheckWorktreePath(input.repoRoot, input.workerId)
   let run: DeterministicRunResult | undefined
   let control: DeterministicRunResult | undefined
@@ -262,6 +296,7 @@ export async function runRedOnBaseCheck(input: {
     overlaid: [...input.testFiles],
     cleanedUp,
     ...(control === undefined ? {} : { controlExitCode: control.exitCode }),
+    ...(run.signal === null ? {} : { killed: true }),
   }
 }
 

@@ -102,6 +102,8 @@ import {
   scanStubMarkers,
 } from './anti-slack'
 import type { AddedLine } from './anti-slack'
+import { calibrateVerifyBaseline, gateBaselineMs } from './gates/calibrate'
+import type { CalibrationDeps, VerifyBaselineStore } from './gates/calibrate'
 import { blockerReceipt, capResultPacket, truncateDeterministic } from './circuit-breaker'
 import type { CappedResult } from './circuit-breaker'
 import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainEnv } from './deterministic-runner'
@@ -371,6 +373,10 @@ export type SwarmEngineOptions = {
    * lock retry. Tests inject a fake binary or clock.
    */
   gitOptions?: GitOptions
+  /** E10.6 (#29): the batch's verify calibration (runner, checkout helpers); tests inject fakes. */
+  verifyCalibration?: Partial<CalibrationDeps>
+  /** E10.6 (#29): the clock that times the gate's own verify run (telemetry only; a spec seam for a loaded machine). */
+  verifyClock?: () => number
 }
 
 export type EngineResult = { status: BoardStatus; reason?: string; board: BoardState }
@@ -729,6 +735,10 @@ export class SwarmEngine {
   private readonly verifyProbeCache: VerifyProbeCache = new Map()
   /** E10.9 (#32): the base's flaky test ids the verify probe found; red-on-base never counts a red only they explain. */
   private readonly verifyProbeQuarantine = new Set<string>()
+  /** E10.6 (#29): each verify_cmd's baseline, calibrated once per batch on an idle throwaway checkout. */
+  private readonly verifyBaselines: VerifyBaselineStore = new Map()
+  private readonly verifyCalibration: Partial<CalibrationDeps> | undefined
+  private readonly verifyClock: () => number
   /** '' for a first run; '-rerun1' for the one re-run of a stopped wave (rerunFailed). */
   private runSuffix = ''
   /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
@@ -763,6 +773,8 @@ export class SwarmEngine {
     this.mutationBudgetMs = options.mutationBudgetMs ?? STRATIFIED_BUDGET_MS
     this.revertTimeoutMs = options.revertTimeoutMs
     this.fixedMutantCap = options.mutantCap
+    this.verifyCalibration = options.verifyCalibration
+    this.verifyClock = options.verifyClock ?? Date.now
     this.gate = new SpawnGate({ repoRoot: this.repoRoot, ...(options.policyPath === undefined ? {} : { policyPath: options.policyPath }) })
     if (options.signal?.aborted === true) this.controller.abort('ABORTED')
     else options.signal?.addEventListener('abort', () => this.abort(), { once: true })
@@ -2064,6 +2076,40 @@ export class SwarmEngine {
     return new Stop('NEEDS_USER', oneLine(reason, 900), undefined, undefined, clipAtWord(`${reason}. No agent started. In Main Chat, drop those tests from the proof (they are red before this change), or name them in the mission as work to fix; then /swarm-reset and stage again.`, 1_500))
   }
 
+  /**
+   * E10.6 (#29): before a wave's workers start (no sibling load), each new test-runner verify_cmd of
+   * its sonnet tasks is calibrated once for the batch: the median of 3 runs on a throwaway checkout of
+   * the staging head, recorded as a VERIFY_BASELINE decision. A calibration that fails or times out leaves the
+   * command uncalibrated (the gate then times its own run, as before); an abort stops the wave.
+   */
+  private async calibrateVerifyBaselines(taskIds: readonly string[]): Promise<void> {
+    if (this.verificationDisabled()) return
+    const packets = this.verifiedPackets().packets
+    const cmds = [...new Set(taskIds.map(id => packets.find(item => item.task_id === id)).filter(packet => packet !== undefined && packet.tier === 'sonnet' && !this.isFixTask(packet.task_id) && isTestRunnerCommand(packet.verify_cmd)).map(packet => (packet as TaskPacket).verify_cmd))]
+    const base = cmds.length === 0 ? '' : this.stagingHead()
+    for (const cmd of cmds) {
+      this.throwIfAborted()
+      try {
+        await calibrateVerifyBaseline({
+          repoRoot: this.repoRoot,
+          base,
+          cmd,
+          store: this.verifyBaselines,
+          logDir: join(this.repoRoot, '.swarm', 'logs'),
+          signal: this.controller.signal,
+          ...(this.verifyCalibration === undefined ? {} : { deps: this.verifyCalibration }),
+          onRecord: record =>
+            this.transact(draft => {
+              draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`VERIFY_BASELINE \`${cmd}\`: median ${record.median_ms} ms of [${record.samples_ms.join(', ')}] ms on ${base.slice(0, 12)}${record.timed_out > 0 ? ' (timed out: not a baseline)' : ''}`, 600) })
+            }),
+        })
+      } catch (error) {
+        if (this.controller.signal.aborted) throw error
+      }
+    }
+    this.throwIfAborted()
+  }
+
   private verifyProbeOptions(): VerifyProbeOptions {
     const cwd = stagingWorktreePath(this.repoRoot)
     return {
@@ -2218,6 +2264,7 @@ export class SwarmEngine {
       const adopted = entry.task_ids.filter(id => started.tasks[id]?.status === 'DONE')
       waveBase = adopted.length === 0 ? this.stagingHead() : wave === 1 ? started.base_commit : (started.waves[wave - 2]?.merged_commit ?? started.base_commit)
 
+      await this.calibrateVerifyBaselines(entry.task_ids.filter(id => !adopted.includes(id)))
       await this.runAndMerge(wave, entry.task_ids.filter(id => !adopted.includes(id)), 'worker')
     } else {
       const resumed = await this.transact(draft => {
@@ -3428,7 +3475,7 @@ export class SwarmEngine {
     let baselineMs = reused?.durationMs ?? probedDurationMs(this.verifyProbeCache, stagingWorktreePath(this.repoRoot), packet.verify_cmd)
     if (reused === undefined) {
       logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-gate-verify.log`)
-      const verifyStarted = Date.now()
+      const verifyStarted = this.verifyClock()
       const run = await runDeterministicCommand({
         cmd: packet.verify_cmd,
         cwd: worktree,
@@ -3437,7 +3484,7 @@ export class SwarmEngine {
         ...toolchainEnv(worktree, this.repoRoot),
         onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
       })
-      probe.verifyDurationMs = Math.max(0, Date.now() - verifyStarted)
+      probe.verifyDurationMs = Math.max(0, this.verifyClock() - verifyStarted)
       baselineMs = probe.verifyDurationMs
       if (run.aborted || this.controller.signal.aborted) {
         await this.setTask(taskId, { status: 'ABORTED', current_action: '' }, `${taskId}: aborted during verify`)
@@ -3515,11 +3562,13 @@ export class SwarmEngine {
       const facts: GateFacts = { red: false, killed: 0, tested: 0, sites: 0, timedOut: 0, perFile: {} }
       // A gatefix pass starts its task's mutant row afresh: the first attempt's counts never linger.
       if (isGatefixRun(runId) && (this.ledger().mutant_results ?? []).some(item => item.scope_id === taskId)) this.recordTaskMutants(taskId, runId, facts)
+      // E10.6 (#29): mutant caps and timeouts come from the batch's calibrated baseline, not this run's timing.
+      const gateBaseline = gateBaselineMs(this.verifyBaselines, packet.verify_cmd, baselineMs)
       if (devopsOnly === undefined && role !== 'fix_worker') {
-        const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs, logRel, facts, mode })
+        const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs: gateBaseline, logRel, facts, mode })
         if (stopped !== undefined) return stopped
       }
-      const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs, facts, logRel, mode }) : undefined
+      const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs: gateBaseline, facts, logRel, mode }) : undefined
       if (stopped !== undefined) return stopped
       // v0.1.16 Michelin: a one-way door takes no waiver, bar micro_mutation under a passing verify model.
       const refused = await this.oneWayWaiverGate(wave, taskId, packet, worktree, lease.stagingHead, logRel, facts, board, mode)
