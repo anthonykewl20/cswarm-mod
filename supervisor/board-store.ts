@@ -411,9 +411,10 @@ export function projectBoardLog(repoRoot: string): ProjectionState {
 }
 
 /**
- * The board's text: board.json while its cache is current (or there is no log), else the log's
- * projection. With `heal`, a stale pair of cache files is rewritten from that projection when the
- * board lock is free right now; otherwise the next locked write rewrites them.
+ * The board's text: board.json while its cache is current and it is not torn (#208) (or there is
+ * no log), else the log's projection. With `heal`, a stale pair of cache files (or a torn
+ * board.json) is rewritten from that projection when the board lock is free right now; otherwise
+ * the next locked write rewrites them.
  */
 function currentBoardText(repoRoot: string, heal = false): string | undefined {
   const fileText = readText(boardPath(repoRoot))
@@ -421,13 +422,14 @@ function currentBoardText(repoRoot: string, heal = false): string | undefined {
   if (!existsSync(dir)) return fileText
   const cache = readCacheRecord(repoRoot)
   // #208: a torn board.json under a current cache is served (and, with `heal`, rewritten) from the log.
-  const torn = fileText !== undefined && cache?.seq === lastEventSeq(dir) && boardFileTorn(fileText, cache)
-  if (fileText !== undefined && cache?.seq === lastEventSeq(dir) && !torn) return fileText
+  const current = fileText !== undefined && cache?.seq === lastEventSeq(dir)
+  const torn = current && boardFileTorn(fileText, cache)
+  if (current && !torn) return fileText
   const state = projectBoardLog(repoRoot)
   if (state.board === null) return fileText
   const data = boardFileText(state.board)
   if (torn) noteTornBoard(repoRoot, state.seq)
-  if (heal) healCacheFromRead(repoRoot, state.seq, data)
+  if (heal) healCacheFromRead(repoRoot, state.seq, data, fileText)
   return data
 }
 
@@ -457,12 +459,18 @@ function noteTornBoard(repoRoot: string, seq: number): void {
   process.stderr.write(`cswarm board: ${boardPath(repoRoot)} is torn (it is not JSON); the board is rebuilt from the board log at seq ${seq}\n`)
 }
 
-function healCacheFromRead(repoRoot: string, seq: number, data: string): void {
+/**
+ * Rewrites board.json and milestone.json from a read's replay (`data` at `seq`) when the lock is
+ * free. `read` is the board.json the read saw (undefined: none). Exported for tests only.
+ */
+export function healCacheFromRead(repoRoot: string, seq: number, data: string, read: string | undefined): void {
   const lock = tryBoardLockSync(repoRoot)
   if (lock === undefined) return
   try {
     // A write between the replay and the lock makes this replay stale: that write's files stand.
     if (lastEventSeq(boardLogDir(repoRoot)) !== seq) return
+    // #208: so does a board.json changed since the read (a hand edit over a torn file): it is judged on the next read.
+    if (readText(boardPath(repoRoot)) !== read) return
     writeBoardFile(repoRoot, data)
     writeProjectionCache(repoRoot, seq, data)
   } catch (error) {

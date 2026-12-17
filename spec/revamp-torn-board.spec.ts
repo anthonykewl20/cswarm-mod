@@ -12,11 +12,12 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ErrorClass } from '../shared/errors'
-import { boardLogDir, boardPath, initBoard, quarantineRoot, quarantineStore, readBoard, rebuildBoardCache, updateBoard } from '../supervisor/board-store'
+import { boardLogDir, boardPath, healCacheFromRead, initBoard, inspectBoard, projectBoardLog, quarantineRoot, quarantineStore, readBoard, rebuildBoardCache, updateBoard } from '../supervisor/board-store'
 import { main } from '../supervisor/cli'
 import { checkStore } from '../supervisor/doctor'
-import { openEventLog } from '../supervisor/kernel/log'
-import { BOARD_WRITE_KIND } from '../supervisor/kernel/project'
+import { lastEventSeq, openEventLog } from '../supervisor/kernel/log'
+import { BOARD_WRITE_KIND, boardFileText } from '../supervisor/kernel/project'
+import type { JsonObject } from '../supervisor/kernel/project'
 import { anchorOf, missionOf, repoWith } from './engine-fixtures'
 import { cleanupTemp, expectFailure, expectNames } from './helpers'
 import type { TempRepo } from './helpers'
@@ -75,6 +76,34 @@ describe('a torn board.json with an intact board log is rebuilt from the log (#2
     // The read healed the cache pair (the lock was free): nothing of the last write is lost.
     expect(readFileSync(boardPath(repo.root), 'utf8')).toBe(before)
     expect(err()).toContain(boardPath(repo.root))
+    expect(err()).toContain('is torn')
+  })
+
+  it('a torn board.json is said once per path and seq on stderr, however often it is read', async () => {
+    const { repo } = await tornStore()
+    const err = captureStderr()
+    // inspectBoard never heals, so board.json stays torn across both reads.
+    expect(inspectBoard(repo.root)?.board.review_cycles).toBe(2)
+    expect(inspectBoard(repo.root)?.board.review_cycles).toBe(2)
+    expect(readFileSync(boardPath(repo.root), 'utf8')).toBe(TORN)
+    expect(err().split('\n').filter(line => line.includes('is torn'))).toHaveLength(1)
+  })
+
+  it('the heal keeps a board.json changed after the torn read (a hand edit before the lock)', async () => {
+    const { repo, before } = await tornStore()
+    const state = projectBoardLog(repo.root)
+    const data = boardFileText(state.board as JsonObject)
+    expect(data).toBe(before)
+    // The read saw the torn bytes; a hand edit lands before its heal takes the lock.
+    const edited = before.replace('"review_cycles": 2', '"review_cycles": 9')
+    expect(edited).not.toBe(before)
+    writeFileSync(boardPath(repo.root), edited)
+    healCacheFromRead(repo.root, lastEventSeq(boardLogDir(repo.root)), data, TORN)
+    expect(readFileSync(boardPath(repo.root), 'utf8')).toBe(edited)
+    // With board.json still the torn bytes it read, the heal rewrites it.
+    writeFileSync(boardPath(repo.root), TORN)
+    healCacheFromRead(repo.root, lastEventSeq(boardLogDir(repo.root)), data, TORN)
+    expect(readFileSync(boardPath(repo.root), 'utf8')).toBe(before)
   })
 
   it('rebuildBoardCache (supervisor start / resume) restores board.json under the lock instead of failing', async () => {
