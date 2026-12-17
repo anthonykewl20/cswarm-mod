@@ -110,6 +110,9 @@ export function faultOf(rates: ChaosRates | undefined, u: number): ChaosFault | 
 
 type Timer = { at: number; seq: number; resolve: () => void }
 
+/** The longest delay a Node timer takes: the runtime's "never" deadline (MAX_TIMER_MS in supervisor/runtime). */
+const NEVER_MS = 2_147_483_647
+
 /**
  * A clock that advances itself: once the event loop is otherwise quiet, it jumps to the earliest
  * pending sleep and wakes it. A stalled stream's idle window lapses at once, in timer order.
@@ -131,6 +134,13 @@ export class VirtualClock implements ActivityClock {
   sleep(ms: number, signal?: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (signal?.aborted === true) return reject(signal.reason)
+      // #162: a sleep of NEVER_MS or more is the runtime's "no deadline" (runWithTransientRetry and
+      // runActivity's MAX_TIMER_MS). The clock never jumps to it: otherwise real I/O inside an attempt
+      // (an awaited git) leaves the loop quiet and that sentinel deadline fires. It only ends by abort.
+      if (ms >= NEVER_MS) {
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        return
+      }
       const timer: Timer = { at: this.t + Math.max(0, ms), seq: this.seq++, resolve }
       this.timers.push(timer)
       signal?.addEventListener(

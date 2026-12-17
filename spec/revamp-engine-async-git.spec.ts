@@ -1,8 +1,8 @@
 // #162 (design §3.3, follow-up of #150): the swarm engine's own git writes run as async git
 // activities: the verify-ledger sync on _staging, the staging reset after proof commands, a fenced
-// run's checkout. A held index.lock is retried; a hung git is killed once the (fake) clock passes its
-// timeout and the call rejects ACTIVITY_TIMEOUT, so the run never blocks on it. A retried run's
-// worktree reset stays synchronous (it runs inside the attempt's deadline) but now has a hard timeout.
+// run's checkout and a retried run's worktree reset. A held index.lock is retried; a hung git is killed
+// once the (fake) clock passes its timeout and the run stops BLOCKED ACTIVITY_TIMEOUT instead of
+// hanging. The remaining sync read helper, support git(), gets a hard timeout too.
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -15,6 +15,7 @@ import type { GitOptions } from '../supervisor/runtime/git'
 import { SwarmEngine, failureCodeOf, restoreWorktree } from '../supervisor/swarm-engine'
 import { serializeVerifyLedger } from '../supervisor/verify-ledger'
 import type { VerifyRow } from '../supervisor/verify-ledger'
+import { git } from '../supervisor/support'
 import { stagingWorktreePath } from '../supervisor/worktree-manager'
 import { cleanupTemp, expectEvent, tempDir, tempRepo } from './helpers'
 
@@ -134,7 +135,7 @@ function stagingRepo(gitOptions: GitOptions) {
 }
 
 /** Starts `run`, waits for the hung git to start, and shows that only the clock reaching the timeout ends it, as an ACTIVITY_TIMEOUT stop. */
-async function expectTimesOut(run: () => unknown, binary: { started: string }, clock: FakeClock): Promise<void> {
+async function expectTimesOut(run: () => unknown, binary: { started: string }, clock: FakeClock): Promise<{ kind?: string; reason?: string; taskId?: string } | undefined> {
   let settled = false
   const running = Promise.resolve().then(run)
   running.then(
@@ -149,10 +150,11 @@ async function expectTimesOut(run: () => unknown, binary: { started: string }, c
   // The run stops BLOCKED under the activity's code (the engine's Stop: kind and reason).
   const stop = await running.then(
     () => undefined,
-    (error: unknown) => error as { kind?: string; reason?: string },
+    (error: unknown) => error as { kind?: string; reason?: string; taskId?: string },
   )
   expect(stop?.kind).toBe('BLOCKED')
   expect(failureCodeOf(stop?.reason ?? '')).toBe('ACTIVITY_TIMEOUT')
+  return stop
 }
 
 describe('the verify-ledger sync on _staging is an async git activity (#162)', () => {
@@ -166,11 +168,12 @@ describe('the verify-ledger sync on _staging is an async git activity (#162)', (
     expectLockRetried(events, 'git commit')
   }, 60_000)
 
-  it('a hung git is killed once the clock passes its timeout: ACTIVITY_TIMEOUT, not a blocked run', async () => {
+  it('a hung git is killed once the clock passes its timeout: the run stops BLOCKED ACTIVITY_TIMEOUT and _staging keeps the merged ledger', async () => {
     const hung = hungGit()
     const clock = new FakeClock()
-    const { engine } = stagingRepo({ binary: hung.binary, clock })
+    const { staging, engine } = stagingRepo({ binary: hung.binary, clock })
     await expectTimesOut(() => engine.settleStagingVerifyLedger(1, MERGED, RECONCILED, false, []), hung, clock)
+    expect(readFileSync(join(staging, LEDGER), 'utf8')).toBe(MERGED)
   }, 60_000)
 })
 
@@ -207,9 +210,29 @@ describe("the engine's other worktree writes are async git activities (#162)", (
     expectLockRetried(events, 'git checkout')
   }, 60_000)
 
-  it("a retried run's worktree reset has a hard timeout: a hung git throws ACTIVITY_TIMEOUT instead of hanging", () => {
+  it("a fenced run's hung checkout stops the run BLOCKED ACTIVITY_TIMEOUT, naming the task", async () => {
     const hung = hungGit()
+    const clock = new FakeClock()
+    const { staging, engine } = stagingRepo({ binary: hung.binary, clock })
+    engine.throwIfAborted = () => undefined
+    const stop = await expectTimesOut(() => engine.fencedRun({ task_id: 'T1', edit_targets: [LEDGER] }, staging, 'echo dirty >> README.md', 'T1-fence'), hung, clock)
+    expect(stop?.taskId).toBe('T1')
+  }, 60_000)
+
+  it("a retried run's worktree reset retries a held index.lock", async () => {
+    const { options, events } = journaled(lockOnceGit(`*" reset "*`))
     const { staging, head } = stagingRepo({})
-    expect(() => restoreWorktree(staging, { head: head(), files: new Map() }, { binary: hung.binary, timeoutMs: 300 })).toThrow(expect.objectContaining({ code: 'ACTIVITY_TIMEOUT' }))
+    writeFileSync(join(staging, 'README.md'), 'partial edit\n')
+    await restoreWorktree(staging, { head: head(), files: new Map() }, options)
+    expect(readFileSync(join(staging, 'README.md'), 'utf8')).toBe('# fixture\n')
+    expectLockRetried(events, 'git reset')
+  }, 60_000)
+})
+
+describe('the support git() read helper has a hard timeout (#162)', () => {
+  it('a hung read is killed past its timeout and throws ACTIVITY_TIMEOUT instead of blocking', () => {
+    const hung = hungGit()
+    const { repo } = stagingRepo({})
+    expect(() => git(repo.root, ['status', '--porcelain'], { binary: hung.binary, timeoutMs: 300 })).toThrow(expect.objectContaining({ code: 'ACTIVITY_TIMEOUT' }))
   }, 60_000)
 })

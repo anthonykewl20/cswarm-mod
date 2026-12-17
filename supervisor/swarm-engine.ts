@@ -111,7 +111,7 @@ import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask, pinMeasurementMode } from './measure-task'
 import type { FetchLike } from './measure-task'
 import type { ActivityClock, RetryPolicy } from './runtime/activity'
-import { gitStep, runGitOp, runGitOpSync } from './runtime/git'
+import { gitStep, runGitOp } from './runtime/git'
 import type { GitOp, GitOptions } from './runtime/git'
 import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
@@ -361,9 +361,9 @@ export type SwarmEngineOptions = {
    */
   modelRetry?: { policy?: RetryPolicy; clock?: ActivityClock; random?: () => number }
   /**
-   * v0.2 (#162): how the engine's own git writes run: the verify-ledger sync, the staging reset and a
-   * fenced run's checkout as async git activities (timeout, lock retry), a retried run's worktree
-   * reset synchronously with the same timeout. Tests inject a fake binary or clock.
+   * v0.2 (#162): how the engine's own git writes run (the verify-ledger sync, the staging reset, a
+   * fenced run's checkout, a retried run's worktree reset): async git activities with a timeout and
+   * lock retry. Tests inject a fake binary or clock.
    */
   gitOptions?: GitOptions
 }
@@ -414,18 +414,15 @@ async function snapshotWorktree(worktree: string): Promise<WorktreeSnapshot> {
  * v0.2 (#19): puts a task worktree back as it was before the run, so a retried attempt never builds
  * on a failed one's partial edits: HEAD and the index reset, untracked files cleaned (ignored ones,
  * the dependency caches, kept), then the run's starting uncommitted work written back.
- *
- * #162: driven by runGitOpSync (a hard timeout, ACTIVITY_TIMEOUT; no lock retry), not runGitOp. It
- * runs inside the agent attempt, under the attempt's activity deadline on the model-retry clock: an
- * awaited git there is time a virtual clock may skip past, so the reset stays synchronous.
+ * #162: an async git activity (timeout, lock retry).
  */
-export function restoreWorktree(worktree: string, snapshot: WorktreeSnapshot, gitOptions: Pick<GitOptions, 'timeoutMs' | 'binary'> = {}): void {
-  runGitOpSync(resetWorktreeOp(worktree, snapshot.head), gitOptions)
+export async function restoreWorktree(worktree: string, snapshot: WorktreeSnapshot, gitOptions: GitOptions = {}): Promise<void> {
+  await runGitOp(resetWorktreeOp(worktree, snapshot.head), gitOptions)
   restoreFiles(worktree, snapshot.files)
 }
 
 // v0.2 (#162): the engine's own git writes, each a GitOp (supervisor/runtime/git): a hung git is
-// killed past its timeout (ACTIVITY_TIMEOUT); driven by runGitOp, a held index.lock is retried.
+// killed past its timeout (ACTIVITY_TIMEOUT), a held index.lock is retried.
 
 function* resetWorktreeOp(worktree: string, head: string): GitOp<void> {
   for (const args of [['reset', '--hard', '--quiet', head], ['clean', '-fdq', '-e', '.swarm']]) {
@@ -1405,7 +1402,7 @@ export class SwarmEngine {
     const transport: AgentTransport = {
       runAgent: async attempt => {
         attempts++
-        if (attempts > 1 && snapshot !== undefined) restoreWorktree(attempt.cwd, snapshot, this.gitOptions)
+        if (attempts > 1 && snapshot !== undefined) await restoreWorktree(attempt.cwd, snapshot, { ...this.gitOptions, signal: this.controller.signal })
         return this.transport.runAgent(attempt)
       },
     }
@@ -3578,7 +3575,7 @@ export class SwarmEngine {
         modified.push(path)
       }
     }
-    await this.engineGit(checkoutPathsOp(worktree, checkout))
+    await this.engineGit(checkoutPathsOp(worktree, checkout), packet.task_id)
     return { exitCode: run.exitCode, timedOut: run.timedOut, modified, removed }
   }
 
@@ -4703,8 +4700,13 @@ export class SwarmEngine {
     const sansCommit = (list: readonly VerifyRow[]): string => canonicalJson(list.map(row => ({ ...row, updated_commit: '' })).sort((a, b) => (a.property_id < b.property_id ? -1 : 1)))
     if (target === mergedText || (before.errors.length === 0 && after.errors.length === 0 && sansCommit(before.rows) === sansCommit(after.rows))) return restore()
     writeFileAtomic(file, target, 0o644)
-    const committed = await this.engineGit(commitLedgerSyncOp(staging, `cswarm(${this.missionId}) verify-ledger sync (wave ${wave})`))
-    if (!committed) restore()
+    let committed = false
+    try {
+      committed = await this.engineGit(commitLedgerSyncOp(staging, `cswarm(${this.missionId}) verify-ledger sync (wave ${wave})`))
+    } finally {
+      // A refused commit, or a git that timed out or was cancelled: _staging keeps the merged bytes.
+      if (!committed) restore()
+    }
   }
 
   /** Proof commands run in `_staging`; whatever they leave behind (not ignored) is dropped so merges stay clean. */
@@ -4715,14 +4717,15 @@ export class SwarmEngine {
   /**
    * v0.2 (#162): runs one of the engine's git writes as an async git activity, cancelled with the run
    * (an abort kills a hung git at once). A git that fails to finish (ACTIVITY_TIMEOUT past its
-   * timeout, GIT_FAILED when it cannot run) stops the run BLOCKED under that code.
+   * timeout, GIT_FAILED when it cannot run) stops the run BLOCKED under that code, naming `taskId`
+   * when a task's step ran it.
    */
-  private async engineGit<T>(op: GitOp<T>): Promise<T> {
+  private async engineGit<T>(op: GitOp<T>, taskId?: string): Promise<T> {
     try {
       return await runGitOp(op, { ...this.gitOptions, signal: this.controller.signal })
     } catch (error) {
       if (this.controller.signal.aborted || !(error instanceof CswarmError)) throw error
-      throw new Stop('BLOCKED', `${error.code}: ${oneLine(error.headline, 300)}`)
+      throw new Stop('BLOCKED', `${error.code}: ${oneLine(error.headline, 300)}`, taskId)
     }
   }
 
