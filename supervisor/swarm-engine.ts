@@ -185,6 +185,7 @@ import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { recordAdvisories, taskAdvisories } from './advisory-stats'
 import { planWaves, receiptPath, recordPlanReceipt, replanRemainingWaves, workerIdOf } from './plan-waves'
+import { revokePlanReceipts } from './planner/activity'
 import { candidateOfPacket } from './planner/normalize'
 import type { NormalizeMeasure } from './planner/normalize'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
@@ -207,6 +208,7 @@ import {
   preInjectedOf,
   reviewRepairCause,
   scopeFilesText,
+  waveReplanContextOf,
 } from './prompts'
 import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorMode, ProofLogExcerpt, ScopeExtension } from './prompts'
 import { SpawnGate } from './spawn-gate'
@@ -1885,6 +1887,8 @@ export class SwarmEngine {
     const lessons = initial.kind === 'WAVE_REPLAN' ? this.lessonsForWave(wave) : repoLessonsBlock(this.repoRoot, [])
     let checkpoint: OrchestratorCheckpoint | undefined
     const admitted = new Map<string, Record<string, unknown>>()
+    // v0.2 E7.4 (#64): tasks this planning wrote a PLAN_RECEIPT for, so a later MUST_SPLIT revokes it.
+    const receipted = new Set<string>()
     // v0.2 E7.5 (#65): a remaining task's receipt is submittable by reference; the plan normalizer re-measures it at the staging head, $0.
     if (initial.kind === 'WAVE_REPLAN') for (const packet of initial.remaining) admitted.set(packet.task_id, candidateOfPacket(packet as unknown as Record<string, unknown>))
     // v0.1.16 audit P2-15: the literal LAST plan_waves / measure_task refusal in time, across continuations.
@@ -1937,6 +1941,16 @@ export class SwarmEngine {
                 const why = `MUST_SPLIT: ${describeSplit(typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>)}`
                 refused(why)
                 this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], why, true)
+                // v0.2 E7.4 (#64): a task measured MUST_SPLIT after an ADMIT no longer holds its receipt: a resumed attempt is not offered it.
+                if (typeof candidate.task_id === 'string' && (admitted.has(candidate.task_id) || receipted.has(candidate.task_id))) {
+                  admitted.delete(candidate.task_id)
+                  receipted.delete(candidate.task_id)
+                  try {
+                    revokePlanReceipts(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, agent_run_id: runId, reason: why })
+                  } catch (error) {
+                    throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured MUST_SPLIT, but revoking its PLAN_RECEIPT in the receipt log failed: ${messageOf(error)}`)
+                  }
+                }
               } else {
                 this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], `ADMIT ${measured.measured_initial} of ${measured.max_initial_allowed}`, false)
                 // v0.2 E7.3 (#63): each ADMIT is a PLAN_RECEIPT event; submit_plan then references it by receipt_hash.
@@ -1944,6 +1958,7 @@ export class SwarmEngine {
                 if (typeof candidate.task_id === 'string' && typeof receiptHash === 'string') {
                   try {
                     recordPlanReceipt(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, receipt_hash: receiptHash, agent_run_id: runId, staging_head: stagingHead, candidate: { ...candidate } })
+                    receipted.add(candidate.task_id)
                   } catch (error) {
                     // The task was ADMITted; only its durable receipt failed, so say so (still loudly).
                     throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured ADMIT, but writing its PLAN_RECEIPT to the receipt log failed: ${messageOf(error)}`)
@@ -2037,6 +2052,9 @@ export class SwarmEngine {
         admitted: [...admitted.values()],
         decisions: typeof packet.next === 'string' ? [...decisions, `next: ${oneLine(packet.next, 200)}`] : decisions,
         ...(mustSplit === undefined ? {} : { must_split: mustSplit }),
+        // v0.2 E7.4 (#64, audit F24): the continuation keeps the remaining tasks, completed ids, seam drift and scaffold.
+        ...(initial.kind === 'WAVE_REPLAN' ? { replan: waveReplanContextOf(initial) } : {}),
+        ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }),
       }
       const summary = { from: runId, admitted: [...admitted.keys()].sort(), decisions: checkpoint.decisions, ...(mustSplit === undefined ? {} : { must_split: mustSplit }) }
       await this.transact(draft => {
