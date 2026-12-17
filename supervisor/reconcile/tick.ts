@@ -6,10 +6,19 @@
 //
 // What a tick reconciles, in order, until nothing changes (a fixpoint):
 //   1. adopt: an activity intent the log leaves open with no effect running here (a dead process's)
-//      is settled. A merge is adopted when git has its commit (`git.mergeCommitOf`), else it and every
-//      other step is settled FAILED ACTIVITY_NOT_APPLIED (TRANSIENT) and runs again;
-//   2. results: a finished run or merge has its recorded outcomes applied to the task machine; a
-//      failed one climbs the retry ladder (RETRY_FRESH, then QUARANTINE);
+//      is settled. A merge is settled as start-up recovery settles it (kernel/recover.ts
+//      `mergeAdoption` over `git.mergeCommitsOf`); a question was asked, so it is DONE
+//      `{ adopted: true }` and never asked again; a plan or run is FAILED ACTIVITY_NOT_APPLIED;
+//   2. results: a finished run or merge has its recorded outcomes applied to the task machine. A
+//      failure is routed by its class (design §3.3: a failure costs one task's retry, not the run):
+//      ACTIVITY_NOT_APPLIED is a restart, not a failure (INTERRUPTED: the ladder step is kept and
+//      the task runs again as a new attempt; a merge or plan runs its key again); USAGE_WINDOW
+//      pauses the milestone (runtime/pause.ts) and runs again once the pause ends, without a climb;
+//      TRANSIENT (runActivity's own retries are spent) and TASK_FAULT climb the ladder (RETRY_FRESH,
+//      then QUARANTINE); PREREQUISITE and SYSTEMIC ask the person (a run: ASK_USER; a merge: the
+//      task stays IN_QUEUE, the queue holds and the question is asked once under `ask-merge`);
+//      INVARIANT quarantines the task and fails the milestone. Retries and backoff inside one
+//      activity are runActivity's (runtime/activity.ts), never the reconciler's;
 //   3. control: the milestone starts (APPROVED -> RUNNING) and pauses or resumes with the usage
 //      window (PAUSED_UNTIL, runtime/pause.ts); unbatched READY tickets are batched (milestone/
 //      batcher.ts over milestone/hints.ts `ledgerHints`); planned batches become tasks (PLANNED);
@@ -22,39 +31,45 @@
 //
 // Activities are ports (`ReconcileActivities`): the executor (#41), the merge queue (E6) and the
 // planner (#64) plug in there. Every one runs journaled (kernel/journal.ts) under
-// `task:<id>:attempt:<n>:<step>` (a batch plans under its batch id), and returns what happened; it
-// never writes task or milestone events itself: the reconciler is the log's only writer of those.
-// A run or merge result is a list of task outcomes, checked against the task table before it is
-// recorded, so a recorded result always applies. What runs in this process (an in-flight map of
-// promises and slot signals) is execution, not state: on a restart it is gone, and step 1 settles it.
+// `task:<id>:attempt:<n>:<step>` (`journalKey`; a batch plans under its batch id), and returns what
+// happened; it never writes task or milestone events itself: the reconciler is the log's only writer
+// of those. A run result is a list of task outcomes, checked against the task table before it is
+// recorded, so a recorded result always applies; a merge result is `{ mergedCommit }`, the shape
+// start-up recovery records. What runs in this process (an in-flight map of promises and slot
+// signals) is execution, not state: on a restart it is gone, and step 1 settles it. A key whose
+// effect ended with nothing recorded (the journal could not write its outcome) is stuck: it is
+// reported and never adopted or launched again by this process.
 //
 // Derived from the log on every tick, never stored: the slot window (+1 per MERGED, halved per
-// failure outcome or PAUSED_UNTIL), each task's `ready_since` (the seq it last became eligible:
-// entered QUEUED/READY or its last dependency merged), the merge queue's order (the seq a task
-// entered IN_QUEUE), the batch ids in use and the pause in force.
+// failure outcome or PAUSED_UNTIL), the priority clock (the number of start decisions so far) and
+// each task's `ready_since` on it (when it last became eligible: entered QUEUED/READY or its last
+// dependency merged), the merge queue's order (the seq a task entered IN_QUEUE), the batch ids in
+// use and the pause in force.
 
 import { cpSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { ErrorClass } from '../../shared/errors'
+import { classifyCode, ErrorClass } from '../../shared/errors'
 import type { CswarmEvent } from '../../shared/events'
 import { SAFE_TASK_ID } from '../../shared/schemas'
 import { applyTaskTransition, isTaskAwaitingStart, nextStatuses, planTaskTransition, taskOutcomeProblem } from '../../shared/status'
 import type { MilestoneStatus, TaskFailure, TaskOutcome, TaskState, TaskStatus, TicketStatus } from '../../shared/status'
 import { openTaskMachine } from '../exec/task-machine'
-import { openJournal, parseJournalKey } from '../kernel/journal'
+import { journalKey, openJournal, parseJournalKey } from '../kernel/journal'
 import type { JournalEntry } from '../kernel/journal'
 import { openEventLog, readEventLog, WRITER_LOCK_FILE } from '../kernel/log'
 import type { EventLog } from '../kernel/log'
 import { TASK_TRANSITION_KIND, TICKET_BATCHED_KIND } from '../kernel/project'
+import { mergeAdoption, mergedCommitOf } from '../kernel/recover'
+import type { MergeRecord } from '../kernel/recover'
 import { planBatches } from '../milestone/batcher'
 import { ledgerHints } from '../milestone/hints'
 import { openMilestoneModel } from '../milestone/model'
 import type { TicketRecord } from '../milestone/model'
 import { systemClock } from '../runtime/activity'
 import type { ActivityClock } from '../runtime/activity'
-import { PAUSE_EVENT_KIND, pauseStateOf } from '../runtime/pause'
+import { openPauseGate, PAUSE_EVENT_KIND, pauseStateOf } from '../runtime/pause'
 import type { PauseState } from '../runtime/pause'
 import { DEFAULT_FAILURE_SCOPE, parkedTasks, planFailureCone } from '../schedule/cones'
 import type { FailureScope } from '../schedule/cones'
@@ -69,10 +84,9 @@ import { CswarmError, messageOf } from '../support'
 import { attemptWorkerId } from '../worktree-manager'
 
 /** Journal steps the reconciler owns; any other open intent (a worker's worktree, a git step) is left to its owner. */
-export const RECONCILE_STEPS = { plan: 'plan', run: 'run', merge: 'merge', ask: 'ask', askPlan: 'ask-plan' } as const
+export const RECONCILE_STEPS = { plan: 'plan', run: 'run', merge: 'merge', ask: 'ask', askPlan: 'ask-plan', askMerge: 'ask-merge' } as const
 
-/** A TRANSIENT failure runs again at most this many times before it is handled as the task's own. */
-export const MAX_TRANSIENT_RERUNS = 3
+const ASK_STEPS: ReadonlySet<string> = new Set([RECONCILE_STEPS.ask, RECONCILE_STEPS.askPlan, RECONCILE_STEPS.askMerge])
 
 /** Fixpoint guard: a tick that keeps changing past this many rounds is a reconciler bug. */
 const MAX_ROUNDS = 1_000
@@ -95,7 +109,7 @@ export type PlannedTask = {
 
 export type BatchPlanResult = { tasks: PlannedTask[] }
 
-/** A run or merge result: the task outcomes, in order, that take the task out of the activity's statuses. */
+/** A run result: the task outcomes, in order, that take the task out of RUNNING and GATED. */
 export type TaskResult = { outcomes: TaskOutcome[] }
 
 export type ReconcileContext = { signal: AbortSignal }
@@ -105,14 +119,14 @@ export type ReconcileActivities = {
   planBatch(input: { batch: string; tickets: TicketRecord[] }, ctx: ReconcileContext): Promise<BatchPlanResult>
   /** Runs one worker attempt and its gates (the executor, #41); `ctx.signal` is the task's slot signal. */
   runTask(input: { task_id: string; batch: string; attempt: number; worker_id: string }, ctx: ReconcileContext): Promise<TaskResult>
-  /** Merges the merge queue's head (E6). */
-  mergeHead(input: { task_id: string; attempt: number }, ctx: ReconcileContext): Promise<TaskResult>
-  /** Asks the person a pending question (a task or a batch plan that needs them). */
-  ask(input: { subject: string; kind: 'task' | 'batch'; attempt: number; failure?: TaskFailure }, ctx: ReconcileContext): Promise<unknown>
+  /** Merges the merge queue's head (E6); a merge it cannot land throws, classed (shared/errors.ts). */
+  mergeHead(input: { task_id: string; attempt: number }, ctx: ReconcileContext): Promise<MergeRecord>
+  /** Asks the person a pending question (a task, a held merge or a batch plan that needs them). */
+  ask(input: { subject: string; kind: 'task' | 'merge' | 'batch'; attempt: number; failure?: TaskFailure }, ctx: ReconcileContext): Promise<unknown>
 }
 
-/** The git refs a tick reads: the merge commit an attempt landed, if any. */
-export type ReconcileGit = { mergeCommitOf(taskId: string, attempt: number): string | undefined }
+/** The git refs a tick reads: the merge commits the staging branch holds for a task, any attempt. */
+export type ReconcileGit = { mergeCommitsOf(taskId: string): readonly string[] }
 
 export type ReconcilerOptions = {
   /** The milestone log, opened by the caller (its single writer). */
@@ -127,6 +141,8 @@ export type ReconcilerOptions = {
   /** Priority's aging threshold (schedule/priority.ts default). */
   maxWait?: number
   clock?: ActivityClock
+  /** Settle open intents a dead process left (default true); a dry run over a copy leaves them. */
+  adopt?: boolean
 }
 
 export type TickReport = {
@@ -139,6 +155,8 @@ export type TickReport = {
   /** Epoch ms of the next timer (the pause's end), when one is set. */
   wake_at?: number
   in_flight: string[]
+  /** Keys whose effect ended with nothing recorded: never adopted or launched again here. */
+  stuck: string[]
   window: number
 }
 
@@ -162,6 +180,24 @@ const isStrings = (value: unknown): value is string[] => Array.isArray(value) &&
 
 function interrupted(key: string): CswarmError {
   return new CswarmError('ACTIVITY_NOT_APPLIED', `${key} was left open by a process that stopped; its effect did not land, so it runs again`)
+}
+
+/** What a failure asks of the reconciler (design §3.3), by its code and class. */
+type Route = 'interrupted' | 'pause' | 'climb' | 'ask' | 'invariant'
+
+function routeOf(failure: TaskFailure): Route {
+  if (failure.code === 'ACTIVITY_NOT_APPLIED') return 'interrupted'
+  switch (failure.class) {
+    case ErrorClass.USAGE_WINDOW:
+      return 'pause'
+    case ErrorClass.PREREQUISITE:
+    case ErrorClass.SYSTEMIC:
+      return 'ask'
+    case ErrorClass.INVARIANT:
+      return 'invariant'
+    default:
+      return 'climb'
+  }
 }
 
 /** A plan result checked against the tasks already planned: ids new and safe, paths strings, the joint graph acyclic. */
@@ -210,12 +246,18 @@ function checkResult(taskId: string, from: TaskState, active: readonly TaskStatu
   return { outcomes: value.outcomes as TaskOutcome[] }
 }
 
-function failureOfEntry(entry: JournalEntry | undefined, fallback: string): TaskFailure {
-  const failure = entry?.failure
-  const errorClass = failure !== undefined && (Object.values(ErrorClass) as string[]).includes(failure.class) ? (failure.class as ErrorClass) : ErrorClass.SYSTEMIC
-  const code = failure?.code ?? fallback
-  const digest = (failure?.message ?? fallback).slice(0, DIGEST_MAX)
-  return { class: errorClass, code, digest }
+/** A FAILED entry's failure, its class from the error table (`classifyCode`: the code, refined by text for wrapper codes). */
+function failureOfEntry(entry: JournalEntry): TaskFailure {
+  const code = entry.failure?.code ?? 'ERROR'
+  const message = entry.failure?.message ?? `${entry.key} failed`
+  return { class: classifyCode(code, message).class, code, digest: message.slice(0, DIGEST_MAX) }
+}
+
+/** A merge result checked: the commit the merge landed. */
+function checkMerge(taskId: string, value: unknown): MergeRecord {
+  const commit = mergedCommitOf(value)
+  if (commit === undefined || taskOutcomeProblem({ type: 'MERGED', commit }) !== undefined) throw new CswarmError('INVALID_ACTIVITY_RESULT', `task ${taskId}: expected { mergedCommit: <commit sha> }`)
+  return { mergedCommit: commit }
 }
 
 /** Opens the reconciler over an open milestone log; everything it knows is read from that log. */
@@ -230,20 +272,25 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   const journal = openJournal(log)
   const slots = new SlotWindow(options.maxSlots === undefined ? {} : { maxSlots: options.maxSlots })
   const flights = new Map<string, Flight>()
+  const stuck = new Set<string>()
 
   // ---- the log, folded (derived facts; rebuilt from the log by every new reconciler) ----
   let seen = 0
-  const transitions = new Map<string, number>()
+  /** The priority clock: start decisions so far (STARTED transitions). */
+  let starts = 0
   /** Task -> status -> the task's transition count when it last entered that status. */
   const entered = new Map<string, Map<TaskStatus, number>>()
+  const transitions = new Map<string, number>()
   const awaitSince = new Map<string, number>()
   const mergedAt = new Map<string, number>()
   const queuedAt = new Map<string, number>()
   const usedBatchIds = new Set<string>()
-  const failures = new Map<string, number>()
+  /** Key -> when its last FAILED record was written (epoch ms). */
+  const failedAt = new Map<string, number>()
   const planned = new Map<string, Planned>()
   const plannedBatches = new Set<string>()
   let pause: PauseState | undefined
+  let pauseSeq = 0
 
   function fold(event: CswarmEvent): void {
     seen = event.seq
@@ -257,11 +304,13 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       const byStatus = entered.get(id) ?? new Map<TaskStatus, number>()
       byStatus.set(to, count)
       entered.set(id, byStatus)
-      if (isTaskAwaitingStart(to) && (from === null || !isTaskAwaitingStart(from))) awaitSince.set(id, event.seq)
+      if (to === 'RUNNING' && from === 'READY') starts += 1
+      if (isTaskAwaitingStart(to) && (from === null || !isTaskAwaitingStart(from))) awaitSince.set(id, starts)
       if (to === 'MERGED') {
-        mergedAt.set(id, event.seq)
+        mergedAt.set(id, starts)
         slots.record('merged')
-      } else if (isRecord(data.outcome) && 'failure' in data.outcome) {
+      } else if (isRecord(data.outcome) && 'failure' in data.outcome && from !== 'RETRYING') {
+        // A spent ladder moves RETRYING -> QUARANTINED with the failure that already counted.
         slots.record('failed')
       }
       if (to === 'IN_QUEUE') queuedAt.set(id, event.seq)
@@ -270,9 +319,10 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     } else if (event.kind === PAUSE_EVENT_KIND) {
       const next = pauseStateOf([event])
       if (next !== undefined) pause = next
+      pauseSeq = event.seq
       slots.record('rate_limited')
     } else if (event.kind === 'ACTIVITY_FAILED') {
-      failures.set(event.key, (failures.get(event.key) ?? 0) + 1)
+      failedAt.set(event.key, Date.parse(event.at))
     } else if (event.kind === 'ACTIVITY_DONE') {
       const parts = parseJournalKey(event.key)
       if (parts?.step === RECONCILE_STEPS.plan && isRecord(data.result) && Array.isArray(data.result.tasks)) {
@@ -289,8 +339,21 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   // ---- views ----
   const states = (): Record<string, TaskState> => machine.states()
   const isPaused = (): boolean => pause !== undefined && pause.until > clock.now()
-  const keyOf = (id: string, attempt: number, step: string): string => `task:${id}:attempt:${attempt}:${step}`
-  const retryable = (key: string, entry: JournalEntry | undefined): boolean => entry?.state === 'FAILED' && entry.failure?.class === ErrorClass.TRANSIENT && (failures.get(key) ?? 0) <= MAX_TRANSIENT_RERUNS
+  const ledgerOf = (): NonNullable<ReturnType<typeof model.state>> => model.state() as NonNullable<ReturnType<typeof model.state>>
+  /** A usage-window failure some pause covers: one written after it, or one that outlasted it. */
+  const pauseCovers = (entry: JournalEntry): boolean => pause !== undefined && (pauseSeq > (entry.settledSeq ?? 0) || pause.until > (failedAt.get(entry.key) ?? Infinity))
+  /** A FAILED plan, merge or question runs its key again: after a restart, or once the pause its usage window opened has ended. */
+  const mayRerun = (entry: JournalEntry): boolean => {
+    if (entry.state !== 'FAILED') return false
+    const route = routeOf(failureOfEntry(entry))
+    return route === 'interrupted' || (route === 'pause' && pauseCovers(entry) && !isPaused())
+  }
+  /** May `key` start now: never started, or failed in a way that runs it again; never while running or stuck. */
+  const mayLaunch = (key: string): boolean => {
+    if (flights.has(key) || stuck.has(key) || launchedThisTick.has(key)) return false
+    const entry = journal.entry(key)
+    return entry === undefined || mayRerun(entry)
+  }
 
   let dagCache: { size: number; dag: TaskDag } | undefined
   function dag(): TaskDag {
@@ -334,7 +397,11 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     startedThisTick.push(key)
     const settled = journal.withIntent(key, () => effect(effectSignal)).then(
       () => undefined,
-      () => undefined,
+      () => {
+        // A rejection the journal recorded is the activity's failure: the next tick routes it. One
+        // it could not record leaves the intent open with an effect that may have happened: stuck.
+        if (journal.entry(key)?.state !== 'FAILED') stuck.add(key)
+      },
     )
     const promise = settled.finally(() => {
       flights.delete(key)
@@ -343,20 +410,59 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     flights.set(key, { promise, ...(controller === undefined ? {} : { controller }) })
   }
 
-  /** A failed run climbs the ladder: RETRY_FRESH while it may, then QUARANTINE. */
-  function climb(id: string, state: TaskState, failure: TaskFailure): void {
-    if (state.ladder_step < 2) {
-      machine.apply(id, { type: 'RETRY_FRESH', failure })
-      return
-    }
-    // The ladder is spent. IN_QUEUE has no move to QUARANTINED: it goes through RETRYING.
+  /** The ladder is spent or the failure is final: QUARANTINE (IN_QUEUE has no move there; it goes through RETRYING). */
+  function quarantine(id: string, state: TaskState, failure: TaskFailure): void {
     if (state.status === 'IN_QUEUE') machine.apply(id, { type: 'RETRY_FRESH', failure })
     machine.apply(id, { type: 'QUARANTINE', failure })
   }
 
-  function applyRecorded(id: string, state: TaskState, anchor: TaskStatus, entry: JournalEntry): void {
+  /** A failed run or merge climbs the ladder: RETRY_FRESH while it may, then QUARANTINE. */
+  function climb(id: string, state: TaskState, failure: TaskFailure): void {
+    if (state.ladder_step < 2) machine.apply(id, { type: 'RETRY_FRESH', failure })
+    else quarantine(id, state, failure)
+  }
+
+  /** Opens (or finds) the pause a usage-window failure asks for. */
+  function pauseFor(entry: JournalEntry): void {
+    if (pauseCovers(entry)) return
+    const failure = entry.failure as NonNullable<JournalEntry['failure']>
+    openPauseGate({ clock, log }).pause(classifyCode(failure.code, failure.message), failure.message)
+    catchUp()
+  }
+
+  /** Routes a failed run or merge (see the header). `entry` is FAILED, or undefined for a run with no intent at all. */
+  function routeFailure(id: string, state: TaskState, entry: JournalEntry | undefined): void {
+    if (entry === undefined) {
+      machine.apply(id, { type: 'INTERRUPTED', reason: `task:${id}:attempt:${state.attempt}:run never started: the process stopped first` })
+      return
+    }
+    const failure = failureOfEntry(entry)
+    const merging = state.status === 'IN_QUEUE'
+    switch (routeOf(failure)) {
+      case 'interrupted':
+        // A merge runs its key again (launchMerge); a run starts again as a new attempt.
+        if (!merging) machine.apply(id, { type: 'INTERRUPTED', reason: failure.digest })
+        return
+      case 'pause':
+        pauseFor(entry)
+        if (!merging) machine.apply(id, { type: 'INTERRUPTED', reason: failure.digest })
+        return
+      case 'ask':
+        // A held merge waits IN_QUEUE: its question is asked under `ask-merge` (launchAsks).
+        if (!merging) machine.apply(id, { type: 'ASK_USER', failure })
+        return
+      case 'invariant':
+        quarantine(id, state, failure)
+        setMilestone('FAILED', `task ${id}: ${failure.code}`)
+        return
+      case 'climb':
+        climb(id, state, failure)
+    }
+  }
+
+  function applyRecorded(id: string, state: TaskState, entry: JournalEntry): void {
     const outcomes = isRecord(entry.result) && Array.isArray(entry.result.outcomes) ? (entry.result.outcomes as TaskOutcome[]) : []
-    const base = entered.get(id)?.get(anchor) ?? state.transitions
+    const base = entered.get(id)?.get('RUNNING') ?? state.transitions
     for (const outcome of outcomes.slice(Math.max(0, state.transitions - base))) machine.apply(id, outcome)
     const after = machine.state(id) as TaskState
     if (after.status === state.status && after.transitions === state.transitions) {
@@ -366,31 +472,46 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   }
 
   function adopt(): void {
-    for (const entry of journal.unresolved()) {
-      if (flights.has(entry.key)) continue
+    const open = journal.unresolved()
+    for (const entry of open) {
+      if (flights.has(entry.key) || stuck.has(entry.key)) continue
       const parts = parseJournalKey(entry.key)
       if (parts === undefined || !(Object.values(RECONCILE_STEPS) as string[]).includes(parts.step)) continue
-      const commit = parts.step === RECONCILE_STEPS.merge ? options.git?.mergeCommitOf(parts.taskId, parts.attempt) : undefined
-      if (commit !== undefined) journal.settle(entry.key, { state: 'DONE', result: { outcomes: [{ type: 'MERGED', commit }] } })
-      else journal.settle(entry.key, { state: 'FAILED', error: interrupted(entry.key) })
+      if (parts.step === RECONCILE_STEPS.merge) {
+        const outcome = mergeAdoption(journal, entry, open, options.git?.mergeCommitsOf(parts.taskId) ?? [], 'the staging branch')
+        // Ambiguous (two candidate commits, or two open merges of the task): a person decides.
+        if (outcome === undefined) stuck.add(entry.key)
+        else journal.settle(entry.key, outcome)
+      } else if (ASK_STEPS.has(parts.step)) {
+        // The question went out when its intent was written: it is never asked twice.
+        journal.settle(entry.key, { state: 'DONE', result: { adopted: true } })
+      } else {
+        journal.settle(entry.key, { state: 'FAILED', error: interrupted(entry.key) })
+      }
     }
   }
 
   function results(): void {
     for (const [id, state] of Object.entries(states())) {
       if (state.status === 'RUNNING' || state.status === 'GATED') {
-        const key = keyOf(id, state.attempt, RECONCILE_STEPS.run)
+        const key = journalKey(id, state.attempt, RECONCILE_STEPS.run)
         if (flights.has(key)) continue
         const entry = journal.entry(key)
-        if (entry?.state === 'DONE') applyRecorded(id, state, 'RUNNING', entry)
-        else if (entry?.state === 'FAILED') climb(id, state, failureOfEntry(entry, 'ACTIVITY_FAILED'))
-        else if (entry === undefined) climb(id, state, failureOfEntry(undefined, 'ACTIVITY_NOT_APPLIED'))
+        if (entry?.state === 'DONE') applyRecorded(id, state, entry)
+        else if (entry === undefined || entry.state === 'FAILED') routeFailure(id, state, entry)
       } else if (state.status === 'IN_QUEUE') {
-        const key = keyOf(id, state.attempt, RECONCILE_STEPS.merge)
+        const key = journalKey(id, state.attempt, RECONCILE_STEPS.merge)
         if (flights.has(key)) continue
         const entry = journal.entry(key)
-        if (entry?.state === 'DONE') applyRecorded(id, state, 'IN_QUEUE', entry)
-        else if (entry?.state === 'FAILED' && !retryable(key, entry)) climb(id, state, failureOfEntry(entry, 'ACTIVITY_FAILED'))
+        if (entry?.state === 'DONE') {
+          const commit = mergedCommitOf(entry.result)
+          if (commit !== undefined && taskOutcomeProblem({ type: 'MERGED', commit }) === undefined) machine.apply(id, { type: 'MERGED', commit })
+          else climb(id, state, { class: ErrorClass.TASK_FAULT, code: 'INVALID_ACTIVITY_RESULT', digest: `${key} is done but names no merged commit` })
+        } else if (entry?.state === 'FAILED' && !mayRerun(entry)) {
+          const route = routeOf(failureOfEntry(entry))
+          if (route === 'pause') pauseFor(entry)
+          else if (route !== 'ask' && route !== 'interrupted') routeFailure(id, state, entry)
+        }
       }
     }
   }
@@ -423,14 +544,12 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
 
     // Batches for unbatched READY tickets (only while running: approval gates the work).
     if (running) {
-      const ledger = model.state() as NonNullable<ReturnType<typeof model.state>>
+      const ledger = ledgerOf()
       for (const batch of planBatches(Object.values(ledger.tickets), ledgerHints(ledger), usedBatchIds).batches) model.assignBatch(batch.tickets, batch.id)
     }
 
     // Planned batches become tasks; their tickets start running.
-    const tickets = Object.values((model.state() as NonNullable<ReturnType<typeof model.state>>).tickets)
-    for (const [batch, members] of batchesOf(tickets)) {
-      const key = keyOf(batch, 1, RECONCILE_STEPS.plan)
+    for (const [batch, members] of batchesOf(Object.values(ledgerOf().tickets))) {
       if (plannedBatches.has(batch)) {
         for (const task of planned.values()) if (task.batch === batch && machine.state(task.task_id) === undefined) machine.apply(task.task_id, { type: 'PLANNED' })
         for (const ticket of members) {
@@ -438,10 +557,15 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
           moveTicket(ticket.number, 'PLANNING')
           moveTicket(ticket.number, 'RUNNING', `batch ${batch} planned`)
         }
-      } else if (!flights.has(key)) {
-        const entry = journal.entry(key)
-        if (entry?.state === 'FAILED' && !retryable(key, entry)) for (const ticket of members) moveTicket(ticket.number, 'NEEDS_USER', `batch ${batch} plan failed: ${entry.failure?.code ?? 'ERROR'}`)
+        continue
       }
+      const key = journalKey(batch, 1, RECONCILE_STEPS.plan)
+      if (flights.has(key)) continue
+      const entry = journal.entry(key)
+      if (entry?.state !== 'FAILED') continue
+      const route = routeOf(failureOfEntry(entry))
+      if (route === 'pause') pauseFor(entry)
+      else if (route !== 'interrupted') for (const ticket of members) moveTicket(ticket.number, 'NEEDS_USER', `batch ${batch} plan failed: ${entry.failure?.code ?? 'ERROR'}`)
     }
 
     // Failure cones, readiness and due retries.
@@ -453,6 +577,9 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       if (status !== 'QUARANTINED' && status !== 'NEEDS_USER') continue
       const cone = planFailureCone(graph, { task_states: current }, id, scope)
       for (const member of cone.cancel) {
+        // A merge in flight is not stopped half-way: the member is cancelled, if still due, once it settles.
+        const merging = [...flights.keys()].some(key => parseJournalKey(key)?.taskId === member && parseJournalKey(key)?.step === RECONCILE_STEPS.merge)
+        if (merging) continue
         machine.apply(member, { type: 'CANCEL', reason: cone.reason })
         slots.abort(member, cone.reason)
         for (const [key, flight] of flights) if (parseJournalKey(key)?.taskId === member) flight.controller?.abort(cone.reason)
@@ -467,7 +594,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
 
     // Tickets follow their tasks.
     current = states()
-    for (const ticket of Object.values((model.state() as NonNullable<ReturnType<typeof model.state>>).tickets)) {
+    for (const ticket of Object.values(ledgerOf().tickets)) {
       if ((ticket.status !== 'RUNNING' && ticket.status !== 'IN_QUEUE') || ticket.batch === null || !plannedBatches.has(ticket.batch)) continue
       const statuses = tasksOfTicket(ticket).map(task => current[task.task_id]?.status)
       if (statuses.includes('QUARANTINED')) moveTicket(ticket.number, 'QUARANTINED', 'a task was quarantined')
@@ -481,13 +608,10 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   }
 
   function launchPlans(): void {
-    const tickets = Object.values((model.state() as NonNullable<ReturnType<typeof model.state>>).tickets)
-    for (const [batch, members] of batchesOf(tickets)) {
-      const key = keyOf(batch, 1, RECONCILE_STEPS.plan)
-      if (plannedBatches.has(batch) || flights.has(key) || launchedThisTick.has(key)) continue
+    for (const [batch, members] of batchesOf(Object.values(ledgerOf().tickets))) {
+      const key = journalKey(batch, 1, RECONCILE_STEPS.plan)
+      if (plannedBatches.has(batch) || !mayLaunch(key)) continue
       if (!members.every(ticket => ticket.status === 'READY' || ticket.status === 'PLANNING')) continue
-      const entry = journal.entry(key)
-      if (entry !== undefined && !retryable(key, entry)) continue
       for (const ticket of members) moveTicket(ticket.number, 'PLANNING', `batch ${batch} planning`)
       const input = { batch, tickets: members.map(ticket => model.ticket(ticket.number) as TicketRecord) }
       launch(key, async signal => checkPlan(batch, await activities.planBatch(input, { signal }), planned))
@@ -495,6 +619,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   }
 
   function launchRuns(parked: ReadonlyMap<string, string>): void {
+    catchUp()
     const graph = dag()
     const view = (): ReadyProjection => {
       const out: Record<string, TaskState> = {}
@@ -510,7 +635,8 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       return derived
     }
     const priority = (projection: ReadyProjection): PriorityInput => {
-      const now = log.nextSeq
+      // The clock is the start decisions so far: every start below is folded before the next pick.
+      const now = starts
       const risk = new Map([...planned.values()].filter(task => task.risk !== undefined).map(task => [task.task_id, task.risk as number]))
       return { now, ready_since: trackReadySince(since(projection), graph, projection, now), risk, ...(options.maxWait === undefined ? {} : { max_wait: options.maxWait }) }
     }
@@ -522,9 +648,10 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
         const slot = slots.acquire(id)
         const attempt = (machine.state(id)?.attempt ?? 0) + 1
         const state = machine.apply(id, { type: 'STARTED', worker_id: attemptWorkerId(id, attempt) })
+        catchUp()
         const input = { task_id: id, batch: (planned.get(id) as Planned).batch, attempt, worker_id: attemptWorkerId(id, attempt) }
         launch(
-          keyOf(id, attempt, RECONCILE_STEPS.run),
+          journalKey(id, attempt, RECONCILE_STEPS.run),
           async signal => checkResult(id, state, ['RUNNING', 'GATED'], await activities.runTask(input, { signal })),
           slot.signal,
           () => slots.release(id),
@@ -541,40 +668,40 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       .sort((a, b) => (queuedAt.get(a.task_id) ?? 0) - (queuedAt.get(b.task_id) ?? 0) || (a.task_id < b.task_id ? -1 : 1))
     const head = queue[0]
     if (head === undefined) return
-    const key = keyOf(head.task_id, head.attempt, RECONCILE_STEPS.merge)
-    if (flights.has(key) || launchedThisTick.has(key)) return
-    const entry = journal.entry(key)
-    if (entry !== undefined && !retryable(key, entry)) return
-    launch(key, async signal => checkResult(head.task_id, head, ['IN_QUEUE'], await activities.mergeHead({ task_id: head.task_id, attempt: head.attempt }, { signal })))
+    // One merge at a time, in queue order: a head that waits (in flight, held for a question) holds the queue.
+    const key = journalKey(head.task_id, head.attempt, RECONCILE_STEPS.merge)
+    if (!mayLaunch(key)) return
+    launch(key, async signal => checkMerge(head.task_id, await activities.mergeHead({ task_id: head.task_id, attempt: head.attempt }, { signal })))
   }
 
   function launchAsks(): void {
     const ask = (key: string, input: Parameters<ReconcileActivities['ask']>[0]): void => {
-      if (flights.has(key) || launchedThisTick.has(key)) return
-      const entry = journal.entry(key)
-      if (entry !== undefined && !retryable(key, entry)) return
-      launch(key, signal => activities.ask(input, { signal }))
+      if (mayLaunch(key)) launch(key, signal => activities.ask(input, { signal }))
     }
     for (const [id, state] of Object.entries(states())) {
-      if (state.status !== 'NEEDS_USER') continue
-      ask(keyOf(id, Math.max(1, state.attempt), RECONCILE_STEPS.ask), { subject: id, kind: 'task', attempt: state.attempt, ...(state.failure === undefined ? {} : { failure: state.failure }) })
+      if (state.status === 'NEEDS_USER') {
+        ask(journalKey(id, Math.max(1, state.attempt), RECONCILE_STEPS.ask), { subject: id, kind: 'task', attempt: state.attempt, ...(state.failure === undefined ? {} : { failure: state.failure }) })
+      } else if (state.status === 'IN_QUEUE') {
+        const merge = journal.entry(journalKey(id, state.attempt, RECONCILE_STEPS.merge))
+        if (merge?.state !== 'FAILED' || routeOf(failureOfEntry(merge)) !== 'ask') continue
+        ask(journalKey(id, state.attempt, RECONCILE_STEPS.askMerge), { subject: id, kind: 'merge', attempt: state.attempt, failure: failureOfEntry(merge) })
+      }
     }
-    const tickets = Object.values((model.state() as NonNullable<ReturnType<typeof model.state>>).tickets)
-    for (const [batch, members] of batchesOf(tickets)) {
+    for (const [batch, members] of batchesOf(Object.values(ledgerOf().tickets))) {
       if (plannedBatches.has(batch) || !members.some(ticket => ticket.status === 'NEEDS_USER')) continue
-      const plan = journal.entry(keyOf(batch, 1, RECONCILE_STEPS.plan))
+      const plan = journal.entry(journalKey(batch, 1, RECONCILE_STEPS.plan))
       if (plan?.state !== 'FAILED') continue
-      ask(keyOf(batch, 1, RECONCILE_STEPS.askPlan), { subject: batch, kind: 'batch', attempt: 1, failure: failureOfEntry(plan, 'ACTIVITY_FAILED') })
+      ask(journalKey(batch, 1, RECONCILE_STEPS.askPlan), { subject: batch, kind: 'batch', attempt: 1, failure: failureOfEntry(plan) })
     }
   }
 
   function round(): void {
     catchUp()
-    adopt()
+    if (options.adopt !== false) adopt()
     results()
-    const { launch: mayLaunch, parked } = control()
+    const { launch: mayStart, parked } = control()
     if (model.state() === null) return
-    if (mayLaunch) {
+    if (mayStart) {
       launchPlans()
       launchRuns(parked)
       launchMerge()
@@ -602,6 +729,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       paused,
       ...(paused ? { wake_at: (pause as PauseState).until } : {}),
       in_flight: [...flights.keys()].sort(),
+      stuck: [...stuck].sort(),
       window: slots.window,
     }
   }
@@ -649,7 +777,8 @@ export function dryRunTick(milestoneDir: string, options: { maxSlots?: number; f
     cpSync(milestoneDir, copy, { recursive: true, filter: source => !source.endsWith(`/${WRITER_LOCK_FILE}`) })
     const log = openEventLog(copy, { runId: 'dry-run-tick' })
     try {
-      return openReconciler({ log, activities: recordingActivities(), ...options }).tick()
+      // Intents a live process holds open are its own: a dry run neither settles nor re-runs them.
+      return openReconciler({ log, activities: recordingActivities(), adopt: false, ...options }).tick()
     } finally {
       log.close()
     }
