@@ -172,7 +172,8 @@ export type RestartKind = 'run' | 'resume' | 'finished'
 
 /**
  * What a person does after the kill: no board yet (killed before its first record) runs the mission
- * again; a board that already reached DONE needs nothing; any other board is resumed (`cswarm resume`).
+ * again; any board is resumed (`cswarm resume`): one that already reached DONE is `finished` (its
+ * start-up recovery releases what the killed run left, and the resume is refused), any other goes on.
  */
 export function restartKindOf(root: string): RestartKind {
   if (!boardExists(root)) return 'run'
@@ -196,7 +197,7 @@ export async function killChildMain(argv: readonly string[]): Promise<void> {
   }
   const restart = restartKindOf(root)
   try {
-    const result = restart === 'run' ? await engine.runMission(milestoneMission()) : restart === 'resume' ? await engine.resume() : undefined
+    const result = restart === 'run' ? await engine.runMission(milestoneMission()) : restart === 'resume' ? await engine.resume() : await resumeFinished(engine)
     process.stdout.write(`${JSON.stringify({ restart, status: result?.status ?? readBoard(root).status })}\n`)
   } catch (error) {
     // A refused restart: its code is the outcome (the stack goes to stderr).
@@ -204,6 +205,21 @@ export async function killChildMain(argv: readonly string[]): Promise<void> {
     process.stderr.write(`${(error as Error).stack ?? String(error)}\n`)
     process.exitCode = 1
   }
+}
+
+/**
+ * #228: `cswarm resume` on a finished board. Its start-up recovery releases what a run killed after
+ * its DONE write left; the board itself is refused as finished (BOARD_NOT_RESUMABLE), the one answer
+ * expected here.
+ */
+async function resumeFinished(engine: ReturnType<typeof engineFor>): Promise<undefined> {
+  try {
+    await engine.resume()
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== 'BOARD_NOT_RESUMABLE') throw error
+    return undefined
+  }
+  throw new Error('a finished board was resumed')
 }
 
 /**
