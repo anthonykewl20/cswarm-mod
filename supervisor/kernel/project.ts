@@ -14,12 +14,21 @@
 // very bytes board-store writes.
 //
 // Views: a single-mission run is a one-batch milestone (§3.1), so the milestone, batch and task
-// views are derived from the legacy board for now. MILESTONE_*/TICKET_* (#72) and TASK_* (#39)
-// events add their own reducers here; a kind this module does not know only advances `seq`.
+// views are derived from the legacy board for now. MILESTONE_*/TICKET_* (#72) events add their own
+// reducers here; a kind this module does not know only advances `seq`.
+//
+// Task machine (#39): each TASK_TRANSITION event is one v0.2 task move (shared/status.ts
+// TaskTransition). `task_states` holds every task's status, attempt and retry-ladder step, folded by
+// the same `applyTaskTransition` the machine (supervisor/exec/task-machine.ts) planned the move with,
+// so a replayed log never holds a move the table refuses: an illegal one throws INVARIANT, a
+// malformed one ProjectionError.
 
 import type { CswarmEvent } from '../../shared/events'
+import { applyTaskTransition, TaskOutcomeError } from '../../shared/status'
+import type { TaskState } from '../../shared/status'
 
 export const BOARD_WRITE_KIND = 'BOARD_WRITE'
+export const TASK_TRANSITION_KIND = 'TASK_TRANSITION'
 export const PROJECTION_CACHE_SCHEMA = 'cswarm-projection/1'
 /** The most UTF-8 bytes of ops one BOARD_WRITE event carries (the event cap is 256 KiB with its envelope). */
 export const BOARD_WRITE_OPS_BUDGET = 192 * 1024
@@ -54,6 +63,8 @@ export type ProjectionState = {
   board: JsonObject | null
   /** A BOARD_WRITE group still missing parts. */
   pending: PendingWrite | null
+  /** v0.2 task machine states by task id, from TASK_TRANSITION events. */
+  task_states: Record<string, TaskState>
 } & Views
 
 /** The refusal a malformed projection input raises; board-store maps it to a CswarmError. */
@@ -66,7 +77,7 @@ export class ProjectionError extends Error {
 }
 
 export function emptyProjection(): ProjectionState {
-  return { seq: 0, board: null, pending: null, milestone: null, batch: null, tasks: {} }
+  return { seq: 0, board: null, pending: null, task_states: {}, milestone: null, batch: null, tasks: {} }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -335,13 +346,33 @@ function reduceBoardWrite(state: ProjectionState, event: CswarmEvent): Projectio
   if (pending.ops.length < pending.parts) return { ...state, seq: event.seq, pending }
   const board = applyOps(state.board, pending.ops.flat())
   if (!isObject(board)) throw new ProjectionError(`event ${event.seq} ${BOARD_WRITE_KIND}: the board is not an object`)
-  return { seq: event.seq, board, pending: null, ...viewsOfBoard(board) }
+  return { seq: event.seq, board, pending: null, task_states: state.task_states ?? {}, ...viewsOfBoard(board) }
+}
+
+function reduceTaskTransition(state: ProjectionState, event: CswarmEvent): ProjectionState {
+  const data = event.data as Record<string, unknown>
+  const taskId = data.task_id
+  if (typeof taskId !== 'string') throw new ProjectionError(`event ${event.seq} ${TASK_TRANSITION_KIND}: expected a task_id`)
+  // A state saved before #39 has no task_states.
+  const known = state.task_states ?? {}
+  const current = Object.prototype.hasOwnProperty.call(known, taskId) ? known[taskId] : undefined
+  let next: TaskState
+  try {
+    next = applyTaskTransition(current, data)
+  } catch (error) {
+    if (error instanceof TaskOutcomeError) throw new ProjectionError(`event ${event.seq} ${TASK_TRANSITION_KIND}: ${error.message}`)
+    throw error
+  }
+  const taskStates: Record<string, TaskState> = { ...known }
+  Object.defineProperty(taskStates, taskId, { value: next, writable: true, enumerable: true, configurable: true })
+  return { ...state, seq: event.seq, task_states: taskStates }
 }
 
 /** One event applied to a state: pure, never mutates either argument. */
 export function reduce(state: ProjectionState, event: CswarmEvent): ProjectionState {
   if (event.seq <= state.seq) return state
   if (event.kind === BOARD_WRITE_KIND) return reduceBoardWrite(state, event)
+  if (event.kind === TASK_TRANSITION_KIND) return reduceTaskTransition(state, event)
   return { ...state, seq: event.seq }
 }
 
