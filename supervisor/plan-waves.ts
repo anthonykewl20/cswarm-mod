@@ -516,14 +516,22 @@ export function normalizeResource(resource: string): string {
   return parsed.ok ? parsed.filePath : resource.trim().toLowerCase()
 }
 
-type Footprint = { edits: Set<string>; reads: Set<string>; exclusive: Set<string> }
+/** What a task writes (edit targets), reads (line ranges stripped) and claims (exclusive resources, normalized). */
+export type Footprint = { edits: Set<string>; reads: Set<string>; exclusive: Set<string> }
+
+/** The paths and resources a task's packet names, as `tasksConflict` compares them. */
+export type FootprintFields = { edit_targets: readonly string[]; read_only_refs: readonly string[]; exclusive_resources?: readonly string[] }
+
+export function fileFootprint(fields: FootprintFields): Footprint {
+  return {
+    edits: new Set(fields.edit_targets),
+    reads: new Set(fields.read_only_refs.map(stripLineRange)),
+    exclusive: new Set((fields.exclusive_resources ?? []).map(normalizeResource)),
+  }
+}
 
 function footprintOf(task: Candidate): Footprint {
-  return {
-    edits: new Set(task.payload.edit_targets),
-    reads: new Set(task.payload.read_only_refs.map(stripLineRange)),
-    exclusive: new Set((task.exclusive_resources ?? []).map(normalizeResource)),
-  }
+  return fileFootprint({ ...task.payload, ...(task.exclusive_resources === undefined ? {} : { exclusive_resources: task.exclusive_resources }) })
 }
 
 function intersects(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
