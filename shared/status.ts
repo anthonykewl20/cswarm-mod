@@ -285,6 +285,19 @@ export function isUnfinishedTaskProgress(status: TaskProgressStatus): boolean {
   return status === 'QUEUED' || status === 'ACTIVE' || status === 'VERIFYING' || status === 'FIXING'
 }
 
+/** A v0.2 task that has not started (QUEUED, or READY and waiting for a slot): the scheduler may start it (#46). */
+export function isTaskAwaitingStart(status: TaskStatus): boolean {
+  return status === 'QUEUED' || status === 'READY'
+}
+
+/**
+ * A v0.2 task that started and has not finished (RUNNING, GATED, IN_QUEUE, RETRYING,
+ * REDECOMPOSING): its footprint is taken, so no overlapping task may start (#46, design §3.7).
+ */
+export function holdsTaskFootprint(status: TaskStatus): boolean {
+  return isActive('task', status) && !isTaskAwaitingStart(status)
+}
+
 // ---------------------------------------------------------------------------------------------
 // UI phases
 
