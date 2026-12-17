@@ -14,6 +14,9 @@
 //   - a dirty `.swarm/wt/_staging` (a half-made merge, a verify probe's leftovers) is put back at its
 //     own HEAD, after its changes are saved to a patch under .swarm/logs/;
 //   - with a journal, the open intents are settled from what git shows (journal.settle).
+// A finished board (DONE) is not resumed, so recoverAtStart never runs on it; releaseFinishedStaging
+// (#228) removes the `.swarm/wt/_staging` worktree a supervisor killed between its DONE board write and
+// its own teardown left, as that teardown would have: swarm/<id> and the board stay as they are.
 // Nothing outside `.swarm/wt/*`, `swarm-wt/<id>/*` and the staging worktree is touched; the user's
 // branches and checkout never are. With a live owner nothing is adopted, restored or removed.
 //
@@ -22,11 +25,12 @@
 // judgeStagingMerges is the read-only part: a refusal before any setup.
 // Recovery is idempotent: a second run finds nothing to do and writes nothing.
 
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 import type { BoardState, TaskPacket } from '../../shared/schemas'
-import { isSupervisorAlive, updateBoard } from '../board-store'
+import { isSupervisorAlive, readBoard, updateBoard, withBoardLock } from '../board-store'
+import { git } from '../runtime/git'
 import { CswarmError } from '../support'
 import {
   abortAndCleanupWorker,
@@ -37,7 +41,10 @@ import {
   restoreDirtyStaging,
   saveWorkerBranchDiff,
   parseAttemptWorkerId,
+  stagingBranchName,
   stagingMerges,
+  stagingWorktreePath,
+  teardownStagingWorktree,
   workerBranchName,
   workerForkPoint,
   workerWorktreePath,
@@ -197,6 +204,43 @@ export async function judgeStagingMerges(input: JudgeInput): Promise<MergeJudgem
     )
   }
   return { merges, adoptable }
+}
+
+/**
+ * #228: the staging worktree of a finished (DONE) board, removed as the run's own release does
+ * (`teardownStagingWorktree`, which keeps swarm/<id>). `board` is what the caller saw; it is read
+ * again under the board lock (a concurrent run archives a board and writes its own under that lock),
+ * and only the same mission, still DONE, with no other live owner, whose `_staging` has its own
+ * `swarm/<id>` checked out, is released. Nothing else is touched and the board is not written.
+ * Returns the repo-relative path removed, or undefined when there was nothing of this board's to remove.
+ */
+export async function releaseFinishedStaging(input: { repoRoot: string; board: BoardState }): Promise<string | undefined> {
+  const { repoRoot } = input
+  const missionId = input.board.mission.mission_id
+  const path = stagingWorktreePath(repoRoot)
+  if (input.board.status !== 'DONE' || !existsSync(path)) return undefined
+  return withBoardLock(repoRoot, async () => {
+    const board = readBoard(repoRoot)
+    if (board.status !== 'DONE' || board.mission.mission_id !== missionId) return undefined
+    if (board.supervisor_pid !== undefined && board.supervisor_pid !== process.pid && isSupervisorAlive(board)) return undefined
+    if ((await checkedOutBranchOf(repoRoot, path)) !== `refs/heads/${stagingBranchName(missionId)}`) return undefined
+    const { removedWorktree } = await teardownStagingWorktree(repoRoot, missionId)
+    return removedWorktree ? relative(repoRoot, path) : undefined
+  })
+}
+
+/** The branch git lists as checked out in the worktree at `path` (`refs/heads/...`); undefined for none or a detached one. */
+async function checkedOutBranchOf(repoRoot: string, path: string): Promise<string | undefined> {
+  const out = await git({ cwd: repoRoot, args: ['worktree', 'list', '--porcelain'] })
+  if (out.status !== 0) return undefined
+  const real = (at: string): string => (existsSync(at) ? realpathSync(at) : at)
+  const want = real(path)
+  for (const block of out.stdout.split('\n\n')) {
+    const lines = block.split('\n')
+    const at = lines.find(line => line.startsWith('worktree '))?.slice('worktree '.length)
+    if (at !== undefined && real(at) === want) return lines.find(line => line.startsWith('branch '))?.slice('branch '.length)
+  }
+  return undefined
 }
 
 /** Reconciles git with the board (and the journal, when given); see the header. */

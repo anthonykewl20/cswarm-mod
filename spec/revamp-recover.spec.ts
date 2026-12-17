@@ -13,12 +13,13 @@ import type { TaskPacket } from '../shared/schemas'
 import { boardLogDir, readBoard, updateBoard } from '../supervisor/board-store'
 import { openJournal } from '../supervisor/kernel/journal'
 import { lastEventSeq, openEventLog } from '../supervisor/kernel/log'
-import { recoverAtStart, recoveryChanged } from '../supervisor/kernel/recover'
+import { recoverAtStart, recoveryChanged, releaseFinishedStaging } from '../supervisor/kernel/recover'
 import type { RecoveryReport } from '../supervisor/kernel/recover'
 import { loadVerifiedPackets } from '../supervisor/packet-store'
 import { SUPERVISOR_GIT_EMAIL, commitWorkerEditTargets, createWorkerWorktree, initStagingWorktree, mergeWorkerIntoStaging, stagingWorktreePath, workerBranchName, workerWorktreePath } from '../supervisor/worktree-manager'
 import { ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import { cleanupTemp, expectFailure, tempDir } from './helpers'
+import { MILESTONE_FILES, milestoneMission, milestoneTransport } from './support/kill-points'
 
 afterEach(() => cleanupTemp())
 
@@ -484,5 +485,84 @@ describe('#12 recovery runs only after the board is claimed and found resumable'
     expect(board.tasks.T1?.status).toBe('DONE')
     expect(board.completed_commits.filter(sha => sha === merge)).toHaveLength(1)
     expect(transport.calls.slice(calls).filter(call => call.role !== 'opus_reviewer' && call.role !== 'opus_orchestrator')).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// #228: a supervisor killed between its DONE board write and its own release left .swarm/wt/_staging.
+
+/** A finished (DONE) milestone whose staging worktree is back, as a kill after the DONE write leaves it. */
+async function finishedWithStaging(): Promise<{ repo: Repo; missionId: string; branch: string; head: string }> {
+  const repo = repoWith({ ...MILESTONE_FILES })
+  const run = await runMission(repo, milestoneMission(), milestoneTransport())
+  expect(run.result.status).toBe('DONE')
+  const board = readBoard(repo.root)
+  await initStagingWorktree(repo.root, board.mission.mission_id, board.base_commit, { reuseExisting: true })
+  expect(existsSync(stagingWorktreePath(repo.root))).toBe(true)
+  return { repo, missionId: board.mission.mission_id, branch: board.staging_branch, head: repo.git('rev-parse', board.staging_branch).trim() }
+}
+
+const worktreePaths = (repo: Repo): string[] =>
+  repo
+    .git('worktree', 'list', '--porcelain')
+    .split('\n')
+    .filter(line => line.startsWith('worktree '))
+    .map(line => line.slice('worktree '.length))
+
+describe('#228 start-up recovery removes the staging worktree a finished run left', () => {
+  it('a resume of the DONE board removes .swarm/wt/_staging, keeps swarm/<id> at its head, and is still refused as finished', async () => {
+    const { repo, branch, head } = await finishedWithStaging()
+    await expect(engineFor(repo, milestoneTransport(), []).resume()).rejects.toMatchObject({ code: 'BOARD_NOT_RESUMABLE' })
+    expect(existsSync(stagingWorktreePath(repo.root))).toBe(false)
+    expect(worktreePaths(repo).filter(path => path.endsWith('_staging'))).toEqual([])
+    expect(repo.git('rev-parse', branch).trim()).toBe(head)
+    expect(readBoard(repo.root).status).toBe('DONE')
+  })
+
+  it('a DONE board with no live owner: its own staging worktree is released, swarm/<id> kept', async () => {
+    const { repo, branch, head } = await finishedWithStaging()
+    expect(await releaseFinishedStaging({ repoRoot: repo.root, board: readBoard(repo.root) })).toBe(join('.swarm', 'wt', '_staging'))
+    expect(existsSync(stagingWorktreePath(repo.root))).toBe(false)
+    expect(repo.git('rev-parse', branch).trim()).toBe(head)
+  })
+
+  it('a DONE board another live supervisor owns keeps its staging worktree', async () => {
+    const { repo } = await finishedWithStaging()
+    const proc = spawn('sleep', ['30'], { stdio: 'ignore' })
+    try {
+      await updateBoard(repo.root, draft => {
+        draft.supervisor_pid = proc.pid as number
+        delete draft.supervisor_start_ticks
+      })
+      expect(await releaseFinishedStaging({ repoRoot: repo.root, board: readBoard(repo.root) })).toBeUndefined()
+      expect(existsSync(stagingWorktreePath(repo.root))).toBe(true)
+    } finally {
+      proc.kill('SIGKILL')
+    }
+  })
+
+  it('a FAILED board keeps its staging worktree (kept for /swarm-rerun)', async () => {
+    const { repo, missionId } = await failedMission()
+    await initStagingWorktree(repo.root, missionId, readBoard(repo.root).base_commit, { reuseExisting: true })
+    expect(await releaseFinishedStaging({ repoRoot: repo.root, board: readBoard(repo.root) })).toBeUndefined()
+    expect(existsSync(stagingWorktreePath(repo.root))).toBe(true)
+  })
+
+  it('the board is read again: a caller that saw DONE while the board is no longer DONE releases nothing', async () => {
+    const { repo, missionId } = await failedMission()
+    await initStagingWorktree(repo.root, missionId, readBoard(repo.root).base_commit, { reuseExisting: true })
+    const seen = { ...readBoard(repo.root), status: 'DONE' as const }
+    expect(await releaseFinishedStaging({ repoRoot: repo.root, board: seen })).toBeUndefined()
+    expect(existsSync(stagingWorktreePath(repo.root))).toBe(true)
+  })
+
+  it("a _staging worktree on another mission's branch is left alone", async () => {
+    const { repo } = await finishedWithStaging()
+    const path = stagingWorktreePath(repo.root)
+    repo.git('worktree', 'remove', '--force', path)
+    repo.git('worktree', 'add', '-q', '-b', 'swarm/other-mission', path, 'main')
+    expect(await releaseFinishedStaging({ repoRoot: repo.root, board: readBoard(repo.root) })).toBeUndefined()
+    expect(existsSync(path)).toBe(true)
+    expect(branchExists(repo, 'swarm/other-mission')).toBe(true)
   })
 })

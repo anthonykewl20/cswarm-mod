@@ -254,7 +254,7 @@ import {
 } from './worktree-manager'
 import { RESUME_DECISION, isInterrupted, resumePointOf, reviewResumeCycle, waveTasksMerged } from './kernel/index'
 import type { ResumePoint } from './kernel/index'
-import { judgeStagingMerges, recoverAtStart, recoverySummary } from './kernel/recover'
+import { judgeStagingMerges, recoverAtStart, recoverySummary, releaseFinishedStaging } from './kernel/recover'
 
 /**
  * The longest a same-tier sibling waits for the tier leader's turn-1 prompt-cache write before it
@@ -958,6 +958,17 @@ export class SwarmEngine {
     if (summary !== '') process.stderr.write(`cswarm: start-up recovery: ${summary}\n`)
   }
 
+  /** #228: start-up recovery of a finished board: the staging worktree its killed run left is removed (swarm/<id> stays). */
+  private async releaseFinishedStaging(board: BoardState): Promise<void> {
+    try {
+      const removed = await releaseFinishedStaging({ repoRoot: this.repoRoot, board })
+      if (removed !== undefined) process.stderr.write(`cswarm: start-up recovery: removed the finished run's staging worktree ${removed}\n`)
+    } catch (error) {
+      // Best effort, as the run's own release; the person is told.
+      process.stderr.write(`cswarm: start-up recovery: could not remove .swarm/wt/_staging: ${oneLine(messageOf(error), 300)}; /swarm-reset removes it\n`)
+    }
+  }
+
   /** #12: the read-only part of recovery, before any setup: an unprovable unrecorded merge is refused. */
   private async judgeUnrecordedMerges(board: BoardState): Promise<void> {
     await judgeStagingMerges(this.recoveryInputs(board))
@@ -1025,6 +1036,9 @@ export class SwarmEngine {
       }
     }
     otherSupervisor(board)
+    // #228: a finished board is refused below, but a supervisor killed between its DONE board write
+    // and its own release left .swarm/wt/_staging: start-up removes it as that release would have.
+    if (board.status === 'DONE') await this.releaseFinishedStaging(board)
     await this.judgeUnrecordedMerges(board)
     this.adoptMeasurementMode(board)
     // Set inside the setup below (TypeScript does not follow assignments made in a callback).
