@@ -17,6 +17,7 @@ import { wholeCodePoints } from './circuit-breaker'
 import { CswarmError, git, resolveRepoRoot } from './support'
 import { ORCHESTRATOR_MISSION_CONTEXT_MIN_CHARS, cutExplicit } from './prompts'
 import { readVerifyLedger, verifyCover, verifyStatus } from './verify-ledger'
+import { recordAdvisories } from './advisory-stats'
 
 export type PreflightSummary = {
   /** Listed files that exist on disk. */
@@ -455,7 +456,16 @@ type FetchedTicket = { number: number; title: string; state: string; labels: str
  * `.swarm/context/<mission_id>-context.md` for the orchestrator's first turn. A ticket that is
  * neither is PREFLIGHT_UNRESOLVED_TICKETS. Nothing is fetched when the $0 rules already refused.
  */
-export async function preflightAndHydrate(repo: string, input: unknown, extras: PreflightExtras = {}, deps: { exec?: GhExec; env?: Record<string, string | undefined>; pathEnv?: string } = {}): Promise<PreflightResult> {
+export async function preflightAndHydrate(repo: string, input: unknown, extras: PreflightExtras = {}, deps: PreflightDeps = {}): Promise<PreflightResult> {
+  const result = await hydrate(repo, input, extras, deps)
+  // E10.7b (#147): a plan that passes with hedge advisories records them for the mission's next run.
+  if (result.ok) recordAdvisories(resolveRepoRoot(repo), missionIdOf(input), preflightAdvisories(preflightPlanOf(input)).map(advisory => ({ rule_id: advisory.code })))
+  return result
+}
+
+type PreflightDeps = { exec?: GhExec; env?: Record<string, string | undefined>; pathEnv?: string }
+
+async function hydrate(repo: string, input: unknown, extras: PreflightExtras, deps: PreflightDeps): Promise<PreflightResult> {
   const repoRoot = resolveRepoRoot(repo)
   const result = preflightMission(repoRoot, input, extras, deps.pathEnv ?? process.env.PATH ?? '')
   const missionId = missionIdOf(input)

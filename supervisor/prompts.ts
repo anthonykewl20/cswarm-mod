@@ -656,6 +656,28 @@ export type ReviewerPromptInput = {
   verify_evidence?: string
   /** v0.1.16 Michelin: each wave task's worker `assumptions` from its capped ResultPacket (absent or [] for none). */
   worker_assumptions?: readonly WorkerAssumptions[]
+  /** v0.2 E10.7b (#147): the advisories the planner's gates raised on the wave's tasks this run (absent or [] for none). */
+  advisories?: readonly ReviewAdvisory[]
+}
+
+export type ReviewAdvisory = { task_id: string; rule_id: string }
+
+/**
+ * E10.7b: one line per (wave task, advisory rule) under a header, so the reviewer checks what a
+ * heuristic flagged but did not refuse. [] when none names a wave task.
+ */
+export function reviewAdvisoryLines(tasks: ReviewWaveScope['tasks'], advisories: readonly ReviewAdvisory[] | undefined): string[] {
+  const ids = new Set(tasks.map(task => task.task_id))
+  const seen = new Set<string>()
+  const rows: string[] = []
+  for (const entry of advisories ?? []) {
+    if (!ids.has(entry.task_id) || !/^[A-Z][A-Z0-9_]*$/.test(entry.rule_id)) continue
+    const row = `- ${entry.task_id}: ${entry.rule_id}`
+    if (seen.has(row)) continue
+    seen.add(row)
+    rows.push(row)
+  }
+  return rows.length === 0 ? [] : ['PLAN_ADVISORIES (planner heuristics that flagged these tasks without refusing them: check each against the diff):', ...rows]
 }
 
 export type WorkerAssumptions = { task_id: string; assumptions: readonly string[] }
@@ -787,7 +809,7 @@ export function buildOpusReviewerPrompt(input: ReviewerPromptInput): ReviewerPro
       ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
     })),
   })
-  const michelin = reviewSpecLines(input.wave.tasks, input.worker_assumptions)
+  const michelin = [...reviewSpecLines(input.wave.tasks, input.worker_assumptions), ...reviewAdvisoryLines(input.wave.tasks, input.advisories)]
   const proofs = input.proofs
     .map(proof => `<proof id="${proof.id}" type="${proof.type}" exit_code="${proof.exit_code === null ? 'not-run' : proof.exit_code}" log="${proof.log}">\n$ ${proof.cmd}\n${proof.excerpt}\n</proof>`)
     .join('\n')

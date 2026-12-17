@@ -1,0 +1,265 @@
+// v0.2 E10.7b (#147, design §3.8, D4, ADR-0005): advisory precision telemetry ($0, no model call).
+//
+// Every advisory that plan_waves, measure or preflight emits is recorded in
+// `<repo>/.swarm/telemetry/advisories.jsonl` (0600) as `{mission_id, run_seq, task_id?, rule_id, at}`.
+// `run_seq` is the run the advisory belongs to: the mission's highest run_seq in outcomes.jsonl plus
+// one (the run in progress, or the next one for a staged plan), the same count swarm-engine uses.
+//
+// Correlation, read back by `supervisor-cli stats` against outcomes.jsonl:
+// - hit: the task the advisory names (the mission, for a plan-wide or preflight advisory) ends
+//   FAILED or BLOCKED in the same run;
+// - miss: it ends DONE;
+// - pending: the outcome is not known (the run has no mission row yet, or the task has no attempt row in it);
+// - void: the run ended otherwise (ABORTED, NEEDS_USER, an aborted attempt): neither a hit nor a miss.
+// Precision per rule = hits / (hits + misses), reported with that sample size. One advisory counts
+// once per (mission, run, task, rule), however often the planner re-measured or re-planned.
+//
+// Recording is telemetry: a write that fails never fails the plan, the measure or the preflight.
+import { chmodSync, closeSync, fsyncSync, openSync, readFileSync, statSync, writeSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { canonicalJson } from '../shared/canonical'
+import type { MissionOutcome, TelemetryOutcome } from '../shared/schemas'
+import { errnoOf, messageOf, CswarmError } from './support'
+import { ensureTelemetryDir, outcomesPath, readTelemetryOutcomes, telemetryDir } from './telemetry'
+import type { TelemetryReadResult } from './telemetry'
+
+export const ADVISORIES_FILE = 'advisories.jsonl'
+
+export function advisoriesPath(repoRoot: string): string {
+  return join(telemetryDir(repoRoot), ADVISORIES_FILE)
+}
+
+export type AdvisoryRecord = { mission_id: string; run_seq: number; task_id?: string; rule_id: string; at: string }
+/** What a gate emitted: the rule's id (its code) and the task it names, if any. */
+export type EmittedAdvisory = { rule_id: string; task_id?: string }
+
+const RULE_ID = /^[A-Z][A-Z0-9_]*$/
+
+function isRecord(value: unknown): value is AdvisoryRecord {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const row = value as Record<string, unknown>
+  return (
+    typeof row.mission_id === 'string' &&
+    row.mission_id !== '' &&
+    typeof row.run_seq === 'number' &&
+    Number.isSafeInteger(row.run_seq) &&
+    row.run_seq >= 1 &&
+    (row.task_id === undefined || (typeof row.task_id === 'string' && row.task_id !== '')) &&
+    typeof row.rule_id === 'string' &&
+    RULE_ID.test(row.rule_id) &&
+    typeof row.at === 'string'
+  )
+}
+
+/** The mission id of `.swarm/board.json` (a draft or a full board), or undefined. */
+export function boardMissionId(repoRoot: string): string | undefined {
+  try {
+    const board = JSON.parse(readFileSync(join(repoRoot, '.swarm', 'board.json'), 'utf8')) as { mission?: { mission_id?: unknown } }
+    const id = board?.mission?.mission_id
+    return typeof id === 'string' && id !== '' ? id : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The run an advisory recorded now belongs to: the mission's highest run_seq in outcomes.jsonl, plus one. */
+export function currentRunSeq(repoRoot: string, missionId: string): number {
+  let text: string
+  try {
+    text = readFileSync(outcomesPath(repoRoot), 'utf8')
+  } catch {
+    return 1
+  }
+  let last = 0
+  for (const line of text.split('\n')) {
+    // Only mission rows matter; attempt rows are skipped unparsed.
+    if (!line.includes('record_kind')) continue
+    try {
+      const row = JSON.parse(line) as Partial<MissionOutcome>
+      if (row.record_kind === 'mission' && row.mission_id === missionId && typeof row.run_seq === 'number' && row.run_seq > last) last = row.run_seq
+    } catch {
+      // A torn line is not a run.
+    }
+  }
+  return last + 1
+}
+
+/**
+ * Appends one row per distinct advisory (one write, 0600). Returns the rows written; [] when there
+ * is nothing to record, no mission id, or the write failed (telemetry never fails its caller).
+ */
+export function recordAdvisories(repoRoot: string, missionId: string | undefined, emitted: readonly EmittedAdvisory[], now: () => Date = () => new Date()): AdvisoryRecord[] {
+  if (missionId === undefined || missionId === '' || emitted.length === 0) return []
+  try {
+    const runSeq = currentRunSeq(repoRoot, missionId)
+    const at = now().toISOString()
+    const seen = new Set<string>()
+    const rows: AdvisoryRecord[] = []
+    for (const item of emitted) {
+      const key = `${item.task_id ?? ''}\u0000${item.rule_id}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      rows.push({ mission_id: missionId, run_seq: runSeq, ...(item.task_id === undefined ? {} : { task_id: item.task_id }), rule_id: item.rule_id, at })
+    }
+    const valid = rows.filter(isRecord)
+    if (valid.length === 0) return []
+    ensureTelemetryDir(repoRoot)
+    const path = advisoriesPath(repoRoot)
+    const fd = openSync(path, 'a', 0o600)
+    try {
+      writeSync(fd, valid.map(row => `${canonicalJson(row)}\n`).join(''))
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600)
+    return valid
+  } catch {
+    return []
+  }
+}
+
+export type AdvisoryReadResult = { rows: AdvisoryRecord[]; malformed_lines: number; missing: boolean }
+
+/** Every valid row of advisories.jsonl, file order; a corrupt or invalid line is counted, never fatal. */
+export function readAdvisories(path: string): AdvisoryReadResult {
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') return { rows: [], malformed_lines: 0, missing: true }
+    throw new CswarmError('IO_ERROR', `cannot read ${path}: ${messageOf(error)}`)
+  }
+  const rows: AdvisoryRecord[] = []
+  let malformed = 0
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (isRecord(parsed)) rows.push(parsed)
+      else malformed++
+    } catch {
+      malformed++
+    }
+  }
+  return { rows, malformed_lines: malformed, missing: false }
+}
+
+export type AdvisoryOutcome = 'hit' | 'miss' | 'pending' | 'void'
+
+/** A finished run's mission status: FAILED and BLOCKED are hits, DONE a miss, anything else void. */
+function missionOutcomeOf(status: MissionOutcome['terminal_status']): AdvisoryOutcome {
+  switch (status) {
+    case 'DONE':
+      return 'miss'
+    case 'FAILED':
+    case 'BLOCKED':
+      return 'hit'
+    default:
+      return 'void'
+  }
+}
+
+/** A task's last attempt in a finished run: DONE a miss, an aborted attempt void, every other end (failed, capped, stuck on context) a hit. */
+function taskOutcomeOf(status: TelemetryOutcome['actual']['status']): AdvisoryOutcome {
+  switch (status) {
+    case 'DONE':
+      return 'miss'
+    case 'ABORTED':
+      return 'void'
+    default:
+      return 'hit'
+  }
+}
+
+export type RulePrecision = {
+  rule_id: string
+  hits: number
+  misses: number
+  pending: number
+  void: number
+  /** hits + misses: the advisories whose outcome is known. */
+  sample: number
+  /** hits / sample; null while the sample is 0. */
+  precision: number | null
+}
+
+export type AdvisoryStats = { rules: RulePrecision[]; advisories: number; malformed_lines: number }
+
+/** Each distinct advisory's outcome, then per-rule precision (rules sorted by id). */
+export function advisoryPrecision(advisories: readonly AdvisoryRecord[], outcomes: Pick<TelemetryReadResult, 'mission_runs' | 'attempt_runs'>): AdvisoryStats {
+  const runs = new Map<string, MissionOutcome>()
+  for (const run of outcomes.mission_runs) runs.set(`${run.mission_id}\u0000${run.run_seq}`, run)
+  // attempt_runs' `run` counts the mission rows written before the attempt: its run_seq is run + 1.
+  // Later rows of a task in a run replace earlier ones (its last attempt is its end).
+  const lastAttempt = new Map<string, TelemetryOutcome>()
+  for (const { run, row } of outcomes.attempt_runs) lastAttempt.set(`${row.mission_id}\u0000${run + 1}\u0000${row.task_id}`, row)
+
+  const unique = new Map<string, AdvisoryRecord>()
+  for (const row of advisories) unique.set(`${row.mission_id}\u0000${row.run_seq}\u0000${row.task_id ?? ''}\u0000${row.rule_id}`, row)
+
+  const byRule = new Map<string, RulePrecision>()
+  for (const row of unique.values()) {
+    const run = runs.get(`${row.mission_id}\u0000${row.run_seq}`)
+    let outcome: AdvisoryOutcome
+    if (run === undefined) outcome = 'pending'
+    else if (row.task_id === undefined) outcome = missionOutcomeOf(run.terminal_status)
+    else {
+      const attempt = lastAttempt.get(`${row.mission_id}\u0000${row.run_seq}\u0000${row.task_id}`)
+      outcome = attempt === undefined ? 'pending' : taskOutcomeOf(attempt.actual.status)
+    }
+    const entry = byRule.get(row.rule_id) ?? { rule_id: row.rule_id, hits: 0, misses: 0, pending: 0, void: 0, sample: 0, precision: null }
+    if (outcome === 'hit') entry.hits++
+    else if (outcome === 'miss') entry.misses++
+    else if (outcome === 'pending') entry.pending++
+    else entry.void++
+    byRule.set(row.rule_id, entry)
+  }
+  const rules = [...byRule.values()]
+    .map(entry => {
+      const sample = entry.hits + entry.misses
+      return { ...entry, sample, precision: sample === 0 ? null : entry.hits / sample }
+    })
+    .sort((a, b) => (a.rule_id < b.rule_id ? -1 : a.rule_id > b.rule_id ? 1 : 0))
+  return { rules, advisories: unique.size, malformed_lines: 0 }
+}
+
+/** The repo's advisory precision: advisories.jsonl against outcomes.jsonl. */
+export function advisoryStats(repoRoot: string): AdvisoryStats {
+  const read = readAdvisories(advisoriesPath(repoRoot))
+  const stats = advisoryPrecision(read.rows, readTelemetryOutcomes(outcomesPath(repoRoot)))
+  return { ...stats, malformed_lines: read.malformed_lines }
+}
+
+/** One line per rule: `RULE precision 66.7% (2/3) pending 1 void 0`; `n/a (0/0)` while nothing is known. */
+export function formatAdvisoryStats(stats: AdvisoryStats): string[] {
+  if (stats.rules.length === 0) return ['advisory precision: no advisories recorded']
+  const lines = stats.rules.map(rule => {
+    const precision = rule.precision === null ? 'n/a' : `${(rule.precision * 100).toFixed(1)}%`
+    return `${rule.rule_id} precision ${precision} (${rule.hits}/${rule.sample}) pending ${rule.pending} void ${rule.void}`
+  })
+  return [`advisory precision over ${stats.advisories} advisories (hits / (hits + misses))`, ...lines, ...(stats.malformed_lines > 0 ? [`${stats.malformed_lines} malformed line(s) skipped`] : [])]
+}
+
+/** The advisories recorded for these tasks in the mission's current run, one per (task, rule), for the reviewer prompt. */
+export function taskAdvisories(repoRoot: string, missionId: string, taskIds: readonly string[]): { task_id: string; rule_id: string }[] {
+  const ids = new Set(taskIds)
+  const runSeq = currentRunSeq(repoRoot, missionId)
+  const seen = new Set<string>()
+  const out: { task_id: string; rule_id: string }[] = []
+  let rows: AdvisoryRecord[]
+  try {
+    rows = readAdvisories(advisoriesPath(repoRoot)).rows
+  } catch {
+    return []
+  }
+  for (const row of rows) {
+    if (row.mission_id !== missionId || row.run_seq !== runSeq || row.task_id === undefined || !ids.has(row.task_id)) continue
+    const key = `${row.task_id}\u0000${row.rule_id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ task_id: row.task_id, rule_id: row.rule_id })
+  }
+  return out
+}
