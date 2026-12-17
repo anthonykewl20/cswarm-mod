@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path'
 
 import type { AddedLine } from './anti-slack'
 import { isTestFilePath } from './anti-slack'
-import { runDeterministicCommand, toolchainEnv } from './deterministic-runner'
+import { refuseDependencyWrite, runDeterministicCommand, toolchainEnv } from './deterministic-runner'
 import type { DeterministicRunResult } from './deterministic-runner'
 import { MUTABLE_CODE_EXTS, maskCode, opaqueLines, redCheckVerdict } from './mutation-gate'
 import { git } from './support'
@@ -265,6 +265,8 @@ export async function runBaseRegressionReplay(input: {
     await removeRedCheckWorktreeAsync(input.repoRoot, input.id)
     cleanedUp = !existsSync(path)
   }
+  // #140: a replay that wrote into a linked dependency dir is refused, never read as a red base.
+  refuseDependencyWrite(run)
   const red = redCheckVerdict(run)
   let log = ''
   try {

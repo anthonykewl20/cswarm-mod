@@ -10,7 +10,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { normalizeRepoPath } from '../shared/canonical'
 import type { TaskPacket } from '../shared/schemas'
 import { CswarmError, ensureSwarmRoot, resolveRepoRoot } from './support'
-import { dependencyRelPath, discoverDependencyRoots } from './dependency-roots'
+import { DEPENDENCY_LINK_DIRS, MATERIALIZED_VENDOR_MARKER, dependencyRelPath, discoverDependencyRoots } from './dependency-roots'
+export { DEPENDENCY_LINK_DIRS, MATERIALIZED_VENDOR_MARKER } from './dependency-roots'
 import { proofArtifactGranted } from './gates/rules'
 import { thrownText } from '../shared/safe-json'
 import { git, gitStep, runGitOp, runGitOpSync } from './runtime/git'
@@ -188,8 +189,6 @@ function* stagingHeadOfOp(repoRoot: string, missionId: string): GitOp<string> {
 // ---------------------------------------------------------------------------------------------
 // Dependency trees: linked, never copied, never committed, never deleted through the link
 
-/** Dependency directories a worktree borrows from the primary checkout when they are untracked there. */
-export const DEPENDENCY_LINK_DIRS = ['node_modules', 'vendor'] as const
 /** Marks the block cswarm owns in `info/exclude`. */
 export const DEPS_EXCLUDE_MARKER = '# cswarm-worktree-deps'
 
@@ -256,8 +255,6 @@ function* linkWorktreeDependenciesOp(repoRoot: string, worktreePath: string): Gi
   return linked
 }
 
-/** Names the marker file a materialized vendor/ carries (its content: the source vendor path). */
-export const MATERIALIZED_VENDOR_MARKER = '.cswarm-materialized'
 
 /** A Composer-installed vendor/: `autoload.php` plus `composer/autoload_real.php`. */
 export function isComposerVendor(vendorDir: string): boolean {

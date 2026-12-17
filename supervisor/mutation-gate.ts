@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 import { normalizeRepoPath } from '../shared/canonical'
 import type { AddedLine } from './anti-slack'
 import { isTestFilePath } from './anti-slack'
-import { runDeterministicCommand, toolchainEnv } from './deterministic-runner'
+import { refuseDependencyWrite, runDeterministicCommand, toolchainEnv } from './deterministic-runner'
 import type { DeterministicRunResult } from './deterministic-runner'
 import { CswarmError, git, sha256Hex } from './support'
 import { parsePropertyReceipts } from './property-checker'
@@ -204,6 +204,9 @@ export async function runRedOnBaseCheck(input: {
     await removeRedCheckWorktreeAsync(input.repoRoot, input.workerId)
     cleanedUp = !existsSync(path)
   }
+  // #140: a run that wrote into a linked dependency dir proves nothing red: refused, never RED.
+  if (control !== undefined) refuseDependencyWrite(control)
+  refuseDependencyWrite(run)
   return {
     exitCode: run.exitCode,
     timedOut: run.timedOut,
@@ -614,6 +617,8 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
       }),
     )
     if (run === undefined) continue
+    // #140: a mutant run that wrote into a linked dependency dir is refused, never counted as a kill.
+    refuseDependencyWrite(run)
     if (run.aborted) break
     report.tested += 1
     // A timeout is never a kill here (verify-ledger counts one only beside a real assertion kill): a verify command's exit code cannot tell an assertion from a crash.
