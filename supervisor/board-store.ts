@@ -583,6 +583,8 @@ export function boardLogMigrationDir(repoRoot: string): string {
 function migratePreLogStore(repoRoot: string): boolean {
   const dir = boardLogDir(repoRoot)
   if (existsSync(dir)) {
+    // A staging directory left beside a log already in place is a crashed rebuild's: the log stands.
+    rmSync(boardLogMigrationDir(repoRoot), { recursive: true, force: true })
     finishPreLogMigration(repoRoot)
     return false
   }
@@ -628,7 +630,16 @@ function migratePreLogStore(repoRoot: string): boolean {
  */
 function finishPreLogMigration(repoRoot: string): void {
   const dir = boardLogDir(repoRoot)
-  const archived = readText(join(dir, V1_BOARD_ARCHIVE_FILE))
+  // Fast path for every write on a migrated store: board.json no longer holds the v1 bytes when its size differs.
+  const archivePath = join(dir, V1_BOARD_ARCHIVE_FILE)
+  let sizes: [number, number]
+  try {
+    sizes = [statSync(archivePath).size, statSync(boardPath(repoRoot)).size]
+  } catch {
+    return
+  }
+  if (sizes[0] !== sizes[1]) return
+  const archived = readText(archivePath)
   if (archived === undefined || readText(boardPath(repoRoot)) !== archived) return
   const cache = readCacheRecord(repoRoot)
   if (cache === undefined || cache.board_sha256 === sha256Hex(archived)) return
@@ -1111,7 +1122,9 @@ export async function archiveTerminalBoard(repoRootInput: string, options: Archi
     chmodSync(dir, 0o700)
     const swarm = join(repoRoot, '.swarm')
     const moved: string[] = []
-    // v0.2 #10: the board's log goes first: a board.json left behind is then read as a pre-log board, never re-projected.
+    // v0.2 #10: the board's log goes first. A crash here leaves board.json behind without its log: it
+    // reads as a pre-log board, and the next open or write migrates it into a fresh log (#205), whose
+    // retried archive then moves both (the v1 bytes stay in that log's v1-board.json).
     const log = boardLogDir(repoRoot)
     if (existsSync(log)) {
       try {
@@ -1311,7 +1324,7 @@ export async function quarantineStore(repoRootInput: string, reason: string, opt
         throw new CswarmError('IO_ERROR', `cannot quarantine .swarm/${label}: ${messageOf(error)}`)
       }
     }
-    // The log first, as when archiving: a board.json left behind then reads as a pre-log board.
+    // The log first, as when archiving: a board.json left behind then reads as a pre-log board (migrated into a fresh log on the next open, #205).
     if (existsSync(boardLogDir(repoRoot))) {
       mkdirSync(join(dir, 'milestones'), { mode: 0o700 })
       move(boardLogDir(repoRoot), join(dir, 'milestones', BOARD_LOG_NAME), `milestones/${BOARD_LOG_NAME}/`)

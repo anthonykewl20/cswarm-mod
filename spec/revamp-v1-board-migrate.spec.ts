@@ -98,12 +98,16 @@ describe('the migration is crash-safe (#205)', () => {
     quiet()
     const { repo, text } = await v01Store()
     const before = readBoard(repo.root)
+    // A complete seed from another migrated store: appended to rather than cleared, the log would run past seq 1.
+    const other = await v01Store()
+    await rebuildBoardCache(other.repo.root)
     const staging = boardLogMigrationDir(repo.root)
     mkdirSync(staging, { recursive: true })
-    writeFileSync(join(staging, 'events.jsonl'), '{"torn":')
+    writeFileSync(join(staging, 'events.jsonl'), readFileSync(join(boardLogDir(other.repo.root), 'events.jsonl')))
     writeFileSync(join(staging, V1_BOARD_ARCHIVE_FILE), 'partial')
     await rebuildBoardCache(repo.root)
     expect(existsSync(staging)).toBe(false)
+    expect(lastEventSeq(boardLogDir(repo.root))).toBe(1)
     expect(projectBoardLog(repo.root).board).toEqual(before)
     expect(readFileSync(join(boardLogDir(repo.root), V1_BOARD_ARCHIVE_FILE), 'utf8')).toBe(text)
   })
@@ -117,6 +121,31 @@ describe('the migration is crash-safe (#205)', () => {
     writeFileSync(boardPath(repo.root), text)
     await rebuildBoardCache(repo.root)
     expect(lastEventSeq(boardLogDir(repo.root))).toBe(seq)
+    expect(storeFiles(repo.root)).toEqual(migrated)
+  })
+
+  it('board.json restored to the v1 bytes after later writes is a hand edit, not a crashed migration', async () => {
+    quiet()
+    const { repo, text } = await v01Store()
+    await rebuildBoardCache(repo.root)
+    await updateBoard(repo.root, draft => {
+      draft.review_cycles = 3
+    })
+    writeFileSync(boardPath(repo.root), text)
+    await rebuildBoardCache(repo.root)
+    expect(readBoard(repo.root).review_cycles).toBe(2)
+  })
+
+  it('a staging directory left beside a log already in place is removed, and the log stands', async () => {
+    quiet()
+    const { repo } = await v01Store()
+    await rebuildBoardCache(repo.root)
+    const migrated = storeFiles(repo.root)
+    const staging = boardLogMigrationDir(repo.root)
+    mkdirSync(staging, { recursive: true })
+    writeFileSync(join(staging, V1_BOARD_ARCHIVE_FILE), 'partial')
+    await rebuildBoardCache(repo.root)
+    expect(existsSync(staging)).toBe(false)
     expect(storeFiles(repo.root)).toEqual(migrated)
   })
 
