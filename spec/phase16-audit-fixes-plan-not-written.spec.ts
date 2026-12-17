@@ -1,4 +1,7 @@
 // v0.1.16 audit block P2-15 (also P0-1e): PLAN_NOT_WRITTEN names the last plan_waves / measure_task refusal.
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 import { afterAll, describe, expect, it } from 'vitest'
 
 import { CswarmError } from '../supervisor/support'
@@ -10,9 +13,9 @@ import { SdkAgentTransport } from '../supervisor/transport'
 import type { SdkQueryFn } from '../supervisor/transport'
 import { describeRefusal, describeSplit } from '../supervisor/swarm-engine'
 import type { AgentTransportRequest, AgentTransportResult } from '../supervisor/transport'
-import { SLOW, ScriptedTransport, engineFor, anchorOf, cand, missionOf, ofType, planVia, repoWith, runMission } from './engine-fixtures'
+import { MISSION_ID, SLOW, ScriptedTransport, engineFor, anchorOf, cand, missionOf, ofType, planVia, repoWith, runMission } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
-import { cleanupTemp, forbidNetwork } from './helpers'
+import { cleanupTemp, expectNames, forbidNetwork } from './helpers'
 import { readBoard } from '../supervisor/board-store'
 
 forbidNetwork()
@@ -682,7 +685,7 @@ describe('pinned behaviours', () => {
 // End to end through the REAL SdkAgentTransport (scripted SDK stream, real tool handlers and turn counter)
 
 type FakeTool = { name: string; handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }
-type Step = { turn: true } | { call: string; args: Record<string, unknown> }
+type Step = { turn: true } | { call: string; args: Record<string, unknown> | ((answers: string[]) => Record<string, unknown>) }
 
 function scriptedSdk(steps: Step[], final: string) {
   let tools: FakeTool[] = []
@@ -694,13 +697,15 @@ function scriptedSdk(steps: Step[], final: string) {
     (async function* () {
       await args.prompt[Symbol.asyncIterator]().next()
       let id = 0
+      const answers: string[] = []
       for (const step of steps) {
         if ('turn' in step) {
           id += 1
           yield { type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: `msg_${id}`, usage: { input_tokens: 2_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } } }
           continue
         }
-        await tools.find(item => item.name === step.call)?.handler(step.args, {})
+        const out = await tools.find(item => item.name === step.call)?.handler(typeof step.args === 'function' ? step.args(answers) : step.args, {})
+        answers.push(out?.content.map(piece => piece.text).join('') ?? '')
       }
       await new Promise(resolve => setImmediate(resolve))
       yield { type: 'result', subtype: 'success', is_error: false, result: final, modelUsage: {} }
@@ -735,5 +740,42 @@ describe('end to end on the real transport', () => {
     const wake = formatWakePrompt(blocked, stateAfter(events), 'n0nce').replace(/\s+/g, ' ')
     // turn, max turns, run, code, task
     expect(fieldsOf(/last refusal \(turn (\d+) of (\d+), ([\w-]+)\): (\w+): (T\d+) over by /, wake)).toEqual(['2', '8', 'orch-w1', 'MUST_SPLIT', 'T1'])
+  })
+
+  // v0.2 E7.3 (#63): a submit_plan reference refused before planning is the last refusal, in the attempts log and the board.
+  it('a submit_plan reference refused for an edit after ADMIT is the PLAN_NOT_WRITTEN last refusal, logged and decided', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const t1 = cand('T1', { produces_proofs: ['PR-1'] })
+    const sdk = scriptedSdk([
+      { turn: true },
+      { call: 'measure_task', args: { candidate: t1 } },
+      { turn: true },
+      { call: 'submit_plan', args: answers => ({ tasks: [{ task_id: 'T1', receipt_hash: /"receipt_hash":"(\w+)"/.exec(answers[0] ?? '')?.[1], contract: `${t1.contract} and more` }] }) },
+      { turn: true },
+    ], '{"status":"PLANNING"}')
+    const transport = new SdkAgentTransport({ sdkQueryFn: sdk.query, mcpServerFactory: sdk.factory })
+    const result = await engineFor(repo, transport, []).runMission(mission())
+    expect(result.status).toBe('BLOCKED')
+    expect(readStop(result.reason)).toMatchObject({ code: 'PLAN_NOT_WRITTEN', noPlan: false, last: { turn: 2, of: 8, run: 'orch-w1' } })
+    expect(lastCodes(result.reason)).toEqual(['PLAN_REFS_REFUSED'])
+    const rows = readFileSync(join(repo.root, '.swarm', 'logs', 'orch-w1-attempts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { tool: string; refused: boolean; answer: string })
+    expect(rows.map(row => [row.tool, row.refused])).toEqual([['measure_task', false], ['submit_plan', true]])
+    expectNames(rows[1]!.answer, 'PLAN_REFS_REFUSED', 'PLAN_REF_UNMEASURED_FIELD', 'T1.contract')
+    const decided = readBoard(repo.root).decisions.map(item => item.decision).filter(text => text.startsWith('PLAN_REFS_REFUSED: '))
+    expect(decided).toHaveLength(1)
+    expect(fieldsOf(/^PLAN_REFS_REFUSED: (\w+)\.(\w+) (\w+)$/, decided[0])).toEqual(['T1', 'contract', 'PLAN_REF_UNMEASURED_FIELD'])
+  })
+
+  // v0.2 E7.3 (#63): an ADMIT whose PLAN_RECEIPT cannot be written fails loudly, as a receipt-log failure.
+  it('a PLAN_RECEIPT that cannot be written is refused as the receipt-log write, not as the measurement', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    // A file where the mission's receipt log directory belongs: the append cannot open its log.
+    mkdirSync(join(repo.root, '.swarm', 'plan-receipts'), { recursive: true })
+    writeFileSync(join(repo.root, '.swarm', 'plan-receipts', MISSION_ID), 'not a log\n')
+    const sdk = scriptedSdk([{ turn: true }, { call: 'measure_task', args: { candidate: cand('T1', { produces_proofs: ['PR-1'] }) } }, { turn: true }], '{"status":"PLANNING"}')
+    const result = await engineFor(repo, new SdkAgentTransport({ sdkQueryFn: sdk.query, mcpServerFactory: sdk.factory }), []).runMission(mission())
+    expect(result.status).toBe('BLOCKED')
+    expect(lastCodes(result.reason)).toEqual(['PLAN_RECEIPT_WRITE_FAILED'])
+    expectNames(readStop(result.reason).last!.text, 'T1', 'PLAN_RECEIPT', 'ADMIT')
   })
 })

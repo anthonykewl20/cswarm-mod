@@ -1130,8 +1130,8 @@ describe('a bugfix split from its test is refused at plan time, and the crowded-
     expect(transport.calls.some(call => call.agentRunId.startsWith('w1-'))).toBe(false)
     // v0.1.17 live run 20: every planning call is kept, refused or not, for diagnosis.
     const attempts = readFileSync(join(repo.root, '.swarm', 'logs', 'orch-w1-attempts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { tool: string; refused: boolean; answer: string; tasks: { task_id: string; edit_targets: string[] }[] })
-    expect(attempts.map(item => item.tool)).toEqual(expect.arrayContaining(['measure_task', 'plan_waves']))
-    const refusedPlan = attempts.find(item => item.tool === 'plan_waves' && item.refused)
+    expect(attempts.map(item => item.tool)).toEqual(expect.arrayContaining(['measure_task', 'submit_plan']))
+    const refusedPlan = attempts.find(item => item.tool === 'submit_plan' && item.refused)
     expect(refusedPlan?.answer).toMatch(/^PLAN_BUGFIX_WITHOUT_TEST: /)
     expect(refusedPlan?.tasks[0]).toMatchObject({ task_id: 'T1', edit_targets: ['src/a.js'] })
   })

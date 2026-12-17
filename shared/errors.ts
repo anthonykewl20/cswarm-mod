@@ -372,6 +372,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'EVENT_LOG_CLOSED',
     'INVALID_EVENT',
     'INVALID_EVENT_LOG_OPTIONS',
+    // E7.3 (#63): an ADMITted task whose PLAN_RECEIPT event could not be written (io, lock, size cap).
+    'PLAN_RECEIPT_WRITE_FAILED',
     // Journal (supervisor/kernel/journal.ts): an intent with no done record (whether its effect ran is
     // unknown; only the reconciler may settle it, a retry must not re-run it), a malformed journal key.
     'ACTIVITY_INTENT_UNRESOLVED',

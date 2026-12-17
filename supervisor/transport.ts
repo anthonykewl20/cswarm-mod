@@ -156,6 +156,11 @@ export type OrchestratorTools = {
    * receipts), each with its receipt_hash: submit_plan resolves references to them as to its own.
    */
   admitted?: readonly Record<string, unknown>[]
+  /**
+   * v0.2 E7.3 (#63): submit_plan refused its references before planWaves ran (PLAN_REFS_REFUSED), so
+   * the engine records the refusal as it records a planWaves one. Best effort: it never changes the answer.
+   */
+  onRefused?(refs: readonly Record<string, unknown>[], error: CswarmError): void | Promise<void>
 }
 
 export type AgentTransportRequest = {
@@ -1325,7 +1330,14 @@ async function plan(session: Session, refs: Record<string, unknown>[]): Promise<
   if (tools === undefined) throw new CswarmError('NO_PLANNER', 'submit_plan is not available to this agent')
   progress(session, { current_action: `planning waves for ${refs.length} task(s)` })
   try {
-    const result = await tools.planWaves(resolvePlanRefs(session.admitted, refs))
+    let tasks: Record<string, unknown>[]
+    try {
+      tasks = resolvePlanRefs(session.admitted, refs)
+    } catch (error) {
+      if (error instanceof CswarmError) await Promise.resolve(tools.onRefused?.(refs, error)).catch(() => undefined)
+      throw error
+    }
+    const result = await tools.planWaves(tasks)
     session.planned = true
     return canonicalJson({ ok: true, result })
   } catch (error) {

@@ -1721,7 +1721,7 @@ export class SwarmEngine {
    * its tasks' shape (ids, mode, targets, slices, contract size) and its outcome, one JSON line in
    * `.swarm/logs/<orchestrator run>-attempts.jsonl`. Best effort: logging never fails planning.
    */
-  private recordPlanAttempt(runId: string, turn: number, tool: 'measure_task' | 'plan_waves', tasks: readonly Record<string, unknown>[], answer: string, refused: boolean): void {
+  private recordPlanAttempt(runId: string, turn: number, tool: 'measure_task' | 'submit_plan', tasks: readonly Record<string, unknown>[], answer: string, refused: boolean): void {
     try {
       const shape = tasks.map(task => ({
         task_id: task.task_id,
@@ -1886,7 +1886,12 @@ export class SwarmEngine {
                 // v0.2 E7.3 (#63): each ADMIT is a PLAN_RECEIPT event; submit_plan then references it by receipt_hash.
                 const receiptHash = (measured as { receipt_hash?: unknown }).receipt_hash
                 if (typeof candidate.task_id === 'string' && typeof receiptHash === 'string') {
-                  recordPlanReceipt(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, receipt_hash: receiptHash, agent_run_id: runId, staging_head: stagingHead, candidate: { ...candidate } })
+                  try {
+                    recordPlanReceipt(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, receipt_hash: receiptHash, agent_run_id: runId, staging_head: stagingHead, candidate: { ...candidate } })
+                  } catch (error) {
+                    // The task was ADMITted; only its durable receipt failed, so say so (still loudly).
+                    throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured ADMIT, but writing its PLAN_RECEIPT to the receipt log failed: ${messageOf(error)}`)
+                  }
                 }
               }
               return measured
@@ -1904,10 +1909,10 @@ export class SwarmEngine {
             let out: unknown
             try {
               out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
-              this.recordPlanAttempt(runId, turnNow, 'plan_waves', tasks, 'planned', false)
+              this.recordPlanAttempt(runId, turnNow, 'submit_plan', tasks, 'planned', false)
             } catch (error) {
               refused(describeRefusal(error))
-              this.recordPlanAttempt(runId, turnNow, 'plan_waves', tasks, describeRefusal(error), true)
+              this.recordPlanAttempt(runId, turnNow, 'submit_plan', tasks, describeRefusal(error), true)
               const codes = this.notePlanCheckIssues(error)
               if (codes.length > 0) {
                 this.planRefusals++
@@ -1918,6 +1923,14 @@ export class SwarmEngine {
             }
             planned = true
             return out
+          },
+          onRefused: async (refs, error) => {
+            // v0.2 E7.3 (#63): a reference refusal never reaches planWaves; it is the last refusal all the same.
+            refused(describeRefusal(error))
+            this.recordPlanAttempt(runId, turnNow, 'submit_plan', refs, describeRefusal(error), true)
+            const issues = (error.details as { issues?: { code?: unknown; task_id?: unknown; field?: unknown }[] } | undefined)?.issues ?? []
+            const named = issues.map(issue => `${String(issue.task_id)}${typeof issue.field === 'string' ? `.${issue.field}` : ''} ${String(issue.code)}`)
+            await this.decide(`${error.code}: ${named.join(', ')}`).catch(() => undefined)
           },
         },
       })

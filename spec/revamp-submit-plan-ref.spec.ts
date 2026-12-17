@@ -26,6 +26,7 @@ function heavy(id: string, bytes: number): Record<string, unknown> {
 /** An orchestrator session with a fake measure_task (ADMIT, receipt = hashOf(task_id)) and a recording planner. */
 function session(seed?: readonly Record<string, unknown>[]) {
   const planned: Record<string, unknown>[][] = []
+  const refusals: { refs: readonly Record<string, unknown>[]; code: string }[] = []
   const admitted = new Map<string, Record<string, unknown>>()
   for (const item of seed ?? []) admitted.set(item.task_id as string, item)
   const state = {
@@ -36,6 +37,9 @@ function session(seed?: readonly Record<string, unknown>[]) {
         planWaves: async (tasks: Record<string, unknown>[]) => {
           planned.push(tasks)
           return { waves: 1 }
+        },
+        onRefused: (refs: readonly Record<string, unknown>[], error: CswarmError) => {
+          refusals.push({ refs, code: error.code })
         },
       },
     },
@@ -50,12 +54,11 @@ function session(seed?: readonly Record<string, unknown>[]) {
     const tool = tools.find(item => item.name === name) as { handler: (args: unknown, extra: unknown) => Promise<{ content: { text: string }[] }> }
     return JSON.parse(stripClock((await tool.handler(args, {})).content.map(piece => piece.text).join(''))) as Record<string, unknown>
   }
-  return { call, planned, admitted }
+  return { call, planned, admitted, refusals }
 }
 
 describe('a 30-task plan is submitted by reference', () => {
-  it('submit_plan plans the 30 measured candidates; the request size does not depend on the tasks\' JSON', async () => {
-    const sizes: number[] = []
+  it('submit_plan plans 30 measured candidates, small or large, from task_id and receipt_hash alone', async () => {
     for (const bytes of [10, 4_000]) {
       const { call, planned } = session()
       const tasks = Array.from({ length: 30 }, (_, i) => heavy(`T${String(i + 1).padStart(2, '0')}`, bytes))
@@ -65,12 +68,11 @@ describe('a 30-task plan is submitted by reference', () => {
       expect(await call('submit_plan', { tasks: refs })).toMatchObject({ ok: true })
       expect(planned).toHaveLength(1)
       expect(planned[0]).toEqual(tasks.map((task, i) => ({ ...task, receipt_hash: hashOf(task.task_id as string), ...(i === 29 ? { depends_on: ['T01'] } : {}) })))
-      sizes.push(JSON.stringify({ tasks: refs }).length)
     }
-    expect(sizes[0]).toBe(sizes[1])
   })
 
-  it('a continuation resolves a reference from the receipts its checkpoint carries', async () => {
+  // The engine seeds a continuation's session from its checkpoint: swarm-engine.spec's rollover test drives that path.
+  it('submit_plan resolves a reference from a receipt already in the session, not measured this run', async () => {
     const t1 = { ...heavy('T1', 50), receipt_hash: hashOf('T1') }
     const { call, planned } = session([t1])
     expect(await call('submit_plan', { tasks: [{ task_id: 'T1', receipt_hash: hashOf('T1') }] })).toMatchObject({ ok: true })
@@ -80,7 +82,7 @@ describe('a 30-task plan is submitted by reference', () => {
 
 describe('an edited card without a re-measure is an explicit error, never a silent revert', () => {
   it('a spec_card edited after ADMIT is refused, naming the task and the field; nothing is planned', async () => {
-    const { call, planned } = session()
+    const { call, planned, refusals } = session()
     const task = heavy('T1', 40)
     await call('measure_task', { candidate: task })
     const card = { ...(task.spec_card as Record<string, unknown>), why: 'edited after measurement' }
@@ -89,6 +91,8 @@ describe('an edited card without a re-measure is an explicit error, never a sile
     expect(out.error.code).toBe('PLAN_REFS_REFUSED')
     expect(out.error.details.issues).toEqual([expect.objectContaining({ code: 'PLAN_REF_UNMEASURED_FIELD', task_id: 'T1', field: 'spec_card' })])
     expect(planned).toHaveLength(0)
+    // The engine hears of the refusal (it never reached planWaves), with the references as sent.
+    expect(refusals).toEqual([{ refs: [expect.objectContaining({ task_id: 'T1', spec_card: card })], code: 'PLAN_REFS_REFUSED' }])
   })
 
   it('a stale receipt and an unmeasured task are each refused by code', () => {

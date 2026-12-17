@@ -981,7 +981,7 @@ describe('3 · plan-check', () => {
       const message = issues[0]?.message ?? ''
       expect(message.split(': ')[0]).toBe('T2')
       // It names the JS file, an example test target, and every field that fixes it; never the spec_card.
-      expectNames(message, 'one_way', 'src/t2.ts', 'edit_targets', 'test/t2.test.ts', 'verify_cmd', 'produces_proofs', 'PR-*')
+      expectNames(message, 'one_way', 'src/t2.ts', 'edit_targets', 'test/t2.test.ts', 'verify_cmd', 'produces_proofs', 'PR-*', 're-measure', 'submit')
       expect(message).not.toContain('spec_card')
       const fixed = await planWaves(await feePlanInputs(repo, [candidate('T1', TWO), door(['package.json', 'src/t2.ts'])]))
       expect(fixed.total_waves).toBeGreaterThanOrEqual(1)
