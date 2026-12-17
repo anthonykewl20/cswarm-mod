@@ -21,7 +21,7 @@ import { preflightAndHydrate } from '../supervisor/preflight'
 import { buildOpusReviewerPrompt } from '../supervisor/prompts'
 import { loadPolicy } from '../supervisor/support'
 import { outcomesPath } from '../supervisor/telemetry'
-import { MISSION_ID, anchorOf, missionOf } from './engine-fixtures'
+import { MISSION_ID, SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission } from './engine-fixtures'
 import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
 
 beforeAll(() => forbidNetwork())
@@ -347,5 +347,22 @@ describe('the reviewer sees the advisories on its wave\'s tasks', () => {
     recordAdvisories(root, MISSION_ID, [{ rule_id: HEURISTIC, task_id: 'T2' }])
     expect(taskAdvisories(root, MISSION_ID, ['T1', 'T2'])).toEqual([{ task_id: 'T2', rule_id: HEURISTIC }])
     expect(taskAdvisories(root, MISSION_ID, ['T1', 'T2'], 1)).toEqual([{ task_id: 'T1', rule_id: DOOR }])
+  })
+
+  it('the engine gives the reviewer the advisory rows recorded for its own run\'s wave tasks', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    // Run 1 BLOCKED, so this mission run is run 2; its plan replaced run 1's advisories.
+    writeJsonl(outcomesPath(repo.root), [run(MISSION_ID, 1, 'BLOCKED')])
+    writeJsonl(advisoriesPath(repo.root), [
+      { mission_id: MISSION_ID, run_seq: 1, task_id: 'T1', rule_id: DOOR, at: '2026-01-01T00:00:00.000Z' },
+      { mission_id: MISSION_ID, run_seq: 2, task_id: 'T1', rule_id: HEURISTIC, at: '2026-01-01T00:00:01.000Z' },
+      { mission_id: MISSION_ID, run_seq: 2, task_id: 'T9', rule_id: DOOR, at: '2026-01-01T00:00:02.000Z' },
+    ])
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { produces_proofs: ['PR-1'] })]) })
+    const result = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
+    expect(result.result.status, result.result.reason).toBe('DONE')
+    const reviews = transport.calls.filter(call => call.role === 'opus_reviewer')
+    expect(reviews).toHaveLength(1)
+    expect(advisoryRows(reviews[0]?.prompt.userMessage ?? '')).toEqual([`- T1: ${HEURISTIC}`])
   })
 })
