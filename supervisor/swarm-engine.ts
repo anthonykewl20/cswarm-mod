@@ -102,8 +102,8 @@ import {
   scanStubMarkers,
 } from './anti-slack'
 import type { AddedLine } from './anti-slack'
-import { calibrateVerifyBaseline, gateBaselineMs } from './gates/calibrate'
-import type { CalibrationDeps, VerifyBaselineStore } from './gates/calibrate'
+import { VerifyBaselineStore, calibrateVerifyBaseline, describeBaseline, gateBaselineMs, gateTimeoutBaselineMs } from './gates/calibrate'
+import type { CalibrationDeps, CalibrationSource } from './gates/calibrate'
 import { blockerReceipt, capResultPacket, truncateDeterministic } from './circuit-breaker'
 import type { CappedResult } from './circuit-breaker'
 import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainEnv } from './deterministic-runner'
@@ -375,7 +375,11 @@ export type SwarmEngineOptions = {
   gitOptions?: GitOptions
   /** E10.6 (#29): the batch's verify calibration (runner, checkout helpers); tests inject fakes. */
   verifyCalibration?: Partial<CalibrationDeps>
-  /** E10.6 (#29): the clock that times the gate's own verify run (telemetry only; a spec seam for a loaded machine). */
+  /**
+   * E10.6 (#29): the clock that times the gate's own verify run (a spec seam for a loaded machine).
+   * That timing sizes the gate's timeouts (with the calibration, the longer wins) and stands in for
+   * the cap baseline of a command with no usable calibration.
+   */
   verifyClock?: () => number
 }
 
@@ -735,8 +739,8 @@ export class SwarmEngine {
   private readonly verifyProbeCache: VerifyProbeCache = new Map()
   /** E10.9 (#32): the base's flaky test ids the verify probe found; red-on-base never counts a red only they explain. */
   private readonly verifyProbeQuarantine = new Set<string>()
-  /** E10.6 (#29): each verify_cmd's baseline, calibrated once per batch on an idle throwaway checkout. */
-  private readonly verifyBaselines: VerifyBaselineStore = new Map()
+  /** E10.6 (#29): each verify_cmd's calibrated baseline (median of 3 on a throwaway checkout) and the calibration lock. */
+  private readonly verifyBaselines = new VerifyBaselineStore()
   private readonly verifyCalibration: Partial<CalibrationDeps> | undefined
   private readonly verifyClock: () => number
   /** '' for a first run; '-rerun1' for the one re-run of a stopped wave (rerunFailed). */
@@ -2077,37 +2081,53 @@ export class SwarmEngine {
   }
 
   /**
-   * E10.6 (#29): before a wave's workers start (no sibling load), each new test-runner verify_cmd of
-   * its sonnet tasks is calibrated once for the batch: the median of 3 runs on a throwaway checkout of
-   * the staging head, recorded as a VERIFY_BASELINE decision. A calibration that fails or times out leaves the
-   * command uncalibrated (the gate then times its own run, as before); an abort stops the wave.
+   * E10.6 (#29): before a wave's workers start (no sibling load), the verify_cmd of each sonnet task
+   * whose gate will use a baseline (gateUsesVerifyBaseline) is calibrated once for the batch in a
+   * throwaway checkout of the staging head. A command with no usable baseline there (its test file is
+   * the task's to add) is calibrated again at gate time (calibrateVerifyCmd, the worker's tree).
    */
   private async calibrateVerifyBaselines(taskIds: readonly string[]): Promise<void> {
     if (this.verificationDisabled()) return
+    const board = readBoard(this.repoRoot)
     const packets = this.verifiedPackets().packets
-    const cmds = [...new Set(taskIds.map(id => packets.find(item => item.task_id === id)).filter(packet => packet !== undefined && packet.tier === 'sonnet' && !this.isFixTask(packet.task_id) && isTestRunnerCommand(packet.verify_cmd)).map(packet => (packet as TaskPacket).verify_cmd))]
+    const cmds = [
+      ...new Set(
+        taskIds
+          .map(id => packets.find(item => item.task_id === id))
+          .filter((packet): packet is TaskPacket => packet !== undefined && packet.tier === 'sonnet' && !this.isFixTask(packet.task_id) && gateUsesVerifyBaseline({ packet, mode: taskModeOf(packet), constraints: board.mission.constraints, fixedMutantCap: this.fixedMutantCap }))
+          .map(packet => packet.verify_cmd),
+      ),
+    ]
     const base = cmds.length === 0 ? '' : this.stagingHead()
-    for (const cmd of cmds) {
-      this.throwIfAborted()
-      try {
-        await calibrateVerifyBaseline({
-          repoRoot: this.repoRoot,
-          base,
-          cmd,
-          store: this.verifyBaselines,
-          logDir: join(this.repoRoot, '.swarm', 'logs'),
-          signal: this.controller.signal,
-          ...(this.verifyCalibration === undefined ? {} : { deps: this.verifyCalibration }),
-          onRecord: record =>
-            this.transact(draft => {
-              draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`VERIFY_BASELINE \`${cmd}\`: median ${record.median_ms} ms of [${record.samples_ms.join(', ')}] ms on ${base.slice(0, 12)}${record.timed_out > 0 ? ' (timed out: not a baseline)' : ''}`, 600) })
-            }),
-        })
-      } catch (error) {
-        if (this.controller.signal.aborted) throw error
-      }
-    }
+    for (const cmd of cmds) await this.calibrateVerifyCmd(cmd, { base })
     this.throwIfAborted()
+  }
+
+  /**
+   * E10.6 (#29): calibrates `cmd` (median of 3 in a throwaway checkout of `source`, under the mission's
+   * calibration lock) unless the store already settled it, and records a new result as a
+   * VERIFY_BASELINE decision. A calibration that fails to run leaves the command uncalibrated (the gate
+   * then times its own run, as before); an abort stops the run.
+   */
+  private async calibrateVerifyCmd(cmd: string, source: CalibrationSource): Promise<void> {
+    this.throwIfAborted()
+    try {
+      await calibrateVerifyBaseline({
+        repoRoot: this.repoRoot,
+        source,
+        cmd,
+        store: this.verifyBaselines,
+        logDir: join(this.repoRoot, '.swarm', 'logs'),
+        signal: this.controller.signal,
+        ...(this.verifyCalibration === undefined ? {} : { deps: this.verifyCalibration }),
+        onRecord: record =>
+          this.transact(draft => {
+            draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(describeBaseline(record), 600) })
+          }),
+      })
+    } catch (error) {
+      if (this.controller.signal.aborted) throw error
+    }
   }
 
   private verifyProbeOptions(): VerifyProbeOptions {
@@ -3562,13 +3582,20 @@ export class SwarmEngine {
       const facts: GateFacts = { red: false, killed: 0, tested: 0, sites: 0, timedOut: 0, perFile: {} }
       // A gatefix pass starts its task's mutant row afresh: the first attempt's counts never linger.
       if (isGatefixRun(runId) && (this.ledger().mutant_results ?? []).some(item => item.scope_id === taskId)) this.recordTaskMutants(taskId, runId, facts)
-      // E10.6 (#29): mutant caps and timeouts come from the batch's calibrated baseline, not this run's timing.
+      // E10.6 (#29): the mutant cap comes from the calibrated baseline, never this run's timing; a command
+      // with none yet (its test file is new) is calibrated now in a copy of the worker's tree. The
+      // timeouts take the longer of the calibration and this run.
+      const gated = devopsOnly === undefined && role !== 'fix_worker'
+      if (gated && gateUsesVerifyBaseline({ packet, mode, constraints: board.mission.constraints, fixedMutantCap: this.fixedMutantCap })) {
+        await this.calibrateVerifyCmd(packet.verify_cmd, { worktree, label: lease.workerId })
+      }
       const gateBaseline = gateBaselineMs(this.verifyBaselines, packet.verify_cmd, baselineMs)
-      if (devopsOnly === undefined && role !== 'fix_worker') {
-        const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs: gateBaseline, logRel, facts, mode })
+      const timeoutBaseline = gateTimeoutBaselineMs(this.verifyBaselines, packet.verify_cmd, baselineMs)
+      if (gated) {
+        const stopped = await this.proofGates({ wave, lease, runId, worktree, board, baselineMs: gateBaseline, timeoutBaselineMs: timeoutBaseline, logRel, facts, mode })
         if (stopped !== undefined) return stopped
       }
-      const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs: gateBaseline, facts, logRel, mode }) : undefined
+      const stopped = devopsOnly === undefined ? await this.recordTaskCoverage({ lease, runId, worktree, logPath, baselineMs: timeoutBaseline, facts, logRel, mode }) : undefined
       if (stopped !== undefined) return stopped
       // v0.1.16 Michelin: a one-way door takes no waiver, bar micro_mutation under a passing verify model.
       const refused = await this.oneWayWaiverGate(wave, taskId, packet, worktree, lease.stagingHead, logRel, facts, board, mode)
@@ -4197,7 +4224,10 @@ export class SwarmEngine {
     runId: string
     worktree: string
     board: BoardState
+    /** E10.6 (#29): the mutant cap's baseline (calibrated). */
     baselineMs: number | undefined
+    /** E10.6 (#29): the timeouts' baseline (the longer of the calibration and the gate's own run). */
+    timeoutBaselineMs: number | undefined
     logRel: string | undefined
     /** Filled in for the task's coverage row: red-on-base went RED, mutants killed / tested, mutable sites. */
     facts: GateFacts
@@ -4225,7 +4255,7 @@ export class SwarmEngine {
     // v0.1.17 live run 23 (user choice "prove vs the fix's base"): a test-only task after another
     // task's fix proves that fix: its red check and its mutants use the fix's source files.
     const fixed = this.dependencyFixOf(board, packet)
-    const slowTimeoutMs = redCheckTimeoutMs(input.baselineMs ?? 0)
+    const slowTimeoutMs = redCheckTimeoutMs(input.timeoutBaselineMs ?? 0)
     // 1. Red-on-base: the bugfix's own test must fail without the production fix.
     if (mode === 'bugfix') {
       if (constraintsWaiveGate(constraints, 'regression_test')) {
@@ -4254,7 +4284,8 @@ export class SwarmEngine {
           }),
         )
         if (red.aborted || this.controller.signal.aborted) return aborted()
-        const logRel = relative(this.repoRoot, logPath)
+        // E10.6 (#29): a retried check keeps both attempts' logs.
+        const logRel = (red.attemptLogs ?? [red.logPath]).map(path => relative(this.repoRoot, path)).join(', ')
         const onBase = fixed === undefined ? 'the staging base' : `the staging base with ${fixed.targets.join(', ')} at the mission base (before ${fixed.taskIds.join(', ')})`
         const refused = engineRedCheckFailure(red, { verifyCmd: packet.verify_cmd, onBase, tests, logRel, ...(fixed === undefined ? {} : { fixedTaskIds: fixed.taskIds }) })
         if (refused !== undefined) return fail(refused.code, refused.detail, logRel)
@@ -4301,7 +4332,7 @@ export class SwarmEngine {
             worktree,
             sites,
             verifyCmd: packet.verify_cmd,
-            baselineMs: input.baselineMs ?? 0,
+            baselineMs: input.timeoutBaselineMs ?? 0,
             logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${runId}-mutant-${n}.log`),
             // A verify_cmd that regenerates an edit target under a mutant must not leave that copy behind.
             restoreTargets: [...new Set([...packet.edit_targets, ...sources])],
@@ -4312,7 +4343,7 @@ export class SwarmEngine {
             budgetMs: this.mutationBudgetMs,
             // #27 (M5): the mutants run in a throwaway copy, never in the worker's worktree.
             checkout: { id: `${lease.workerId}-mt` },
-            ...mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined),
+            ...mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined, input.timeoutBaselineMs),
           })
           if (this.controller.signal.aborted) return aborted()
           // This attempt's result REPLACES any earlier attempt's (a gatefix re-runs every gate).
@@ -6041,6 +6072,20 @@ export const SEAM_REPLAN_MAX_TURNS = 3
  * whose suite is fast enough to mutate at all. A too-slow suite stays 0 (the slow_verify_suite
  * waiver), which oneWayWaiverGate refuses unless a passing block / seam verify model covers the task.
  */
+/**
+ * E10.6 (#29): whether a task's proof gates will read a verify baseline, so calibrating its verify_cmd
+ * is worth its runs: the red-on-base check of a bugfix (its timeout) unless regression_test is waived,
+ * or the micro-mutator (its cap) of a feature, bugfix or one-way-door logic task with a test-runner
+ * verify_cmd, unless mutation is waived or the engine fixes the cap.
+ */
+export function gateUsesVerifyBaseline(input: { packet: Pick<TaskPacket, 'verify_cmd' | 'edit_targets' | 'spec_card'>; mode: TaskMode; constraints: readonly string[]; fixedMutantCap: number | undefined }): boolean {
+  const { packet, mode, constraints } = input
+  if (mode === 'bugfix' && !constraintsWaiveGate(constraints, 'regression_test')) return true
+  if (input.fixedMutantCap !== undefined || constraintsWaiveGate(constraints, 'mutation') || !isTestRunnerCommand(packet.verify_cmd)) return false
+  const oneWayLogic = isOneWayDoor(packet) && packet.edit_targets.some(path => classifyOneWayPath(path) === 'js')
+  return mode === 'feature' || mode === 'bugfix' || oneWayLogic
+}
+
 export function mutantCapFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false): number {
   const cap = adaptiveMutantCap(baselineMs)
   // v0.1.17 live run 23: a test-only task proving an earlier task's fix gets the slow-suite floor too.
@@ -6065,9 +6110,10 @@ export const ONE_WAY_DOOR_SLOW_MUTANTS = 3
  * out every mutant of a slow one-way door, proving nothing. Such a door gets a timeout of twice its
  * baseline plus 5 s, and a budget of that for each of its mutants. A fast suite keeps the defaults.
  */
-export function mutationTimingFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false): { mutantTimeoutMs?: number; budgetMs?: number } {
+export function mutationTimingFor(task: Pick<TaskPacket, 'spec_card'>, baselineMs: number, provesDependencyFix = false, timeoutBaselineMs = baselineMs): { mutantTimeoutMs?: number; budgetMs?: number } {
   if (adaptiveMutantCap(baselineMs) > 0 || mutantCapFor(task, baselineMs, provesDependencyFix) === 0) return {}
-  const mutantTimeoutMs = Math.ceil(baselineMs * 2) + 5_000
+  // E10.6 (#29): whether the slow floor applies is the cap baseline's call; the timeout is never shorter than a run just seen.
+  const mutantTimeoutMs = Math.ceil(Math.max(baselineMs, timeoutBaselineMs) * 2) + 5_000
   return { mutantTimeoutMs, budgetMs: ONE_WAY_DOOR_SLOW_MUTANTS * mutantTimeoutMs }
 }
 

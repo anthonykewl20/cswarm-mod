@@ -129,8 +129,13 @@ export type RedCheckResult = {
   quarantinedRed?: string[]
   /** E10.6 (#29): how many times the check ran (2: an INCONCLUSIVE first try was retried). */
   attempts?: number
+  /** E10.6 (#29): each attempt's log (`logPath` is the last one's) and duration (`durationMs` is the last one's). */
+  attemptLogs?: string[]
+  attemptsMs?: number[]
   /** E10.6 (#29): the run was ended by a signal (a kill under load, not a timeout). */
   killed?: boolean
+  /** E10.6 (#29): the control run (restoreFromBase) timed out or was killed, rather than exiting non-zero. */
+  controlInterrupted?: boolean
 }
 
 const stemOf = (path: string): string => (path.split('/').pop() ?? path).replace(/\.[^.]+$/, '')
@@ -166,16 +171,22 @@ export function redCheckVerdict(run: Pick<DeterministicRunResult, 'exitCode' | '
 
 /**
  * E10.6 (#29): an INCONCLUSIVE red check that may say something on a second try is run once more: a
- * timeout or a kill (load), a failing control, a red only quarantined flaky tests explain. A stop
- * (abort) and a command that could not run at all (126, 127, a spawn error) are final: a second run
- * would repeat them. This is the red-on-base gate's own retry; the plan-time verify probe (#32) keeps
- * its separate red re-runs.
+ * red only quarantined flaky tests explain, a run or a control run that timed out or was killed
+ * (load). Final, as a second run would repeat them: a stop (abort), a command that could not run at
+ * all (126, 127, a spawn error), and a control that completed and failed (a test-only task's
+ * verify_cmd runs tests absent before the fix: see engineRedCheckFailure). This is the red-on-base
+ * gate's own retry; the plan-time verify probe (#32) keeps its separate red re-runs.
  */
-export function redCheckRetryable(result: Pick<RedCheckResult, 'verdict' | 'aborted' | 'timedOut' | 'exitCode' | 'killed'>): boolean {
+export function redCheckRetryable(result: Pick<RedCheckResult, 'verdict' | 'aborted' | 'timedOut' | 'killed' | 'quarantinedRed' | 'controlExitCode' | 'controlInterrupted'>): boolean {
   if (result.verdict !== 'INCONCLUSIVE' || result.aborted) return false
-  if (result.timedOut || result.killed === true) return true
-  return result.exitCode === null || !(CANNOT_RUN_EXITS.has(result.exitCode) || result.exitCode < 0)
+  if (result.quarantinedRed !== undefined) return true
+  const controlFailed = result.controlExitCode !== undefined && (result.controlExitCode !== 0 || result.controlInterrupted === true)
+  if (controlFailed) return result.controlInterrupted === true
+  return result.timedOut || result.killed === true
 }
+
+/** The log of attempt `n` (the first keeps `logPath`; a retry's sits beside it, so both stay). */
+export const redCheckAttemptLog = (logPath: string, n: number): string => (n <= 1 ? logPath : /\.log$/.test(logPath) ? logPath.replace(/\.log$/, `-attempt${n}.log`) : `${logPath}-attempt${n}`)
 
 /** A red check is run at most this many times (the first try plus one retry of an INCONCLUSIVE one). */
 export const REDCHECK_MAX_ATTEMPTS = 2
@@ -188,12 +199,14 @@ export const REDCHECK_MAX_ATTEMPTS = 2
  */
 export async function runRedOnBaseCheck(input: RedCheckInput): Promise<RedCheckResult> {
   let result = await runRedOnBaseCheckOnce(input)
-  let attempts = 1
-  while (attempts < REDCHECK_MAX_ATTEMPTS && redCheckRetryable(result) && input.signal?.aborted !== true) {
-    result = await runRedOnBaseCheckOnce(input)
-    attempts += 1
+  const attemptLogs = [result.logPath]
+  const attemptsMs = [result.durationMs]
+  while (attemptLogs.length < REDCHECK_MAX_ATTEMPTS && redCheckRetryable(result) && input.signal?.aborted !== true) {
+    result = await runRedOnBaseCheckOnce({ ...input, logPath: redCheckAttemptLog(input.logPath, attemptLogs.length + 1) })
+    attemptLogs.push(result.logPath)
+    attemptsMs.push(result.durationMs)
   }
-  return { ...result, attempts }
+  return { ...result, attempts: attemptLogs.length, attemptLogs, attemptsMs }
 }
 
 export type RedCheckInput = {
@@ -296,6 +309,7 @@ async function runRedOnBaseCheckOnce(input: RedCheckInput): Promise<RedCheckResu
     overlaid: [...input.testFiles],
     cleanedUp,
     ...(control === undefined ? {} : { controlExitCode: control.exitCode }),
+    ...(control !== undefined && (control.timedOut || control.signal !== null) ? { controlInterrupted: true } : {}),
     ...(run.signal === null ? {} : { killed: true }),
   }
 }

@@ -1,25 +1,29 @@
 // v0.2 E10.6 (#29, design §3.8, audit §2.5) · deterministic gate strength.
 //   1. calibration: the median of 3 runs on a throwaway checkout (an outlier never moves it), recorded
-//      once per batch and reused;
-//   2. the gate derives its mutant cap and timeouts from the recorded baseline, never from its own
-//      run's timing: a slow (loaded) clock during the gate run leaves the cap unchanged, and the same
-//      task gets the same cap on a loaded and an idle machine (end to end, a simulated clock);
-//   3. an INCONCLUSIVE red-on-base check is retried once, then it fails; one that could not run is not.
+//      once per batch and reused, every calibration under one lock; a run that fails, selects no test
+//      or times out is reported and never a baseline;
+//   2. the gate takes its mutant cap from the calibrated baseline, never from its own run's timing,
+//      and sizes its timeouts from the longer of the two; a command whose test file is new is
+//      calibrated at gate time in a copy of the worker's tree;
+//   3. only tasks whose gate reads a baseline are calibrated;
+//   4. an INCONCLUSIVE red-on-base check that a second try may settle is retried once, then it fails;
+//      each attempt keeps its own log.
 // Calibration runners and clocks are injected: no wall-clock timing is asserted.
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import type { TaskPacket } from '../shared/schemas'
-import { CALIBRATION_RUNS, CALIBRATION_SINGLE_RUN_MS, calibrateVerifyBaseline, calibrationId, gateBaselineMs, medianOf } from '../supervisor/gates/calibrate'
-import type { CalibrationDeps, CalibrationRun, VerifyBaseline, VerifyBaselineStore } from '../supervisor/gates/calibrate'
-import { REDCHECK_MAX_ATTEMPTS, adaptiveMutantCap, redCheckTimeoutMs, runRedOnBaseCheck } from '../supervisor/mutation-gate'
+import type { TaskMode, TaskPacket } from '../shared/schemas'
+import { CALIBRATION_RUNS, CALIBRATION_SINGLE_RUN_MS, VerifyBaselineStore, calibrateVerifyBaseline, calibrationId, gateBaselineMs, gateTimeoutBaselineMs, medianOf } from '../supervisor/gates/calibrate'
+import type { CalibrationDeps, CalibrationRun, CalibrationSource, VerifyBaseline } from '../supervisor/gates/calibrate'
+import { REDCHECK_MAX_ATTEMPTS, runRedOnBaseCheck } from '../supervisor/mutation-gate'
+import type { RedCheckInput } from '../supervisor/mutation-gate'
 import { proofLedgerPath } from '../supervisor/proof-ledger'
 import type { ProofLedger } from '../supervisor/proof-ledger'
-import { SwarmEngine, mutantCapFor, mutationTimingFor } from '../supervisor/swarm-engine'
+import { ONE_WAY_DOOR_SLOW_MUTANTS, SwarmEngine, gateUsesVerifyBaseline, mutationTimingFor } from '../supervisor/swarm-engine'
+import type { SwarmEngineOptions } from '../supervisor/swarm-engine'
 import type { AgentTransportRequest } from '../supervisor/transport'
-import { redCheckWorktreePath } from '../supervisor/worktree-manager'
 import { validateSwarmEvent } from '../shared/schemas'
 import { SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
@@ -29,11 +33,14 @@ beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
 
 const CMD = 'node --test test/*.test.js'
+const BASE: CalibrationSource = { base: 'abc123' }
 
-/** Fake calibration deps: each run takes the next scripted duration; worktree calls are logged. */
-function fakeDeps(durations: readonly number[], over: Partial<CalibrationRun> = {}) {
+/** Fake calibration deps: each run takes the next scripted duration; checkout calls and overlap are logged. */
+function fakeDeps(durations: readonly number[], over: Partial<CalibrationRun> | ((n: number) => Partial<CalibrationRun>) = {}) {
   const calls: string[] = []
   let n = 0
+  let active = 0
+  let maxActive = 0
   const deps: Partial<CalibrationDeps> = {
     createWorktree: async (_root, id, base) => {
       calls.push(`create ${id} ${base}`)
@@ -42,89 +49,169 @@ function fakeDeps(durations: readonly number[], over: Partial<CalibrationRun> = 
     removeWorktree: async (_root, id) => {
       calls.push(`remove ${id}`)
     },
+    copyWorktree: async (_root, id, worktree, fn) => {
+      calls.push(`copy ${id} ${worktree}`)
+      return fn(`/copy/${id}`)
+    },
     runVerify: async input => {
       calls.push(`run ${input.cwd}`)
-      const durationMs = durations[n++] ?? 0
-      return { durationMs, exitCode: 0, timedOut: false, aborted: false, ...over }
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      // Yield, so a second calibration started meanwhile could overlap if nothing serialised them.
+      await new Promise(resolve => setTimeout(resolve, 5))
+      active -= 1
+      const durationMs = durations[n] ?? 0
+      const extra = typeof over === 'function' ? over(n) : over
+      n += 1
+      return { durationMs, exitCode: 0, timedOut: false, aborted: false, ...extra }
     },
     now: () => new Date('2026-12-17T00:00:00.000Z'),
   }
-  return { deps, calls, runs: () => n }
+  return { deps, calls, runs: () => n, maxActive: () => maxActive }
 }
 
-const calibrate = (store: VerifyBaselineStore, deps: Partial<CalibrationDeps>, onRecord?: (record: VerifyBaseline) => unknown) =>
-  calibrateVerifyBaseline({ repoRoot: '/repo', base: 'abc123', cmd: CMD, store, logDir: tempDir(), deps, ...(onRecord === undefined ? {} : { onRecord }) })
+const calibrate = (store: VerifyBaselineStore, deps: Partial<CalibrationDeps>, opts: { onRecord?: (record: VerifyBaseline) => unknown; source?: CalibrationSource; cmd?: string; timeoutMs?: number } = {}) =>
+  calibrateVerifyBaseline({
+    repoRoot: '/repo',
+    source: opts.source ?? BASE,
+    cmd: opts.cmd ?? CMD,
+    store,
+    logDir: tempDir(),
+    deps,
+    ...(opts.onRecord === undefined ? {} : { onRecord: opts.onRecord }),
+    ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+  })
 
-describe('calibration: median of 3 on a throwaway checkout, once per batch', () => {
+describe('calibration: median of 3 on a throwaway checkout, once per batch, one at a time', () => {
   it('the median of 3 is the baseline: one slow outlier, wherever it falls, never moves it', async () => {
     expect([medianOf([400, 9_000, 420]), medianOf([9_000, 400, 420]), medianOf([420, 400, 9_000])]).toEqual([420, 420, 420])
     const first = fakeDeps([400, 9_000, 420])
-    const record = await calibrate(new Map(), first.deps)
+    const record = await calibrate(new VerifyBaselineStore(), first.deps)
     expect(first.runs()).toBe(CALIBRATION_RUNS)
-    expect(record).toMatchObject({ cmd: CMD, base: 'abc123', median_ms: 420, samples_ms: [400, 9_000, 420], timed_out: 0 })
-    // The outlier alone (as a mean would) would have meant no mutants at all.
-    expect([adaptiveMutantCap(record?.median_ms ?? Number.NaN), adaptiveMutantCap((400 + 9_000 + 420) / 3)]).toEqual([12, 3])
+    expect(record).toMatchObject({ cmd: CMD, on: 'abc123', median_ms: 420, samples_ms: [400, 9_000, 420], timed_out: 0 })
+    expect(record?.unusable).toBeUndefined()
   })
 
   it('runs in a throwaway checkout of the base, removed afterwards, even when a run throws', async () => {
     const ok = fakeDeps([100, 100, 100])
-    await calibrate(new Map(), ok.deps)
+    await calibrate(new VerifyBaselineStore(), ok.deps)
     const id = calibrationId(CMD)
     expect(ok.calls).toEqual([`create ${id} abc123`, ...Array(3).fill(`run /nowhere/${id}`), `remove ${id}`])
     const broken = fakeDeps([])
-    const store: VerifyBaselineStore = new Map()
+    const store = new VerifyBaselineStore()
     await expect(calibrate(store, { ...broken.deps, runVerify: async () => Promise.reject(new Error('spawn failed')) })).rejects.toThrow()
     expect(broken.calls).toEqual([`create ${id} abc123`, `remove ${id}`])
-    expect(store.size).toBe(0)
+    expect(store.records.size).toBe(0)
+  })
+
+  it('a worker-tree source runs in a throwaway copy of that tree', async () => {
+    const copy = fakeDeps([100, 100, 100])
+    const record = await calibrate(new VerifyBaselineStore(), copy.deps, { source: { worktree: '/repo/.swarm/wt/w1-T1', label: 'w1-T1' } })
+    const id = calibrationId(CMD)
+    expect(copy.calls).toEqual([`copy ${id} /repo/.swarm/wt/w1-T1`, ...Array(3).fill(`run /copy/${id}`)])
+    expect(record?.on).toBe('w1-T1')
   })
 
   it('the baseline is recorded once per batch and reused: no second calibration, one record', async () => {
-    const store: VerifyBaselineStore = new Map()
+    const store = new VerifyBaselineStore()
     const records: VerifyBaseline[] = []
     const first = fakeDeps([300, 310, 320, 5_000, 5_000, 5_000])
-    const a = await calibrate(store, first.deps, record => records.push(record))
-    const b = await calibrate(store, first.deps, record => records.push(record))
+    const a = await calibrate(store, first.deps, { onRecord: record => records.push(record) })
+    const b = await calibrate(store, first.deps, { onRecord: record => records.push(record) })
     expect(first.runs()).toBe(CALIBRATION_RUNS)
     expect(records).toHaveLength(1)
     expect(b).toBe(a)
     expect(store.get(CMD)?.median_ms).toBe(310)
   })
 
-  it('a first sample past CALIBRATION_SINGLE_RUN_MS is taken alone (no mutants either way)', async () => {
-    const slow = fakeDeps([CALIBRATION_SINGLE_RUN_MS + 1, 10, 10])
-    const record = await calibrate(new Map(), slow.deps)
-    expect([slow.runs(), record?.median_ms, adaptiveMutantCap(record?.median_ms ?? 0)]).toEqual([1, CALIBRATION_SINGLE_RUN_MS + 1, 0])
+  it('calibrations hold one lock: two at once never overlap, and the same command is run once', async () => {
+    const two = fakeDeps([100, 100, 100, 200, 200, 200])
+    const store = new VerifyBaselineStore()
+    await Promise.all([calibrate(store, two.deps), calibrate(store, two.deps, { cmd: 'npx vitest run' })])
+    expect([two.runs(), two.maxActive()]).toEqual([2 * CALIBRATION_RUNS, 1])
+    const same = fakeDeps([100, 100, 100, 200, 200, 200])
+    const shared = new VerifyBaselineStore()
+    const [a, b] = await Promise.all([calibrate(shared, same.deps), calibrate(shared, same.deps)])
+    expect([same.runs(), a === b]).toEqual([CALIBRATION_RUNS, true])
   })
 
-  it('a timed-out calibration stops at once, is recorded, and is no baseline: the gate keeps its own timing', async () => {
-    const hung = fakeDeps([50, 50, 50], { timedOut: true })
-    const store: VerifyBaselineStore = new Map()
-    const record = await calibrateVerifyBaseline({ repoRoot: '/repo', base: 'abc123', cmd: CMD, store, logDir: tempDir(), deps: hung.deps, timeoutMs: 7_000 })
-    expect([hung.runs(), record?.median_ms, record?.timed_out, store.get(CMD) === record]).toEqual([1, 7_000, 1, true])
+  it('a first sample past CALIBRATION_SINGLE_RUN_MS is taken alone (no mutants either way)', async () => {
+    const slow = fakeDeps([CALIBRATION_SINGLE_RUN_MS + 1, 10, 10])
+    const record = await calibrate(new VerifyBaselineStore(), slow.deps)
+    expect([slow.runs(), record?.median_ms]).toEqual([1, CALIBRATION_SINGLE_RUN_MS + 1])
+  })
+
+  it('a timed-out calibration stops at once, is recorded, is no baseline, and is not run again', async () => {
+    const hung = fakeDeps([50, 50, 50, 50], { timedOut: true })
+    const store = new VerifyBaselineStore()
+    const record = await calibrate(store, hung.deps, { timeoutMs: 7_000 })
+    expect([hung.runs(), record?.median_ms, record?.timed_out, record?.unusable?.reason]).toEqual([1, 7_000, 1, 'timed_out'])
     // The control run (same floor) decides such a verify, typed; a timed-out record never forces cap 0.
-    expect([gateBaselineMs(store, CMD, 150), gateBaselineMs(store, CMD, undefined)]).toEqual([150, undefined])
+    expect([gateBaselineMs(store, CMD, 150), gateTimeoutBaselineMs(store, CMD, 150), gateBaselineMs(store, CMD, undefined)]).toEqual([150, 150, undefined])
+    expect(await calibrate(store, hung.deps, { source: { worktree: '/wt', label: 'w1-T1' } })).toBe(record)
+    expect(hung.runs()).toBe(1)
   })
 })
 
-describe('the gate derives cap and timeouts from the recorded baseline', () => {
-  const packet = { spec_card: undefined } as unknown as Pick<TaskPacket, 'spec_card'>
+describe('a failed calibration run is never a baseline', () => {
+  it('a fast non-zero exit (the test file is not on the base yet) is reported, not used, and calibrated again later', async () => {
+    const store = new VerifyBaselineStore()
+    // On the staging head: vitest exits 1 in 0.4 s (no such spec); in the worker's tree: a 9 s suite.
+    const runs = fakeDeps([400, 9_000, 9_200, 8_900], n => (n === 0 ? { exitCode: 1 } : {}))
+    const records: VerifyBaseline[] = []
+    const missing = await calibrate(store, runs.deps, { onRecord: record => records.push(record) })
+    expect([runs.runs(), missing?.unusable]).toEqual([1, { reason: 'failed', exit: 1, no_tests: false }])
+    // The gate keeps its own (slow) timing: cap 0 and a 27 s red-check timeout, never 0.4 s's.
+    expect([gateBaselineMs(store, CMD, 11_000), gateTimeoutBaselineMs(store, CMD, 11_000)]).toEqual([11_000, 11_000])
+    // A later calibration (the gate's, in the worker's tree) runs again and is the baseline.
+    const later = await calibrate(store, runs.deps, { source: { worktree: '/wt', label: 'w1-T1' }, onRecord: record => records.push(record) })
+    expect([runs.runs(), later?.median_ms, later?.unusable, records.length]).toEqual([4, 9_000, undefined, 2])
+    expect(gateBaselineMs(store, CMD, 150)).toBe(9_000)
+  })
 
-  it('a slow clock during the gate run leaves the cap and timeouts unchanged: the recorded baseline wins', async () => {
-    const store: VerifyBaselineStore = new Map()
+  it('a run that exits 0 but selects no test is no baseline either', async () => {
+    const store = new VerifyBaselineStore()
+    const none = fakeDeps([300, 300, 300], { noTests: true })
+    const record = await calibrate(store, none.deps)
+    expect([none.runs(), record?.unusable, gateBaselineMs(store, CMD, 9_000)]).toEqual([1, { reason: 'failed', exit: 0, no_tests: true }, 9_000])
+  })
+})
+
+describe('the gate: cap from the calibration, timeouts from the longer of calibration and its own run', () => {
+  it('a slow clock during the gate run leaves the cap baseline unchanged and lengthens only the timeouts', async () => {
+    const store = new VerifyBaselineStore()
     await calibrate(store, fakeDeps([400, 9_000, 420]).deps)
-    // The gate timed its own verify under load at 9 s (a slow clock): cap 0 if that were used.
-    const loaded = gateBaselineMs(store, CMD, 9_000)
-    const idle = gateBaselineMs(store, CMD, 150)
-    expect([loaded, idle]).toEqual([420, 420])
-    expect([mutantCapFor(packet, loaded ?? 0), redCheckTimeoutMs(loaded ?? 0), mutationTimingFor(packet, loaded ?? 0)]).toEqual([12, redCheckTimeoutMs(420), {}])
-    expect(mutantCapFor(packet, 9_000)).toBe(0)
-    // A command never calibrated keeps the gate's own timing.
-    expect(gateBaselineMs(store, 'npx vitest run other', 9_000)).toBe(9_000)
+    // The gate timed its own verify under load at 9 s (a slow clock), or idle at 150 ms.
+    expect([gateBaselineMs(store, CMD, 9_000), gateBaselineMs(store, CMD, 150)]).toEqual([420, 420])
+    expect([gateTimeoutBaselineMs(store, CMD, 9_000), gateTimeoutBaselineMs(store, CMD, 150), gateTimeoutBaselineMs(store, CMD, undefined)]).toEqual([9_000, 420, 420])
+    // A command never calibrated keeps the gate's own timing for both.
+    expect([gateBaselineMs(store, 'npx vitest run other', 9_000), gateTimeoutBaselineMs(store, 'npx vitest run other', 9_000)]).toEqual([9_000, 9_000])
+  })
+
+  it('a slow-floor mutant timeout is sized from the longer baseline; the cap baseline still decides whether the floor applies', () => {
+    const packet = { spec_card: undefined } as unknown as Pick<TaskPacket, 'spec_card'>
+    // A test-only task proving a fix on a 6 s suite gets the slow floor; the gate just saw a 20 s run.
+    expect(mutationTimingFor(packet, 6_000, true, 20_000)).toEqual({ mutantTimeoutMs: 45_000, budgetMs: ONE_WAY_DOOR_SLOW_MUTANTS * 45_000 })
+    expect(mutationTimingFor(packet, 400, true, 20_000)).toEqual({})
+  })
+})
+
+describe('only tasks whose gate reads a baseline are calibrated', () => {
+  const packet = (verify_cmd = CMD) => ({ verify_cmd, edit_targets: ['src/a.js', 'test/a.test.js'], spec_card: undefined }) as unknown as Pick<TaskPacket, 'verify_cmd' | 'edit_targets' | 'spec_card'>
+  const uses = (mode: TaskMode, constraints: string[] = [], fixedMutantCap?: number, cmd?: string) => gateUsesVerifyBaseline({ packet: packet(cmd), mode, constraints, fixedMutantCap })
+  const NO_MUTATION = 'Mutation testing is waived.'
+  const NO_REGRESSION = 'Regression tests are waived.'
+
+  it('feature and bugfix tasks do; wiring, waived, fixed-cap and non-test-runner ones do not (bar a bugfix red check)', () => {
+    expect([uses('feature'), uses('bugfix'), uses('wiring'), uses('refactor')]).toEqual([true, true, false, false])
+    expect([uses('feature', [NO_MUTATION]), uses('feature', [], 4), uses('feature', [], undefined, 'npm run lint')]).toEqual([false, false, false])
+    // The bugfix red check still reads it (its timeout) unless regression_test is waived too.
+    expect([uses('bugfix', [NO_MUTATION]), uses('bugfix', [], 4), uses('bugfix', [NO_MUTATION, NO_REGRESSION])]).toEqual([true, true, false])
   })
 })
 
 // ---------------------------------------------------------------------------------------------
-// End to end: the same task on a loaded and an idle machine
+// End to end
 
 const PKG = { 'package.json': '{ "name": "limiter", "private": true, "type": "module" }\n' }
 const LIMITER_BASE = ['export function createBucket(capacity = 10) {', '  return { capacity, tokens: capacity }', '}', ''].join('\n')
@@ -163,81 +250,148 @@ const TAKE_ALL_BRANCHES = [
   '',
 ].join('\n')
 
-const done = (req: AgentTransportRequest): Partial_ => {
-  const files = { 'src/rate-limiter.js': LIMITER_TAKE, 'test/take.test.js': TAKE_ALL_BRANCHES }
-  for (const [path, content] of Object.entries(files)) writeText(join(req.cwd, path), content)
-  const task = req.task as TaskPacket
-  return { packet: { status: 'DONE', files_changed: Object.keys(files), verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
-}
-const plan = (req: AgentTransportRequest) =>
-  planVia(req, [{ ...cand('T1', { edit_targets: ['src/rate-limiter.js', 'test/take.test.js'], verify_cmd: CMD, produces_proofs: ['PR-1'] }), task_mode: 'feature', test_seam: 'take() exported from src/' } as never])
+const writes =
+  (files: Record<string, string>) =>
+  (req: AgentTransportRequest): Partial_ => {
+    for (const [path, content] of Object.entries(files)) writeText(join(req.cwd, path), content)
+    const task = req.task as TaskPacket
+    return { packet: { status: 'DONE', files_changed: Object.keys(files), verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+  }
+const redcheckDirs = (root: string): string[] => (existsSync(join(root, '.swarm', 'wt')) ? readdirSync(join(root, '.swarm', 'wt')).filter(name => name.startsWith('_redcheck-')) : [])
 
-/** One mission whose gate verify is timed by `clock` (each call advances it by `stepMs`). */
-async function missionWithClock(stepMs: number): Promise<{ status: string; tested: number | undefined; calibrationRuns: number; baselines: string[]; leftover: boolean }> {
-  const repo = repoWith({ ...PKG, 'src/rate-limiter.js': LIMITER_BASE, 'test/rate-limiter.test.js': LIMITER_TEST_BASE })
+type Outcome = { status: string; reason: string | undefined; tested: number | undefined; calibrationRuns: number; baselines: string[]; leftover: string[] }
+
+/**
+ * One mission whose gate verify is timed by a clock advancing `stepMs` per call (9 s: a loaded
+ * machine), and whose calibration runs are scripted by `calibration(cwd, n)` (load-free durations).
+ */
+async function mission(input: {
+  files: Record<string, string>
+  task: { verify_cmd: string; edit_targets: string[]; task_mode: TaskMode }
+  worker: Record<string, string>
+  stepMs: number
+  calibration: (cwd: string, n: number) => Partial<CalibrationRun>
+  constraints?: string[]
+  engine?: Partial<SwarmEngineOptions>
+}): Promise<Outcome> {
+  const repo = repoWith(input.files)
   let t = 0
   let calibrationRuns = 0
+  const plan = (req: AgentTransportRequest) => planVia(req, [{ ...cand('T1', { edit_targets: input.task.edit_targets, verify_cmd: input.task.verify_cmd, produces_proofs: ['PR-1'] }), task_mode: input.task.task_mode, test_seam: 'exported from src/' } as never])
   const engine = new SwarmEngine({
     repoRoot: repo.root,
-    transport: new ScriptedTransport({ orchestrator: plan, worker: done }),
+    transport: new ScriptedTransport({ orchestrator: plan, worker: writes(input.worker) }),
     cacheWarmupTimeoutMs: 0,
     measure: { offlineFallback: true },
-    // The idle calibration (scripted): 300, an outlier, 320 -> 320 ms, the fast-suite cap.
     verifyCalibration: {
-      runVerify: async () => {
+      runVerify: async run => {
         calibrationRuns += 1
-        return { durationMs: [300, 9_000, 320][calibrationRuns - 1] ?? 300, exitCode: 0, timedOut: false, aborted: false }
+        return { durationMs: 300, exitCode: 0, timedOut: false, aborted: false, ...input.calibration(run.cwd, calibrationRuns) }
       },
     },
-    verifyClock: () => (t += stepMs),
+    verifyClock: () => (t += input.stepMs),
     onEvent: event => {
       const check = validateSwarmEvent(event)
       if (!check.ok) throw new Error(`invalid event: ${check.errors.join('; ')}`)
     },
+    ...input.engine,
   })
-  const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: CMD }])))
+  const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: input.task.verify_cmd }]), input.constraints === undefined ? {} : { constraints: input.constraints }))
   const ledger = JSON.parse(readFileSync(proofLedgerPath(repo.root), 'utf8')) as ProofLedger
   const decisions = result.board.decisions.map(item => item.decision).filter(text => text.startsWith('VERIFY_BASELINE '))
   return {
     status: result.status,
+    reason: result.reason,
     tested: ledger.mutant_results?.find(item => item.scope_id === 'T1')?.tested,
     calibrationRuns,
-    baselines: decisions.map(text => /median (\d+) ms/.exec(text)?.[1] ?? '?'),
-    leftover: existsSync(redCheckWorktreePath(repo.root, calibrationId(CMD))),
+    baselines: decisions.map(text => `${/median (\d+) ms/.exec(text)?.[1] ?? '?'}${/not a baseline/.test(text) ? '!' : ''}`),
+    leftover: redcheckDirs(repo.root),
   }
 }
 
-describe('end to end: the cap does not depend on the machine load', () => {
-  it('the same task gets the same mutant cap on a loaded (9 s verify) and an idle (1 ms) machine', { timeout: 3 * SLOW }, async () => {
-    const loaded = await missionWithClock(9_000)
-    const idle = await missionWithClock(1)
-    // Cap 12 from the recorded 320 ms: all 7 sites of take() are tested on both machines.
-    expect(loaded).toEqual({ status: 'DONE', tested: 7, calibrationRuns: CALIBRATION_RUNS, baselines: ['320'], leftover: false })
+const LIMITER = { ...PKG, 'src/rate-limiter.js': LIMITER_BASE, 'test/rate-limiter.test.js': LIMITER_TEST_BASE }
+const TAKE_WORK = { 'src/rate-limiter.js': LIMITER_TAKE, 'test/take.test.js': TAKE_ALL_BRANCHES }
+const featureTask = (verify_cmd: string) => ({ verify_cmd, edit_targets: ['src/rate-limiter.js', 'test/take.test.js'], task_mode: 'feature' as const })
+
+describe('end to end: the cap follows the calibration, never the machine load', () => {
+  // Load-free calibration: 3000, an outlier, 2900 -> 3000 ms, cap 3. The gate's own clock says 9 s
+  // (cap 0) on the loaded machine and 1 ms (cap 12) on the idle one: either would change `tested`.
+  const SCRIPT = [3_000, 9_000, 2_900]
+
+  it('the same task tests the same 3 mutants on a loaded (9 s) and an idle (1 ms) machine', { timeout: 3 * SLOW }, async () => {
+    const run = (stepMs: number) => mission({ files: LIMITER, task: featureTask(CMD), worker: TAKE_WORK, stepMs, calibration: (_cwd, n) => ({ durationMs: SCRIPT[n - 1] ?? 3_000 }) })
+    const loaded = await run(9_000)
+    const idle = await run(1)
+    expect(loaded).toEqual({ status: 'DONE', reason: undefined, tested: 3, calibrationRuns: CALIBRATION_RUNS, baselines: ['3000'], leftover: [] })
     expect(idle).toEqual(loaded)
+  })
+
+  it('a verify_cmd whose test file is new: the base calibration fails fast and is not used; the gate calibrates in a copy of the worker tree', { timeout: 3 * SLOW }, async () => {
+    // Exit 1 in 0.4 s where test/take.test.js is missing (the staging head); the scripted durations where it exists.
+    let inTree = 0
+    const outcome = await mission({
+      files: LIMITER,
+      task: featureTask('node --test test/take.test.js'),
+      worker: TAKE_WORK,
+      stepMs: 9_000,
+      calibration: cwd => (existsSync(join(cwd, 'test', 'take.test.js')) ? { durationMs: SCRIPT[inTree++] ?? 3_000 } : { durationMs: 400, exitCode: 1 }),
+    })
+    // 0.4 s as the baseline would test 7 (cap 12); the loaded gate timing would test 0 (cap 0).
+    expect(outcome).toEqual({ status: 'DONE', reason: undefined, tested: 3, calibrationRuns: 1 + CALIBRATION_RUNS, baselines: ['400!', '3000'], leftover: [] })
+  })
+
+  it('a mission whose gate never reads a baseline runs no calibration and records none', { timeout: 3 * SLOW }, async () => {
+    const quiet = { files: LIMITER, task: featureTask(CMD), worker: TAKE_WORK, stepMs: 1, calibration: () => ({}) }
+    const fixedCap = await mission({ ...quiet, engine: { mutantCap: 4 } })
+    const waived = await mission({ ...quiet, constraints: ['No new dependencies', 'Mutation testing is waived.'] })
+    expect([fixedCap.status, fixedCap.calibrationRuns, fixedCap.baselines]).toEqual(['DONE', 0, []])
+    expect([waived.status, waived.calibrationRuns, waived.baselines]).toEqual(['DONE', 0, []])
+  })
+
+  it('the red-check timeout is sized from the longer of the calibration and the gate run just seen', { timeout: 120_000 }, async () => {
+    // On the base (the red check's throwaway checkout) the bugfix's test takes 17 s to fail: past the
+    // 15 s floor a 300 ms calibration alone gives, inside the 23 s the gate's 9 s run calls for.
+    const BUG = 'export const cap = n => n // BUGGY\n'
+    const FIX = 'export const cap = n => Math.min(n, 10)\n'
+    const TEST = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { cap } from '../src/cap.js'\n\ntest('caps at 10', () => {\n  assert.equal(cap(11), 10)\n})\n"
+    const verify = 'case "$PWD" in *_redcheck-*) if grep -q BUGGY src/cap.js; then sleep 17; fi;; esac; node --test test/*.test.js'
+    const outcome = await mission({
+      files: { ...PKG, 'src/cap.js': BUG, 'test/base.test.js': "import { test } from 'node:test'\ntest('base', () => {})\n" },
+      task: { verify_cmd: verify, edit_targets: ['src/cap.js', 'test/cap.test.js'], task_mode: 'bugfix' },
+      worker: { 'src/cap.js': FIX, 'test/cap.test.js': TEST },
+      stepMs: 9_000,
+      calibration: () => ({ durationMs: 300 }),
+      constraints: ['No new dependencies', 'Mutation testing is waived.'],
+    })
+    expect([outcome.status, outcome.reason, outcome.baselines, outcome.leftover]).toEqual(['DONE', undefined, ['300'], []])
   })
 })
 
 // ---------------------------------------------------------------------------------------------
-// Red-on-base: an INCONCLUSIVE check is retried once
+// Red-on-base: an INCONCLUSIVE check that a second try may settle is retried once
 
 describe('an INCONCLUSIVE red-on-base check is retried once, then it fails', () => {
   function redRepo() {
     const repo = tempRepo()
     repo.write('test/a.test.mjs', 'export {}\n')
     const head = repo.commit('base')
+    // Untracked in the worker's tree, absent at `head`: a test-only task's new test.
+    repo.write('test/new.test.mjs', 'export {}\n')
     const counter = join(tempDir(), 'count')
     writeFileSync(counter, '0')
-    // Counts its runs outside the tree; `hangOn(n)` sleeps (and times out) on runs < n.
+    // Counts its runs outside the tree.
     const cmd = (body: string) => `n=$(cat ${counter}); echo $((n+1)) > ${counter}; ${body}`
-    const check = (verifyCmd: string) =>
-      runRedOnBaseCheck({ repoRoot: repo.root, workerId: 'w1-T1', base: head, worktree: repo.root, testFiles: ['test/a.test.mjs'], verifyCmd, logPath: join(tempDir(), 'red.log'), timeoutMs: 2_000 })
-    return { cmd, check, runs: () => Number(readFileSync(counter, 'utf8').trim()) }
+    const check = (verifyCmd: string, over: Partial<RedCheckInput> = {}) =>
+      runRedOnBaseCheck({ repoRoot: repo.root, workerId: 'w1-T1', base: head, worktree: repo.root, testFiles: ['test/a.test.mjs'], verifyCmd, logPath: join(tempDir(), 'red.log'), timeoutMs: 2_000, ...over })
+    return { head, cmd, check, runs: () => Number(readFileSync(counter, 'utf8').trim()) }
   }
 
-  it('a timeout then a red: the retry decides (RED after 2 attempts)', { timeout: SLOW }, async () => {
+  it('a timeout then a red: the retry decides (RED after 2 attempts), and both attempts keep their log', { timeout: SLOW }, async () => {
     const r = redRepo()
     const red = await r.check(r.cmd('if [ "$n" = 0 ]; then sleep 30; fi; exit 1'))
     expect([red.verdict, red.attempts, r.runs()]).toEqual(['RED', 2, 2])
+    const logs = red.attemptLogs ?? []
+    expect([logs.length, new Set(logs).size, logs.every(path => existsSync(path)), red.logPath === logs[1], red.attemptsMs?.length]).toEqual([2, 2, true, true, 2])
   })
 
   it('a check that times out twice is INCONCLUSIVE after exactly REDCHECK_MAX_ATTEMPTS runs (never a third)', { timeout: SLOW }, async () => {
@@ -250,5 +404,23 @@ describe('an INCONCLUSIVE red-on-base check is retried once, then it fails', () 
     const r = redRepo()
     const red = await r.check(r.cmd('exit 127'))
     expect([red.verdict, red.attempts, r.runs()]).toEqual(['INCONCLUSIVE', 1, 1])
+  })
+
+  it('a control that timed out is retried; one that failed (tests absent before the fix) is final', { timeout: SLOW }, async () => {
+    const restore = (r: ReturnType<typeof redRepo>) => ({ testFiles: ['test/new.test.mjs'], restoreFromBase: { commit: r.head, files: ['test/new.test.mjs'] } })
+    // Control (no new test): hangs on the very first run, then passes; with the test overlaid: red.
+    const slow = redRepo()
+    const retried = await slow.check(slow.cmd('if [ -f test/new.test.mjs ]; then exit 1; fi; if [ "$n" = 0 ]; then sleep 30; fi; exit 0'), restore(slow))
+    expect([retried.verdict, retried.attempts, slow.runs()]).toEqual(['RED', 2, 4])
+    // Control exits 1 without the new test: a second try would only repeat it.
+    const absent = redRepo()
+    const final = await absent.check(absent.cmd('exit 1'), restore(absent))
+    expect([final.verdict, final.controlExitCode, final.attempts, absent.runs()]).toEqual(['INCONCLUSIVE', 1, 1, 2])
+  })
+
+  it('a red only a quarantined flaky test explains is retried: the second run decides', { timeout: SLOW }, async () => {
+    const r = redRepo()
+    const red = await r.check(r.cmd('if [ "$n" = 0 ]; then echo " FAIL  test/flaky.test.js"; else echo " FAIL  test/a.test.mjs"; fi; exit 1'), { quarantined: new Set(['test/flaky.test.js']) })
+    expect([red.verdict, red.quarantinedRed, red.attempts, r.runs()]).toEqual(['RED', undefined, 2, 2])
   })
 })
