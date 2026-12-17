@@ -11,18 +11,29 @@
 //    equal overlap the larger joins first (first-fit decreasing); the ticket number breaks ties.
 // A candidate joins only while the batch stays within MAX_BATCH_TICKETS and its predicted files
 // (the union) within MAX_BATCH_FILES. A ticket predicted to touch more than MAX_BATCH_FILES on its
-// own is batched alone and marked `oversize`, for the planner to split.
+// own is batched alone and marked `oversize`: it waits for the planner to split it (design §3.6),
+// so the D2 12-file mission cap must not refuse an oversize batch before that split.
 //
 // Deps: only READY tickets with no batch whose every dep is DONE are batched. Each other READY,
 // unbatched ticket is `held` with the deps it waits on (one not DONE, or not in the ledger). So no
 // batch holds a ticket together with one it depends on, and no order inside a batch is implied.
+// A dep that is SKIPPED or not in the ledger never becomes DONE, so it holds its ticket forever:
+// the #73 import and the #52 reconciler must resolve such deps (import the dep, or drop it).
 //
 // Inputs the ledger does not carry (predicted files, estimated size) are hints from the caller:
-// a ticket with no hint predicts no files and has size 1.
+// a ticket with no hint predicts no files and has size 1. Predicted paths are normalised
+// (`path.posix.normalize`), so `./a.ts` and `a.ts` are one file; hints should be repo-relative.
+//
+// Batch ids: `B<n>`, numbered on from the highest `B<n>` the milestone has used. The ledger shows
+// only the batches tickets are in now; `assignBatch(numbers, null)` takes tickets out of one, so the
+// caller (#52 reconciler, #75) passes every batch id the milestone has ever used as `usedBatchIds`,
+// and a cancelled batch's id is never named again.
 //
 // Pure: no fs, no git, no clock, no randomness, and no input is changed. Every list is ordered by
 // value (ticket number, epic, path), never by input order, so the same ledger and hints always give
 // the same batches and batch ids.
+
+import { posix } from 'node:path'
 
 import type { TicketRecord } from './model'
 
@@ -36,7 +47,7 @@ export type BatchTicket = Pick<TicketRecord, 'number' | 'status' | 'deps' | 'epi
 export type TicketHint = { files?: readonly string[]; size?: number }
 
 export type Batch = {
-  /** `B<n>`, numbered on from the highest `B<n>` already in the ledger. */
+  /** `B<n>`, numbered on from the highest `B<n>` in the ledger or in `usedBatchIds`. */
   id: string
   epic: number | null
   /** Ascending ticket numbers. */
@@ -77,7 +88,7 @@ function hintOf(hints: ReadonlyMap<number, TicketHint>, number: number): { files
   const files = new Set<string>()
   for (const file of hint.files ?? []) {
     if (typeof file !== 'string' || file.trim() === '') throw new BatcherError(`ticket #${number}: a predicted file must be a non-empty path`, number)
-    files.add(file)
+    files.add(posix.normalize(file))
   }
   return { files: [...files].sort(), size }
 }
@@ -148,7 +159,11 @@ function packEpic(group: Candidate[]): Omit<Batch, 'id'>[] {
  * the whole ledger, in any order; `hints` gives predicted files and estimated sizes by ticket number.
  * Throws BatcherError (INVALID_BATCH_INPUT) for a ticket listed twice or a malformed hint.
  */
-export function planBatches(tickets: readonly BatchTicket[], hints: ReadonlyMap<number, TicketHint> = new Map()): BatchPlan {
+export function planBatches(
+  tickets: readonly BatchTicket[],
+  hints: ReadonlyMap<number, TicketHint> = new Map(),
+  usedBatchIds: ReadonlySet<string> = new Set(),
+): BatchPlan {
   const ledger = new Map<number, BatchTicket>()
   for (const ticket of tickets) {
     if (ledger.has(ticket.number)) throw new BatcherError(`ticket #${ticket.number} is listed twice`, ticket.number)
@@ -158,9 +173,13 @@ export function planBatches(tickets: readonly BatchTicket[], hints: ReadonlyMap<
   const ready: Candidate[] = []
   const held: HeldTicket[] = []
   let lastIndex = 0
-  for (const ticket of [...ledger.values()].sort(byNumber)) {
-    const match = ticket.batch === null ? null : BATCH_ID.exec(ticket.batch)
+  const seeIndex = (id: string | null): void => {
+    const match = id === null ? null : BATCH_ID.exec(id)
     if (match) lastIndex = Math.max(lastIndex, Number(match[1]))
+  }
+  for (const id of usedBatchIds) seeIndex(id)
+  for (const ticket of [...ledger.values()].sort(byNumber)) {
+    seeIndex(ticket.batch)
     if (ticket.status !== 'READY' || ticket.batch !== null) continue
     const waitsOn = [...new Set(ticket.deps)].filter(dep => ledger.get(dep)?.status !== 'DONE').sort((a, b) => a - b)
     if (waitsOn.length > 0) {

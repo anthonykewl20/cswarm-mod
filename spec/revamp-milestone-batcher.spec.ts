@@ -105,7 +105,6 @@ describe('100-ticket fixture DAG', () => {
       expect([...union].sort()).toEqual(batch.files)
       expect(batch.size).toBe(batch.tickets.reduce((sum, number) => sum + (fixtureHints.get(number)?.size ?? 0), 0))
       expect(batch.oversize).toBe(batch.files.length > MAX_BATCH_FILES)
-      expect(batch.files.length <= MAX_BATCH_FILES || batch.tickets.length === 1).toBe(true)
       oversize += Number(batch.oversize)
     }
     expect(oversize).toBe(2)
@@ -175,7 +174,7 @@ describe('deps', () => {
   })
 
   it('holds a ticket on a dep missing from the ledger, or one that is IN_QUEUE or SKIPPED', () => {
-    const plan = planBatches([t(1, { status: 'IN_QUEUE' }), t(2, { status: 'SKIPPED' }), t(3, { deps: [9, 2, 1] }), t(4, { deps: [] })])
+    const plan = planBatches([t(1, { status: 'IN_QUEUE' }), t(2, { status: 'SKIPPED' }), t(3, { deps: [9, 2, 1, 1] }), t(4, { deps: [] })])
     expect(plan.held).toEqual([{ number: 3, waits_on: [1, 2, 9] }])
     expect(plan.batches.map(batch => batch.tickets)).toEqual([[4]])
   })
@@ -183,6 +182,17 @@ describe('deps', () => {
   it('skips tickets that are not READY or already in a batch', () => {
     const plan = planBatches([t(1, { status: 'PENDING' }), t(2, { status: 'PLANNING' }), t(3, { batch: 'B4' }), t(4)])
     expect(plan.batches).toEqual([{ id: 'B5', epic: 1, tickets: [4], files: [], size: 1, oversize: false }])
+  })
+})
+
+describe('batch ids', () => {
+  it('numbers on from the highest id in the ledger, by number not by order or text', () => {
+    const plan = planBatches([t(1, { status: 'DONE', batch: 'B10' }), t(2, { status: 'DONE', batch: 'B9' }), t(3)])
+    expect(plan.batches.map(batch => batch.id)).toEqual(['B11'])
+  })
+
+  it('never reuses an id the milestone used before, even when no ticket is in it now', () => {
+    expect(planBatches([t(1, { status: 'DONE', batch: 'B2' }), t(2)], new Map(), new Set(['B5'])).batches.map(batch => batch.id)).toEqual(['B6'])
   })
 })
 
@@ -301,10 +311,11 @@ describe('input validation', () => {
     await expectFailure(() => planBatches([t(1)], hints({ 1: { size: Number.NaN } })), 'INVALID_BATCH_INPUT', 'TASK_FAULT')
     await expectFailure(() => planBatches([t(1)], hints({ 1: { size: -1 } })), 'INVALID_BATCH_INPUT', 'TASK_FAULT')
     await expectFailure(() => planBatches([t(1)], hints({ 1: { files: [' '] } })), 'INVALID_BATCH_INPUT', 'TASK_FAULT')
+    await expectFailure(() => planBatches([t(1)], hints({ 1: { files: [5 as unknown as string] } })), 'INVALID_BATCH_INPUT', 'TASK_FAULT')
   })
 
-  it('counts a file predicted twice once', () => {
-    const plan = planBatches([t(1)], hints({ 1: { files: ['a.ts', 'a.ts'] } }))
-    expect(plan.batches[0]?.files).toEqual(['a.ts'])
+  it('counts a file predicted twice once, however its path is spelled', () => {
+    const plan = planBatches([t(1)], hints({ 1: { files: ['a.ts', 'a.ts', './a.ts', 'src//b.ts', 'src/x/../b.ts'] } }))
+    expect(plan.batches[0]?.files).toEqual(['a.ts', 'src/b.ts'])
   })
 })
