@@ -91,6 +91,8 @@ describe('the lint gate: LINT_EDIT_OUTSIDE_SLICE', () => {
     const result = await runOne(lintGate(), facts)
     expect(verdictOf(result)).toEqual({ code: 'LINT_EDIT_OUTSIDE_SLICE', class: ErrorClass.TASK_FAULT, files: ['src/mono.mjs'] })
     expectNames(detailOf(result), 'src/mono.mjs:200..200', 'src/mono.mjs:300..300', 'src/mono.mjs:700..700')
+    // prose-pin-ok: #26 review: the digest is the engine's stop reason minus its `CODE: taskId: ` prefix
+    expect(detailOf(result)).toBe('src/mono.mjs:200..200 outside 500..510; src/mono.mjs:300..300 outside 500..510; src/mono.mjs:700..700 outside 500..510')
     expect(detailOf(result)).not.toContain('900..900')
     // The engine's own check (a private method that reads no engine state) finds the same spans.
     const engine = (SwarmEngine.prototype as unknown as { sliceOutsideFindings: (packet: { edit_slices: EditSlices }, worktree: string, base: string) => string[] }).sliceOutsideFindings
@@ -125,6 +127,8 @@ describe('the tamper gate: TEST_TAMPER_FOCUS_OR_SKIP', () => {
     const result = await runOne(tamperGate(), tamperFacts(repo, base, ['src/a.mjs', 'test/a.test.mjs', 'test/b.test.mjs']))
     expect(verdictOf(result)).toEqual({ code: 'TEST_TAMPER_FOCUS_OR_SKIP', class: ErrorClass.TASK_FAULT, files: ['test/a.test.mjs', 'test/b.test.mjs'] })
     expectNames(detailOf(result), 'test/a.test.mjs:3', 'test/a.test.mjs:4', 'test/b.test.mjs:1')
+    // prose-pin-ok: #26 review: the digest is the engine's stop reason minus its `CODE: taskId: ` prefix
+    expect(detailOf(result)).toBe('added 3 focus/skip marker(s) that hide tests: test/a.test.mjs:3 .only(, test/a.test.mjs:4 .skip(, test/b.test.mjs:1 .skip(')
   })
 
   it('passes a marker already on base, in a comment, or inside a multi-line string of the file', async () => {
@@ -155,16 +159,20 @@ describe('the stub gate: UNFINISHED_STUB_MARKER', () => {
   })
 
   it('fails an added unfinished marker, in source or test files, and tells the caller the hits', async () => {
-    const { repo, base } = worktreeOf({ 'src/a.mjs': 'export const a = 1\n' }, { 'src/a.mjs': "export const a = 1\nexport function b() { throw new Error('not implemented') }\n", 'test/b.test.mjs': '// FIXME: assert more\n' })
+    const { repo, base } = worktreeOf({ 'src/a.mjs': 'export const a = 1\n' }, { 'src/a.mjs': "export const a = 1\nexport function b() { throw new Error('not implemented') }\n// TODO: one\n// XXX: two\n", 'test/b.test.mjs': '// FIXME: assert more\n' })
     const seen: StubHit[] = []
     const result = await runOne(stubGate(), stubFacts(repo, base, ['src/a.mjs', 'test/b.test.mjs'], ['no placeholders are allowed'], hits => seen.push(...hits)))
     expect(verdictOf(result)).toEqual({ code: 'UNFINISHED_STUB_MARKER', class: ErrorClass.TASK_FAULT, files: ['src/a.mjs', 'test/b.test.mjs'] })
     expect(seen.map(hit => [hit.file, hit.line])).toEqual([
       ['src/a.mjs', 2],
+      ['src/a.mjs', 3],
+      ['src/a.mjs', 4],
       ['test/b.test.mjs', 1],
     ])
-    expect(seen[1]?.marker).toBe('FIXME:')
-    expectNames(detailOf(result), 'src/a.mjs:2', 'test/b.test.mjs:1')
+    expect(seen[3]?.marker).toBe('FIXME:')
+    // The engine names the first 3 hits and counts them all.
+    // prose-pin-ok: #26 review: the digest is the engine's stop reason minus its `CODE: taskId: ` prefix
+    expect(detailOf(result)).toBe("added lines still hold 4 unfinished marker(s): src/a.mjs:2 throw new Error('not implemented'), src/a.mjs:3 TODO:, src/a.mjs:4 XXX:")
   })
 
   it('passes a marker already on base and a test description that names one', async () => {
@@ -203,12 +211,20 @@ describe('the vacuous gate: VACUOUS_VERIFY_NO_TESTS', () => {
     const result = await runOne(vacuousGate(), vacuousFacts())
     expect(verdictOf(result)).toEqual({ code: 'VACUOUS_VERIFY_NO_TESTS', class: ErrorClass.TASK_FAULT, files: [] })
     expectNames(detailOf(result), '.swarm/logs/w1-gate-verify.log')
+    // prose-pin-ok: #26 review: the digest is the engine's stop reason minus its `CODE: taskId: ` prefix
+    expect(detailOf(result)).toBe('`npx vitest run` exited 0 but ran no test ("No test files found", log .swarm/logs/w1-gate-verify.log)')
   })
 
   it('passes a log that shows tests ran, even beside an empty package', async () => {
     for (const text of ['Tests  3 passed (3)\n', 'No test files found in pkg/a\nTests  1 passed (1)\n']) {
       expect(verdictOf(await runOne(vacuousGate(), vacuousFacts({ logPath: logWith(text) })))).toEqual(['pass'])
     }
+  })
+
+  it('a wiring task whose worker run was reused does not apply: never a fail, as in the engine', async () => {
+    const result = await runOne(vacuousGate(), vacuousFacts({ mode: 'wiring', reusedWorkerRun: true }))
+    expect(result.skipped).toEqual(['vacuous'])
+    expect(verdictOf(result)).toEqual([])
   })
 
   it('waives a wiring task, and a refactor or bugfix is judged like a feature', async () => {
@@ -234,7 +250,14 @@ describe('the final-edit gate: UNVERIFIED_FINAL_EDIT', () => {
       const result = await runOne(finalEditGate(), finalFacts(ledger, 2))
       expect(verdictOf(result)).toEqual({ code: 'UNVERIFIED_FINAL_EDIT', class: ErrorClass.TASK_FAULT, files: [] })
       expectNames(detailOf(result), 'npm', '2', '.swarm/logs/w1-gate-verify.log')
+      // prose-pin-ok: #26 review: the digest is the engine's stop reason minus its `CODE: taskId: ` prefix
+      expect(detailOf(result)).toBe('the worker edited after its last passing run_verify and `npm test` now exits 2 (log .swarm/logs/w1-gate-verify.log)')
     }
+  })
+
+  it('fails the no-run sentinel (exit -1) as the engine does, never a pass', async () => {
+    const result = await runOne(finalEditGate(), finalFacts({ last_mutation_seq: 5, last_passing_verify_seq: 4 }, -1))
+    expect(verdictOf(result)).toEqual({ code: 'UNVERIFIED_FINAL_EDIT', class: ErrorClass.TASK_FAULT, files: [] })
   })
 
   it('passes an unverified last edit whose final bytes pass the verify', async () => {

@@ -30,6 +30,10 @@ export function vacuousGate<T extends GateTask = GateTask>(): Gate<T, VacuousFac
     id: VACUOUS_GATE_ID,
     applies: (_task, facts) => facts.verificationDisabled !== true && !facts.reusedWorkerRun && facts.logPath !== undefined && isTestRunnerCommand(facts.verifyCmd),
     run({ facts }) {
+      // Not the engine's ledger waiver: proofGates records vacuous_test/wiring_task for every wiring
+      // task with a test command (reused run or not, not devops-only, not a fix_worker). This waive
+      // only stands for the engine's check skipping a wiring task's own gate run; the verdict (never a
+      // fail for wiring) is the engine's either way. A reused or log-less run does not apply.
       if (facts.mode === 'wiring') return waive('wiring_task')
       const verdict = detectVacuousVerify({ cmd: facts.verifyCmd, output: readLogForScan(facts.logPath ?? ''), taskMode: facts.mode })
       if (!verdict.vacuous) return pass()
