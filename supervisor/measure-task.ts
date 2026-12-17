@@ -295,7 +295,8 @@ async function countOnce(fetchImpl: FetchLike, apiKey: string, body: Record<stri
       signal,
     })
     if (response.status !== 200) throw new CountError(`count_tokens answered HTTP ${response.status}`, response.status)
-    json = (await response.json()) as { input_tokens?: unknown }
+    // A 200 with a non-JSON body is a proxy or gateway fault, so it stays TRANSIENT (retried), like a network error.
+    json = (await response.json().catch((error: unknown) => { throw new CountError(`count_tokens answered a non-JSON body: ${messageOf(error)}`) })) as { input_tokens?: unknown }
   } catch (error) {
     if (error instanceof CountError) throw error
     throw new CountError(`count_tokens network error: ${messageOf(error)}`)

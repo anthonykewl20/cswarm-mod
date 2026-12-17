@@ -395,6 +395,7 @@ describe('#131 count_tokens outage edges: review phase, planning, abort and the 
     const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
     expect(first.status, first.reason).toBe('FAILED')
     expect(first.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(first.reason).toContain('--rerun-failed')
     expect(readBoard(repo.root).tasks.T1?.status).toBe('DONE')
     expect(workerRuns(transport, 'T1')).toBe(1)
 
@@ -406,6 +407,61 @@ describe('#131 count_tokens outage edges: review phase, planning, abort and the 
     expect(transport.ids().filter(id => id.startsWith('reviewer-w1'))).toEqual(['reviewer-w1', 'reviewer-w1-c2'])
     const board = readBoard(repo.root)
     expect([board.waves[0]?.phase, board.waves[0]?.review_cycles, board.waves[0]?.review_verdict]).toEqual(['MERGED', 2, 'PASS'])
+  })
+
+  it("a fix task's NEED_CONTEXT re-measure outage does not advise --rerun-failed, which refuses it", { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
+    const counts = switchable()
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: req => {
+        if (!(req.task as { task_id: string }).task_id.startsWith('fix-')) return doneWorker(req)
+        goDown(repo.root, counts)
+        return { outcome: 'NEED_CONTEXT', missingFiles: ['src/b.js'] }
+      },
+      reviewer: req => ({ packet: reviewPacket(req, 'FAIL', [{ outcome_id: 'OC-1', file: 'src/a.js', issue: 'header row missing', required_fix: 'emit the header row' }]) }),
+    })
+    const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(first.status, first.reason).toBe('FAILED')
+    expect(first.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(readBoard(repo.root).tasks['fix-w1-c1-1']?.status).not.toBe('DONE')
+    expect(first.reason).not.toContain('--rerun-failed')
+    counts.set(true)
+    const refused = await engineOf(repo.root, transport, exactWith(counts)).rerunFailed().then(() => undefined, (error: unknown) => error as { code?: string; message?: string })
+    expect(refused?.code).toBe('RERUN_NOT_ALLOWED')
+    expect(refused?.message).toContain('PARTIAL_WAVE_MERGE')
+  })
+
+  it('a seam re-plan outage is a BLOCKED PLAN_NOT_WRITTEN stop that --rerun-failed refuses, not a resume past the seam check', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const counts = switchable()
+    const invariant = 'computeEscrowFee(amountCents, rateBps) returns integer cents'
+    const card = { why: 'Wave 2 calls the wave 1 fee helper.', playbook: 'refactor', door_type: 'two_way', verbatim_literals: [], boundary_matrix: [{ case: 'zero rate', input: 'rateBps=0', expected: '0' }], error_partition: ['otherwise: 500'], seam_contract: { upstream_files: ['src/rate.js'], invariant } }
+    const t2 = { ...cand('T2', { depends_on: ['T1'] }), spec_card: card } as never
+    const transport = new ScriptedTransport({
+      orchestrator: (req, nth) => {
+        if (nth === 1) return planVia(req, [cand('T1', { edit_targets: ['src/rate.js'], produces_proofs: ['PR-1'] }), t2])
+        // The seam re-plan's measure_task finds count_tokens down.
+        goDown(repo.root, counts)
+        return planVia(req, [t2])
+      },
+      worker: req => {
+        const task = req.task as { task_id: string; verify_cmd: string }
+        if (task.task_id !== 'T1') return doneWorker(req)
+        // A 1-param export where the invariant says 2: seam drift after wave 1.
+        writeText(join(req.cwd, 'src/rate.js'), "export function computeEscrowFee(amount) {\n  return Math.round(amount / 50)\n}\nexport const marker_T1 = 'done T1'\n")
+        return { packet: { status: 'DONE', files_changed: ['src/rate.js'], verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+      },
+    })
+    const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [])))
+    expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w2-replan'])
+    expect(first.status, first.reason).toBe('BLOCKED')
+    expect(first.reason?.split(':')[0]).toBe('PLAN_NOT_WRITTEN')
+    expect(first.reason).not.toContain('--rerun-failed')
+    counts.set(true)
+    const refused = await engineOf(repo.root, transport, exactWith(counts)).rerunFailed().then(() => undefined, (error: unknown) => error as { code?: string })
+    expect(refused?.code).toBe('RERUN_NOT_ALLOWED')
+    expect(transport.ids()).not.toContain('w2-T2')
   })
 
   it('a planning outage ends FAILED UNKNOWN_RETRY after one planner turn, and --rerun-failed plans again', { timeout: SLOW }, async () => {

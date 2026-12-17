@@ -1676,7 +1676,11 @@ export class SwarmEngine {
       // code (not an INTERNAL_ERROR block), so --rerun-failed resumes once the endpoint answers.
       if (error instanceof CswarmError && error.code === 'UNKNOWN_RETRY') {
         const id = typeof candidate.task_id === 'string' ? candidate.task_id : undefined
-        throw new Stop('FAILED', `UNKNOWN_RETRY: ${id ?? 'a task'}: ${oneLine(error.message, 300)}; re-run with --rerun-failed once count_tokens answers`, id)
+        // #131 review: a fix task that stops mid-count ends FAILED, and --rerun-failed refuses a wave
+        // whose review cannot resume (PARTIAL_WAVE_MERGE), so its stop does not advise the re-run.
+        // engineAuthored marks a fix task (runFixCycle rewrites the advice for the fix it is creating).
+        const advice = engineAuthored ? 'a review fix task is not resumed: run /swarm-reset and re-plan once count_tokens answers' : 're-run with --rerun-failed once count_tokens answers'
+        throw new Stop('FAILED', `UNKNOWN_RETRY: ${id ?? (engineAuthored ? 'a review fix task' : 'a task')}: ${oneLine(error.message, 300)}; ${advice}`, id)
       }
       throw error
     }
@@ -2217,6 +2221,7 @@ export class SwarmEngine {
     })
     const remaining = board.waves.slice(wave).flatMap(item => item.task_ids).flatMap(id => packets.filter(packet => packet.task_id === id))
     const completed = board.waves.slice(0, wave).flatMap(item => item.task_ids)
+    // A Stop thrown out of the re-plan (a transport that surfaces the tool error) is handled like one returned.
     const outcome = await this.runOrchestrator(
       wave + 1,
       {
@@ -2230,7 +2235,15 @@ export class SwarmEngine {
         seam_reports: seamDriftLines(drift.filter(entry => entry.source === 'worker')),
       },
       { runIdSuffix: '-replan', maxTurns: SEAM_REPLAN_MAX_TURNS, maxRollovers: 0 },
-    )
+    ).catch((error: unknown) => {
+      if (error instanceof Stop) return error
+      throw error
+    })
+    // #131: a re-run resumes after the merged wave and would skip this seam check, so a seam re-plan
+    // outage is a BLOCKED stop that --rerun-failed refuses, not a resumable UNKNOWN_RETRY.
+    if (outcome instanceof Stop && failureCodeOf(outcome.reason) === 'UNKNOWN_RETRY') {
+      throw new Stop('BLOCKED', oneLine(`PLAN_NOT_WRITTEN: the seam re-plan before wave ${wave + 1}: count_tokens did not answer; start a new mission once it answers (${outcome.reason.replace(/; re-run with --rerun-failed[^;]*$/, '')})`, PLAN_NOT_WRITTEN_MAX))
+    }
     if (outcome !== 'PLANNED') throw outcome
     const after = readBoard(this.repoRoot)
     this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`re-planned waves ${wave + 1}..${after.total_waves} after seam drift`), deterministic_steps: after.deterministic_zero_token_steps })
