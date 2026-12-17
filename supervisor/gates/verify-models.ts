@@ -15,7 +15,7 @@
 import { VERIFY_LEDGER_PATH } from '../../shared/verify-paths'
 import type { SeamDeferral } from '../proof-ledger'
 import { messageOf } from '../support'
-import { BOUNDED_ADVICE, modelRepairAdvice, pinnedFiles, readVerifyLedger, seamDeferralNotes, seamRowsOf, touchedFiles, touchedRows, baseLedgerRows, verifyMutate, verifyRun } from '../verify-ledger'
+import { baseLedgerRows, BOUNDED_ADVICE, modelRepairAdvice, pinnedFiles, readVerifyLedger, seamDeferralNotes, seamRowsOf, touchedFiles, touchedRows, verifyMutate, verifyRun } from '../verify-ledger'
 import type { SeamPlanTask } from '../seam-deferral'
 import type { VerifyRow } from '../verify-ledger'
 import { fail, gateLine, pass } from './gate'

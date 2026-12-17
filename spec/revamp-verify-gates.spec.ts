@@ -4,7 +4,7 @@
 // deferrals and inherited failure recorded, and the same verify/ledger.tsv left behind. The engine
 // copy runs on a bare engine object whose board, ledger and progress writes are captured. No
 // model, no network.
-import { cpSync, readFileSync } from 'node:fs'
+import { cpSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
@@ -23,7 +23,7 @@ import { emptyProofLedger, recordSeamDeferral } from '../supervisor/proof-ledger
 import type { ProofLedger, SeamDeferral } from '../supervisor/proof-ledger'
 import type { SeamPlanTask } from '../supervisor/seam-deferral'
 import { SwarmEngine } from '../supervisor/swarm-engine'
-import { parseVerifyLedger, pinnedFiles, serializeVerifyLedger } from '../supervisor/verify-ledger'
+import { BOUNDED_ADVICE, filesSha256, parseVerifyLedger, pinnedFiles, serializeVerifyLedger } from '../supervisor/verify-ledger'
 import type * as VerifyLedger from '../supervisor/verify-ledger'
 import type { VerifyRow } from '../supervisor/verify-ledger'
 import { SLOW } from './engine-fixtures'
@@ -120,6 +120,24 @@ export const counterModel = {
 const COUNTER_ROW = vrow({ property_id: 'counter', covered_files: ['src/counter.mjs'], model_export: 'verify/models/counter.model.mjs#counterModel' })
 const SUM = 'export const sum = (a, b) => a + b\n'
 const SUM_TEST_ROW = vrow({ property_id: 'sum-test', kind: 'test', covered_files: ['src/sum.mjs', 'test/sum.test.mjs'] })
+
+const CI = 'name: ci\non: [push]\n'
+const CI_STEPS = `jobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1\n      - run: npm test\n`
+/** The workflow fixtures of spec/revamp-model-gates.spec.ts: the loose one drops permissions and the timeout. */
+const CI_GOOD = `${CI}permissions:\n  contents: read\n${CI_STEPS}`
+const CI_LOOSE = CI + CI_STEPS.replace('    timeout-minutes: 10\n', '')
+/** spec/phase16-audit-fixes-verify.spec.ts's gate: the model never checks `label`, so its mutants survive. */
+const GATE = 'export function open(used, limit) {\n  return used < limit\n}\nexport function label(used) {\n  return used > 0 ? \'busy\' : \'idle\'\n}\n'
+const GATE_MODEL = `let g
+export const gateModel = {
+  targetExports: [{ modulePath: 'src/gate.mjs', symbols: ['open'] }],
+  bind(e) { g = e['src/gate.mjs'] },
+  initialStates: [{ used: 0 }],
+  actions: { take: { inputs: [1], precondition: s => s.used < 2, step: (s, n) => (g.open(s.used, 2) ? { used: s.used + n } : { refused: true }), postcondition: (b, n, a) => a.used === b.used + n } },
+  invariants: { 'never-over': s => s.used <= 2 },
+  liveness: { full: { isGoal: s => s.used === 2 } },
+}
+`
 
 /** A worktree: `files` committed (synced by `verify run` first when `sync`), then `edits` left uncommitted. */
 async function worktreeOf(files: Record<string, string>, edits: Record<string, string>, sync = false): Promise<{ root: string; base: string }> {
@@ -354,6 +372,62 @@ describe('the verify-models gate decides what the engine decides', () => {
     expect(result.ok).toBe(true)
     expect(engine.decisions.map(line => line.split(' ')[0])).toEqual(['VERIFY_RUN', 'VERIFY_MUTATE'])
   })
+  // A DEFERRED row whose consumer runs in a later wave than this task's: neither run nor held here.
+  const pendingPlan: SeamPlanTask[] = [
+    { task_id: 'T7', wave: 2, edit_targets: ['src/escrow.mjs'] },
+    { task_id: 'T9', wave: 3, edit_targets: ['src/consumer.mjs'] },
+  ]
+  const pendingDeferral: SeamDeferral[] = [{ wave: 1, scope_id: 'T3', check: `model:${ESCROW_ROW.property_id}`, status: 'DEFERRED', deferred_to: 'T9', detail: 'deferred to T9' }]
+
+  it('a row deferred to a later wave (pending) is not run here, even when this task breaks it', { timeout: SLOW }, async () => {
+    const wt = await worktreeOf(escrowFiles(), { 'src/escrow.mjs': ESCROW_BUGGY }, true)
+    const { result, engine } = await modelsParity(wt, { wave: 2, plan: pendingPlan, deferrals: pendingDeferral, editTargets: ['src/escrow.mjs'] })
+    expect(result.ok).toBe(true)
+    expect(engine.decisions).toEqual([])
+  })
+
+  it('a row edited only in verify/ledger.tsv (no pinned file changed) is touched and runs', { timeout: SLOW }, async () => {
+    const wt = await worktreeOf(escrowFiles(), {}, true)
+    const synced = rowOf(wt.root, ESCROW_ROW.property_id) as VerifyRow
+    writeFileSync(join(wt.root, VERIFY_LEDGER_PATH), serializeVerifyLedger([{ ...synced, mutants: '-' }]))
+    const { result, engine } = await modelsParity(wt, { editTargets: [VERIFY_LEDGER_PATH] })
+    expect(result.ok).toBe(true)
+    expect(engine.decisions.map(line => line.split(' ').slice(0, 2))).toEqual([['VERIFY_RUN', 'T7:']])
+  })
+
+  it('WORKFLOW_AUDIT_FAILED: a failing static row stops the task on its covered files, not as a model', async () => {
+    const ci = '.github/workflows/ci.yml'
+    const row = vrow({ property_id: 'ci-audit', kind: 'static', covered_files: [ci], model_export: 'static:workflow-audit' })
+    const wt = await worktreeOf({ [ci]: CI_GOOD, [VERIFY_LEDGER_PATH]: serializeVerifyLedger([row]) }, { [ci]: CI_LOOSE })
+    const { result } = await modelsParity(wt, { editTargets: [ci] })
+    expect(verdictOf(result)).toEqual({ code: 'WORKFLOW_AUDIT_FAILED', class: ErrorClass.TASK_FAULT, files: [ci] })
+  })
+
+  // A row whose model file is missing is a failing line (FAIL, PROPERTY_VIOLATED), not a run error: `verify run`
+  // reports errors only before any row runs, e.g. for an interrupted mutant's backup it cannot restore.
+  it('VERIFY_LEDGER_BROKEN: verify run refuses to run (an unrestorable mutant backup)', async () => {
+    const wt = await worktreeOf(escrowFiles(), { 'src/escrow.mjs': ESCROW_EDITED, '.cswarm-mutant-backup': '{' }, true)
+    const { result } = await modelsParity(wt, { editTargets: ['src/escrow.mjs'] })
+    expect(verdictOf(result)).toEqual({ code: 'VERIFY_LEDGER_BROKEN', class: ErrorClass.TASK_FAULT, files: [VERIFY_LEDGER_PATH] })
+  })
+
+  it('an inherited exhaustive row whose mutant survives drops verify\'s lower-the-tier advice from the stop', { timeout: SLOW }, async () => {
+    const draft = vrow({ property_id: 'gate', covered_files: ['src/gate.mjs'], model_export: 'verify/models/gate.model.mjs#gateModel', status: 'pass', tier: 'exhaustive', red_proven: true, mutants: '1/1/1' })
+    const repo = tempRepo()
+    repo.write('src/gate.mjs', GATE)
+    repo.write('verify/models/gate.model.mjs', GATE_MODEL)
+    const row = { ...draft, files_sha256: filesSha256(repo.root, pinnedFiles(draft)) }
+    repo.write(VERIFY_LEDGER_PATH, serializeVerifyLedger([row]))
+    const base = repo.commit('base')
+    const deferrals: SeamDeferral[] = [{ wave: 1, scope_id: 'T3', check: 'model:gate', status: 'DEFERRED', deferred_to: 'T7', detail: 'deferred to T7' }]
+    const { result, engine } = await modelsParity({ root: repo.root, base }, { wave: 2, deferrals, editTargets: ['src/glue.mjs'] })
+    const raw = (engine.decisions[0] ?? '').slice('VERIFY_RUN T7: '.length)
+    expect(BOUNDED_ADVICE.test(raw)).toBe(true)
+    expect(verdictOf(result)).toMatchObject({ code: 'PROPERTY_VIOLATED' })
+    const detail = result.ok ? '' : result.digest.detail
+    expect(detail.includes(raw)).toBe(false)
+    expect(detail.includes(raw.replace(BOUNDED_ADVICE, ''))).toBe(true)
+  })
 })
 
 describe('the verify-rows gate decides what the engine decides', () => {
@@ -415,4 +489,14 @@ describe('the verify-rows gate decides what the engine decides', () => {
     ])
   })
 
+  it('a block row deferred to a later wave (pending) is not held here, stale or not', { timeout: SLOW }, async () => {
+    const wt = await worktreeOf(escrowFiles(), { 'src/escrow.mjs': ESCROW_EDITED }, true)
+    const plan: SeamPlanTask[] = [
+      { task_id: 'T7', wave: 2, edit_targets: ['src/escrow.mjs'] },
+      { task_id: 'T9', wave: 3, edit_targets: ['src/consumer.mjs'] },
+    ]
+    const deferrals: SeamDeferral[] = [{ wave: 1, scope_id: 'T3', check: `model:${ESCROW_ROW.property_id}`, status: 'DEFERRED', deferred_to: 'T9', detail: 'deferred to T9' }]
+    const { result } = await rowsParity(wt, { wave: 2, plan, deferrals, editTargets: ['src/escrow.mjs'] }, PROOF_RED)
+    expect(result.ok).toBe(true)
+  })
 })
