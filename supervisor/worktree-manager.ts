@@ -1494,3 +1494,28 @@ function* savedChangesOp(repoRoot: string, worktree: string, patchPath: string):
     rmSync(`${tempIndex}.lock`, { force: true })
   }
 }
+
+/**
+ * #12: a worker branch with no worktree (a supervisor killed after `git worktree remove`, before
+ * `branch -D`) keeps commits the staging branch may lack. When it has any, their diff from the
+ * worker's fork point is written to `patchPath` (binary-safe) so deleting the branch loses nothing;
+ * undefined when there is nothing to save (no branch, or every commit already on swarm/<id>).
+ */
+export function saveWorkerBranchDiff(repoRootInput: string, missionId: string, workerId: string, forkCommit: string, patchPath: string, gitOptions: GitOptions = {}): Promise<string | undefined> {
+  checkMissionId(missionId)
+  checkWorkerId(workerId)
+  return runGitOp(saveWorkerBranchDiffOp(resolveRepoRoot(repoRootInput), missionId, workerId, forkCommit, patchPath), gitOptions)
+}
+
+function* saveWorkerBranchDiffOp(repoRoot: string, missionId: string, workerId: string, forkCommit: string, patchPath: string): GitOp<string | undefined> {
+  const ref = `refs/heads/${workerBranchName(missionId, workerId)}`
+  if (!(yield* refExistsOp(repoRoot, ref))) return undefined
+  const staging = `refs/heads/${stagingBranchName(missionId)}`
+  const ahead = (yield* refExistsOp(repoRoot, staging)) ? yield* commitsAheadOp(repoRoot, staging, ref) : yield* commitsAheadOp(repoRoot, forkCommit, ref)
+  if (ahead === 0) return undefined
+  const diff = yield* mustGitOp(repoRoot, ['diff', '--binary', '--no-color', '--no-ext-diff', '--end-of-options', forkCommit, ref, '--', ...NOT_SWARM])
+  if (diff === '') return undefined
+  mkdirSync(dirname(patchPath), { recursive: true, mode: 0o700 })
+  writeFileSync(patchPath, diff, { mode: 0o600 })
+  return patchPath
+}

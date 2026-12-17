@@ -2,6 +2,7 @@
 // Fixtures are made by the engine's own git calls (worktree-manager), after a real mission that
 // failed: a supervisor "killed" between a merge and its board write is a merge with no board write.
 
+import { spawn, execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -9,14 +10,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ErrorClass } from '../shared/errors'
 import type { TaskPacket } from '../shared/schemas'
-import { boardLogDir, readBoard } from '../supervisor/board-store'
+import { boardLogDir, readBoard, updateBoard } from '../supervisor/board-store'
 import { openJournal } from '../supervisor/kernel/journal'
 import { lastEventSeq, openEventLog } from '../supervisor/kernel/log'
 import { recoverAtStart, recoveryChanged } from '../supervisor/kernel/recover'
 import type { RecoveryReport } from '../supervisor/kernel/recover'
 import { loadVerifiedPackets } from '../supervisor/packet-store'
-import { commitWorkerEditTargets, createWorkerWorktree, initStagingWorktree, mergeWorkerIntoStaging, stagingWorktreePath, workerBranchName, workerWorktreePath } from '../supervisor/worktree-manager'
-import { ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import { SUPERVISOR_GIT_EMAIL, commitWorkerEditTargets, createWorkerWorktree, initStagingWorktree, mergeWorkerIntoStaging, stagingWorktreePath, workerBranchName, workerWorktreePath } from '../supervisor/worktree-manager'
+import { ScriptedTransport, anchorOf, cand, engineFor, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import { cleanupTemp, expectFailure, tempDir } from './helpers'
 
 afterEach(() => cleanupTemp())
@@ -27,7 +28,7 @@ vi.setConfig({ testTimeout: 120_000 })
 type Repo = ReturnType<typeof repoWith>
 
 /** A mission whose only task (T1, editing src/a.js) failed: its board keeps T1 FAILED and swarm/<id>. */
-async function failedMission(): Promise<{ repo: Repo; missionId: string; task: TaskPacket }> {
+async function failedMission(): Promise<{ repo: Repo; missionId: string; task: TaskPacket; transport: ScriptedTransport }> {
   const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
   const transport = new ScriptedTransport({
     orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
@@ -37,7 +38,7 @@ async function failedMission(): Promise<{ repo: Repo; missionId: string; task: T
   expect(run.result.status).toBe('FAILED')
   const board = readBoard(repo.root)
   const task = loadVerifiedPackets(repo.root, board).packets.find(packet => packet.task_id === 'T1') as TaskPacket
-  return { repo, missionId: board.mission.mission_id, task }
+  return { repo, missionId: board.mission.mission_id, task, transport }
 }
 
 /** Merges T1's worker into swarm/<id> exactly as the engine does, then "dies": no board write. */
@@ -219,5 +220,197 @@ describe('#12 open journal intents are settled from git', () => {
     await running
     expect(journal.entry('task:T1:attempt:1:merge')?.state).toBe('DONE')
     log.close()
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Merges forged with plain git, one proof clause broken at a time (B2). Each is refused; the
+// default forge (no clause broken) is adopted, so each refusal is that clause's.
+
+function git(repo: Repo, args: string[], env: Record<string, string> = {}): string {
+  return execFileSync('git', ['-C', repo.root, ...args], { encoding: 'utf8', env: { ...process.env, ...env } }).trim()
+}
+
+type Forge = {
+  /** Files of the task commit (default: its one edit target). */
+  files?: Record<string, string>
+  author?: string
+  /** The task commit's parent (default: the staging tip). */
+  fork?: string
+  /** Wrap the merge in an outer merge of a side commit, so it is off the first-parent line. */
+  offFirstParent?: boolean
+}
+
+function forgeMerge(repo: Repo, missionId: string, task: TaskPacket, forge: Forge = {}): string {
+  const ref = `refs/heads/swarm/${missionId}`
+  const tip = git(repo, ['rev-parse', ref])
+  const fork = forge.fork ?? tip
+  const index = join(tempDir(), 'index')
+  const withIndex = { GIT_INDEX_FILE: index }
+  git(repo, ['read-tree', fork], withIndex)
+  for (const [path, content] of Object.entries(forge.files ?? { 'src/a.js': "export const a = 'forged'\n" })) {
+    const file = join(tempDir(), 'blob')
+    writeText(file, content)
+    const blob = git(repo, ['hash-object', '-w', file])
+    git(repo, ['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`], withIndex)
+  }
+  const tree = git(repo, ['write-tree'], withIndex)
+  const who = (email: string) => ({ GIT_AUTHOR_NAME: 'x', GIT_COMMITTER_NAME: 'x', GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: SUPERVISOR_GIT_EMAIL })
+  const commit = git(repo, ['commit-tree', tree, '-p', fork, '-m', `cswarm(${missionId}): ${task.task_id} forged`], who(forge.author ?? SUPERVISOR_GIT_EMAIL))
+  const mergedTree = git(repo, ['merge-tree', '--write-tree', tip, commit]).split('\n')[0] as string
+  let merge = git(repo, ['commit-tree', mergedTree, '-p', tip, '-p', commit, '-m', `cswarm(${missionId}): merge ${task.task_id} (${task.worker_id})`], who(SUPERVISOR_GIT_EMAIL))
+  if (forge.offFirstParent === true) {
+    const side = git(repo, ['commit-tree', `${tip}^{tree}`, '-p', tip, '-m', 'side'])
+    merge = git(repo, ['commit-tree', mergedTree, '-p', side, '-p', merge, '-m', 'user merge'])
+  }
+  git(repo, ['update-ref', ref, merge])
+  return merge
+}
+
+describe('#12 each proof clause refuses a merge that breaks it', () => {
+  it('control: the forged merge with every clause kept is adopted', async () => {
+    const { repo, missionId, task } = await failedMission()
+    const merge = forgeMerge(repo, missionId, task)
+    expect((await recover(repo)).adopted).toEqual([{ taskId: 'T1', commit: merge }])
+  })
+
+  const cases: [string, (repo: Repo, missionId: string) => Forge][] = [
+    ['a task commit outside its edit targets', () => ({ files: { 'src/a.js': 'export const a = 2\n', 'src/other.js': 'export const o = 1\n' } })],
+    ['a task commit by another author', () => ({ author: 't@example.invalid' })],
+    ['a merge off the first-parent line', () => ({ offFirstParent: true })],
+    ['a task commit not forked from staging', (repo, missionId) => ({ fork: git(repo, ['commit-tree', `refs/heads/swarm/${missionId}^{tree}`, '-p', `refs/heads/swarm/${missionId}`, '-m', 'elsewhere']) })],
+  ]
+  it.each(cases)('refused: %s', async (_name, broken) => {
+    const { repo, missionId, task } = await failedMission()
+    forgeMerge(repo, missionId, task, broken(repo, missionId))
+    await expectFailure(recover(repo), 'STAGING_UNRECORDED_MERGE', ErrorClass.SYSTEMIC)
+    expect(readBoard(repo.root).tasks.T1?.status).toBe('FAILED')
+  })
+})
+
+describe('#12 saved work: unique names, and a branch-only orphan', () => {
+  it('a branch left without its worktree has its commits saved before it is deleted', async () => {
+    const { repo, missionId } = await failedMission()
+    const branch = workerBranchName(missionId, 'w8-branch-only')
+    const tip = git(repo, ['rev-parse', `refs/heads/swarm/${missionId}`])
+    const index = join(tempDir(), 'index')
+    git(repo, ['read-tree', tip], { GIT_INDEX_FILE: index })
+    const file = join(tempDir(), 'blob')
+    const work = 'export const kept = 8\n'
+    writeText(file, work)
+    git(repo, ['update-index', '--add', '--cacheinfo', `100644,${git(repo, ['hash-object', '-w', file])},src/kept.js`], { GIT_INDEX_FILE: index })
+    git(repo, ['update-ref', `refs/heads/${branch}`, git(repo, ['commit-tree', git(repo, ['write-tree'], { GIT_INDEX_FILE: index }), '-p', tip, '-m', 'worker commit'])])
+
+    const report = await recover(repo)
+    expect(report.removedBranches).toEqual([branch])
+    expect(branchExists(repo, branch)).toBe(false)
+    expect(report.partialDiffs).toHaveLength(1)
+    expect(readFileSync(join(repo.root, report.partialDiffs[0] as string), 'utf8')).toContain(`+${work}`)
+  })
+
+  it('a removed worktree\'s partial diff is not the fixed <task>.partial.diff a later abort overwrites', async () => {
+    const { repo, missionId } = await failedMission()
+    writeText(join(await leftWorker(repo, missionId, 'w9-orphan'), 'src/a.js'), 'export const a = 9\n')
+    const report = await recover(repo)
+    expect(report.partialDiffs).toHaveLength(1)
+    expect(report.partialDiffs[0]).not.toBe(join('.swarm', 'logs', 'w9-orphan.partial.diff'))
+    expect(existsSync(join(repo.root, '.swarm', 'logs', 'w9-orphan.partial.diff'))).toBe(false)
+    expect(existsSync(join(repo.root, report.partialDiffs[0] as string))).toBe(true)
+  })
+})
+
+describe('#12 journal settling accounts for the attempt and for what is left', () => {
+  it('a merge an earlier attempt recorded is not a later attempt\'s: that one is FAILED', async () => {
+    const { repo, missionId, task } = await failedMission()
+    const merge = await unrecordedMerge(repo, missionId, task)
+    const dir = tempDir()
+    const writer = openEventLog(dir, { runId: 'dead-run' })
+    writer.append({ kind: 'ACTIVITY_INTENT', key: 'task:T1:attempt:1:merge', data: { activity: 'merge', attempt: 1 } })
+    writer.append({ kind: 'ACTIVITY_DONE', key: 'task:T1:attempt:1:merge', data: { activity: 'merge', result: { mergedCommit: merge } } })
+    writer.append({ kind: 'ACTIVITY_INTENT', key: 'task:T1:attempt:2:merge', data: { activity: 'merge', attempt: 2 } })
+    writer.close()
+    const log = openEventLog(dir, { runId: 'start-up' })
+    const journal = openJournal(log)
+    expect(journal.entry('task:T1:attempt:1:merge')?.result).toEqual({ mergedCommit: merge })
+    const report = await recover(repo, { journal })
+    expect(report.settled).toEqual([{ key: 'task:T1:attempt:2:merge', state: 'FAILED' }])
+    log.close()
+  })
+
+  it('a worktree step stays open while its worker\'s branch could not be removed', async () => {
+    const { repo, missionId, task } = await failedMission()
+    // The user checked the worker's branch out: `branch -D` refuses it, so it is kept.
+    const branch = workerBranchName(missionId, task.worker_id)
+    git(repo, ['branch', branch, 'HEAD'])
+    git(repo, ['checkout', '-q', branch])
+    const dir = tempDir()
+    const writer = openEventLog(dir, { runId: 'dead-run' })
+    writer.append({ kind: 'ACTIVITY_INTENT', key: 'task:T1:attempt:1:worktree', data: { activity: 'worktree', attempt: 1 } })
+    writer.close()
+    const log = openEventLog(dir, { runId: 'start-up' })
+    const report = await recover(repo, { journal: openJournal(log) })
+    expect(branchExists(repo, branch)).toBe(true)
+    expect(report.settled).toEqual([])
+    expect(report.unresolved).toEqual(['task:T1:attempt:1:worktree'])
+    log.close()
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// B1: the engine reconciles git only once the board is claimed for this run and found resumable.
+
+describe('#12 recovery runs only after the board is claimed and found resumable', () => {
+  it('a refused resume (a FAILED board, kept for /swarm-rerun) leaves the orphan worktree and the dirty staging alone', async () => {
+    const { repo, missionId, transport } = await failedMission()
+    const orphan = await leftWorker(repo, missionId, 'w9-orphan')
+    const probe = join(stagingWorktreePath(repo.root), 'src/probe.js')
+    writeText(probe, 'export const p = 1\n')
+    await expect(engineFor(repo, transport, []).runFromBoard()).rejects.toMatchObject({ code: 'BOARD_NOT_RESUMABLE' })
+    expect(existsSync(orphan)).toBe(true)
+    expect(existsSync(probe)).toBe(true)
+  })
+
+  it('a live supervisor that claims the board before this one does keeps its worktrees', async () => {
+    const { repo, missionId, transport } = await failedMission()
+    await updateBoard(repo.root, draft => {
+      draft.status = 'APPROVED'
+      draft.wave_number = 0
+      const wave = draft.waves[0]
+      if (wave !== undefined) wave.phase = 'QUEUED'
+      delete draft.escalation
+      delete draft.supervisor_pid
+      delete draft.supervisor_start_ticks
+    })
+    const orphan = await leftWorker(repo, missionId, 'w9-orphan')
+    const proc = spawn('sleep', ['30'], { stdio: 'ignore' })
+    try {
+      const engine = engineFor(repo, transport, [])
+      // Another supervisor claims the board after this one's first look and before its claim.
+      const hooked = engine as unknown as { guardSetup: (body: () => Promise<void>) => Promise<void> }
+      const original = hooked.guardSetup.bind(engine)
+      hooked.guardSetup = async body => {
+        await updateBoard(repo.root, draft => {
+          draft.supervisor_pid = proc.pid as number
+          delete draft.supervisor_start_ticks
+        })
+        return original(body)
+      }
+      await expect(engine.runFromBoard()).rejects.toMatchObject({ code: 'ALREADY_RUNNING' })
+      expect(readBoard(repo.root).supervisor_pid).toBe(proc.pid)
+      expect(existsSync(orphan)).toBe(true)
+    } finally {
+      proc.kill()
+    }
+  })
+
+  it('a re-run over an unrecorded proven merge adopts it and does not run its task again', async () => {
+    const { repo, missionId, task, transport } = await failedMission()
+    const merge = await unrecordedMerge(repo, missionId, task)
+    const calls = transport.calls.length
+    await expect(engineFor(repo, transport, []).rerunFailed()).resolves.toBeDefined()
+    const board = readBoard(repo.root)
+    expect(board.tasks.T1?.status).toBe('DONE')
+    expect(board.completed_commits.filter(sha => sha === merge)).toHaveLength(1)
+    expect(transport.calls.slice(calls).filter(call => call.role !== 'opus_reviewer' && call.role !== 'opus_orchestrator')).toEqual([])
   })
 })
