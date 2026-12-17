@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { GhExec } from '../supervisor/gh-read'
 import { CONTEXT_FILE_MAX_CHARS, contextFileRel, preflightAndHydrate, ticketFileRel } from '../supervisor/preflight'
-import { buildOrchestratorPrompt, missionContextBlock } from '../supervisor/prompts'
+import { buildOrchestratorPrompt, cutExplicit, missionContextBlock } from '../supervisor/prompts'
 import { ROLE_TOOLS, buildSessionTools } from '../supervisor/transport'
 import { anchorOf, missionOf, repoWith } from './engine-fixtures'
 
@@ -92,10 +92,12 @@ describe('E7.1 · untruncated ticket store and read_ticket (#61)', () => {
   // The unbroken spec (no whitespace near its cut) once filled the file to the last char, and the
   // file's own cut then took the last ticket's read_ticket line (review of #61, fix 1).
   it.each([
-    { kind: 'worded', spec: `# Batch spec\n\n${bodyOf(1, 40_000)}\n`, ticketChars: 9_000 },
-    { kind: 'unbroken', spec: 'x'.repeat(40_000), ticketChars: 16 * 1024 },
-  ])('the context file digests every ticket of the batch and every cut in it is explicit, beside a large $kind spec_file', async ({ spec, ticketChars }) => {
-    const tickets = [101, 102, 103, 104, 105]
+    { kind: 'worded', spec: `# Batch spec\n\n${bodyOf(1, 40_000)}\n`, ticketChars: 9_000, tickets: [101, 102, 103, 104, 105] },
+    { kind: 'unbroken', spec: 'x'.repeat(40_000), ticketChars: 16 * 1024, tickets: [101, 102, 103, 104, 105] },
+    // A spec-only file: the spec is the last section (review of #61, re-review fix 1).
+    { kind: 'unbroken, ticketless', spec: 'x'.repeat(40_000), ticketChars: 0, tickets: [] },
+    { kind: 'emoji, ticketless', spec: '\u{1F600}'.repeat(15_000), ticketChars: 0, tickets: [] },
+  ])('the context file digests every ticket of the batch and every cut in it is explicit, beside a large $kind spec_file', async ({ spec, ticketChars, tickets }) => {
     const bodies = Object.fromEntries(tickets.map(n => [n, bodyOf(n, ticketChars)]))
     const repo = repoWith({ '.swarm/specs/batch.md': spec })
     const plan = { id: 'five-tickets', goal: 'Implement the batch', files: ['src/index.ts'], checks: ['every ticket behaves'], verify: ['true'] }
@@ -119,6 +121,7 @@ describe('E7.1 · untruncated ticket store and read_ticket (#61)', () => {
     const specSection = context.split(/^(?=## )/m).find(section => section.startsWith('## spec_file:')) ?? ''
     const specCut = cutOf(specSection.replace(/^## spec_file: .+\n\n/, '').trimEnd())
     expect(specCut?.more).toBeGreaterThan(0)
+    expect((specCut?.head.length ?? 0) + (specCut?.more ?? 0)).toBe(spec.trim().length)
     // The spec's rest is readable nowhere, so it comes before the digests (tickets page through read_ticket).
     expect(specCut?.head.length).toBeGreaterThan(15_000)
 
@@ -152,6 +155,35 @@ describe('E7.1 · untruncated ticket store and read_ticket (#61)', () => {
       expect(answer.text.split(':')[0]).toBe('FILE_NOT_FOUND')
     }
     expect(['haiku_grunt', 'sonnet_coder', 'opus_orchestrator', 'opus_reviewer'].filter(role => ROLE_TOOLS[role as keyof typeof ROLE_TOOLS].includes('read_ticket'))).toEqual(['opus_orchestrator'])
+  })
+
+  it('hundreds of long-titled tickets still give a file within CONTEXT_FILE_MAX_CHARS, its own cut explicit', async () => {
+    const tickets = Array.from({ length: 200 }, (_, i) => 1_000 + i)
+    const issues = Object.fromEntries(tickets.map(n => [n, { title: `Ticket ${n} ${'long title word '.repeat(10)}`, body: bodyOf(n, 300) }]))
+    const repo = repoWith()
+    const plan = { id: 'many-tickets', goal: 'Implement the batch', files: ['src/index.ts'], checks: ['every ticket behaves'], verify: ['true'] }
+    const r = await preflightAndHydrate(repo.root, plan, { tickets, allow_large_scope: true }, { exec: fakeGh(issues) })
+    expect(r.ok ? [] : r.failures).toEqual([])
+    const context = readFileSync(join(repo.root, ...contextFileRel('many-tickets').split('/')), 'utf8')
+    expect(context.length).toBeLessThanOrEqual(CONTEXT_FILE_MAX_CHARS)
+    expect(cutOf(context.trimEnd())?.more).toBeGreaterThan(0)
+    // The store still holds every body, the last ticket's included.
+    expect(readFileSync(join(repo.root, ...ticketFileRel('many-tickets', 1_199).split('/')), 'utf8')).toBe(issues[1_199]?.body)
+  })
+
+  it('cuts and read_ticket pages never split a code point', async () => {
+    const text = '\u{1F600}'.repeat(2_000)
+    for (const max of [1_000, 1_001]) {
+      const cut = cutOf(cutExplicit(text, max, 'use read_ticket(1)'))
+      const head = cut?.head ?? '\uD800'
+      expect(Buffer.from(head, 'utf8').toString('utf8')).toBe(head)
+      expect(head.length + (cut?.more ?? 0)).toBe(text.length)
+    }
+    const repo = repoWith()
+    const plan = { id: 'emoji-ticket', goal: 'Implement the batch', files: ['src/index.ts'], checks: ['every ticket behaves'], verify: ['true'] }
+    expect((await preflightAndHydrate(repo.root, plan, { tickets: [7] }, { exec: fakeGh({ 7: { title: 'Emoji', body: text } }) })).ok).toBe(true)
+    const page = await readTicketTool(repo.root, 'emoji-ticket')({ n: 7, offset: 1 })
+    expect(page.text.codePointAt(0)).toBe(0x1f600)
   })
 
   it('a <MISSION_CONTEXT> cut says how many chars it left out', () => {

@@ -401,7 +401,9 @@ export function readTicketPage(repoRoot: string, missionId: string, n: number, o
   } catch {
     throw new CswarmError('FILE_NOT_FOUND', `#${n} is not in this mission's ticket store: only the tickets propose_mission fetched from GitHub are stored, not the ones spec_file documents`)
   }
-  const start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0
+  let start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0
+  // A model-chosen offset inside a surrogate pair snaps back to the pair's start.
+  if (start > 0 && start < body.length && /[\udc00-\udfff]/.test(body.charAt(start)) && /[\ud800-\udbff]/.test(body.charAt(start - 1))) start -= 1
   if (start >= body.length && body.length > 0) throw new CswarmError('USAGE', `offset ${start} is past the end of #${n} (${body.length} chars)`)
   const page = wholeCodePoints(body.slice(start, start + Math.max(2, Math.min(READ_TICKET_PAGE_CHARS, Number.isSafeInteger(maxChars) ? maxChars : READ_TICKET_PAGE_CHARS))))
   const more = body.length - start - page.length
@@ -522,7 +524,8 @@ export async function preflightAndHydrate(repo: string, input: unknown, extras: 
   let specShown: string | undefined
   if (spec !== undefined) {
     const whole = scrubSecrets(spec).trim()
-    specShown = cutExplicit(whole, Math.max(0, CONTEXT_FILE_MAX_CHARS - render('', digests).length), 'the rest of spec_file is not shown (Main Chat can split it into smaller batches)')
+    // Measured with a 1-char spec: an empty one, as the last section, would lose its blank lines to trimEnd.
+    specShown = cutExplicit(whole, Math.max(0, CONTEXT_FILE_MAX_CHARS - (render('x', digests).length - 1)), 'the rest of spec_file is not shown (Main Chat can split it into smaller batches)')
   }
   // The room left goes to the digests, shortest body first, each taking at most an even share of what remains.
   let left = CONTEXT_FILE_MAX_CHARS - render(specShown, digests).length
@@ -535,7 +538,10 @@ export async function preflightAndHydrate(repo: string, input: unknown, extras: 
       digests[i] = grown
     }
   })
-  const text = render(specShown, digests)
+  const rendered = render(specShown, digests)
+  // Last resort, for any input: when even the headings and read_ticket lines overflow (hundreds of
+  // tickets), the file itself is cut, explicitly, so it never exceeds CONTEXT_FILE_MAX_CHARS.
+  const text = rendered.length <= CONTEXT_FILE_MAX_CHARS ? rendered : `${cutExplicit(rendered.trimEnd(), CONTEXT_FILE_MAX_CHARS - 1, 'the rest of the ticket list is not shown; read_ticket(n) reads any fetched ticket')}\n`
   mkdirSync(join(repoRoot, '.swarm', 'context'), { recursive: true, mode: 0o700 })
   writeFileSync(abs, text, { mode: 0o600 })
   return { ...result, summary: { ...result.summary, context: { path: rel, tickets, bytes: Buffer.byteLength(text) } } }
