@@ -472,6 +472,13 @@ export function buildCodeClasses(groups: Readonly<Record<ErrorClass, readonly st
 }
 
 /**
+ * #14 / #207: the codes a read of a store nobody can use fails with. Only these let `reset --force`
+ * move the store to `.swarm/quarantine/<ts>/`; the Mod names `/swarm-reset --force` for them alone.
+ * A torn board.json whose board log replays never fails with them: reads rebuild it (#208).
+ */
+export const UNREADABLE_STORE_CODES: ReadonlySet<string> = new Set(['INVALID_BOARD', 'ANCHOR_HASH_TAMPERED'])
+
+/**
  * Generic wrapper codes whose message carries the underlying failure (git stderr, an fs or child
  * error). For these, a TRANSIENT or USAGE_WINDOW signal in the message outranks the table: a
  * `GIT_FAILED` on a held index.lock is a lock to retry, not a broken toolchain.

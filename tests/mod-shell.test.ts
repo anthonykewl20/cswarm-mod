@@ -1024,6 +1024,55 @@ describe('/swarm-reset and idle disk hydration', () => {
     expect(cliOf(h.runs)).toContain('reset')
   })
 
+  // #207: an unreadable store (its board log cannot be replayed either, #208) names the Mod's way out.
+  const unreadableCause = 'board.json is not valid JSON and the board log .swarm/milestones/_board/ cannot be replayed: Unexpected end of JSON input at position 33 (line 1 column 34)'
+  for (const code of ['INVALID_BOARD', 'ANCHOR_HASH_TAMPERED']) {
+    test(`an unreadable store (${code}): the plain reset names /swarm-reset --force on a line that fits the pane; every line fits the deny-reason width`, async ($, on) => {
+      const cause = unreadableCause
+      const h = harness(on, { reset: { exitCode: 1, json: { ok: false, error: { code, message: `${cause}. reset --force moves the unreadable store to .swarm/quarantine/` } } } })
+      await start($)
+      const text = (await slash($, 'swarm-reset')).text ?? ''
+      expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['reset', '--repo', CWD, '--json'])
+      expectNames(text, 'Not', code, 'position')
+      const lines = text.split('\n')
+      const way = lines.filter(line => line.includes('/swarm-reset'))
+      expect(way, code).toHaveLength(1)
+      expectNames(way[0], '--force', '.swarm/quarantine/')
+      expect(way[0]?.length ?? 99, code).toBeLessThanOrEqual(PANE_TEXT_WIDTH)
+      // The CLI's own `reset --force` wording is replaced, not repeated beside the Mod's.
+      expect(text.split('--force').length - 1, code).toBe(1)
+      for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(88)
+    })
+  }
+
+  test('/swarm-reset --force quarantines an unreadable store through the CLI and reports where it went', async ($, on) => {
+    const dir = '.swarm/quarantine/20261218T010000Z'
+    const h = harness(on, { reset: { json: { ok: true, quarantined: true, quarantine_dir: dir, moved: ['board.json', 'milestones/_board/'], reason: 'INVALID_BOARD: board.json is not valid JSON' } } })
+    await start($)
+    const reset = await slash($, 'swarm-reset', '--force')
+    expect(reset.isTextDisplayOnly).toBe(true)
+    expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['reset', '--repo', CWD, '--force', '--json'])
+    const text = reset.text ?? ''
+    expectNames(text, 'Quarantined', dir, 'board.json', 'milestones/_board/')
+    for (const line of text.split('\n')) expect(line.length, line).toBeLessThanOrEqual(88)
+  })
+
+  test('/swarm-reset --force on a store that healed under the lock moves nothing and says so', async ($, on) => {
+    const h = harness(on, { reset: { json: { ok: true, quarantined: false, moved: [], reason: 'the store reads cleanly now; nothing was moved' } } })
+    await start($)
+    const text = (await slash($, 'swarm-reset', '--force')).text ?? ''
+    expect(cliOf(h.runs)).toContain('reset')
+    expectNames(text, 'Nothing', 'quarantined:', 'cleanly', '/swarm-reset')
+  })
+
+  test('/swarm-reset with any other argument gets its usage and runs no CLI', async ($, on) => {
+    const h = harness(on, { reset: resetOk })
+    await start($)
+    const text = (await slash($, 'swarm-reset', '--purge')).text ?? ''
+    expectNames(text, 'Usage:', '[--force]')
+    expect(cliOf(h.runs)).not.toContain('reset')
+  })
+
   // v0.1.17 re-run.
   test('in a fresh session, /approve with no plan staged loads the FAILED board on disk and re-runs it; an archived run is not re-run', async ($, on) => {
     const failedBoard = { ...archivedBoard, status: 'FAILED' as const, escalation: { at: '2026-12-13T09:00:00.000Z', reason: 'WORKER_TURN_LIMIT: T1: w1-T1 used 8 turns before DONE' } }
