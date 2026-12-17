@@ -1,7 +1,8 @@
 // Pure TypeScript: no Node built-ins, no npm imports. Runs in the Mod engine and in Node.
 // Every validator fails closed: unknown fields, wrong types and broken invariants are errors,
 // each reported as `<path>: <reason>` with a JSONPath-like path rooted at `$`. The one exception is a
-// tolerant event read (`validateSwarmEvent(value, { tolerant: true })`), which keeps unknown fields.
+// tolerant event read (`validateSwarmEvent(value, { tolerant: true })`), which keeps unknown fields, and
+// a tolerant board read (`dropUnknownBoardFields`, #14), which removes them before strict validation.
 
 import type {
   AgentTokenLedgerEntry,
@@ -174,7 +175,12 @@ function readObject(
   const allowed = new Set([...required, ...optional])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
-      errors.push(`${child(path, key)}: unknown field`)
+      if (droppedUnknownFields !== undefined) {
+        delete record[key]
+        droppedUnknownFields.push(child(path, key))
+      } else {
+        errors.push(`${child(path, key)}: unknown field`)
+      }
     }
   }
   return record
@@ -186,6 +192,12 @@ function readObject(
  * so the flag never leaks into another validator.
  */
 let keepUnknownFields = false
+
+/**
+ * Set only while `dropUnknownBoardFields` runs (#14): each field this version does not know, at any
+ * depth, is deleted from the value being read and its path collected here instead of refused.
+ */
+let droppedUnknownFields: string[] | undefined
 
 type StringRules = {
   nonEmpty?: boolean
@@ -2104,6 +2116,24 @@ export function validateBoardState(value: unknown): ValidationResult<BoardState>
     }
   }
   return result(value, errors)
+}
+
+/**
+ * #14 (audit F32): a copy of a stored board with every field this version does not know removed, at
+ * any depth, and the paths removed (`$.a.b`). Known fields are not checked here: the caller validates
+ * the copy strictly afterwards. The input is never changed.
+ */
+export function dropUnknownBoardFields(value: unknown): { value: unknown; dropped: string[] } {
+  // A JSON round trip: the value was read from JSON, and this file stays free of host globals.
+  const copy: unknown = value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+  const dropped: string[] = []
+  droppedUnknownFields = dropped
+  try {
+    validateBoardState(copy)
+  } finally {
+    droppedUnknownFields = undefined
+  }
+  return { value: copy, dropped }
 }
 
 /** Each gate names a PR-* of the anchor once, and a wave in 1..totalWaves or FINAL. */

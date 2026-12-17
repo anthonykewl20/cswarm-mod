@@ -44,6 +44,7 @@ import { CswarmError, ensureSwarmRoot, errnoOf, git, messageOf, resolveCommit, r
 import { abortAndCleanupWorker, deleteZeroAheadStagingBranch, listWorkerBranchIds, listWorkerWorktreeIds, partialDiffPath, sweepRedCheckWorktrees, teardownStagingWorktree, workerForkPoint } from './worktree-manager'
 import { git as gitActivity } from './runtime/git'
 import { lastEventSeq, openEventLog, readEventLog } from './kernel/log'
+import { droppedFieldsOf, migrateBoard } from './kernel/migrate'
 import { applyOps, BOARD_WRITE_KIND, boardFileText, boardWriteParts, emptyProjection, PROJECTION_CACHE_SCHEMA, project, ProjectionError, projectionCacheText, viewsOfBoard } from './kernel/project'
 import type { JsonObject, ProjectionState } from './kernel/project'
 
@@ -72,7 +73,8 @@ export type LockOptions = { lockTimeoutMs?: number }
 
 export type BoardLock = { token: string; path: string; release(): boolean }
 
-function parseLock(text: string): LockRecord | undefined {
+/** A board.json.lock record, or undefined when it is not one (doctor reads it the same way). */
+export function parseLock(text: string): LockRecord | undefined {
   try {
     const value = JSON.parse(text) as unknown
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
@@ -524,17 +526,51 @@ export async function rebuildBoardCache(repoRoot: string, options: LockOptions =
   )
 }
 
-function parseBoard(repoRoot: string, text: string): BoardState {
+/** #14: the board and the fields its tolerant read dropped (`$.a.b`; empty when it was stored valid). */
+function parseBoardRead(repoRoot: string, text: string): { board: BoardState; dropped: string[] } {
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
   } catch (error) {
     throw new CswarmError('INVALID_BOARD', `${boardPath(repoRoot)} is not valid JSON: ${messageOf(error)}`)
   }
-  const verdict = validateBoardState(parsed)
-  if (!verdict.ok) throw new CswarmError('INVALID_BOARD', `${boardPath(repoRoot)} fails validation`, verdict.errors)
-  checkAnchorIntegrity(verdict.value)
-  return verdict.value
+  // #14 (audit F32): an unknown field is dropped (kernel/migrate.ts), never a reason to refuse the board.
+  const migrated = migrateBoard(parsed)
+  if (!migrated.ok) throw new CswarmError('INVALID_BOARD', `${boardPath(repoRoot)} fails validation`, migrated.errors)
+  checkAnchorIntegrity(migrated.board)
+  return { board: migrated.board, dropped: droppedFieldsOf(migrated.applied) }
+}
+
+const notedDroppedFields = new Set<string>()
+
+/**
+ * #14: a field the tolerant read dropped is said once per board and path on stderr, since the next
+ * write stores the board without it (doctor's read lists them instead, and never writes).
+ */
+function noteDroppedFields(repoRoot: string, dropped: readonly string[]): void {
+  const path = boardPath(repoRoot)
+  for (const field of dropped) {
+    const key = `${path}\u0000${field}`
+    if (notedDroppedFields.has(key)) continue
+    notedDroppedFields.add(key)
+    process.stderr.write(`cswarm board: ${path} has ${field}, a field this version does not know; it is dropped, and the next write stores the board without it\n`)
+  }
+}
+
+/** The board as the supervisor reads it (and writes after): dropped fields are noted on stderr. */
+function parseBoard(repoRoot: string, text: string): BoardState {
+  const read = parseBoardRead(repoRoot, text)
+  noteDroppedFields(repoRoot, read.dropped)
+  return read.board
+}
+
+/**
+ * #14: doctor's read of the board: validated as readBoard does, but it never writes (no cache heal
+ * and no lock). Undefined when there is no board; throws what readBoard throws for an unreadable one.
+ */
+export function inspectBoard(repoRoot: string): { board: BoardState; dropped: string[] } | undefined {
+  const text = currentBoardText(repoRoot)
+  return text === undefined ? undefined : parseBoardRead(repoRoot, text)
 }
 
 export function boardExists(repoRoot: string): boolean {
@@ -1051,6 +1087,131 @@ export async function archiveIfTerminal(repoRoot: string, options: { now?: Date 
   }
   if (!isArchivable('board', board.status)) return undefined
   return archiveTerminalBoard(repoRoot, options)
+}
+
+// ---------------------------------------------------------------------------------------------
+// #14: quarantine of an unreadable store (`supervisor-cli reset --force`)
+
+/** The codes a read of a store nobody can use fails with; only these let `reset --force` quarantine it. */
+export const UNREADABLE_STORE_CODES: ReadonlySet<string> = new Set(['INVALID_BOARD', 'ANCHOR_HASH_TAMPERED'])
+
+/** Where unreadable stores go: `.swarm/quarantine/<compact_utc_ts>[-n]/`, kept for inspection, never read. */
+export function quarantineRoot(repoRoot: string): string {
+  return join(repoRoot, '.swarm', 'quarantine')
+}
+
+export type QuarantineResult =
+  | {
+      quarantined: true
+      /** Repo-relative POSIX: `.swarm/quarantine/<compact_utc_ts>[-n]`. */
+      quarantine_dir: string
+      moved: string[]
+      /** The read failure that made the store unreadable (`CODE: message`). */
+      reason: string
+    }
+  /** The store read cleanly again under the lock (a writer healed it): nothing moved. */
+  | { quarantined: false; moved: []; reason: string }
+
+type SupervisorRef = { pid: number; ticks?: number }
+
+/** supervisor_pid / supervisor_start_ticks of a parsed board value; null when it names none. */
+function supervisorRefOf(value: unknown): SupervisorRef | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const pid = record.supervisor_pid
+  const ticks = record.supervisor_start_ticks
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1) return null
+  return { pid, ...(typeof ticks === 'number' && Number.isSafeInteger(ticks) ? { ticks } : {}) }
+}
+
+/**
+ * The supervisor an unreadable store names: from board.json when its JSON still parses, else from
+ * the board log's last board write. null: it names none. undefined: neither source can be read
+ * while a board log exists, so a live supervisor cannot be ruled out.
+ */
+function storeSupervisorOf(repoRoot: string): SupervisorRef | null | undefined {
+  const text = readText(boardPath(repoRoot))
+  if (text !== undefined) {
+    try {
+      return supervisorRefOf(JSON.parse(text))
+    } catch {
+      // Torn JSON: the board log may still name it.
+    }
+  }
+  if (!existsSync(boardLogDir(repoRoot))) return null
+  try {
+    return supervisorRefOf(projectBoardLog(repoRoot).board)
+  } catch {
+    return undefined
+  }
+}
+
+/** The read failure that makes the store unreadable now (`CODE: headline`), or undefined when it reads. */
+function unreadableNow(repoRoot: string): string | undefined {
+  try {
+    const text = currentBoardText(repoRoot)
+    if (text !== undefined) parseBoard(repoRoot, text)
+    return undefined
+  } catch (error) {
+    if (error instanceof CswarmError && UNREADABLE_STORE_CODES.has(error.code)) return `${error.code}: ${error.headline}`
+    throw error
+  }
+}
+
+/**
+ * Moves an unreadable store aside under the board lock: the board log (`.swarm/milestones/_board/`),
+ * board.json and the run's files and dirs (as archiving does, except a proposal, which may be the
+ * next mission's) go to `.swarm/quarantine/<ts>/`, so the next mission starts clean. Refuses
+ * (SWARM_ALREADY_RUNNING) while the supervisor board.json or the board log names is alive, or when
+ * neither can say which supervisor it is. Moves nothing when the store reads cleanly again under the
+ * lock. Worktrees and branches are left as they are. The caller decides the store is unreadable
+ * (UNREADABLE_STORE_CODES).
+ */
+export async function quarantineStore(repoRootInput: string, reason: string, options: { now?: Date } = {}): Promise<QuarantineResult> {
+  // Sync is safe: one read-only `rev-parse --show-toplevel` at entry, before the board lock; no lock.
+  const repoRoot = resolveRepoRoot(repoRootInput)
+  const now = options.now ?? new Date()
+  return withBoardLock(repoRoot, (): QuarantineResult => {
+    if (unreadableNow(repoRoot) === undefined) return { quarantined: false, moved: [], reason: 'the store reads cleanly now; nothing was moved' }
+    const holder = storeSupervisorOf(repoRoot)
+    if (holder === undefined) {
+      throw new CswarmError('SWARM_ALREADY_RUNNING', `neither board.json nor the board log ${boardLogDir(repoRoot)} names the store's supervisor, so a live one cannot be ruled out; nothing was moved`)
+    }
+    if (holder !== null && holder.pid !== process.pid && isProcessAlive(holder.pid, holder.ticks)) {
+      throw new CswarmError('SWARM_ALREADY_RUNNING', `the store is unreadable but its supervisor pid ${holder.pid} is alive; /swarm-abort it first`)
+    }
+    const root = quarantineRoot(repoRoot)
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+    const base = compactUtcStamp(now)
+    let name = base
+    for (let n = 2; existsSync(join(root, name)); n++) name = `${base}-${n}`
+    const dir = join(root, name)
+    mkdirSync(dir, { mode: 0o700 })
+    chmodSync(dir, 0o700)
+    const swarm = join(repoRoot, '.swarm')
+    const moved: string[] = []
+    const move = (from: string, to: string, label: string): void => {
+      try {
+        renameSync(from, to)
+        moved.push(label)
+      } catch (error) {
+        throw new CswarmError('IO_ERROR', `cannot quarantine .swarm/${label}: ${messageOf(error)}`)
+      }
+    }
+    // The log first, as when archiving: a board.json left behind then reads as a pre-log board.
+    if (existsSync(boardLogDir(repoRoot))) {
+      mkdirSync(join(dir, 'milestones'), { mode: 0o700 })
+      move(boardLogDir(repoRoot), join(dir, 'milestones', BOARD_LOG_NAME), `milestones/${BOARD_LOG_NAME}/`)
+    }
+    for (const file of ARCHIVED_RUN_FILES) {
+      if (file === 'proposed-mission.json' || !existsSync(join(swarm, file))) continue
+      move(join(swarm, file), join(dir, file), file)
+    }
+    for (const sub of ARCHIVED_RUN_DIRS) {
+      if (existsSync(join(swarm, sub))) move(join(swarm, sub), join(dir, sub), `${sub}/`)
+    }
+    return { quarantined: true, quarantine_dir: `.swarm/quarantine/${name}`, moved, reason }
+  })
 }
 
 export type ArchivedBoard = { archive_dir: string; board: BoardState }

@@ -9,10 +9,12 @@ import { join } from 'node:path'
 
 import { CSWARM_MOD_VERSION } from '../shared/version'
 import { describeDependencyRoots, pythonVenvGaps } from './dependency-roots'
-import { boardLockPath, boardPath, isPidAlive } from './board-store'
+import { BOARD_LOG_NAME, boardLockPath, boardLogDir, inspectBoard, isPidAlive, isProcessAlive, parseLock, UNREADABLE_STORE_CODES } from './board-store'
+import { readWriterLock } from './kernel/lock'
+import { WRITER_LOCK_FILE } from './kernel/log'
 import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
 import { MOD_DEBUG_FILE, readModDebugLog } from './mod-debug-log'
-import { PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
+import { CswarmError, PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
 import { auditDevopsFiles, optionalLinters } from './workflow-audit'
 
 export type DoctorStatus = 'PASS' | 'WARN' | 'FAIL'
@@ -270,6 +272,66 @@ export function checkModDebug(root: string, nowMs: number = Date.now()): DoctorC
   return { ...warn('mod_debug', `${detail}; the newest is under 24h old`), issues: [`newest ${last.kind} at ${last.at}: ${last.text.slice(0, 200)}`] }
 }
 
+/** The holder a lock file names, judged by pid and (Linux) start ticks: a reused pid reads as dead. */
+function lockHolder(pid: number, startTicks: number | undefined): string {
+  if (isProcessAlive(pid, startTicks)) return 'live'
+  return startTicks !== undefined && isPidAlive(pid) ? 'reused' : 'dead'
+}
+
+/**
+ * #14 (audit L2): `.swarm/board.json.lock` judged as its writers judge it, by pid and start ticks,
+ * so a lock whose pid now belongs to another process is stale, not held.
+ */
+export function checkBoardLock(root: string): DoctorCheck {
+  const lock = boardLockPath(root)
+  if (!existsSync(lock)) return pass('board_lock', 'no board lock')
+  let record: ReturnType<typeof parseLock>
+  try {
+    record = parseLock(readFileSync(lock, 'utf8'))
+  } catch {
+    record = undefined
+  }
+  if (record === undefined) return warn('board_lock', 'board.json.lock is unreadable; it is broken once 30s old')
+  const holder = lockHolder(record.pid, record.start_ticks)
+  if (holder === 'live') return pass('board_lock', `board.json.lock held by live pid ${record.pid}`)
+  if (holder === 'reused') return warn('board_lock', `stale board.json.lock: pid ${record.pid} now names another process (start ticks differ); the next writer breaks it`)
+  return warn('board_lock', `stale board.json.lock: pid ${record.pid} is dead; the next writer breaks it`)
+}
+
+/** #14 (audit L2): the board log's writer lock (`.swarm/milestones/_board/writer.lock`), when one is left. */
+export function checkWriterLock(root: string): DoctorCheck | undefined {
+  const path = join(boardLogDir(root), WRITER_LOCK_FILE)
+  if (!existsSync(path)) return undefined
+  const record = readWriterLock(path)
+  if (record === undefined) return warn('writer_lock', `${BOARD_LOG_NAME}/${WRITER_LOCK_FILE} is unreadable; it is broken once 30s old`)
+  const holder = lockHolder(record.pid, record.start_ticks)
+  if (holder === 'live') return pass('writer_lock', `${BOARD_LOG_NAME}/${WRITER_LOCK_FILE} held by live pid ${record.pid}`)
+  return warn('writer_lock', `stale ${BOARD_LOG_NAME}/${WRITER_LOCK_FILE}: pid ${record.pid} ${holder === 'reused' ? 'now names another process' : 'is dead'}; the next writer breaks it`)
+}
+
+/**
+ * #14 (audit F32): the store validated as the supervisor reads it (board log, board.json, schema,
+ * anchor hash), never written. FAIL when it cannot be read, naming `reset --force`; WARN when it
+ * loads only by dropping fields this version does not know.
+ */
+export function checkStore(root: string): DoctorCheck {
+  let read: ReturnType<typeof inspectBoard>
+  try {
+    read = inspectBoard(root)
+  } catch (error) {
+    const known = error instanceof CswarmError ? error : undefined
+    const fix = known !== undefined && UNREADABLE_STORE_CODES.has(known.code) ? `supervisor-cli reset --repo ${root} --force moves it to .swarm/quarantine/` : 'check that .swarm/ is readable'
+    const check = fail('board', `${known?.code ?? 'IO_ERROR'}: the store is unreadable: ${known?.headline ?? messageOf(error)}. Fix: ${fix}`)
+    // The first validation errors, each on its own line.
+    const errors = Array.isArray(known?.details) ? (known.details as unknown[]).slice(0, 6).map(String) : []
+    return errors.length > 0 ? { ...check, issues: errors } : check
+  }
+  if (read === undefined) return pass('board', 'no board (idle)')
+  const summary = `${read.board.mission.mission_id}: ${read.board.status}`
+  if (read.dropped.length === 0) return pass('board', `${summary}; store valid`)
+  return { ...warn('board', `${summary}; it loads only by ignoring ${read.dropped.length} unknown field(s), dropped at the next write`), issues: read.dropped.slice(0, 6) }
+}
+
 function repoChecks(repo: string): DoctorCheck[] {
   let root: string
   try {
@@ -277,34 +339,10 @@ function repoChecks(repo: string): DoctorCheck[] {
   } catch (error) {
     return [fail('repo', messageOf(error))]
   }
-  const checks: DoctorCheck[] = [pass('repo', `git repository at ${root}`)]
-  const lock = boardLockPath(root)
-  if (existsSync(lock)) {
-    let pid: number | undefined
-    try {
-      const value = (JSON.parse(readFileSync(lock, 'utf8')) as { pid?: unknown }).pid
-      pid = typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
-    } catch {
-      pid = undefined
-    }
-    if (pid === undefined) checks.push(warn('board_lock', 'board.json.lock is unreadable; it is broken once 30s old'))
-    else if (!isPidAlive(pid)) checks.push(warn('board_lock', `stale board.json.lock: pid ${pid} is dead; the next writer breaks it`))
-    else checks.push(pass('board_lock', `board.json.lock held by live pid ${pid}`))
-  } else {
-    checks.push(pass('board_lock', 'no board lock'))
-  }
-  if (existsSync(boardPath(root))) {
-    try {
-      const board = JSON.parse(readFileSync(boardPath(root), 'utf8')) as { status?: unknown; mission?: { mission_id?: unknown } }
-      const status = typeof board.status === 'string' ? board.status : '?'
-      const mission = typeof board.mission?.mission_id === 'string' ? board.mission.mission_id : '?'
-      checks.push(pass('board', `${mission}: ${status}`))
-    } catch (error) {
-      checks.push(warn('board', `board.json is unreadable: ${messageOf(error)}`))
-    }
-  } else {
-    checks.push(pass('board', 'no board (idle)'))
-  }
+  const checks: DoctorCheck[] = [pass('repo', `git repository at ${root}`), checkBoardLock(root)]
+  const writerLock = checkWriterLock(root)
+  if (writerLock !== undefined) checks.push(writerLock)
+  checks.push(checkStore(root))
   checks.push(checkLessons(root))
   const toolchains = detectToolchains(root)
   checks.push(toolchains.length > 0 ? pass('toolchains', toolchains.join(', ')) : warn('toolchains', 'no package.json, composer.json, go.mod, pyproject.toml or Cargo.toml at the root'))
