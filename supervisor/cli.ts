@@ -17,7 +17,7 @@
 //   stats --repo <path> [--json]
 //   plan-prep --repo <path> [--mission <json-path | ->] [--json]
 //   lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]
-//   trace <task-id | #ticket> --repo <path> [--json]
+//   trace <task-id | #ticket | n> --repo <path> [--json]   (a bare n: task n if one exists, else ticket n)
 import { execFileSync } from 'node:child_process'
 import { lstatSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -77,7 +77,7 @@ export const USAGE = [
   '       supervisor-cli stats --repo <path> [--json]',
   '       supervisor-cli plan-prep --repo <path> [--mission <json-path | ->] [--json]',
   '       supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]',
-  '       supervisor-cli trace <task-id | #ticket> --repo <path> [--json]',
+  '       supervisor-cli trace <task-id | #ticket | n> --repo <path> [--json]   (bare n: task n if it exists, else ticket #n)',
 ].join('\n')
 
 function checkNode(): Check {
@@ -510,7 +510,7 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       // from the kernel logs, the logged board and telemetry, with the file of each. Never writes .swarm/.
       const { rest: valued, on } = takeSwitches(rest, ['--json'])
       const [subject, ...flagArgs] = valued
-      if (subject === undefined || subject.startsWith('--')) throw new CswarmError('USAGE', 'trace needs a task id or a ticket number (#n)')
+      if (subject === undefined || subject.startsWith('--')) throw new CswarmError('USAGE', 'trace needs the task id or ticket number (#n) first: trace <task-id | #ticket> --repo <path>')
       const flags = parseFlags(flagArgs, ['--repo'], ['--repo'])
       const trace = traceRepo(resolveRepoRoot(flags['--repo'] as string), parseTraceTarget(subject))
       if (on.has('--json')) write({ ok: trace.entries.length > 0, ...trace })

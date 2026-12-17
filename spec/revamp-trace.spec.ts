@@ -3,7 +3,7 @@
 // came from. Read-only. No model, no network, no wall-clock assertion: the 100-ticket soak's "under a
 // second" is proven by the work being linear (each log read once, each event visited once).
 import { createHash } from 'node:crypto'
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
 
@@ -104,7 +104,7 @@ function buildSwarm(tickets: number, options: { rotateBytes?: number; root?: str
   )
   writeFileSync(join(telemetry, 'advisories.jsonl'), `${JSON.stringify({ mission_id: 'm1', run_seq: 1, task_id: 'T1', rule_id: 'ADV_LARGE_DIFF', at: '2026-01-01T00:00:31Z' })}\n`)
   mkdirSync(join(swarm, 'logs'), { recursive: true })
-  for (const name of ['w-T1-gate-verify.log', 'T1.partial.diff', 'w-T2-gate-verify.log', 'T10-gate-verify.log']) writeFileSync(join(swarm, 'logs', name), 'log\n')
+  for (const name of ['w-T1-gate-verify.log', 'T1.partial.diff', 'w-T2-gate-verify.log', 'T10-gate-verify.log', 'verify-w-T1-1.log', 'verify-w-T2-1.log']) writeFileSync(join(swarm, 'logs', name), 'log\n')
   mkdirSync(join(swarm, 'milestones', 'm1', 'tickets'), { recursive: true })
   writeFileSync(join(swarm, 'milestones', 'm1', 'tickets', '1.md'), '# ticket 1\n')
   return { root, tasks }
@@ -114,13 +114,13 @@ function close(...logs: EventLog[]): void {
   for (const log of logs) log.close()
 }
 
-/** Every file under `dir` with its content hash and mtime. */
+/** Every file and directory under `dir`: a file's content hash and mtime, a directory's mtime. */
 function fileStates(dir: string): Record<string, string> {
-  const out: Record<string, string> = {}
+  const out: Record<string, string> = { '.': `dir ${statSync(dir).mtimeMs}` }
   for (const name of readdirSync(dir, { recursive: true }) as string[]) {
     const path = join(dir, name)
     const stat = statSync(path)
-    if (stat.isFile()) out[name] = `${createHash('sha256').update(readFileSync(path)).digest('hex')} ${stat.mtimeMs}`
+    out[name] = stat.isFile() ? `${createHash('sha256').update(readFileSync(path)).digest('hex')} ${stat.mtimeMs}` : `dir ${stat.mtimeMs}`
   }
   return out
 }
@@ -132,9 +132,9 @@ function countingIo(): { io: TraceIo; logReads: string[]; textReads: string[]; s
   const stats: ReadStats = { filesOpened: 0, bytesRead: 0, skipped: 0 }
   const visited = { count: 0 }
   const io: TraceIo = {
-    *readLog(dir) {
+    *readLog(dir, options) {
       logReads.push(dir)
-      for (const event of readEventLog(dir, { stats })) {
+      for (const event of readEventLog(dir, { ...options, stats })) {
         visited.count += 1
         yield event
       }
@@ -164,7 +164,7 @@ describe('trace target', () => {
   it('reads a task id or a ticket number, and refuses anything else with USAGE', async () => {
     expect(parseTraceTarget('T1')).toEqual({ kind: 'task', id: 'T1' })
     expect(parseTraceTarget('#7')).toEqual({ kind: 'ticket', n: 7 })
-    expect(parseTraceTarget('7')).toEqual({ kind: 'ticket', n: 7 })
+    expect(parseTraceTarget('7')).toEqual({ kind: 'number', id: '7', n: 7 })
     await expectFailure(() => parseTraceTarget('../etc'), 'USAGE', 'PREREQUISITE')
   })
 })
@@ -198,11 +198,87 @@ describe('trace of a task', () => {
     ])
   })
 
-  it('never writes under .swarm/', () => {
-    const before = fileStates(join(fixture.root, '.swarm'))
-    traceRepo(fixture.root, { kind: 'task', id: 'T1' })
-    traceRepo(fixture.root, { kind: 'ticket', n: 1 })
-    expect(fileStates(join(fixture.root, '.swarm'))).toEqual(before)
+  it("lists the task's own worker verify logs (verify-<agent run>-<seq>.log), not another task's", () => {
+    expect(traceRepo(fixture.root, { kind: 'task', id: 'T1' }).logs).toContain('.swarm/logs/verify-w-T1-1.log')
+    expect(traceRepo(fixture.root, { kind: 'task', id: 'T2' }).logs).toEqual(expect.arrayContaining(['.swarm/logs/verify-w-T2-1.log']))
+    expect(traceRepo(fixture.root, { kind: 'task', id: 'T2' }).logs).not.toContain('.swarm/logs/verify-w-T1-1.log')
+  })
+
+  it('never writes, creates or locks anything under .swarm/, even while the writers hold their logs', async () => {
+    const live = buildSwarm(2)
+    const swarm = join(live.root, '.swarm')
+    const dirs = ['_board', 'm1'].map(name => join(swarm, 'milestones', name))
+    const writers = dirs.map(dir => openEventLog(dir, { runId: 'run-2' }))
+    try {
+      const before = fileStates(swarm)
+      expect(Object.keys(before)).toEqual(expect.arrayContaining(['milestones/_board/writer.lock', 'milestones/m1/writer.lock', 'logs']))
+      expect(traceRepo(live.root, { kind: 'task', id: 'T1' }).entries.length).toBeGreaterThan(0)
+      expect(traceRepo(live.root, { kind: 'ticket', n: 1 }).tasks).toEqual(['T1'])
+      expect(fileStates(swarm)).toEqual(before)
+      // The writers still hold their logs: a second writer is refused, and each still appends.
+      for (const dir of dirs) await expectFailure(() => openEventLog(dir, { runId: 'run-3' }), 'ALREADY_RUNNING', 'TRANSIENT')
+      for (const writer of writers) writer.append({ kind: 'NOTED', key: 'after-trace', data: {} })
+    } finally {
+      close(...writers)
+    }
+  })
+
+  it('creates no .swarm/ in a repo that has none', () => {
+    const root = tempDir()
+    const trace = traceRepo(root, { kind: 'task', id: 'T1' })
+    expect(trace.entries).toEqual([])
+    expect(trace.sources).toEqual([])
+    expect(existsSync(join(root, '.swarm'))).toBe(false)
+  })
+
+  it('counts the log lines it could not read, and names only the sources it read', () => {
+    const damaged = buildSwarm(1)
+    appendFileSync(join(damaged.root, '.swarm', 'milestones', 'm1', 'events.jsonl'), 'not an event\n')
+    rmSync(join(damaged.root, '.swarm', 'telemetry'), { recursive: true })
+    const trace = traceRepo(damaged.root, { kind: 'task', id: 'T1' })
+    expect(trace.skipped).toBe(1)
+    expect(formatTrace(trace).filter(line => /^skipped: 1 /.test(line))).toHaveLength(1)
+    expect(trace.sources).toEqual(['.swarm/milestones/_board/', '.swarm/milestones/m1/'])
+    expect(traceRepo(fixture.root, { kind: 'task', id: 'T1' }).skipped).toBe(0)
+  })
+})
+
+/** One event per way an event can name a ticket, each linking a different task to ticket #5. */
+function ticketRoutes(): string {
+  const root = tempDir()
+  const log = openEventLog(join(root, '.swarm', 'milestones', 'm1'), { runId: 'run-1', now: clock() })
+  log.append({ kind: 'LINKED', key: 'link:a', data: { ticket: 5, task_id: 'A' } })
+  log.append({ kind: 'LINKED', key: 'link:b', data: { tickets: [4, 5], task_id: 'B' } })
+  log.append({ kind: 'LINKED', key: 'link:c', data: { ticket_refs: ['#5'], task_id: 'C' } })
+  log.append({ kind: 'LINKED', key: 'ticket:5:d', data: { task_id: 'D' } })
+  log.append({ kind: 'LINKED', key: 'link:e', data: { ticket: 6, task_id: 'E' } })
+  for (const id of ['A', 'B', 'C', 'D', 'E', '6']) log.append({ kind: 'NOTED', key: `task:${id}:note`, data: {} })
+  log.close()
+  return root
+}
+
+describe('ticket links', () => {
+  const root = ticketRoutes()
+
+  it.each([
+    ['a ticket field', 'A'],
+    ['a tickets array', 'B'],
+    ['a ticket_refs array', 'C'],
+    ['a ticket:<n> key part', 'D'],
+  ])('traces the task an event links to the ticket through %s', (_route, task) => {
+    const trace = traceRepo(root, { kind: 'ticket', n: 5 })
+    expect(trace.tasks).toContain(task)
+    expect(trace.tasks).not.toContain('E')
+  })
+
+  it('reads a bare number as the task of that id when one exists, else as the ticket; #n is always the ticket', () => {
+    const asTask = traceRepo(root, parseTraceTarget('6'))
+    expect(asTask.target).toEqual({ kind: 'task', id: '6' })
+    expect(asTask.entries.map(entry => entry.path)).toEqual(['.swarm/milestones/m1/events.jsonl'])
+    expect(traceRepo(root, parseTraceTarget('#6')).tasks).toEqual(['E'])
+    const asTicket = traceRepo(root, parseTraceTarget('5'))
+    expect(asTicket.target).toEqual({ kind: 'ticket', n: 5 })
+    expect(asTicket.tasks).toEqual(['A', 'B', 'C', 'D'])
   })
 })
 
@@ -253,6 +329,18 @@ describe('trace of a 100-ticket soak scales linearly', () => {
     expect(first?.path).toBe(`.swarm/milestones/_board/${sealed[0]}`)
     const event = [...readEventLog(join(fixture.root, '.swarm', 'milestones', '_board'))].find((e: CswarmEvent) => e.seq === first?.seq)
     expect(event?.kind).toBe(BOARD_WRITE_KIND)
+  })
+
+  it('names, for every event, the segment file that holds it, sealed or active', () => {
+    const { fixture } = sizes[0] as { fixture: Fixture }
+    const seqsIn = new Map<string, Set<number>>()
+    const held = (path: string): Set<number> => {
+      if (!seqsIn.has(path)) seqsIn.set(path, new Set(readFileSync(join(fixture.root, path), 'utf8').split('\n').filter(Boolean).map(line => (JSON.parse(line) as CswarmEvent).seq)))
+      return seqsIn.get(path) as Set<number>
+    }
+    const entries = ['T1', 'T50', 'T100'].flatMap(id => traceRepo(fixture.root, { kind: 'task', id }).entries).filter(entry => entry.seq !== undefined)
+    expect(new Set(entries.map(entry => entry.path.endsWith('/events.jsonl')))).toEqual(new Set([true, false]))
+    for (const entry of entries) expect(held(entry.path).has(entry.seq as number), `${entry.path}#seq=${entry.seq}`).toBe(true)
   })
 })
 
@@ -324,6 +412,7 @@ const TRACE_T1_FIXTURE: string[] = [
   '    at .swarm/milestones/_board/events.jsonl#seq=8',
   'logs:',
   '  .swarm/logs/T1.partial.diff',
+  '  .swarm/logs/verify-w-T1-1.log',
   '  .swarm/logs/w-T1-gate-verify.log',
   '  .swarm/telemetry/artifacts/m1/T1',
   'read: .swarm/milestones/_board/, .swarm/milestones/m1/, .swarm/telemetry/outcomes.jsonl, .swarm/telemetry/advisories.jsonl',

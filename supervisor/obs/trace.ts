@@ -12,7 +12,8 @@
 //     artifact dirs, and the ticket body in `.swarm/milestones/<id>/tickets/<n>.md`.
 //
 // A ticket is traced through the events that name it (`data.ticket`, `data.tickets`, `data.ticket_refs`
-// or a `ticket:<n>` key part); every task such an event names is traced with it.
+// or a `ticket:<n>` key part); every task such an event names is traced with it. `#12` is always a
+// ticket; a bare `12` is the task `12` when some source names such a task, else ticket #12.
 //
 // Cost: each file is read once and each event visited once, so a trace is linear in the size of the
 // logs (the 100-ticket soak's trace is well under a second). The reads go through `TraceIo`, so a
@@ -24,11 +25,14 @@ import { join, relative, sep } from 'node:path'
 import type { CswarmEvent } from '../../shared/events'
 import { SAFE_TASK_ID } from '../../shared/schemas'
 import { TASK_LADDER_STEPS } from '../../shared/status'
-import { ACTIVE_SEGMENT, readEventLog } from '../kernel/log'
+import { readEventLog } from '../kernel/log'
+import type { ReadOptions } from '../kernel/log'
 import { BOARD_WRITE_KIND, TASK_TRANSITION_KIND } from '../kernel/project'
 import { CswarmError, errnoOf, messageOf } from '../support'
 
 export type TraceTarget = { kind: 'task'; id: string } | { kind: 'ticket'; n: number }
+/** What the command line names: a target, or a bare number that is a task id or a ticket (resolved by traceRepo). */
+export type TraceQuery = TraceTarget | { kind: 'number'; id: string; n: number }
 
 /** One line of a trace. `path` is the repo-relative file it came from (`#seq=N` for a log event). */
 export type TraceEntry = {
@@ -51,14 +55,16 @@ export type Trace = {
   entries: TraceEntry[]
   /** Repo-relative run logs, artifact dirs and ticket bodies of the traced tasks. */
   logs: string[]
-  /** Repo-relative files and log dirs read. */
+  /** Repo-relative files and log dirs read (only those that exist). */
   sources: string[]
+  /** Unreadable log lines the reader skipped. */
+  skipped: number
 }
 
 /** The reads a trace makes; injectable so a spec can count them. */
 export type TraceIo = {
-  /** Every event of the log in `dir`, in seq order. */
-  readLog(dir: string): Iterable<CswarmEvent>
+  /** Every event of the log in `dir`, in seq order (readEventLog: fills `stats`, calls `onSegment`). */
+  readLog(dir: string, options: ReadOptions): Iterable<CswarmEvent>
   /** The file's text, or undefined when it does not exist. */
   readText(path: string): string | undefined
   /** The names in `dir`, or [] when it does not exist. */
@@ -66,7 +72,7 @@ export type TraceIo = {
 }
 
 export const NODE_TRACE_IO: TraceIo = {
-  readLog: dir => readEventLog(dir),
+  readLog: (dir, options) => readEventLog(dir, options),
   readText: path => {
     try {
       return readFileSync(path, 'utf8')
@@ -86,7 +92,8 @@ export const NODE_TRACE_IO: TraceIo = {
 }
 
 const TICKET = /^#?([1-9]\d{0,8})$/
-const SEALED = /^events-(\d{12})\.jsonl$/
+const HASH_TICKET = /^#([1-9]\d{0,8})$/
+const SEGMENT = /^events(-\d{12})?\.jsonl$/
 const TASK_KEY = /^task:([^:]+):/
 const JOURNAL_KEY = /^task:[^:]+:attempt:(\d+):([^:]+)$/
 const TICKET_KEY = /(?:^|:)ticket:#?(\d+)(?::|$)/
@@ -95,10 +102,12 @@ const TEXT_MAX = 160
 const TASK_FIELDS = ['status', 'wave', 'worker_id', 'tier'] as const
 const WAVE_FIELDS = ['review_verdict', 'verify_passed', 'merged_commit'] as const
 
-/** `T1` -> a task; `#12` or `12` -> a ticket. Throws USAGE for anything else. */
-export function parseTraceTarget(text: string): TraceTarget {
-  const ticket = TICKET.exec(text)
+/** `T1` -> a task; `#12` -> a ticket; `12` -> task 12 if one exists, else ticket 12. Throws USAGE for anything else. */
+export function parseTraceTarget(text: string): TraceQuery {
+  const ticket = HASH_TICKET.exec(text)
   if (ticket) return { kind: 'ticket', n: Number(ticket[1]) }
+  const bare = TICKET.exec(text)
+  if (bare && SAFE_TASK_ID.test(text)) return { kind: 'number', id: text, n: Number(bare[1]) }
   if (SAFE_TASK_ID.test(text)) return { kind: 'task', id: text }
   throw new CswarmError('USAGE', `${JSON.stringify(text)} is neither a task id nor a ticket number (#n)`)
 }
@@ -311,17 +320,6 @@ class BoardTracker {
 // ---------------------------------------------------------------------------------------------
 // The trace
 
-/** The segment that holds `seq`: the sealed one whose range covers it, else the active one. */
-function segmentOf(sealed: { name: string; first: number }[], seq: number): string {
-  let found = ACTIVE_SEGMENT
-  for (let i = 0; i < sealed.length; i++) {
-    const segment = sealed[i] as { name: string; first: number }
-    const next = sealed[i + 1]
-    if (segment.first <= seq && (next === undefined || seq < next.first)) found = segment.name
-  }
-  return found
-}
-
 /** Epoch ms of an ISO time; an unreadable one sorts last. */
 function timeOf(at: string): number {
   const ms = Date.parse(at)
@@ -344,18 +342,22 @@ function jsonLines(text: string | undefined): Record<string, unknown>[] {
 }
 
 /** Builds the trace of `target` from the repo's `.swarm/` files. Never writes. */
-export function traceRepo(repoRoot: string, target: TraceTarget, io: TraceIo = NODE_TRACE_IO): Trace {
+export function traceRepo(repoRoot: string, query: TraceQuery, io: TraceIo = NODE_TRACE_IO): Trace {
   const swarm = join(repoRoot, '.swarm')
   const observations: Obs[] = []
   const sources: string[] = []
   const missions = new Set<string>()
   const runs = new Map<string, Set<string>>()
   const workers = new Map<string, Set<string>>()
+  const stats = { filesOpened: 0, bytesRead: 0, skipped: 0 }
   let order = 0
+  let taskSeen = false
   const keep = (obs: Omit<Obs, 'order'>): void => {
-    // A task trace keeps only its task's entries; a ticket trace keeps every task's until the links are known.
-    if (target.kind === 'task' && !obs.tasks.includes(target.id)) return
-    if (target.kind === 'ticket' && obs.tasks.length === 0 && !obs.tickets.includes(target.n)) return
+    // A task trace keeps only its task's entries; a ticket trace (and a bare number, until it is
+    // resolved) keeps every task's until the links are known.
+    if (query.kind !== 'ticket' && obs.tasks.includes(query.id)) taskSeen = true
+    if (query.kind === 'task' && !obs.tasks.includes(query.id)) return
+    if (query.kind !== 'task' && obs.tasks.length === 0 && !obs.tickets.includes(query.n)) return
     observations.push({ ...obs, order: order++ })
   }
 
@@ -363,19 +365,15 @@ export function traceRepo(repoRoot: string, target: TraceTarget, io: TraceIo = N
   const milestoneNames = io.listDir(milestones).sort()
   for (const name of milestoneNames) {
     const dir = join(milestones, name)
-    const names = io.listDir(dir)
-    const sealed = names
-      .map(file => SEALED.exec(file))
-      .filter((match): match is RegExpExecArray => match !== null)
-      .map(match => ({ name: match[0], first: Number(match[1]) }))
-      .sort((a, b) => a.first - b.first)
-    if (!names.includes(ACTIVE_SEGMENT) && sealed.length === 0) continue
+    if (!io.listDir(dir).some(file => SEGMENT.test(file))) continue
     if (name !== '_board') missions.add(name)
     const dirRel = rel(repoRoot, dir)
     sources.push(`${dirRel}/`)
     const board = new BoardTracker()
-    for (const event of io.readLog(dir)) {
-      const path = `${dirRel}/${segmentOf(sealed, event.seq)}`
+    // The segment each event was read from, as the reader moves forward through the files.
+    let segment = ''
+    for (const event of io.readLog(dir, { stats, onSegment: file => (segment = file) })) {
+      const path = `${dirRel}/${segment}`
       if (event.kind === BOARD_WRITE_KIND) {
         for (const change of board.take(event)) {
           keep({ at: event.at, kind: 'BOARD', text: `${change.kind} ${change.parts.join(' ')}`, path, seq: event.seq, tasks: change.tasks, tickets: [], logs: [] })
@@ -398,13 +396,14 @@ export function traceRepo(repoRoot: string, target: TraceTarget, io: TraceIo = N
   const inScope = (row: Record<string, unknown>): boolean => missions.size === 0 || missions.has(String(row.mission_id))
   const outcomesFile = join(telemetry, 'outcomes.jsonl')
   const outcomeRows = new Map<string, Record<string, unknown>>()
-  for (const row of jsonLines(io.readText(outcomesFile))) {
+  const outcomesText = io.readText(outcomesFile)
+  if (outcomesText !== undefined) sources.push(rel(repoRoot, outcomesFile))
+  for (const row of jsonLines(outcomesText)) {
     if (str(row.task_id) === undefined || !inScope(row)) continue
     const id = str(row.record_id) ?? `${String(row.mission_id)}:${String(row.task_id)}:${String(row.attempt)}`
     outcomeRows.delete(id)
     outcomeRows.set(id, row)
   }
-  sources.push(rel(repoRoot, outcomesFile))
   for (const row of outcomeRows.values()) {
     const actual = isObject(row.actual) ? row.actual : {}
     const review = isObject(row.review) ? row.review : {}
@@ -412,32 +411,37 @@ export function traceRepo(repoRoot: string, target: TraceTarget, io: TraceIo = N
     keep({ at: String(row.ts), kind: 'TELEMETRY', text, path: rel(repoRoot, outcomesFile), tasks: [row.task_id as string], tickets: [], logs: str(row.artifact_dir) === undefined ? [] : [row.artifact_dir as string] })
   }
   const advisoriesFile = join(telemetry, 'advisories.jsonl')
-  for (const row of jsonLines(io.readText(advisoriesFile))) {
+  const advisoriesText = io.readText(advisoriesFile)
+  if (advisoriesText !== undefined) sources.push(rel(repoRoot, advisoriesFile))
+  for (const row of jsonLines(advisoriesText)) {
     if (str(row.task_id) === undefined || !inScope(row)) continue
     keep({ at: String(row.at), kind: 'ADVISORY', text: `${String(row.rule_id)} (run ${String(row.run_seq)}) [${String(row.mission_id)}]`, path: rel(repoRoot, advisoriesFile), tasks: [row.task_id as string], tickets: [], logs: [] })
   }
-  sources.push(rel(repoRoot, advisoriesFile))
+
+  // A bare number is the task of that id when any source names one, else a ticket.
+  const target: TraceTarget = query.kind === 'number' ? (taskSeen ? { kind: 'task', id: query.id } : { kind: 'ticket', n: query.n }) : query
 
   // The traced tasks: the task, or every task an event of the ticket names.
   const traced = new Set<string>()
   if (target.kind === 'task') traced.add(target.id)
   else for (const obs of observations) if (obs.tickets.includes(target.n)) for (const task of obs.tasks) traced.add(task)
   const entries = observations
-    .filter(obs => obs.tasks.some(task => traced.has(task)) || (target.kind === 'ticket' && obs.tickets.includes(target.n)))
+    .filter(obs => (target.kind === 'task' ? obs.tasks.includes(target.id) : obs.tasks.some(task => traced.has(task)) || obs.tickets.includes(target.n)))
     .map(obs => ({ obs, time: timeOf(obs.at) }))
     .sort((a, b) => a.time - b.time || a.obs.order - b.obs.order)
     .map(({ obs: { order: _order, tickets: _tickets, ...entry } }) => ({ ...entry, tasks: entry.tasks.filter(task => traced.has(task)) }))
 
-  // Logs: run logs named after a traced task or after an agent run only traced tasks ran under.
-  const prefixes = new Set(traced)
+  // Logs: run logs named after a traced task or after an agent run only traced tasks ran under
+  // (`<run>-gate-verify.log`, and the worker's own `verify-<run>-<seq>.log`).
+  const starts = new Set([...traced].flatMap(task => [`${task}-`, `${task}.`]))
   for (const owners of [runs, workers]) {
-    for (const [run, tasks] of owners) if ([...tasks].every(task => traced.has(task))) prefixes.add(run)
+    for (const [run, tasks] of owners) if ([...tasks].every(task => traced.has(task))) for (const start of [`${run}-`, `${run}.`, `verify-${run}-`]) starts.add(start)
   }
   const logsDir = join(swarm, 'logs')
   const logs = new Set<string>()
   for (const name of io.listDir(logsDir).sort()) {
-    for (const prefix of prefixes) {
-      if (name.startsWith(`${prefix}-`) || name.startsWith(`${prefix}.`)) {
+    for (const start of starts) {
+      if (name.startsWith(start)) {
         logs.add(rel(repoRoot, join(logsDir, name)))
         break
       }
@@ -450,7 +454,7 @@ export function traceRepo(repoRoot: string, target: TraceTarget, io: TraceIo = N
       if (io.listDir(store).includes(`${target.n}.md`)) logs.add(rel(repoRoot, join(store, `${target.n}.md`)))
     }
   }
-  return { target, tasks: [...traced].sort(), entries, logs: [...logs], sources }
+  return { target, tasks: [...traced].sort(), entries, logs: [...logs], sources, skipped: stats.skipped }
 }
 
 function targetName(target: TraceTarget): string {
@@ -468,6 +472,7 @@ export function formatTrace(trace: Trace): string[] {
   }
   lines.push(trace.logs.length === 0 ? 'logs: none' : 'logs:')
   for (const log of trace.logs) lines.push(`  ${log}`)
-  lines.push(`read: ${trace.sources.join(', ')}`)
+  if (trace.skipped > 0) lines.push(`skipped: ${trace.skipped} unreadable log line${trace.skipped === 1 ? '' : 's'}`)
+  lines.push(`read: ${trace.sources.length === 0 ? 'nothing' : trace.sources.join(', ')}`)
   return lines
 }
