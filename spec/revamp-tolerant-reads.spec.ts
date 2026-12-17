@@ -7,17 +7,19 @@
 // - archived boards (`.swarm/history/<dir>/board.json`, board-store.ts newestArchivedBoard)
 // - lessons (`.swarm/lessons.jsonl`, lessons-store.ts readLessons)
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { canonicalJson } from '../shared/canonical'
 import { ErrorClass } from '../shared/errors'
+import { readReceiptKey, sha256Hex } from '../supervisor/support'
 import type { CswarmError } from '../supervisor/support'
 import { boardPath, historyRoot, initBoard, newestArchivedBoard, readBoard } from '../supervisor/board-store'
 import { checkArchivedBoard, checkLessons, checkTaskPackets, runDoctor } from '../supervisor/doctor'
 import { lessonsPath, readLessons, recordLesson } from '../supervisor/lessons-store'
-import { loadVerifiedPackets } from '../supervisor/packet-store'
+import { bindingEntryHmac, loadVerifiedPackets } from '../supervisor/packet-store'
 import { ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission } from './engine-fixtures'
 import { cleanupTemp, expectFailure, expectNames, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
@@ -82,6 +84,67 @@ describe('task packets: an unknown field loads, an invalid value is refused (#20
     // Doctor leaves an invalid file to the loader's refusal.
     expect(checkTaskPackets(repo.root)).toBeUndefined()
   })
+
+  it('a packet a newer writer hashed and signed with its new field is refused naming that field, not as a hand edit', async () => {
+    const repo = await plannedRepo()
+    const board = readBoard(repo.root)
+    let taskId = ''
+    editPackets(repo, file => {
+      const packet = file.packets[0] as Record<string, unknown>
+      packet.priority_hint = 3
+      taskId = packet.task_id as string
+      // Re-sign the binding as a newer writer would: its packet hash covers the field it added.
+      const { receipt_hash: _receipt, ...rest } = packet
+      const bindingPath = join(repo.root, '.swarm', 'plan-binding.json')
+      const binding = JSON.parse(readFileSync(bindingPath, 'utf8')) as { mission_id: string; plan_generation: number; tasks: Record<string, Record<string, string>> }
+      const entry = { ...binding.tasks[taskId], packet_sha256: sha256Hex(canonicalJson(rest)) } as { packet_sha256: string; spec_card_sha256: string; receipt_hash: string }
+      binding.tasks[taskId] = { ...entry, hmac: bindingEntryHmac(readReceiptKey(repo.root), binding, taskId, entry) }
+      writeFileSync(bindingPath, `${canonicalJson(binding)}\n`)
+    })
+    const error = (await expectFailure(() => loadVerifiedPackets(repo.root, board), 'MANIFEST_RECEIPT_MISMATCH', ErrorClass.INVARIANT)) as CswarmError
+    expectNames(error.message, taskId, '$.packets[0].priority_hint', '/swarm-reset')
+    expect(error.message).not.toContain('edited after planning')
+  })
+
+  it('the dropped fields are noted on stderr once per file and field, however often the packets are loaded', async () => {
+    const repo = await plannedRepo()
+    const board = readBoard(repo.root)
+    editPackets(repo, file => {
+      ;(file.packets[0] as Record<string, unknown>).priority_hint = 3
+    })
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    try {
+      loadVerifiedPackets(repo.root, board)
+      loadVerifiedPackets(repo.root, board)
+      const notes = stderr.mock.calls.map(call => String(call[0])).filter(line => line.includes('$.packets[0].priority_hint'))
+      expect(notes).toHaveLength(1)
+      expectNames(notes[0] ?? '', join(repo.root, '.swarm', 'task-packets.json'))
+    } finally {
+      stderr.mockRestore()
+    }
+  })
+
+  it('doctor inspects the packets file the loader picks: the kept pair when only it declares the board (#226)', async () => {
+    const repo = await plannedRepo()
+    const swarm = join(repo.root, '.swarm')
+    copyFileSync(join(swarm, 'task-packets.json'), join(swarm, 'task-packets.prev.json'))
+    copyFileSync(join(swarm, 'plan-binding.json'), join(swarm, 'plan-binding.prev.json'))
+    // A kill between the writer and the board write: the current pair is a generation ahead.
+    const bindingPath = join(swarm, 'plan-binding.json')
+    const binding = JSON.parse(readFileSync(bindingPath, 'utf8')) as { plan_generation: number }
+    writeFileSync(bindingPath, `${canonicalJson({ ...binding, plan_generation: binding.plan_generation + 1 })}\n`)
+    const prevPath = join(swarm, 'task-packets.prev.json')
+    const prev = JSON.parse(readFileSync(prevPath, 'utf8')) as { packets: Record<string, unknown>[] }
+    ;(prev.packets[0] as Record<string, unknown>).priority_hint = 3
+    writeFileSync(prevPath, `${JSON.stringify(prev, null, 2)}\n`)
+    editPackets(repo, file => {
+      file.writer_note = 'only in the pair the board does not point at'
+    })
+    const check = checkTaskPackets(repo.root)
+    expect(check?.status).toBe('WARN')
+    expectNames(check?.detail ?? '', '$.packets[0].priority_hint')
+    expect(check?.detail).not.toContain('$.writer_note')
+  })
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -120,6 +183,12 @@ describe('archived boards: an unknown field loads, an invalid value is skipped (
     const check = checkArchivedBoard(repo.root)
     expect(check?.status).toBe('WARN')
     expectNames(check?.detail ?? '', newest, '$.future_field', '$.mission.priority_hint')
+  })
+
+  it('runDoctor lists exactly one archived_board check when the newest archive loads by dropping a field', async () => {
+    const { repo, board } = await doneBoard()
+    archive(repo, '20260201T000000Z-csv-export-r2', withExtraFields(board))
+    expect(runDoctor({ repo: repo.root }).checks.filter(item => item.id === 'archived_board')).toHaveLength(1)
   })
 
   it('an archive whose known field is invalid is still skipped, for an older one that only adds a field', async () => {

@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import { canonicalJson } from '../shared/canonical'
 import { dropUnknownFields, extractBudgetManifestPayload, receiptSignedPayload, validateBudgetReceipt, validateTaskPacket } from '../shared/schemas'
 import type { BoardState, BudgetManifestPayload, BudgetReceipt, TaskPacket } from '../shared/schemas'
-import { readBoard } from './board-store'
+import { inspectBoard, readBoard } from './board-store'
 import { CswarmError, errnoOf, hexDigestsEqual, hmacSha256Hex, messageOf, readReceiptKey, sha256Hex, specCardSha256, editSlicesSha256, writeFileAtomic } from './support'
 
 export type TaskPacketsFile = { base_commit: string; packets: TaskPacket[] }
@@ -121,7 +121,7 @@ const PACKETS_FILE_FIELDS: ReadonlySet<string> = new Set(['schema_version', 'bas
  * depth, is dropped, never a reason to refuse the file; every known field is still validated
  * strictly, and the dropped packet must still match the hash its plan binding signed.
  */
-function parsePacketsRead(path: string): { file: TaskPacketsFile; dropped: string[] } {
+function parsePacketsRead(path: string): { file: TaskPacketsFile; dropped: string[]; droppedByTask: ReadonlyMap<string, string[]> } {
   let text: string
   try {
     text = readFileSync(path, 'utf8')
@@ -143,21 +143,36 @@ function parsePacketsRead(path: string): { file: TaskPacketsFile; dropped: strin
   const errors: string[] = []
   if (file.schema_version !== 1) errors.push(`$.schema_version: expected 1, got ${JSON.stringify(file.schema_version)}`)
   if (typeof file.base_commit !== 'string' || !COMMIT.test(file.base_commit)) errors.push('$.base_commit: expected a full git commit id')
+  const droppedByIndex: string[][] = []
   const items = Array.isArray(file.packets)
     ? file.packets.map((item: unknown, index) => {
         const read = dropUnknownFields(validateTaskPacket, item)
-        dropped.push(...read.dropped.map(field => field.replace(/^\$/, `$.packets[${index}]`)))
+        droppedByIndex[index] = read.dropped.map(field => field.replace(/^\$/, `$.packets[${index}]`))
+        dropped.push(...droppedByIndex[index])
         return read.value
       })
     : undefined
   const packets = items !== undefined ? validatePackets(items, errors) : (errors.push('$.packets: expected array'), [])
   // The fields a read dropped are named too: a reader sees all a hand edit or newer writer changed.
   if (errors.length > 0) fail('INVALID_TASK_PACKETS', `${path} fails validation`, [...errors, ...dropped.map(field => `${field}: unknown field (dropped)`)])
-  return { file: { base_commit: file.base_commit as string, packets }, dropped }
+  // No errors: packets[i] is items[i], so each task keeps the fields dropped from its own packet.
+  const droppedByTask = new Map(packets.map((packet, index) => [packet.task_id, droppedByIndex[index] ?? []]))
+  return { file: { base_commit: file.base_commit as string, packets }, dropped, droppedByTask }
 }
 
-function parsePacketsFile(path: string): TaskPacketsFile {
-  return parsePacketsRead(path).file
+const notedDroppedFields = new Set<string>()
+
+/**
+ * #206 (as board-store's note for #14): a field the tolerant read dropped is said once per packets
+ * file and path on stderr, since the next packet write stores the packets without it.
+ */
+function noteDroppedFields(path: string, dropped: readonly string[]): void {
+  for (const field of dropped) {
+    const key = `${path}\u0000${field}`
+    if (notedDroppedFields.has(key)) continue
+    notedDroppedFields.add(key)
+    process.stderr.write(`cswarm packets: ${path} has ${field}, a field this version does not know; it is dropped, and the next packet write stores the packets without it\n`)
+  }
 }
 
 /**
@@ -166,7 +181,9 @@ function parsePacketsFile(path: string): TaskPacketsFile {
  * loader throws for an unreadable or invalid one.
  */
 export function inspectTaskPackets(repoRoot: string): { dropped: string[] } | undefined {
-  const path = taskPacketsPath(repoRoot)
+  // The file the loader picks for the board's plan identity (#226: the kept pair after a torn write).
+  const board = inspectBoard(repoRoot)?.board
+  const path = board === undefined ? taskPacketsPath(repoRoot) : filesFor(repoRoot, identityOf(board)).packets
   if (!existsSync(path)) return undefined
   return { dropped: parsePacketsRead(path).dropped }
 }
@@ -182,8 +199,13 @@ function readBindingEntries(path: string): Record<string, Partial<BindingEntry>>
 }
 
 /** The binding check: the entry is signed for this mission and plan generation, and vouches for exactly this packet. */
-function checkBinding(entry: Partial<BindingEntry> | undefined, keyHex: string, identity: PlanIdentity, packet: TaskPacket): void {
+function checkBinding(entry: Partial<BindingEntry> | undefined, keyHex: string, identity: PlanIdentity, packet: TaskPacket, dropped: readonly string[] = []): void {
   const id = packet.task_id
+  // #206: a hash that differs after the read dropped fields is a packet from a newer writer, not a hand edit.
+  const newer =
+    dropped.length > 0
+      ? `; it carries ${dropped.join(', ')}, field(s) this version does not know, so a newer cswarm-mod wrote it: update the plugin or run /swarm-reset`
+      : ''
   const signed =
     entry !== undefined &&
     typeof entry.hmac === 'string' &&
@@ -191,8 +213,8 @@ function checkBinding(entry: Partial<BindingEntry> | undefined, keyHex: string, 
   if (!signed) {
     fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: no plan binding signed for mission ${identity.mission_id} at plan generation ${identity.plan_generation} (missing, edited, or replayed from another mission or an earlier plan); run /swarm-reset and re-plan`)
   }
-  if (entry.spec_card_sha256 !== specCardSha256(packet.spec_card)) fail('RECEIPT_SPEC_CARD_TAMPERED', `task ${id}: spec_card differs from the card the plan accepted (edited, added or removed after planning)`)
-  if (entry.packet_sha256 !== packetSha256(packet)) fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: the packet differs from the one the plan accepted (a field was edited after planning)`)
+  if (entry.spec_card_sha256 !== specCardSha256(packet.spec_card)) fail('RECEIPT_SPEC_CARD_TAMPERED', `task ${id}: spec_card differs from the card the plan accepted${newer || ' (edited, added or removed after planning)'}`)
+  if (entry.packet_sha256 !== packetSha256(packet)) fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: the packet differs from the one the plan accepted${newer || ' (a field was edited after planning)'}`)
   if (entry.receipt_hash !== packet.receipt_hash) fail('MANIFEST_RECEIPT_MISMATCH', `task ${id}: receipt ${packet.receipt_hash} is not the receipt the plan accepted (${String(entry.receipt_hash)})`)
 }
 
@@ -265,12 +287,14 @@ function verifyReceiptOf(repoRoot: string, keyHex: string, task: TaskPacket, bin
 export function loadVerifiedPackets(repoRoot: string, board: BoardState = readBoard(repoRoot)): VerifiedPackets {
   const identity = identityOf(board)
   const files = filesFor(repoRoot, identity)
-  const file = parsePacketsFile(files.packets)
+  const read = parsePacketsRead(files.packets)
+  noteDroppedFields(files.packets, read.dropped)
+  const file = read.file
   const keyHex = readReceiptKey(repoRoot)
   const entries = readBindingEntries(files.binding)
   const receipts = new Map<string, BudgetReceipt>()
   for (const packet of file.packets) {
-    receipts.set(packet.task_id, verifyReceiptOf(repoRoot, keyHex, packet, () => checkBinding(entries[packet.task_id], keyHex, identity, packet)))
+    receipts.set(packet.task_id, verifyReceiptOf(repoRoot, keyHex, packet, () => checkBinding(entries[packet.task_id], keyHex, identity, packet, read.droppedByTask.get(packet.task_id))))
   }
   const stale = Object.keys(entries).filter(id => !receipts.has(id))
   if (stale.length > 0) fail('MANIFEST_RECEIPT_MISMATCH', `task ${stale.join(', ')}: bound by the plan but missing from the packet file (a packet was removed after planning)`)

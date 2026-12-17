@@ -259,12 +259,12 @@ export function checkTaskPackets(root: string): DoctorCheck | undefined {
     return undefined
   }
   if (read === undefined || read.dropped.length === 0) return undefined
-  return warn('task_packets', unknownFieldsIssue('the task packets', read.dropped, 'dropped at the next plan'))
+  return warn('task_packets', unknownFieldsIssue('the task packets', read.dropped, 'dropped at the next packet write'))
 }
 
 /**
  * #206: the newest archived board, read as the TUI reads it. Only when it loads by dropping fields
- * this version does not know (WARN): an archive is never rewritten, so they stay until it is removed.
+ * this version does not know (WARN), until the next run is archived.
  */
 export function checkArchivedBoard(root: string): DoctorCheck | undefined {
   let archived: ReturnType<typeof newestArchivedBoard>
@@ -274,7 +274,7 @@ export function checkArchivedBoard(root: string): DoctorCheck | undefined {
     return undefined
   }
   if (archived === undefined || archived.dropped.length === 0) return undefined
-  return warn('archived_board', unknownFieldsIssue(`${archived.archive_dir}/board.json`, archived.dropped, 'an archive is never rewritten'))
+  return warn('archived_board', unknownFieldsIssue(`${archived.archive_dir}/board.json`, archived.dropped, 'shown until the next run is archived'))
 }
 
 /**
