@@ -5,7 +5,12 @@
 // plan_generation; writeBoundPackets is the only writer: it bumps plan_generation on the board it is
 // given and binds exactly the packets it writes. A packet edited, swapped, replayed from another
 // mission or from before a re-plan, or left over from a removed task fails closed.
-import { readFileSync } from 'node:fs'
+// v0.2 #226 (design §3.2): the packets + binding and the board are two commit points. Before it
+// writes generation N+1, the writer keeps the pair signed for generation N as `.prev`, and writes the
+// new binding before the new packets; the reader takes the pair whose binding declares the board's
+// mission and generation. A SIGKILL before the board write leaves the board at N with its pair
+// intact. Selection reads only the declared identity: every entry is still verified as before.
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
@@ -29,6 +34,33 @@ export function taskPacketsPath(repoRoot: string): string {
 
 function planBindingPath(repoRoot: string): string {
   return join(repoRoot, '.swarm', 'plan-binding.json')
+}
+
+/** A packets file and the binding written with it: the current pair, or the one kept from the generation before. */
+type PlanFiles = { packets: string; binding: string }
+
+const currentFiles = (repoRoot: string): PlanFiles => ({ packets: taskPacketsPath(repoRoot), binding: planBindingPath(repoRoot) })
+const previousFiles = (repoRoot: string): PlanFiles => ({ packets: join(repoRoot, '.swarm', 'task-packets.prev.json'), binding: join(repoRoot, '.swarm', 'plan-binding.prev.json') })
+
+/** Whether the binding at `path` declares `identity` (not whether its entries verify: checkBinding does that). */
+function declares(path: string, identity: PlanIdentity): boolean {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { mission_id?: unknown; plan_generation?: unknown }
+    return parsed.mission_id === identity.mission_id && parsed.plan_generation === identity.plan_generation
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The pair for `identity`: the current one unless only the kept one declares it (a kill between the
+ * writer and the board write left the current pair a generation ahead). Neither declaring it gives
+ * the current pair, which then fails closed as before.
+ */
+function filesFor(repoRoot: string, identity: PlanIdentity): PlanFiles {
+  const current = currentFiles(repoRoot)
+  const previous = previousFiles(repoRoot)
+  return !declares(current.binding, identity) && declares(previous.binding, identity) ? previous : current
 }
 
 function identityOf(board: BoardState): PlanIdentity {
@@ -81,8 +113,7 @@ function validatePackets(items: readonly unknown[], errors: string[]): TaskPacke
   return packets
 }
 
-function parsePacketsFile(repoRoot: string): TaskPacketsFile {
-  const path = taskPacketsPath(repoRoot)
+function parsePacketsFile(path: string): TaskPacketsFile {
   let text: string
   try {
     text = readFileSync(path, 'utf8')
@@ -108,9 +139,9 @@ function parsePacketsFile(repoRoot: string): TaskPacketsFile {
   return { base_commit: file.base_commit as string, packets }
 }
 
-function readBindingEntries(repoRoot: string): Record<string, Partial<BindingEntry>> {
+function readBindingEntries(path: string): Record<string, Partial<BindingEntry>> {
   try {
-    const parsed = JSON.parse(readFileSync(planBindingPath(repoRoot), 'utf8')) as { schema_version?: unknown; tasks?: unknown }
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { schema_version?: unknown; tasks?: unknown }
     if (parsed.schema_version !== 2 || typeof parsed.tasks !== 'object' || parsed.tasks === null || Array.isArray(parsed.tasks)) return {}
     return parsed.tasks as Record<string, Partial<BindingEntry>>
   } catch {
@@ -200,10 +231,11 @@ function verifyReceiptOf(repoRoot: string, keyHex: string, task: TaskPacket, bin
  * throws RECEIPT_SPEC_CARD_TAMPERED, MANIFEST_RECEIPT_MISMATCH or a receipt code.
  */
 export function loadVerifiedPackets(repoRoot: string, board: BoardState = readBoard(repoRoot)): VerifiedPackets {
-  const file = parsePacketsFile(repoRoot)
-  const keyHex = readReceiptKey(repoRoot)
   const identity = identityOf(board)
-  const entries = readBindingEntries(repoRoot)
+  const files = filesFor(repoRoot, identity)
+  const file = parsePacketsFile(files.packets)
+  const keyHex = readReceiptKey(repoRoot)
+  const entries = readBindingEntries(files.binding)
   const receipts = new Map<string, BudgetReceipt>()
   for (const packet of file.packets) {
     receipts.set(packet.task_id, verifyReceiptOf(repoRoot, keyHex, packet, () => checkBinding(entries[packet.task_id], keyHex, identity, packet)))
@@ -225,6 +257,9 @@ export function writeBoundPackets(repoRoot: string, file: TaskPacketsFile, board
   if (errors.length > 0) fail('INVALID_TASK_PACKETS', 'refusing to write invalid task packets', errors)
   const keyHex = readReceiptKey(repoRoot)
   for (const packet of packets) verifyReceiptOf(repoRoot, keyHex, packet)
+  // The pair the board still points at, kept until the board write lands (#226).
+  const kept = filesFor(repoRoot, identityOf(board))
+  const current = currentFiles(repoRoot)
   board.plan_generation = (board.plan_generation ?? 0) + 1
   const identity = identityOf(board)
   const tasks: Record<string, BindingEntry> = {}
@@ -233,8 +268,16 @@ export function writeBoundPackets(repoRoot: string, file: TaskPacketsFile, board
     tasks[packet.task_id] = { ...entry, hmac: bindingEntryHmac(keyHex, identity, packet.task_id, entry) }
   }
   try {
-    writeFileAtomic(taskPacketsPath(repoRoot), `${JSON.stringify({ schema_version: 1, base_commit: file.base_commit, packets: file.packets }, null, 2)}\n`)
-    writeFileAtomic(planBindingPath(repoRoot), `${canonicalJson({ schema_version: 2, ...identity, tasks })}\n`)
+    // Keep the board's pair as `.prev` (packets first: a kill between leaves the current pair whole
+    // and declaring the board), unless it already is `.prev` (a second kill before the board write).
+    if (kept.binding === current.binding && existsSync(current.packets) && existsSync(current.binding)) {
+      const previous = previousFiles(repoRoot)
+      writeFileAtomic(previous.packets, readFileSync(current.packets, 'utf8'))
+      writeFileAtomic(previous.binding, readFileSync(current.binding, 'utf8'))
+    }
+    // The binding before the packets: once it declares N+1, the reader takes `.prev` until the board says N+1.
+    writeFileAtomic(current.binding, `${canonicalJson({ schema_version: 2, ...identity, tasks })}\n`)
+    writeFileAtomic(current.packets, `${JSON.stringify({ schema_version: 1, base_commit: file.base_commit, packets: file.packets }, null, 2)}\n`)
   } catch (error) {
     fail('IO_ERROR', `cannot write the task packets: ${messageOf(error)}`)
   }
