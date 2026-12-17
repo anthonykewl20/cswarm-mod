@@ -16,7 +16,8 @@ import { DIRECT_PLANNER_DECISION } from '../supervisor/direct-planner'
 import { SwarmEngine } from '../supervisor/swarm-engine'
 import type { MeasureSettings } from '../supervisor/swarm-engine'
 import type { AgentTransport, AgentTransportRequest } from '../supervisor/transport'
-import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, missionOf, planVia, repoWith, reviewPacket, writeText } from './engine-fixtures'
+import { SLOW, ScriptedTransport, anchorOf, cand, doneWorker, forgeBoard, missionOf, planVia, repoWith, reviewPacket, writeText } from './engine-fixtures'
+import type { SwarmEvent } from '../shared/schemas'
 import { cleanupTemp, expectFailure, forbidNetwork, tempRepo, textOfBytes } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -336,23 +337,6 @@ describe('#36 a count_tokens outage in the engine', () => {
     expect(counts.failed()).toBe(1)
   })
 
-  it('an outage in a review fix cycle does not advise --rerun-failed, which cannot resume it', { timeout: SLOW }, async () => {
-    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
-    const counts = switchable()
-    const transport = new ScriptedTransport({
-      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
-      worker: req => doneWorker(req),
-      reviewer: req => {
-        goDown(repo.root, counts)
-        return { packet: reviewPacket(req, 'FAIL', [{ outcome_id: 'OC-1', file: 'src/a.js', issue: 'header row missing', required_fix: 'emit the header row' }]) }
-      },
-    })
-    const result = await engineOf(repo.root, transport, { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock: fakeClock(), random: () => 0.5 }).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
-    expect(counts.failed(), result.reason).toBe(COUNT_TOKENS_RETRY.maxAttempts)
-    expect(result.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
-    expect(result.reason).not.toContain('--rerun-failed')
-  })
-
   it('the direct planner falling back to the orchestrator over an outage records why', { timeout: SLOW }, async () => {
     const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
     const counts = switchable()
@@ -370,5 +354,231 @@ describe('#36 a count_tokens outage in the engine', () => {
     const skipped = readBoard(repo.root).decisions.filter(item => item.decision.startsWith(DIRECT_PLANNER_DECISION))
     expect(skipped).toHaveLength(1)
     expect(skipped[0]?.decision).toContain('UNKNOWN_RETRY')
+  })
+})
+
+describe('#131 count_tokens outage edges: review phase, planning, abort and the slot signal', () => {
+  /** count_tokens answers ceil(chars / 4) while `up`; down, it answers 529 forever. */
+  function switchable(): { fetch: FetchLike; set: (up: boolean) => void; failed: () => number } {
+    let up = true
+    let failed = 0
+    const fetch: FetchLike = (_url, init) => {
+      if (!up) {
+        failed++
+        return Promise.resolve({ status: 529, json: async () => ({}) })
+      }
+      return Promise.resolve({ status: 200, json: async () => ({ input_tokens: Math.ceil(init.body.length / 4) }) })
+    }
+    return { fetch, set: value => { up = value }, failed: () => failed }
+  }
+  const goDown = (root: string, counts: ReturnType<typeof switchable>) => {
+    counts.set(false)
+    rmSync(join(root, '.swarm', 'cache'), { recursive: true, force: true })
+  }
+  const engineOf = (root: string, transport: AgentTransport, measure: MeasureSettings, onEvent?: (event: SwarmEvent) => void) =>
+    new SwarmEngine({ repoRoot: root, transport, cacheWarmupTimeoutMs: 0, measure, ...(onEvent === undefined ? {} : { onEvent }) })
+  const exactWith = (counts: ReturnType<typeof switchable>, clock: ActivityClock = fakeClock()): MeasureSettings => ({ apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock, random: () => 0.5 })
+  const workerRuns = (transport: ScriptedTransport, taskId: string) => transport.calls.filter(call => (call.task as { task_id?: string } | undefined)?.task_id === taskId).length
+
+  it('a fix-cycle outage is resumed by --rerun-failed from the review: the merged task is not run again', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: req => doneWorker(req),
+      reviewer: (req, nth) => {
+        if (nth > 1) return { packet: reviewPacket(req, 'PASS') }
+        goDown(repo.root, counts)
+        return { packet: reviewPacket(req, 'FAIL', [{ outcome_id: 'OC-1', file: 'src/a.js', issue: 'header row missing', required_fix: 'emit the header row' }]) }
+      },
+    })
+    const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(first.status, first.reason).toBe('FAILED')
+    expect(first.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(first.reason).toContain('--rerun-failed')
+    expect(readBoard(repo.root).tasks.T1?.status).toBe('DONE')
+    expect(workerRuns(transport, 'T1')).toBe(1)
+
+    counts.set(true)
+    const second = await engineOf(repo.root, transport, exactWith(counts)).rerunFailed()
+    expect(second.status, second.reason).toBe('DONE')
+    // The DONE task kept its merge: no worker ran again, only the review (cycle 2) did.
+    expect(workerRuns(transport, 'T1')).toBe(1)
+    expect(transport.ids().filter(id => id.startsWith('reviewer-w1'))).toEqual(['reviewer-w1', 'reviewer-w1-c2'])
+    const board = readBoard(repo.root)
+    expect([board.waves[0]?.phase, board.waves[0]?.review_cycles, board.waves[0]?.review_verdict]).toEqual(['MERGED', 2, 'PASS'])
+  })
+
+  it("a fix task's NEED_CONTEXT re-measure outage does not advise --rerun-failed, which refuses it", { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n' })
+    const counts = switchable()
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+      worker: req => {
+        if (!(req.task as { task_id: string }).task_id.startsWith('fix-')) return doneWorker(req)
+        goDown(repo.root, counts)
+        return { outcome: 'NEED_CONTEXT', missingFiles: ['src/b.js'] }
+      },
+      reviewer: req => ({ packet: reviewPacket(req, 'FAIL', [{ outcome_id: 'OC-1', file: 'src/a.js', issue: 'header row missing', required_fix: 'emit the header row' }]) }),
+    })
+    const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(first.status, first.reason).toBe('FAILED')
+    expect(first.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(readBoard(repo.root).tasks['fix-w1-c1-1']?.status).not.toBe('DONE')
+    expect(first.reason).not.toContain('--rerun-failed')
+    counts.set(true)
+    const refused = await engineOf(repo.root, transport, exactWith(counts)).rerunFailed().then(() => undefined, (error: unknown) => error as { code?: string; message?: string })
+    expect(refused?.code).toBe('RERUN_NOT_ALLOWED')
+    expect(refused?.message).toContain('PARTIAL_WAVE_MERGE')
+  })
+
+  it('a seam re-plan outage is a BLOCKED PLAN_NOT_WRITTEN stop that --rerun-failed refuses, not a resume past the seam check', { timeout: SLOW }, async () => {
+    const repo = repoWith()
+    const counts = switchable()
+    const invariant = 'computeEscrowFee(amountCents, rateBps) returns integer cents'
+    const card = { why: 'Wave 2 calls the wave 1 fee helper.', playbook: 'refactor', door_type: 'two_way', verbatim_literals: [], boundary_matrix: [{ case: 'zero rate', input: 'rateBps=0', expected: '0' }], error_partition: ['otherwise: 500'], seam_contract: { upstream_files: ['src/rate.js'], invariant } }
+    const t2 = { ...cand('T2', { depends_on: ['T1'] }), spec_card: card } as never
+    const transport = new ScriptedTransport({
+      orchestrator: (req, nth) => {
+        if (nth === 1) return planVia(req, [cand('T1', { edit_targets: ['src/rate.js'], produces_proofs: ['PR-1'] }), t2])
+        // The seam re-plan's measure_task finds count_tokens down.
+        goDown(repo.root, counts)
+        return planVia(req, [t2])
+      },
+      worker: req => {
+        const task = req.task as { task_id: string; verify_cmd: string }
+        if (task.task_id !== 'T1') return doneWorker(req)
+        // A 1-param export where the invariant says 2: seam drift after wave 1.
+        writeText(join(req.cwd, 'src/rate.js'), "export function computeEscrowFee(amount) {\n  return Math.round(amount / 50)\n}\nexport const marker_T1 = 'done T1'\n")
+        return { packet: { status: 'DONE', files_changed: ['src/rate.js'], verify: { cmd: task.verify_cmd, exit_code: 0, passed: true, summary: 'ok' }, notes: 'implemented' } }
+      },
+    })
+    const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [])))
+    expect(transport.ids().filter(id => id.startsWith('orch-'))).toEqual(['orch-w1', 'orch-w2-replan'])
+    expect(first.status, first.reason).toBe('BLOCKED')
+    expect(first.reason?.split(':')[0]).toBe('PLAN_NOT_WRITTEN')
+    expect(first.reason).not.toContain('--rerun-failed')
+    counts.set(true)
+    const refused = await engineOf(repo.root, transport, exactWith(counts)).rerunFailed().then(() => undefined, (error: unknown) => error as { code?: string })
+    expect(refused?.code).toBe('RERUN_NOT_ALLOWED')
+    expect(transport.ids()).not.toContain('w2-T2')
+  })
+
+  it('a planning outage ends FAILED UNKNOWN_RETRY after one planner turn, and --rerun-failed plans again', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    counts.set(false)
+    let measureCalls = 0
+    const transport = new ScriptedTransport({
+      orchestrator: async req => {
+        const tools = req.orchestrator
+        if (tools === undefined) throw new Error('no orchestrator tools')
+        // A planner that retries a refused measure_task on every turn, as a model given the tool error would.
+        for (let turn = 0; turn < 20; turn++) {
+          if (req.signal?.aborted === true) return { outcome: 'ABORTED' }
+          try {
+            measureCalls++
+            const measured = (await tools.measureTask({ ...cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }) })) as { receipt_hash?: string }
+            await tools.planWaves([{ ...cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), receipt_hash: measured.receipt_hash }])
+            return { packet: { status: 'PLANNED', total_waves: 1, task_ids: ['T1'] }, planned: true }
+          } catch {
+            // The tool error goes back to the model, which tries again.
+          }
+        }
+        return { packet: { status: 'BLOCKED', reason: 'measure_task kept failing' } }
+      },
+      worker: req => doneWorker(req),
+    })
+    const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(first.status, first.reason).toBe('FAILED')
+    expect(first.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(measureCalls).toBe(1)
+    expect(readBoard(repo.root).total_waves).toBe(0)
+
+    counts.set(true)
+    const second = await engineOf(repo.root, transport, exactWith(counts)).rerunFailed()
+    expect(second.status, second.reason).toBe('DONE')
+    expect(readBoard(repo.root).tasks.T1?.status).toBe('DONE')
+  })
+
+  it('a user abort during a direct-planner count records no UNKNOWN_RETRY decision', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    counts.set(false)
+    let engine: SwarmEngine | undefined
+    const clock = fakeClock()
+    const sleep = clock.sleep
+    // The user stops the run during the first backoff of the direct planner's count.
+    clock.sleep = (ms, signal) => {
+      if (ms === Math.floor(0.5 * COUNT_TOKENS_RETRY.initialMs)) engine?.abort()
+      return sleep(ms, signal)
+    }
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]) })
+    engine = engineOf(repo.root, transport, exactWith(counts, clock))
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', type: 'automated_test', cmd: 'true' }]), { scope: ['src/a.js'] })
+    const result = await engine.runMission(mission)
+    expect(result.status).toBe('ABORTED')
+    expect(counts.failed()).toBe(1)
+    const unknown = readBoard(repo.root).decisions.filter(item => item.decision.includes('UNKNOWN_RETRY'))
+    expect(unknown).toEqual([])
+  })
+
+  it("a sibling's stop cancels a NEED_CONTEXT re-measure that is retrying its count", { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 1\n', 'src/c.js': 'export const c = 1\n' })
+    const counts = switchable()
+    let outageSeen: () => void = () => undefined
+    const outage = new Promise<void>(resolve => { outageSeen = resolve })
+    let cancelSeen: () => void = () => undefined
+    const cancelled = new Promise<void>(resolve => { cancelSeen = resolve })
+    const clock = fakeClock()
+    const sleep = clock.sleep
+    // Each retry backoff of T1's re-measure waits until T2's stop has cancelled T1's slot.
+    clock.sleep = (ms, signal) => {
+      if (ms !== Math.floor(0.5 * COUNT_TOKENS_RETRY.initialMs) && ms >= COUNT_TOKENS_RETRY.initialMs) return sleep(ms, signal)
+      outageSeen()
+      return cancelled.then(() => sleep(ms, signal))
+    }
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] }), cand('T2', { edit_targets: ['src/b.js'], produces_proofs: ['PR-1'] })]),
+      worker: async req => {
+        if ((req.task as { task_id: string }).task_id === 'T2') {
+          await outage
+          return { packet: { status: 'FAILED', files_changed: [], verify: { cmd: '', exit_code: null, passed: false, summary: 'no' }, notes: 'cannot do it' } }
+        }
+        goDown(repo.root, counts)
+        return { outcome: 'NEED_CONTEXT', missingFiles: ['src/c.js'] }
+      },
+    })
+    const onEvent = (event: SwarmEvent) => {
+      if (event.type === 'PROGRESS' && /cancelled sibling\(s\) T1/.test(event.message ?? '')) cancelSeen()
+    }
+    const result = await engineOf(repo.root, transport, exactWith(counts, clock), onEvent).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    // T1's count stopped at its first failure: the cancel reached it, so it never retried to UNKNOWN_RETRY.
+    expect(counts.failed(), result.reason).toBe(1)
+    expect(result.reason?.split(':')[0]).not.toBe('UNKNOWN_RETRY')
+    expect(readBoard(repo.root).tasks.T1?.status).toBe('ABORTED')
+  })
+
+  it('an old board without measurement_mode adopts the resuming run\'s mode when it is resumed', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    const transport = new ScriptedTransport({
+      orchestrator: async req => {
+        const planned = await planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })])
+        goDown(repo.root, counts)
+        return planned
+      },
+      worker: req => doneWorker(req),
+    })
+    const first = await engineOf(repo.root, transport, exactWith(counts)).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(first.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    // A board written before #36 pinned the mode: no measurement_mode at all.
+    forgeBoard(repo.root, draft => {
+      delete draft.measurement_mode
+    })
+    const resumed = await engineOf(repo.root, transport, { offlineFallback: true }).rerunFailed()
+    expect(resumed.status, resumed.reason).toBe('DONE')
+    expect(counts.failed()).toBe(COUNT_TOKENS_RETRY.maxAttempts)
+    expect(readBoard(repo.root).measurement_mode).toBe('pessimistic_fallback')
   })
 })

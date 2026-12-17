@@ -527,6 +527,26 @@ export const RERUN_DECISION = 'RERUN'
 const isCancelled = (slot: SiblingSlot | undefined): boolean => slot?.controller.signal.aborted === true
 export const PARTIAL_WAVE_MERGE_DECISION = 'PARTIAL_WAVE_MERGE'
 
+/**
+ * #131: wave N is at `phase` with every task merged (DONE). A wave's tasks are all DONE only once its
+ * coding merged, so a stop there (phase BLOCKED) came from its review phase, which can resume.
+ */
+function reviewResumable(board: BoardState, wave: number, phase: WavePhase): boolean {
+  const entry = board.waves[wave - 1]
+  return entry !== undefined && entry.phase === phase && entry.task_ids.length > 0 && entry.task_ids.every(id => board.tasks[id]?.status === 'DONE')
+}
+
+/** #131: the review cycle a resumed wave starts at: after its last review and its last fix cycle (fix ids never repeat). */
+function reviewResumeCycle(board: BoardState, wave: number): number {
+  const entry = board.waves[wave - 1]
+  let last = entry?.review_cycles ?? 0
+  for (const id of entry?.task_ids ?? []) {
+    const match = /^fix-w(\d+)-c(\d+)-\d+$/.exec(id)
+    if (match !== null && Number(match[1]) === wave) last = Math.max(last, Number(match[2]))
+  }
+  return last + 1
+}
+
 const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
   new Promise(resolve => {
     if (ms <= 0 || signal.aborted) return resolve()
@@ -761,15 +781,18 @@ export class SwarmEngine {
     }
     // v0.1.18: judged on the board under the lock too (two re-runs started together both passed a
     // check made before it, and both rewound); this early read only refuses before any setup.
-    const judge = (current: BoardState): { code: string; wave: number; entry?: BoardWave } => {
+    const judge = (current: BoardState): { code: string; wave: number; entry?: BoardWave; review?: true } => {
       const code = failureCodeOf(current.escalation?.reason ?? '')
       if (current.status !== 'FAILED' && !(current.status === 'BLOCKED' && code === 'RATE_LIMITED')) refuse(`the run is ${current.status}${code === '' ? '' : ` (${code})`}: only a FAILED run or a rate limit is re-run`)
       if (current.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))) refuse('this mission was re-run once already')
       const wave = current.wave_number
       // #36: a count_tokens outage at a wave boundary stopped before the next wave started: resume between waves.
-      if (code === 'UNKNOWN_RETRY' && current.total_waves > wave && (wave === 0 || current.waves[wave - 1]?.phase === 'MERGED')) return { code, wave }
+      // #131: so did one while planning (no wave planned yet): runFromBoard plans again.
+      if (code === 'UNKNOWN_RETRY' && (wave === 0 ? true : current.total_waves > wave && current.waves[wave - 1]?.phase === 'MERGED')) return { code, wave }
       const entry = current.waves[wave - 1]
       if (entry === undefined) return refuse('the run stopped before a wave ran')
+      // #131: an outage in a review-phase fix cycle (every task of the stopped wave merged): resume its review.
+      if (code === 'UNKNOWN_RETRY' && reviewResumable(current, wave, 'BLOCKED')) return { code, wave, entry, review: true }
       if (entry.task_ids.some(id => current.tasks[id]?.status === 'DONE')) refuse(`wave ${wave} kept verified work (PARTIAL_WAVE_MERGE)`)
       return { code, wave, entry }
     }
@@ -789,11 +812,26 @@ export class SwarmEngine {
             raced = error
             return
           }
-          const { code, wave, entry } = judged
+          const { code, wave, entry, review } = judged
           const stoppedAs = draft.status
+          if (review === true && entry !== undefined) {
+            // The merged tasks (DONE) stay; the wave is reviewed again from its next cycle.
+            draft.status = 'WAVE_ROLLOVER'
+            const resumed = draft.waves[wave - 1]
+            if (resumed !== undefined) {
+              resumed.phase = 'REVIEWING'
+              delete resumed.review_verdict
+              delete resumed.verify_passed
+            }
+            delete draft.escalation
+            draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${RERUN_DECISION} ${draft.run_id ?? 'run'}: wave ${wave} review from cycle ${reviewResumeCycle(draft, wave)} on ${draft.staging_branch} after ${code} (kept ${entry.task_ids.join(', ')})`, 600) })
+            return
+          }
           if (entry === undefined) {
             draft.status = wave === 0 ? 'APPROVED' : 'WAVE_ROLLOVER'
             delete draft.escalation
+            // #131: an unplanned board is planned again, and plan-waves takes only a board as initBoard wrote it.
+            if (draft.total_waves === 0) delete draft.anchor_progress
             draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${RERUN_DECISION} ${draft.run_id ?? 'run'}: from ${draft.staging_branch} before wave ${wave + 1} after ${code}`, 600) })
             return
           }
@@ -865,15 +903,20 @@ export class SwarmEngine {
     otherSupervisor(board)
     this.refuseUnrecordedStagingMerges(board)
     this.adoptMeasurementMode(board)
+    // #131: a re-run after a count outage resumes planning (no wave planned) or the stopped wave's review.
+    const rerun = board.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))
+    const replanning = rerun && board.total_waves < 1 && board.status === 'APPROVED'
+    const resumeReview = rerun && board.status === 'WAVE_ROLLOVER' && board.wave_number > 0 && reviewResumable(board, board.wave_number, 'REVIEWING')
     await this.guardSetup(async () => {
-      if (board.total_waves < 1) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
+      if (board.total_waves < 1 && !replanning) throw new CswarmError('BOARD_NOT_PLANNED', 'the board has no waves; plan it first (or run --mission)')
       if (board.status !== 'APPROVED' && board.status !== 'WAVE_ROLLOVER') {
         throw new CswarmError('BOARD_NOT_RESUMABLE', `the board is ${board.status} at wave ${board.wave_number}; only an APPROVED board or one between waves can be run`)
       }
-      if (board.wave_number > 0 && board.waves[board.wave_number - 1]?.phase !== 'MERGED') {
+      if (board.wave_number > 0 && board.waves[board.wave_number - 1]?.phase !== 'MERGED' && !resumeReview) {
         throw new CswarmError('BOARD_NOT_RESUMABLE', `wave ${board.wave_number} has not merged`)
       }
-      loadVerifiedPackets(this.repoRoot, board)
+      // An unplanned board has no packets yet: planning writes them.
+      if (!replanning) loadVerifiedPackets(this.repoRoot, board)
       ensureSwarmDir(this.repoRoot)
       // v0.1.18: the board is claimed under the lock before _staging is touched, so a refused resume
       // (ALREADY_RUNNING) never owns, and never tears down, a live supervisor's staging worktree.
@@ -897,7 +940,12 @@ export class SwarmEngine {
     })
     for (const wave of board.waves.filter(item => item.phase === 'MERGED')) this.recordWaveMatrix(board, wave.wave_number)
     return this.supervise(async () => {
+      if (replanning) {
+        const planned = (await this.directPlan(board.mission)) ? 'PLANNED' : await this.runOrchestrator(1, { kind: 'INITIAL' })
+        if (planned !== 'PLANNED') throw planned
+      }
       if (board.wave_number === 0) this.emitPlanReady()
+      if (resumeReview) await this.runWave(board.wave_number, reviewResumeCycle(board, board.wave_number))
       await this.runWaves()
     })
   }
@@ -1618,16 +1666,21 @@ export class SwarmEngine {
     return this.fixOwners.has(taskId) || /^fix-w\d+-c\d+-\d+$/.test(taskId)
   }
 
-  private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number, engineAuthored = false): Promise<BudgetMeasurement> {
+  /** `signal` (#131): a narrower cancel than the run's (a wave sibling's slot); the run signal always applies. */
+  private async measure(candidate: Record<string, unknown>, commit: string, maxTurns?: number, engineAuthored = false, signal?: AbortSignal): Promise<BudgetMeasurement> {
     let result: BudgetMeasurement
     try {
-      result = await this.measureOnce(candidate, commit, maxTurns, engineAuthored)
+      result = await this.measureOnce(candidate, commit, maxTurns, engineAuthored, signal ?? this.controller.signal)
     } catch (error) {
       // #36: count_tokens stayed down through its retries: a re-runnable FAILED stop that keeps the
       // code (not an INTERNAL_ERROR block), so --rerun-failed resumes once the endpoint answers.
       if (error instanceof CswarmError && error.code === 'UNKNOWN_RETRY') {
         const id = typeof candidate.task_id === 'string' ? candidate.task_id : undefined
-        throw new Stop('FAILED', `UNKNOWN_RETRY: ${id ?? 'a task'}: ${oneLine(error.message, 300)}; re-run with --rerun-failed once count_tokens answers`, id)
+        // #131 review: a fix task that stops mid-count ends FAILED, and --rerun-failed refuses a wave
+        // whose review cannot resume (PARTIAL_WAVE_MERGE), so its stop does not advise the re-run.
+        // engineAuthored marks a fix task (runFixCycle rewrites the advice for the fix it is creating).
+        const advice = engineAuthored ? 'a review fix task is not resumed: run /swarm-reset and re-plan once count_tokens answers' : 're-run with --rerun-failed once count_tokens answers'
+        throw new Stop('FAILED', `UNKNOWN_RETRY: ${id ?? (engineAuthored ? 'a review fix task' : 'a task')}: ${oneLine(error.message, 300)}; ${advice}`, id)
       }
       throw error
     }
@@ -1636,7 +1689,7 @@ export class SwarmEngine {
     return result
   }
 
-  private async measureOnce(candidate: Record<string, unknown>, commit: string, maxTurns: number | undefined, engineAuthored: boolean): Promise<BudgetMeasurement> {
+  private async measureOnce(candidate: Record<string, unknown>, commit: string, maxTurns: number | undefined, engineAuthored: boolean, signal: AbortSignal): Promise<BudgetMeasurement> {
     return measureTask({
       manifest: candidate,
       repo: this.repoRoot,
@@ -1652,7 +1705,7 @@ export class SwarmEngine {
       ...(this.measureSettings.random === undefined ? {} : { random: this.measureSettings.random }),
       ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
       verificationOn: !this.verificationDisabled(),
-      signal: this.controller.signal,
+      signal,
     })
   }
 
@@ -1692,6 +1745,10 @@ export class SwarmEngine {
         last = { runId, turn: turnNow, max: runMax, text }
       }
       const ledgerWave = initial.kind === 'INITIAL' ? 0 : wave
+      // #131: a count outage ends this planner at once (a re-runnable FAILED stop), instead of handing
+      // it a tool error it can only spend its turns on until PLAN_NOT_WRITTEN.
+      const outageStop = new AbortController()
+      let outage: Stop | undefined
       const result = await this.runAgent({
         role: 'opus_orchestrator',
         agentRunId: runId,
@@ -1704,7 +1761,7 @@ export class SwarmEngine {
         cwd: stagingWorktreePath(this.repoRoot),
         // v0.1.16: planning is bounded: feasibility on turn 1, the tools freeze from turn 5.
         maxTurns: runMax,
-        signal: this.controller.signal,
+        signal: AbortSignal.any([this.controller.signal, outageStop.signal]),
         onUsage: event => {
           turnNow = Math.max(1, event.turn)
           this.emit(event)
@@ -1722,6 +1779,10 @@ export class SwarmEngine {
             } catch (error) {
               refused(describeRefusal(error))
               this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], describeRefusal(error), true)
+              if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY' && !this.controller.signal.aborted) {
+                outage ??= error
+                outageStop.abort(error.reason)
+              }
               throw error
             }
           },
@@ -1753,6 +1814,7 @@ export class SwarmEngine {
       const entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : unplanned && result.ledgerEntry.lifecycle_status === 'DONE' ? { ...result.ledgerEntry, lifecycle_status: 'FAILED' as const } : result.ledgerEntry
       await this.recordLedger(entry)
       if (planned || result.planned === true) return 'PLANNED'
+      if (outage !== undefined && !this.controller.signal.aborted) return outage
       if (result.planBlocker !== undefined) {
         const blocker = result.planBlocker
         const missing = blocker.missing_items.length > 0 ? ` Missing: ${blocker.missing_items.join('; ')}.` : ''
@@ -1835,7 +1897,8 @@ export class SwarmEngine {
       verdict = await directPlanTask({ repoRoot: this.repoRoot, mission, commit: head, measure: candidate => this.measure(candidate, head) })
     } catch (error) {
       // #36: the fallback to the orchestrator is visible when count_tokens was down.
-      if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY') {
+      // #131: not when the user stopped the run mid-count: that count was cancelled, not unanswered.
+      if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY' && !this.controller.signal.aborted) {
         await this.transact(draft => {
           draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${DIRECT_PLANNER_DECISION} skipped: ${error.reason}`, 600) })
         })
@@ -2036,25 +2099,38 @@ export class SwarmEngine {
     })
   }
 
-  private async runWave(wave: number): Promise<void> {
-    const started = await this.transact(draft => {
-      draft.wave_number = wave
-      draft.status = 'RUNNING'
-      const entry = draft.waves[wave - 1]
-      if (entry !== undefined) entry.phase = 'CODING'
-      delete draft.escalation
-    })
-    this.emit({ type: 'WAVE_ROLLOVER', from_wave: wave - 1, to_wave: wave, total_waves: Math.max(1, started.total_waves) })
-    const entry = started.waves[wave - 1]
-    if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
-    this.emitWave(wave, 'CODING', `wave ${wave}: ${entry.task_ids.length} task(s) coding`)
-    const waveBase = this.stagingHead()
+  /** Runs wave N; `resumeCycle` (#131) skips its merged tasks and resumes its review at that cycle. */
+  private async runWave(wave: number, resumeCycle?: number): Promise<void> {
+    let waveBase: string
+    if (resumeCycle === undefined) {
+      const started = await this.transact(draft => {
+        draft.wave_number = wave
+        draft.status = 'RUNNING'
+        const entry = draft.waves[wave - 1]
+        if (entry !== undefined) entry.phase = 'CODING'
+        delete draft.escalation
+      })
+      this.emit({ type: 'WAVE_ROLLOVER', from_wave: wave - 1, to_wave: wave, total_waves: Math.max(1, started.total_waves) })
+      const entry = started.waves[wave - 1]
+      if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
+      this.emitWave(wave, 'CODING', `wave ${wave}: ${entry.task_ids.length} task(s) coding`)
+      waveBase = this.stagingHead()
 
-    await this.runAndMerge(wave, entry.task_ids, 'worker')
+      await this.runAndMerge(wave, entry.task_ids, 'worker')
+    } else {
+      const resumed = await this.transact(draft => {
+        draft.wave_number = wave
+        draft.status = 'RUNNING'
+        delete draft.escalation
+      })
+      // The wave started where the previous one merged (wave 1: the mission's base commit).
+      waveBase = wave === 1 ? resumed.base_commit : (resumed.waves[wave - 2]?.merged_commit ?? resumed.base_commit)
+      this.emitWave(wave, 'REVIEWING', `wave ${wave}: its merged tasks are kept; review resumes at cycle ${resumeCycle}`, { review_cycle: resumeCycle })
+    }
 
     const reviewPolicy = loadPolicy(this.policyPath).policy.opus_reviewer
     this.triage = undefined
-    for (let cycle = 1; ; cycle++) {
+    for (let cycle = resumeCycle ?? 1; ; cycle++) {
       this.throwIfAborted()
       const triage = this.takeTriage(wave)
       // $0 STALLED triage of the previous fix cycle, before another Opus review is paid for.
@@ -2145,6 +2221,7 @@ export class SwarmEngine {
     })
     const remaining = board.waves.slice(wave).flatMap(item => item.task_ids).flatMap(id => packets.filter(packet => packet.task_id === id))
     const completed = board.waves.slice(0, wave).flatMap(item => item.task_ids)
+    // A Stop thrown out of the re-plan (a transport that surfaces the tool error) is handled like one returned.
     const outcome = await this.runOrchestrator(
       wave + 1,
       {
@@ -2158,7 +2235,15 @@ export class SwarmEngine {
         seam_reports: seamDriftLines(drift.filter(entry => entry.source === 'worker')),
       },
       { runIdSuffix: '-replan', maxTurns: SEAM_REPLAN_MAX_TURNS, maxRollovers: 0 },
-    )
+    ).catch((error: unknown) => {
+      if (error instanceof Stop) return error
+      throw error
+    })
+    // #131: a re-run resumes after the merged wave and would skip this seam check, so a seam re-plan
+    // outage is a BLOCKED stop that --rerun-failed refuses, not a resumable UNKNOWN_RETRY.
+    if (outcome instanceof Stop && failureCodeOf(outcome.reason) === 'UNKNOWN_RETRY') {
+      throw new Stop('BLOCKED', oneLine(`PLAN_NOT_WRITTEN: the seam re-plan before wave ${wave + 1}: count_tokens did not answer; start a new mission once it answers (${outcome.reason.replace(/; re-run with --rerun-failed[^;]*$/, '')})`, PLAN_NOT_WRITTEN_MAX))
+    }
     if (outcome !== 'PLANNED') throw outcome
     const after = readBoard(this.repoRoot)
     this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`re-planned waves ${wave + 1}..${after.total_waves} after seam drift`), deterministic_steps: after.deterministic_zero_token_steps })
@@ -2352,10 +2437,16 @@ export class SwarmEngine {
         return { kind: 'STOP', stop: new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} still needs ${outcome.missing.join(', ') || 'unnamed files'} after ${MAX_NEED_CONTEXT_RETRIES} re-measured retry`, taskId) }
       }
       // #36: a count outage while re-measuring is this worker's stop, so its siblings are cancelled as usual.
-      const resized = await this.remeasureWithMissing(taskId, outcome.missing).catch((error: unknown) => {
+      // #131: the re-measure runs under the slot signal: a sibling's stop cancels its count too.
+      const signal = slot === undefined ? undefined : AbortSignal.any([this.controller.signal, slot.controller.signal])
+      const resized = await this.remeasureWithMissing(taskId, outcome.missing, signal).catch((error: unknown) => {
         if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY') return error
         throw error
       })
+      if (isCancelled(slot) && !this.controller.signal.aborted) {
+        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first' }, `${taskId}: cancelled while re-measuring (sibling stop)`)
+        return { kind: 'CANCELLED', taskId }
+      }
       if (resized !== undefined) return { kind: 'STOP', stop: resized }
       outcome = await this.runWorker(wave, taskId, role, attempt, undefined, slot)
     }
@@ -2379,7 +2470,7 @@ export class SwarmEngine {
   }
 
   /** Adds the files a worker asked for to its refs and re-measures at the staging head. */
-  private async remeasureWithMissing(taskId: string, missing: readonly string[]): Promise<Stop | undefined> {
+  private async remeasureWithMissing(taskId: string, missing: readonly string[], signal?: AbortSignal): Promise<Stop | undefined> {
     const packet = this.packetOf(taskId)
     const head = this.stagingHead()
     const refs = new Set(packet.read_only_refs)
@@ -2403,7 +2494,7 @@ export class SwarmEngine {
     })
     if (usable.length === 0) return new Stop('BLOCKED', `REPEATED_NEED_CONTEXT: ${taskId} asked for no file that exists at the staging head and no new window of its sliced edit targets (${missing.join(', ') || 'none named'})`, taskId)
     const candidate = { ...manifestOf(packet), read_only_refs: [...refs], ...(packet.edit_slices === undefined ? {} : { edit_slices: slices }) }
-    const result = await this.measure(candidate, head, undefined, this.isFixTask(taskId))
+    const result = await this.measure(candidate, head, undefined, this.isFixTask(taskId), signal)
     await recordZeroTokenStep(this.repoRoot, { now: this.now() })
     if (result.verdict !== 'ADMIT' || !('receipt_hash' in result)) {
       return new Stop('BLOCKED', `OVERSIZED_NEED_CONTEXT: ${taskId} with ${usable.join(', ')} measures ${result.measured_initial} tokens, over the ${result.max_initial_allowed} limit by ${result.over_by ?? 0}`, taskId)
@@ -5165,10 +5256,10 @@ export class SwarmEngine {
         const findingLines = new Map(group.map(item => [item, (byFile.get(item) ?? []).flatMap(fix => (fix.line === undefined ? [] : [fix.line]))]))
         const slices = fixSlicesOf(this.repoRoot, head, targets, groupOwners, path => findingLines.get(path) ?? [])
         const manifest = { tier: 'sonnet', read_only_refs: [], edit_targets: targets, contract, verify_cmd: verifyCmd, ...(slices === undefined ? {} : { edit_slices: slices }) }
-        // #36: a review-phase fix cycle is not re-runnable yet: its outage stop says so instead of --rerun-failed.
+        // #131: an outage here is re-runnable: --rerun-failed keeps the merged tasks and resumes the review.
         const measured = await this.measure(manifest, head, undefined, true).catch((error: unknown) => {
           if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY') {
-            throw new Stop('FAILED', `UNKNOWN_RETRY: the fix task for ${file}: count_tokens did not answer; the verified wave work is kept on the staging branch, but a review fix cycle cannot be re-run after a count outage yet`, error.taskId)
+            throw new Stop('FAILED', `UNKNOWN_RETRY: the fix task for ${file}: count_tokens did not answer; the merged wave tasks are kept: re-run with --rerun-failed once count_tokens answers to resume the review`, error.taskId)
           }
           throw error
         })
