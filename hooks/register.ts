@@ -308,6 +308,15 @@ async function blockedMissionOf($: Dollar): Promise<BlockedMission | null> {
     // No packets (the run stopped before planning): the mission scope alone.
     recordUnlessMissing($, 'the task packets are unreadable', error)
   }
+  // #226: the previous generation's packets, kept until the board write lands. A kill between the
+  // two leaves the current file a generation ahead of the board; its targets stay denied too.
+  try {
+    const kept = (JSON.parse(await $.fs.read(`${cwd}/.swarm/task-packets.prev.json`)) as { packets?: unknown }).packets
+    if (Array.isArray(kept)) for (const packet of kept) scope.push(...strings((packet as { edit_targets?: unknown } | null)?.edit_targets))
+  } catch (error) {
+    // No kept pair (no re-plan yet): the current packets alone.
+    recordUnlessMissing($, 'the kept task packets are unreadable', error)
+  }
   return { cwd, missionId: String(board.mission?.mission_id ?? ''), status: board.status, scope }
 }
 

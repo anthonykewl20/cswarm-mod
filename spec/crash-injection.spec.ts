@@ -6,20 +6,18 @@
 // The default run (test:unit) kills at a fixed handful of points (subsetPoints); `npm run test:crash`
 // (CSWARM_CRASH_FULL=1) kills at every boundary.
 //
-// Two gaps are known and pinned below; every other kill point converges.
-//   - PLAN_BINDING_GAP (#226): plan-waves writes `.swarm/plan-binding.json` for generation N+1 before
-//     the board write that moves plan_generation to N+1, so a kill between the two leaves the binding
-//     a generation ahead and resume fails closed.
+// One gap is known and pinned below; every other kill point converges, the kills just before a board
+// write that sets a new plan generation included (#226: the binding is kept per generation).
 //   - STAGING_LEAK_GAP: a kill after the board write that sets DONE, before the run removes
 //     `.swarm/wt/_staging`, leaves that worktree (it holds swarm/<id> checked out); a DONE board is
 //     not resumed, so nothing removes it. Tracked in #228.
 
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { readBoard, stagingBranchOf } from '../supervisor/board-store'
+import { stagingBranchOf } from '../supervisor/board-store'
 import { CHILD_DEADLINE_MS, MILESTONE_FILES, bundleKillChild, finalStateOf, killPointText, milestoneMission, readTrace, runKillChild } from './support/kill-points'
 import type { Boundary, FinalState, KillPoint } from './support/kill-points'
 import { repoWith } from './engine-fixtures'
@@ -41,8 +39,6 @@ type Outcome = {
   at?: string
   /** The kill did not land where the unkilled run had that record, or the run was not killed. */
   problem?: string
-  /** The plan binding names a later plan generation than the planned board the kill left. */
-  bindingAhead?: boolean
   restart?: string
   /** The code of a refused restart. */
   code?: string
@@ -56,14 +52,6 @@ let outcomes: Outcome[]
 
 /** Where a boundary is: its log and kind (keys carry run ids, which differ between runs). */
 const where = (boundary: Boundary): string => `${boundary.log} ${boundary.kind}`
-
-/** Whether a planned board's plan binding is signed for a later plan generation than the board's. */
-function bindingAhead(root: string): boolean {
-  const path = join(root, '.swarm', 'plan-binding.json')
-  if (!existsSync(path)) return false
-  const board = readBoard(root)
-  return board.total_waves > 0 && (JSON.parse(readFileSync(path, 'utf8')) as { plan_generation: number }).plan_generation > (board.plan_generation ?? 0)
-}
 
 /** Kills a fresh run at `point`, restarts it, and reports how it ended. Its repo is removed after. */
 async function killAndRestart(point: Exclude<KillPoint, 'none'>): Promise<Outcome> {
@@ -90,13 +78,11 @@ async function killAndRestartIn(root: string, trace: string, point: Exclude<Kill
   const seen = readTrace(trace).map(where)
   const expected = reference.boundaries.slice(0, point.n).map(where)
   if (JSON.stringify(seen) !== JSON.stringify(expected)) return { point: name, problem: `killed at ${seen.at(-1)} after ${seen.length} records, expected ${expected.at(-1)}` }
-  const ahead = point.side === 'before' && point.n === 1 ? false : bindingAhead(root)
   const restarted = await runKillChild(script, ['restart', root])
   if (restarted.hung === true) return { point: name, at: seen.at(-1) as string, problem: `the restart hung past ${CHILD_DEADLINE_MS} ms and was SIGKILLed` }
   const outcome: Outcome = {
     point: name,
     at: seen.at(-1) as string,
-    bindingAhead: ahead,
     ...(restarted.out?.restart === undefined ? {} : { restart: restarted.out.restart }),
     ...(restarted.out?.code === undefined ? {} : { code: restarted.out.code }),
   }
@@ -135,8 +121,8 @@ const raisesGeneration = (boundary: Boundary): boolean => boundary.kind === 'BOA
 
 /**
  * The default subset, fixed by the milestone's shape: before the first record (a fresh run), every
- * kill point named in RESUME_POINTS (resumed boards), before each plan-generation write and after the
- * DONE write (the two known gaps), and after the last record (a finished board).
+ * kill point named in RESUME_POINTS (resumed boards), before each plan-generation write (#226), after
+ * the DONE write (the known gap), and after the last record (a finished board).
  */
 function subsetPoints(boundaries: readonly Boundary[]): Exclude<KillPoint, 'none'>[] {
   const last = boundaries.at(-1) as Boundary
@@ -165,12 +151,6 @@ const RESUME_POINTS = (boundaries: readonly Boundary[]): Exclude<KillPoint, 'non
   { side: 'after', n: nthOf(boundaries, 'TASK_SIGNALS', 2).n },
 ]
 
-/**
- * The known gap (a follow-up of #93, not fixed here): killed just before the board write that commits
- * a new plan generation, after plan-binding.json was signed for it. Resume refuses the packets.
- */
-const PLAN_BINDING_GAP = (outcome: Outcome): boolean => outcome.bindingAhead === true && outcome.point.startsWith('before:')
-
 /** The board write that sets status DONE. */
 function doneWriteOf(boundaries: readonly Boundary[]): Boundary {
   const found = boundaries.find(boundary => boundary.kind === 'BOARD_WRITE' && boundary.status === 'DONE')
@@ -178,7 +158,7 @@ function doneWriteOf(boundaries: readonly Boundary[]): Boundary {
   return found
 }
 
-/** The second known gap (a follow-up of #93, not fixed here): killed just after the DONE board write. */
+/** The known gap (a follow-up of #93, not fixed here): killed just after the DONE board write. */
 const STAGING_LEAK_GAP = (outcome: Outcome): boolean => outcome.point === `after:${doneWriteOf(reference.boundaries).n}`
 
 beforeAll(async () => {
@@ -212,20 +192,20 @@ describe('#93 crash injection: SIGKILL at every journal boundary, then resume', 
     expect(outcomes.filter(outcome => outcome.problem !== undefined)).toEqual([])
   })
 
-  it('every kill point outside the two known gaps converges to the same final tree and ticket states', () => {
-    const diverged = outcomes.filter(outcome => !PLAN_BINDING_GAP(outcome) && !STAGING_LEAK_GAP(outcome) && JSON.stringify(outcome.state) !== JSON.stringify(reference.state))
+  it('every kill point outside the known gap converges to the same final tree and ticket states', () => {
+    const diverged = outcomes.filter(outcome => !STAGING_LEAK_GAP(outcome) && JSON.stringify(outcome.state) !== JSON.stringify(reference.state))
     expect(diverged).toEqual([])
     // Every way back was taken: a run killed before its first record, resumed boards, and a finished one.
     expect(new Set(outcomes.map(outcome => outcome.restart))).toEqual(new Set(['run', 'resume', 'finished']))
   })
 
-  it('the known plan-binding gap: each kill there is refused with MANIFEST_RECEIPT_MISMATCH before a board write (fixing it moves these into convergence)', () => {
-    // The kills just before each record that sets a new plan generation: the orchestrator's plan and the wave-2 rollover.
+  it('guards that the generation-raising kill points are swept, and each resumes to the unkilled final state (#226)', () => {
+    // The orchestrator's plan and the wave-2 rollover: the writer's binding is a generation ahead of the board there.
     const expected = reference.boundaries.filter(raisesGeneration).map(boundary => `before:${boundary.n}`)
     expect(expected).toHaveLength(2)
-    expect(outcomes.filter(PLAN_BINDING_GAP).map(outcome => ({ point: outcome.point, at: outcome.at, code: outcome.code }))).toEqual(
-      expected.map(point => ({ point, at: '.swarm/milestones/_board BOARD_WRITE', code: 'MANIFEST_RECEIPT_MISMATCH' })),
-    )
+    expect(points.map(killPointText)).toEqual(expect.arrayContaining(expected))
+    const swept = outcomes.filter(outcome => expected.includes(outcome.point))
+    expect(swept.map(outcome => ({ point: outcome.point, restart: outcome.restart, state: outcome.state }))).toEqual(expected.map(point => ({ point, restart: 'resume', state: reference.state })))
   })
 
   it('the known staging-worktree leak: a kill just after the DONE board write leaves .swarm/wt/_staging, and nothing else differs', () => {

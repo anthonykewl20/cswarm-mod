@@ -863,7 +863,7 @@ export function saveTerminalEvent(repoRoot: string, event: { type: string }): vo
   }
 }
 
-export const ARCHIVED_RUN_FILES = ['board.json', 'ledger.jsonl', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html', 'plan-binding.json', TERMINAL_EVENT_FILE] as const
+export const ARCHIVED_RUN_FILES = ['board.json', 'ledger.jsonl', 'task-packets.json', 'execution-plan.md', 'proposed-mission.json', 'abort.signal', 'proof-ledger.json', 'report.html', 'plan-binding.json', 'task-packets.prev.json', 'plan-binding.prev.json', TERMINAL_EVENT_FILE] as const
 /** v0.1.17 audit: the run's directories that move with it, so the next run never overwrites its logs. */
 export const ARCHIVED_RUN_DIRS = ['logs', 'results'] as const
 

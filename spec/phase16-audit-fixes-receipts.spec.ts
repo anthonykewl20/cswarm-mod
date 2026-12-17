@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { canonicalJson } from '../shared/canonical'
 import { receiptSignedPayload, validateBudgetReceipt } from '../shared/schemas'
 import type { BoardState, BudgetReceipt, SpecCard, TaskPacket } from '../shared/schemas'
-import { archiveTerminalBoard, assertBoardTransition, readBoard, updateBoard } from '../supervisor/board-store'
+import { archiveTerminalBoard, assertBoardTransition, readBoard, updateBoard, writeBoardAtomic } from '../supervisor/board-store'
 import { measureTask } from '../supervisor/measure-task'
 import { bindingEntryHmac, loadVerifiedPackets, packetSha256, writeBoundPackets } from '../supervisor/packet-store'
 import { planWaves } from '../supervisor/plan-waves'
@@ -1247,5 +1247,50 @@ describe('re-plan order, rollback and writer pins, reset advice (judge r4 F1-F4)
     writeFileSync(draftPath, JSON.stringify(draft))
     await planWaves({ ...options, boardPath: draftPath })
     expect(readBoard(repo.root).staging_branch).toBe(JSON.parse(planned).staging_branch)
+  })
+})
+
+// v0.2 #226 (design §3.2): the writer and the board write are two commit points. A kill between them
+// leaves the binding (and packets) signed for generation N+1 while the board is still at N.
+describe('a kill between the binding write and the board write (#226)', () => {
+  const ids = (root: string): string[] => loadVerifiedPackets(root).packets.map(packet => packet.task_id)
+
+  it('the board at N still loads its own packets; the retried write and its board write then load N+1', async () => {
+    const repo = srcRepo()
+    await planWaves(await planInputs(repo, [same(candidate('T1', CARD)), same({ ...candidate('T2', CARD), depends_on: ['T1'] })]))
+    const board = readBoard(repo.root)
+    const file = loadVerifiedPackets(repo.root, board)
+    const onlyT1 = { base_commit: file.base_commit, packets: file.packets.filter(packet => packet.task_id === 'T1') }
+    // The kill: the writer ran for N+1 (dropping T2), the board write did not.
+    writeBoundPackets(repo.root, onlyT1, structuredClone(board))
+    expect(readBoard(repo.root).plan_generation).toBe(board.plan_generation)
+    expect(ids(repo.root)).toEqual(['T1', 'T2'])
+    // A second kill at the same place (the resumed run's retry) keeps generation N's pair.
+    writeBoundPackets(repo.root, onlyT1, structuredClone(board))
+    expect(ids(repo.root)).toEqual(['T1', 'T2'])
+    // The retry whose board write lands: generation N+1 and only its packets.
+    const next = structuredClone(board)
+    writeBoundPackets(repo.root, onlyT1, next)
+    writeBoardAtomic(repo.root, next)
+    expect(readBoard(repo.root).plan_generation).toBe((board.plan_generation as number) + 1)
+    expect(ids(repo.root)).toEqual(['T1'])
+    // The kept pair of generation N never verifies against the board at N+1.
+    copyFileSync(join(repo.root, '.swarm', 'task-packets.prev.json'), join(repo.root, '.swarm', 'task-packets.json'))
+    copyFileSync(join(repo.root, '.swarm', 'plan-binding.prev.json'), join(repo.root, '.swarm', 'plan-binding.json'))
+    expect(loadRefusal(repo.root)).toBe('MANIFEST_RECEIPT_MISMATCH')
+  })
+
+  it('the kept pair is still verified: an edited packet in it fails closed while the board is at N', async () => {
+    const repo = srcRepo()
+    await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
+    const board = readBoard(repo.root)
+    const file = loadVerifiedPackets(repo.root, board)
+    writeBoundPackets(repo.root, file, structuredClone(board))
+    expect(ids(repo.root)).toEqual(['T1'])
+    const prev = join(repo.root, '.swarm', 'task-packets.prev.json')
+    const kept = JSON.parse(readFileSync(prev, 'utf8')) as { packets: TaskPacket[] }
+    ;(kept.packets[0] as TaskPacket).verify_cmd = `${(kept.packets[0] as TaskPacket).verify_cmd} && echo forged`
+    writeFileSync(prev, JSON.stringify(kept))
+    expect(loadRefusal(repo.root)).toBe('MANIFEST_RECEIPT_MISMATCH')
   })
 })

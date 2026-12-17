@@ -1957,6 +1957,25 @@ describe('v0.1.16 audit P1-10: a FAILED / BLOCKED mission scope is closed to Mai
     for (const tool of EDITS) expect((await edit($, tool, `${CWD}/src/report.ts`)).result, tool).toBe(ENGINE)
   })
 
+  // #226: a kill between the packet writer and the board write leaves the current packets a
+  // generation ahead (a re-plan dropped T2); the kept generation's targets stay denied.
+  test('a task only the kept (.prev) packets still name keeps its edit targets denied', async ($, on) => {
+    on('fs.read', (_, e) => {
+      if (e.path === `${CWD}/.swarm/board.json`) return { value: JSON.stringify({ status: 'FAILED', mission: mission({ scope: ['src/report.ts'] }), tasks: {} }) }
+      if (e.path === `${CWD}/.swarm/task-packets.json`) return { value: JSON.stringify({ schema_version: 1, packets: [{ task_id: 'T1', edit_targets: ['docs/csv.md'] }] }) }
+      if (e.path === `${CWD}/.swarm/task-packets.prev.json`) {
+        return { value: JSON.stringify({ schema_version: 1, packets: [{ task_id: 'T1', edit_targets: ['docs/csv.md'] }, { task_id: 'T2', edit_targets: ['src/t2.ts'] }] }) }
+      }
+      return { deny: 'ENOENT' }
+    })
+    harness(on)
+    reached(on)
+    await start($)
+    for (const tool of EDITS) expect((await edit($, tool, `${CWD}/src/t2.ts`)).deny, tool).toBe(BLOCKED_SCOPE)
+    expect((await edit($, 'Edit', `${CWD}/docs/csv.md`)).deny).toBe(BLOCKED_SCOPE)
+    expect((await edit($, 'Edit', `${CWD}/src/t3.ts`)).result).toBe(ENGINE)
+  })
+
   // P1-10.
   test('the per-turn hint tells Main Chat never to offer manual edits on the blocked files; the policy says the same', async ($, on) => {
     stoppedRepo(on, { status: 'BLOCKED' })
