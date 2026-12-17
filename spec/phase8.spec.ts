@@ -278,15 +278,20 @@ describe('per-tier prompt-cache warm-up barrier', () => {
     // Released by the leader settling, not by the 10 s timeout: measured from T1's end, so planning and git time under load don't count.
     expect((marks['w1-T2:start'] as number) - (marks['w1-T1:end'] as number)).toBeLessThan(5_000)
 
+    // #211: ordered on events, not wall time (was: T1 slept 300 ms and T2 had to start before it ended,
+    // which load broke: T2 started at 2702 ms, T1 ended at 2291 ms). T1 now holds its run open until T2
+    // starts, or 20 s: with timeout 0, T2 starts while T1 still runs; gated on the leader, only after.
     const second = twoSonnet()
     const quick: Record<string, number> = {}
-    const t1 = Date.now()
+    let order = 0 // the order of events, not wall-clock times
+    const t2Started = oneShot()
     const instant = new ScriptedTransport({
       orchestrator: req => planVia(req, second.cands),
       worker: async request => {
-        quick[`${request.agentRunId}:start`] = Date.now() - t1
-        if (request.agentRunId === 'w1-T1') await sleep(300)
-        quick[`${request.agentRunId}:end`] = Date.now() - t1
+        quick[`${request.agentRunId}:start`] = order++
+        if (request.agentRunId === 'w1-T2') t2Started.fire()
+        if (request.agentRunId === 'w1-T1') await t2Started.within(20_000)
+        quick[`${request.agentRunId}:end`] = order++
         return doneWorker(request)
       },
     })
