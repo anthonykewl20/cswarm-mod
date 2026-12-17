@@ -29,6 +29,8 @@ import { isLayoutOrCopyFile } from './proof-ledger'
 import { mutantOutcome, realKills } from './one-way-proof'
 import type { MutantOutcome } from './one-way-proof'
 import { CswarmError, messageOf, PLUGIN_ROOT, resolveRepoRoot, sha256Hex, writeFileAtomic } from './support'
+import { runGitOp, gitStep } from './runtime/git'
+import type { GitOp, GitOptions } from './runtime/git'
 import { RUNNER_RESULT_MARK } from './verify-row-runner'
 import { auditDevopsFiles } from './workflow-audit'
 
@@ -268,10 +270,16 @@ function fileView(root: string): FileView {
   return { rootReal, real, sha256: files => sha256Hex([...new Set(files)].sort().map(path => `${path}\0${hashOf(path)}\n`).join('')) }
 }
 
-function headCommit(root: string): string {
+function* headCommitOp(root: string): GitOp<string> {
+  const out = yield* gitStep(root, ['rev-parse', 'HEAD'])
+  const sha = out.stdout.trim()
+  return out.status === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : '-'
+}
+
+/** v0.2 (#150): HEAD for `updated_commit`, as an async git activity (verifyRun runs on the swarm's wave path); '-' when git cannot say. */
+async function headCommit(root: string, gitOptions: GitOptions = {}): Promise<string> {
   try {
-    const out = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-    return /^[0-9a-f]{40,64}$/.test(out) ? out : '-'
+    return await runGitOp(headCommitOp(root), gitOptions)
   } catch {
     return '-'
   }
@@ -335,6 +343,8 @@ export type CoverVerdict = { file: string; verdict: 'COVERED' | 'STALE' | 'BROKE
 /** Code files git shows as changed against HEAD (staged, unstaged, untracked), test and verify files left out. */
 export function changedCodeFiles(root: string): string[] {
   try {
+    // Sync is safe: one `git status` per `verify cover` (the $0 CLI and the preflight check, both off the
+    // wave path). Its index refresh lock is optional, so a held lock never fails it; nothing to retry.
     const out = execFileSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
     const entries = out.split('\0')
     const paths: string[] = []
@@ -937,6 +947,8 @@ export type VerifyRunOptions = {
   lockWaitMs?: number
   /** Fixed micro-mutation cap in place of the adaptive one (a spec's seam: the measured baseline varies with machine load). */
   mutantCap?: number
+  /** The git activity options of its HEAD lookup (a spec's fake git or clock). */
+  gitOptions?: GitOptions
 }
 
 export async function verifyRun(root: string, ids: readonly string[] = [], options: VerifyRunOptions = {}): Promise<VerifyRunReport> {
@@ -956,7 +968,7 @@ async function verifyRunLocked(root: string, ids: readonly string[], options: Ve
   if (ledger.errors.length > 0) return { ok: false, lines: [], errors: ledger.errors, ...restored }
   const unknown = unknownIds(ledger.rows, ids)
   if (unknown.length > 0) return { ok: false, lines: [], errors: unknown, ...restored }
-  const commit = headCommit(root)
+  const commit = await headCommit(root, options.gitOptions)
   const out: RunLine[] = []
   const rows = ledger.rows.map(row => ({ ...row }))
   const view = fileView(root)
@@ -1139,6 +1151,8 @@ export function ensureLedgerUnionMerge(repoRoot: string): void {
 /** Appends `line` to the repo's `.git/info/<file>` (shared by every worktree) unless it is there. */
 function ensureGitInfoLine(repoRoot: string, file: 'attributes' | 'exclude', line: string): void {
   try {
+    // Sync is safe: one read-only `rev-parse --git-common-dir` that takes no lock, once per verify run,
+    // mutate run or swarm start; ensureLedgerUnionMerge, its synchronous caller, stays sync.
     const common = execFileSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
     const dir = join(common.startsWith('/') ? common : join(repoRoot, common), 'info')
     const path = join(dir, file)
@@ -1191,6 +1205,7 @@ export async function verifyMain(argv: readonly string[], write: (text: string) 
     else rest.push(arg)
   }
   const [sub, ...params] = rest
+  // Sync is safe: one read-only `rev-parse --show-toplevel` at CLI entry; it takes no lock.
   repo = resolveRepoRoot(repo)
   const emit = (ok: boolean, lines: readonly string[], extra: Record<string, unknown> = {}): number => {
     write(json ? JSON.stringify({ ok, lines, ...extra }) : lines.join('\n'))

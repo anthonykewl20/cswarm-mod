@@ -360,6 +360,13 @@ export function readReceiptKey(repoRoot: string): string {
 
 export type GitResult = { status: number; stdout: Buffer; stderr: string }
 
+/**
+ * Sync, for read-only queries (v0.2 #150): rev-parse, symbolic-ref, ls-files, ls-tree, cat-file, diff,
+ * log, show, --version. With optional locks off they take no lock, so there is nothing to retry. Git
+ * that changes a repository belongs in an async git activity (supervisor/runtime/git: timeout,
+ * process-group kill, lock retry). The swarm engine's few writes through this helper (the ledger-sync
+ * add/commit/reset, the staging reset/clean, a checkout) are not migrated yet: a follow-up of #150.
+ */
 export function git(repo: string, args: readonly string[]): GitResult {
   const run = spawnSync('git', ['--literal-pathspecs', '-C', repo, ...args], {
     maxBuffer: 256 * 1024 * 1024,
@@ -377,6 +384,7 @@ export function resolveRepoRoot(repo: string): string {
   } catch (error) {
     throw new CswarmError('INVALID_GIT_REPO', `${repo} does not exist: ${messageOf(error)}`)
   }
+  // Sync is safe: one read-only `rev-parse --show-toplevel`, at a command's or a run's entry.
   const top = git(real, ['rev-parse', '--show-toplevel'])
   if (top.status !== 0) throw new CswarmError('INVALID_GIT_REPO', `${repo} is not a git repository: ${top.stderr}`)
   const root = realpathSync(top.stdout.toString('utf8').trim())
@@ -389,6 +397,7 @@ export function resolveCommit(repoRoot: string, rev: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9._\/~^-]*$/.test(rev) || rev.includes('..')) {
     throw new CswarmError('INVALID_GIT_COMMIT', `${JSON.stringify(rev)} is not an acceptable commit name`)
   }
+  // Sync is safe: one read-only `rev-parse --verify`; it takes no lock.
   const out = git(repoRoot, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${rev}^{commit}`])
   const sha = out.stdout.toString('utf8').trim()
   if (out.status !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
@@ -399,6 +408,7 @@ export function resolveCommit(repoRoot: string, rev: string): string {
 
 /** The checked-out branch name, or undefined when HEAD is detached. */
 export function currentBranch(repoRoot: string): string | undefined {
+  // Sync is safe: one read-only `symbolic-ref`; it takes no lock.
   const out = git(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
   const name = out.stdout.toString('utf8').trim()
   return out.status === 0 && name !== '' ? name : undefined

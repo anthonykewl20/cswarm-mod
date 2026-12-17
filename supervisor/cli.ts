@@ -41,7 +41,7 @@ import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
 import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { ChangedFile } from './agent-lint'
-import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support'
+import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support' // resolveRepoRoot stays sync: see support.ts
 import { thrownText } from '../shared/safe-json'
 import { approvedMission, checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
@@ -185,6 +185,9 @@ function latestMission(root: string): PlanScaffoldMission {
 
 const LINT_CLI_MAX_FILE_BYTES = 1024 * 1024
 
+// Sync is safe: `supervisor-cli lint` is a one-shot $0 command, off the supervisor's wave path. Its git
+// calls (diff --name-only, ls-files, show) are read-only and run with optional locks off, so they take
+// no lock and have none to retry.
 function gitOut(root: string, args: string[]): string {
   return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } })
 }

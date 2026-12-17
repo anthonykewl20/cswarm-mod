@@ -6,7 +6,6 @@
 // (`cswarm-tools`) whose tools enforce path containment and the CircuitBreaker on every call. A
 // PreToolUse hook allows only the `mcp__cswarm-tools__*` tools registered for the role. The prompt
 // is a stream, so a soft cap can push exactly one wrap-up message; a hard cap aborts on the spot.
-import { spawnSync } from 'node:child_process'
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { dirname, join, relative, sep } from 'node:path'
@@ -46,6 +45,8 @@ import type { AgentRole, BuiltPrompt } from './prompts'
 import { ROLE_TIER } from './prompts'
 import { partitionNoise } from './repo-noise'
 import type { ActivityClock, RetryPolicy } from './runtime/activity'
+import { gitStep, runGitOp } from './runtime/git'
+import type { GitOp, GitOptions, GitRun } from './runtime/git'
 import { AGENT_CLOCK_BUDGET_SEC, agentActivityLimits, runAgentActivity, runWithTransientRetry, stopText, untilAborted } from './runtime/agent-activity'
 import type { AgentActivityStop, TransientAttempt } from './runtime/agent-activity'
 import { buildSanitizedWorkerEnv, extractJsonObject } from './scout-runner'
@@ -650,14 +651,25 @@ function lineCountOf(content: string): number {
   return Math.max(1, content === '' ? 1 : content.split('\n').length - (content.endsWith('\n') ? 1 : 0))
 }
 
+// v0.2 (#150): the tools' git calls (ls-files, show, status, diff) are GitOps run as async git
+// activities: they never block the supervisor's event loop (every worker shares it), are killed with
+// their process group past the timeout or when the run is aborted, and retry a held lock.
+
+/** A read-only git call of a tool: optional locks off, so it never takes index.lock itself. */
+function* toolGitOp(cwd: string, args: readonly string[]): GitOp<GitRun> {
+  return yield* gitStep(cwd, args, { GIT_OPTIONAL_LOCKS: '0' })
+}
+
+/** The git activity options of a session: cancelled with its run (and a spec's fake git or clock). */
+function sessionGitOptions(session: Session): GitOptions {
+  return { ...session.gitOptions, signal: session.abortController.signal }
+}
+
 /** Tracked and new (not ignored) files of the worktree, `.swarm/` and `.git/` excluded. */
-function repoFiles(cwd: string): string[] {
-  const out = spawnSync('git', ['-C', cwd, 'ls-files', '-z', '-co', '--exclude-standard'], {
-    maxBuffer: 256 * 1024 * 1024,
-    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
-  })
-  if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ls-files failed in ${cwd}: ${out.stderr.toString('utf8').trim()}`)
-  return [...new Set(out.stdout.toString('utf8').split('\0').filter(path => path !== '' && !reservedPath(path)))].sort()
+async function repoFiles(session: Session, cwd: string): Promise<string[]> {
+  const out = await runGitOp(toolGitOp(cwd, ['ls-files', '-z', '-co', '--exclude-standard']), sessionGitOptions(session))
+  if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ls-files failed in ${cwd}: ${out.stderr}`)
+  return [...new Set(out.stdout.split('\0').filter(path => path !== '' && !reservedPath(path)))].sort()
 }
 
 function prefixOf(raw: unknown): string {
@@ -698,6 +710,8 @@ type Session = {
   planBlocker?: PlanBlocker
   /** For specs: the clock the footer reads. */
   nowMs?: () => number
+  /** For specs: the tools' git activity options (a fake git, a fake clock). */
+  gitOptions?: GitOptions
   /** v0.2 (#18): keeps the agent activity's idle window open while a tool call runs. */
   keepAlive?: <T>(work: () => Promise<T>) => Promise<T>
 }
@@ -823,7 +837,7 @@ function sliceFor(session: Session, resolved: Resolved, start: number | undefine
   return `${fileHeader(resolved.path, 'read', lines)}${body}${fileFooter(body)}`
 }
 
-function grep(session: Session, pattern: string, rawPrefix: unknown): string {
+async function grep(session: Session, pattern: string, rawPrefix: unknown): Promise<string> {
   if (pattern === '' || pattern.length > GREP_MAX_PATTERN_CHARS) throw new CswarmError('INVALID_PATTERN', `pattern must be 1..${GREP_MAX_PATTERN_CHARS} chars; search for the most specific identifier instead`)
   let re: RegExp
   try {
@@ -837,7 +851,7 @@ function grep(session: Session, pattern: string, rawPrefix: unknown): string {
   let unplannedBytes = 0
   let scanned = 0
   const tooLarge: string[] = []
-  for (const path of partitionNoise(repoFiles(root).filter(file => underPrefix(file, prefix)), prefix).kept) {
+  for (const path of partitionNoise((await repoFiles(session, root)).filter(file => underPrefix(file, prefix)), prefix).kept) {
     if (lines.length >= GREP_MAX_MATCHES || scanned > GREP_MAX_SCANNED_BYTES) break
     let content: string
     try {
@@ -872,9 +886,9 @@ function grep(session: Session, pattern: string, rawPrefix: unknown): string {
   return lines.length === 0 ? `(no matches)${skippedNote}` : `${lines.join('\n')}${lines.length >= GREP_MAX_MATCHES ? `\n(first ${GREP_MAX_MATCHES} matches)` : ''}${skippedNote}`
 }
 
-function listFiles(session: Session, rawPrefix: unknown): string {
+async function listFiles(session: Session, rawPrefix: unknown): Promise<string> {
   const prefix = prefixOf(rawPrefix)
-  const { kept: all, skipped } = partitionNoise(repoFiles(realpathSync(session.request.cwd)).filter(file => underPrefix(file, prefix)), prefix)
+  const { kept: all, skipped } = partitionNoise((await repoFiles(session, realpathSync(session.request.cwd))).filter(file => underPrefix(file, prefix)), prefix)
   const shown = all.slice(0, LIST_MAX_FILES)
   const hidden = skipped === 0 ? '' : `\n(${skipped} lockfile/minified/generated/vendor files hidden; pass their directory as path_prefix to list them)`
   const body = `${shown.join('\n')}${all.length > shown.length ? `\n(${all.length - shown.length} more)` : ''}${shown.length === 0 && hidden !== '' ? hidden.slice(1) : hidden}`
@@ -1021,7 +1035,7 @@ function sessionLintRules(session: Session): { rules: AgentLintRule[]; errors: s
 }
 
 /** The task's edit targets as they are now in the worktree, against HEAD (`''` when new or absent). */
-function editTargetChanges(cwd: string, editTargets: readonly string[]): ChangedFile[] {
+async function editTargetChanges(session: Session, cwd: string, editTargets: readonly string[]): Promise<ChangedFile[]> {
   const out: ChangedFile[] = []
   const paths = new Set(editTargets.flatMap(spec => {
     const parsed = normalizeRepoPath(spec, { allowLineRange: false, allowGlobs: false })
@@ -1037,8 +1051,8 @@ function editTargetChanges(cwd: string, editTargets: readonly string[]): Changed
     } catch {
       continue
     }
-    const shown = spawnSync('git', ['-C', cwd, 'show', `HEAD:${path}`], { encoding: 'utf8', maxBuffer: IN_LOOP_LINT_MAX_FILE_BYTES * 2, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } })
-    const before = shown.status === 0 && typeof shown.stdout === 'string' ? shown.stdout : ''
+    const shown = await runGitOp(toolGitOp(cwd, ['show', `HEAD:${path}`]), sessionGitOptions(session))
+    const before = shown.status === 0 ? shown.stdout : ''
     out.push({ path, before, after })
   }
   return out
@@ -1052,7 +1066,7 @@ function editTargetChanges(cwd: string, editTargets: readonly string[]): Changed
  */
 async function inLoopLint(session: Session, task: TaskPacket, commandPassed: boolean): Promise<AgentLintFinding[]> {
   const cwd = session.request.cwd
-  const changed = editTargetChanges(cwd, task.edit_targets)
+  const changed = await editTargetChanges(session, cwd, task.edit_targets)
   const touched = new Set(changed.filter(file => file.before !== file.after).map(file => file.path))
   const lint = sessionLintRules(session)
   const findings = runAgentLint({
@@ -1120,20 +1134,19 @@ async function runVerify(session: Session): Promise<string> {
  * optional path (confined like every other path argument), as a stat with `stat_only`. Linked
  * dependencies stay out (they are in the worktree's info/exclude). Bounded to DIFF_WORKTREE_MAX_BYTES.
  */
-function diffWorktree(session: Session, rawPath: unknown, statOnly: boolean): string {
+async function diffWorktree(session: Session, rawPath: unknown, statOnly: boolean): Promise<string> {
   const prefix = prefixOf(rawPath)
   const cwd = session.request.cwd
-  const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
-  const run = (args: string[]): string => {
-    const out = spawnSync('git', ['-C', cwd, ...args, '--', ...(prefix === '' ? [] : [prefix])], { maxBuffer: 16 * 1024 * 1024, env })
-    if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ${args[0]} failed: ${out.stderr.toString('utf8').trim().slice(0, 200)}`)
-    return out.stdout.toString('utf8')
+  const run = async (args: string[]): Promise<string> => {
+    const out = await runGitOp(toolGitOp(cwd, [...args, '--', ...(prefix === '' ? [] : [prefix])]), sessionGitOptions(session))
+    if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ${args[0]} failed: ${out.stderr.slice(0, 200)}`)
+    return out.stdout
   }
-  const status = run(['status', '--short', '--untracked-files=all'])
+  const status = (await run(['status', '--short', '--untracked-files=all']))
     .split('\n')
     .filter(line => line !== '' && !reservedPath(line.slice(3)))
     .join('\n')
-  const diff = run(statOnly ? ['diff', '--stat', '--no-color'] : ['diff', '--no-color', '--no-ext-diff'])
+  const diff = await run(statOnly ? ['diff', '--stat', '--no-color'] : ['diff', '--no-color', '--no-ext-diff'])
   progress(session, { current_action: prefix === '' ? 'reviewing its diff' : `reviewing its diff of ${prefix}` })
   const body = `## status\n${status === '' ? '(clean)' : status}\n## ${statOnly ? 'diff --stat' : 'diff'}\n${diff === '' ? '(no tracked changes)' : diff}`
   if (Buffer.byteLength(body, 'utf8') <= DIFF_WORKTREE_MAX_BYTES) return body
