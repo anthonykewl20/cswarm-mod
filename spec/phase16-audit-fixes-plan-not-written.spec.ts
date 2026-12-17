@@ -69,7 +69,7 @@ function readStop(reason: string | undefined): PlanStop {
 }
 
 /** The two halves of plan-check's orchestrator-addressed advice, which a refusal shown to the person drops. */
-const ADVICE_HALVES = ['fix the spec_card (or contract)', 're-measure and plan_waves again']
+const ADVICE_HALVES = ['fix the spec_card (or contract)', 're-measure and submit the plan again']
 
 /** describeRefusal's text: `CODE[, CODE…][ (N issues)]: <first message>[ (+K more)]`. */
 function readRefusal(text: string | undefined): { codes: string[]; issues?: number; first: string; more?: number } {
@@ -273,7 +273,7 @@ describe('multi-issue refusals keep every code', () => {
     const reason = run.result.reason!
     expect(readStop(reason).last).toMatchObject(AT_TURN_1)
     expect(readRefusal(readStop(reason).last?.text)).toMatchObject({ codes: ['PLAN_CHECK_DROPPED_LITERAL'], issues: 5, more: 4 })
-    // The orchestrator-addressed advice ("; fix the spec_card (or contract), re-measure and plan_waves again") is
+    // The orchestrator-addressed advice ("; fix the spec_card (or contract), re-measure and submit the plan again") is
     // stripped whole: neither of its two halves is left behind.
     expect(ADVICE_HALVES.filter(half => reason.includes(half))).toEqual([])
     expect(reason).not.toContain(' | ')
@@ -286,7 +286,7 @@ describe('multi-issue refusals keep every code', () => {
 
   // P2-15-F3b.
   it('a later issue with a different code survives the cap', () => {
-    const issue = (code: string, n: number) => ({ code, message: `${code} message number ${n} ${'x'.repeat(200)}; fix the spec_card (or contract), re-measure and plan_waves again` })
+    const issue = (code: string, n: number) => ({ code, message: `${code} message number ${n} ${'x'.repeat(200)}; fix the spec_card (or contract), re-measure and submit the plan again` })
     const error = new CswarmError('PLAN_REJECTED', 'the plan is refused', [issue('PLAN_CHECK_DROPPED_LITERAL', 1), issue('PLAN_CHECK_DROPPED_LITERAL', 2), issue('PLAN_CHECK_DROPPED_LITERAL', 3), issue('MISSING_SEAM', 4)])
     const text = describeRefusal(error)
     expect(readRefusal(text)).toMatchObject({ codes: ['PLAN_CHECK_DROPPED_LITERAL', 'MISSING_SEAM'], issues: 4, more: 3 })

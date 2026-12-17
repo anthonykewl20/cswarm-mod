@@ -178,6 +178,11 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PLAN_TEST_ONLY_FEATURE_AFTER_FIX',
     'RECEIPT_NOT_ADMITTED',
     'RECEIPT_OVER_BUDGET',
+    // E7.3 (#63): submit_plan references ADMIT receipts; a reference it cannot resolve as measured is refused.
+    'PLAN_REFS_REFUSED',
+    'PLAN_REF_NOT_MEASURED',
+    'PLAN_REF_STALE_RECEIPT',
+    'PLAN_REF_UNMEASURED_FIELD',
     'SLICE_WINDOW_TOO_WIDE',
     'STALE_GIT_HEAD',
     'STALE_POLICY_HASH',

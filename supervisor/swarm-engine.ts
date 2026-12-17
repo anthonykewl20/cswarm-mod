@@ -160,7 +160,7 @@ import type { SeamPlanTask } from './seam-deferral'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { recordAdvisories, taskAdvisories } from './advisory-stats'
-import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
+import { planWaves, receiptPath, recordPlanReceipt, replanRemainingWaves, workerIdOf } from './plan-waves'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
 import type { VerifyProbeAdvisory, VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
 import { hunksByPath, reanchorRefs } from './slice-drift'
@@ -611,7 +611,7 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
   })
 
 /** The sentence plan-check appends to every issue; it is addressed to the orchestrator, not the person. */
-const PLAN_CHECK_ADVICE = /;?\s*fix the spec_card \(or contract\), re-measure and plan_waves again\.?$/
+const PLAN_CHECK_ADVICE = /;?\s*fix the spec_card \(or contract\), re-measure and submit the plan again\.?$/
 
 /** v0.1.16 audit P2-15: an over-budget measurement as text: the task, the overshoot, the sizes and the biggest file. */
 export function describeSplit(id: string, measured: Record<string, unknown>): string {
@@ -1872,6 +1872,8 @@ export class SwarmEngine {
           this.emit(event)
         },
         orchestrator: {
+          // v0.2 E7.3 (#63): the checkpoint's receipts: a continuation's submit_plan references them as they were measured.
+          admitted: [...admitted.values()],
           measureTask: async candidate => {
             try {
               const measured = await this.measure(candidate, stagingHead)
@@ -1879,7 +1881,14 @@ export class SwarmEngine {
                 const why = `MUST_SPLIT: ${describeSplit(typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>)}`
                 refused(why)
                 this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], why, true)
-              } else this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], `ADMIT ${measured.measured_initial} of ${measured.max_initial_allowed}`, false)
+              } else {
+                this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], `ADMIT ${measured.measured_initial} of ${measured.max_initial_allowed}`, false)
+                // v0.2 E7.3 (#63): each ADMIT is a PLAN_RECEIPT event; submit_plan then references it by receipt_hash.
+                const receiptHash = (measured as { receipt_hash?: unknown }).receipt_hash
+                if (typeof candidate.task_id === 'string' && typeof receiptHash === 'string') {
+                  recordPlanReceipt(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, receipt_hash: receiptHash, agent_run_id: runId, staging_head: stagingHead, candidate: { ...candidate } })
+                }
+              }
               return measured
             } catch (error) {
               refused(describeRefusal(error))

@@ -10,6 +10,7 @@ import { anchorHashPreimage, validateSwarmEvent } from '../shared/schemas'
 import type { BoardState, MissionPacket, OutcomeAnchor, ProofContract, ReviewPacket, SwarmEvent, TaskPacket } from '../shared/schemas'
 import { readBoard, updateBoard } from '../supervisor/board-store'
 import { loadVerifiedPackets } from '../supervisor/packet-store'
+import { readPlanReceipts } from '../supervisor/plan-waves'
 import { CircuitBreaker, SOFT_CAP_WRAP_UP_MESSAGE, WORKER_SOFT_CAP_WRAP_UP_MESSAGE, capResultPacket, stepContextOf } from '../supervisor/circuit-breaker'
 import {
   ORCHESTRATOR_SYSTEM_PROMPT,
@@ -568,7 +569,7 @@ describe('SdkAgentTransport (fake SDK)', () => {
       const hook = (options.hooks as { PreToolUse: { hooks: ((input: unknown, id: string, ctx: unknown) => Promise<Record<string, unknown>>)[] }[] }).PreToolUse[0]?.hooks[0]
       const denied = await hook?.({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {} }, 't1', { signal: new AbortController().signal })
       expect(denied).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
-      const plan = await hook?.({ hook_event_name: 'PreToolUse', tool_name: 'mcp__cswarm-tools__plan_waves', tool_input: {} }, 't2', { signal: new AbortController().signal })
+      const plan = await hook?.({ hook_event_name: 'PreToolUse', tool_name: 'mcp__cswarm-tools__submit_plan', tool_input: {} }, 't2', { signal: new AbortController().signal })
       expect(plan).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
       expect(await hook?.({ hook_event_name: 'PreToolUse', tool_name: 'mcp__cswarm-tools__read_slice', tool_input: {} }, 't3', { signal: new AbortController().signal })).toEqual({})
       yield { type: 'assistant', parent_tool_use_id: null, message: { id: 'msg_1', usage: { input_tokens: 3_000, cache_read_input_tokens: 1_000, cache_creation_input_tokens: 200, output_tokens: 40 } } }
@@ -814,7 +815,8 @@ describe('swarm engine', () => {
       expect(first).toContain(receiptT1)
       yield start('msg_3', { input_tokens: 9_000 })
       const measured = JSON.parse((await tool('measure_task', { candidate: t2 })).text) as { receipt_hash: string }
-      const plan = JSON.parse((await tool('plan_waves', { tasks: [{ ...t1, receipt_hash: receiptT1 }, { ...t2, receipt_hash: measured.receipt_hash }] })).text) as { ok: boolean }
+      // v0.2 E7.3 (#63): T1 was measured by the retired orch-w1; the continuation references its receipt only.
+      const plan = JSON.parse((await tool('submit_plan', { tasks: [{ task_id: 'T1', receipt_hash: receiptT1 }, { task_id: 'T2', receipt_hash: measured.receipt_hash }] })).text) as { ok: boolean }
       expect(plan.ok).toBe(true)
       yield resultOf('{"status":"PLANNED","total_waves":1,"task_ids":["T1","T2"]}', { 'claude-opus-5-5': { inputTokens: 9_000, outputTokens: 100, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } })
     })
@@ -828,6 +830,11 @@ describe('swarm engine', () => {
     const checkpoint = board.decisions.find(decision => decision.decision.startsWith('CHECKPOINT '))
     expect(checkpoint).toMatchObject({ by: 'orchestrator' })
     expect(JSON.parse(checkpoint?.decision.slice('CHECKPOINT '.length) ?? '{}')).toMatchObject({ from: 'orch-w1', admitted: ['T1'] })
+    // v0.2 E7.3 (#63): each ADMIT is a durable PLAN_RECEIPT event, T1's written by the retired orch-w1.
+    const receipts = readPlanReceipts(repo.root, MISSION_ID)
+    expect(receipts.map(item => [item.task_id, item.agent_run_id])).toEqual([['T1', 'orch-w1'], ['T2', 'orch-w1-cont']])
+    expect(receipts[0]?.receipt_hash).toBe(receiptT1)
+    expect(receipts[0]?.candidate).toEqual(t1)
     expect(ofType(events, 'DONE')).toHaveLength(1)
   })
 

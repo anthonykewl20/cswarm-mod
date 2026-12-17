@@ -458,7 +458,7 @@ describe('4. bounded orchestrator planning', () => {
     expect(readBoard(repo.root).escalation?.reason).toMatch(/^PLAN_BLOCKER_MISSING_TICKET_SPEC: /)
   })
 
-  it('real transport: survey tools answer TURN_FREEZE from turn 7; measure_task (batched), plan_waves and report_plan_blocker still answer', async () => {
+  it('real transport: survey tools answer TURN_FREEZE from turn 7; measure_task (batched), submit_plan and report_plan_blocker still answer', async () => {
     const repo = repoWith({ 'src/a.ts': 'export const a = 1\n', 'src/b.ts': 'export const b = 1\n' })
     const measured: Record<string, unknown>[] = []
     const steps: Step[] = [{ turn: true }, { call: 'read_slice', args: { path: 'src/a.ts' } }]
