@@ -1,4 +1,7 @@
-// v0.1.16 audit block P2-15 (also P0-1e): PLAN_NOT_WRITTEN names the last plan_waves / measure_task refusal.
+// v0.1.16 audit block P2-15 (also P0-1e): a planning stop names the last plan_waves / measure_task refusal.
+// #232 (E7.14): planning runs through the planner activity; K unplanned attempts end NEEDS_USER
+// PLAN_NEEDS_USER (no PLAN_NOT_WRITTEN / ORCHESTRATOR_ROLLOVER_LIMIT stop). Each attempt's reason is
+// the old PLAN_NOT_WRITTEN detail; the stop reason carries the last one, the board decision all of them.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -11,7 +14,8 @@ import type { SwarmUiState } from '../shared/ui-state'
 import { truncateDeterministic } from '../supervisor/circuit-breaker'
 import { SdkAgentTransport } from '../supervisor/transport'
 import type { SdkQueryFn } from '../supervisor/transport'
-import { describeRefusal, describeSplit } from '../supervisor/swarm-engine'
+import { PLAN_NEEDS_USER_DECISION, describeRefusal, describeSplit } from '../supervisor/swarm-engine'
+import { PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS } from '../supervisor/planner/activity'
 import type { AgentTransportRequest, AgentTransportResult } from '../supervisor/transport'
 import { MISSION_ID, SLOW, ScriptedTransport, engineFor, anchorOf, cand, missionOf, ofType, planVia, repoWith, runMission } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
@@ -44,7 +48,8 @@ function fieldsOf(pattern: RegExp, text: string | undefined): (string | undefine
 }
 
 type LastRefusal = { turn: number; of: number; run: string; text: string }
-type PlanStop = { code: string; run?: string; used?: number; max?: number; cause?: string; noPlan: boolean; rollovers?: number; last?: LastRefusal }
+type AttemptWhy = { run: string; used?: number; max?: number; cause?: string; noPlan: boolean; softCap?: true; last?: LastRefusal }
+type PlanStop = AttemptWhy & { code: string; from: string; attempts: number }
 
 /** `last refusal (turn T of M, <run>): <refusal>`, the refusal running to the end of the text. */
 function readLast(text: string | undefined): LastRefusal {
@@ -53,24 +58,42 @@ function readLast(text: string | undefined): LastRefusal {
 }
 
 /**
- * A PLAN_NOT_WRITTEN reason (`<run>[ used U/M turns][: <cause>][; <no-plan note>][; <last refusal>]`)
- * or an ORCHESTRATOR_ROLLOVER_LIMIT one (`… more than N orchestrator rollovers[; <last refusal>]`).
+ * One planning attempt's reason: `<run>[ used U/M turns][: <cause>][; <no-plan note>][; <last refusal>]`
+ * (the old PLAN_NOT_WRITTEN detail), or `<run> reached its context soft cap[; <last refusal>]`.
  */
-function readStop(reason: string | undefined): PlanStop {
-  if (reason?.startsWith('ORCHESTRATOR_ROLLOVER_LIMIT: ')) {
-    const [rollovers, last] = fieldsOf(/^ORCHESTRATOR_ROLLOVER_LIMIT: planning needed more than (\d+) orchestrator rollovers(?:; (last refusal \(turn .+))?$/, reason)
-    return { code: 'ORCHESTRATOR_ROLLOVER_LIMIT', noPlan: false, rollovers: Number(rollovers), ...(last === undefined ? {} : { last: readLast(last) }) }
+function readWhy(text: string | undefined): AttemptWhy {
+  if (/^[\w-]+ reached its context soft cap/.test(text ?? '')) {
+    const [run, last] = fieldsOf(/^([\w-]+) reached its context soft cap(?:; (last refusal \(turn .+))?$/, text)
+    return { run: run!, noPlan: false, softCap: true, ...(last === undefined ? {} : { last: readLast(last) }) }
   }
-  const [run, used, max, cause, noPlan, last] = fieldsOf(/^PLAN_NOT_WRITTEN: ([\w-]+)(?: used (\d+)\/(\d+) turns)?(?:: (.+?))?(?:; (the orchestrator ended without writing a plan))?(?:; (last refusal \(turn .+))?$/, reason)
+  const [run, used, max, cause, noPlan, last] = fieldsOf(/^([\w-]+)(?: used (\d+)\/(\d+) turns)?(?:: (.+?))?(?:; (the orchestrator ended without writing a plan))?(?:; (last refusal \(turn .+))?$/, text)
   return {
-    code: 'PLAN_NOT_WRITTEN',
-    run,
+    run: run!,
     ...(used === undefined ? {} : { used: Number(used), max: Number(max) }),
     ...(cause === undefined ? {} : { cause }),
     noPlan: noPlan !== undefined,
     ...(last === undefined ? {} : { last: readLast(last) }),
   }
 }
+
+/** A PLAN_NEEDS_USER stop reason (`PLAN_NEEDS_USER: <from>: N planning attempts wrote no plan; the last: <attempt reason>`). */
+function readStop(reason: string | undefined): PlanStop {
+  const [code, from, attempts, why] = fieldsOf(/^(PLAN_NEEDS_USER): ([\w-]+): (\d+) planning attempts? wrote no plan; the last: (.+)$/, reason)
+  return { code: code!, from: from!, attempts: Number(attempts), ...readWhy(why) }
+}
+
+/** The board's one PLAN_NEEDS_USER decision: every attempt's reason, in order. */
+function planDecision(board: { decisions: readonly { decision: string }[] }): { from: string; attempts: number; reasons: string[] } {
+  const rows = board.decisions.map(item => item.decision).filter(text => text.startsWith(`${PLAN_NEEDS_USER_DECISION} `))
+  expect(rows).toHaveLength(1)
+  return JSON.parse(rows[0]!.slice(PLAN_NEEDS_USER_DECISION.length + 1)) as { from: string; attempts: number; reasons: string[] }
+}
+
+/** The run ids the decision's attempt reasons name (the `attempt N: ran out of …` markers skipped). */
+const whyRuns = (board: Parameters<typeof planDecision>[0]) => planDecision(board).reasons.filter(text => !/^attempt \d+: /.test(text)).map(text => readWhy(text).run)
+/** The three orchestrator sessions K = 3 planning attempts run. */
+const RUNS = ['orch-w1', 'orch-w1-cont', 'orch-w1-cont2']
+const LAST_RUN = 'orch-w1-cont2'
 
 /** The two halves of plan-check's orchestrator-addressed advice, which a refusal shown to the person drops. */
 const ADVICE_HALVES = ['fix the spec_card (or contract)', 're-measure and submit the plan again']
@@ -97,7 +120,8 @@ function lastSplit(reason: string | undefined): ReturnType<typeof readSplit> {
 
 /** The codes of the refusal a stop ended on. */
 const lastCodes = (reason: string | undefined) => readRefusal(readStop(reason).last?.text).codes
-const AT_TURN_1 = { turn: 1, of: 8, run: 'orch-w1' }
+const AT_TURN_1 = { turn: 1, of: 8, run: LAST_RUN }
+const STOP = { code: 'PLAN_NEEDS_USER', from: 'orch-w1', attempts: PLANNER_MAX_ATTEMPTS }
 const NUMBER = /^\d{1,3}(?:,\d{3})*$/
 
 /** An orchestrator whose plan plan-check refuses every turn; it never writes a plan and ends. */
@@ -107,19 +131,24 @@ const refusedEveryTurn = async (req: AgentTransportRequest): Promise<Partial_> =
 }
 
 // P2-15.
-describe('transparent PLAN_NOT_WRITTEN', () => {
+describe('transparent PLAN_NEEDS_USER (was PLAN_NOT_WRITTEN)', () => {
   // P2-15.
-  it('a plan-check refusal every turn is named in the reason, the BLOCKED event and the ledger is FAILED', { timeout: SLOW }, async () => {
+  it('a plan-check refusal every turn is named in the reason, the NEEDS_USER event and the ledger is FAILED', { timeout: SLOW }, async () => {
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: refusedEveryTurn }))
-    expect(run.result.status).toBe('BLOCKED')
-    expect(run.result.reason).toMatch(/^PLAN_NOT_WRITTEN: /)
-    expect(readStop(run.result.reason)).toMatchObject({ code: 'PLAN_NOT_WRITTEN', last: AT_TURN_1 })
+    expect(run.result.status).toBe('NEEDS_USER')
+    expect(run.board.status).toBe('NEEDS_USER')
+    expect(run.result.reason).toMatch(/^PLAN_NEEDS_USER: /)
+    expect(readStop(run.result.reason)).toMatchObject({ ...STOP, last: AT_TURN_1 })
     expect(lastCodes(run.result.reason)).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
     expect(run.result.reason).toContain('"X-Escrow-Fee-Cents"')
     expect(run.result.reason).not.toContain('[object Object]')
-    expect(ofType(run.events, 'BLOCKED').at(-1)?.reason).toContain('PLAN_CHECK_DROPPED_LITERAL')
-    const entry = run.board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')
-    expect(entry?.lifecycle_status).toBe('FAILED')
+    // Every attempt's reason is kept, each naming its own session and its own refusal.
+    const decision = planDecision(run.board)
+    expect([decision.from, decision.attempts, whyRuns(run.board)]).toEqual(['orch-w1', 3, RUNS])
+    expect(decision.reasons.map(text => readRefusal(readWhy(text).last?.text).codes)).toEqual(RUNS.map(() => ['PLAN_CHECK_DROPPED_LITERAL']))
+    expect(ofType(run.events, 'NEEDS_USER').at(-1)?.question).toContain('PLAN_CHECK_DROPPED_LITERAL')
+    expect(ofType(run.events, 'BLOCKED')).toEqual([])
+    for (const id of RUNS) expect(run.board.agent_ledger.find(item => item.agent_run_id === id)?.lifecycle_status).toBe('FAILED')
   })
 
   // P2-15.
@@ -129,8 +158,8 @@ describe('transparent PLAN_NOT_WRITTEN', () => {
       return { packet: { status: 'PLANNING' } }
     }
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
-    expect(run.result.status).toBe('BLOCKED')
-    expect(readStop(run.result.reason)).toMatchObject({ code: 'PLAN_NOT_WRITTEN', last: AT_TURN_1 })
+    expect(run.result.status).toBe('NEEDS_USER')
+    expect(readStop(run.result.reason)).toMatchObject({ ...STOP, last: AT_TURN_1 })
     const refusal = readRefusal(readStop(run.result.reason).last?.text)
     expect([refusal.codes.length, refusal.issues]).toEqual([1, undefined])
     expect(run.result.reason).not.toContain('[object Object]')
@@ -161,7 +190,8 @@ describe('transparent PLAN_NOT_WRITTEN', () => {
   it('with no refusal the text names the run and turns (ledger still FAILED, never DONE)', { timeout: SLOW }, async () => {
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: () => ({ packet: { status: 'PLANNING' } }) }))
     // F8: the no-refusal text now names the run and its turns (it was a bare sentence with neither).
-    expect(readStop(run.result.reason)).toEqual({ code: 'PLAN_NOT_WRITTEN', run: 'orch-w1', used: 1, max: expect.any(Number), noPlan: true })
+    expect(readStop(run.result.reason)).toEqual({ ...STOP, run: LAST_RUN, used: 1, max: expect.any(Number), noPlan: true })
+    expect(planDecision(run.board).reasons.map(readWhy)).toEqual(RUNS.map(id => ({ run: id, used: 1, max: expect.any(Number), noPlan: true })))
     expect(run.board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('FAILED')
   })
 })
@@ -200,7 +230,8 @@ describe('the reason names what really ended the run', () => {
     const transport = new PatchedTransport({ orchestrator: async req => { await refuseOnce(req); return { outcome: 'FAILED', packet: undefined } } }, result => ({ ...result, outcome: 'FAILED', error: hangUp }))
     const run = await runMission(repoWith(), mission(), transport)
     // The reader takes the cause before the last refusal, so their order is part of the format.
-    expect(readStop(run.result.reason)).toMatchObject({ run: 'orch-w1', cause: hangUp, noPlan: false, last: AT_TURN_1 })
+    expect(readStop(run.result.reason)).toMatchObject({ ...STOP, run: LAST_RUN, cause: hangUp, noPlan: false, last: AT_TURN_1 })
+    expect(whyRuns(run.board)).toEqual(RUNS)
     expect(lastCodes(run.result.reason)).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
     expect(run.result.reason!.indexOf('agent process crashed')).toBeLessThan(run.result.reason!.indexOf('last refusal'))
   })
@@ -213,7 +244,7 @@ describe('the reason names what really ended the run', () => {
       return { packet: { status: 'BLOCKED', reason: NO_RUNNER } }
     }
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
-    expect(readStop(run.result.reason)).toMatchObject({ run: 'orch-w1', cause: NO_RUNNER, noPlan: false, last: AT_TURN_1 })
+    expect(readStop(run.result.reason)).toMatchObject({ ...STOP, run: LAST_RUN, cause: NO_RUNNER, noPlan: false, last: AT_TURN_1 })
     expect(lastCodes(run.result.reason)).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
     expect(run.result.reason!.indexOf('no test runner')).toBeLessThan(run.result.reason!.indexOf('last refusal'))
   })
@@ -222,9 +253,11 @@ describe('the reason names what really ended the run', () => {
   it('pure turn exhaustion (FAILED, "Reached maximum number of turns") headlines the refusal', { timeout: SLOW }, async () => {
     const transport = new PatchedTransport({ orchestrator: async req => { await refuseOnce(req); return {} } }, result => ({ ...result, outcome: 'FAILED', error: 'Reached maximum number of turns (8)' }))
     const run = await runMission(repoWith(), mission(), transport)
-    expect(readStop(run.result.reason)).toEqual({ code: 'PLAN_NOT_WRITTEN', run: 'orch-w1', used: 1, max: 8, noPlan: false, last: { ...AT_TURN_1, text: expect.any(String) } })
+    expect(readStop(run.result.reason)).toEqual({ ...STOP, run: LAST_RUN, used: 1, max: 8, noPlan: false, last: { ...AT_TURN_1, text: expect.any(String) } })
     expect(lastCodes(run.result.reason)).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
     expect(run.result.reason).not.toContain('Reached maximum')
+    // A turn-limited attempt is EXHAUSTED: the activity marks it before the attempt's own reason.
+    expect(planDecision(run.board).reasons.filter(text => /^attempt \d+: /.test(text))).toEqual([1, 2, 3].map(n => `attempt ${n}: ran out of turns`))
   })
 })
 
@@ -340,17 +373,18 @@ describe('the spec pins first-vs-last, the turn numbers and the wake-up', () => 
     const run = await runMission(repoWith(), mission(), transport)
     const max = transport.calls[0]?.maxTurns
     expect(max).toBeGreaterThan(1)
-    expect(readStop(run.result.reason)).toMatchObject({ run: 'orch-w1', used: 1, max })
+    expect(readStop(run.result.reason)).toMatchObject({ ...STOP, run: LAST_RUN, used: 1, max })
+    expect(transport.calls.filter(call => call.role === 'opus_orchestrator').map(call => call.maxTurns)).toEqual([max, max, max])
     expect(readStop(run.result.reason).cause).toBeUndefined()
   })
 
   // P2-15-F4d.
   it('the wake-up text carries the reason and the pane carries the code', { timeout: SLOW }, async () => {
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator: refusedEveryTurn }))
-    const blocked = ofType(run.events, 'BLOCKED').at(-1)!
+    const asked = ofType(run.events, 'NEEDS_USER').at(-1)!
     const state = stateAfter(run.events)
-    const wake = formatWakePrompt(blocked, state, 'n0nce').replace(/\s+/g, ' ')
-    expect(wake).toContain('PLAN_NOT_WRITTEN')
+    const wake = formatWakePrompt(asked, state, 'n0nce').replace(/\s+/g, ' ')
+    expect(wake).toContain('PLAN_NEEDS_USER')
     expect(wake).toContain('PLAN_CHECK_DROPPED_LITERAL')
     expect(wake).not.toContain('[object Object]')
     expect(paneNoticeLines(state).map(line => line.text).join(' ')).toContain('PLAN_CHECK_DROPPED_LITERAL')
@@ -406,10 +440,14 @@ describe('details, attribution and visibility', () => {
       return { packet: { status: 'PLANNING' } }
     }
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
-    const reason = run.result.reason!
-    // The stop names the continuation; the refusal names orch-w1, the run that received it.
-    expect(readStop(reason)).toEqual({ code: 'PLAN_NOT_WRITTEN', run: 'orch-w1-cont', used: 1, max: 8, noPlan: false, last: { ...AT_TURN_1, text: expect.any(String) } })
-    expect(lastCodes(reason)).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
+    // Each attempt's reason names its own session; the refusal names orch-w1, the run that received it.
+    const [marker, first, ...rest] = planDecision(run.board).reasons
+    expect(marker).toBe('attempt 1: ran out of turns')
+    expect(readWhy(first)).toEqual({ run: 'orch-w1', noPlan: false, softCap: true, last: { turn: 1, of: 8, run: 'orch-w1', text: expect.any(String) } })
+    expect(readRefusal(readWhy(first).last?.text).codes).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
+    // The continuations received no refusal, so none is pinned on them.
+    expect(rest.map(readWhy)).toEqual(['orch-w1-cont', 'orch-w1-cont2'].map(id => ({ run: id, used: 1, max: 8, noPlan: true })))
+    expect(readStop(run.result.reason)).toEqual({ ...STOP, run: LAST_RUN, used: 1, max: 8, noPlan: true })
   })
 
   // P2-15-F6.
@@ -419,8 +457,10 @@ describe('details, attribution and visibility', () => {
       return { outcome: 'SOFT_CAPPED', packet: { status: 'PLANNING', decisions: [], next: 'retry' } }
     }
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
-    expect(readStop(run.result.reason)).toMatchObject({ code: 'ORCHESTRATOR_ROLLOVER_LIMIT', rollovers: 2, last: { turn: 1, of: 8, run: 'orch-w1-cont2' } })
+    // Three soft caps are three EXHAUSTED attempts (the old 1 + 2 rollovers), then PLAN_NEEDS_USER.
+    expect(readStop(run.result.reason)).toMatchObject({ ...STOP, run: LAST_RUN, softCap: true, last: { turn: 1, of: 8, run: LAST_RUN } })
     expect(lastCodes(run.result.reason)).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
+    expect(whyRuns(run.board)).toEqual(RUNS)
     expect(run.result.reason!.length).toBeLessThanOrEqual(500)
   })
 
@@ -440,8 +480,9 @@ describe('details, attribution and visibility', () => {
     }
     const run = await runMission(repoWith({ [longPath]: BIG }), mission(), new ScriptedTransport({ orchestrator }))
     const reason = run.result.reason!
-    expect(reason).toMatch(/^PLAN_NOT_WRITTEN: /)
+    expect(reason).toMatch(/^PLAN_NEEDS_USER: /)
     expect(reason).toContain('MUST_SPLIT: T1')
+    expect(planDecision(run.board).reasons.every(text => text.length <= PLANNER_REASON_MAX_CHARS && text.match(/z/g)!.length <= 160)).toBe(true)
     expect(reason.length).toBeLessThanOrEqual(500)
     expect(reason.match(/z/g)!.length).toBeLessThanOrEqual(160)
   })
@@ -454,7 +495,8 @@ describe('details, attribution and visibility', () => {
       return { packet: { status: 'PLANNING' } }
     }
     const run = await runMission(repoWith(), mission(), new ScriptedTransport({ orchestrator }))
-    expect(readStop(run.result.reason).last).toMatchObject({ turn: 3, of: 8, run: 'orch-w1' })
+    expect(readStop(run.result.reason).last).toMatchObject({ turn: 3, of: 8, run: LAST_RUN })
+    expect(planDecision(run.board).reasons.map(text => readWhy(text).last?.turn)).toEqual([3, 3, 3])
     expect(lastCodes(run.result.reason)).toEqual(['PLAN_CHECK_DROPPED_LITERAL'])
   })
 })
@@ -599,16 +641,19 @@ describe('safe text', () => {
     expect(reason).not.toMatch(HIDDEN_CONTROLS)
     expect(reason).toContain('a b c d e f g h i j k l')
     expect(run.board.escalation?.reason).not.toMatch(HIDDEN_CONTROLS)
-    const blocked = ofType(run.events, 'BLOCKED').at(-1)!
-    expect(blocked.reason).not.toMatch(HIDDEN_CONTROLS)
-    expect(formatWakePrompt(blocked, stateAfter(run.events), 'n0nce')).not.toMatch(/[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/)
+    expect(run.board.escalation?.question).not.toMatch(HIDDEN_CONTROLS)
+    expect(planDecision(run.board).reasons.join(' ')).not.toMatch(HIDDEN_CONTROLS)
+    const asked = ofType(run.events, 'NEEDS_USER').at(-1)!
+    expect(asked.question).not.toMatch(HIDDEN_CONTROLS)
+    expect(asked.question).toContain('a b c d e f g h i j k l')
+    expect(formatWakePrompt(asked, stateAfter(run.events), 'n0nce')).not.toMatch(/[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/)
   })
 })
 
 // P2-15 r4.
 describe('pinned behaviours', () => {
   // P2-15-r4-cap.
-  it('the rollover-limit reason is at most 500 chars even with a long refusal', { timeout: SLOW }, async () => {
+  it('a soft-capped attempt\'s reason is cut at the planner bound and the stop at 500, even with a long refusal', { timeout: SLOW }, async () => {
     const longPath = `src/${'d'.repeat(120)}/${'e'.repeat(120)}/${'f'.repeat(60)}.ts`
     const orchestrator = async (req: AgentTransportRequest): Promise<Partial_> => {
       await req.orchestrator?.measureTask({ ...cand('T1'), read_only_refs: [longPath], edit_targets: ['src/t1.ts'] })
@@ -616,12 +661,15 @@ describe('pinned behaviours', () => {
     }
     const run = await runMission(repoWith({ [longPath]: BIG }), mission(), new ScriptedTransport({ orchestrator }))
     const reason = run.result.reason!
-    expect(readStop(reason)).toMatchObject({ code: 'ORCHESTRATOR_ROLLOVER_LIMIT', rollovers: 2, last: { turn: 1, of: 8, run: 'orch-w1-cont2' } })
+    expect(readStop(reason)).toMatchObject({ ...STOP, softCap: true, last: { turn: 1, of: 8, run: LAST_RUN } })
     const refusal = readRefusal(readStop(reason).last?.text)
     // The cut falls inside the long path, so the split itself is only checked up to its task id.
     expect([refusal.codes, refusal.first.split(' ')[0]]).toEqual([['MUST_SPLIT'], 'T1'])
-    expect(reason.length).toBe(500)
-    expect(reason.endsWith('…')).toBe(true)
+    // Each attempt's reason is cut at exactly the planner bound; the stop carries the last one whole.
+    const whys = planDecision(run.board).reasons.filter(text => !/^attempt \d+: /.test(text))
+    expect(whys.map(text => [text.length, text.endsWith('…')])).toEqual(RUNS.map(() => [PLANNER_REASON_MAX_CHARS, true]))
+    expect(reason.endsWith(whys.at(-1)!)).toBe(true)
+    expect(reason.length).toBeLessThanOrEqual(500)
   })
 
   // P2-15-r4-guard.
@@ -634,7 +682,7 @@ describe('pinned behaviours', () => {
     expect(readStop(refused.result.reason)).toMatchObject({ noPlan: false, last: AT_TURN_1 })
     const bare = new PatchedTransport({ orchestrator: () => ({}) }, result => ({ ...result, outcome: 'FAILED', error: 'Reached maximum number of turns (8)' }))
     const nothing = await runMission(repoWith(), mission(), bare)
-    expect(readStop(nothing.result.reason)).toEqual({ code: 'PLAN_NOT_WRITTEN', run: 'orch-w1', used: 1, max: 8, noPlan: true })
+    expect(readStop(nothing.result.reason)).toEqual({ ...STOP, run: LAST_RUN, used: 1, max: 8, noPlan: true })
   })
 
   // P2-15-r4-turns.
@@ -642,7 +690,7 @@ describe('pinned behaviours', () => {
     const reset = 'the agent process crashed after 3 turns'
     const transport = new PatchedTransport({ orchestrator: () => ({}) }, result => ({ ...result, outcome: 'FAILED', error: reset }))
     const run = await runMission(repoWith(), mission(), transport)
-    expect(readStop(run.result.reason)).toEqual({ code: 'PLAN_NOT_WRITTEN', run: 'orch-w1', used: 1, max: 8, cause: reset, noPlan: false })
+    expect(readStop(run.result.reason)).toEqual({ ...STOP, run: LAST_RUN, used: 1, max: 8, cause: reset, noPlan: false })
   })
 
   // P2-15-r4-ledger.
@@ -727,24 +775,25 @@ describe('end to end on the real transport', () => {
     expect(usage.length).toBeGreaterThanOrEqual(3)
     expect(usage.slice(0, 3).map(event => event.turn)).toEqual([1, 2, 3])
     expect(usage.every(event => event.role === 'orchestrator')).toBe(true)
-    expect(result.status).toBe('BLOCKED')
+    expect(result.status).toBe('NEEDS_USER')
     const reason = result.reason!
-    expect(readStop(reason)).toEqual({ code: 'PLAN_NOT_WRITTEN', run: 'orch-w1', used: 3, max: 8, noPlan: false, last: { turn: 2, of: 8, run: 'orch-w1', text: expect.any(String) } })
+    expect(readStop(reason)).toEqual({ ...STOP, run: LAST_RUN, used: 3, max: 8, noPlan: false, last: { turn: 2, of: 8, run: LAST_RUN, text: expect.any(String) } })
     const split = lastSplit(reason)
     expect([split.task, split.largest, split.warning]).toEqual(['T1', 'src/big.ts', undefined])
     for (const size of [split.overBy, split.measured, split.allowed]) expect(size).toMatch(NUMBER)
     const board = readBoard(repo.root)
     expect(board.agent_ledger.find(item => item.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('FAILED')
     expect(board.escalation?.reason).toBe(reason)
-    const blocked = ofType(events, 'BLOCKED').at(-1)!
-    expect(blocked.reason).toBe(reason)
-    const wake = formatWakePrompt(blocked, stateAfter(events), 'n0nce').replace(/\s+/g, ' ')
+    expect(planDecision(board).reasons.map(text => [readWhy(text).run, readWhy(text).last?.turn])).toEqual(RUNS.map(id => [id, 2]))
+    const asked = ofType(events, 'NEEDS_USER').at(-1)!
+    expect(asked.question).toBe(board.escalation?.question)
+    const wake = formatWakePrompt(asked, stateAfter(events), 'n0nce').replace(/\s+/g, ' ')
     // turn, max turns, run, code, task
-    expect(fieldsOf(/last refusal \(turn (\d+) of (\d+), ([\w-]+)\): (\w+): (T\d+) over by /, wake)).toEqual(['2', '8', 'orch-w1', 'MUST_SPLIT', 'T1'])
+    expect(fieldsOf(/last refusal \(turn (\d+) of (\d+), ([\w-]+)\): (\w+): (T\d+) over by /, wake)).toEqual(['2', '8', LAST_RUN, 'MUST_SPLIT', 'T1'])
   })
 
   // v0.2 E7.3 (#63): a submit_plan reference refused before planning is the last refusal, in the attempts log and the board.
-  it('a submit_plan reference refused for an edit after ADMIT is the PLAN_NOT_WRITTEN last refusal, logged and decided', { timeout: SLOW }, async () => {
+  it('a submit_plan reference refused for an edit after ADMIT is the PLAN_NEEDS_USER last refusal, logged and decided', { timeout: SLOW }, async () => {
     const repo = repoWith()
     const t1 = cand('T1', { produces_proofs: ['PR-1'] })
     const sdk = scriptedSdk([
@@ -756,15 +805,16 @@ describe('end to end on the real transport', () => {
     ], '{"status":"PLANNING"}')
     const transport = new SdkAgentTransport({ sdkQueryFn: sdk.query, mcpServerFactory: sdk.factory })
     const result = await engineFor(repo, transport, []).runMission(mission())
-    expect(result.status).toBe('BLOCKED')
-    expect(readStop(result.reason)).toMatchObject({ code: 'PLAN_NOT_WRITTEN', noPlan: false, last: { turn: 2, of: 8, run: 'orch-w1' } })
+    expect(result.status).toBe('NEEDS_USER')
+    expect(readStop(result.reason)).toMatchObject({ ...STOP, noPlan: false, last: { turn: 2, of: 8, run: LAST_RUN } })
     expect(lastCodes(result.reason)).toEqual(['PLAN_REFS_REFUSED'])
     const rows = readFileSync(join(repo.root, '.swarm', 'logs', 'orch-w1-attempts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { tool: string; refused: boolean; answer: string })
     expect(rows.map(row => [row.tool, row.refused])).toEqual([['measure_task', false], ['submit_plan', true]])
     expectNames(rows[1]!.answer, 'PLAN_REFS_REFUSED', 'PLAN_REF_UNMEASURED_FIELD', 'T1.contract')
     const decided = readBoard(repo.root).decisions.map(item => item.decision).filter(text => text.startsWith('PLAN_REFS_REFUSED: '))
-    expect(decided).toHaveLength(1)
-    expect(fieldsOf(/^PLAN_REFS_REFUSED: (\w+)\.(\w+) (\w+)$/, decided[0])).toEqual(['T1', 'contract', 'PLAN_REF_UNMEASURED_FIELD'])
+    // One refusal per planning attempt, each the same edit after ADMIT.
+    expect(decided).toHaveLength(PLANNER_MAX_ATTEMPTS)
+    for (const row of decided) expect(fieldsOf(/^PLAN_REFS_REFUSED: (\w+)\.(\w+) (\w+)$/, row)).toEqual(['T1', 'contract', 'PLAN_REF_UNMEASURED_FIELD'])
   })
 
   // v0.2 E7.3 (#63): an ADMIT whose PLAN_RECEIPT cannot be written fails loudly, as a receipt-log failure.
@@ -775,7 +825,7 @@ describe('end to end on the real transport', () => {
     writeFileSync(join(repo.root, '.swarm', 'plan-receipts', MISSION_ID), 'not a log\n')
     const sdk = scriptedSdk([{ turn: true }, { call: 'measure_task', args: { candidate: cand('T1', { produces_proofs: ['PR-1'] }) } }, { turn: true }], '{"status":"PLANNING"}')
     const result = await engineFor(repo, new SdkAgentTransport({ sdkQueryFn: sdk.query, mcpServerFactory: sdk.factory }), []).runMission(mission())
-    expect(result.status).toBe('BLOCKED')
+    expect(result.status).toBe('NEEDS_USER')
     expect(lastCodes(result.reason)).toEqual(['PLAN_RECEIPT_WRITE_FAILED'])
     expectNames(readStop(result.reason).last!.text, 'T1', 'PLAN_RECEIPT', 'ADMIT')
   })

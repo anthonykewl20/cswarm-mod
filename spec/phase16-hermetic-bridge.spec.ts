@@ -33,6 +33,7 @@ import { taskPacketsPath } from '../supervisor/packet-store'
 import { runGhRead } from '../supervisor/gh-read'
 import type { GhExec } from '../supervisor/gh-read'
 import { measureBatch } from '../supervisor/measure-task'
+import { PLANNER_MAX_ATTEMPTS } from '../supervisor/planner/activity'
 import { contextFileRel, documentedTickets, preflightAndHydrate } from '../supervisor/preflight'
 import { buildOrchestratorPrompt, buildSonnetCoderPrompt, loadInjectedFiles } from '../supervisor/prompts'
 import { discoverRepoProfile, ghUserOf } from '../supervisor/repo-profile'
@@ -336,9 +337,10 @@ describe('3. plan-waves and the SpawnGate refuse packets workers cannot carry ou
     }
     const transport = new ScriptedTransport({ orchestrator })
     const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [])), transport)
-    expect(errors.join('\n')).toContain('TASK_PACKET_UNEXPANDED_TICKET_REF')
+    // #232: each planning attempt is refused the same way; K refused attempts end NEEDS_USER PLAN_NEEDS_USER.
+    expect(errors.map(error => error.split(':')[0])).toEqual(Array.from({ length: PLANNER_MAX_ATTEMPTS }, () => 'TASK_PACKET_UNEXPANDED_TICKET_REF'))
     expect(transport.calls.filter(call => call.role === 'sonnet_coder')).toEqual([])
-    expect(run.result.status).toBe('BLOCKED')
+    expect([run.result.status, run.result.reason?.split(':')[0]]).toEqual(['NEEDS_USER', 'PLAN_NEEDS_USER'])
   })
 
   it('a packet edited after planning to send the worker to gh is refused before any worker runs (P0-2 F1: the engine\'s boundary verifies the receipt first, so MANIFEST_RECEIPT_MISMATCH now fires before the sandbox audit)', { timeout: SLOW }, async () => {

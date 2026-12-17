@@ -185,7 +185,8 @@ import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
 import { recordAdvisories, taskAdvisories } from './advisory-stats'
 import { planWaves, receiptPath, recordPlanReceipt, replanRemainingWaves, workerIdOf } from './plan-waves'
-import { revokePlanReceipts } from './planner/activity'
+import { PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, readPlanCheckpoint, revokePlanReceipts, runPlannerActivity } from './planner/activity'
+import type { PlannerAttemptContext, PlannerAttemptEnd } from './planner/activity'
 import { candidateOfPacket } from './planner/normalize'
 import type { NormalizeMeasure } from './planner/normalize'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
@@ -264,7 +265,8 @@ import { judgeStagingMerges, recoverAtStart, recoverySummary, releaseFinishedSta
 export const DEFAULT_CACHE_WARMUP_TIMEOUT_MS = 12_000
 /** @deprecated the blind stagger was replaced by the warm-up barrier; kept as an alias. */
 export const DEFAULT_CACHE_STAGGER_MS = DEFAULT_CACHE_WARMUP_TIMEOUT_MS
-export const MAX_ORCHESTRATOR_ROLLOVERS = 2
+/** #232: soft-cap continuations one planning gets: every attempt after the planner activity's first. */
+export const MAX_ORCHESTRATOR_ROLLOVERS = PLANNER_MAX_ATTEMPTS - 1
 export const MAX_NEED_CONTEXT_RETRIES = 1
 export const FIX_BATCH_SIZE = 3
 export const ABORT_SIGNAL_FILE = 'abort.signal'
@@ -666,8 +668,10 @@ function describeRefusalUnsafe(source: unknown): string {
   return `${codes.join(', ')} (${issues.length} issues): ${first} (+${issues.length - 1} more)`
 }
 
-/** v0.1.16 audit P2-15: a PLAN_NOT_WRITTEN / rollover-limit reason (prefix included) is at most this long. */
-const PLAN_NOT_WRITTEN_MAX = 500
+/** #232: the board decision that keeps a planning stop's every reason (`PLAN_NEEDS_USER {from, attempts, reasons}`). */
+export const PLAN_NEEDS_USER_DECISION = 'PLAN_NEEDS_USER'
+/** The most characters a PLAN_NEEDS_USER stop reason keeps (the old PLAN_NOT_WRITTEN bound). */
+const PLAN_NEEDS_USER_REASON_MAX = 500
 
 /** The last refusal in time with the turn it came in and the run that received it. */
 function describeLast(last: { runId: string; turn: number; max: number; text: string }): string {
@@ -764,6 +768,8 @@ export class SwarmEngine {
   private runSuffix = ''
   /** #13: '-resume<N>' when this run resumes a killed one: its orchestrators get it, so the killed rows stay. */
   private resumeSuffix = ''
+  /** #232: '-rerun1' when this run re-runs a planning stop (PLAN_NEEDS_USER): initial planning resumes from its receipts under it. */
+  private planRerunSuffix = ''
   /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
   private planRefusals = 0
   private missionRowWritten = false
@@ -852,8 +858,10 @@ export class SwarmEngine {
    * v0.1.17 re-run (user choice): one re-run of a fail-fast stop. The stopped wave is rewound to
    * "between waves" on the same staging branch (its merged waves kept), and only its unfinished tasks
    * run again, under `-rerun1` agent ids; waveBoundary re-measures every receipt at the staging head.
-   * A FAILED run or a rate limit qualifies; a prerequisite blocker, a hard cap, a plan stop, a wave
-   * that kept verified work, or a second re-run is refused (RERUN_NOT_ALLOWED).
+   * A FAILED run or a rate limit qualifies, and (#232) initial planning that ended PLAN_NEEDS_USER,
+   * which plans again from its PLAN_RECEIPT checkpoint; a prerequisite blocker, a hard cap, a re-plan
+   * after merged waves that wrote no plan, a wave that kept verified work, or a second re-run is
+   * refused (RERUN_NOT_ALLOWED).
    */
   async rerunFailed(): Promise<EngineResult> {
     await this.healBoardFiles()
@@ -866,9 +874,12 @@ export class SwarmEngine {
     // check made before it, and both rewound); this early read only refuses before any setup.
     const judge = (current: BoardState): { code: string; wave: number; entry?: BoardWave; review?: true } => {
       const code = failureCodeOf(current.escalation?.reason ?? '')
-      if (current.status !== 'FAILED' && !(current.status === 'BLOCKED' && code === 'RATE_LIMITED')) refuse(`the run is ${current.status}${code === '' ? '' : ` (${code})`}: only a FAILED run or a rate limit is re-run`)
+      // #232: planning that wrote no plan in K attempts waits on the user, and is re-run from its checkpoint.
+      const planStop = current.status === 'NEEDS_USER' && code === 'PLAN_NEEDS_USER'
+      if (current.status !== 'FAILED' && !(current.status === 'BLOCKED' && code === 'RATE_LIMITED') && !planStop) refuse(`the run is ${current.status}${code === '' ? '' : ` (${code})`}: only a FAILED run, a rate limit or a planning stop is re-run`)
       if (current.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))) refuse('this mission was re-run once already')
       const wave = current.wave_number
+      if (planStop) return wave === 0 && current.total_waves === 0 ? { code, wave } : refuse(`the re-plan after wave ${wave} wrote no plan; a re-run would resume past it`)
       // #36: a count_tokens outage at a wave boundary stopped before the next wave started: resume between waves.
       // #131: so did one while planning (no wave planned yet): runFromBoard plans again.
       if (code === 'UNKNOWN_RETRY' && (wave === 0 ? true : current.total_waves > wave && current.waves[wave - 1]?.phase === 'MERGED')) return { code, wave }
@@ -941,6 +952,7 @@ export class SwarmEngine {
     })
     if (raced !== undefined) throw raced
     this.runSuffix = '-rerun1'
+    if (failureCodeOf(board.escalation?.reason ?? '') === 'PLAN_NEEDS_USER') this.planRerunSuffix = '-rerun1'
     return this.runFromBoard()
   }
 
@@ -1159,7 +1171,7 @@ export class SwarmEngine {
 
   /**
    * v0.1.16: exactly one mission-level terminal row per supervise() run (DONE, FAILED, BLOCKED,
-   * NEEDS_USER, ABORTED, incl. PLAN_NOT_WRITTEN): a mission stopped before dispatch writes no attempt
+   * NEEDS_USER, ABORTED, incl. PLAN_NEEDS_USER): a mission stopped before dispatch writes no attempt
    * row, so without this the FPY ratchet never sees it. Telemetry only: a failed write changes nothing.
    * The mission's last row (highest run_seq) fixes this run's run_seq and the rejections earlier runs
    * counted. v0.1.17 audit: tokens are this run's only (ledger entries stamped with board.run_id), so
@@ -1888,201 +1900,319 @@ export class SwarmEngine {
   // Orchestrator (planning, continuation, wave re-plan)
 
   /**
-   * Runs `orch-w<wave>` and, on a soft-cap checkpoint, up to two continuations
-   * (`orch-w<wave>-cont`, `-cont2`) that start fresh from the checkpoint. Returns PLANNED once
-   * plan_waves (or the wave re-plan) wrote the board, else the Stop to end the run with.
+   * v0.2 E7.14 (#232, design §3.6, audit F21): planning is the planner activity (planner/activity.ts).
+   * Each attempt is one orchestrator: `orch-w<wave>`, then `-cont`, `-cont2`, ... An attempt that
+   * reaches its soft cap or runs out of turns is EXHAUSTED and the next attempt continues from the
+   * checkpoint; one that ends without a plan is REFUSED and the next is told why. Both checkpoints are
+   * the PLAN_RECEIPT log, read again before each attempt. After `maxAttempts` attempts with no plan the
+   * run ends NEEDS_USER `PLAN_NEEDS_USER` with every attempt's reasons: no plan stop is a block.
+   * The orchestrator's own ends that are not planning failures (a plan blocker, an abort, a hard cap,
+   * a count outage, a usage window, spent model retries) stop the run as before.
    */
-  private async runOrchestrator(wave: number, initial: OrchestratorMode, options: { runIdSuffix?: string; maxTurns?: number; maxRollovers?: number } = {}): Promise<'PLANNED' | Stop> {
-    const baseId = `orch-w${wave}${options.runIdSuffix ?? ''}${this.resumeSuffix}`
-    const maxRollovers = options.maxRollovers ?? MAX_ORCHESTRATOR_ROLLOVERS
+  private async runOrchestrator(wave: number, initial: OrchestratorMode, options: { runIdSuffix?: string; maxTurns?: number; maxAttempts?: number } = {}): Promise<'PLANNED' | Stop> {
+    const family = `orch-w${wave}${options.runIdSuffix ?? ''}`
+    // #232: a re-run of a planning stop plans under ids of its own, so the first run's ledger rows stay.
+    const baseId = `${family}${this.resumeSuffix}${initial.kind === 'INITIAL' ? this.planRerunSuffix : ''}`
+    // The receipts of this planning (any of its attempts, resumes or re-runs), never another wave's.
+    const ownRun = new RegExp(`^${family}(?:-resume\\d+)?(?:-rerun\\d+)?(?:-cont\\d*)?$`)
+    // A re-run of a planning stop starts from the checkpoint the stopped run left.
+    const resumesCheckpoint = initial.kind === 'INITIAL' && this.planRerunSuffix !== ''
     // v0.1.16 Michelin: the $0 plan scaffold (literals, one-way doors, core/seam/leaf) for orch-w1.
     const planScaffold = initial.kind === 'INITIAL' ? this.planScaffoldDigest() : undefined
     // Initial planning sees every lesson (no wave yet); a wave re-plan sees the wave's snapshot.
     const lessons = initial.kind === 'WAVE_REPLAN' ? this.lessonsForWave(wave) : repoLessonsBlock(this.repoRoot, [])
-    let checkpoint: OrchestratorCheckpoint | undefined
-    const admitted = new Map<string, Record<string, unknown>>()
-    // v0.2 E7.4 (#64): tasks this planning wrote a PLAN_RECEIPT for, so a later MUST_SPLIT revokes it.
-    const receipted = new Set<string>()
     // v0.2 E7.5 (#65): a remaining task's receipt is submittable by reference; the plan normalizer re-measures it at the staging head, $0.
-    if (initial.kind === 'WAVE_REPLAN') for (const packet of initial.remaining) admitted.set(packet.task_id, candidateOfPacket(packet as unknown as Record<string, unknown>))
-    // v0.1.16 audit P2-15: the literal LAST plan_waves / measure_task refusal in time, across continuations.
-    let last: { runId: string; turn: number; max: number; text: string } | undefined
-    for (let attempt = 0; attempt <= maxRollovers; attempt++) {
-      this.throwIfAborted()
-      const runId = attempt === 0 ? baseId : attempt === 1 ? `${baseId}-cont` : `${baseId}-cont${attempt}`
-      const board = readBoard(this.repoRoot)
-      const stagingHead = this.stagingHead()
-      const mode: OrchestratorMode = checkpoint === undefined ? initial : { kind: 'CONTINUATION', checkpoint, board_decisions: board.decisions }
-      const context = this.hydratedContext()
-      // v0.1.16: the $0 file index propose_mission wrote (line counts, exports, imports, verify cover).
-      const fileIndex = readFileIndex(this.repoRoot, board.mission.mission_id)
-      const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons, ...(context === undefined ? {} : { context }), ...(fileIndex === undefined ? {} : { file_index: fileIndex }), ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }), ...(mode.kind === 'INITIAL' ? { scope_files: this.scopeFileTexts(board.mission.scope) } : {}) })
-      let planned = false
-      const runMax = Math.min(ORCHESTRATOR_MAX_TURNS, options.maxTurns ?? ORCHESTRATOR_MAX_TURNS)
-      let turnNow = 1
-      const refused = (text: string): void => {
-        last = { runId, turn: turnNow, max: runMax, text }
-      }
-      const ledgerWave = initial.kind === 'INITIAL' ? 0 : wave
-      // #131: a count outage ends this planner at once (a re-runnable FAILED stop), instead of handing
-      // it a tool error it can only spend its turns on until PLAN_NOT_WRITTEN.
-      const outageStop = new AbortController()
-      let outage: Stop | undefined
-      const result = await this.runAgent({
-        role: 'opus_orchestrator',
-        agentRunId: runId,
-        ledgerRole: 'orchestrator',
-        missionId: this.missionId,
-        wave: ledgerWave,
-        taskTitle: initial.kind === 'INITIAL' ? 'Plan mission waves' : `Re-plan from wave ${wave}`,
-        prompt,
-        repoRoot: this.repoRoot,
-        cwd: stagingWorktreePath(this.repoRoot),
-        // v0.1.16: planning is bounded: feasibility on turn 1, the tools freeze from turn 5.
-        maxTurns: runMax,
-        signal: AbortSignal.any([this.controller.signal, outageStop.signal]),
-        onUsage: event => {
-          turnNow = Math.max(1, event.turn)
-          this.emit(event)
-        },
-        orchestrator: {
-          // v0.2 E7.3 (#63): the checkpoint's receipts: a continuation's submit_plan references them as they were measured.
-          admitted: [...admitted.values()],
-          measureTask: async candidate => {
-            try {
-              const measured = await this.measure(candidate, stagingHead)
-              if (measured.verdict !== 'ADMIT') {
-                const why = `MUST_SPLIT: ${describeSplit(typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>)}`
-                refused(why)
-                this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], why, true)
-                // v0.2 E7.4 (#64): a task measured MUST_SPLIT after an ADMIT no longer holds its receipt: a resumed attempt is not offered it.
-                if (typeof candidate.task_id === 'string') {
-                  // Only a receipt this planning wrote is revoked in the log; the durable write goes first,
-                  // so a failed write leaves the in-memory checkpoint as the log still has it.
-                  if (receipted.has(candidate.task_id)) {
-                    try {
-                      revokePlanReceipts(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, agent_run_id: runId, reason: why })
-                    } catch (error) {
-                      throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured MUST_SPLIT, but revoking its PLAN_RECEIPT in the receipt log failed: ${messageOf(error)}`)
-                    }
-                  }
-                  // Intended for every task, receipted or not: a WAVE_REPLAN remaining task seeded into
-                  // `admitted` (no receipt in this log) is no longer offered by reference once it measures MUST_SPLIT.
-                  admitted.delete(candidate.task_id)
-                  receipted.delete(candidate.task_id)
-                }
-              } else {
-                this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], `ADMIT ${measured.measured_initial} of ${measured.max_initial_allowed}`, false)
-                // v0.2 E7.3 (#63): each ADMIT is a PLAN_RECEIPT event; submit_plan then references it by receipt_hash.
-                const receiptHash = (measured as { receipt_hash?: unknown }).receipt_hash
-                if (typeof candidate.task_id === 'string' && typeof receiptHash === 'string') {
-                  try {
-                    recordPlanReceipt(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, receipt_hash: receiptHash, agent_run_id: runId, staging_head: stagingHead, candidate: { ...candidate } })
-                    receipted.add(candidate.task_id)
-                  } catch (error) {
-                    // The task was ADMITted; only its durable receipt failed, so say so (still loudly).
-                    throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured ADMIT, but writing its PLAN_RECEIPT to the receipt log failed: ${messageOf(error)}`)
-                  }
-                }
-              }
-              return measured
-            } catch (error) {
-              refused(describeRefusal(error))
-              this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], describeRefusal(error), true)
-              if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY' && !this.controller.signal.aborted) {
-                outage ??= error
-                outageStop.abort(error.reason)
-              }
-              throw error
-            }
-          },
-          planWaves: async tasks => {
-            let out: unknown
-            try {
-              out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
-              this.recordPlanAttempt(runId, turnNow, 'submit_plan', tasks, 'planned', false)
-            } catch (error) {
-              refused(describeRefusal(error))
-              this.recordPlanAttempt(runId, turnNow, 'submit_plan', tasks, describeRefusal(error), true)
-              // #65: the plan normalizer measures too; a count outage there ends planning as measure_task's does (#131).
-              if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY' && !this.controller.signal.aborted) {
-                outage ??= error
-                outageStop.abort(error.reason)
-              }
-              const codes = this.notePlanCheckIssues(error)
-              if (codes.length > 0) {
-                this.planRefusals++
-                // Live Suite 2: a refused plan costs an orch turn; the board keeps why, for the audit.
-                await this.decide(`PLAN_CHECK_REFUSED: ${codes.join(', ')}`).catch(() => undefined)
-              }
-              throw error
-            }
-            planned = true
-            return out
-          },
-          onRefused: async (refs, error) => {
-            // v0.2 E7.3 (#63): a reference refusal never reaches planWaves; it is the last refusal all the same.
-            refused(describeRefusal(error))
-            this.recordPlanAttempt(runId, turnNow, 'submit_plan', refs, describeRefusal(error), true)
-            const issues = (error.details as { issues?: { code?: unknown; task_id?: unknown; field?: unknown }[] } | undefined)?.issues ?? []
-            const named = issues.map(issue => `${String(issue.task_id)}${typeof issue.field === 'string' ? `.${issue.field}` : ''} ${String(issue.code)}`)
-            await this.decide(`${error.code}: ${named.join(', ')}`).catch(() => undefined)
-          },
-        },
-      })
-      for (const item of result.admitted ?? []) if (typeof item.task_id === 'string') admitted.set(item.task_id, item)
-      const softCapped = result.outcome === 'SOFT_CAPPED' && !planned && result.planned !== true
-      // v0.1.16 audit P2-15: an orchestrator that ended with no plan (and no blocker) did not finish: never DONE.
-      const unplanned = !planned && result.planned !== true && result.planBlocker === undefined && !softCapped
-      const entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : unplanned && result.ledgerEntry.lifecycle_status === 'DONE' ? { ...result.ledgerEntry, lifecycle_status: 'FAILED' as const } : result.ledgerEntry
-      await this.recordLedger(entry)
-      if (planned || result.planned === true) return 'PLANNED'
-      if (outage !== undefined && !this.controller.signal.aborted) return outage
-      if (result.planBlocker !== undefined) {
-        const blocker = result.planBlocker
-        const missing = blocker.missing_items.length > 0 ? ` Missing: ${blocker.missing_items.join('; ')}.` : ''
-        await this.transact(draft => {
-          draft.decisions.push({ at: this.now().toISOString(), by: 'orchestrator', decision: oneLine(`PLAN_BLOCKER ${blocker.code}: ${blocker.reason}`, 600) })
-        })
-        return new Stop('NEEDS_USER', `PLAN_BLOCKER_${blocker.code}: ${blocker.reason}`, undefined, undefined, clipAtWord(`${blocker.reason}${missing} No worker started. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch.`, 1_500))
-      }
-      if (result.activityStop !== undefined && !this.controller.signal.aborted) return new Stop('FAILED', activityStopReason(runId, result))
-      if (result.outcome === 'ABORTED' || this.controller.signal.aborted) return new Stop('ABORTED', 'ABORTED: the run was stopped')
-      if (result.outcome === 'HARD_CAPPED') return new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`)
-      // v0.2 (#19): every attempt failed TRANSIENT: the run fails (no wave ran), never a terminal block.
-      if (result.retriesExhausted === true) return new Stop('FAILED', retriesExhaustedReason(runId, result))
-      if (result.outcome === 'FAILED' && isUsageWindowText(result.error)) return new Stop('BLOCKED', rateLimitReason(runId, result.error))
-      if (!softCapped) {
-        const packet = result.packet as { status?: unknown; reason?: unknown } | undefined
-        // v0.1.16 audit P2-15: what ended the run (its own BLOCKED reason, else a transport error; a bare turn limit is no cause) leads; the refusal is context.
-        const turnLimited = result.error !== undefined && /maximum number of turns/i.test(result.error)
-        const cause = packet?.status === 'BLOCKED' && typeof packet.reason === 'string' ? packet.reason : turnLimited ? undefined : result.error
-        const head = entry.max_turns === undefined ? runId : `${runId} used ${entry.turns_completed}/${entry.max_turns} turns`
-        const parts = [cause === undefined ? head : `${head}: ${oneLine(cause, 160)}`]
-        if (cause === undefined && last === undefined) parts.push('the orchestrator ended without writing a plan')
-        if (last !== undefined) parts.push(describeLast(last))
-        return new Stop('BLOCKED', `PLAN_NOT_WRITTEN: ${oneLine(parts.join('; '), PLAN_NOT_WRITTEN_MAX - 'PLAN_NOT_WRITTEN: '.length)}`)
-      }
-      const packet = (result.packet ?? {}) as { decisions?: unknown; next?: unknown }
-      const decisions = Array.isArray(packet.decisions) ? packet.decisions.filter((d): d is string => typeof d === 'string').slice(0, 20).map(d => oneLine(d, 200)) : []
-      // A wave re-plan that rolls over hands its MUST_SPLIT breakdown to the continuation verbatim.
-      const mustSplit = initial.kind === 'WAVE_REPLAN' ? { from_wave: initial.from_wave, oversized: initial.oversized } : undefined
-      checkpoint = {
-        from_agent_run_id: runId,
-        admitted: [...admitted.values()],
-        decisions: typeof packet.next === 'string' ? [...decisions, `next: ${oneLine(packet.next, 200)}`] : decisions,
-        ...(mustSplit === undefined ? {} : { must_split: mustSplit }),
-        // v0.2 E7.4 (#64, audit F24): the continuation keeps the remaining tasks, completed ids, seam drift and scaffold.
-        ...(initial.kind === 'WAVE_REPLAN' ? { replan: waveReplanContextOf(initial) } : {}),
-        ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }),
-      }
-      const summary = { from: runId, admitted: [...admitted.keys()].sort(), decisions: checkpoint.decisions, ...(mustSplit === undefined ? {} : { must_split: mustSplit }) }
-      await this.transact(draft => {
-        draft.decisions.push({ at: this.now().toISOString(), by: 'orchestrator', decision: `CHECKPOINT ${canonicalJson(summary)}` })
-      })
-      this.emit({ type: 'PROGRESS', wave_number: 0, message: oneLine(`${runId} reached its soft cap; a fresh orchestrator continues from its checkpoint`) })
+    // A remaining task measured MUST_SPLIT is dropped for every later attempt.
+    const seeds = new Map<string, Record<string, unknown>>()
+    if (initial.kind === 'WAVE_REPLAN') for (const packet of initial.remaining) seeds.set(packet.task_id, candidateOfPacket(packet as unknown as Record<string, unknown>))
+    // What the previous attempt hands the next: its run id, decisions, and whether it reached its soft cap.
+    let carried: { runId: string; decisions: string[]; softCap: boolean } | undefined
+    const result = await runPlannerActivity<{ stop: Stop } | { thrown: unknown }>({
+      key: `plan:${this.missionId}:${baseId}`,
+      maxAttempts: options.maxAttempts ?? PLANNER_MAX_ATTEMPTS,
+      // A receipt log that cannot be read resumes nothing: the attempt re-measures, and its own
+      // receipt writes refuse loudly (PLAN_RECEIPT_WRITE_FAILED) if the log is truly broken.
+      checkpoint: () => {
+        try {
+          return readPlanCheckpoint(this.repoRoot, this.missionId, id => ownRun.test(id))
+        } catch {
+          return []
+        }
+      },
+      attempt: async ctx => {
+        try {
+          return await this.orchestratorAttempt(ctx, {
+            wave,
+            initial,
+            baseId,
+            seeds,
+            fromCheckpoint: ctx.attempt > 1 || resumesCheckpoint,
+            ...(carried === undefined ? {} : { carried }),
+            ...(options.maxTurns === undefined ? {} : { maxTurns: options.maxTurns }),
+            ...(planScaffold === undefined ? {} : { planScaffold }),
+            lessons,
+            carry: next => {
+              carried = next
+            },
+          })
+        } catch (error) {
+          // The engine's own failures end planning exactly as they always did: thrown to the caller.
+          return { kind: 'STOPPED', stop: error instanceof Stop ? { stop: error } : { thrown: error } }
+        }
+      },
+    })
+    if (result.status === 'PLANNED') return 'PLANNED'
+    if (result.status === 'STOPPED') {
+      if ('stop' in result.stop) return result.stop.stop
+      throw result.stop.thrown
     }
-    return new Stop('BLOCKED', oneLine(`ORCHESTRATOR_ROLLOVER_LIMIT: planning needed more than ${maxRollovers} orchestrator rollovers${last === undefined ? '' : `; ${describeLast(last)}`}`, PLAN_NOT_WRITTEN_MAX))
+    if (this.controller.signal.aborted) return new Stop('ABORTED', 'ABORTED: the run was stopped')
+    // The engine's usage-window stop, as an orchestrator that hits the window ends.
+    if (result.status === 'PAUSED') return new Stop('BLOCKED', rateLimitReason(baseId, result.message))
+    if (result.status === 'FAILED') return new Stop('FAILED', `${result.failure.code ?? 'INVARIANT'}: ${oneLine(result.failure.message, 300)}`)
+    return this.planNeedsUser(baseId, initial, result.attempts, result.reasons)
+  }
+
+  /**
+   * #232: planning wrote no plan in K attempts. The board keeps every reason (a `PLAN_NEEDS_USER`
+   * decision, as JSON), and the run ends NEEDS_USER. Initial planning is re-run from its checkpoint
+   * with --rerun-failed; a re-plan after merged waves is not (the re-run would resume past it).
+   */
+  private async planNeedsUser(baseId: string, initial: OrchestratorMode, attempts: number, reasons: readonly string[]): Promise<Stop> {
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: `${PLAN_NEEDS_USER_DECISION} ${canonicalJson({ from: baseId, attempts, reasons })}` })
+    })
+    const head = `${baseId}: ${plural(attempts, 'planning attempt')} wrote no plan`
+    const next =
+      initial.kind === 'INITIAL'
+        ? 'No worker started. Fix the cause in Main Chat if it needs you, then re-run with --rerun-failed (it resumes from the admitted receipts), or /swarm-reset and stage a clean batch.'
+        : 'The merged waves are kept on the staging branch. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch for the rest.'
+    // The reason carries the last attempt's why (bounded like every stop reason); the board decision above keeps them all.
+    return new Stop('NEEDS_USER', oneLine(`PLAN_NEEDS_USER: ${head}; the last: ${reasons.at(-1) ?? 'no reason recorded'}`, PLAN_NEEDS_USER_REASON_MAX), undefined, undefined, clipAtWord(`${PLAN_NEEDS_USER_DECISION}: ${head}. The last: ${reasons.at(-1) ?? 'no reason recorded'}. ${next}`, 1_500))
+  }
+
+  /** One planning attempt: one orchestrator run, its end told as the planner activity reads it. */
+  private async orchestratorAttempt(
+    ctx: PlannerAttemptContext,
+    input: {
+      wave: number
+      initial: OrchestratorMode
+      baseId: string
+      seeds: Map<string, Record<string, unknown>>
+      /** Offer the receipts the log holds (every attempt after the first, and a planning re-run's first). */
+      fromCheckpoint: boolean
+      carried?: { runId: string; decisions: string[]; softCap: boolean }
+      maxTurns?: number
+      planScaffold?: string
+      lessons: string
+      carry: (next: { runId: string; decisions: string[]; softCap: boolean }) => void
+    },
+  ): Promise<PlannerAttemptEnd<{ stop: Stop } | { thrown: unknown }>> {
+    const { wave, initial, baseId, seeds, planScaffold, lessons } = input
+    const stop = (value: Stop): PlannerAttemptEnd<{ stop: Stop }> => ({ kind: 'STOPPED', stop: { stop: value } })
+    this.throwIfAborted()
+    const index = ctx.attempt - 1
+    const runId = index === 0 ? baseId : index === 1 ? `${baseId}-cont` : `${baseId}-cont${index}`
+    const board = readBoard(this.repoRoot)
+    const stagingHead = this.stagingHead()
+    const admitted = new Map(seeds)
+    // v0.2 E7.4 (#64): tasks whose PLAN_RECEIPT stands for this planning, so a later MUST_SPLIT revokes it.
+    const receipted = new Set<string>()
+    if (input.fromCheckpoint) {
+      for (const receipt of ctx.admitted) {
+        // A receipt signs the head it was measured at; another head's is not offered.
+        if (receipt.staging_head !== stagingHead) continue
+        admitted.set(receipt.task_id, { ...receipt.candidate, receipt_hash: receipt.receipt_hash })
+        receipted.add(receipt.task_id)
+      }
+    }
+    const from = input.carried?.runId ?? ctx.admitted.at(-1)?.agent_run_id
+    const resumed = ctx.attempt > 1 || (input.fromCheckpoint && from !== undefined && receipted.size > 0)
+    const mode: OrchestratorMode = !resumed
+      ? initial
+      : {
+          kind: 'CONTINUATION',
+          checkpoint: {
+            from_agent_run_id: from ?? baseId,
+            admitted: [...admitted.values()],
+            decisions: input.carried?.decisions ?? [],
+            ...(input.carried?.softCap === true ? {} : { ended: 'NO_PLAN' as const }),
+            // A wave re-plan's continuation gets its MUST_SPLIT breakdown verbatim.
+            ...(initial.kind === 'WAVE_REPLAN' ? { must_split: { from_wave: initial.from_wave, oversized: initial.oversized } } : {}),
+            // v0.2 E7.4 (#64, audit F24): the continuation keeps the remaining tasks, completed ids, seam drift and scaffold.
+            ...(initial.kind === 'WAVE_REPLAN' ? { replan: waveReplanContextOf(initial) } : {}),
+            ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }),
+          },
+          board_decisions: board.decisions,
+        }
+    const context = this.hydratedContext()
+    // v0.1.16: the $0 file index propose_mission wrote (line counts, exports, imports, verify cover).
+    const fileIndex = readFileIndex(this.repoRoot, board.mission.mission_id)
+    const prompt = buildOrchestratorPrompt({ mission: this.missionContext(board), anchor: board.outcome_anchor, base_commit: board.base_commit, staging_head: stagingHead, mode, lessons, ...(context === undefined ? {} : { context }), ...(fileIndex === undefined ? {} : { file_index: fileIndex }), ...(planScaffold === undefined ? {} : { plan_scaffold: planScaffold }), ...(mode.kind === 'INITIAL' ? { scope_files: this.scopeFileTexts(board.mission.scope) } : {}) })
+    let planned = false
+    const runMax = Math.min(ORCHESTRATOR_MAX_TURNS, input.maxTurns ?? ORCHESTRATOR_MAX_TURNS)
+    let turnNow = 1
+    // v0.1.16 audit P2-15: the literal LAST plan_waves / measure_task refusal of this attempt.
+    let last: { runId: string; turn: number; max: number; text: string } | undefined
+    const refused = (text: string): void => {
+      last = { runId, turn: turnNow, max: runMax, text }
+    }
+    const ledgerWave = initial.kind === 'INITIAL' ? 0 : wave
+    // #131: a count outage ends this planner at once (a re-runnable FAILED stop), instead of handing
+    // it a tool error it can only spend its turns on.
+    const outageStop = new AbortController()
+    let outage: Stop | undefined
+    const result = await this.runAgent({
+      role: 'opus_orchestrator',
+      agentRunId: runId,
+      ledgerRole: 'orchestrator',
+      missionId: this.missionId,
+      wave: ledgerWave,
+      taskTitle: initial.kind === 'INITIAL' ? 'Plan mission waves' : `Re-plan from wave ${wave}`,
+      prompt,
+      repoRoot: this.repoRoot,
+      cwd: stagingWorktreePath(this.repoRoot),
+      // v0.1.16: planning is bounded: feasibility on turn 1, the tools freeze from turn 5.
+      maxTurns: runMax,
+      signal: AbortSignal.any([this.controller.signal, outageStop.signal, ctx.signal]),
+      onUsage: event => {
+        turnNow = Math.max(1, event.turn)
+        this.emit(event)
+      },
+      orchestrator: {
+        // v0.2 E7.3 (#63): the checkpoint's receipts: a continuation's submit_plan references them as they were measured.
+        admitted: [...admitted.values()],
+        measureTask: async candidate => {
+          try {
+            const measured = await this.measure(candidate, stagingHead)
+            if (measured.verdict !== 'ADMIT') {
+              const why = `MUST_SPLIT: ${describeSplit(typeof candidate.task_id === 'string' ? candidate.task_id : 'candidate', measured as unknown as Record<string, unknown>)}`
+              refused(why)
+              this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], why, true)
+              // v0.2 E7.4 (#64): a task measured MUST_SPLIT after an ADMIT no longer holds its receipt: a resumed attempt is not offered it.
+              if (typeof candidate.task_id === 'string') {
+                // Only a receipt this planning wrote is revoked in the log; the durable write goes first,
+                // so a failed write leaves the in-memory checkpoint as the log still has it.
+                if (receipted.has(candidate.task_id)) {
+                  try {
+                    revokePlanReceipts(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, agent_run_id: runId, reason: why })
+                  } catch (error) {
+                    throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured MUST_SPLIT, but revoking its PLAN_RECEIPT in the receipt log failed: ${messageOf(error)}`)
+                  }
+                }
+                // Intended for every task, receipted or not: a WAVE_REPLAN remaining task seeded into
+                // `admitted` (no receipt in this log) is no longer offered by reference once it measures MUST_SPLIT.
+                admitted.delete(candidate.task_id)
+                seeds.delete(candidate.task_id)
+                receipted.delete(candidate.task_id)
+              }
+            } else {
+              this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], `ADMIT ${measured.measured_initial} of ${measured.max_initial_allowed}`, false)
+              // v0.2 E7.3 (#63): each ADMIT is a PLAN_RECEIPT event; submit_plan then references it by receipt_hash.
+              const receiptHash = (measured as { receipt_hash?: unknown }).receipt_hash
+              if (typeof candidate.task_id === 'string' && typeof receiptHash === 'string') {
+                try {
+                  recordPlanReceipt(this.repoRoot, this.missionId, this.runId || this.missionId, { task_id: candidate.task_id, receipt_hash: receiptHash, agent_run_id: runId, staging_head: stagingHead, candidate: { ...candidate } })
+                  receipted.add(candidate.task_id)
+                  admitted.set(candidate.task_id, { ...candidate, receipt_hash: receiptHash })
+                } catch (error) {
+                  // The task was ADMITted; only its durable receipt failed, so say so (still loudly).
+                  throw new CswarmError('PLAN_RECEIPT_WRITE_FAILED', `${candidate.task_id} measured ADMIT, but writing its PLAN_RECEIPT to the receipt log failed: ${messageOf(error)}`)
+                }
+              }
+            }
+            return measured
+          } catch (error) {
+            refused(describeRefusal(error))
+            this.recordPlanAttempt(runId, turnNow, 'measure_task', [candidate], describeRefusal(error), true)
+            if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY' && !this.controller.signal.aborted) {
+              outage ??= error
+              outageStop.abort(error.reason)
+            }
+            throw error
+          }
+        },
+        planWaves: async tasks => {
+          let out: unknown
+          try {
+            out = initial.kind === 'WAVE_REPLAN' ? await this.replan(wave, tasks, stagingHead) : await this.planInitial(runId, tasks)
+            this.recordPlanAttempt(runId, turnNow, 'submit_plan', tasks, 'planned', false)
+          } catch (error) {
+            refused(describeRefusal(error))
+            this.recordPlanAttempt(runId, turnNow, 'submit_plan', tasks, describeRefusal(error), true)
+            // #65: the plan normalizer measures too; a count outage there ends planning as measure_task's does (#131).
+            if (error instanceof Stop && failureCodeOf(error.reason) === 'UNKNOWN_RETRY' && !this.controller.signal.aborted) {
+              outage ??= error
+              outageStop.abort(error.reason)
+            }
+            const codes = this.notePlanCheckIssues(error)
+            if (codes.length > 0) {
+              this.planRefusals++
+              // Live Suite 2: a refused plan costs an orch turn; the board keeps why, for the audit.
+              await this.decide(`PLAN_CHECK_REFUSED: ${codes.join(', ')}`).catch(() => undefined)
+            }
+            throw error
+          }
+          planned = true
+          return out
+        },
+        onRefused: async (refs, error) => {
+          // v0.2 E7.3 (#63): a reference refusal never reaches planWaves; it is the last refusal all the same.
+          refused(describeRefusal(error))
+          this.recordPlanAttempt(runId, turnNow, 'submit_plan', refs, describeRefusal(error), true)
+          const issues = (error.details as { issues?: { code?: unknown; task_id?: unknown; field?: unknown }[] } | undefined)?.issues ?? []
+          const named = issues.map(issue => `${String(issue.task_id)}${typeof issue.field === 'string' ? `.${issue.field}` : ''} ${String(issue.code)}`)
+          await this.decide(`${error.code}: ${named.join(', ')}`).catch(() => undefined)
+        },
+      },
+    })
+    for (const item of result.admitted ?? []) if (typeof item.task_id === 'string') admitted.set(item.task_id, item)
+    const softCapped = result.outcome === 'SOFT_CAPPED' && !planned && result.planned !== true
+    // v0.1.16 audit P2-15: an orchestrator that ended with no plan (and no blocker) did not finish: never DONE.
+    const unplanned = !planned && result.planned !== true && result.planBlocker === undefined && !softCapped
+    const entry = softCapped && result.ledgerEntry.accounting_source === 'RECONCILED_MODEL_USAGE' ? { ...result.ledgerEntry, lifecycle_status: 'RETIRED' as const } : unplanned && result.ledgerEntry.lifecycle_status === 'DONE' ? { ...result.ledgerEntry, lifecycle_status: 'FAILED' as const } : result.ledgerEntry
+    await this.recordLedger(entry)
+    if (planned || result.planned === true) return { kind: 'PLANNED' }
+    if (outage !== undefined && !this.controller.signal.aborted) return stop(outage)
+    if (result.planBlocker !== undefined) {
+      const blocker = result.planBlocker
+      const missing = blocker.missing_items.length > 0 ? ` Missing: ${blocker.missing_items.join('; ')}.` : ''
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'orchestrator', decision: oneLine(`PLAN_BLOCKER ${blocker.code}: ${blocker.reason}`, 600) })
+      })
+      return stop(new Stop('NEEDS_USER', `PLAN_BLOCKER_${blocker.code}: ${blocker.reason}`, undefined, undefined, clipAtWord(`${blocker.reason}${missing} No worker started. Resolve it in Main Chat, run /swarm-reset, and stage a clean batch.`, 1_500)))
+    }
+    if (result.activityStop !== undefined && !this.controller.signal.aborted) return stop(new Stop('FAILED', activityStopReason(runId, result)))
+    if (result.outcome === 'ABORTED' || this.controller.signal.aborted) return stop(new Stop('ABORTED', 'ABORTED: the run was stopped'))
+    if (result.outcome === 'HARD_CAPPED') return stop(new Stop('BLOCKED', `HARD_CAP_BREACH: ${runId} reached its hard cap; resume is blocked`))
+    // v0.2 (#19): every attempt failed TRANSIENT: the run fails (no wave ran), never a terminal block.
+    if (result.retriesExhausted === true) return stop(new Stop('FAILED', retriesExhaustedReason(runId, result)))
+    if (result.outcome === 'FAILED' && isUsageWindowText(result.error)) return stop(new Stop('BLOCKED', rateLimitReason(runId, result.error)))
+    if (!softCapped) {
+      const packet = result.packet as { status?: unknown; reason?: unknown } | undefined
+      // v0.1.16 audit P2-15: what ended the attempt (its own BLOCKED reason, else a transport error; a bare turn limit is no cause) leads; the refusal is context.
+      const turnLimited = result.error !== undefined && /maximum number of turns/i.test(result.error)
+      const cause = packet?.status === 'BLOCKED' && typeof packet.reason === 'string' ? packet.reason : turnLimited ? undefined : result.error
+      const head = entry.max_turns === undefined ? runId : `${runId} used ${entry.turns_completed}/${entry.max_turns} turns`
+      const parts = [cause === undefined ? head : `${head}: ${oneLine(cause, 160)}`]
+      if (cause === undefined && last === undefined) parts.push('the orchestrator ended without writing a plan')
+      if (last !== undefined) parts.push(describeLast(last))
+      const why = oneLine(parts.join('; '), PLANNER_REASON_MAX_CHARS)
+      input.carry({ runId, decisions: [why], softCap: false })
+      // #232: out of turns, the next attempt continues from the receipts; otherwise it is told why this one failed.
+      return turnLimited ? { kind: 'EXHAUSTED', limit: 'TURNS', reasons: [why] } : { kind: 'REFUSED', reasons: [why] }
+    }
+    const packet = (result.packet ?? {}) as { decisions?: unknown; next?: unknown }
+    const decisions = Array.isArray(packet.decisions) ? packet.decisions.filter((d): d is string => typeof d === 'string').slice(0, 20).map(d => oneLine(d, 200)) : []
+    const carriedDecisions = typeof packet.next === 'string' ? [...decisions, `next: ${oneLine(packet.next, 200)}`] : decisions
+    const mustSplit = initial.kind === 'WAVE_REPLAN' ? { from_wave: initial.from_wave, oversized: initial.oversized } : undefined
+    const summary = { from: runId, admitted: [...admitted.keys()].sort(), decisions: carriedDecisions, ...(mustSplit === undefined ? {} : { must_split: mustSplit }) }
+    await this.transact(draft => {
+      draft.decisions.push({ at: this.now().toISOString(), by: 'orchestrator', decision: `CHECKPOINT ${canonicalJson(summary)}` })
+    })
+    this.emit({ type: 'PROGRESS', wave_number: 0, message: oneLine(`${runId} reached its soft cap; a fresh orchestrator continues from its checkpoint`) })
+    input.carry({ runId, decisions: carriedDecisions, softCap: true })
+    return { kind: 'EXHAUSTED', limit: 'TURNS', reasons: [oneLine(`${runId} reached its context soft cap${last === undefined ? '' : `; ${describeLast(last)}`}`, PLANNER_REASON_MAX_CHARS)] }
   }
 
   /** v0.1.16 Michelin: orch-w1's `<PLAN_SCAFFOLD>` digest ($0); undefined when it cannot be built. */
@@ -2546,15 +2676,17 @@ export class SwarmEngine {
         seam_drift: seamDriftLines(drift.filter(entry => entry.source !== 'worker')),
         seam_reports: seamDriftLines(drift.filter(entry => entry.source === 'worker')),
       },
-      { runIdSuffix: '-replan', maxTurns: SEAM_REPLAN_MAX_TURNS, maxRollovers: 0 },
+      { runIdSuffix: '-replan', maxTurns: SEAM_REPLAN_MAX_TURNS, maxAttempts: 1 },
     ).catch((error: unknown) => {
       if (error instanceof Stop) return error
       throw error
     })
     // #131: a re-run resumes after the merged wave and would skip this seam check, so a seam re-plan
-    // outage is a BLOCKED stop that --rerun-failed refuses, not a resumable UNKNOWN_RETRY.
+    // outage is not a resumable UNKNOWN_RETRY. #232: it is the re-plan's NEEDS_USER (no plan stop is a
+    // block), which --rerun-failed refuses after merged waves.
     if (outcome instanceof Stop && failureCodeOf(outcome.reason) === 'UNKNOWN_RETRY') {
-      throw new Stop('BLOCKED', oneLine(`PLAN_NOT_WRITTEN: the seam re-plan before wave ${wave + 1}: count_tokens did not answer; start a new mission once it answers (${outcome.reason.replace(/; re-run with --rerun-failed[^;]*$/, '')})`, PLAN_NOT_WRITTEN_MAX))
+      const why = oneLine(`the seam re-plan before wave ${wave + 1}: count_tokens did not answer; start a new mission once it answers (${outcome.reason.replace(/; re-run with --rerun-failed[^;]*$/, '')})`, PLANNER_REASON_MAX_CHARS)
+      throw await this.planNeedsUser(`orch-w${wave + 1}-replan${this.resumeSuffix}`, { kind: 'WAVE_REPLAN', from_wave: wave + 1, completed_task_ids: completed, remaining, oversized: [] }, 1, [why])
     }
     if (outcome !== 'PLANNED') throw outcome
     const after = readBoard(this.repoRoot)

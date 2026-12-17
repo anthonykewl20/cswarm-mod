@@ -25,6 +25,7 @@ import { planWaves, repoOneWaySignals } from '../supervisor/plan-waves'
 import type { PlanIssue } from '../supervisor/plan-waves'
 import { CswarmError, formatErrorDetails, loadPolicy } from '../supervisor/support'
 import { outcomesPath, readTelemetryOutcomes } from '../supervisor/telemetry'
+import { PLANNER_MAX_ATTEMPTS } from '../supervisor/planner/activity'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { filesSha256, mutantVerdict, pinnedFiles, readVerifyLedger, serializeVerifyLedger, verifyCover, verifyMain, verifyRun } from '../supervisor/verify-ledger'
 import type { VerifyRow } from '../supervisor/verify-ledger'
@@ -125,9 +126,9 @@ function seamGapOf(message: string | undefined): { task: string; file: string; i
   const m = /^(\S+): (\S+) imports (\S+), which its dependency (\S+) edits, but /.exec(message ?? '')
   return m === null ? null : { task: m[1] as string, file: m[2] as string, imported: m[3] as string, owner: m[4] as string }
 }
-/** `PLAN_NOT_WRITTEN: <head>; last refusal (turn t of m, <run>): <CODE>: <text>`, read as the refusal's parts. */
+/** `PLAN_NEEDS_USER: <head>; the last: <run> …; last refusal (turn t of m, <run>): <CODE>: <text>` (#232), read as the refusal's parts. */
 function lastRefusalOf(reason: string | undefined): { turn: number; max: number; run: string; code: string; text: string } | null {
-  const m = /^PLAN_NOT_WRITTEN: .+?; last refusal \(turn (\d+) of (\d+), (\S+)\): ([A-Z][A-Z_]+): (.+)$/.exec(reason ?? '')
+  const m = /^PLAN_NEEDS_USER: .+?; last refusal \(turn (\d+) of (\d+), (\S+)\): ([A-Z][A-Z_]+): (.+)$/.exec(reason ?? '')
   return m === null ? null : { turn: Number(m[1]), max: Number(m[2]), run: m[3] as string, code: m[4] as string, text: m[5] as string }
 }
 
@@ -542,12 +543,13 @@ const TORTURE_RUN = (() => {
 // P1-9.
 describe('a BLOCKED mission writes its outcome row', () => {
   // P1-9.
-  it('the broken torture replay ends BLOCKED and outcomes.jsonl holds exactly 1 mission row naming PLAN_NOT_WRITTEN', { timeout: SLOW }, async () => {
+  // #232: planning that wrote no plan in K = 3 attempts ends NEEDS_USER PLAN_NEEDS_USER; each attempt's refusal counts.
+  it('the broken torture replay ends NEEDS_USER and outcomes.jsonl holds exactly 1 mission row naming PLAN_NEEDS_USER', { timeout: SLOW }, async () => {
     const run = await TORTURE_RUN()
-    expect(run.status).toBe('BLOCKED')
+    expect(run.status).toBe('NEEDS_USER')
     const missions = readTelemetryOutcomes(outcomesPath(run.root)).missions
     expect(missions).toHaveLength(1)
-    expect(missions[0]).toMatchObject({ mission_id: 'escrow-hardening', terminal_status: 'BLOCKED', failure_code: 'PLAN_NOT_WRITTEN', plan_check_rejections: 1 })
+    expect(missions[0]).toMatchObject({ mission_id: 'escrow-hardening', terminal_status: 'NEEDS_USER', failure_code: 'PLAN_NEEDS_USER', plan_check_rejections: PLANNER_MAX_ATTEMPTS })
   })
 })
 
@@ -728,13 +730,14 @@ describe('agent-lint never lints its own config, .swarm/** or the verify lock an
 // P2-15 · transparent PLAN_NOT_WRITTEN
 
 // P2-15.
-describe('PLAN_NOT_WRITTEN names the last refusal and the ledger says FAILED', () => {
-  // P2-15.
-  it('the replayed broken torture draft ends BLOCKED naming its plan-check refusal; orch-w1 is FAILED', { timeout: SLOW }, async () => {
+describe('PLAN_NEEDS_USER names the last refusal and the ledger says FAILED', () => {
+  // P2-15, #232.
+  it('the replayed broken torture draft ends NEEDS_USER naming its plan-check refusal; orch-w1 is FAILED', { timeout: SLOW }, async () => {
     const run = await TORTURE_RUN()
-    expect(run.status).toBe('BLOCKED')
+    expect(run.status).toBe('NEEDS_USER')
     const refusal = lastRefusalOf(run.reason)
-    expect(refusal).toMatchObject({ turn: 1, max: 8, run: 'orch-w1', code: 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION' })
+    // The last of the K attempts: the second continuation received the same refusal.
+    expect(refusal).toMatchObject({ turn: 1, max: 8, run: 'orch-w1-cont2', code: 'PLAN_CHECK_INCOMPLETE_ERROR_PARTITION' })
     // The refusal is quoted without the plan-check repair advice.
     expect(partitionGapOf(refusal?.text)).toEqual({ task: 'T1', advice: null })
     expect(run.reason).not.toContain('[object Object]')

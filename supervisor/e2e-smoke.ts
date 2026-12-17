@@ -1321,7 +1321,7 @@ export async function dryRun(root: string): Promise<void> {
 /**
  * v0.1.17 real monolith audit: an ~80k-token PHP service + ~70k-token Feature *Test.php admitted by
  * disjoint edit_slices, SLICE_WINDOW_TOO_WIDE on 1-1310, MONOLITH_SLICE_GUARD, LINT_EDIT_OUTSIDE_SLICE,
- * and a re-run after a 0-commit PLAN_NOT_WRITTEN (no STAGING_BRANCH_EXISTS, history, per-run tokens).
+ * and a re-run after a 0-commit PLAN_NEEDS_USER (no STAGING_BRANCH_EXISTS, history, per-run tokens).
  */
 export async function monolithAuditStage(): Promise<void> {
   await stage('v0.1.17 audit: monolith edit_slices, SLICE_WINDOW_TOO_WIDE, guard + lint, 0-commit re-run, history, per-run tokens', async note => {

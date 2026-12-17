@@ -813,7 +813,7 @@ export type SoakOptions = { repeat: number; compact: boolean }
 /**
  * (e) v0.1.17 real monolith audit, the same $0 scenario the E2E runs: ~80k-token PHP service +
  * ~70k-token Feature *Test.php admitted by disjoint edit_slices, SLICE_WINDOW_TOO_WIDE on 1-1310,
- * MONOLITH_SLICE_GUARD, LINT_EDIT_OUTSIDE_SLICE, a 0-commit PLAN_NOT_WRITTEN re-run with no
+ * MONOLITH_SLICE_GUARD, LINT_EDIT_OUTSIDE_SLICE, a 0-commit PLAN_NEEDS_USER re-run with no
  * STAGING_BRANCH_EXISTS, .swarm/history archival and per-run orch_tokens.
  */
 async function monolithAuditSoakStage(): Promise<void> {

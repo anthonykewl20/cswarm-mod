@@ -357,6 +357,8 @@ export type OrchestratorCheckpoint = {
   /** Candidates already measured ADMIT, with their receipt_hash: re-plan them as they are. */
   admitted: readonly Record<string, unknown>[]
   decisions: readonly string[]
+  /** #232: the attempt this continues ended without a plan (not at its soft cap); `decisions` say why. */
+  ended?: 'NO_PLAN'
   /** A wave re-plan that rolled over: the MUST_SPLIT breakdown the continuation still has to resolve. */
   must_split?: { from_wave: number; oversized: readonly OversizedTask[] }
   /**
@@ -601,7 +603,9 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
       break
     case 'CONTINUATION':
       dynamic.push(
-        `MODE: CONTINUATION of ${input.mode.checkpoint.from_agent_run_id}, retired at its context soft cap.`,
+        input.mode.checkpoint.ended === 'NO_PLAN'
+          ? `MODE: CONTINUATION of ${input.mode.checkpoint.from_agent_run_id}, which ended without a plan (CHECKPOINT_DECISIONS say why).`
+          : `MODE: CONTINUATION of ${input.mode.checkpoint.from_agent_run_id}, retired at its context soft cap.`,
         `BOARD_DECISIONS: ${canonicalJson(input.mode.board_decisions.map(decision => decision.decision))}`,
         `CHECKPOINT_DECISIONS: ${canonicalJson(input.mode.checkpoint.decisions)}`,
         // v0.2 E7.3 (#63): receipts by reference, not the candidates' JSON: submit_plan resolves them as measured.
