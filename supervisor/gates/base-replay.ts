@@ -51,7 +51,7 @@ export function baseReplayGate<T extends GateTask = GateTask>(): Gate<T, BaseRep
       if (facts.breakingTestEditsAllowed === true) return waive(`the mission allows breaking test edits (${legacyTests.join(', ')})`)
       const replay = await runBaseRegressionReplay({
         repoRoot: facts.repoRoot,
-        id: facts.checkoutId,
+        id: facts.checkoutId.slice(0, 60),
         commit: facts.base,
         testBase: facts.base,
         worktree: facts.worktree,
