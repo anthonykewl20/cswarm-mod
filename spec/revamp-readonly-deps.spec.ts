@@ -2,7 +2,7 @@
 // and vendor/ by link, so a verify or a mutant could write through the link into the user's tree.
 // The guard never changes the user's dirs: it snapshots the linked trees around every run in a
 // cswarm worktree and refuses a run that changed one with DEPENDENCY_DIR_WRITE.
-import { chmodSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { chmodSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 
@@ -11,6 +11,8 @@ import { DEPENDENCY_DIR_WRITE, DEPENDENCY_GUARD_UNAVAILABLE_TAG, runDeterministi
 import { findMutationSites, runMicroMutation, runRedOnBaseCheck } from '../supervisor/mutation-gate'
 import { runBaseRegressionReplay } from '../supervisor/verification-hardening'
 import { createWorkerWorktree, initStagingWorktree } from '../supervisor/worktree-manager'
+import { SwarmEngine } from '../supervisor/swarm-engine'
+import { ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith } from './engine-fixtures'
 import { cleanupTemp, expectFailure, expectNames, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -152,5 +154,29 @@ describe('linked dependency dirs are guarded in worker worktrees (#140)', () => 
       chmodSync(deps, 0o755)
     }
     expect(listing(deps)).toEqual(['@scope', 'pkg'])
+  })
+})
+
+describe('#140 the engine on a dependency-dir write in a gate run', () => {
+  it('ends the run FAILED with DEPENDENCY_DIR_WRITE, not BLOCKED WORKER_ERROR, and --rerun-failed resumes it', { timeout: SLOW }, async () => {
+    // A source change and an edit to a pre-existing test: the base regression replay runs the verify
+    // in a _redcheck-* checkout, where (while the flag file exists) it writes into the linked node_modules.
+    const repo = repoWith({ '.gitignore': 'node_modules\n', 'package.json': '{"name":"fixture"}\n', 'src/a.js': 'export const a = 1\n', 'test/a.test.js': 'export const t = 1\n' })
+    repo.write('node_modules/pkg/index.js', 'module.exports = 1\n')
+    const flag = join(tempDir(), 'write-deps')
+    writeFileSync(flag, '')
+    const verify = `case "$PWD" in *_redcheck-*) if test -f '${flag}'; then touch node_modules/pkg/stamp; fi;; esac; grep -q done src/a.js`
+    const transport = new ScriptedTransport({
+      orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js', 'test/a.test.js'], verify_cmd: verify, produces_proofs: ['PR-1'] })]),
+    })
+    const engine = () => new SwarmEngine({ repoRoot: repo.root, transport, cacheWarmupTimeoutMs: 0, measure: { offlineFallback: true } })
+    const first = await engine().runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(first.status, first.reason).toBe('FAILED')
+    expect(first.reason?.split(':')[0]).toBe(DEPENDENCY_DIR_WRITE)
+    expect(first.reason).toContain('node_modules/pkg')
+
+    rmSync(flag)
+    const second = await engine().rerunFailed()
+    expect(second.status, second.reason).toBe('DONE')
   })
 })

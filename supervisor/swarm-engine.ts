@@ -2554,6 +2554,8 @@ export class SwarmEngine {
       if (this.controller.signal.aborted) verdict = { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
       // #36: a count_tokens outage (turn-limit continuation or gate-repair re-measure) keeps its re-runnable FAILED stop.
       else if (error instanceof Stop) verdict = { kind: 'STOP', stop: error }
+      // #140: a gate run wrote into the main checkout's linked dependency dir: a re-runnable task fault, not BLOCKED.
+      else if (error instanceof CswarmError && error.code === 'DEPENDENCY_DIR_WRITE') verdict = { kind: 'STOP', stop: new Stop('FAILED', `DEPENDENCY_DIR_WRITE: ${taskId}: ${oneLine(message, 300)}`, taskId) }
       else if (isUsageWindowText(message)) verdict = { kind: 'STOP', stop: new Stop('BLOCKED', rateLimitReason(runId, message), taskId) }
       else verdict = { kind: 'STOP', stop: new Stop('BLOCKED', `WORKER_ERROR: ${taskId}: ${oneLine(message, 300)}`, taskId) }
       // Never leave the faulting task ACTIVE / VERIFYING on the board.
