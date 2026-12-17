@@ -14,6 +14,7 @@ import { planCheckTask } from './plan-check'
 import { repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { CswarmError, git, loadPolicy, resolveRepoRoot } from './support'
 import { DEFAULT_MAX_SLOTS, SlotWindow } from './schedule/slots'
+import { attemptWorkerId } from './worktree-manager'
 
 export const DEFAULT_MAX_CONCURRENT_WORKERS = DEFAULT_MAX_SLOTS
 
@@ -42,11 +43,19 @@ export type SpawnRequest = {
   requestedModel?: string
   requestedEffort?: string
   requestedTools?: readonly string[]
+  /**
+   * v0.2 E4.2 (#40): the task's worker attempt (1-based, from the task machine). With it the lease's
+   * worker is attempt-scoped, `<task>.a<attempt>`, and so is its packet's worker_id and worktree:
+   * a re-run never collides with an earlier attempt's leftovers. Omitted: the plan's worker id.
+   */
+  attempt?: number
 }
 
 export type SpawnLease = {
   readonly taskId: string
   readonly workerId: string
+  /** The attempt the request named (E4.2); undefined for a lease on the plan's worker id. */
+  readonly attempt?: number
   readonly tier: WorkerTier
   readonly model: string
   readonly effort: Effort
@@ -149,16 +158,20 @@ export class SpawnGate {
     const packet = packets.find(item => item.task_id === taskId)
     const record = board.tasks[taskId]
     if (packet === undefined || record === undefined) fail('UNKNOWN_TASK', `task ${taskId} is not on the board`)
+    // E4.2 (#40): an attempt's lease works in its own `<task>.a<attempt>` worktree and branch.
+    // Every check below reads the verified packet; only the lease carries the attempt's worker.
     const task = packet
+    const workerId = request.attempt === undefined ? task.worker_id : attemptWorkerId(taskId, request.attempt)
+    const leased: TaskPacket = workerId === task.worker_id ? task : { ...task, worker_id: workerId, worktree: `.swarm/wt/${workerId}` }
     const progress = record
 
     // Worker ids: checked and claimed in one synchronous step.
     for (const [otherTask, otherWorker] of this.active) {
-      if (otherTask !== taskId && otherWorker === task.worker_id) {
-        fail('DUPLICATE_ACTIVE_TASK', `worker ${task.worker_id} is already active for task ${otherTask}`)
+      if (otherTask !== taskId && otherWorker === workerId) {
+        fail('DUPLICATE_ACTIVE_TASK', `worker ${workerId} is already active for task ${otherTask}`)
       }
     }
-    this.active.set(taskId, task.worker_id)
+    this.active.set(taskId, workerId)
 
     if (!acceptsWork(board.status)) {
       fail('BOARD_NOT_RUNNING', `the board is ${board.status}; no worker may start`)
@@ -214,7 +227,8 @@ export class SpawnGate {
     let released = false
     const lease: SpawnLease = {
       taskId,
-      workerId: task.worker_id,
+      workerId,
+      ...(request.attempt === undefined ? {} : { attempt: request.attempt }),
       tier,
       model: pinned.model,
       effort,
@@ -226,12 +240,12 @@ export class SpawnGate {
       editTargets: [...task.edit_targets],
       stagingHead,
       receipt,
-      packet: task,
+      packet: leased,
       signal,
       release: () => {
         if (released) return
         released = true
-        if (this.active.get(taskId) === task.worker_id) {
+        if (this.active.get(taskId) === workerId) {
           this.active.delete(taskId)
           this.slots.release(taskId)
         }

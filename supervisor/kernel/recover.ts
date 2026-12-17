@@ -30,11 +30,13 @@ import { isSupervisorAlive, updateBoard } from '../board-store'
 import { CswarmError } from '../support'
 import {
   abortAndCleanupWorker,
+  attemptWorkerId,
   listWorkerBranchIds,
   listWorkerWorktreeIds,
   proveStagingMerge,
   restoreDirtyStaging,
   saveWorkerBranchDiff,
+  parseAttemptWorkerId,
   stagingMerges,
   workerBranchName,
   workerForkPoint,
@@ -44,9 +46,10 @@ import type { StagingMerge, StagingRestore } from '../worktree-manager'
 import { journalKey, parseJournalKey } from './journal'
 import type { Journal } from './journal'
 
-/** The journal step of a worker's merge into swarm/<id>, and of opening its worktree. */
+/** The journal step of a worker's merge into swarm/<id>, of opening its worktree, and of removing it (E4.2). */
 export const MERGE_STEP = 'merge'
 export const WORKTREE_STEP = 'worktree'
+export const WORKTREE_REMOVE_STEP = 'worktree-remove'
 
 /** The decisions a board records for an adopted merge and for what recovery removed (not error codes). */
 export const ADOPTED_MERGE_DECISION = 'ADOPTED_MERGE'
@@ -190,7 +193,9 @@ export async function recoverAtStart(input: RecoverInput): Promise<RecoveryRepor
   // setup then stops on it (WORKER_WORKTREE_EXISTS) with its BLOCKED event, as before recovery.
   const byWorker = new Map(Object.values(board.tasks).map(task => [task.worker_id, task] as const))
   for (const workerId of orphanWorkers(repoRoot, missionId)) {
-    const taskId = byWorker.get(workerId)?.task_id ?? workerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)
+    // E4.2 (#40): an attempt-scoped worker `<task>.a<n>` names its task.
+    const attemptOf = parseAttemptWorkerId(workerId)
+    const taskId = byWorker.get(workerId)?.task_id ?? attemptOf?.taskId ?? workerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)
     try {
       const fork = workerForkPoint(repoRoot, missionId, workerId) ?? board.base_commit
       // A branch left without its worktree: its own commits are saved before `branch -D`.
@@ -200,7 +205,7 @@ export async function recoverAtStart(input: RecoverInput): Promise<RecoveryRepor
       // Saved under a name of its own: the fixed `<task>.partial.diff` a failed run already named (in its
       // BLOCKED event) is never touched, and a later abort cannot overwrite this one. With the task's
       // edit targets, as the run's own abort: a gitignored edit target's change is kept too.
-      const editTargets = input.packets.find(packet => packet.worker_id === workerId)?.edit_targets
+      const editTargets = input.packets.find(packet => packet.worker_id === workerId || packet.task_id === attemptOf?.taskId)?.edit_targets
       const saved = join(repoRoot, '.swarm', 'logs', `${taskId}.recovered.${stamp}.partial.diff`)
       const cleanup = await abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork, editTargets, saved)
       if (cleanup.removedWorktree) report.removedWorktrees.push(`.swarm/wt/${workerId}`)
@@ -263,14 +268,28 @@ function settleJournal(journal: Journal, repoRoot: string, board: BoardState, me
       if (only !== undefined) settle(entry.key, { state: 'DONE', result: { mergedCommit: only.sha } })
       else if (candidates.length === 0) settle(entry.key, { state: 'FAILED', error: new CswarmError('ACTIVITY_NOT_APPLIED', `${entry.key}: ${board.staging_branch} holds no merge of ${parts.taskId} for this attempt; it may run again`) })
       else report.unresolved.push(entry.key)
-    } else if (parts !== undefined && parts.step === WORKTREE_STEP) {
+    } else if (parts !== undefined && (parts.step === WORKTREE_STEP || parts.step === WORKTREE_REMOVE_STEP)) {
       // Only once nothing of the worker is left: a worktree or branch recovery could not remove keeps it open.
-      const workerId = board.tasks[parts.taskId]?.worker_id
-      const gone = workerId !== undefined && !existsSync(workerWorktreePath(repoRoot, workerId)) && !listWorkerBranchIds(repoRoot, missionId).includes(workerId)
-      if (gone) settle(entry.key, { state: 'FAILED', error: new CswarmError('ACTIVITY_NOT_APPLIED', `${entry.key}: no worktree or branch of ${workerId} is left; it may run again`) })
-      else report.unresolved.push(entry.key)
+      // The worker is the attempt's own `<task>.a<n>` (E4.2) and, for a plan-scoped run, the board's.
+      const workers = [attemptIdOf(parts.taskId, parts.attempt), board.tasks[parts.taskId]?.worker_id].filter((id): id is string => id !== undefined)
+      const branches = listWorkerBranchIds(repoRoot, missionId)
+      const gone = workers.length > 0 && workers.every(id => !existsSync(workerWorktreePath(repoRoot, id)) && !branches.includes(id))
+      const names = workers.join(', ')
+      if (!gone) report.unresolved.push(entry.key)
+      // A removal whose worker is gone happened; an opening whose worker is gone may run again.
+      else if (parts.step === WORKTREE_REMOVE_STEP) settle(entry.key, { state: 'DONE', result: { removedWorktree: false, deletedBranch: false, recovered: true } })
+      else settle(entry.key, { state: 'FAILED', error: new CswarmError('ACTIVITY_NOT_APPLIED', `${entry.key}: no worktree or branch of ${names} is left; it may run again`) })
     } else {
       report.unresolved.push(entry.key)
     }
+  }
+}
+
+/** The attempt-scoped worker id of a journal key's task and attempt; undefined when it is not one. */
+function attemptIdOf(taskId: string, attempt: number): string | undefined {
+  try {
+    return attemptWorkerId(taskId, attempt)
+  } catch {
+    return undefined
   }
 }

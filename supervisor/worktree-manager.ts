@@ -18,7 +18,9 @@ import { git, gitStep, runGitOp, runGitOpSync } from './runtime/git'
 import type { GitOp, GitOptions, GitRun } from './runtime/git'
 
 const MISSION_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
-const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+// v0.2 E4.2 (#40): a worker id is either a plan's `w<wave>-<task>` or an attempt-scoped `<task>.a<attempt>`.
+const WORKER_ID = /^(?:[A-Za-z0-9][A-Za-z0-9_-]{0,63}|[A-Za-z0-9][A-Za-z0-9_-]{0,47}\.a[1-9]\d{0,8})$/
+const ATTEMPT_WORKER_ID = /^([A-Za-z0-9][A-Za-z0-9_-]{0,47})\.a([1-9]\d{0,8})$/
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 /** Pathspec that keeps `.swarm/` out of every status, add and diff. */
@@ -142,6 +144,23 @@ function checkWorkerId(workerId: string): void {
 
 function checkTaskId(taskId: string): void {
   if (!TASK_ID.test(taskId)) throw new CswarmError('INVALID_TASK_ID', `${JSON.stringify(taskId)} is not a safe task id`)
+}
+
+/**
+ * v0.2 E4.2 (#40): the attempt-scoped worker id `<task>.a<attempt>` (design §3.8). Attempts are never
+ * reused (the task machine only counts up), so a re-run never meets an earlier attempt's worktree or
+ * branch. Throws INVALID_WORKER_ID for a task id or attempt outside the format.
+ */
+export function attemptWorkerId(taskId: string, attempt: number): string {
+  const id = `${taskId}.a${attempt}`
+  if (!Number.isSafeInteger(attempt) || parseAttemptWorkerId(id) === undefined) throw new CswarmError('INVALID_WORKER_ID', `${JSON.stringify(id)} is not an attempt-scoped worker id (<task>.a<attempt>)`)
+  return id
+}
+
+/** The task and attempt of an attempt-scoped worker id; undefined for any other id. */
+export function parseAttemptWorkerId(workerId: string): { taskId: string; attempt: number } | undefined {
+  const match = ATTEMPT_WORKER_ID.exec(workerId)
+  return match === null ? undefined : { taskId: match[1] as string, attempt: Number(match[2]) }
 }
 
 export function stagingBranchName(missionId: string): string {
@@ -683,12 +702,15 @@ function* restoreCleanWorktreeOp(worktreePath: string): GitOp<string[]> {
   return dirty
 }
 
-/** Opens `<repo>/.swarm/wt/<worker_id>` on a fresh `swarm-wt/<mission_id>/<worker_id>` at the staging HEAD. */
-export async function createWorkerWorktree(repoRootInput: string, missionId: string, workerId: string): Promise<WorkerWorktree> {
+/**
+ * Opens `<repo>/.swarm/wt/<worker_id>` on a fresh `swarm-wt/<mission_id>/<worker_id>` at the staging HEAD.
+ * `gitOptions.signal` kills the git command in flight (E4.2: an aborted attempt stops its setup).
+ */
+export async function createWorkerWorktree(repoRootInput: string, missionId: string, workerId: string, gitOptions: GitOptions = {}): Promise<WorkerWorktree> {
   checkMissionId(missionId)
   checkWorkerId(workerId)
   const repoRoot = resolveRepoRoot(repoRootInput)
-  return runGitOp(createWorkerWorktreeOp(repoRoot, missionId, workerId))
+  return runGitOp(createWorkerWorktreeOp(repoRoot, missionId, workerId), gitOptions)
 }
 
 function* createWorkerWorktreeOp(repoRoot: string, missionId: string, workerId: string): GitOp<WorkerWorktree> {
@@ -1166,6 +1188,16 @@ export async function abortAndCleanupWorker(
   return { ...(partialDiff === undefined ? {} : { partialDiff }), ...(await runGitOp(removeWorkerOp(repoRoot, missionId, workerId))) }
 }
 
+/**
+ * E4.2 (#40): removes the worker's worktree and branch without saving a partial diff: the fallback
+ * when abortAndCleanupWorker cannot read the worktree (a setup killed half way). Never touches staging.
+ */
+export async function removeWorkerWorktree(repoRootInput: string, missionId: string, workerId: string, gitOptions: GitOptions = {}): Promise<{ removedWorktree: boolean; deletedBranch: boolean }> {
+  checkMissionId(missionId)
+  checkWorkerId(workerId)
+  return runGitOp(removeWorkerOp(resolveRepoRoot(repoRootInput), missionId, workerId), gitOptions)
+}
+
 /** Removes `.swarm/wt/_staging`; deletes `swarm/<mission_id>` only when asked. */
 export async function teardownStagingWorktree(
   repoRootInput: string,
@@ -1391,7 +1423,7 @@ export function stagingMerges(repoRootInput: string, missionId: string, baseComm
   return runGitOp(stagingMergesOp(resolveRepoRoot(repoRootInput), missionId, baseCommit, recorded), gitOptions)
 }
 
-const MERGE_SUBJECT = /^merge ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) \(([A-Za-z0-9][A-Za-z0-9_-]{0,63})\)$/
+const MERGE_SUBJECT = /^merge ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) \(([A-Za-z0-9][A-Za-z0-9_-]{0,63}|[A-Za-z0-9][A-Za-z0-9_-]{0,47}\.a[1-9]\d{0,8})\)$/
 
 function* stagingMergesOp(repoRoot: string, missionId: string, baseCommit: string, recorded: readonly string[]): GitOp<StagingMerge[]> {
   const out = yield* gitOp(repoRoot, ['log', '--merges', '--reverse', '--format=%H%x00%T%x00%P%x00%s', '--end-of-options', `${baseCommit}..refs/heads/${stagingBranchName(missionId)}`])
@@ -1414,7 +1446,7 @@ export type MergeProof = { ok: true } | { ok: false; why: string }
 /**
  * #12: whether an unrecorded staging merge is provably the supervisor's merge of `task`'s own commit,
  * exactly as mergeWorkerIntoStaging makes it, so recovery may adopt it instead of refusing it:
- *   - its subject names the task and its worker, and it lies on swarm/<id>'s first-parent line;
+ *   - its subject names the task and its worker (the plan's, or an attempt `<task>.a<n>`), and it lies on swarm/<id>'s first-parent line;
  *   - its second parent is the task commit commitWorkerEditTargets makes: one parent (a commit of
  *     swarm/<id>, the worker's fork point), the supervisor's identity and the task's subject, and
  *     changes that are not empty and stay inside the task's edit targets;
@@ -1428,7 +1460,9 @@ export function proveStagingMerge(repoRootInput: string, missionId: string, base
 
 function* proveStagingMergeOp(repoRoot: string, missionId: string, baseCommit: string, merge: StagingMerge, task: TaskPacket, verifyOutputs: boolean): GitOp<MergeProof> {
   const no = (why: string): MergeProof => ({ ok: false, why })
-  if (merge.taskId !== task.task_id || merge.workerId !== task.worker_id) return no('its subject does not name the task and its worker')
+  // E4.2 (#40): the worker is the plan's, or one of the task's own attempt-scoped workers.
+  const ownWorker = merge.workerId === task.worker_id || parseAttemptWorkerId(merge.workerId)?.taskId === task.task_id
+  if (merge.taskId !== task.task_id || !ownWorker) return no('its subject does not name the task and its worker')
   if (isReadOnlyTask(task)) return no('a read-only task never merges')
   const [ours, theirs, ...more] = merge.parents
   if (ours === undefined || theirs === undefined || more.length > 0) return no('it does not have exactly two parents')
