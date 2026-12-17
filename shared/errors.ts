@@ -147,6 +147,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'INVALID_ANCHOR',
     'INVALID_MANIFEST',
     'INVALID_PRIORITY_INPUT',
+    // The milestone batcher got a ticket twice or a malformed predicted-files/size hint (#74).
+    'INVALID_BATCH_INPUT',
     'INVALID_RECEIPT',
     'INVALID_RUN_ID',
     'INVALID_TASK',
