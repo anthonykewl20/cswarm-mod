@@ -69,6 +69,32 @@ Batches by non-overlapping files:
 - 4E: #131, #61, #130
 | Issue | PR | Merge commit |
 |---|---|---|
+| #11 | #145 | f579564 |
+| #25 | #146 | 1bbf347 |
+| #10 | #148 | 9186fff |
+| #20 | #149 | ca30fcc |
+| #19 | #151 | 67334b0 |
+| #30 | #152 | 5034f61 |
+| #139 | #153 | 5f0f5bd |
+| #84 | #154 | f673df4 |
+| (gate) partial-diff racy index copy | #155 | c4326e5 |
+| #135 | #156 | f28e22f |
+| #34 | #157 | 4d0473b |
+| #130 | #158 | 5704248 |
+| #103 | #159 | 5ab8e21 |
+| #140 | #160 | fb7e6da |
+| #131 | #161 | 8841159 |
+| #150 | #163 | ca5720e |
+| #61 | #164 | 39a1972 |
+| #162 | #165 | 3b4536d |
+| #147 | #166 | 585522f |
+
+End of wave 4 on 585522f: `npm run check` exit 0 (vitest 2682); `review:check` PASS 23/23. No epic complete (E3 #16 waits on #22).
+
+### Wave 5 (ready: #12, #14, #15, #22, #26, #27, #28, #35, #37, #39, #62, #63, #72, #99)
+
+| Issue | PR | Merge commit |
+|---|---|---|
 
 ## Decisions
 - **W1-D1 (#5):** `MISSION_HASH_MISMATCH` is PREREQUISITE (a stale approval; the user re-approves).
@@ -104,3 +130,8 @@ Batches by non-overlapping files:
   - Global caches (`XDG_CACHE_HOME`, npm, yarn and composer, `HOME`) stay shared. Overriding them hid Playwright browsers and the npx cache.
   - Split out: #139 (Vite and Vitest `cacheDir`) and #140 (read-only linked dependency dirs; Linux has no `lchmod`, and the user's real `node_modules` must not change).
 - **W3-D8 (wave boundary):** prose-pin batches #129 (e) and #130 (f) are split follow-ups of #115, carried into wave 4. Wave 3 closes on its original ready set.
+- **W4-D1 (#30 split):** precision telemetry, `supervisor-cli stats` and reviewer-prompt advisories moved to #147 (blocked by #30, #19); about 10 files in all. #30 keeps only the three heuristics as advisories. Quoted mission literals still refuse (`plan-prep.ts` `QUOTED`); heuristic ones become advisories.
+- **W4-D2 (#135 split):** the issue already planned two PRs. #135 keeps `worktree-manager.ts` and `board-store.ts`. The other modules (`support.ts`, `transport.ts`, `verify-ledger.ts`, `cli.ts`) are #150, blocked by #135 and #19.
+- **W4-D3 (#34 kept whole at 8 files):** raising `maxTurns` to 40/16 would have pushed the turn-derived reserve above the soft cap, so the reserve rule had to move off `maxTurns` (schemas, measure-task, analyze-telemetry). It is one behaviour, so it lands as one PR. The reserve stays at 73,152 (Sonnet) and 20,192 (Haiku), so admission numbers do not change.
+- **W4-D4 (#140 detect-and-refuse):** worker worktrees cannot make the linked dependency dirs read-only without privileges, so a write into them is detected (`DEPENDENCY_DIR_WRITE`, TASK_FAULT, re-runnable) rather than prevented. Deep in-place rewrites and the pnpm store are documented blind spots.
+- **W4-D5 (#150 → #162):** the swarm-engine `support.git()` write calls stayed sync, because #131 was editing that file. They were filed as #162 (E3.5d), blocked by #150.
