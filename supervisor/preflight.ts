@@ -9,7 +9,7 @@ import { UNTRACKED_ENV_NOTE, formatPreflightAdvisory, preflightAdvisories, prefl
 import { estimateTokensOfBytes } from '../shared/edit-slices'
 import { UNSLICEABLE_FILE_TOKENS, buildSymbolMap, formatSymbolMap, needsSliceMap, unsliceableReason } from '../shared/symbol-index'
 import type { PreflightFailure, PreflightPlan } from '../shared/preflight'
-import { runGhRead } from './gh-read'
+import { runGhReadJson } from './gh-read'
 import type { GhExec } from './gh-read'
 import { discoverRepoProfile } from './repo-profile'
 import { scrubSecrets } from './scrub'
@@ -493,17 +493,12 @@ async function hydrateAt(repoRoot: string, input: unknown, extras: PreflightExtr
   const failures: PreflightFailure[] = []
   const ghUser = discoverRepoProfile(repoRoot).defaultGhUser
   for (const n of tickets.filter(t => !documented.has(t))) {
-    const out = await runGhRead({ repoRoot, args: ['issue', 'view', String(n), '--json', 'number,title,state,labels,body'], maxOutputBytes: TICKET_FETCH_MAX_BYTES, ...(ghUser === undefined ? {} : { ghUser }), ...(deps.exec === undefined ? {} : { exec: deps.exec }), ...(deps.env === undefined ? {} : { env: deps.env }) })
-    let parsed: Record<string, unknown> | undefined
-    if (out.ok) {
-      try {
-        parsed = JSON.parse(out.output) as Record<string, unknown>
-      } catch {
-        parsed = undefined
-      }
-    }
+    // #193: parsed before it is scrubbed (runGhReadJson), so a secret-like string in a body can no
+    // longer eat the JSON's quotes; every string of the answer is scrubbed after the parse.
+    const out = await runGhReadJson({ repoRoot, args: ['issue', 'view', String(n), '--json', 'number,title,state,labels,body'], maxOutputBytes: TICKET_FETCH_MAX_BYTES, ...(ghUser === undefined ? {} : { ghUser }), ...(deps.exec === undefined ? {} : { exec: deps.exec }), ...(deps.env === undefined ? {} : { env: deps.env }) })
+    const parsed = out.ok && typeof out.value === 'object' && out.value !== null && !Array.isArray(out.value) ? (out.value as Record<string, unknown>) : undefined
     if (parsed === undefined || typeof parsed.title !== 'string') {
-      const why = out.ok ? 'gh answered no issue JSON' : `${out.code}: ${out.message}`
+      const why = out.ok || out.code === 'GH_ANSWER_INVALID' ? 'gh answered no issue JSON' : `${out.code}: ${out.message}`
       failures.push({ code: 'PREFLIGHT_UNRESOLVED_TICKETS', detail: `#${n} could not be fetched (${why}) and spec_file has no heading for it` })
       continue
     }
