@@ -120,9 +120,9 @@ function partitionGapOf(message: string | undefined): { task: string; advice: st
   const m = /^(\S+): error_partition has no "otherwise:" rule for the errors it does not name(?:; (fix the spec_card .+))?$/.exec(message ?? '')
   return m === null ? null : { task: m[1] as string, advice: m[2] ?? null }
 }
-/** PLAN_CHECK_MISSING_SEAM's import lead `<task>: <file> imports <imported>, which <owner> edits in an earlier wave, but ...`. */
+/** PLAN_CHECK_MISSING_SEAM's import lead `<task>: <file> imports <imported>, which its dependency <owner> edits, but ...`. */
 function seamGapOf(message: string | undefined): { task: string; file: string; imported: string; owner: string } | null {
-  const m = /^(\S+): (\S+) imports (\S+), which (\S+) edits in an earlier wave, but /.exec(message ?? '')
+  const m = /^(\S+): (\S+) imports (\S+), which its dependency (\S+) edits, but /.exec(message ?? '')
   return m === null ? null : { task: m[1] as string, file: m[2] as string, imported: m[3] as string, owner: m[4] as string }
 }
 /** `PLAN_NOT_WRITTEN: <head>; last refusal (turn t of m, <run>): <CODE>: <text>`, read as the refusal's parts. */

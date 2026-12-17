@@ -145,9 +145,9 @@ const seamIssues = (issues: readonly PlanIssue[]) => issues.filter(issue => issu
 // #130 (design §3.13): plan-check refusals are asserted by the fields they carry. Each reader is
 // anchored and strict: text of another shape reads as nothing, so the test fails.
 
-/** Each import seam gap `[CODE: ]<task>: <file> imports <imported>, which <owner> edits in an earlier wave,` in a text. */
+/** Each import seam gap `[CODE: ]<task>: <file> imports <imported>, which its dependency <owner> edits,` in a text. */
 const importSeamsOf = (text: string | undefined): { code: string | null; task: string; file: string; imported: string; owner: string }[] =>
-  [...(text ?? '').matchAll(/(?:\b(PLAN_CHECK_[A-Z_]+): )?\b(T\d+): (\S+) imports (\S+), which (T\d+) edits in an earlier wave,/g)].map(m => ({ code: m[1] ?? null, task: m[2] as string, file: m[3] as string, imported: m[4] as string, owner: m[5] as string }))
+  [...(text ?? '').matchAll(/(?:\b(PLAN_CHECK_[A-Z_]+): )?\b(T\d+): (\S+) imports (\S+), which its dependency (T\d+) edits,/g)].map(m => ({ code: m[1] ?? null, task: m[2] as string, file: m[3] as string, imported: m[4] as string, owner: m[5] as string }))
 /** The `<SPEC_CARD>` boundary rows `- <case>[ [<kind>]]: <input> => <expected>`. */
 const boundaryRowsOf = (block: string): { case: string; kind: string | null; input: string; expected: string }[] =>
   block.split('\n').flatMap(line => {
@@ -583,11 +583,14 @@ describe('seams only for source code: a shared doc or manifest never needs a sea
   })
 
   // F1.
-  it('README.md, CHANGELOG.md, package.json, lockfiles, json and yml are never a seam, with or without depends_on', () => {
+  it('README.md, CHANGELOG.md, package.json, lockfiles, json and yml are never a seam, by wave or by depends_on', () => {
+    // #69: an old-style wave placement, which the check now ignores.
+    const waves = new Map([['T1', 1], ['T2', 2]])
+    const byWave = { waveOf: (id: string) => waves.get(id) }
     for (const shared of ['CHANGELOG.md', 'README.md', 'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'config/app.json', 'docker-compose.yml', 'docs/guide.mdx']) {
       const t1 = checkTask('T1', { edit_targets: ['apps/api/status.js', shared] })
       const free = checkTask('T2', { edit_targets: ['apps/api/other.js', shared] })
-      expect(planCheck({ tasks: [t1, free], missionLiterals: [] }), `${shared} without depends_on`).toEqual([])
+      expect(planCheck({ tasks: [t1, free], missionLiterals: [], ...byWave }), `${shared} by wave`).toEqual([])
       const dependent = checkTask('T2', { depends_on: ['T1'], edit_targets: ['apps/api/other.js', shared] })
       expect(planCheck({ tasks: [t1, dependent], missionLiterals: [] }), `${shared} by depends_on`).toEqual([])
     }
@@ -597,7 +600,10 @@ describe('seams only for source code: a shared doc or manifest never needs a sea
   it('a shared source file is a seam through depends_on only; a later wave alone is not (eca6705 behaviour)', () => {
     const t1 = checkTask('T1', { edit_targets: ['src/store.ts'] })
     const free = checkTask('T2', { edit_targets: ['src/store.ts'] })
-    expect(planCheck({ tasks: [t1, free], missionLiterals: [] })).toEqual([])
+    // #69: an old-style wave placement, which the check now ignores.
+    const waves = new Map([['T1', 1], ['T2', 2]])
+    const byWave = { waveOf: (id: string) => waves.get(id) }
+    expect(planCheck({ tasks: [t1, free], missionLiterals: [], ...byWave })).toEqual([])
     const dependent = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/other.ts'], read_only_refs: ['src/store.ts'] })
     expect(codesOf(planCheck({ tasks: [t1, dependent], missionLiterals: [] }))).toEqual(['PLAN_CHECK_MISSING_SEAM'])
   })
@@ -1191,7 +1197,10 @@ describe('plant survivors of round 2 are now caught', () => {
   it('a task outside the depends_on closure is never upstream', () => {
     const up = checkTask('T1', { edit_targets: ['packages/core/store.js'] })
     const down = checkTask('T3', { edit_targets: ['apps/api/handler.js'] })
-    expect(planCheck({ tasks: [up, down], missionLiterals: [], importsOf: () => ['packages/core/store.js'] })).toEqual([])
+    // An old-style wave placement that puts T1 before T3 is ignored.
+    const waves = new Map([['T1', 1], ['T3', 2]])
+    const byWave = { waveOf: (id: string) => waves.get(id) }
+    expect(planCheck({ tasks: [up, down], missionLiterals: [], importsOf: () => ['packages/core/store.js'], ...byWave })).toEqual([])
   })
 
   // P33; #69: the board's waves are not a dependency, so a wave-only import is no seam at spawn either.
@@ -1211,6 +1220,7 @@ describe('plant survivors of round 2 are now caught', () => {
     // The plan check passes, so admission reaches the next step, which this fixture leaves unset (no staging worktree).
     const refused = await admitEdited(repo.root, file, 'T2', 2)
     expect(refused?.code, refused?.message).toBe('STAGING_BRANCH_MISSING')
+    expect(refused?.message).not.toContain('MISSING_SEAM')
   })
 
   // P32; #69: a merged task outside the depends_on closure is no seam for a replanned task.

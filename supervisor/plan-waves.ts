@@ -774,8 +774,7 @@ function packedOrUndefined(tasks: readonly Candidate[], maxPerWave: number, admi
 /**
  * The plan check over `tasks`. A replan passes the merged waves' packets as `merged`: they resolve
  * depends_on seams and count toward the mission literals, but only the new tasks are reported.
- * `waves` (v0.1.16 audit) is the packing about to be written: merged tasks sit before its wave 1,
- * and the seam check follows 1-hop imports into files an earlier wave edits.
+ * #69: no packing is passed; the seam check follows 1-hop imports into files a dependency edits.
  */
 function checkedOf(tasks: readonly Candidate[]): PlanCheckTask[] {
   return tasks.map(task => ({
