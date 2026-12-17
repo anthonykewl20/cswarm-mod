@@ -111,7 +111,9 @@ describe('ticket lifecycle projection', () => {
     await expectFailure(() => model.moveTicket(99, 'READY'), 'INVALID_EVENT', 'SYSTEMIC')
     await expectFailure(() => model.importTicket(ticket(74, { deps: [74] })), 'INVALID_EVENT', 'SYSTEMIC')
     await expectFailure(() => model.create('m2', 'again'), 'INVALID_EVENT', 'SYSTEMIC')
+    await expectFailure(() => model.assignBatch([72, 99], 'b1'), 'INVALID_EVENT', 'SYSTEMIC')
     expect(sink.events.length).toBe(written)
+    expect(model.ticket(99)).toBeUndefined()
     expect(model.ticket(72)?.status).toBe('PENDING')
   })
 
@@ -136,6 +138,7 @@ describe('ticket lifecycle projection', () => {
     const imported = ev(2, 'TICKET_IMPORTED', { ...ticket(72) })
     await expectFailure(() => project([created, imported, ev(3, 'TICKET_STATUS', { number: 72, from: 'READY', to: 'PLANNING' })]), 'INVALID_EVENT', 'SYSTEMIC')
     await expectFailure(() => project([created, imported, ev(3, 'TICKET_STATUS', { number: 72, from: 'PENDING', to: 'IN_QUEUE' })]), 'INVARIANT', 'INVARIANT')
+    await expectFailure(() => project([created, ev(2, 'MILESTONE_STATUS', { from: 'RUNNING', to: 'APPROVED' })]), 'INVALID_EVENT', 'SYSTEMIC')
   })
 
   it('is pure: a frozen ledger and event are never changed', () => {
