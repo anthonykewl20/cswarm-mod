@@ -3,14 +3,14 @@
 // OUTCOME_MATRIX events on the board log, read back through the projection. A resumed run hands
 // the seam check and the reviewer the same input as an uninterrupted one, and no PASS row is made
 // up for an earlier wave. Injected count_tokens fetch and clock: no model and no network.
-import { readFileSync, rmSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import type { CswarmEvent } from '../shared/events'
 import type { SwarmEvent } from '../shared/schemas'
-import { appendBoardFacts, boardLogDir, projectBoardLog, projectionCachePath } from '../supervisor/board-store'
-import { lastEventSeq } from '../supervisor/kernel/log'
+import { appendBoardFacts, boardLogDir, boardPath, projectBoardLog, projectionCachePath, readBoard } from '../supervisor/board-store'
+import { lastEventSeq, openEventLog } from '../supervisor/kernel/log'
 import { OUTCOME_MATRIX_KIND, ProjectionError, TASK_SIGNALS_KIND, emptyExecutorFacts, project, reduceExecutorFacts } from '../supervisor/kernel/project'
 import type { FetchLike } from '../supervisor/measure-task'
 import type { ActivityClock } from '../supervisor/runtime/activity'
@@ -202,5 +202,36 @@ describe('#15 a resumed run reads back the facts an uninterrupted run kept in me
     const cache = JSON.parse(readFileSync(projectionCachePath(repo.root), 'utf8')) as { seq: number }
     expect(cache.seq).toBe(head + 1)
     expect(projectBoardLog(repo.root).executor_facts.signals.T9?.files_changed).toEqual(['src/z.js'])
+  })
+
+  it('appendBoardFacts leaves a stale projection cache behind, so reads replay the log, not a stray board.json', { timeout: SLOW }, async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const counts = switchable()
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]) })
+    const run = await engineOf(repo.root, transport, counts, []).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    expect(run.status, run.reason).toBe('DONE')
+    const cacheSeq = () => (JSON.parse(readFileSync(projectionCachePath(repo.root), 'utf8')) as { seq: number }).seq
+    const signal = (n: number) => ({ kind: TASK_SIGNALS_KIND, key: `task_signals:r-test:s${n}`, data: { task_id: `T${n}`, files_changed: [] } })
+    const logged = readBoard(repo.root)
+
+    // board.json edited behind the log's back: its sha no longer matches the cache.
+    const head = lastEventSeq(boardLogDir(repo.root))
+    expect(cacheSeq()).toBe(head)
+    writeFileSync(boardPath(repo.root), JSON.stringify({ ...logged, base_branch: 'stray-edit' }, null, 2))
+    appendBoardFacts(repo.root, 'r-test', [signal(1)])
+    expect.soft(cacheSeq()).toBe(head)
+    expect([readBoard(repo.root).base_branch, logged.base_branch === 'stray-edit']).toEqual([logged.base_branch, false])
+
+    // A log event the cache never saw: the cache is behind the head before the append.
+    const lagging = cacheSeq()
+    const log = openEventLog(boardLogDir(repo.root), { runId: 'r-test' })
+    try {
+      log.append(signal(2))
+    } finally {
+      log.close()
+    }
+    appendBoardFacts(repo.root, 'r-test', [signal(3)])
+    expect(cacheSeq()).toBe(lagging)
+    expect(lastEventSeq(boardLogDir(repo.root))).toBeGreaterThan(lagging)
   })
 })
