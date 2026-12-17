@@ -5,6 +5,7 @@
 //   check-approval --repo <path> --mission-hash <sha256>
 //   scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]
 //   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]
+//   resume --repo <path> [--offline-fallback]   (run --from-board and run --rerun-failed are its aliases)
 //   status --repo <path> [--json]
 //   abort --repo <path> [--json]
 //   reset --repo <path> [--force] [--json]
@@ -69,6 +70,7 @@ export const USAGE = [
   '       supervisor-cli check-approval --repo <path> --mission-hash <sha256>',
   '       supervisor-cli scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]',
   '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]',
+  '       supervisor-cli resume --repo <path> [--offline-fallback]',
   '       supervisor-cli status --repo <path> [--json]',
   '       supervisor-cli abort --repo <path> [--json]',
   '       supervisor-cli reset --repo <path> [--force] [--json]',
@@ -365,12 +367,12 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       write(result)
       return result.ok ? 0 : 1
     }
-    if (command === 'run') {
-      const { rest: valued, on } = takeSwitches(rest, ['--from-board', '--rerun-failed', '--offline-fallback'])
-      const flags = parseFlags(valued, ['--repo', '--mission', '--approved-hash'], ['--repo'])
-      const fromBoard = on.has('--from-board')
-      const rerun = on.has('--rerun-failed')
-      if ([fromBoard, rerun, flags['--mission'] !== undefined].filter(Boolean).length !== 1) throw new CswarmError('USAGE', 'run needs exactly one of --mission, --from-board or --rerun-failed')
+    if (command === 'run' || command === 'resume') {
+      const { rest: valued, on } = takeSwitches(rest, command === 'resume' ? ['--offline-fallback'] : ['--from-board', '--rerun-failed', '--offline-fallback'])
+      const flags = parseFlags(valued, command === 'resume' ? ['--repo'] : ['--repo', '--mission', '--approved-hash'], ['--repo'])
+      // #13: --from-board and --rerun-failed are aliases of resume, the one replay path (removed in E14).
+      const resume = command === 'resume' || on.has('--from-board') || on.has('--rerun-failed')
+      if (command === 'run' && [on.has('--from-board'), on.has('--rerun-failed'), flags['--mission'] !== undefined].filter(Boolean).length !== 1) throw new CswarmError('USAGE', 'run needs exactly one of --mission, --from-board or --rerun-failed')
       if (flags['--approved-hash'] !== undefined && flags['--mission'] === undefined) throw new CswarmError('USAGE', '--approved-hash goes with --mission')
       // #84 (audit F5): the approved plan is checked before the engine exists, so a swapped proposal starts nothing.
       const approved = flags['--approved-hash'] === undefined ? undefined : approvedMission(flags['--repo'] as string, readMissionInput(flags['--mission'] as string), flags['--approved-hash'])
@@ -387,7 +389,7 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
           saveTerminalEvent(resolveRepoRoot(flags['--repo'] as string), event)
         },
       })
-      const result = rerun ? await engine.rerunFailed() : fromBoard ? await engine.runFromBoard() : await engine.runMission(approved ?? unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
+      const result = resume ? await engine.resume() : await engine.runMission(approved ?? unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
       write({ result: { status: result.status, ...(result.reason === undefined ? {} : { reason: result.reason }) } })
       return result.status === 'DONE' || result.status === 'NEEDS_USER' ? 0 : 1
     }
