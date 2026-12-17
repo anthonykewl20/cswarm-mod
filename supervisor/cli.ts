@@ -14,6 +14,7 @@
 //   audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]
 //   verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]
 //   mine-lints --repo <path> [--json]
+//   stats --repo <path> [--json]
 //   plan-prep --repo <path> [--mission <json-path | ->] [--json]
 //   lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]
 import { execFileSync } from 'node:child_process'
@@ -36,6 +37,7 @@ import { runGhRead } from './gh-read'
 import { auditDevopsFiles, formatAuditDigest } from './workflow-audit'
 import { verifyMain } from './verify-ledger'
 import { mineLintProposals } from './mine-lints'
+import { advisoryStats, formatAdvisoryStats } from './advisory-stats'
 import { appendModDebugLog, parseModDebugBatch } from './mod-debug-log'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
@@ -70,6 +72,7 @@ export const USAGE = [
   '       supervisor-cli audit-workflows --repo <path> [--files-json <json>] [--json] [--no-linters] [--strict]',
   '       supervisor-cli verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]',
   '       supervisor-cli mine-lints --repo <path> [--json]',
+  '       supervisor-cli stats --repo <path> [--json]',
   '       supervisor-cli plan-prep --repo <path> [--mission <json-path | ->] [--json]',
   '       supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]',
 ].join('\n')
@@ -456,6 +459,16 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       const mined = mineLintProposals(resolveRepoRoot(flags['--repo'] as string))
       if (on.has('--json')) write({ ok: true, proposals: mined.proposals, lines: mined.lines })
       else process.stdout.write(`${mined.lines.join('\n')}\n`)
+      return 0
+    }
+    if (command === 'stats') {
+      // $0, offline, read-only (v0.2 E10.7b, #147): each advisory rule's precision, from
+      // .swarm/telemetry/advisories.jsonl against outcomes.jsonl. Never writes a file.
+      const { rest: valued, on } = takeSwitches(rest, ['--json'])
+      const flags = parseFlags(valued, ['--repo'], ['--repo'])
+      const stats = advisoryStats(resolveRepoRoot(flags['--repo'] as string))
+      if (on.has('--json')) write({ ok: true, advisories: stats.advisories, malformed_lines: stats.malformed_lines, rules: stats.rules })
+      else process.stdout.write(`${formatAdvisoryStats(stats).join('\n')}\n`)
       return 0
     }
     if (command === 'plan-prep') {

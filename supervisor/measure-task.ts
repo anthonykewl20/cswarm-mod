@@ -65,6 +65,7 @@ import { ErrorClass } from '../shared/errors'
 import { DOWNGRADED_ONE_WAY_DOOR_RULE, SLICE_WINDOW_FILE_MIN_TOKENS, SLICE_WINDOW_TOO_WIDE, SLICE_WINDOW_TOO_WIDE_RULE, WORKLOAD_RULES, evaluateRule, isBlocking, sliceWindowTooWideMessage } from './gates/rules'
 import type { PlanCheckTask, RuleFinding, SliceWindowFact, WorkloadFacts } from './gates/rules'
 import { repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
+import { boardMissionId, recordAdvisories } from './advisory-stats'
 import { buildSymbolMap } from '../shared/symbol-index'
 import { TIER_SYSTEM_PROMPTS, TIER_TOOLS, fileFooter, fileHeader, reservePlaceholder, taskFraming, workerHeaderMaxTokens } from './tier-prompts'
 import type { FileMode } from './tier-prompts'
@@ -370,9 +371,11 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   // is refused here, while the planner still measures, never first on its last plan_waves turn.
   // v0.2 E10.1: the registry's door rule, the one plan_waves and the spawn gate run.
   const warnings: string[] = []
+  // E10.7b (#147): the advisory rules that fired, recorded in the advisory telemetry when the task is admitted.
+  const fired: string[] = []
   if (specCard?.door_type === 'two_way') {
     const task = { task_id: typeof (raw as Record<string, unknown>).task_id === 'string' ? ((raw as Record<string, unknown>).task_id as string) : 'candidate', edit_targets: manifest.edit_targets, contract: manifest.contract, spec_card: specCard }
-    enforce(evaluateRule(DOWNGRADED_ONE_WAY_DOOR_RULE, { task: task as PlanCheckTask, ctx: { oneWaySignals: repoOneWaySignals(root), refactorDoorSignals: repoRefactorDoorSignals(root) } }), warnings, ', then measure again')
+    enforce(evaluateRule(DOWNGRADED_ONE_WAY_DOOR_RULE, { task: task as PlanCheckTask, ctx: { oneWaySignals: repoOneWaySignals(root), refactorDoorSignals: repoRefactorDoorSignals(root) } }), warnings, fired, ', then measure again')
   }
   const reader: RepoReader = options.commit === undefined ? new WorkingTreeReader(root) : new GitObjectReader(root, gitHead)
 
@@ -530,7 +533,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const card = specCard === undefined ? '' : renderSpecCardBlock(specCard)
   if (card !== '') pieces.push({ kind: 'spec_card', spec: SPEC_CARD_SPEC, bytes: Buffer.byteLength(card, 'utf8'), tokens: 0, content: card, frame: '', cacheKey: sha256Hex(card) })
   // v0.1.17 audit: a half-file window is not a slice, whether or not it fits the budget.
-  enforce(evaluateRule(SLICE_WINDOW_TOO_WIDE_RULE, { taskId, windows: sliceWindows }), warnings)
+  enforce(evaluateRule(SLICE_WINDOW_TOO_WIDE_RULE, { taskId, windows: sliceWindows }), warnings, fired)
 
   // v0.1.17: the <EDIT_SLICES> block workerMessage injects for a sliced task, byte for byte.
   const slicesBlock = renderEditSlicesBlock(editSlices, path => (files.has(path) ? lineStarts((files.get(path) as Loaded).text).length : 0))
@@ -687,7 +690,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     maxInitialAllowed,
     crowdedSplitAdvice: CROWDED_SPLIT_ADVICE,
   }
-  for (const entry of WORKLOAD_RULES) enforce(evaluateRule(entry, workload), warnings)
+  for (const entry of WORKLOAD_RULES) enforce(evaluateRule(entry, workload), warnings, fired)
   const breakdown: MeasuredPiece[] = pieces
     .map(({ content: _content, frame: _frame, cacheKey: _cacheKey, ...piece }) => piece)
     .sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes || compareCodeUnits(a.spec, b.spec))
@@ -735,6 +738,8 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
   const receiptsDir = join(swarmDir, 'receipts')
   mkdirSync(receiptsDir, { recursive: true, mode: 0o700 })
   writeFileAtomic(join(receiptsDir, `${receiptHash}.json`), `${canonicalJson(receipt)}\n`)
+  const rawTaskId = (raw as { task_id?: unknown }).task_id
+  if (fired.length > 0) recordAdvisories(root, boardMissionId(root), fired.map(rule_id => ({ rule_id, ...(typeof rawTaskId === 'string' && rawTaskId !== '' ? { task_id: rawTaskId } : {}) })))
   return receipt
 }
 
@@ -788,10 +793,11 @@ const CROWDED_SPLIT_ADVICE =
   'split it by behavior, each task keeping its source slice and the test that proves it; put new tests in a new test file rather than the existing monolith test file (never split a bugfix from its test: the test must fail on the base without the fix), then measure each'
 
 /** A registry finding: an invariant refuses the measure (its id is the code); an advisory one is a warning. */
-function enforce(finding: RuleFinding | undefined, warnings: string[], suffix = ''): void {
+function enforce(finding: RuleFinding | undefined, warnings: string[], fired: string[], suffix = ''): void {
   if (finding === undefined) return
   if (isBlocking(finding)) throw new CswarmError(finding.id, `${finding.message}${suffix}`)
   warnings.push(`${finding.id}: ${finding.message}`)
+  fired.push(finding.id)
 }
 
 /**

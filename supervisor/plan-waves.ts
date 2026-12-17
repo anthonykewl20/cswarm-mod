@@ -47,6 +47,7 @@ import { constraintsWaiveGate, isTestFilePath } from './anti-slack'
 import type { EditSlices } from '../shared/edit-slices'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
+import { recordAdvisories } from './advisory-stats'
 import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, planCheck, planCheckAdvisories, planCheckWarnings } from './plan-check'
 import type { PlanCheckTask, PlanWarning } from './plan-check'
 import { missionCommandsOf, missionCorpusOf, missionLiteralSetsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
@@ -783,10 +784,12 @@ function checkedOf(tasks: readonly Candidate[]): PlanCheckTask[] {
 
 /**
  * F8 + D4: the plan's non-blocking warnings (literal spray, then the findings of rules the registry
- * marks advisory), each ending with what to do; `{}` when there are none.
+ * marks advisory), each ending with what to do; `{}` when there are none. E10.7b (#147): each one is
+ * recorded in the advisory telemetry for the mission's run.
  */
-function michelinPlanWarnings(tasks: readonly Candidate[], advisories: readonly PlanWarning[] = []): { warnings?: PlanWarning[] } {
+function michelinPlanWarnings(root: string, missionId: string, tasks: readonly Candidate[], advisories: readonly PlanWarning[] = []): { warnings?: PlanWarning[] } {
   const warnings = [...planCheckWarnings({ tasks: checkedOf(tasks) }), ...advisories].map(item => ({ ...item, message: `${item.message}; the plan is written: to apply this, fix those spec_cards, re-measure and plan_waves again` }))
+  recordAdvisories(root, missionId, warnings.map(item => ({ rule_id: item.code, ...(item.task_id === undefined ? {} : { task_id: item.task_id }) })))
   return warnings.length === 0 ? {} : { warnings }
 }
 
@@ -1079,7 +1082,7 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number)
     board_path: boardPath,
     packets_path: packetsPath,
     plan_path: planPath,
-    ...michelinPlanWarnings(tasks, michelin.advisories),
+    ...michelinPlanWarnings(root, board.mission.mission_id, tasks, michelin.advisories),
   }
 }
 
@@ -1265,7 +1268,7 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
         reviewer_id: wave.reviewer_id,
       })),
       removed_task_ids: removed.filter(id => !byId.has(id)),
-      ...michelinPlanWarnings(tasks, michelin.advisories),
+      ...michelinPlanWarnings(root, previous.mission.mission_id, tasks, michelin.advisories),
     }
   })
 }

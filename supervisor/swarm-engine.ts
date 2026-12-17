@@ -154,6 +154,7 @@ import { rowSeamDeferral, waveSeamTargets } from './seam-deferral'
 import type { SeamPlanTask } from './seam-deferral'
 import { loadVerifiedPackets, writeBoundPackets } from './packet-store'
 import type { VerifiedPackets } from './packet-store'
+import { taskAdvisories } from './advisory-stats'
 import { planWaves, receiptPath, replanRemainingWaves, workerIdOf } from './plan-waves'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
 import type { VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
@@ -5044,6 +5045,8 @@ export class SwarmEngine {
         const assumptions = this.taskSignals.get(id)?.assumptions ?? []
         return assumptions.length === 0 ? [] : [{ task_id: id, assumptions }]
       }),
+      // #147: the plan advisories recorded for this run's wave tasks (taskAdvisories never throws).
+      advisories: taskAdvisories(this.repoRoot, this.missionId, entry.task_ids, this.runBase.seq),
     })
     if (prompt.current_wave_too_large) {
       throw new Stop('BLOCKED', `REVIEW_DIFF_TOO_LARGE: wave ${wave}'s own diff is ${prompt.current_wave_diff_bytes} bytes, over the reviewer's 160,000-byte inline limit`)

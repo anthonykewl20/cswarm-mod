@@ -64,6 +64,9 @@ export function evaluateRule<F, D>(entry: Rule<F, D>, facts: F): RuleFinding | u
 /** An invariant finding refuses; an advisory one never does. */
 export const isBlocking = (finding: { kind: RuleKind }): boolean => finding.kind === 'invariant'
 
+/** v0.2 E10.7b (#147): the shape of a rule id (its code), as advisory telemetry and the reviewer prompt accept it. */
+export const ADVISORY_RULE_ID = /^[A-Z][A-Z0-9_]*$/
+
 // ---------------------------------------------------------------------------------------------
 // Rule ids (each defined here only)
 
