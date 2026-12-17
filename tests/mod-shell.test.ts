@@ -3,6 +3,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 
 import { canonicalJson } from '../shared/canonical'
+import { FORCE_RESET_HINT } from '../shared/errors'
 import type { MissionPacket, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
 import { heldAbortHint } from '../shared/status'
 import { classifyBaselineProbe, verifyCmdPitfalls } from '../shared/task-audit'
@@ -1017,11 +1018,16 @@ describe('/swarm-reset and idle disk hydration', () => {
   })
 
   test('a CLI refusal (a live supervisor elsewhere) resets nothing', async ($, on) => {
-    const h = harness(on, { reset: { exitCode: 1, json: { ok: false, error: { code: 'SWARM_ALREADY_RUNNING', message: 'mission csv-export is RUNNING under live supervisor pid 7' } } } })
+    const message = 'mission csv-export is RUNNING under live supervisor pid 7'
+    const h = harness(on, { reset: { exitCode: 1, json: { ok: false, error: { code: 'SWARM_ALREADY_RUNNING', message } } } })
     await start($)
     const refused = await slash($, 'swarm-reset')
     expectNames(refused.text, 'Not', 'reset:', 'SWARM_ALREADY_RUNNING')
     expect(cliOf(h.runs)).toContain('reset')
+    // #207: only an unreadable store gets the force hint; any other refusal reads as the CLI gave it.
+    expect(refused.text).not.toContain('--force')
+    // prose-pin-ok: the whole reply is the contract here: the CLI's refusal, verbatim, with nothing added.
+    expect(refused.text).toBe(`Not reset: SWARM_ALREADY_RUNNING: ${message}`)
   })
 
   // #207: an unreadable store (its board log cannot be replayed either, #208) names the Mod's way out.
@@ -1029,7 +1035,7 @@ describe('/swarm-reset and idle disk hydration', () => {
   for (const code of ['INVALID_BOARD', 'ANCHOR_HASH_TAMPERED']) {
     test(`an unreadable store (${code}): the plain reset names /swarm-reset --force on a line that fits the pane; every line fits the deny-reason width`, async ($, on) => {
       const cause = unreadableCause
-      const h = harness(on, { reset: { exitCode: 1, json: { ok: false, error: { code, message: `${cause}. reset --force moves the unreadable store to .swarm/quarantine/` } } } })
+      const h = harness(on, { reset: { exitCode: 1, json: { ok: false, error: { code, message: `${cause}. ${FORCE_RESET_HINT}` } } } })
       await start($)
       const text = (await slash($, 'swarm-reset')).text ?? ''
       expect(h.runs[h.runs.length - 1]?.slice(2)).toEqual(['reset', '--repo', CWD, '--json'])
@@ -1045,6 +1051,17 @@ describe('/swarm-reset and idle disk hydration', () => {
     })
   }
 
+  test('the CLI sentence is cut from the refusal, even with validator details after it, so it is never said twice', async ($, on) => {
+    const message = `/repo/.swarm/board.json fails validation. ${FORCE_RESET_HINT}: $.status: must be a board status`
+    harness(on, { reset: { exitCode: 1, json: { ok: false, error: { code: 'INVALID_BOARD', message } } } })
+    await start($)
+    const text = (await slash($, 'swarm-reset')).text ?? ''
+    const flat = text.replace(/\s+/g, ' ')
+    expect(flat).not.toContain(FORCE_RESET_HINT)
+    expectNames(flat, 'validation', '$.status:', '/swarm-reset')
+    expect(flat.split('--force').length - 1).toBe(1)
+  })
+
   test('/swarm-reset --force quarantines an unreadable store through the CLI and reports where it went', async ($, on) => {
     const dir = '.swarm/quarantine/20261218T010000Z'
     const h = harness(on, { reset: { json: { ok: true, quarantined: true, quarantine_dir: dir, moved: ['board.json', 'milestones/_board/'], reason: 'INVALID_BOARD: board.json is not valid JSON' } } })
@@ -1058,17 +1075,28 @@ describe('/swarm-reset and idle disk hydration', () => {
   })
 
   test('/swarm-reset --force on a store that healed under the lock moves nothing and says so', async ($, on) => {
-    const h = harness(on, { reset: { json: { ok: true, quarantined: false, moved: [], reason: 'the store reads cleanly now; nothing was moved' } } })
+    // A long reason (a writer healed the store under the lock) wraps like every other reset reply.
+    const reason = 'the store reads cleanly now: the supervisor of mission csv-export rewrote .swarm/board.json and .swarm/milestones/_board/ under the board lock; nothing was moved'
+    const h = harness(on, { reset: { json: { ok: true, quarantined: false, moved: [], reason } } })
     await start($)
     const text = (await slash($, 'swarm-reset', '--force')).text ?? ''
     expect(cliOf(h.runs)).toContain('reset')
     expectNames(text, 'Nothing', 'quarantined:', 'cleanly', '/swarm-reset')
+    for (const line of text.split('\n')) expect(line.length, line).toBeLessThanOrEqual(88)
   })
 
   test('/swarm-reset with any other argument gets its usage and runs no CLI', async ($, on) => {
     const h = harness(on, { reset: resetOk })
     await start($)
     const text = (await slash($, 'swarm-reset', '--purge')).text ?? ''
+    expectNames(text, 'Usage:', '[--force]')
+    expect(cliOf(h.runs)).not.toContain('reset')
+  })
+
+  test('the destructive flag is case-sensitive: /swarm-reset --FORCE gets the usage line and runs no CLI', async ($, on) => {
+    const h = harness(on, { reset: resetOk })
+    await start($)
+    const text = (await slash($, 'swarm-reset', '--FORCE')).text ?? ''
     expectNames(text, 'Usage:', '[--force]')
     expect(cliOf(h.runs)).not.toContain('reset')
   })

@@ -477,6 +477,8 @@ export function buildCodeClasses(groups: Readonly<Record<ErrorClass, readonly st
  * A torn board.json whose board log replays never fails with them: reads rebuild it (#208).
  */
 export const UNREADABLE_STORE_CODES: ReadonlySet<string> = new Set(['INVALID_BOARD', 'ANCHOR_HASH_TAMPERED'])
+/** #207: the CLI's own way out, appended (`<headline>. <hint>`) to a plain `reset`'s refusal of an unreadable store; the Mod swaps it for `/swarm-reset --force`. */
+export const FORCE_RESET_HINT = 'reset --force moves the unreadable store to .swarm/quarantine/'
 
 /**
  * Generic wrapper codes whose message carries the underlying failure (git stderr, an fs or child
