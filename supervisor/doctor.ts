@@ -9,11 +9,12 @@ import { join } from 'node:path'
 
 import { CSWARM_MOD_VERSION } from '../shared/version'
 import { describeDependencyRoots, pythonVenvGaps } from './dependency-roots'
-import { BOARD_LOG_NAME, boardLockPath, boardLogDir, inspectBoard, isPidAlive, isProcessAlive, parseLock, UNREADABLE_STORE_CODES } from './board-store'
+import { BOARD_LOG_NAME, boardLockPath, boardLogDir, inspectBoard, isPidAlive, isProcessAlive, newestArchivedBoard, parseLock, UNREADABLE_STORE_CODES } from './board-store'
 import { readWriterLock } from './kernel/lock'
 import { WRITER_LOCK_FILE } from './kernel/log'
-import { lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
+import { lessonsFileDroppedFields, lessonsFileLineErrors, lessonsFileTracked } from './lessons-store'
 import { MOD_DEBUG_FILE, readModDebugLog } from './mod-debug-log'
+import { inspectTaskPackets } from './packet-store'
 import { CswarmError, PLUGIN_ROOT, POLICY_PATH, git, loadPolicy, messageOf, resolveRepoRoot } from './support'
 import { auditDevopsFiles, optionalLinters } from './workflow-audit'
 
@@ -226,9 +227,54 @@ export function checkLessons(root: string): DoctorCheck {
     const why = bad.length === 1 ? `is invalid (${first.errors[0] ?? 'invalid'}); it is never injected. Fix or delete it` : `are invalid (line ${first.line}: ${first.errors[0] ?? 'invalid'}); they are never injected. Fix or delete them`
     problems.push(`INVALID_REPO_LESSONS: ${lines} of .swarm/lessons.jsonl ${why}`)
   }
+  // #206: a line with a field this version does not know loads without it (the next recorded lesson rewrites it).
+  let dropped: { line: number; dropped: string[] }[] = []
+  try {
+    dropped = lessonsFileDroppedFields(root)
+  } catch {
+    // Unreadable: named above.
+  }
+  if (dropped.length > 0) problems.push(unknownFieldsIssue(`.swarm/lessons.jsonl ${dropped.length === 1 ? 'line' : 'lines'} ${dropped.map(item => item.line).join(', ')}`, dropped.flatMap(item => item.dropped), 'dropped at the next recorded lesson'))
   if (problems.length === 0) return pass('lessons', 'lessons store untracked, every line valid')
   const [detail, ...issues] = problems as [string, ...string[]]
   return { id: 'lessons', status: 'WARN', detail, ...(issues.length > 0 ? { issues } : {}) }
+}
+
+/** #206: one line naming what a store's tolerant read dropped (at most 6 fields) and when it is gone. */
+function unknownFieldsIssue(what: string, fields: readonly string[], fate: string): string {
+  const shown = `${fields.slice(0, 6).join(', ')}${fields.length > 6 ? ', …' : ''}`
+  return `${what} load(s) only by ignoring ${fields.length} unknown field(s) (${shown}); ${fate}`
+}
+
+/**
+ * #206: the task packets read as the spawn gate reads them (no receipt check, never written). Only
+ * when they load by dropping fields this version does not know (WARN); an unreadable or invalid
+ * file is refused where it is loaded, as before.
+ */
+export function checkTaskPackets(root: string): DoctorCheck | undefined {
+  let read: ReturnType<typeof inspectTaskPackets>
+  try {
+    read = inspectTaskPackets(root)
+  } catch {
+    return undefined
+  }
+  if (read === undefined || read.dropped.length === 0) return undefined
+  return warn('task_packets', unknownFieldsIssue('the task packets', read.dropped, 'dropped at the next packet write'))
+}
+
+/**
+ * #206: the newest archived board, read as the TUI reads it. Only when it loads by dropping fields
+ * this version does not know (WARN), until the next run is archived.
+ */
+export function checkArchivedBoard(root: string): DoctorCheck | undefined {
+  let archived: ReturnType<typeof newestArchivedBoard>
+  try {
+    archived = newestArchivedBoard(root)
+  } catch {
+    return undefined
+  }
+  if (archived === undefined || archived.dropped.length === 0) return undefined
+  return warn('archived_board', unknownFieldsIssue(`${archived.archive_dir}/board.json`, archived.dropped, 'shown until the next run is archived'))
 }
 
 /**
@@ -343,6 +389,8 @@ function repoChecks(repo: string): DoctorCheck[] {
   const writerLock = checkWriterLock(root)
   if (writerLock !== undefined) checks.push(writerLock)
   checks.push(checkStore(root))
+  // #206: only when a store loads by dropping unknown fields, so a repo without one reads as before.
+  for (const check of [checkTaskPackets(root), checkArchivedBoard(root)]) if (check !== undefined) checks.push(check)
   checks.push(checkLessons(root))
   const toolchains = detectToolchains(root)
   checks.push(toolchains.length > 0 ? pass('toolchains', toolchains.join(', ')) : warn('toolchains', 'no package.json, composer.json, go.mod, pyproject.toml or Cargo.toml at the root'))

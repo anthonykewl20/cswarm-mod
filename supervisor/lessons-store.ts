@@ -105,6 +105,24 @@ export function isLessonRecord(value: unknown): value is LessonRecord {
   return lessonRecordErrors(value).length === 0
 }
 
+export type LessonRead = { ok: true; lesson: LessonRecord; dropped: string[] } | { ok: false; errors: string[] }
+
+/**
+ * #206 (as #14 for the board): a stored lesson line as this version reads it. A field it does not
+ * know (written by a newer Mod, or by hand) is dropped (`dropped`: `$.<field>`), never a reason to
+ * skip the line; every known field is still validated strictly, so an invalid value is still
+ * refused (then `errors` are the strict errors of the line as stored, unknown fields included).
+ */
+export function readLessonRecord(value: unknown): LessonRead {
+  const strict = lessonRecordErrors(value)
+  if (strict.length === 0) return { ok: true, lesson: value as LessonRecord, dropped: [] }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return { ok: false, errors: strict }
+  const known = (key: string): boolean => (LESSON_FIELDS as readonly string[]).includes(key)
+  const kept = Object.fromEntries(Object.entries(value).filter(([key]) => known(key)))
+  if (lessonRecordErrors(kept).length > 0) return { ok: false, errors: strict }
+  return { ok: true, lesson: kept as LessonRecord, dropped: Object.keys(value).filter(key => !known(key)).map(key => `$.${key}`) }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Deterministic synthesis
 
@@ -326,8 +344,8 @@ export function parseLessons(text: string): { lessons: LessonRecord[]; malformed
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue
     try {
-      const parsed = JSON.parse(line) as unknown
-      if (isLessonRecord(parsed)) bySignature.set(parsed.signature, parsed)
+      const read = readLessonRecord(JSON.parse(line) as unknown)
+      if (read.ok) bySignature.set(read.lesson.signature, read.lesson)
       else malformed++
     } catch {
       malformed++
@@ -336,31 +354,43 @@ export function parseLessons(text: string): { lessons: LessonRecord[]; malformed
   return { lessons: [...bySignature.values()].sort((a, b) => compareText(a.lesson_id, b.lesson_id)), malformed }
 }
 
-/**
- * Every invalid content line of a lessons.jsonl text, 1-based (blank lines skipped): not JSON, or
- * not a LessonRecord (unknown fields, a rule outside the closed templates, tag characters, ...).
- * `/swarm-doctor` reports these as INVALID_REPO_LESSONS; the injector already skips them.
- */
-export function lessonsLineErrors(text: string): { line: number; errors: string[] }[] {
-  const out: { line: number; errors: string[] }[] = []
+/** Each content line of a lessons.jsonl text, 1-based (blank lines skipped), as readLessonRecord reads it. */
+function lessonsLineReads(text: string): { line: number; read: LessonRead }[] {
+  const out: { line: number; read: LessonRead }[] = []
   text.split('\n').forEach((raw, index) => {
     if (raw.trim() === '') return
     let parsed: unknown
     try {
       parsed = JSON.parse(raw)
     } catch {
-      out.push({ line: index + 1, errors: ['not valid JSON'] })
+      out.push({ line: index + 1, read: { ok: false, errors: ['not valid JSON'] } })
       return
     }
-    const errors = lessonRecordErrors(parsed)
-    if (errors.length > 0) out.push({ line: index + 1, errors })
+    out.push({ line: index + 1, read: readLessonRecord(parsed) })
   })
   return out
+}
+
+/**
+ * Every invalid content line of a lessons.jsonl text, 1-based (blank lines skipped): not JSON, or
+ * not a LessonRecord once unknown fields are dropped (a rule outside the closed templates, tag
+ * characters, ...). `/swarm-doctor` reports these as INVALID_REPO_LESSONS; the injector skips them.
+ */
+export function lessonsLineErrors(text: string): { line: number; errors: string[] }[] {
+  return lessonsLineReads(text).flatMap(({ line, read }) => (read.ok ? [] : [{ line, errors: read.errors }]))
 }
 
 /** lessonsLineErrors of the repo's `.swarm/lessons.jsonl` ([] when there is none). */
 export function lessonsFileLineErrors(repoRoot: string): { line: number; errors: string[] }[] {
   return lessonsLineErrors(readText(lessonsPath(repoRoot)))
+}
+
+/**
+ * #206: each line of the repo's `.swarm/lessons.jsonl` that loads only by dropping fields this
+ * version does not know, with those fields (`$.x`); the next recorded lesson rewrites it without them.
+ */
+export function lessonsFileDroppedFields(repoRoot: string): { line: number; dropped: string[] }[] {
+  return lessonsLineReads(readText(lessonsPath(repoRoot))).flatMap(({ line, read }) => (read.ok && read.dropped.length > 0 ? [{ line, dropped: read.dropped }] : []))
 }
 
 function readText(path: string): string {

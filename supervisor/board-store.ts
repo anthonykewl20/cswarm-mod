@@ -1381,9 +1381,13 @@ export async function quarantineStore(repoRootInput: string, reason: string, opt
   })
 }
 
-export type ArchivedBoard = { archive_dir: string; board: BoardState }
+/** `dropped`: #206, the fields its tolerant read dropped (`$.a.b`; empty when it was archived valid). */
+export type ArchivedBoard = { archive_dir: string; board: BoardState; dropped: string[] }
 
-/** The newest `.swarm/history/<ts>-<mission_id>-<run_id>/board.json` (or legacy `.swarm/archive/<mission_id>-<ts>/`) that still validates, or undefined. */
+/**
+ * The newest `.swarm/history/<ts>-<mission_id>-<run_id>/board.json` (or legacy `.swarm/archive/<mission_id>-<ts>/`) that still validates, or undefined.
+ * #206: read as the live board is (kernel/migrate.ts): a field this version does not know is dropped, never a reason to skip the archive.
+ */
 export function newestArchivedBoard(repoRoot: string): ArchivedBoard | undefined {
   // history: `<ts>-<mission>-<run>[-n]`; legacy archive: `<mission>-<ts>[-n]`.
   const stampOf = (dir: 'history' | 'archive', name: string): string => {
@@ -1407,10 +1411,10 @@ export function newestArchivedBoard(repoRoot: string): ArchivedBoard | undefined
     }
     try {
       const parsed = JSON.parse(text) as unknown
-      const verdict = validateBoardState(parsed)
-      if (!verdict.ok) continue
-      checkAnchorIntegrity(verdict.value)
-      return { archive_dir: `.swarm/${dir}/${name}`, board: verdict.value }
+      const migrated = migrateBoard(parsed)
+      if (!migrated.ok) continue
+      checkAnchorIntegrity(migrated.board)
+      return { archive_dir: `.swarm/${dir}/${name}`, board: migrated.board, dropped: droppedFieldsOf(migrated.applied) }
     } catch {
       continue
     }
