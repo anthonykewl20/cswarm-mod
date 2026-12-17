@@ -205,6 +205,8 @@ export type ReadOptions = {
   since?: number
   /** Filled in as the read goes. */
   stats?: ReadStats
+  /** Called with a segment's file name as the read starts it: the events yielded next were read from it. */
+  onSegment?: (file: string) => void
 }
 
 function inodeOf(path: string): number | undefined {
@@ -237,15 +239,16 @@ export function* readEventLog(dir: string, options: ReadOptions = {}): Generator
       const next = sealed[i + 1]
       return next === undefined || next.firstSeq > cursor + 1
     })
-    const sources: (() => Generator<Line, unknown>)[] = [
-      ...files.map(segment => () => fileLines(join(dir, segment.file), stats)),
-      ...(activeFd === undefined ? [] : [() => fdLines(activeFd, stats)]),
+    const sources: { file: string; lines: () => Generator<Line, unknown> }[] = [
+      ...files.map(segment => ({ file: segment.file, lines: () => fileLines(join(dir, segment.file), stats) })),
+      ...(activeFd === undefined ? [] : [{ file: ACTIVE_SEGMENT, lines: () => fdLines(activeFd, stats) }]),
     ]
     let activeRead = activeFd === undefined
     try {
       for (const [index, source] of sources.entries()) {
         if (index === sources.length - 1 && activeFd !== undefined) activeRead = true
-        for (const line of source()) {
+        options.onSegment?.(source.file)
+        for (const line of source.lines()) {
           const read = parseEventLine(line.text)
           if (!read.ok) {
             if (stats) stats.skipped += 1
