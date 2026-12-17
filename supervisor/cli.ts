@@ -7,7 +7,7 @@
 //   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]
 //   status --repo <path> [--json]
 //   abort --repo <path> [--json]
-//   reset --repo <path> [--json]
+//   reset --repo <path> [--force] [--json]
 //   doctor [--repo <path>] [--json]
 //   gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]
 //   mod-log --repo <path> --entries-json <json>
@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url'
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { validateBudgetPolicy } from '../shared/schemas'
 import { CSWARM_MOD_NAME, CSWARM_MOD_VERSION } from '../shared/version'
-import { archiveIfTerminal, archiveTerminalBoard, saveTerminalEvent } from './board-store'
+import { archiveIfTerminal, archiveTerminalBoard, quarantineStore, saveTerminalEvent, UNREADABLE_STORE_CODES } from './board-store'
 import { formatDoctorLine, formatDoctorText, runDoctor } from './doctor'
 import { writeRunReport } from './html-report'
 import { normalizeMissionInput, validateMission } from './mission-validate'
@@ -71,7 +71,7 @@ export const USAGE = [
   '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]',
   '       supervisor-cli status --repo <path> [--json]',
   '       supervisor-cli abort --repo <path> [--json]',
-  '       supervisor-cli reset --repo <path> [--json]',
+  '       supervisor-cli reset --repo <path> [--force] [--json]',
   '       supervisor-cli doctor [--repo <path>] [--json]',
   '       supervisor-cli gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]',
   '       supervisor-cli mod-log --repo <path> --entries-json <json>',
@@ -405,10 +405,20 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       return 0
     }
     if (command === 'reset') {
-      const { rest: valued } = takeSwitches(rest, ['--json'])
+      const { rest: valued, on } = takeSwitches(rest, ['--json', '--force'])
       const flags = parseFlags(valued, ['--repo'], ['--repo'])
+      const repo = flags['--repo'] as string
       // Ends an orphaned run (partial diffs, PARTIAL_ON_ABORT) or archives a finished one; refuses a live one.
-      const result = await archiveTerminalBoard(flags['--repo'] as string, { allowOrphaned: true, onOrphanEnded: root => void writeRunReport(root) })
+      let result: Awaited<ReturnType<typeof archiveTerminalBoard>>
+      try {
+        result = await archiveTerminalBoard(repo, { allowOrphaned: true, onOrphanEnded: root => void writeRunReport(root) })
+      } catch (error) {
+        // #14 (audit F32): a store nobody can read is moved to .swarm/quarantine/<ts>/ with --force, never hand-deleted.
+        if (!(error instanceof CswarmError) || !UNREADABLE_STORE_CODES.has(error.code)) throw error
+        if (!on.has('--force')) throw new CswarmError(error.code, `${error.headline}. reset --force moves the unreadable store to .swarm/quarantine/`, error.details)
+        write({ ok: true, ...(await quarantineStore(repo, `${error.code}: ${error.headline}`)) })
+        return 0
+      }
       write({ ok: true, ...result })
       return 0
     }
