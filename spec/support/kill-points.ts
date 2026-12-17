@@ -78,8 +78,11 @@ export function killPointText(point: KillPoint): string {
   return point === 'none' ? 'none' : `${point.side}:${point.n}`
 }
 
-/** One record the child saw: its order, its log (relative to the repo), its kind and key. */
-export type Boundary = { n: number; log: string; kind: string; key: string }
+/**
+ * One record the child saw: its order, its log (relative to the repo), its kind and key, and for a
+ * BOARD_WRITE that sets the board's plan_generation or status, the value it sets.
+ */
+export type Boundary = { n: number; log: string; kind: string; key: string; planGeneration?: number; status?: string }
 
 export function readTrace(path: string): Boundary[] {
   if (!fs.existsSync(path)) return []
@@ -88,8 +91,13 @@ export function readTrace(path: string): Boundary[] {
     .split('\n')
     .filter(line => line !== '')
     .map(line => {
-      const [n, log, kind, key] = line.split(' ') as [string, string, string, string]
-      return { n: Number(n), log, kind, key }
+      const [n, log, kind, key, ...sets] = line.split(' ') as [string, string, string, string, ...string[]]
+      const boundary: Boundary = { n: Number(n), log, kind, key }
+      for (const set of sets) {
+        if (set.startsWith('plan_generation=')) boundary.planGeneration = Number(set.slice('plan_generation='.length))
+        if (set.startsWith('status=')) boundary.status = set.slice('status='.length)
+      }
+      return boundary
     })
 }
 
@@ -123,8 +131,14 @@ export function installKillPoint(root: string, point: KillPoint, tracePath: stri
     if (log !== undefined && pending !== fd) {
       // A record's first write (writeAll loops on a short write: its later chunks are the same record).
       seen += 1
-      const record = JSON.parse(Buffer.from(buffer as Uint8Array).toString('utf8')) as { kind: string; key: string }
-      fs.appendFileSync(tracePath, `${seen} ${log} ${record.kind} ${record.key}\n`)
+      // writeAll hands the whole record (one JSON line) to its first write; read it up to the newline.
+      const [offset = 0, length] = rest as [number | undefined, number | undefined]
+      const bytes = Buffer.from(buffer as Uint8Array)
+      const text = bytes.subarray(offset, length === undefined ? undefined : offset + length).toString('utf8')
+      const end = text.indexOf('\n')
+      if (end < 0) throw new Error(`a record's first write is not a whole line in ${log}`)
+      const record = JSON.parse(text.slice(0, end)) as { kind: string; key: string; data?: { ops?: unknown[] } }
+      fs.appendFileSync(tracePath, `${seen} ${log} ${record.kind} ${record.key}${boardSetsOf(record)}\n`)
       if (point !== 'none' && point.side === 'before' && point.n === seen) die()
       pending = fd
     }
@@ -139,6 +153,18 @@ export function installKillPoint(root: string, point: KillPoint, tracePath: stri
   }) as typeof fs.fsyncSync
   // The log writer imports these by name (an ESM live binding): make them see the hooks.
   syncBuiltinESMExports()
+}
+
+/** ` plan_generation=<g>` and ` status=<s>` for what a BOARD_WRITE record sets of those two (an op `["set", [field], value]`). */
+function boardSetsOf(record: { kind: string; data?: { ops?: unknown[] } }): string {
+  if (record.kind !== 'BOARD_WRITE') return ''
+  let sets = ''
+  for (const op of record.data?.ops ?? []) {
+    if (!Array.isArray(op) || op[0] !== 'set' || !Array.isArray(op[1]) || op[1].length !== 1) continue
+    if (op[1][0] === 'plan_generation' && typeof op[2] === 'number') sets += ` plan_generation=${op[2]}`
+    if (op[1][0] === 'status' && typeof op[2] === 'string') sets += ` status=${op[2]}`
+  }
+  return sets
 }
 
 /** What the second supervisor did with the board a killed one left. */
@@ -180,19 +206,41 @@ export async function killChildMain(argv: readonly string[]): Promise<void> {
   }
 }
 
-/** How a child ended: its exit code or signal, and its last stdout line parsed (when it printed one). */
-export type ChildExit = { code: number | null; signal: NodeJS.Signals | null; out?: { restart?: RestartKind; status: string; code?: string }; stderr: string }
+/**
+ * How a child ended: its exit code or signal, its last stdout line parsed (when it printed one), and
+ * whether it hung past its deadline (then it and its process group were SIGKILLed).
+ */
+export type ChildExit = { code: number | null; signal: NodeJS.Signals | null; out?: { restart?: RestartKind; status: string; code?: string }; stderr: string; hung?: true }
 
-/** Runs the bundled child to its end. */
-export function runKillChild(script: string, args: readonly string[]): Promise<ChildExit> {
+/** A child (a whole scripted milestone) is given this long before it counts as hung. */
+export const CHILD_DEADLINE_MS = 120_000
+
+/**
+ * Runs the bundled child to its end. It leads its own process group, so a child that outlives
+ * `deadlineMs` is SIGKILLed with every git process it started, and the exit says `hung`.
+ */
+export function runKillChild(script: string, args: readonly string[], deadlineMs = CHILD_DEADLINE_MS): Promise<ChildExit> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: offlineEnv() })
+    const child = spawn(process.execPath, [script, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: offlineEnv(), detached: true })
+    let hung = false
+    const timer = setTimeout(() => {
+      hung = true
+      try {
+        process.kill(-(child.pid as number), 'SIGKILL')
+      } catch {
+        child.kill('SIGKILL')
+      }
+    }, deadlineMs)
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', chunk => (stdout += String(chunk)))
     child.stderr.on('data', chunk => (stderr += String(chunk)))
-    child.once('error', reject)
+    child.once('error', error => {
+      clearTimeout(timer)
+      reject(error)
+    })
     child.once('close', (code, signal) => {
+      clearTimeout(timer)
       const last = stdout.trim().split('\n').at(-1) ?? ''
       let out: ChildExit['out']
       try {
@@ -200,7 +248,7 @@ export function runKillChild(script: string, args: readonly string[]): Promise<C
       } catch {
         out = undefined
       }
-      resolve({ code, signal, ...(out === undefined ? {} : { out }), stderr: stderr.slice(-4_000) })
+      resolve({ code, signal, ...(out === undefined ? {} : { out }), stderr: stderr.slice(-4_000), ...(hung ? { hung: true as const } : {}) })
     })
   })
 }
@@ -215,6 +263,10 @@ export type FinalState = {
   base: string
   tasks: Record<string, string>
   waves: { phase: string; tasks: string[]; verdict?: string }[]
+  /** Every local branch: a resume that leaks a task branch differs here. */
+  branches: string[]
+  /** Every git worktree (path relative to the repo, and its branch): a leaked worktree differs here. */
+  worktrees: string[]
 }
 
 export function finalStateOf(root: string): FinalState {
@@ -228,7 +280,25 @@ export function finalStateOf(root: string): FinalState {
     base: git('rev-parse', 'main^{tree}'),
     tasks: Object.fromEntries(Object.entries(board.tasks).map(([id, task]) => [id, task.status])),
     waves: board.waves.map(wave => ({ phase: wave.phase, tasks: [...wave.task_ids], ...(wave.review_verdict === undefined ? {} : { verdict: wave.review_verdict }) })),
+    branches: git('for-each-ref', '--format=%(refname:short)', 'refs/heads').split('\n').filter(line => line !== ''),
+    worktrees: worktreesOf(git('worktree', 'list', '--porcelain'), root),
   }
+}
+
+/** `git worktree list --porcelain` as `<path relative to root> <branch or detached>` lines (head shas differ per repo). */
+function worktreesOf(porcelain: string, root: string): string[] {
+  const realOf = (path: string): string => (fs.existsSync(path) ? fs.realpathSync(path) : path)
+  const real = realOf(root)
+  return porcelain
+    .split('\n\n')
+    .filter(block => block.trim() !== '')
+    .map(block => {
+      const lines = block.split('\n')
+      const path = (lines.find(line => line.startsWith('worktree ')) ?? '').slice('worktree '.length)
+      const branch = lines.find(line => line.startsWith('branch '))?.slice('branch '.length) ?? 'detached'
+      return `${relative(real, realOf(path)) || '.'} ${branch}`
+    })
+    .sort()
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -46,6 +46,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && node scripts/build.mjs",
     "test:unit": "vitest run",
+    "test:crash": "CSWARM_CRASH_FULL=1 vitest run spec/crash-injection.spec.ts",
     "test:mod": "claude plugin test .",
     "test:e2e": "node scripts/e2e-smoke.mjs --dry-run",
     "test:e2e:idempotent": "node scripts/e2e-smoke.mjs --dry-run --repeat 2 --compact",
