@@ -17,8 +17,16 @@
 // Scope: the import never moves a ticket's status. A ticket the source no longer lists is reported in
 // `not_in_source` and left as it is (the reconciler, #52, decides). An open blocker outside the import
 // stays a dep and is reported in `unimported_deps`; the batcher (#74) holds such a ticket back.
+//
+// Id collision (#198): propose_mission's hydration keeps a mission's bodies in the same
+// `.swarm/milestones/<id>/tickets` (supervisor/preflight.ts ticketStoreRel), with no milestone log.
+// An id whose `tickets` exists but whose log has no MILESTONE_CREATED is a mission's store: the import
+// refuses it (MILESTONE_IMPORT_ID_TAKEN, PREREQUISITE: pick another milestone id) rather than mix
+// that mission's bodies into the ledger read_ticket serves. A path whose log cannot be read at all is
+// refused the same way (fail closed). Checked before any gh query or write, and again just before the
+// first write; a hydration landing in between is accepted (both are user-driven, as #191 accepts).
 
-import { mkdirSync, readFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { resolveRepoSlug, runGhReadJson } from '../gh-read'
@@ -26,7 +34,7 @@ import type { GhExec } from '../gh-read'
 import { ticketFileRel } from '../preflight'
 import { scrubSecrets } from '../scrub'
 import { CswarmError, writeFileAtomic } from '../support'
-import { openMilestoneStore } from './model'
+import { milestoneAt, openMilestoneStore } from './model'
 import type { TicketImport, TicketRecord } from './model'
 
 export type ImportSource = { kind: 'milestone'; value: string } | { kind: 'label'; value: string } | { kind: 'issues'; numbers: number[] }
@@ -186,6 +194,22 @@ function changedFields(prior: TicketRecord, next: TicketImport): string[] {
   return fields
 }
 
+/** Throws MILESTONE_IMPORT_ID_TAKEN when `<id>`'s path is not this import's to write (see the header). */
+function assertImportable(repoRoot: string, id: string): void {
+  const rel = `.swarm/milestones/${id}`
+  const dir = join(repoRoot, ...rel.split('/'))
+  const at = milestoneAt(dir)
+  if (at === 'imported') return
+  if (at === 'unreadable') throw new CswarmError('MILESTONE_IMPORT_ID_TAKEN', `${rel}/ could not be read: refusing to import into it; pick another milestone id with --id`)
+  let tickets = true
+  try {
+    lstatSync(join(dir, 'tickets'))
+  } catch {
+    tickets = false
+  }
+  if (tickets) throw new CswarmError('MILESTONE_IMPORT_ID_TAKEN', `${rel}/tickets holds a mission's ticket store (no milestone log): importing would mix its bodies in; pick another milestone id with --id`)
+}
+
 function readStored(path: string): string | undefined {
   try {
     return readFileSync(path, 'utf8')
@@ -197,10 +221,12 @@ function readStored(path: string): string | undefined {
 /**
  * Imports the source into milestone `<id>`'s ledger (created on the first import) and its ticket
  * store. Every gh query is a gh_read query (GET only); a failed one throws its gh_read code and
- * nothing is written. Throws ALREADY_RUNNING while another writer holds the milestone log.
+ * nothing is written. Throws ALREADY_RUNNING while another writer holds the milestone log, and
+ * MILESTONE_IMPORT_ID_TAKEN (#198) for an id that holds a mission's ticket store or cannot be read.
  */
 export async function importMilestone(options: ImportOptions): Promise<ImportReport> {
   const id = idOf(options)
+  assertImportable(options.repoRoot, id)
   const repo = options.repo ?? (await resolveRepoSlug(options.repoRoot, options.exec, options.env ?? process.env))
   if (repo === undefined) throw new CswarmError('USAGE', 'the checkout has no GitHub remote: name the repository with --gh-repo <owner/name>')
   // A repo that is not owner/name is refused by the gh_read policy (GH_INVALID_REPO) before any query runs.
@@ -297,6 +323,7 @@ export async function importMilestone(options: ImportOptions): Promise<ImportRep
 
   // 4. The ledger and the store: only what changed is written.
   const rel = `.swarm/milestones/${id}`
+  assertImportable(options.repoRoot, id)
   const store = openMilestoneStore(join(options.repoRoot, ...rel.split('/')), { runId: `milestone-import-${id}`, ...(options.now === undefined ? {} : { now: options.now }) })
   try {
     if (store.state() === null) store.create(id, sourceTitle(source).slice(0, TITLE_MAX_CHARS))

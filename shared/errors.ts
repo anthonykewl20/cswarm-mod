@@ -309,6 +309,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PREFLIGHT_UNRESOLVED_REQUIREMENTS',
     // #191: the mission id is an imported milestone's; the user picks another id.
     'PREFLIGHT_MILESTONE_ID_TAKEN',
+    // #198, the reverse: `milestone import` into an id holding a mission's ticket store; the user picks another milestone id.
+    'MILESTONE_IMPORT_ID_TAKEN',
     // #84: `run --approved-hash` refuses a proposal swapped after check-approval, or one never snapshotted.
     'APPROVAL_SNAPSHOT_MISSING',
     'APPROVED_PLAN_CHANGED',
