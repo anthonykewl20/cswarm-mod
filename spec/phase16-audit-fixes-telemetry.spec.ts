@@ -551,7 +551,7 @@ describe('P1-9 fix2 plants: resume, no-row refusals, analyze sums, run accountin
     expect(allMissionLines(done.root)).toHaveLength(rows)
   })
 
-  it('P1-9v: analyze-telemetry sums orch_tokens and rework_tokens over the latest run of each mission; mission_rows counts every run', { timeout: SLOW }, async () => {
+  it('P1-9v: analyze-telemetry sums orch_tokens and rework_tokens over the latest run of each mission; mission_rows counts every run', { timeout: 180_000 }, async () => {
     const repo = limiterRepo()
     await runMission(repo, limiterMission('m-gatefix'), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], false) }))
     await runMission(repo, limiterMission('m-clean'), new ScriptedTransport({ orchestrator: limiterPlan(LIMITER_CARD), worker: limiterWorker([], true) }))
