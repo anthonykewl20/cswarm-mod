@@ -1,0 +1,38 @@
+{
+  "_comment": "#73: gh answers in the shapes gh returns them. issue_list: `gh issue list --json number,title,body,url,state` (gh's own field names, state upper-case). sub_issues and blocked_by: REST `repos/{o}/{r}/issues/{n}/sub_issues` and `.../dependencies/blocked_by` issue objects (html_url, repository_url, state lower-case), one page each, as `gh api --paginate --slurp` wraps them.",
+  "repo": "acme/widgets",
+  "milestone": "v1",
+  "issue_list": [
+    { "number": 71, "title": "Epic: importer", "body": "Tracks the importer.", "url": "https://github.com/acme/widgets/issues/71", "state": "OPEN" },
+    { "number": 72, "title": "Ticket model", "body": "The ledger.\n\n- [x] Ledger replays\n- [ ] Moves checked", "url": "https://github.com/acme/widgets/issues/72", "state": "OPEN" },
+    { "number": 73, "title": "GitHub import", "body": "## Why\nHydration caps at 5.\n\n### Must haves\n- [ ] Children imported\n* [x] Deps imported\nThe import must be idempotent.\n> Re-import should report changes.\n\n```ts\n// this must not count\n```\n<!-- reviewers should ignore this -->\nNothing else here.", "url": "https://github.com/acme/widgets/issues/73", "state": "OPEN" }
+  ],
+  "sub_issues": {
+    "71": [[
+      { "number": 72, "title": "Ticket model", "body": "The ledger.\n\n- [x] Ledger replays\n- [ ] Moves checked", "html_url": "https://github.com/acme/widgets/issues/72", "repository_url": "https://api.github.com/repos/acme/widgets", "state": "open" },
+      { "number": 73, "title": "GitHub import", "body": "", "html_url": "https://github.com/acme/widgets/issues/73", "repository_url": "https://api.github.com/repos/acme/widgets", "state": "open" },
+      { "number": 74, "title": "Batcher", "body": "Groups tickets.\n- [ ] Batches previewed", "html_url": "https://github.com/acme/widgets/issues/74", "repository_url": "https://api.github.com/repos/acme/widgets", "state": "open" },
+      { "number": 75, "title": "Old spike", "body": "Done long ago.", "html_url": "https://github.com/acme/widgets/issues/75", "repository_url": "https://api.github.com/repos/acme/widgets", "state": "closed" }
+    ]],
+    "72": [[]],
+    "73": [[]],
+    "74": [[
+      { "number": 80, "title": "Batch preview", "body": "Shows the batch.", "html_url": "https://github.com/acme/widgets/issues/80", "repository_url": "https://api.github.com/repos/acme/widgets", "state": "open" },
+      { "number": 9, "title": "Upstream child", "body": "", "html_url": "https://github.com/other/lib/issues/9", "repository_url": "https://api.github.com/repos/other/lib", "state": "open" }
+    ]],
+    "80": [[]]
+  },
+  "blocked_by": {
+    "71": [[]],
+    "72": [[]],
+    "73": [[
+      { "number": 72, "title": "Ticket model", "body": "", "html_url": "https://github.com/acme/widgets/issues/72", "repository_url": "https://api.github.com/repos/acme/widgets", "state": "open" },
+      { "number": 61, "title": "Ticket store", "body": "", "html_url": "https://github.com/acme/widgets/issues/61", "repository_url": "https://api.github.com/repos/acme/widgets", "state": "closed" },
+      { "number": 5, "title": "Upstream fix", "body": "", "html_url": "https://github.com/other/lib/issues/5", "repository_url": "https://api.github.com/repos/other/lib", "state": "open" }
+    ]],
+    "74": [[
+      { "number": 90, "title": "Not in the milestone", "body": "", "html_url": "https://github.com/acme/widgets/issues/90", "repository_url": "https://api.github.com/repos/acme/widgets", "state": "open" }
+    ]],
+    "80": [[]]
+  }
+}

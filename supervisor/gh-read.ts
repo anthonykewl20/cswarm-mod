@@ -72,6 +72,21 @@ export async function resolveRepoSlug(repoRoot: string, exec: GhExec = execGh, e
 }
 
 export async function runGhRead(options: GhReadOptions): Promise<GhReadResult> {
+  return (await ghQuery(options, false)).result
+}
+
+/**
+ * One query. `rawJson` (#73, runGhReadJson only): a successful answer comes back unscrubbed (still
+ * capped), with the literal secrets to scrub it by, so JSON is parsed before any secret rule can eat
+ * a quote or an escape; the caller scrubs each string leaf. Never handed out unscrubbed elsewhere.
+ */
+async function ghQuery(options: GhReadOptions, rawJson: boolean): Promise<{ result: GhReadResult; secrets: string[] }> {
+  const kept: { secrets: string[] } = { secrets: [] }
+  const result = await ghQueryResult(options, rawJson, kept)
+  return { result, secrets: kept.secrets }
+}
+
+async function ghQueryResult(options: GhReadOptions, rawJson: boolean, kept: { secrets: string[] }): Promise<GhReadResult> {
   // v0.1.16: an omitted gh_user falls back to the account CLAUDE.md / AGENTS.md names ($0 profile).
   const omitted = options.ghUser === undefined || options.ghUser === null || options.ghUser === ''
   const ghUser = omitted ? discoverRepoProfile(options.repoRoot).defaultGhUser : options.ghUser
@@ -94,6 +109,7 @@ export async function runGhRead(options: GhReadOptions): Promise<GhReadResult> {
     }
   }
   const secrets = token === undefined ? [] : [token]
+  kept.secrets = secrets
   const scrub = (text: string) => scrubSecrets(text, secrets)
 
   // The repo, explicit: gh's own remote inference breaks on SSH host aliases (git@github-work:o/r).
@@ -105,7 +121,7 @@ export async function runGhRead(options: GhReadOptions): Promise<GhReadResult> {
   if (ran.error === 'TIMEOUT') return { ok: false, code: 'GH_TIMEOUT', message: `gh did not answer within ${GH_QUERY_TIMEOUT_MS / 1000} s; narrow the query (--limit, a search filter).` }
   if (ran.code === 0) {
     const isLog = argv[0] === 'run' && argv[1] === 'view' && argv.some(arg => /^--log(?:-failed)?$/.test(arg))
-    const capped = capGhOutput(scrub(isLog ? compactRunLog(ran.stdout) : ran.stdout), options.maxOutputBytes)
+    const capped = capGhOutput(rawJson ? ran.stdout : scrub(isLog ? compactRunLog(ran.stdout) : ran.stdout), options.maxOutputBytes)
     return { ok: true, output: capped.text, truncated: capped.truncated, argv, ...userField }
   }
   const output = capGhOutput(scrub(`${ran.stderr}${ran.stderr !== '' && ran.stdout !== '' ? '\n' : ''}${ran.stdout}`.trim())).text
@@ -121,6 +137,41 @@ export async function runGhRead(options: GhReadOptions): Promise<GhReadResult> {
     }
   }
   return { ok: false, code: `GH_EXIT_${ran.code ?? 1}`, message: `gh ${argv.slice(0, 2).join(' ')} exited ${ran.code ?? 1}`, output, ...(hints.length === 0 ? {} : { hint: hints.join('\n') }) }
+}
+
+export type GhReadJsonResult = { ok: true; value: unknown; argv: string[] } | { ok: false; code: string; message: string }
+
+/** The cap of one JSON answer (#73): execFile's own buffer, so a JSON answer is never cut short. */
+export const GH_JSON_MAX_BYTES = MAX_BUFFER
+
+/** Every string leaf of a parsed answer scrubbed of secrets; keys and structure kept. */
+function scrubJsonLeaves(value: unknown, secrets: readonly string[]): unknown {
+  if (typeof value === 'string') return scrubSecrets(value, secrets)
+  if (Array.isArray(value)) return value.map(item => scrubJsonLeaves(item, secrets))
+  if (typeof value === 'object' && value !== null) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, scrubJsonLeaves(item, secrets)]))
+  return value
+}
+
+/**
+ * v0.2 E8.2 (#73): one gh_read query whose answer is JSON, for the milestone import. It runs through
+ * the same read-only policy and account as runGhRead. The answer is parsed before it is scrubbed (a
+ * secret rule run over JSON text can eat its quotes), then every string in it is scrubbed. An answer
+ * over the cap is GH_ANSWER_TOO_LARGE (JSON is never parsed from a cut answer); one that does not
+ * parse is GH_ANSWER_INVALID.
+ */
+export async function runGhReadJson(options: GhReadOptions): Promise<GhReadJsonResult> {
+  const max = options.maxOutputBytes ?? GH_JSON_MAX_BYTES
+  const { result, secrets } = await ghQuery({ ...options, maxOutputBytes: max }, true)
+  if (!result.ok) return { ok: false, code: result.code, message: result.output === undefined || result.output === '' ? result.message : `${result.message}: ${result.output.split('\n')[0] ?? ''}` }
+  const query = `gh ${result.argv.slice(0, 2).join(' ')}`
+  if (result.truncated) return { ok: false, code: 'GH_ANSWER_TOO_LARGE', message: `${query} answered more than ${max} bytes; narrow the import` }
+  let value: unknown
+  try {
+    value = JSON.parse(result.output) as unknown
+  } catch {
+    return { ok: false, code: 'GH_ANSWER_INVALID', message: `${query} answered no JSON` }
+  }
+  return { ok: true, value: scrubJsonLeaves(value, secrets), argv: result.argv }
 }
 
 /** Whether gh would need the repository: a -R command without one, or an api call with {owner}/{repo}. */
