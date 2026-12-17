@@ -105,6 +105,28 @@ describe('E8.11 · milestone import never merges into a mission\'s ticket store 
     expect(readFileSync(path, 'utf8')).toBe('placeholder\n')
   })
 
+  it('a mission store landing during the gh queries is caught by the recheck before the first write', async () => {
+    const repo = repoWith()
+    const dir = join(repo.root, '.swarm', 'milestones', 'race')
+    const stored = join(repo.root, ...ticketFileRel('race', 1).split('/'))
+    const gh = fakeGh({ 1: 'milestone body one' })
+    // A hydration racing the import: the mission's store appears on the import's first gh call.
+    const racing: GhExec = async (file, args, options) => {
+      if (gh.calls.length === 0) {
+        mkdirSync(join(stored, '..'), { recursive: true })
+        writeFileSync(stored, 'mission body one')
+      }
+      return gh.exec(file, args, options)
+    }
+
+    await expectFailure(importMilestone({ repoRoot: repo.root, repo: 'acme/app', source: { kind: 'issues', numbers: [1] }, id: 'race', exec: racing }), 'MILESTONE_IMPORT_ID_TAKEN', ErrorClass.PREREQUISITE)
+
+    expect(gh.calls.length).toBeGreaterThan(0)
+    expect(loadMilestone(dir)).toBeNull()
+    expect([...snapshot(dir).keys()]).toEqual(['tickets/1.md'])
+    expect(readFileSync(stored, 'utf8')).toBe('mission body one')
+  })
+
   it('beside a refused mission store, a real milestone still re-imports and reports exactly the changed ticket', async () => {
     const repo = repoWith()
     const missionDir = await hydratedMission(repo.root, 'batch-3', { 5: 'mission body five' })
