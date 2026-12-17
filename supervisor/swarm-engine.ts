@@ -114,6 +114,7 @@ import type { ActivityClock, RetryPolicy } from './runtime/activity'
 import { gitStep, runGitOp } from './runtime/git'
 import type { GitOp, GitOptions } from './runtime/git'
 import { startVerifyGroupJournal } from './runtime/verify-activity'
+import { HANDOFF_MAX_PASSES, HANDOFF_REMAINING_MAX_CHARS, handoffReceipt, handoffRunId, renderHandoffNote, shouldHandOff } from './exec/handoff'
 import { validateMission } from './mission-validate'
 import type { RedCheckResult } from './mutation-gate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
@@ -166,6 +167,7 @@ import {
   GATE_REPAIR_MAX_TURNS,
   REVIEW_REPAIR_MAX_ASKS,
   buildGateRepairPrompt,
+  buildHandoffPrompt,
   buildHaikuGruntPrompt,
   buildOpusReviewerPrompt,
   buildOrchestratorPrompt,
@@ -2708,6 +2710,13 @@ export class SwarmEngine {
         verdict = { kind: 'CANCELLED', taskId }
         return verdict
       }
+      // v0.2 (#35): a first pass that reached its context soft cap and did not get through the gates
+      // hands off to a fresh session in this worktree (at most HANDOFF_MAX_PASSES), not to a continuation.
+      if (verdict.kind === 'STOP' && shouldHandOff({ outcome: result.outcome, stopKind: verdict.stop.kind, planFault: verdict.stop.planFault === true, role, tier: lease.packet.tier, aborted: this.controller.signal.aborted, used: 0 })) {
+        verdict = await this.runHandoffs({ wave, lease, role, firstRunId: runId, firstResult: result, first: verdict.stop, input, signal, live })
+        keepWorktree = verdict.kind === 'READY'
+        return verdict
+      }
       // The soft-cap check takes the larger of the live breaker peak and the reconciled ledger peak.
       const spent = Math.max(peak.peak_step_context_tokens, result.ledgerEntry.peak_step_context_tokens ?? 0)
       // v0.1.17 live gate (run 5): a first pass that hit its turn limit with edits gets one bounded continuation.
@@ -2781,6 +2790,87 @@ export class SwarmEngine {
         }
       }
       lease.release()
+    }
+  }
+
+  /**
+   * v0.2 E11.2 (#35): the in-task handoff. The session `from` reached its context soft cap and stopped
+   * in the gates; a fresh session continues in the same worktree with a capped `<HANDOFF>` note (done,
+   * remaining, failing) as the end of its turn-1 message, then every post-turn gate runs again. A
+   * session that soft-caps again hands off again, at most HANDOFF_MAX_PASSES times; each handoff
+   * writes its receipt (`<run>-note.json`: the note and its measured size against the cap).
+   */
+  private async runHandoffs(input: {
+    wave: number
+    lease: SpawnLease
+    role: LedgerRole
+    firstRunId: string
+    firstResult: AgentTransportResult
+    first: Stop
+    input: Parameters<typeof buildSonnetCoderPrompt>[0]
+    signal: AbortSignal
+    live: TaskProgressRecord
+  }): Promise<WorkerOutcome> {
+    const { wave, lease, role } = input
+    const taskId = lease.taskId
+    const packet = lease.packet
+    const quality = this.qualityOf(taskId)
+    let from = { runId: input.firstRunId, result: input.firstResult, stop: input.first }
+    let used = 0
+    for (;;) {
+      if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+      if (input.signal.aborted) {
+        await this.setTask(taskId, { status: 'ABORTED', current_action: 'cancelled: a sibling stopped first' }, `${taskId}: cancelled before its handoff (sibling stop)`)
+        return { kind: 'CANCELLED', taskId }
+      }
+      used++
+      const runId = handoffRunId(input.firstRunId, used)
+      const capped = capResultPacket(from.result.packet ?? from.result.finalText, taskId, `.swarm/results/${from.runId}.json`)
+      const remaining = capped.ok ? capped.packet.notes : oneLine(from.result.finalText ?? '', HANDOFF_REMAINING_MAX_CHARS)
+      const facts = { task_id: taskId, from_run_id: from.runId, pass: used, verify_cmd: packet.verify_cmd, done: await this.filesTouched(lease.workerId), remaining, failing: [from.stop.reason] }
+      const note = renderHandoffNote(facts)
+      this.writeResult(`${runId}-note`, handoffReceipt(facts, runId, note))
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`HANDOFF ${runId}: ${from.runId} reached its context soft cap after ${failureCodeOf(from.stop.reason)}; a fresh session continues in the same worktree (handoff ${used} of ${HANDOFF_MAX_PASSES}, note ${note.bytes} of ${note.cap_bytes} bytes${note.truncated ? ', cut' : ''})`, 600) })
+      })
+      await this.setTask(taskId, { status: 'ACTIVE', current_action: `handoff ${used} of ${HANDOFF_MAX_PASSES}` }, `${taskId}: handoff (${runId})`)
+      const live = { ...input.live, status: 'ACTIVE' as const }
+      let result: AgentTransportResult
+      try {
+        result = await this.runAgent({
+          role: 'sonnet_coder',
+          agentRunId: runId,
+          ledgerRole: role,
+          missionId: this.missionId,
+          wave,
+          taskId,
+          taskTitle: packet.title,
+          prompt: buildHandoffPrompt(buildSonnetCoderPrompt(input.input), note),
+          repoRoot: this.repoRoot,
+          cwd: join(this.repoRoot, '.swarm', 'wt', lease.workerId),
+          task: packet,
+          preInjected: preInjectedOf(input.input.files),
+          maxTurns: lease.maxTurns,
+          signal: input.signal,
+          onUsage: event => this.emit(event),
+          onProgress: patch => this.liveProgress(live, patch),
+        })
+      } catch (error) {
+        if (this.controller.signal.aborted) return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
+        await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: handoff errored`)
+        return { kind: 'STOP', stop: new Stop('FAILED', `${from.stop.reason} (handoff ${runId} errored: ${oneLine(messageOf(error), 200)})`, taskId, from.stop.logPath) }
+      }
+      await this.recordLedger(result.ledgerEntry)
+      quality.totalTokens += billedOf(result.ledgerEntry)
+      const peak = { turn: Math.min(result.breaker?.turns_completed ?? 0, live.max_turns), step_context_tokens: result.breaker?.step_context_tokens ?? 0, peak_step_context_tokens: result.breaker?.peak_step_context_tokens ?? 0 }
+      const verdict = await this.postWorkerGate(wave, lease, runId, result, peak, { verifyExit: null, verifyDurationMs: null }, role)
+      if (verdict.kind !== 'STOP') return verdict
+      if (!shouldHandOff({ outcome: result.outcome, stopKind: verdict.stop.kind, planFault: verdict.stop.planFault === true, role, tier: packet.tier, aborted: this.controller.signal.aborted, used })) {
+        if (result.outcome !== 'SOFT_CAPPED' || used < HANDOFF_MAX_PASSES || verdict.stop.kind !== 'FAILED') return verdict
+        const stop = verdict.stop
+        return { ...verdict, stop: new Stop(stop.kind, `${stop.reason} (context soft cap reached again after ${HANDOFF_MAX_PASSES} handoffs)`, stop.taskId, stop.logPath, stop.question, stop.planFault) }
+      }
+      from = { runId, result, stop: verdict.stop }
     }
   }
 
