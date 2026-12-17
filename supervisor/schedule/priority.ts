@@ -1,35 +1,48 @@
 // v0.2 E5.5 (#50) · which ready task starts first (design §3.7): critical-path length, then today's
-// risk score, then age, with an aging override so no ready task starves.
+// risk score, then age, with an aging override against starvation.
 //
 // `readySet` (dag.ts) gives the tasks that may start now; the caller starts one, then recomputes.
 // `rankReady` orders that set:
-//   1. overdue first: a task ready for `max_wait` decisions or more goes ahead of every task that is
-//      not, oldest first (ready_since ASC, then the order below);
+//   1. overdue first: a task eligible for `max_wait` or more (age, below) goes ahead of every task
+//      that is not, oldest first (ready_since ASC, then the order below);
 //   2. critical-path length DESC: the longest chain of tasks this one unlocks, itself included;
 //   3. risk score DESC: `architectural_risk_score` from today's formula (plan-waves `taskRisks`);
 //   4. age DESC;
 //   5. task_id ASC (code units): the stable tie-break, independent of the order the set was given in.
 //
 // Age is counted on an injected clock, never wall-clock time: `now` is the scheduler's decision
-// counter (or a journal event seq), and `ready_since` records when each task became ready
-// (`trackReadySince`). Starvation bound: a task that becomes ready at decision `s`, while the ready
-// set holds R tasks (itself included), and stays ready, is started within `max_wait + R - 1`
-// decisions (`starvationBound`). Once overdue, only overdue tasks that were ready at `s` already can
-// rank above it, and tasks that become ready later never can.
+// counter or a journal event seq, and it MUST increase by at least 1 between two start decisions
+// (several ready-set recomputes between two starts may share one `now`). `ready_since` records when
+// each task became eligible (`eligibleSet` in dag.ts: not started, every dependency merged, whatever
+// the footprint), kept by `trackReadySince` over the eligible set, so a task blocked by a footprint
+// that a running task holds keeps aging. Only the ready-set is ranked; an overdue task that was
+// footprint-blocked outranks every newcomer as soon as its footprint is free.
+//
+// Starvation bound (one slot): with one task running at a time, nothing holds a footprint when a
+// start decision is made, so the ready-set is the eligible set. Let a task become eligible before
+// decision `s`, with E tasks eligible at decision `s` (itself included). It starts within
+// `starvationBound(max_wait, E)` = `E - 1 + max(0, max_wait - 1)` decisions after `s`, and that
+// bound is reached: decision `s` starts one task of those E; at most `max_wait - 1` newcomers start
+// before it is overdue; then only overdue tasks eligible at `s` already can rank above it.
+//
+// Not handled here (follow-up): with several slots, a task blocked while an overlapping task holds a
+// slot is guaranteed nothing, however overdue, until admission reserves a slot or its footprint for
+// it; newcomers with free footprints keep starting meanwhile.
 //
 // Pure: no fs, no git, no clock, no randomness, and no input is changed. O(V + E) for the critical
 // paths, O(R log R) for the ranking.
 
 import { compareCodeUnits } from '../../shared/schemas'
-import type { TaskDag } from './dag'
+import { eligibleSet } from './dag'
+import type { ReadyProjection, TaskDag } from './dag'
 
-/** The age, in decisions, at which a ready task overtakes every task that is not overdue. */
+/** The age at which a ready task overtakes every task that is not overdue. */
 export const DEFAULT_MAX_WAIT = 8
 
 export type PriorityInput = {
-  /** The current decision number on the injected clock (decision counter or event seq). */
+  /** The current decision number on the injected clock; at least 1 more than at the previous start decision. */
   readonly now: number
-  /** The decision number at which each ready task became ready; every ranked task needs one. */
+  /** When each task became eligible (`trackReadySince` over `eligibleSet`); every ranked task needs one. */
   readonly ready_since: ReadonlyMap<string, number>
   /** Today's `architectural_risk_score` per task; a task with none scores 0. */
   readonly risk?: ReadonlyMap<string, number>
@@ -93,25 +106,29 @@ export function criticalPaths(dag: TaskDag): Map<string, number> {
 }
 
 /**
- * The next `ready_since` map: a task still ready keeps its entry, a newly ready task gets `now`, and a
- * task no longer ready is dropped (it ages again from zero when it comes back).
+ * The next `ready_since` map, kept over the eligible set (`eligibleSet`, not `readySet`): a task
+ * still eligible keeps its entry, a newly eligible task gets `now`, and a task no longer eligible (it
+ * started or was cancelled) is dropped. A footprint-blocked task stays eligible and keeps aging.
  */
-export function trackReadySince(previous: ReadonlyMap<string, number>, ready: readonly string[], now: number): Map<string, number> {
-  return new Map(ready.map(id => [id, previous.get(id) ?? now]))
+export function trackReadySince(previous: ReadonlyMap<string, number>, dag: TaskDag, projection: ReadyProjection, now: number): Map<string, number> {
+  return new Map(eligibleSet(dag, projection).map(id => [id, previous.get(id) ?? now]))
 }
 
-/** The most decisions a task can wait while it stays ready, given the ready-set size when it became ready. */
-export function starvationBound(maxWait: number, readyAtEntry: number): number {
-  return maxWait + Math.max(0, readyAtEntry - 1)
+/**
+ * With one slot, the most start decisions a task waits after the first decision it is eligible at,
+ * given how many tasks (itself included) were eligible at that decision. Tight; see the header.
+ */
+export function starvationBound(maxWait: number, eligibleAtEntry: number): number {
+  return Math.max(0, eligibleAtEntry - 1) + Math.max(0, maxWait - 1)
 }
 
 const isCount = (value: number): boolean => Number.isSafeInteger(value) && value >= 0
 
 /**
  * Ranks the ready set, rank 1 first (order in the header). Throws PriorityError
- * (INVALID_PRIORITY_INPUT) for a task not in the graph or given twice, a task with no `ready_since`
- * or one after `now`, a `now` or `max_wait` that is not a non-negative integer, or a risk that is
- * not finite.
+ * (INVALID_PRIORITY_INPUT) for a task not in the graph, not in a given `paths` or given twice, a
+ * task with no `ready_since` or one after `now`, a `now` or `max_wait` that is not a non-negative
+ * integer, or a risk that is not finite.
  */
 export function rankReady(dag: TaskDag, ready: readonly string[], input: PriorityInput, paths: ReadonlyMap<string, number> = criticalPaths(dag)): TaskPriority[] {
   const maxWait = input.max_wait ?? DEFAULT_MAX_WAIT
@@ -126,8 +143,10 @@ export function rankReady(dag: TaskDag, ready: readonly string[], input: Priorit
     if (since === undefined || !isCount(since) || since > input.now) throw new PriorityError(`ready task ${id} has no ready_since at or before now`, [id])
     const risk = input.risk?.get(id) ?? 0
     if (!Number.isFinite(risk)) throw new PriorityError(`ready task ${id} has a risk that is not finite`, [id])
+    const criticalPath = paths.get(id)
+    if (criticalPath === undefined) throw new PriorityError(`ready task ${id} has no critical path`, [id])
     const age = input.now - since
-    return { task_id: id, rank: 0, critical_path: paths.get(id) ?? 1, risk, age, ready_since: since, overdue: age >= maxWait }
+    return { task_id: id, rank: 0, critical_path: criticalPath, risk, age, ready_since: since, overdue: age >= maxWait }
   })
   entries.sort(
     (a, b) =>

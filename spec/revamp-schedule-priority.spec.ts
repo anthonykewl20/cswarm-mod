@@ -4,7 +4,7 @@
 // No model, no network, no wall clock: age runs on a decision counter.
 import { beforeAll, describe, expect, it } from 'vitest'
 
-import { buildDag, readySet } from '../supervisor/schedule/dag'
+import { buildDag, eligibleSet, readySet } from '../supervisor/schedule/dag'
 import type { DagTask } from '../supervisor/schedule/dag'
 import { criticalPaths, rankReady, starvationBound, trackReadySince } from '../supervisor/schedule/priority'
 import { expectFailure, forbidNetwork } from './helpers'
@@ -32,7 +32,7 @@ function shuffled<T>(rand: () => number, items: readonly T[]): T[] {
   return out
 }
 
-const task = (task_id: string, deps: string[] = []): DagTask => ({ task_id, deps, footprint: [`src/${task_id}.ts`] })
+const task = (task_id: string, deps: string[] = [], footprint = [`src/${task_id}.ts`]): DagTask => ({ task_id, deps, footprint })
 const since = (entries: Record<string, number>) => new Map(Object.entries(entries))
 const ids = (ranked: { task_id: string }[]) => ranked.map(entry => entry.task_id)
 
@@ -107,66 +107,117 @@ describe('#50 rankReady ordering', () => {
     }
   })
 
-  it('refuses a task outside the graph, a task given twice and a task with no ready_since', async () => {
+  it('refuses a task outside the graph or a given paths map, a task given twice and a task with no ready_since', async () => {
     await expectFailure(() => rankReady(dag, ['ghost'], { now: 0, ready_since: since({ ghost: 0 }) }), 'INVALID_PRIORITY_INPUT', 'TASK_FAULT')
     await expectFailure(() => rankReady(dag, ['a', 'a'], { now: 0, ready_since: since({ a: 0 }) }), 'INVALID_PRIORITY_INPUT', 'TASK_FAULT')
     await expectFailure(() => rankReady(dag, ['a'], { now: 0, ready_since: since({}) }), 'INVALID_PRIORITY_INPUT', 'TASK_FAULT')
     await expectFailure(() => rankReady(dag, ['a'], { now: 0, ready_since: since({ a: 1 }) }), 'INVALID_PRIORITY_INPUT', 'TASK_FAULT')
+    await expectFailure(() => rankReady(dag, ['a', 'b'], { now: 0, ready_since: since({ a: 0, b: 0 }) }, new Map([['a', 1]])), 'INVALID_PRIORITY_INPUT', 'TASK_FAULT')
   })
 })
 
-describe('#50 trackReadySince', () => {
-  it('keeps the entry of a task still ready, stamps a new one with now and drops one no longer ready', () => {
-    expect(Object.fromEntries(trackReadySince(since({ a: 1, b: 2 }), ['b', 'c'], 5))).toEqual({ b: 2, c: 5 })
+type Status = 'QUEUED' | 'RUNNING' | 'MERGED'
+const queued = (list: readonly string[]): Record<string, { status: Status }> => Object.fromEntries(list.map(id => [id, { status: 'QUEUED' as Status }]))
+
+describe('#50 eligibleSet and trackReadySince', () => {
+  it('property: eligible is not started with every dependency merged, whatever the footprint, and contains the ready-set', () => {
+    const statuses: Status[] = ['QUEUED', 'RUNNING', 'MERGED']
+    for (let seed = 1; seed <= 200; seed++) {
+      const rand = prng(seed)
+      const tasks: DagTask[] = []
+      for (let i = 0; i < 2 + Math.floor(rand() * 15); i++) {
+        tasks.push(task(`T${i}`, tasks.filter(() => rand() < 0.3).map(t => t.task_id), ['k1', 'k2', 'k3'].filter(() => rand() < 0.4)))
+      }
+      const dag = buildDag(shuffled(rand, tasks))
+      const states = Object.fromEntries(tasks.map(t => [t.task_id, { status: statuses[Math.floor(rand() * 3)] as Status }]))
+      const eligible = eligibleSet(dag, { task_states: states })
+      const oracle = dag.order.filter(id => states[id]?.status === 'QUEUED' && tasks.find(t => t.task_id === id)?.deps.every(dep => states[dep]?.status === 'MERGED'))
+      expect(eligible, `seed ${seed}`).toEqual(oracle)
+      for (const id of readySet(dag, { task_states: states })) expect(eligible, `seed ${seed}`).toContain(id)
+    }
+  })
+
+  it('keeps the entry of a task still eligible, even footprint-blocked, stamps a new one with now and drops a started one', () => {
+    // b is blocked by running r (shared key k); c is newly eligible; a has started.
+    const dag = buildDag([task('a'), task('b', [], ['k']), task('c'), task('r', [], ['k'])])
+    const states = { a: { status: 'RUNNING' as Status }, b: { status: 'QUEUED' as Status }, c: { status: 'QUEUED' as Status }, r: { status: 'RUNNING' as Status } }
+    expect(readySet(dag, { task_states: states })).toEqual(['c'])
+    expect(Object.fromEntries(trackReadySince(since({ a: 1, b: 2 }), dag, { task_states: states }, 5))).toEqual({ b: 2, c: 5 })
   })
 })
 
 /**
- * A scheduler run as the caller drives it: running tasks merge at random; at each decision the
- * ready set is recomputed and its rank-1 task starts. Returns, per task, how many decisions it waited
- * and the bound it had to meet. Footprints are per task, so a ready task stays ready until it starts.
+ * A one-slot scheduler run as the caller drives it: every tick, the running task may merge
+ * (seeded) and `ready_since` is updated; when the slot is free, the ready-set's rank-1 task starts and
+ * `now` (the decision counter) advances. Footprints come from a small shared pool, so tasks block one
+ * another while one runs. Returns, per task, the decisions it waited after the first decision it was
+ * eligible at, and its bound for the eligible-set size at that decision.
  */
 function simulate(seed: number): { task_id: string; waited: number; bound: number }[] {
   const rand = prng(seed)
   const n = 5 + Math.floor(rand() * 40)
+  const keys = ['k0', 'k1', 'k2', 'k3', 'k4']
   const tasks: DagTask[] = []
   for (let i = 0; i < n; i++) {
-    // Mostly chains and fans, so long critical paths keep arriving while leaves sit ready.
+    // Mostly chains and fans, so long critical paths keep arriving while leaves sit eligible.
     const deps = i > 0 && rand() < 0.7 ? [`T${Math.floor(rand() * i)}`] : []
-    tasks.push(task(`T${i}`, deps))
+    tasks.push(task(`T${i}`, deps, keys.filter(() => rand() < 0.3)))
   }
   const dag = buildDag(shuffled(rand, tasks))
   const risk = new Map(tasks.map(t => [t.task_id, Math.floor(rand() * 7)]))
   const maxWait = Math.floor(rand() * 4)
   const mergeChance = 0.2 + rand() * 0.6
-  const states: Record<string, { status: 'QUEUED' | 'RUNNING' | 'MERGED' }> = Object.fromEntries(tasks.map(t => [t.task_id, { status: 'QUEUED' }]))
+  const states = queued(dag.order)
   const entry = new Map<string, { at: number; bound: number }>()
   const out: { task_id: string; waited: number; bound: number }[] = []
   let readySince = new Map<string, number>()
   let now = 0
+  let running: string | undefined
   while (out.length < n) {
-    const running = tasks.filter(t => states[t.task_id]?.status === 'RUNNING')
-    for (const t of running) if (rand() < mergeChance) states[t.task_id] = { status: 'MERGED' }
-    const ready = readySet(dag, { task_states: states })
-    readySince = trackReadySince(readySince, ready, now)
-    for (const id of ready) if (!entry.has(id)) entry.set(id, { at: now, bound: starvationBound(maxWait, ready.length) })
-    if (ready.length === 0) {
-      const first = tasks.find(t => states[t.task_id]?.status === 'RUNNING')
-      if (first !== undefined) states[first.task_id] = { status: 'MERGED' }
-      continue
+    if (running !== undefined && rand() < mergeChance) {
+      states[running] = { status: 'MERGED' }
+      running = undefined
     }
-    const [next] = rankReady(dag, ready, { now, ready_since: readySince, risk, max_wait: maxWait })
-    const id = (next as { task_id: string }).task_id
+    readySince = trackReadySince(readySince, dag, { task_states: states }, now)
+    if (running !== undefined) continue
+    const eligible = eligibleSet(dag, { task_states: states })
+    for (const id of eligible) if (!entry.has(id)) entry.set(id, { at: now, bound: starvationBound(maxWait, eligible.length) })
+    const ready = readySet(dag, { task_states: states })
+    const id = (rankReady(dag, ready, { now, ready_since: readySince, risk, max_wait: maxWait })[0] as { task_id: string }).task_id
     const { at, bound } = entry.get(id) as { at: number; bound: number }
     out.push({ task_id: id, waited: now - at, bound })
     states[id] = { status: 'RUNNING' }
+    running = id
     now += 1
   }
   return out
 }
 
-describe('#50 starvation', () => {
-  it('property: every task starts within max_wait + (ready-set size when it became ready) - 1 decisions', () => {
+/** One slot, every task running for `ticks` ticks; returns the start order. */
+function runOneSlot(tasks: DagTask[], maxWait: number, ticks = 1): string[] {
+  const dag = buildDag(tasks)
+  const states = queued(dag.order)
+  let readySince = new Map<string, number>()
+  const started: string[] = []
+  for (let now = 0; started.length < dag.order.length; now++) {
+    readySince = trackReadySince(readySince, dag, { task_states: states }, now)
+    const ready = readySet(dag, { task_states: states })
+    const id = (rankReady(dag, ready, { now, ready_since: readySince, max_wait: maxWait })[0] as { task_id: string }).task_id
+    started.push(id)
+    states[id] = { status: 'RUNNING' }
+    // The slot is busy: every tick re-tracks, and the blocked tasks must not lose their age.
+    for (let tick = 0; tick < ticks; tick++) readySince = trackReadySince(readySince, dag, { task_states: states }, now + 1)
+    states[id] = { status: 'MERGED' }
+  }
+  return started
+}
+
+/** spine0 -> spine1 -> ... : a stream of tasks whose critical path is always longer than a leaf's. */
+const spine = (length: number, footprint?: (i: number) => string[]): DagTask[] =>
+  Array.from({ length }, (_, i) => task(`spine${i}`, i === 0 ? [] : [`spine${i - 1}`], footprint?.(i)))
+
+describe('#50 starvation (one slot)', () => {
+  it('property: with shared footprints, every task starts within (eligible at its first decision) - 1 + max(0, max_wait - 1) decisions', () => {
     let tasksThatWaited = 0
     for (let seed = 1; seed <= 300; seed++) {
       for (const run of simulate(seed)) {
@@ -178,22 +229,25 @@ describe('#50 starvation', () => {
     expect(tasksThatWaited).toBeGreaterThan(100)
   })
 
-  it('a leaf ready from the start is not starved by a stream of longer critical paths', () => {
-    // spine0 -> spine1 -> ... -> spine9, each with a long tail; `leaf` has critical path 1.
-    const spine: DagTask[] = []
-    for (let i = 0; i < 10; i++) spine.push(task(`spine${i}`, i === 0 ? [] : [`spine${i - 1}`]))
-    const dag = buildDag([task('leaf'), ...spine])
-    const states: Record<string, { status: 'QUEUED' | 'RUNNING' | 'MERGED' }> = Object.fromEntries(dag.order.map(id => [id, { status: 'QUEUED' }]))
-    let readySince = new Map<string, number>()
-    const started: string[] = []
-    for (let now = 0; started.length < dag.order.length; now++) {
-      for (const id of dag.order) if (states[id]?.status === 'RUNNING') states[id] = { status: 'MERGED' }
-      const ready = readySet(dag, { task_states: states })
-      readySince = trackReadySince(readySince, ready, now)
-      const id = (rankReady(dag, ready, { now, ready_since: readySince, max_wait: 2 })[0] as { task_id: string }).task_id
-      started.push(id)
-      states[id] = { status: 'RUNNING' }
+  it('a task footprint-blocked by every task of a stream keeps aging and starts once overdue', () => {
+    // Z shares a key with each of Y0..Y29 (a chain, each one longer-pathed than Z); while a Y runs, Z is not ready.
+    const ys = spine(30, i => [`src/Y${i}.ts`])
+    const z = task('Z', [], ys.map((_, i) => `src/Y${i}.ts`))
+    const started = runOneSlot([z, ...ys], 2, 3)
+    // Eligible at decision 0 beside spine0: spine0 and spine1 start, then Z is overdue (age 2).
+    expect(started.indexOf('Z')).toBe(2)
+  })
+
+  it('the bound is reached: a leaf waits exactly (eligible at decision 0) - 1 + max_wait - 1 decisions', () => {
+    for (let maxWait = 1; maxWait <= 4; maxWait++) {
+      for (let others = 0; others <= 3; others++) {
+        // Leaves a0.. sort before z; with spine0, E = others + 2 tasks are eligible at decision 0.
+        const leaves = Array.from({ length: others }, (_, i) => task(`a${i}`))
+        const started = runOneSlot([task('z'), ...leaves, ...spine(maxWait + others + 2)], maxWait)
+        const eligibleAtZero = others + 2
+        expect(started.indexOf('z'), `max_wait ${maxWait}, ${others} other leaves`).toBe(eligibleAtZero - 1 + maxWait - 1)
+        expect(starvationBound(maxWait, eligibleAtZero)).toBe(eligibleAtZero - 1 + maxWait - 1)
+      }
     }
-    expect(started.indexOf('leaf')).toBe(2)
   })
 })
