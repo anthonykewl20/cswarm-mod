@@ -5781,7 +5781,6 @@ export function coupledFixGroups(files: readonly string[], editSets: readonly (r
   return [...groups.values()]
 }
 
-/** The stop code of a worker's report_blocker that halts the wave. */
 /** E10.9 (#32): the engine's red-on-base run: the verify default cap and the mission's quarantine of flaky base tests. */
 export function engineRedCheckOptions(input: Omit<Parameters<typeof runRedOnBaseCheck>[0], 'verifyTimeoutMs' | 'quarantined'> & { quarantine: ReadonlySet<string> }): Parameters<typeof runRedOnBaseCheck>[0] {
   const { quarantine, ...run } = input
@@ -5809,6 +5808,7 @@ export function engineRedCheckFailure(
   return { code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', detail: `\`${verifyCmd}\` ${why} on ${onBase} with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})` }
 }
 
+/** The stop code of a worker's report_blocker that halts the wave. */
 /**
  * v0.1.16: a verify_cmd is the planner's own invention when the mission names verify commands and
  * it is not made of them (each `&&` step one of mission.verify). A mission with none has nothing
