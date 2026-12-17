@@ -46,7 +46,16 @@ function queryEnv(base: Record<string, string | undefined>, token?: string): Rec
   return env
 }
 
-export type GhReadOptions = { repoRoot: string; args: unknown; ghUser?: unknown; repo?: unknown; exec?: GhExec; env?: Record<string, string | undefined> }
+export type GhReadOptions = {
+  repoRoot: string
+  args: unknown
+  ghUser?: unknown
+  repo?: unknown
+  exec?: GhExec
+  env?: Record<string, string | undefined>
+  /** v0.2 E7.1 (#61): the answer's cap in bytes (default GH_READ_OUTPUT_MAX_BYTES); preflight's ticket fetch raises it. */
+  maxOutputBytes?: number
+}
 
 /**
  * The repository's GitHub `owner/repo`, from the `upstream` remote, else `origin` (gh's own
@@ -96,7 +105,7 @@ export async function runGhRead(options: GhReadOptions): Promise<GhReadResult> {
   if (ran.error === 'TIMEOUT') return { ok: false, code: 'GH_TIMEOUT', message: `gh did not answer within ${GH_QUERY_TIMEOUT_MS / 1000} s; narrow the query (--limit, a search filter).` }
   if (ran.code === 0) {
     const isLog = argv[0] === 'run' && argv[1] === 'view' && argv.some(arg => /^--log(?:-failed)?$/.test(arg))
-    const capped = capGhOutput(scrub(isLog ? compactRunLog(ran.stdout) : ran.stdout))
+    const capped = capGhOutput(scrub(isLog ? compactRunLog(ran.stdout) : ran.stdout), options.maxOutputBytes)
     return { ok: true, output: capped.text, truncated: capped.truncated, argv, ...userField }
   }
   const output = capGhOutput(scrub(`${ran.stderr}${ran.stderr !== '' && ran.stdout !== '' ? '\n' : ''}${ran.stdout}`.trim())).text

@@ -9,7 +9,7 @@ import { ORCHESTRATOR_FREEZE_TURN, ORCHESTRATOR_MAX_TURNS } from '../shared/task
 import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { SPEC_CARD_PROMPT_FIELDS, briefSaysNoVerification, compareCodeUnits, extractBudgetManifestPayload, taskModeOf } from '../shared/schemas'
 import type { BoardDecision, BudgetPolicy, MissionPacket, OutcomeAnchor, TaskPacket, VerificationMode, WorkerTier } from '../shared/schemas'
-import { truncateDeterministic } from './circuit-breaker'
+import { truncateDeterministic, wholeCodePoints } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
 import { decodeText, sliceLines } from './measure-task'
 import { calledSignatureWindows, injectedSliceWindows, isTestFile, renderEditSlicesBlock, slicedReadRanges } from '../shared/edit-slices'
@@ -81,9 +81,10 @@ export const ORCHESTRATOR_SYSTEM_PROMPT = [
   `- ${CSWARM_TOOL_PREFIX}measure_task(candidate | candidates): measures each candidate's exact turn-1 context and answers ADMIT with a receipt_hash, or MUST_SPLIT with over_by and a largest-first breakdown. Pass every candidate at once in candidates: one call, one turn.`,
   `- ${CSWARM_TOOL_PREFIX}report_plan_blocker(code, reason, missing_items): ends planning with no worker started and hands the mission back to the user (codes MISSING_TICKET_SPEC, NEEDS_HOST_OR_LIVE_ENV, SCOPE_TOO_BROAD, AMBIGUOUS_REQUIREMENT).`,
   `- ${CSWARM_TOOL_PREFIX}gh_read(args, gh_user?, repo?): read-only GitHub queries (issues, PRs, CI runs, rulesets, GraphQL reads) at no model cost.`,
+  `- ${CSWARM_TOOL_PREFIX}read_ticket(n, offset?): a ticket's full body; each page fits one turn's tool-result budget.`,
   `- ${CSWARM_TOOL_PREFIX}plan_waves(tasks): checks receipts, 100% OC-*/PR-* coverage and the dependency graph, packs the waves and writes the board. Answers ok (with any warnings to act on) or the issues to fix.`,
   'Feasibility first (turn 1):',
-  `0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds the hydrated ticket bodies and spec. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1; but when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task (no files shared with the others), so its worker reports the blocker at run time and the other tasks still merge. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most ${ORCHESTRATOR_MAX_TURNS} turns: survey, measure all candidates in one call, plan_waves; from turn ${ORCHESTRATOR_FREEZE_TURN} only measure_task, plan_waves and report_plan_blocker answer.`,
+  `0. Workers run in isolated git worktrees with only scoped read/edit/search/diff tools and verify; they have no gh, GitHub tickets, SSH, VPN, live DEV or host scripts. Read <MISSION_CONTEXT> when given: it holds a digest of every hydrated ticket and the spec; a cut ends "…N more chars" and read_ticket(n) gives that ticket's full body. If the mission needs a ticket body you do not have, a live environment, or a host-only step, call report_plan_blocker on turn 1; but when a constraint starts with accepted_runtime_blocker, plan the live-env work anyway in its own task (no files shared with the others), so its worker reports the blocker at run time and the other tasks still merge. Each contract spells out the concrete files, symbols and expected behavior (a bare "#1234" tells a worker nothing). Plan in at most ${ORCHESTRATOR_MAX_TURNS} turns: survey, measure all candidates in one call, plan_waves; from turn ${ORCHESTRATOR_FREEZE_TURN} only measure_task, plan_waves and report_plan_blocker answer.`,
   'Task budgeting rules:',
   '1. Never guess a token count. Measure every candidate with measure_task; only ADMIT may be planned. Copy receipt_hash unchanged; any later change to tier, read_only_refs, edit_targets, contract or verify_cmd voids it: re-measure.',
   `2. A candidate is {"task_id","title","tier","read_only_refs","edit_targets","contract","verify_cmd","depends_on","satisfies_outcomes","produces_proofs"} plus optional "upstream_creations", "exclusive_resources" and "edit_slices" ({"<path>":[{start_line,end_line,label}]} from the Symbol & Slice Map; required for [MONOLITH_SLICE_REQUIRED] files, whose code never moves out; ${promptTextOf(SLICE_WINDOW_TOO_WIDE)}). task_id is a slug (letters, digits, - or _); title is 5..90 chars.`,
@@ -405,10 +406,31 @@ export const ORCHESTRATOR_FILE_INDEX_MAX_CHARS = 4_096
  */
 export const ORCHESTRATOR_MONOLITH_INDEX_MAX_CHARS = 32 * 1024
 
-/** The `<MISSION_CONTEXT>` block, or '' when there is none. */
+/**
+ * v0.2 E7.1 (#61): the hydrated context's share of the prompt when the file index takes its whole
+ * share. Preflight writes the context file within it, so the prompt never cuts a ticket digest off.
+ */
+export const ORCHESTRATOR_MISSION_CONTEXT_MIN_CHARS = ORCHESTRATOR_CONTEXT_MAX_CHARS - ORCHESTRATOR_FILE_INDEX_MAX_CHARS - 32
+
+/**
+ * v0.2 E7.1 (#61): `text` within `max` chars, its cut explicit. A cut text ends with a line
+ * `…N more chars, <hint>` (N the chars left out), so a model never mistakes a cut for the whole.
+ */
+export function cutExplicit(text: string, max: number, hint: string): string {
+  if (text.length <= max) return text
+  const marker = (more: number): string => `\n…${more} more chars, ${hint}`
+  const room = Math.max(0, max - marker(text.length).length)
+  const cut = wholeCodePoints(text.slice(0, room))
+  const at = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf(' '))
+  const head = (at > room / 2 ? cut.slice(0, at) : cut).trimEnd()
+  // A cut that shows nothing is the marker line alone.
+  return head === '' ? marker(text.length).slice(1) : `${head}${marker(text.length - head.length)}`
+}
+
+/** The `<MISSION_CONTEXT>` block, or '' when there is none. A cut is explicit (cutExplicit). */
 export function missionContextBlock(context: string | undefined, max = ORCHESTRATOR_CONTEXT_MAX_CHARS): string {
   const text = (context ?? '').replace(/<\/?MISSION_CONTEXT>/g, '').trim()
-  return text === '' ? '' : `<MISSION_CONTEXT>\n${truncateDeterministic(text, max)}\n</MISSION_CONTEXT>`
+  return text === '' ? '' : `<MISSION_CONTEXT>\n${cutExplicit(text, max, 'use read_ticket(n) for a ticket\'s full body')}\n</MISSION_CONTEXT>`
 }
 
 /** The `<FILE_INDEX>` block, or '' when there is none. */
