@@ -9,6 +9,8 @@
 //   With the DAG ready-set's discipline this happens only under `milestone` scope: a dependent cannot
 //   start before the root merges, and no task overlapping the root can start while the root holds its
 //   footprint, which it does until it fails. CANCELLED is final in the #39 table.
+//   So under `milestone` scope a cone-cancelled task, and every task depending on it, cannot run again
+//   after the root's redrive; re-queueing them is #181.
 // - not started (QUEUED, READY): it is parked. Parking is derived, never written: a not-started task
 //   is parked while some failed task's cone covers it, so `readyOutsideCones` holds it back. The
 //   root's redrive (`/milestone redrive`, QUARANTINED -> QUEUED; an answer, NEEDS_USER -> QUEUED) is
