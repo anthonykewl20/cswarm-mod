@@ -793,11 +793,11 @@ export function capturePartialDiff(
   return runGitOp(capturePartialDiffOp(resolveRepoRoot(repoRootInput), taskId, worktreePath, baseCommit, editTargets))
 }
 
-function* capturePartialDiffOp(repoRoot: string, taskId: string, worktreePath: string, baseCommit: string, editTargets?: readonly string[]): GitOp<PartialDiff> {
+function* capturePartialDiffOp(repoRoot: string, taskId: string, worktreePath: string, baseCommit: string, editTargets?: readonly string[], savePath?: string): GitOp<PartialDiff> {
   ensureSwarmRoot(repoRoot)
   const logsDir = join(repoRoot, '.swarm', 'logs')
   mkdirSync(logsDir, { recursive: true, mode: 0o700 })
-  const diffPath = partialDiffPath(repoRoot, taskId)
+  const diffPath = savePath ?? partialDiffPath(repoRoot, taskId)
   if (!existsSync(worktreePath)) throw new CswarmError('WORKER_WORKTREE_MISSING', `${worktreePath} does not exist`)
   const base = yield* revParseOp(worktreePath, baseCommit)
   if (base === undefined) throw new CswarmError('INVALID_GIT_COMMIT', `${baseCommit} does not name a commit`)
@@ -1143,7 +1143,11 @@ function* finalizeWaveStagingHeadOp(repoRoot: string, missionId: string): GitOp<
 
 export type WorkerCleanup = { partialDiff?: PartialDiff; removedWorktree: boolean; deletedBranch: boolean }
 
-/** Saves the worker's partial diff, then removes its worktree and branch. `swarm/<mission_id>` is untouched. */
+/**
+ * Saves the worker's partial diff, then removes its worktree and branch. `swarm/<mission_id>` is untouched.
+ * `partialDiffAt` saves the diff there instead of the fixed `<task>.partial.diff` (#12: start-up recovery
+ * never overwrites the one a failed run already named).
+ */
 export async function abortAndCleanupWorker(
   repoRootInput: string,
   missionId: string,
@@ -1151,13 +1155,14 @@ export async function abortAndCleanupWorker(
   workerId: string,
   baseCommit: string,
   editTargets?: readonly string[],
+  partialDiffAt?: string,
 ): Promise<WorkerCleanup> {
   checkMissionId(missionId)
   checkWorkerId(workerId)
   checkTaskId(taskId)
   const repoRoot = resolveRepoRoot(repoRootInput)
   const path = workerWorktreePath(repoRoot, workerId)
-  const partialDiff = existsSync(path) ? await runGitOp(capturePartialDiffOp(repoRoot, taskId, path, baseCommit, editTargets)) : undefined
+  const partialDiff = existsSync(path) ? await runGitOp(capturePartialDiffOp(repoRoot, taskId, path, baseCommit, editTargets, partialDiffAt)) : undefined
   return { ...(partialDiff === undefined ? {} : { partialDiff }), ...(await runGitOp(removeWorkerOp(repoRoot, missionId, workerId))) }
 }
 

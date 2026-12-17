@@ -319,6 +319,34 @@ describe('#12 saved work: unique names, and a branch-only orphan', () => {
   })
 })
 
+describe('#12 recovery never touches the partial diff a failed run named, and keeps gitignored edit targets', () => {
+  it('a <task>.partial.diff already there survives byte for byte; the recovered diff sits beside it', async () => {
+    const { repo, missionId, task } = await failedMission()
+    const named = join(repo.root, '.swarm', 'logs', `${task.task_id}.partial.diff`)
+    const before = `diff named in a BLOCKED event ${Date.now()}\n`
+    writeText(named, before)
+    const work = 'export const a = 41\n'
+    writeText(join(await leftWorker(repo, missionId, task.worker_id), 'src/a.js'), work)
+    const report = await recover(repo)
+    expect(readFileSync(named, 'utf8')).toBe(before)
+    expect(report.partialDiffs).toHaveLength(1)
+    expect(readFileSync(join(repo.root, report.partialDiffs[0] as string), 'utf8')).toContain(`+${work}`)
+  })
+
+  it('an orphan\'s change to a gitignored edit target is in its recovered diff', async () => {
+    const { repo, missionId, task } = await failedMission()
+    const worktree = await leftWorker(repo, missionId, task.worker_id)
+    writeText(join(worktree, '.gitignore'), 'out/\n')
+    const generated = 'export const generated = 5\n'
+    writeText(join(worktree, 'out/gen.js'), generated)
+    const board = readBoard(repo.root)
+    const packets = loadVerifiedPackets(repo.root, board).packets.map(packet => (packet.task_id === task.task_id ? { ...packet, edit_targets: [...packet.edit_targets, 'out/gen.js'] } : packet))
+    const report = await recoverAtStart({ repoRoot: repo.root, board, packets })
+    expect(report.partialDiffs).toHaveLength(1)
+    expect(readFileSync(join(repo.root, report.partialDiffs[0] as string), 'utf8')).toContain(`+${generated}`)
+  })
+})
+
 describe('#12 journal settling accounts for the attempt and for what is left', () => {
   it('a merge an earlier attempt recorded is not a later attempt\'s: that one is FAILED', async () => {
     const { repo, missionId, task } = await failedMission()
@@ -397,6 +425,50 @@ describe('#12 recovery runs only after the board is claimed and found resumable'
       }
       await expect(engine.runFromBoard()).rejects.toMatchObject({ code: 'ALREADY_RUNNING' })
       expect(readBoard(repo.root).supervisor_pid).toBe(proc.pid)
+      expect(existsSync(orphan)).toBe(true)
+    } finally {
+      proc.kill()
+    }
+  })
+
+  it('a live supervisor that claims the board in the same instant as this one\'s claim keeps its worktrees', async () => {
+    const { repo, missionId, transport } = await failedMission()
+    await updateBoard(repo.root, draft => {
+      draft.status = 'APPROVED'
+      draft.wave_number = 0
+      const wave = draft.waves[0]
+      if (wave !== undefined) wave.phase = 'QUEUED'
+      delete draft.escalation
+      delete draft.supervisor_pid
+      delete draft.supervisor_start_ticks
+    })
+    const orphan = await leftWorker(repo, missionId, 'w9-orphan')
+    const proc = spawn('sleep', ['30'], { stdio: 'ignore' })
+    try {
+      const engine = engineFor(repo, transport, [])
+      // The other supervisor's claim lands just before this one's, inside setup and past the status
+      // checks: only the claim itself can see it, so recovery must come after the claim.
+      const hooked = engine as unknown as { guardSetup: (body: () => Promise<void>) => Promise<void>; transact: (mutate: unknown) => Promise<unknown> }
+      const guard = hooked.guardSetup.bind(engine)
+      const transact = hooked.transact.bind(engine)
+      let inSetup = false
+      let claimed = false
+      hooked.guardSetup = body => {
+        inSetup = true
+        return guard(body)
+      }
+      hooked.transact = async mutate => {
+        if (inSetup && !claimed) {
+          claimed = true
+          await updateBoard(repo.root, draft => {
+            draft.supervisor_pid = proc.pid as number
+            delete draft.supervisor_start_ticks
+          })
+        }
+        return transact(mutate)
+      }
+      await expect(engine.runFromBoard()).rejects.toMatchObject({ code: 'ALREADY_RUNNING' })
+      expect(claimed).toBe(true)
       expect(existsSync(orphan)).toBe(true)
     } finally {
       proc.kill()

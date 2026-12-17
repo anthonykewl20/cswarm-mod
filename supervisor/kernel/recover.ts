@@ -22,7 +22,7 @@
 // judgeStagingMerges is the read-only part: a refusal before any setup.
 // Recovery is idempotent: a second run finds nothing to do and writes nothing.
 
-import { existsSync, renameSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 import type { BoardState, TaskPacket } from '../../shared/schemas'
@@ -32,7 +32,6 @@ import {
   abortAndCleanupWorker,
   listWorkerBranchIds,
   listWorkerWorktreeIds,
-  partialDiffPath,
   proveStagingMerge,
   restoreDirtyStaging,
   saveWorkerBranchDiff,
@@ -198,16 +197,16 @@ export async function recoverAtStart(input: RecoverInput): Promise<RecoveryRepor
       const branchDiff = existsSync(workerWorktreePath(repoRoot, workerId))
         ? undefined
         : await saveWorkerBranchDiff(repoRoot, missionId, workerId, fork, join(repoRoot, '.swarm', 'logs', `${taskId}.recovered.${stamp}.branch.diff`))
-      const cleanup = await abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork)
+      // Saved under a name of its own: the fixed `<task>.partial.diff` a failed run already named (in its
+      // BLOCKED event) is never touched, and a later abort cannot overwrite this one. With the task's
+      // edit targets, as the run's own abort: a gitignored edit target's change is kept too.
+      const editTargets = input.packets.find(packet => packet.worker_id === workerId)?.edit_targets
+      const saved = join(repoRoot, '.swarm', 'logs', `${taskId}.recovered.${stamp}.partial.diff`)
+      const cleanup = await abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, fork, editTargets, saved)
       if (cleanup.removedWorktree) report.removedWorktrees.push(`.swarm/wt/${workerId}`)
       if (cleanup.deletedBranch) report.removedBranches.push(workerBranchName(missionId, workerId))
       if (branchDiff !== undefined) report.partialDiffs.push(relative(repoRoot, branchDiff))
-      if (cleanup.partialDiff !== undefined) {
-        // The fixed `<task>.partial.diff` would be overwritten by a later abort of the run that follows.
-        const saved = join(repoRoot, '.swarm', 'logs', `${taskId}.recovered.${stamp}.partial.diff`)
-        renameSync(partialDiffPath(repoRoot, taskId), saved)
-        report.partialDiffs.push(relative(repoRoot, saved))
-      }
+      if (cleanup.partialDiff !== undefined) report.partialDiffs.push(relative(repoRoot, cleanup.partialDiff.diffPath))
     } catch {
       // Kept; see above.
     }
