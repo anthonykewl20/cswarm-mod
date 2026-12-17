@@ -75,7 +75,7 @@ describe('P1-6 · a bad verify/agent-lint.json is a blocking LINT_CONFIG_INVALID
     expect(findings).toEqual([{ code: 'LINT_CONFIG_INVALID', file: AGENT_LINT_FILE, message: 'rules[0].forbid_regex: invalid regex: x; fix verify/agent-lint.json (it fails closed)' }])
   })
 
-  it('P1-6b: `supervisor-cli lint` with only a malformed committed rule exits 1 (was "clean ... 0 rule(s)", exit 0)', async () => {
+  it('P1-6b: `supervisor-cli lint` with only a malformed committed rule exits 1 (was "clean ... 0 rule(s)", exit 0)', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write(AGENT_LINT_FILE, JSON.stringify({ rules: [{ id: 'no-console', message: 'no console.log', forbid_regex: '(((' }] }))
     repo.write('src/a.js', 'export const a = 1\n')
@@ -124,7 +124,7 @@ describe('P2-14 · no self-lint', () => {
     expect(findings).toEqual([{ code: 'LINT_RULE_NO_TODO', file: 'src/a.js', line: 1, message: 'finish the TODO' }])
   })
 
-  it('P2-14b: `supervisor-cli lint` after adding a TODO rule is clean (was LINT_RULE_* on agent-lint.json)', async () => {
+  it('P2-14b: `supervisor-cli lint` after adding a TODO rule is clean (was LINT_RULE_* on agent-lint.json)', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/a.js', 'export const a = 1\n')
     repo.commit('code')

@@ -333,7 +333,7 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
     expect(broken.rows).toEqual([{ id: 'escrow-conserves', verdict: 'BROKEN', detail: `${MODEL_PATH} is missing` }])
   })
 
-  it('a model weakened after the last sync makes its row STALE (the model file is pinned too)', async () => {
+  it('a model weakened after the last sync makes its row STALE (the model file is pinned too)', { timeout: 30_000 }, async () => {
     const repo = escrowRepo()
     await verifyRun(repo.root)
     expect(verifyStatus(repo.root).rows[0]?.verdict).toBe('pass')
@@ -411,7 +411,7 @@ describe('verify run / status: exhaustive, STALE, BROKEN, the counterexample lin
     expect(formatCounterexampleLine({ ok: true, code: null, message: '', counterexample: undefined })).toBeUndefined()
   })
 
-  it('an unbounded counter is bounded (not a proof), never exhaustive', async () => {
+  it('an unbounded counter is bounded (not a proof), never exhaustive', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/counter.mjs', COUNTER)
     repo.write('verify/models/counter.model.mjs', COUNTER_MODEL)

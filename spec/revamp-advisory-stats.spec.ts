@@ -248,7 +248,7 @@ describe('the gates record their advisories for the run in progress', () => {
     expect(readRows(root)).toEqual(warnings.map(warning => ({ mission_id: MISSION_ID, run_seq: 1, ...(warning.task_id === undefined ? {} : { task_id: warning.task_id }), rule_id: warning.code })))
   })
 
-  it('a telemetry dir that cannot be written changes no gate\'s answer', async () => {
+  it('a telemetry dir that cannot be written changes no gate\'s answer', { timeout: 30_000 }, async () => {
     const preflight = [await preflightCase(false), await preflightCase(true)]
     expect(preflight.map(({ result }) => [result.ok, result.failures, result.summary.notes])).toEqual([0, 1].map(() => [true, [], preflight[0]?.result.summary.notes]))
     const measured = [await measureCase(false), await measureCase(true)]

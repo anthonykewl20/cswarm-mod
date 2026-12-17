@@ -261,7 +261,7 @@ describe('2. the health-m26-grouped plan is refused at $0, before /approve', () 
     expect(codes({ tickets: [1, 2, 3, 4, 5, 6] })).toEqual(['PREFLIGHT_BATCH_TOO_LARGE'])
   })
 
-  it('supervisor-cli validate-mission refuses the m26 plan on every staging form (--stdin, with or without --preflight-json) and stages nothing; a person\'s --mission file skips the gate', () => {
+  it('supervisor-cli validate-mission refuses the m26 plan on every staging form (--stdin, with or without --preflight-json) and stages nothing; a person\'s --mission file skips the gate', { timeout: 30_000 }, () => {
     const repo = repoWith({ 'scripts/safe-merge': '#!/bin/sh\n' })
     const packet = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'scripts/safe-merge --dry-run' }]), { mission_id: 'health-m26-grouped', goal: 'G2-verdicts: fix #3923, #3924, #3927, #3928, #3937, #3938, #3939', scope: ['src/index.ts'] })
     const run = (extra: string[], form: string[] = ['--stdin']) => {

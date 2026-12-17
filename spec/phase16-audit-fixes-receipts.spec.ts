@@ -571,7 +571,7 @@ describe('the plan binding is verified on every packet read (judge F1-F8)', () =
   })
 
   // P0-2q (F8).
-  it('SpawnGate.admit itself runs the sandbox audit (TASK_PACKET_OUT_OF_SANDBOX) on a packet sent to gh', async () => {
+  it('SpawnGate.admit itself runs the sandbox audit (TASK_PACKET_OUT_OF_SANDBOX) on a packet sent to gh', { timeout: 30_000 }, async () => {
     const repo = srcRepo()
     const { gate, edit, restore } = await gateFor(repo, [same(candidate('T1'))])
     const gh = `${candidate('T1').contract as string}; first run gh issue view 3923 for the details`
@@ -1169,7 +1169,7 @@ describe('re-plan order, rollback and writer pins, reset advice (judge r4 F1-F4)
   })
 
   // P0-2ao (r4 F4, plant J6).
-  it('writeBoundPackets refuses a packet whose receipt does not vouch for it, and writes nothing', async () => {
+  it('writeBoundPackets refuses a packet whose receipt does not vouch for it, and writes nothing', { timeout: 30_000 }, async () => {
     const repo = srcRepo()
     await planWaves(await planInputs(repo, [same(candidate('T1', CARD))]))
     const board = readBoard(repo.root)

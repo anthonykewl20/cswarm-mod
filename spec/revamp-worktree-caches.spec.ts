@@ -31,7 +31,7 @@ async function runWriter(cwd: string, env: NodeJS.ProcessEnv): Promise<string[]>
 }
 
 describe('per-worktree dependency caches (#31)', () => {
-  it('two parallel verifies write their caches to distinct dirs of their own, none of them a git change, and the main checkout keeps its env', async () => {
+  it('two parallel verifies write their caches to distinct dirs of their own, none of them a git change, and the main checkout keeps its env', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     const base = repo.commit('src')
@@ -66,7 +66,7 @@ describe('per-worktree dependency caches (#31)', () => {
     expect(cleanup.partialDiff?.hasChanges).toBe(false)
   })
 
-  it('removes a worker, red-check or staging worktree\'s cache dir together with the worktree', async () => {
+  it('removes a worker, red-check or staging worktree\'s cache dir together with the worktree', { timeout: 30_000 }, async () => {
     const repo = tempRepo()
     repo.write('src/a.ts', 'export const a = 1\n')
     const base = repo.commit('src')

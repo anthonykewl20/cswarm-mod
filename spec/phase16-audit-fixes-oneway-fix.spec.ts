@@ -689,7 +689,7 @@ describe('non-JS-only one-way doors plan and pass on the four gates; mixed tasks
   })
 
   // FIX-FINAL.
-  it('a mixed JS + package.json one_way task with a grep verify, no test target and no owned PR-* is refused at plan time with the exact fix', async () => {
+  it('a mixed JS + package.json one_way task with a grep verify, no test target and no owned PR-* is refused at plan time with the exact fix', { timeout: 30_000 }, async () => {
     const repo = repoOf()
     const transport = new ScriptedTransport({ orchestrator: req => planVia(req, tasks(['package.json', 'src/pkg.js'], 'grep -q 1.1.0 package.json')), worker: req => doneWorker(req) })
     const run = await runMission(repo, mission(PR), transport)

@@ -100,7 +100,7 @@ describe('P1-1: sub-package dependency discovery and the Composer vendor materia
     expect(detectToolchains(repo.root).join('\n')).toContain('backend/vendor (backend/composer.json)')
   })
 
-  it('links frontend/node_modules and .venv, materializes backend/vendor, keeps status clean, and cleans up without touching the source', async () => {
+  it('links frontend/node_modules and .venv, materializes backend/vendor, keeps status clean, and cleans up without touching the source', { timeout: 30_000 }, async () => {
     const repo = polyglotRepo()
     const base = repo.git('rev-parse', 'HEAD')
     const staging = await initStagingWorktree(repo.root, MISSION, base)

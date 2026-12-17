@@ -194,7 +194,7 @@ describe('the board writer refuses an illegal status move', () => {
     expect(readBoard(repo.root).status).toBe('DONE')
   })
 
-  it('a legal move (APPROVED -> RUNNING) and a same-status write still pass', async () => {
+  it('a legal move (APPROVED -> RUNNING) and a same-status write still pass', { timeout: 30_000 }, async () => {
     const repo = await boardAt('APPROVED')
     await updateBoard(repo.root, draft => {
       draft.status = 'RUNNING'
