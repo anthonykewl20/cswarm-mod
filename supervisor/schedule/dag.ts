@@ -129,6 +129,18 @@ function statusIn(projection: ReadyProjection, taskId: string): TaskStatus | und
 }
 
 /**
+ * The tasks waiting only on a slot or a footprint, in graph order: not started (QUEUED or READY) and
+ * every dependency MERGED, whatever the footprint. The ready-set is its subset with a free
+ * footprint; priority ages tasks over this set (#50). Pure, O(V + E).
+ */
+export function eligibleSet(dag: TaskDag, projection: ReadyProjection): string[] {
+  return dag.order.filter(id => {
+    const status = statusIn(projection, id)
+    return status !== undefined && isTaskAwaitingStart(status) && (dag.nodes.get(id) as DagNode).deps.every(dep => statusIn(projection, dep) === 'MERGED')
+  })
+}
+
+/**
  * The tasks that may start now, in graph order: not started (QUEUED or READY), every dependency
  * MERGED, and no footprint key held by a started, unfinished task. A cancelled, quarantined or
  * unplanned dependency keeps its dependents waiting. Ready tasks may overlap one another: starting

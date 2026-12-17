@@ -146,6 +146,7 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'HAIKU_EDIT_FORBIDDEN',
     'INVALID_ANCHOR',
     'INVALID_MANIFEST',
+    'INVALID_PRIORITY_INPUT',
     'INVALID_RECEIPT',
     'INVALID_RUN_ID',
     'INVALID_TASK',
