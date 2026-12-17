@@ -3,19 +3,28 @@
 //   - a ticket DAG: epics, tickets with a title, a body with acceptance checkboxes, deps (acyclic, on
 //     earlier tickets only) and predicted files, with knobs for size, dep density and file overlap;
 //   - a small ES-module package whose per-ticket tests fail at the base commit and pass once that
-//     ticket's change (exact find/replace edits) is applied, run with plain `node test/run.mjs <n>...`.
+//     ticket's change (exact find/replace edits) is applied, and (depCoupling) its deps' changes too,
+//     run with plain `node test/run.mjs <n>...`.
 // `generateMilestone` is pure (no filesystem); `materializeMilestone` writes and commits the repo.
-// Test support only: nothing here is wired into the engine.
+// Test support only: nothing here is wired into the engine. It imports neither vitest nor spec
+// helpers, so a soak script can load it outside a test run.
 
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 
 import type { TicketImport } from '../../supervisor/milestone/model'
-import { tempRepo } from '../helpers'
-import type { TempRepo } from '../helpers'
+
+/**
+ * The generator's output version. Bump it whenever the golden pin in spec/revamp-milestone-gen.spec.ts
+ * changes on purpose (any change to what a given seed produces); never update the pin without it.
+ */
+export const GENERATOR_VERSION = 1
 
 export type MilestoneGenOptions = {
+  /** The seed. A number is used as its decimal string: `1` and `'1'` give the same milestone. */
   seed: string | number
   /** Tickets in the milestone, epics not counted. Default 100. */
   tickets?: number
@@ -25,7 +34,9 @@ export type MilestoneGenOptions = {
   depDensity?: number
   /** In [0, 1]: the chance a ticket also edits a shared module other tickets edit. 0 gives disjoint files. Default 0.2. */
   fileOverlap?: number
-  /** The first issue number; epics take the first numbers, tickets follow. Default 1001. */
+  /** A ticket's test also checks its deps' values, so it passes only once its deps' changes are in. Default true. */
+  depCoupling?: boolean
+  /** The first issue number; epics take the first numbers, tickets follow. Not drawn on: it only shifts numbers. Default 1001. */
   firstNumber?: number
 }
 
@@ -40,7 +51,7 @@ export type GeneratedTicket = {
   number: number
   title: string
   epic: number
-  /** Earlier tickets this one waits on, ascending. */
+  /** Earlier tickets this one waits on, ascending, each within DEP_WINDOW of it. */
   deps: number[]
   acceptance: string[]
   /** The issue body: a summary, the acceptance checkboxes, the expected files and the verify command. */
@@ -52,8 +63,9 @@ export type GeneratedTicket = {
   /** Exits 0 only when the ticket's test passes. */
   verify_cmd: string
   /**
-   * The change that makes the test pass. It touches only lines owned by this ticket, so changes compose
-   * in any order, and git merges two tickets' changes to a shared module cleanly.
+   * The change that makes the test pass (with its deps' changes, under depCoupling). It touches only
+   * lines owned by this ticket, so changes compose in any order, and git merges two tickets' changes to
+   * a shared module cleanly.
    */
   change: FileEdit[]
 }
@@ -62,7 +74,7 @@ export type SyntheticMilestone = {
   options: ResolvedMilestoneGenOptions
   epics: GeneratedEpic[]
   tickets: GeneratedTicket[]
-  /** The base repo, path -> content (README.md aside, which tempRepo writes). */
+  /** The base repo, path -> content. */
   files: Record<string, string>
 }
 
@@ -113,8 +125,14 @@ export function resolveOptions(options: MilestoneGenOptions): ResolvedMilestoneG
     epics: Math.min(count('epics', options.epics ?? 5, 1), tickets),
     depDensity: fraction('depDensity', options.depDensity ?? 0.3),
     fileOverlap: fraction('fileOverlap', options.fileOverlap ?? 0.2),
+    depCoupling: options.depCoupling ?? true,
     firstNumber: count('firstNumber', options.firstNumber ?? 1001, 1),
   }
+}
+
+/** What the random stream is seeded from: the knobs that shape the draws, never firstNumber. */
+function streamSeed(options: ResolvedMilestoneGenOptions): string {
+  return [options.seed, options.tickets, options.epics, options.depDensity, options.fileOverlap, options.depCoupling].join('|')
 }
 
 const sourcePath = (epic: number, n: number) => `src/e${epic}/t${n}.mjs`
@@ -142,7 +160,7 @@ process.exitCode = Object.values(results).every(result => result === 'pass') ? 0
 /** Builds the milestone from the seed alone: the same options give the same DAG and the same files. */
 export function generateMilestone(input: MilestoneGenOptions): SyntheticMilestone {
   const options = resolveOptions(input)
-  const rand = rngOf(JSON.stringify(options))
+  const rand = rngOf(streamSeed(options))
   const sharedModules = Math.max(1, Math.ceil(options.tickets / TICKETS_PER_SHARED_MODULE))
   const sharedLines: string[][] = Array.from({ length: sharedModules }, () => [])
 
@@ -154,6 +172,7 @@ export function generateMilestone(input: MilestoneGenOptions): SyntheticMileston
 
   const files: Record<string, string> = {}
   const tickets: GeneratedTicket[] = []
+  const expectedOf = new Map<number, { epic: number; value: number }>()
   const firstTicket = options.firstNumber + options.epics
   for (let k = 0; k < options.tickets; k += 1) {
     const number = firstTicket + k
@@ -167,8 +186,10 @@ export function generateMilestone(input: MilestoneGenOptions): SyntheticMileston
       const offset = 1 + Math.floor(rand() * Math.max(window, 1))
       if (window > 0 && draw < options.depDensity) deps.add(number - offset)
     }
+    const sortedDeps = [...deps].sort((a, b) => a - b)
 
     const expected = 1 + Math.floor(rand() * 998)
+    expectedOf.set(number, { epic: epic.number, value: expected })
     const own = sourcePath(epic.number, number)
     files[own] = `// ${number}: the fix returns the expected value.\n${ownLine(number, 0)}`
     const change: FileEdit[] = [{ path: own, find: ownLine(number, 0), replace: ownLine(number, expected) }]
@@ -183,6 +204,13 @@ export function generateMilestone(input: MilestoneGenOptions): SyntheticMileston
       change.push({ path: shared, find: `${sharedLine(number, 'todo')}\n`, replace: `${sharedLine(number, 'done')}\n` })
       imports.push(`import { t${number} } from '../${shared}'`)
       asserts.push(`  assert.equal(t${number}, 'done')`)
+    }
+    if (options.depCoupling) {
+      for (const dep of sortedDeps) {
+        const of = expectedOf.get(dep) as { epic: number; value: number }
+        imports.push(`import { value_t${dep} } from '../${sourcePath(of.epic, dep)}'`)
+        asserts.push(`  assert.equal(value_t${dep}(), ${of.value})`)
+      }
     }
 
     const test = testPath(number)
@@ -202,17 +230,18 @@ export function generateMilestone(input: MilestoneGenOptions): SyntheticMileston
       ...acceptance.map(item => `- [ ] ${item}`),
       '',
       `Expected files: ${predicted.map(path => `\`${path}\``).join(', ')}`,
-      `Blocked by: ${deps.size === 0 ? 'nothing' : [...deps].sort((a, b) => a - b).map(dep => `#${dep}`).join(', ')}`,
+      `Blocked by: ${sortedDeps.length === 0 ? 'nothing' : sortedDeps.map(dep => `#${dep}`).join(', ')}`,
       '',
     ].join('\n')
 
-    tickets.push({ number, title, epic: epic.number, deps: [...deps].sort((a, b) => a - b), acceptance, body, files: predicted, test, verify_cmd: verify, change })
+    tickets.push({ number, title, epic: epic.number, deps: sortedDeps, acceptance, body, files: predicted, test, verify_cmd: verify, change })
   }
 
   sharedLines.forEach((lines, k) => {
     // A spacer line between owned lines: two tickets' edits on parallel branches merge without conflict.
     files[sharedPath(k)] = `// Shared by several tickets: each owns one line.\n${lines.map(line => `${line}\n//\n`).join('')}export const shared_${k} = true\n`
   })
+  files['README.md'] = '# synthetic milestone fixture\n'
   files['package.json'] = `${JSON.stringify({ name: `synthetic-${createHash('sha256').update(options.seed).digest('hex').slice(0, 8)}`, private: true, type: 'module' }, null, 2)}\n`
   files[RUNNER_PATH] = RUNNER
 
@@ -221,7 +250,20 @@ export function generateMilestone(input: MilestoneGenOptions): SyntheticMileston
   return { options, epics, tickets, files: sorted }
 }
 
-/** Problems with the DAG (empty when valid): unknown or self deps, deps on later tickets, cycles. */
+/** The tickets whose changes `number` needs for its test to pass: itself and its deps, transitively (ascending). */
+export function depClosure(milestone: Pick<SyntheticMilestone, 'tickets'>, number: number): number[] {
+  const byNumber = new Map(milestone.tickets.map(ticket => [ticket.number, ticket]))
+  const seen = new Set<number>()
+  const visit = (n: number) => {
+    if (seen.has(n)) return
+    seen.add(n)
+    for (const dep of byNumber.get(n)?.deps ?? []) visit(dep)
+  }
+  visit(number)
+  return [...seen].sort((a, b) => a - b)
+}
+
+/** Problems with the DAG (empty when valid): unknown or self deps, cycles. */
 export function dagProblems(tickets: readonly Pick<GeneratedTicket, 'number' | 'deps'>[]): string[] {
   const problems: string[] = []
   const known = new Map(tickets.map(ticket => [ticket.number, ticket]))
@@ -231,18 +273,19 @@ export function dagProblems(tickets: readonly Pick<GeneratedTicket, 'number' | '
       else if (!known.has(dep)) problems.push(`unknown:${ticket.number}->${dep}`)
     }
   }
-  // Kahn: whatever is left unsorted sits on a cycle.
-  const indegree = new Map(tickets.map(ticket => [ticket.number, ticket.deps.filter(dep => known.has(dep) && dep !== ticket.number).length]))
+  // Kahn over each ticket's distinct known deps: whatever is left unsorted sits on a cycle.
+  const edges = new Map(tickets.map(ticket => [ticket.number, new Set(ticket.deps.filter(dep => known.has(dep) && dep !== ticket.number))]))
+  const indegree = new Map([...edges].map(([number, deps]) => [number, deps.size]))
   const ready = [...indegree].filter(([, degree]) => degree === 0).map(([number]) => number)
   let sorted = 0
   while (ready.length > 0) {
     const done = ready.pop() as number
     sorted += 1
-    for (const ticket of tickets) {
-      if (!ticket.deps.includes(done) || ticket.number === done) continue
-      const left = (indegree.get(ticket.number) as number) - 1
-      indegree.set(ticket.number, left)
-      if (left === 0) ready.push(ticket.number)
+    for (const [number, deps] of edges) {
+      if (!deps.has(done)) continue
+      const left = (indegree.get(number) as number) - 1
+      indegree.set(number, left)
+      if (left === 0) ready.push(number)
     }
   }
   if (sorted < tickets.length) problems.push(`cycle:${tickets.length - sorted}`)
@@ -256,14 +299,54 @@ export function filesDigest(files: Record<string, string>): string {
   return hash.digest('hex')
 }
 
-export type MaterializedMilestone = { repo: TempRepo; root: string; head: string; tree: string }
+/** A digest of the DAG: epics and tickets, as JSON. */
+export function dagDigest(milestone: Pick<SyntheticMilestone, 'epics' | 'tickets'>): string {
+  return createHash('sha256').update(JSON.stringify({ epics: milestone.epics, tickets: milestone.tickets })).digest('hex')
+}
 
-/** Writes the base repo into a fresh temp git repo (spec/helpers tempRepo) and commits it. */
-export function materializeMilestone(milestone: SyntheticMilestone): MaterializedMilestone {
-  const repo = tempRepo()
-  for (const [path, content] of Object.entries(milestone.files)) repo.write(path, content)
-  const head = repo.commit(`synthetic milestone ${milestone.options.seed}`)
-  return { repo, root: repo.root, head, tree: repo.git('rev-parse', 'HEAD^{tree}') }
+const GIT_ENV = {
+  GIT_AUTHOR_NAME: 'synthetic',
+  GIT_AUTHOR_EMAIL: 'synthetic@example.invalid',
+  GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z',
+  GIT_COMMITTER_NAME: 'synthetic',
+  GIT_COMMITTER_EMAIL: 'synthetic@example.invalid',
+  GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z',
+}
+
+/** Runs git in `root` with a fixed identity and dates, so the same content gives the same commit ids. */
+export function gitIn(root: string, ...args: string[]): string {
+  return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', env: { ...process.env, ...GIT_ENV } }).trim()
+}
+
+export type MaterializedMilestone = {
+  root: string
+  /** The base commit: the same milestone gives the same id (fixed identity and dates). */
+  head: string
+  tree: string
+  /** Removes the repo when this call made its directory; a caller-given `root` is left in place. */
+  cleanup(): void
+}
+
+/** Writes the base repo into `root` (default: a fresh temp dir), as a git repo on branch main, and commits it. */
+export function materializeMilestone(milestone: SyntheticMilestone, root?: string): MaterializedMilestone {
+  const dir = root ?? mkdtempSync(join(tmpdir(), 'cswarm-milestone-'))
+  mkdirSync(dir, { recursive: true })
+  gitIn(dir, 'init', '-q', '-b', 'main')
+  for (const [path, content] of Object.entries(milestone.files)) {
+    const abs = join(dir, path)
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, content)
+  }
+  gitIn(dir, 'add', '-A')
+  gitIn(dir, 'commit', '-q', '-m', `synthetic milestone ${milestone.options.seed} (generator v${GENERATOR_VERSION})`)
+  return {
+    root: dir,
+    head: gitIn(dir, 'rev-parse', 'HEAD'),
+    tree: gitIn(dir, 'rev-parse', 'HEAD^{tree}'),
+    cleanup: () => {
+      if (root === undefined) rmSync(dir, { recursive: true, force: true })
+    },
+  }
 }
 
 /** Applies a ticket's change in a checkout; throws when an edit's `find` is not there exactly once. */
@@ -277,12 +360,19 @@ export function applyTicketChange(root: string, ticket: Pick<GeneratedTicket, 'n
   }
 }
 
-/** The ticket as the milestone ledger imports it (TICKET_IMPORTED); `bodyPath` is where its body is stored. */
-export function toTicketImport(ticket: GeneratedTicket, bodyPath: string, seed: string): TicketImport {
+const issueUrl = (number: number) => `https://github.invalid/synthetic/issues/${number}`
+
+/** An epic as the milestone ledger imports it (TICKET_IMPORTED), before its tickets: it has no ancestor. */
+export function toEpicImport(epic: GeneratedEpic, bodyPath: string): TicketImport {
+  return { number: epic.number, title: epic.title, url: issueUrl(epic.number), body_path: bodyPath, acceptance: [], deps: [], parent: null, epic: null }
+}
+
+/** A ticket as the milestone ledger imports it (TICKET_IMPORTED), after its epic: parent and epic are that epic. */
+export function toTicketImport(ticket: GeneratedTicket, bodyPath: string): TicketImport {
   return {
     number: ticket.number,
     title: ticket.title,
-    url: `https://github.invalid/synthetic/${encodeURIComponent(seed)}/issues/${ticket.number}`,
+    url: issueUrl(ticket.number),
     body_path: bodyPath,
     acceptance: [...ticket.acceptance],
     deps: [...ticket.deps],
