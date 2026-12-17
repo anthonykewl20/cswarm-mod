@@ -793,11 +793,11 @@ export function capturePartialDiff(
   return runGitOp(capturePartialDiffOp(resolveRepoRoot(repoRootInput), taskId, worktreePath, baseCommit, editTargets))
 }
 
-function* capturePartialDiffOp(repoRoot: string, taskId: string, worktreePath: string, baseCommit: string, editTargets?: readonly string[]): GitOp<PartialDiff> {
+function* capturePartialDiffOp(repoRoot: string, taskId: string, worktreePath: string, baseCommit: string, editTargets?: readonly string[], savePath?: string): GitOp<PartialDiff> {
   ensureSwarmRoot(repoRoot)
   const logsDir = join(repoRoot, '.swarm', 'logs')
   mkdirSync(logsDir, { recursive: true, mode: 0o700 })
-  const diffPath = partialDiffPath(repoRoot, taskId)
+  const diffPath = savePath ?? partialDiffPath(repoRoot, taskId)
   if (!existsSync(worktreePath)) throw new CswarmError('WORKER_WORKTREE_MISSING', `${worktreePath} does not exist`)
   const base = yield* revParseOp(worktreePath, baseCommit)
   if (base === undefined) throw new CswarmError('INVALID_GIT_COMMIT', `${baseCommit} does not name a commit`)
@@ -1143,7 +1143,11 @@ function* finalizeWaveStagingHeadOp(repoRoot: string, missionId: string): GitOp<
 
 export type WorkerCleanup = { partialDiff?: PartialDiff; removedWorktree: boolean; deletedBranch: boolean }
 
-/** Saves the worker's partial diff, then removes its worktree and branch. `swarm/<mission_id>` is untouched. */
+/**
+ * Saves the worker's partial diff, then removes its worktree and branch. `swarm/<mission_id>` is untouched.
+ * `partialDiffAt` saves the diff there instead of the fixed `<task>.partial.diff` (#12: start-up recovery
+ * never overwrites the one a failed run already named).
+ */
 export async function abortAndCleanupWorker(
   repoRootInput: string,
   missionId: string,
@@ -1151,13 +1155,14 @@ export async function abortAndCleanupWorker(
   workerId: string,
   baseCommit: string,
   editTargets?: readonly string[],
+  partialDiffAt?: string,
 ): Promise<WorkerCleanup> {
   checkMissionId(missionId)
   checkWorkerId(workerId)
   checkTaskId(taskId)
   const repoRoot = resolveRepoRoot(repoRootInput)
   const path = workerWorktreePath(repoRoot, workerId)
-  const partialDiff = existsSync(path) ? await runGitOp(capturePartialDiffOp(repoRoot, taskId, path, baseCommit, editTargets)) : undefined
+  const partialDiff = existsSync(path) ? await runGitOp(capturePartialDiffOp(repoRoot, taskId, path, baseCommit, editTargets, partialDiffAt)) : undefined
   return { ...(partialDiff === undefined ? {} : { partialDiff }), ...(await runGitOp(removeWorkerOp(repoRoot, missionId, workerId))) }
 }
 
@@ -1369,24 +1374,153 @@ export function editTargetsFingerprint(worktreePath: string, editTargets: readon
   return hash.digest('hex')
 }
 
+// ---------------------------------------------------------------------------------------------
+// Start-up recovery helpers (v0.2 E2.4, #12; supervisor/kernel/recover.ts)
+
+/** One supervisor merge (`cswarm(<id>): merge <task> (<worker>)`) on `swarm/<mission_id>`. */
+export type StagingMerge = { sha: string; tree: string; parents: string[]; taskId: string; workerId: string; recorded: boolean }
+
 /**
- * v0.1.18 (A5c): the supervisor's `cswarm(<id>): merge <task>` commits on swarm/<id> since
- * `baseCommit` that the board never recorded in completed_commits (a supervisor killed between the
- * merge and its board write), as `<task> at <12-char sha>`, oldest first. No staging branch: none.
+ * The supervisor's `cswarm(<id>): merge <task> (<worker>)` commits on swarm/<id> since `baseCommit`,
+ * oldest first, each marked `recorded` when the board lists it in completed_commits. A merge the
+ * board never recorded is one a supervisor made and then died before its board write (A5c, F33).
+ * No staging branch: none.
  */
-export function unrecordedStagingMerges(repoRootInput: string, missionId: string, baseCommit: string, recorded: readonly string[]): string[] {
+export function stagingMerges(repoRootInput: string, missionId: string, baseCommit: string, recorded: readonly string[], gitOptions: GitOptions = {}): Promise<StagingMerge[]> {
   checkMissionId(missionId)
-  const repoRoot = resolveRepoRoot(repoRootInput)
-  // Sync is safe: a read-only `git log` once, when a run resumes (startup); it takes no lock.
-  const out = runGit(repoRoot, ['log', '--merges', '--reverse', '--format=%H%x00%s', `${baseCommit}..refs/heads/${stagingBranchName(missionId)}`])
+  return runGitOp(stagingMergesOp(resolveRepoRoot(repoRootInput), missionId, baseCommit, recorded), gitOptions)
+}
+
+const MERGE_SUBJECT = /^merge ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) \(([A-Za-z0-9][A-Za-z0-9_-]{0,63})\)$/
+
+function* stagingMergesOp(repoRoot: string, missionId: string, baseCommit: string, recorded: readonly string[]): GitOp<StagingMerge[]> {
+  const out = yield* gitOp(repoRoot, ['log', '--merges', '--reverse', '--format=%H%x00%T%x00%P%x00%s', '--end-of-options', `${baseCommit}..refs/heads/${stagingBranchName(missionId)}`])
   if (out.status !== 0) return []
-  const prefix = `cswarm(${missionId}): merge `
+  const prefix = `cswarm(${missionId}): `
   const known = new Set(recorded)
-  const found: string[] = []
+  const found: StagingMerge[] = []
   for (const line of out.stdout.split('\n')) {
-    const [sha, subject] = line.split('\0')
-    if (sha === undefined || subject === undefined || !subject.startsWith(prefix) || known.has(sha)) continue
-    found.push(`${subject.slice(prefix.length).split(' ')[0] ?? '?'} at ${sha.slice(0, 12)}`)
+    const [sha, tree, parents, subject] = line.split('\0')
+    if (sha === undefined || tree === undefined || parents === undefined || subject === undefined || !subject.startsWith(prefix)) continue
+    const match = MERGE_SUBJECT.exec(subject.slice(prefix.length))
+    // A subject naming no task still claims to be ours: kept with an empty task id, so it is never adopted.
+    found.push({ sha, tree, parents: parents.split(' ').filter(Boolean), taskId: match?.[1] ?? '', workerId: match?.[2] ?? '', recorded: known.has(sha) })
   }
   return found
+}
+
+export type MergeProof = { ok: true } | { ok: false; why: string }
+
+/**
+ * #12: whether an unrecorded staging merge is provably the supervisor's merge of `task`'s own commit,
+ * exactly as mergeWorkerIntoStaging makes it, so recovery may adopt it instead of refusing it:
+ *   - its subject names the task and its worker, and it lies on swarm/<id>'s first-parent line;
+ *   - its second parent is the task commit commitWorkerEditTargets makes: one parent (a commit of
+ *     swarm/<id>, the worker's fork point), the supervisor's identity and the task's subject, and
+ *     changes that are not empty and stay inside the task's edit targets;
+ *   - its tree is exactly the merge of its two parents (`git merge-tree`), so nothing was added.
+ * Anything else is not proof: the merge is refused, as before.
+ */
+export function proveStagingMerge(repoRootInput: string, missionId: string, baseCommit: string, merge: StagingMerge, task: TaskPacket, options: { verifyOutputs?: boolean; git?: GitOptions } = {}): Promise<MergeProof> {
+  checkMissionId(missionId)
+  return runGitOp(proveStagingMergeOp(resolveRepoRoot(repoRootInput), missionId, baseCommit, merge, task, options.verifyOutputs === true), options.git)
+}
+
+function* proveStagingMergeOp(repoRoot: string, missionId: string, baseCommit: string, merge: StagingMerge, task: TaskPacket, verifyOutputs: boolean): GitOp<MergeProof> {
+  const no = (why: string): MergeProof => ({ ok: false, why })
+  if (merge.taskId !== task.task_id || merge.workerId !== task.worker_id) return no('its subject does not name the task and its worker')
+  if (isReadOnlyTask(task)) return no('a read-only task never merges')
+  const [ours, theirs, ...more] = merge.parents
+  if (ours === undefined || theirs === undefined || more.length > 0) return no('it does not have exactly two parents')
+  const line = yield* gitOp(repoRoot, ['rev-list', '--first-parent', '--end-of-options', `${baseCommit}..refs/heads/${stagingBranchName(missionId)}`])
+  if (line.status !== 0 || !line.stdout.split('\n').includes(merge.sha)) return no('it is not on the first-parent line of the staging branch')
+  const meta = yield* gitOp(repoRoot, ['log', '-1', '--format=%P%x00%ae%x00%ce%x00%s', '--end-of-options', theirs])
+  const [forkParents, author, committer, subject] = meta.stdout.replace(/\n$/, '').split('\0')
+  const forks = (forkParents ?? '').split(' ').filter(Boolean)
+  const fork = forks[0]
+  if (meta.status !== 0 || fork === undefined || forks.length !== 1) return no('its task commit does not have exactly one parent')
+  if (author !== SUPERVISOR_GIT_EMAIL || committer !== SUPERVISOR_GIT_EMAIL) return no('its task commit is not the supervisor\'s')
+  if (!(subject ?? '').startsWith(`cswarm(${missionId}): ${task.task_id} `)) return no('its task commit does not name the task')
+  if (!(yield* isAncestorOp(repoRoot, fork, ours))) return no('its task commit did not fork from the staging branch')
+  const changes = yield* changedSinceOp(repoRoot, fork, theirs)
+  if (changes.length === 0) return no('its task commit changes nothing')
+  const outside = unauthorizedChanges(changes, task.edit_targets, verifyOutputs)
+  if (outside.length > 0) return no(`its task commit changes file(s) outside the task's edit targets: ${outside.join(', ')}`)
+  const merged = yield* gitOp(repoRoot, ['merge-tree', '--write-tree', '--end-of-options', ours, theirs])
+  if (merged.status !== 0 || merged.stdout.split('\n')[0] !== merge.tree) return no('its tree is not the merge of its parents')
+  return { ok: true }
+}
+
+export type StagingRestore = { restored: boolean; paths: string[]; mergeAborted: boolean; patch?: string }
+
+/**
+ * #12: puts a dirty `.swarm/wt/_staging` (a verify probe's leftovers, a merge a killed supervisor
+ * left half done) back at its own HEAD, so a resume does not stop on STAGING_WORKTREE_DIRTY. Only
+ * the staging worktree is touched, and only while it is on swarm/<mission_id>; its commits stay. What
+ * is discarded is first saved, binary-safe, to `patchPath` (untracked files included).
+ */
+export function restoreDirtyStaging(repoRootInput: string, missionId: string, patchPath: string, gitOptions: GitOptions = {}): Promise<StagingRestore> {
+  checkMissionId(missionId)
+  return runGitOp(restoreDirtyStagingOp(resolveRepoRoot(repoRootInput), missionId, patchPath), gitOptions)
+}
+
+function* restoreDirtyStagingOp(repoRoot: string, missionId: string, patchPath: string): GitOp<StagingRestore> {
+  const path = stagingWorktreePath(repoRoot)
+  const untouched: StagingRestore = { restored: false, paths: [], mergeAborted: false }
+  if (!existsSync(path) || (yield* currentBranchOfOp(path)) !== stagingBranchName(missionId)) return untouched
+  const head = yield* revParseOp(path, 'HEAD')
+  if (head === undefined) return untouched
+  const merging = yield* hasMergeHeadOp(path)
+  const dirty = [...new Set(yield* dirtyPathsOp(path))].sort()
+  if (!merging && dirty.length === 0) return untouched
+  const patch = yield* savedChangesOp(repoRoot, path, patchPath)
+  const failed = yield* restoreStagingOp(path, head)
+  if (failed !== undefined) throw new CswarmError('STAGING_WORKTREE_DIRTY', `${path} could not be put back at ${head.slice(0, 12)}: ${failed}`, dirty)
+  return { restored: true, paths: dirty, mergeAborted: merging, ...(patch === undefined ? {} : { patch }) }
+}
+
+/** Writes the worktree's changes against HEAD (untracked files too) to `patchPath`; undefined when there are none. */
+function* savedChangesOp(repoRoot: string, worktree: string, patchPath: string): GitOp<string | undefined> {
+  ensureSwarmRoot(repoRoot)
+  const tmpDir = join(repoRoot, '.swarm', 'tmp')
+  mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+  const tempIndex = join(tmpDir, `restore-index.${process.pid}.${randomBytes(6).toString('hex')}`)
+  try {
+    const env = { GIT_INDEX_FILE: tempIndex }
+    yield* mustGitOp(worktree, ['read-tree', 'HEAD'], 'GIT_FAILED', env)
+    yield* mustGitOp(worktree, ['add', '-A', '--', ...NOT_SWARM], 'GIT_FAILED', env)
+    const diff = yield* mustGitOp(worktree, ['diff', '--cached', '--binary', '--no-ext-diff', 'HEAD', '--', ...NOT_SWARM], 'GIT_FAILED', env)
+    if (diff === '') return undefined
+    mkdirSync(dirname(patchPath), { recursive: true, mode: 0o700 })
+    writeFileSync(patchPath, diff, { mode: 0o600 })
+    return patchPath
+  } finally {
+    rmSync(tempIndex, { force: true })
+    rmSync(`${tempIndex}.lock`, { force: true })
+  }
+}
+
+/**
+ * #12: a worker branch with no worktree (a supervisor killed after `git worktree remove`, before
+ * `branch -D`) keeps commits the staging branch may lack. When it has any, their diff from the
+ * worker's fork point is written to `patchPath` (binary-safe) so deleting the branch loses nothing;
+ * undefined when there is nothing to save (no branch, or every commit already on swarm/<id>).
+ */
+export function saveWorkerBranchDiff(repoRootInput: string, missionId: string, workerId: string, forkCommit: string, patchPath: string, gitOptions: GitOptions = {}): Promise<string | undefined> {
+  checkMissionId(missionId)
+  checkWorkerId(workerId)
+  return runGitOp(saveWorkerBranchDiffOp(resolveRepoRoot(repoRootInput), missionId, workerId, forkCommit, patchPath), gitOptions)
+}
+
+function* saveWorkerBranchDiffOp(repoRoot: string, missionId: string, workerId: string, forkCommit: string, patchPath: string): GitOp<string | undefined> {
+  const ref = `refs/heads/${workerBranchName(missionId, workerId)}`
+  if (!(yield* refExistsOp(repoRoot, ref))) return undefined
+  const staging = `refs/heads/${stagingBranchName(missionId)}`
+  const ahead = (yield* refExistsOp(repoRoot, staging)) ? yield* commitsAheadOp(repoRoot, staging, ref) : yield* commitsAheadOp(repoRoot, forkCommit, ref)
+  if (ahead === 0) return undefined
+  const diff = yield* mustGitOp(repoRoot, ['diff', '--binary', '--no-color', '--no-ext-diff', '--end-of-options', forkCommit, ref, '--', ...NOT_SWARM])
+  if (diff === '') return undefined
+  mkdirSync(dirname(patchPath), { recursive: true, mode: 0o700 })
+  writeFileSync(patchPath, diff, { mode: 0o600 })
+  return patchPath
 }

@@ -214,8 +214,8 @@ import {
   sweepRedCheckWorktrees,
   teardownStagingWorktree,
   workerForkPoint,
-  unrecordedStagingMerges,
 } from './worktree-manager'
+import { judgeStagingMerges, recoverAtStart, recoverySummary } from './kernel/recover'
 
 /**
  * The longest a same-tier sibling waits for the tier leader's turn-1 prompt-cache write before it
@@ -841,7 +841,8 @@ export class SwarmEngine {
       return { code, wave, entry }
     }
     judge(board)
-    this.refuseUnrecordedStagingMerges(board)
+    // #12: read-only here; the recovery itself runs in runFromBoard once the rewound board is claimed.
+    await this.judgeUnrecordedMerges(board)
     this.adoptMeasurementMode(board)
     let raced: unknown
     await this.guardSetup(async () => {
@@ -906,13 +907,38 @@ export class SwarmEngine {
 
   /** Mode B: resume a planned board (APPROVED, or between waves). */
   /**
-   * v0.1.18 (A5c, user decision: refuse): a staging merge the board never recorded (the supervisor
-   * died between the merge and its board write) stops a resume or re-run before any setup.
+   * v0.2 #12 (design §3.2, audit F33): start-up reconciliation of git with the board. Run only once
+   * the board is claimed for this process and found resumable (v0.1.18: the board is claimed under
+   * the lock before _staging is touched). A staging merge the board never recorded (the supervisor
+   * died between the merge and its board write) is adopted when git proves it is its task's own
+   * merge, and refused (STAGING_UNRECORDED_MERGE) otherwise; orphan workers and a dirty staging
+   * worktree are cleaned, their work saved. What it changed is said on stderr and in a board decision.
    */
-  private refuseUnrecordedStagingMerges(board: BoardState): void {
-    const found = unrecordedStagingMerges(this.repoRoot, board.mission.mission_id, board.base_commit, board.completed_commits)
-    if (found.length === 0) return
-    throw new CswarmError('STAGING_UNRECORDED_MERGE', `${board.staging_branch} holds merge(s) the board never recorded (${found.join(', ')}): a supervisor stopped between a merge and its board write; /swarm-reset and stage the mission again`)
+  private async recoverAtStart(board: BoardState): Promise<void> {
+    const report = await recoverAtStart({ ...this.recoveryInputs(board), now: this.now })
+    const summary = recoverySummary(report)
+    if (summary !== '') process.stderr.write(`cswarm: start-up recovery: ${summary}\n`)
+  }
+
+  /** #12: the read-only part of recovery, before any setup: an unprovable unrecorded merge is refused. */
+  private async judgeUnrecordedMerges(board: BoardState): Promise<void> {
+    await judgeStagingMerges(this.recoveryInputs(board))
+  }
+
+  private recoveryInputs(board: BoardState): { repoRoot: string; board: BoardState; packets: TaskPacket[]; verifyOutputs: boolean } {
+    let packets: TaskPacket[] = []
+    try {
+      packets = loadVerifiedPackets(this.repoRoot, board).packets
+    } catch {
+      // No verified packet: no merge can be proven, so an unrecorded one is refused.
+    }
+    let verifyOutputs = false
+    try {
+      verifyOutputs = !this.verificationDisabled()
+    } catch {
+      // An unreadable ledger proves nothing beside the edit targets.
+    }
+    return { repoRoot: this.repoRoot, board, packets, verifyOutputs }
   }
 
   /**
@@ -946,7 +972,7 @@ export class SwarmEngine {
       }
     }
     otherSupervisor(board)
-    this.refuseUnrecordedStagingMerges(board)
+    await this.judgeUnrecordedMerges(board)
     this.adoptMeasurementMode(board)
     // #131: a re-run after a count outage resumes planning (no wave planned) or the stopped wave's review.
     const rerun = board.decisions.some(item => item.decision.startsWith(`${RERUN_DECISION} `))
@@ -972,6 +998,8 @@ export class SwarmEngine {
         Object.assign(draft, supervisorStartOf(process.pid))
       })
       rmSync(abortSignalPath(this.repoRoot), { force: true })
+      // #12: git is reconciled with the board only now, claimed for this process and found resumable.
+      await this.recoverAtStart(readBoard(this.repoRoot))
       await initStagingWorktree(this.repoRoot, this.missionId, board.base_commit, { reuseExisting: true })
       // v0.1.16 (100x): parallel workers' verify/ledger.tsv rows merge line-wise (merge=union).
       ensureLedgerUnionMerge(this.repoRoot)
@@ -2169,9 +2197,12 @@ export class SwarmEngine {
       const entry = started.waves[wave - 1]
       if (entry === undefined) throw new CswarmError('INTERNAL_ERROR', `wave ${wave} does not exist`)
       this.emitWave(wave, 'CODING', `wave ${wave}: ${entry.task_ids.length} task(s) coding`)
-      waveBase = this.stagingHead()
+      // #12: a task start-up recovery adopted (its merge is already on swarm/<id>) is not run again,
+      // and the wave is reviewed from where it started, so its review still sees the adopted merge.
+      const adopted = entry.task_ids.filter(id => started.tasks[id]?.status === 'DONE')
+      waveBase = adopted.length === 0 ? this.stagingHead() : wave === 1 ? started.base_commit : (started.waves[wave - 2]?.merged_commit ?? started.base_commit)
 
-      await this.runAndMerge(wave, entry.task_ids, 'worker')
+      await this.runAndMerge(wave, entry.task_ids.filter(id => !adopted.includes(id)), 'worker')
     } else {
       const resumed = await this.transact(draft => {
         draft.wave_number = wave

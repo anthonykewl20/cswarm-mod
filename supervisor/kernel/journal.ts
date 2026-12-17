@@ -6,8 +6,8 @@
 //   - key with an open INTENT (no DONE or FAILED after it: a crash or a lost write between the two)
 //                        -> refused with ACTIVITY_INTENT_UNRESOLVED and listed by `unresolved()`. Whether
 //                           the effect happened is unknown, so it is never re-run blindly: the
-//                           reconciler (E2.4) inspects git, then records a DONE (adopt) or moves on
-//                           under the next attempt's key;
+//                           reconciler (E2.4, kernel/recover.ts) inspects git, then `settle`s it:
+//                           DONE (adopted) or FAILED (it did not happen; the key may run again);
 //   - otherwise (new, or FAILED before) -> appends ACTIVITY_INTENT, runs the effect, appends
 //                           ACTIVITY_DONE with its result. An effect that throws appends ACTIVITY_FAILED
 //                           (its class and code from shared/errors) and rethrows; the key may run again.
@@ -81,7 +81,16 @@ export type Journal = {
   entry(key: string): JournalEntry | undefined
   /** Intents with no DONE or FAILED record, in seq order: the reconciler's work list. */
   unresolved(): JournalEntry[]
+  /**
+   * E2.4 (#12): the reconciler settles an open intent once it has inspected git: DONE with the
+   * result the effect produced (adopted), or FAILED with the error that says why it did not happen
+   * (the key may then run again). A key that is not open is returned unchanged, and nothing is
+   * written: settling twice changes nothing. A key whose effect is running in this process is refused.
+   */
+  settle(key: string, outcome: SettleOutcome): JournalEntry | undefined
 }
+
+export type SettleOutcome = { state: 'DONE'; result?: unknown } | { state: 'FAILED'; error: unknown }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -193,6 +202,22 @@ export function openJournal(log: EventLog): Journal {
     },
     unresolved(): JournalEntry[] {
       return [...entries.values()].filter(entry => entry.state === 'INTENT').sort((a, b) => a.intentSeq - b.intentSeq).map(publicEntry)
+    },
+    settle(key: string, outcome: SettleOutcome): JournalEntry | undefined {
+      const entry = entries.get(key)
+      if (entry === undefined || entry.state !== 'INTENT') return entry === undefined ? undefined : publicEntry(entry)
+      if (inFlight.has(key)) throw new CswarmError('ACTIVITY_INTENT_UNRESOLVED', `${key} is running in this process; only an intent left open by an earlier one is settled`, { key, intentSeq: entry.intentSeq })
+      const { activity, intentSeq } = entry
+      if (outcome.state === 'DONE') {
+        const text = recordedText(key, outcome.result)
+        const done = log.append({ kind: 'ACTIVITY_DONE', key, data: { activity, ...(text === undefined ? {} : { result: parseText(text) }) } })
+        entries.set(key, { key, activity, state: 'DONE', intentSeq, settledSeq: done.seq, ...(text === undefined ? {} : { resultText: text }) })
+      } else {
+        const failure = failureOf(outcome.error)
+        const failed = log.append({ kind: 'ACTIVITY_FAILED', key, data: { activity, ...failure } })
+        entries.set(key, { key, activity, state: 'FAILED', intentSeq, settledSeq: failed.seq, failure })
+      }
+      return publicEntry(entries.get(key) as Indexed)
     },
   }
 }
