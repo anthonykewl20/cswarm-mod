@@ -9,6 +9,7 @@
 //   - WAVES: between waves, or every wave merged: the next wave runs, or the final gates;
 //   - WAVE: a wave stopped while its tasks were coding, in their gates or in the merge queue: the
 //     merged tasks (DONE, or adopted by start-up recovery) are kept and the others queued again;
+//   - MERGE: the wave was merging after its review passed: only its merge runs again;
 //   - REVIEW: every task of the wave merged: its review resumes at the next cycle. A reviewer the
 //     killed run had started counts as a cycle spent, so the resumed reviewer has its own ledger row
 //     (ids never repeat) and the killed one's tokens stay accounted for.
@@ -29,6 +30,7 @@ export type ResumePoint =
   | { kind: 'WAVES' }
   | { kind: 'WAVE'; wave: number; requeue: string[] }
   | { kind: 'REVIEW'; wave: number; cycle: number }
+  | { kind: 'MERGE'; wave: number; cycle: number }
 
 /** Wave N's tasks are all merged (DONE): its coding is over, only its review (or merge) is left. */
 export function waveTasksMerged(board: BoardState, wave: number): boolean {
@@ -49,10 +51,12 @@ export function reviewResumeCycle(board: BoardState, wave: number): number {
 
 /**
  * A board a supervisor stopped owning while work was under way (killed): its status is still one
- * the engine moves, and it is not just waiting between waves.
+ * the engine moves and it is not just waiting between waves, or an agent of it never finished (a
+ * wave re-plan or seam re-plan killed while the board read APPROVED or WAVE_ROLLOVER).
  */
 export function isInterrupted(board: BoardState): boolean {
   if (board.status === 'RUNNING' || board.status === 'REVIEWING') return true
+  if (board.agent_ledger.some(row => row.lifecycle_status === 'ACTIVE')) return true
   return board.status === 'APPROVED' && board.total_waves < 1
 }
 
@@ -82,6 +86,7 @@ export function resumePointOf(board: BoardState): ResumePoint {
     const open = entry.task_ids.filter(id => board.tasks[id]?.status !== 'DONE')
     throw new CswarmError('BOARD_NOT_RESUMABLE', `wave ${wave} stopped in ${entry.phase} with ${open.join(', ')} unmerged (a review fix in flight is not resumed yet)`)
   }
+  if (entry.phase === 'MERGING' && entry.review_verdict === 'PASS') return { kind: 'MERGE', wave, cycle: Math.max(1, entry.review_cycles) }
   return { kind: 'REVIEW', wave, cycle: Math.max(reviewResumeCycle(board, wave), startedReviewCycle(board, wave) + 1) }
 }
 

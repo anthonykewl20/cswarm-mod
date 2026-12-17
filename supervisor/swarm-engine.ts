@@ -2,7 +2,8 @@
 //
 // Mode A (`runMission`): validate the mission, create the board and `swarm/<mission_id>`, let the
 // Opus orchestrator measure tasks and plan waves (rolling over at most twice at its soft cap),
-// then run the waves. Mode B (`runFromBoard`): resume a planned board between waves.
+// then run the waves. Mode B (`runFromBoard`, `resume`, #13): resume a board killed in any phase
+// (planning, coding, gates, merge queue, review, merging, final gates) from its last recorded step.
 //
 // Each wave: anchor check -> receipt refresh at the staging head (a task that no longer fits is
 // re-planned by a fresh orchestrator) -> workers (same-tier starts staggered so siblings share the
@@ -746,6 +747,8 @@ export class SwarmEngine {
   private readonly verifyClock: () => number
   /** '' for a first run; '-rerun1' for the one re-run of a stopped wave (rerunFailed). */
   private runSuffix = ''
+  /** #13: '-resume<N>' when this run resumes a killed one: its orchestrators get it, so the killed rows stay. */
+  private resumeSuffix = ''
   /** v0.1.16: plan_waves calls refused with a PLAN_CHECK_* code this run, for the mission row. */
   private planRefusals = 0
   private missionRowWritten = false
@@ -1033,7 +1036,7 @@ export class SwarmEngine {
       this.stagingOwned = true
       // #13: a killed run's agents carry ids of their own on resume, so its ledger entries stay.
       const interrupted = this.runSuffix === '' && isInterrupted(readBoard(this.repoRoot))
-      if (interrupted) this.runSuffix = `-resume${readBoard(this.repoRoot).decisions.filter(item => item.decision.startsWith(`${RESUME_DECISION} `)).length + 1}`
+      if (interrupted) this.resumeSuffix = `-resume${readBoard(this.repoRoot).decisions.filter(item => item.decision.startsWith(`${RESUME_DECISION} `)).length + 1}`
       await this.transact(draft => {
         // v0.1.17 audit: a resume is a new run; the entries it starts carry this id, earlier ones keep theirs.
         draft.run_id = this.runId
@@ -1053,25 +1056,31 @@ export class SwarmEngine {
             if (task !== undefined) Object.assign(task, { status: 'QUEUED', current_action: '', turn: 0, step_context_tokens: 0 })
           }
         }
-        const where = point.kind === 'PLAN' ? 'planning' : point.kind === 'WAVES' ? `after wave ${draft.wave_number}` : point.kind === 'WAVE' ? `wave ${point.wave} coding (queued again: ${point.requeue.join(', ') || 'none'})` : `wave ${point.wave} review from cycle ${point.cycle}`
+        const where = point.kind === 'PLAN' ? 'planning' : point.kind === 'WAVES' ? `after wave ${draft.wave_number}` : point.kind === 'WAVE' ? `wave ${point.wave} coding (queued again: ${point.requeue.join(', ') || 'none'})` : point.kind === 'MERGE' ? `wave ${point.wave} merging (its review passed)` : `wave ${point.wave} review from cycle ${point.cycle}`
         draft.decisions.push({ at, by: 'supervisor', decision: oneLine(`${RESUME_DECISION} ${this.runId}: ${draft.status} run resumed at ${where} on ${draft.staging_branch}`, 600) })
       })
+      // No worker ran before planning: a resumed plan's workers keep their first-run ids.
+      if (interrupted && point.kind !== 'PLAN') this.runSuffix = this.resumeSuffix
     })
-    // #15: a resumed run reads the facts the log recorded (never a blanket PASS for merged waves).
+    // The board as claimed and reconciled above (recovery may have changed it).
+    const resumed = readBoard(this.repoRoot)
+    // #15: a resumed run reads the facts the log recorded (never a blanket PASS for merged waves),
+    // once here for every resume point (PLAN, WAVE, REVIEW, MERGE, the waves after and the final gates).
     this.facts = projectBoardLog(this.repoRoot).executor_facts
     const resumeAt = point
     return this.supervise(async () => {
       if (resumeAt.kind === 'PLAN') {
-        const planned = (await this.directPlan(board.mission)) ? 'PLANNED' : await this.runOrchestrator(1, { kind: 'INITIAL' })
+        const planned = (await this.directPlan(resumed.mission)) ? 'PLANNED' : await this.runOrchestrator(1, { kind: 'INITIAL' })
         if (planned !== 'PLANNED') throw planned
       }
-      if (board.wave_number === 0) this.emitPlanReady()
+      if (resumed.wave_number === 0) this.emitPlanReady()
       if (resumeAt.kind === 'WAVE') {
         // The wave's receipts are measured again at the staging head its merged tasks moved.
         await this.waveBoundary(resumeAt.wave)
         await this.runWave(resumeAt.wave)
       }
       if (resumeAt.kind === 'REVIEW') await this.runWave(resumeAt.wave, resumeAt.cycle)
+      if (resumeAt.kind === 'MERGE') await this.runWave(resumeAt.wave, resumeAt.cycle, { merging: true })
       await this.runWaves()
     })
   }
@@ -1854,7 +1863,7 @@ export class SwarmEngine {
    * plan_waves (or the wave re-plan) wrote the board, else the Stop to end the run with.
    */
   private async runOrchestrator(wave: number, initial: OrchestratorMode, options: { runIdSuffix?: string; maxTurns?: number; maxRollovers?: number } = {}): Promise<'PLANNED' | Stop> {
-    const baseId = `orch-w${wave}${options.runIdSuffix ?? ''}`
+    const baseId = `orch-w${wave}${options.runIdSuffix ?? ''}${this.resumeSuffix}`
     const maxRollovers = options.maxRollovers ?? MAX_ORCHESTRATOR_ROLLOVERS
     // v0.1.16 Michelin: the $0 plan scaffold (literals, one-way doors, core/seam/leaf) for orch-w1.
     const planScaffold = initial.kind === 'INITIAL' ? this.planScaffoldDigest() : undefined
@@ -2320,7 +2329,7 @@ export class SwarmEngine {
   }
 
   /** Runs wave N; `resumeCycle` (#131) skips its merged tasks and resumes its review at that cycle. */
-  private async runWave(wave: number, resumeCycle?: number): Promise<void> {
+  private async runWave(wave: number, resumeCycle?: number, resume: { merging?: boolean } = {}): Promise<void> {
     let waveBase: string
     if (resumeCycle === undefined) {
       const started = await this.transact(draft => {
@@ -2349,12 +2358,14 @@ export class SwarmEngine {
       })
       // The wave started where the previous one merged (wave 1: the mission's base commit).
       waveBase = wave === 1 ? resumed.base_commit : (resumed.waves[wave - 2]?.merged_commit ?? resumed.base_commit)
-      this.emitWave(wave, 'REVIEWING', `wave ${wave}: its merged tasks are kept; review resumes at cycle ${resumeCycle}`, { review_cycle: resumeCycle })
+      if (resume.merging === true) this.emitWave(wave, 'MERGING', `wave ${wave}: its review passed; merging resumes`)
+      else this.emitWave(wave, 'REVIEWING', `wave ${wave}: its merged tasks are kept; review resumes at cycle ${resumeCycle}`, { review_cycle: resumeCycle })
     }
 
     const reviewPolicy = loadPolicy(this.policyPath).policy.opus_reviewer
     this.triage = undefined
-    for (let cycle = resumeCycle ?? 1; ; cycle++) {
+    // #13: a wave killed in MERGING already passed its review: it is not paid for again.
+    if (resume.merging !== true) for (let cycle = resumeCycle ?? 1; ; cycle++) {
       this.throwIfAborted()
       const triage = this.takeTriage(wave)
       // $0 STALLED triage of the previous fix cycle, before another Opus review is paid for.

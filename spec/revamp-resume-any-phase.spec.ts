@@ -18,6 +18,7 @@ import { main } from '../supervisor/cli'
 import { RESUME_DECISION } from '../supervisor/kernel/index'
 import { ADOPTED_MERGE_DECISION } from '../supervisor/kernel/recover'
 import { loadVerifiedPackets } from '../supervisor/packet-store'
+import { loadProofLedger, recordTaskCheck, saveProofLedger } from '../supervisor/proof-ledger'
 import type { SwarmEngine } from '../supervisor/swarm-engine'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { commitWorkerEditTargets, mergeWorkerIntoStaging } from '../supervisor/worktree-manager'
@@ -118,8 +119,14 @@ describe('#13 a run killed in each phase resumes to completion', () => {
     const second = new ScriptedTransport({ orchestrator: plan })
     const result = await engineFor(repo, second, []).runFromBoard()
     expect(result.status, result.reason).toBe('DONE')
-    expect(second.calls.map(call => call.role)).toContain('opus_orchestrator')
     expect(resumes(readBoard(repo.root))).toHaveLength(1)
+    // The resumed orchestrator has an id of its own: the killed orch-w1 row stays, closed ABORTED.
+    // No worker ran before the kill, so the plan's workers keep their first-run ids.
+    expect(second.calls.filter(call => call.role === 'opus_orchestrator').map(call => call.agentRunId)).toEqual(['orch-w1-resume1'])
+    expect(workerIds(second).filter(id => id.includes('-resume'))).toEqual([])
+    const rows = readBoard(repo.root).agent_ledger
+    expect(rows.find(row => row.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('ABORTED')
+    expect(rows.find(row => row.agent_run_id === 'orch-w1-resume1')?.lifecycle_status).toBe('DONE')
     await endFirst(run, kill)
   })
 
@@ -173,13 +180,16 @@ describe('#13 a run killed in each phase resumes to completion', () => {
     const board = readBoard(repo.root)
     const task = loadVerifiedPackets(repo.root, board).packets.find(item => item.task_id === 'T1') as TaskPacket
     expect((await commitWorkerEditTargets(repo.root, board.mission.mission_id, task)).committed).toBe(true)
+    // A real run's post-worker gate records T1's passing verify (the coverage row) before the merge.
+    const proofs = loadProofLedger(repo.root, board.mission.mission_id, board.outcome_anchor.anchor_hash)
+    recordTaskCheck(proofs, { task_id: 'T1', assurance_level: 'sampled', files: ['src/a.js'], red_on_base: false, mutants_killed: 0 })
+    saveProofLedger(repo.root, proofs)
     const merged = await mergeWorkerIntoStaging(repo.root, board.mission.mission_id, task)
     expect(merged.ok && merged.merged).toBe(true)
 
     const second = new ScriptedTransport({ orchestrator: plan })
-    await engineFor(repo, second, []).runFromBoard()
-    // The wave goes on past its merge queue to review and its final gates. (Whether those pass is
-    // theirs to say: an adopted merge carries no task-verify coverage row yet, see the #13 report.)
+    const result = await engineFor(repo, second, []).runFromBoard()
+    expect(result.status, result.reason).toBe('DONE')
     const after = readBoard(repo.root)
     expect(after.waves[0]?.phase).toBe('MERGED')
     expect(after.tasks.T1?.status).toBe('DONE')
@@ -202,6 +212,45 @@ describe('#13 a run killed in each phase resumes to completion', () => {
     expect(result.status, result.reason).toBe('DONE')
     expect(reviewerIds(second)).toEqual([`${reviewer}-c2`])
     expect(workerIds(second)).toEqual([])
+    await endFirst(run, kill)
+  })
+
+  it('merging: killed after its review passed, the wave merges without another review', async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const kill = killPoint()
+    const run = await killedRun(repo, new ScriptedTransport({ orchestrator: plan, reviewer: () => kill.freeze() }), kill)
+    // The board as the review's PASS and setWavePhase(MERGING) leave it, when the kill comes there.
+    await updateBoard(repo.root, draft => {
+      draft.review_cycles += 1
+      const wave = draft.waves[0] as BoardState['waves'][number]
+      Object.assign(wave, { review_cycles: 1, review_verdict: 'PASS', phase: 'MERGING' })
+    })
+
+    const second = new ScriptedTransport({ orchestrator: plan })
+    const result = await engineFor(repo, second, []).runFromBoard()
+    expect(result.status, result.reason).toBe('DONE')
+    expect(second.calls).toEqual([])
+    expect(readBoard(repo.root).waves[0]?.phase).toBe('MERGED')
+    await endFirst(run, kill)
+  })
+
+  it('re-plan: an orchestrator killed after it wrote the plan is closed ABORTED, not left ACTIVE', async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    const kill = killPoint()
+    const orchestrator: Handler = async req => {
+      await planVia(req, [T1()])
+      return kill.freeze()
+    }
+    const run = await killedRun(repo, new ScriptedTransport({ orchestrator }), kill)
+    // Planned and between waves (APPROVED with a wave), its orchestrator still running.
+    expect(run.board).toMatchObject({ status: 'APPROVED', total_waves: 1 })
+    expect(run.board.agent_ledger.find(row => row.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('ACTIVE')
+
+    const result = await engineFor(repo, new ScriptedTransport({}), []).runFromBoard()
+    expect(result.status, result.reason).toBe('DONE')
+    const rows = readBoard(repo.root).agent_ledger
+    expect(rows.find(row => row.agent_run_id === 'orch-w1')?.lifecycle_status).toBe('ABORTED')
+    expect(rows.filter(row => row.lifecycle_status === 'ACTIVE')).toEqual([])
     await endFirst(run, kill)
   })
 
