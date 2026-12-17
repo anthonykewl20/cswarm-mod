@@ -419,12 +419,42 @@ function currentBoardText(repoRoot: string, heal = false): string | undefined {
   const fileText = readText(boardPath(repoRoot))
   const dir = boardLogDir(repoRoot)
   if (!existsSync(dir)) return fileText
-  if (fileText !== undefined && readCacheRecord(repoRoot)?.seq === lastEventSeq(dir)) return fileText
+  const cache = readCacheRecord(repoRoot)
+  // #208: a torn board.json under a current cache is served (and, with `heal`, rewritten) from the log.
+  const torn = fileText !== undefined && cache?.seq === lastEventSeq(dir) && boardFileTorn(fileText, cache)
+  if (fileText !== undefined && cache?.seq === lastEventSeq(dir) && !torn) return fileText
   const state = projectBoardLog(repoRoot)
   if (state.board === null) return fileText
   const data = boardFileText(state.board)
+  if (torn) noteTornBoard(repoRoot, state.seq)
   if (heal) healCacheFromRead(repoRoot, state.seq, data)
   return data
+}
+
+/**
+ * #208: board.json under a current cache is torn when its bytes are not the ones the log last wrote
+ * and they are not JSON at all (a cut or garbled write). The log is the board then, so the board is
+ * rebuilt from the log rather than the store quarantined. JSON that fails validation (a hand edit,
+ * a planner's draft) or whose anchor was edited is still judged as it stands.
+ */
+function boardFileTorn(fileText: string, cache: CacheRecord): boolean {
+  if (sha256Hex(fileText) === cache.board_sha256) return false
+  try {
+    JSON.parse(fileText)
+    return false
+  } catch {
+    return true
+  }
+}
+
+const notedTornBoards = new Set<string>()
+
+/** #208: a torn board.json served from the log is said once per path and seq on stderr. */
+function noteTornBoard(repoRoot: string, seq: number): void {
+  const key = `${boardPath(repoRoot)}\u0000${seq}`
+  if (notedTornBoards.has(key)) return
+  notedTornBoards.add(key)
+  process.stderr.write(`cswarm board: ${boardPath(repoRoot)} is torn (it is not JSON); the board is rebuilt from the board log at seq ${seq}\n`)
 }
 
 function healCacheFromRead(repoRoot: string, seq: number, data: string): void {
@@ -453,15 +483,16 @@ function warnBoardCache(path: string, error: unknown): void {
 
 /**
  * Makes board.json and milestone.json the log's current pair again (after a crash between a logged
- * write and its files, or a deleted cache). A valid hand edit of board.json under a current cache
- * is logged whole, so the log and board.json agree. The caller must hold the board lock.
+ * write and its files, a deleted cache, or a torn board.json, #208). A valid hand edit of board.json
+ * under a current cache is logged whole, so the log and board.json agree. The caller must hold the board lock.
  */
 function syncBoardFiles(repoRoot: string): void {
   const dir = boardLogDir(repoRoot)
   if (!existsSync(dir)) return
   const fileText = readText(boardPath(repoRoot))
   const cache = readCacheRecord(repoRoot)
-  if (fileText !== undefined && cache?.seq === lastEventSeq(dir)) {
+  // #208: a torn board.json is rewritten from the log below, not logged as a hand edit.
+  if (fileText !== undefined && cache?.seq === lastEventSeq(dir) && !boardFileTorn(fileText, cache)) {
     if (sha256Hex(fileText) !== cache.board_sha256) writeBoardAtomic(repoRoot, parseBoard(repoRoot, fileText))
     return
   }
@@ -1291,7 +1322,8 @@ function unreadableNow(repoRoot: string): string | undefined {
  * (SWARM_ALREADY_RUNNING) while the supervisor board.json or the board log names is alive, or when
  * neither can say which supervisor it is. Moves nothing when the store reads cleanly again under the
  * lock. Worktrees and branches are left as they are. The caller decides the store is unreadable
- * (UNREADABLE_STORE_CODES).
+ * (UNREADABLE_STORE_CODES). A torn board.json whose board log replays is not unreadable: reads
+ * rebuild it from the log (#208), so a torn board.json moves only when its log cannot be replayed.
  */
 export async function quarantineStore(repoRootInput: string, reason: string, options: { now?: Date } = {}): Promise<QuarantineResult> {
   // Sync is safe: one read-only `rev-parse --show-toplevel` at entry, before the board lock; no lock.
