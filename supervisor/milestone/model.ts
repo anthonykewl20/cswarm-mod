@@ -80,6 +80,24 @@ export function loadMilestone(dir: string): MilestoneState | null {
   return replayMilestone(readEventLog(dir))
 }
 
+/** What a milestone path holds, as `milestoneAt` reads it. */
+export type MilestoneAt = 'imported' | 'unreadable' | 'none'
+
+/**
+ * v0.2 E8.10 (#191), shared with E8.11 (#198): `dir` (`.swarm/milestones/<id>`) holds an imported
+ * milestone when its kernel log has a MILESTONE_CREATED event. A missing, empty or wholly malformed
+ * log (the reader skips unreadable lines) is no milestone (`'none'`); a log that cannot be read at all
+ * is `'unreadable'`, which every caller refuses: the store it guards cannot be restored once replaced.
+ */
+export function milestoneAt(dir: string): MilestoneAt {
+  try {
+    for (const event of readEventLog(dir)) if (event.kind === MILESTONE_CREATED_KIND) return 'imported'
+    return 'none'
+  } catch {
+    return 'unreadable'
+  }
+}
+
 /**
  * Opens the model over a sink. `history` is the log's events so far (e.g. `readEventLog(dir)`):
  * its milestone events are replayed, and a log holding an illegal move throws.

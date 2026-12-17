@@ -18,8 +18,8 @@ import { CswarmError, git, resolveRepoRoot } from './support'
 import { ORCHESTRATOR_MISSION_CONTEXT_MIN_CHARS, cutExplicit } from './prompts'
 import { readVerifyLedger, verifyCover, verifyStatus } from './verify-ledger'
 import { recordAdvisories } from './advisory-stats'
-import { readEventLog } from './kernel/log'
-import { MILESTONE_CREATED_KIND } from './kernel/project'
+import { milestoneAt } from './milestone/model'
+import type { MilestoneAt } from './milestone/model'
 
 export type PreflightSummary = {
   /** Listed files that exist on disk. */
@@ -488,18 +488,12 @@ async function hydrate(repo: string, input: unknown, extras: PreflightExtras, de
 
 /**
  * v0.2 E8.10 (#191): `supervisor-cli milestone import` keeps a milestone's bodies in the same
- * `.swarm/milestones/<id>/tickets` a mission's hydration replaces. The id names an imported
- * milestone when its kernel log holds a MILESTONE_CREATED event. A missing, empty or wholly
- * malformed log (the reader skips unreadable lines) is no milestone (`'none'`); a log that cannot be
- * read at all is `'unreadable'` and refused too, since the store it guards cannot be restored once deleted.
+ * `.swarm/milestones/<id>/tickets` a mission's hydration replaces. An id whose milestone path is
+ * `'imported'` or `'unreadable'` (milestone/model.ts milestoneAt, shared with the import's own
+ * guard, #198) is refused.
  */
-function milestoneAt(repoRoot: string, missionId: string): 'imported' | 'unreadable' | 'none' {
-  try {
-    for (const event of readEventLog(join(repoRoot, '.swarm', 'milestones', missionId))) if (event.kind === MILESTONE_CREATED_KIND) return 'imported'
-    return 'none'
-  } catch {
-    return 'unreadable'
-  }
+function milestoneAtId(repoRoot: string, missionId: string): MilestoneAt {
+  return milestoneAt(join(repoRoot, '.swarm', 'milestones', missionId))
 }
 
 async function hydrateAt(repoRoot: string, input: unknown, extras: PreflightExtras, deps: PreflightDeps): Promise<PreflightResult> {
@@ -509,7 +503,7 @@ async function hydrateAt(repoRoot: string, input: unknown, extras: PreflightExtr
   if (!result.ok) return result
   // #191: checked before anything is fetched, written or deleted.
   // A `milestone import` racing this check could still land after it: accepted, both are user-driven.
-  const milestone = missionId === undefined ? 'none' : milestoneAt(repoRoot, missionId)
+  const milestone = missionId === undefined ? 'none' : milestoneAtId(repoRoot, missionId)
   if (milestone !== 'none') {
     const at = `.swarm/milestones/${missionId}/`
     const detail = milestone === 'imported' ? `mission id ${JSON.stringify(missionId)} is an imported milestone's id (${at}): hydrating it would replace that milestone's ticket store` : `${JSON.stringify(missionId)}'s milestone store ${at} could not be read: refusing to replace its ticket store`
