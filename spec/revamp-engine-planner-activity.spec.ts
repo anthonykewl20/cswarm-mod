@@ -151,12 +151,13 @@ describe('engine planning goes through the planner activity (#232)', () => {
     const transport = new ScriptedTransport({
       orchestrator: async (req: AgentTransportRequest, nth: number): Promise<Partial_> => {
         if (nth > 1) return planVia(req, [T1()])
-        // The first session hangs until the activity's deadline aborts it.
+        // The first session hangs until the activity's deadline aborts it. The deadline also bounds the
+        // second attempt, so it is wide enough for a planning turn on a loaded machine.
         await new Promise(resolve => req.signal?.addEventListener('abort', resolve, { once: true }))
         return { outcome: 'ABORTED' }
       },
     })
-    const result = await engineFor(repo, transport, [], { planningAttemptTimeoutMs: 300 }).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
+    const result = await engineFor(repo, transport, [], { planningAttemptTimeoutMs: 5_000 }).runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])))
     expect([result.status, result.reason]).toEqual(['DONE', undefined])
     const orchestrators = transport.ids().filter(id => id.startsWith('orch-'))
     expect(orchestrators).toEqual(['orch-w1', 'orch-w1-cont'])
