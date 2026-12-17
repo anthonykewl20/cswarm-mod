@@ -1,7 +1,7 @@
 // v0.2 E4.2 (#40) · a worker run as an attempt-scoped activity (design §3.8, audit engine M3, L1).
 // Real git throughout: worktrees and branches are made and removed by the engine's own worktree-manager.
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -11,6 +11,7 @@ import type { TaskPacket } from '../shared/schemas'
 import { readBoard } from '../supervisor/board-store'
 import { runWorkerAttempt, workerAttemptKeys } from '../supervisor/exec/worker'
 import type { WorkerAttemptWorktree } from '../supervisor/exec/worker'
+import type { Journal } from '../supervisor/kernel/journal'
 import { openJournal } from '../supervisor/kernel/journal'
 import { openEventLog } from '../supervisor/kernel/log'
 import { recoverAtStart } from '../supervisor/kernel/recover'
@@ -45,10 +46,10 @@ async function stagedRepo(): Promise<Repo> {
 }
 
 /** A mission whose only task (T1, editing src/a.js) failed: its board keeps T1 FAILED and swarm/<id>. */
-async function failedMission(): Promise<{ repo: Repo; missionId: string; task: TaskPacket }> {
-  const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+async function failedMission(extraFiles: Record<string, string> = {}, editTargets = ['src/a.js']): Promise<{ repo: Repo; missionId: string; task: TaskPacket }> {
+  const repo = repoWith({ 'src/a.js': 'export const a = 1\n', ...extraFiles })
   const transport = new ScriptedTransport({
-    orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })]),
+    orchestrator: req => planVia(req, [cand('T1', { edit_targets: editTargets, produces_proofs: ['PR-1'] })]),
     worker: () => ({ outcome: 'FAILED', finalText: 'verify still red' }) as never,
   })
   const run = await runMission(repo, missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'true' }])), transport)
@@ -62,6 +63,25 @@ async function failedMission(): Promise<{ repo: Repo; missionId: string; task: T
 function recover(repo: Repo, journal?: ReturnType<typeof openJournal>): Promise<RecoveryReport> {
   const board = readBoard(repo.root)
   return recoverAtStart({ repoRoot: repo.root, board, packets: loadVerifiedPackets(repo.root, board).packets, ...(journal === undefined ? {} : { journal }) })
+}
+
+/**
+ * A journal that runs each opening as given, then calls `around` at its edge: `before` the opening's
+ * git starts, or `after` it finished. Every other key runs untouched; nothing is recorded.
+ */
+function openingHook(edge: 'before' | 'after', around: () => void): Journal {
+  return {
+    entry: () => undefined,
+    unresolved: () => [],
+    settle: () => undefined,
+    withIntent: async <T>(key: string, effect: () => T | Promise<T>): Promise<T> => {
+      if (!key.endsWith(':worktree')) return effect()
+      if (edge === 'before') around()
+      const value = await effect()
+      if (edge === 'after') around()
+      return value
+    },
+  }
 }
 
 /** Every worker worktree and branch of the mission: none means nothing leaked. */
@@ -148,6 +168,92 @@ describe('#40 the attempt\'s finally removes its worktree, whatever ended it', (
   })
 })
 
+describe('#40 review fixes: an attempt removes only what it made, and keeps its own diff', () => {
+  it('an opening refused because the worker exists removes neither that worktree nor its branch', async () => {
+    const repo = await stagedRepo()
+    const theirs = await createWorkerWorktree(repo.root, MISSION, 'T1.a1')
+    writeText(join(theirs.worktreePath, 'src/a.js'), 'export const a = "theirs"\n')
+    let runs = 0
+    const ended = await runWorkerAttempt({ repoRoot: repo.root, missionId: MISSION, taskId: 'T1', attempt: 1, run: async () => ++runs })
+    expect(ended.result).toMatchObject({ ok: false, code: 'WORKER_BRANCH_EXISTS' })
+    expect(runs).toBe(0)
+    expect(ended.cleanup).toBeUndefined()
+    expect(leftovers(repo, MISSION)).toEqual(['wt:T1.a1', 'branch:T1.a1'])
+    expect(readFileSync(join(theirs.worktreePath, 'src/a.js'), 'utf8')).toContain('theirs')
+  })
+
+  it('each attempt saves its partial diff under its own worker id: attempt 2 keeps attempt 1\'s', async () => {
+    const repo = await stagedRepo()
+    const attemptWith = (attempt: number, text: string) =>
+      runWorkerAttempt({
+        repoRoot: repo.root,
+        missionId: MISSION,
+        taskId: 'T1',
+        attempt,
+        run: async worktree => writeText(join(worktree.worktreePath, 'src/a.js'), `export const a = "${text}"\n`),
+      })
+    const first = await attemptWith(1, 'first-attempt')
+    const second = await attemptWith(2, 'second-attempt')
+    const paths = [first.cleanup?.partialDiff?.diffPath, second.cleanup?.partialDiff?.diffPath] as string[]
+    expect(paths.map(path => path.split('/').pop())).toEqual(['T1.a1.partial.diff', 'T1.a2.partial.diff'])
+    expect(readFileSync(paths[0] as string, 'utf8')).toContain('first-attempt')
+    expect(readFileSync(paths[1] as string, 'utf8')).toContain('second-attempt')
+  })
+
+  it('an abort landing as the opening finishes never starts run, and the worktree is removed', async () => {
+    const repo = await stagedRepo()
+    const controller = new AbortController()
+    let runs = 0
+    const ended = await runWorkerAttempt({
+      repoRoot: repo.root,
+      missionId: MISSION,
+      taskId: 'T1',
+      attempt: 1,
+      journal: openingHook('after', () => controller.abort()),
+      signal: controller.signal,
+      run: async () => ++runs,
+    })
+    expect(runs).toBe(0)
+    expect(ended.result).toMatchObject({ ok: false, code: 'ABORTED' })
+    expect(ended.cleanup?.removedWorktree).toBe(true)
+    expect(leftovers(repo, MISSION)).toEqual([])
+  })
+
+  it('an abort before the opening\'s git runs kills it: no worktree is ever made', async () => {
+    const repo = await stagedRepo()
+    const controller = new AbortController()
+    const ended = await runWorkerAttempt({
+      repoRoot: repo.root,
+      missionId: MISSION,
+      taskId: 'T1',
+      attempt: 1,
+      journal: openingHook('before', () => controller.abort()),
+      signal: controller.signal,
+      run: async () => 'ran',
+    })
+    expect(ended.result).toMatchObject({ ok: false, code: 'ABORTED' })
+    expect(ended.worktree).toBeUndefined()
+    expect(ended.cleanup).toMatchObject({ removedWorktree: false, deletedBranch: false })
+    expect(leftovers(repo, MISSION)).toEqual([])
+  })
+
+  it('a partial diff that cannot be written still removes the worktree and branch', async () => {
+    const repo = await stagedRepo()
+    // The attempt's diff path is taken by a directory: saving the diff throws.
+    mkdirSync(join(repo.root, '.swarm', 'logs', 'T1.a1.partial.diff'), { recursive: true })
+    const ended = await runWorkerAttempt({
+      repoRoot: repo.root,
+      missionId: MISSION,
+      taskId: 'T1',
+      attempt: 1,
+      run: async worktree => writeText(join(worktree.worktreePath, 'src/a.js'), 'export const a = 2\n'),
+    })
+    expect(ended.cleanupError).toBeUndefined()
+    expect(ended.cleanup).toEqual({ removedWorktree: true, deletedBranch: true })
+    expect(leftovers(repo, MISSION)).toEqual([])
+  })
+})
+
 describe('#40 abort mid-attempt, restart: recovery leaves no worktree or branch', () => {
   it('a supervisor killed while its attempt runs: recovery removes the attempt\'s worker, and the next attempt runs clean', async () => {
     const { repo, missionId } = await failedMission()
@@ -191,6 +297,16 @@ describe('#40 abort mid-attempt, restart: recovery leaves no worktree or branch'
     // The abandoned attempt is let go (its log is closed: its removal cannot be journaled).
     controller.abort()
     await dying
+  })
+
+  it('recovery saves an attempt worker\'s gitignored edit target: it finds the task\'s edit targets by its id', async () => {
+    const { repo, missionId } = await failedMission({ '.gitignore': 'gen/\n' }, ['src/a.js', 'gen/out.js'])
+    const worker = await createWorkerWorktree(repo.root, missionId, 'T1.a1')
+    writeText(join(worker.worktreePath, 'gen/out.js'), 'export const generated = "kept"\n')
+    const report = await recover(repo)
+    expect(report.removedWorktrees).toEqual(['.swarm/wt/T1.a1'])
+    expect(report.partialDiffs).toHaveLength(1)
+    expect(readFileSync(join(repo.root, report.partialDiffs[0] as string), 'utf8')).toContain('gen/out.js')
   })
 
   it('killed mid-removal: the removal intent is settled DONE once its worker is gone', async () => {

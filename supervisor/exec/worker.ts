@@ -10,7 +10,9 @@
 // supervisor killed at any point leaves an intent or a worker that start-up recovery (kernel/recover)
 // settles and removes. In-process, removal is the attempt's finally: unless `keep` hands the worktree
 // on (a gated branch for the merge queue), it is removed whatever happened, an abort or a throw
-// included, after its partial diff is saved.
+// included, after its partial diff is saved (`.swarm/logs/<task>.a<n>.partial.diff`, one per attempt).
+// An opening refused because the worker already exists (WORKER_BRANCH_EXISTS / WORKER_WORKTREE_EXISTS)
+// removes nothing: that worktree and branch are not this attempt's.
 //
 // The attempt's signal kills the opening's git in flight, and the opening is awaited before removal.
 // `run` is only signalled: one that ignores `ctx.signal` may still be running when its worktree goes.
@@ -22,7 +24,7 @@ import { DEFAULT_NON_RETRYABLE, runActivity } from '../runtime/activity'
 import type { ActivityClock, ActivityContext, ActivityResult, RetryPolicy } from '../runtime/activity'
 import type { GitOptions } from '../runtime/git'
 import { CswarmError } from '../support'
-import { abortAndCleanupWorker, attemptWorkerId, createWorkerWorktree, removeWorkerWorktree, workerForkPoint } from '../worktree-manager'
+import { abortAndCleanupWorker, attemptWorkerId, createWorkerWorktree, partialDiffPath, removeWorkerWorktree, workerForkPoint } from '../worktree-manager'
 import type { WorkerCleanup, WorkerWorktree } from '../worktree-manager'
 
 /** One attempt, never retried here: the retry ladder (a new attempt, a new worker id) retries. */
@@ -30,6 +32,9 @@ const ONE_ATTEMPT: RetryPolicy = { initialMs: 0, factor: 1, maxMs: 0, maxAttempt
 
 /** No deadline of its own unless the caller gives one (the longest delay a Node timer takes). */
 const NO_DEADLINE_MS = 2_147_483_647
+
+/** An opening refused because the worker was already there: none of it is this attempt's to remove. */
+const NOT_OURS = new Set(['WORKER_BRANCH_EXISTS', 'WORKER_WORKTREE_EXISTS'])
 
 export type WorkerAttemptWorktree = WorkerWorktree & { workerId: string; attempt: number }
 
@@ -95,6 +100,7 @@ export async function runWorkerAttempt<T>(input: WorkerAttemptInput<T>): Promise
   if (recorded?.state === 'INTENT') throw new CswarmError('ACTIVITY_INTENT_UNRESOLVED', `${keys.open} has an intent (seq ${recorded.intentSeq}) with no done record; reconcile it before running it again`)
 
   let opening: Promise<WorkerWorktree> | undefined
+  let notOurs = false
   let worktree: WorkerAttemptWorktree | undefined
   const result = await runActivity<T>(
     {
@@ -105,7 +111,14 @@ export async function runWorkerAttempt<T>(input: WorkerAttemptInput<T>): Promise
       run: async ctx => {
         const open = (): Promise<WorkerWorktree> => createWorkerWorktree(repoRoot, missionId, workerId, { ...input.git, signal: ctx.signal })
         opening = journal === undefined ? open() : journal.withIntent(keys.open, open)
-        worktree = { ...(await opening), workerId, attempt }
+        try {
+          worktree = { ...(await opening), workerId, attempt }
+        } catch (error) {
+          notOurs = NOT_OURS.has((error as { code?: unknown }).code as string)
+          throw error
+        }
+        // An abort that landed as the opening finished: `run` never starts.
+        ctx.signal.throwIfAborted()
         return input.run(worktree, ctx)
       },
     },
@@ -116,12 +129,13 @@ export async function runWorkerAttempt<T>(input: WorkerAttemptInput<T>): Promise
 
   const kept = result.ok && worktree !== undefined && input.keep?.(result.value) === true
   const done: WorkerAttempt<T> = { workerId, attempt, result, kept, ...(worktree === undefined ? {} : { worktree }) }
-  if (kept || opening === undefined) return done
+  if (kept || opening === undefined || notOurs) return done
   const opened = worktree
   const remove = async (): Promise<WorkerCleanup> => {
     const base = opened?.baseCommit ?? workerForkPoint(repoRoot, missionId, workerId) ?? 'HEAD'
     try {
-      return await abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, base, input.editTargets)
+      // Saved per attempt: a later attempt of the task never overwrites this one's work.
+      return await abortAndCleanupWorker(repoRoot, missionId, taskId, workerId, base, input.editTargets, partialDiffPath(repoRoot, workerId))
     } catch {
       // The worktree cannot be read (a setup killed half way): removed without its partial diff.
       return removeWorkerWorktree(repoRoot, missionId, workerId, input.git)
