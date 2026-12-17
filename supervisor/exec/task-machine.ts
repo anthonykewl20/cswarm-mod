@@ -8,6 +8,11 @@
 // and only then kept as the machine's state. So a refused move throws (INVARIANT) before
 // anything is written, and the log, the machine and the projection always agree.
 //
+// CANCELLED is final, with one reason-gated exception (#181): a task cancelled `CANCEL { reason:
+// CONE_OF <root> }` (a milestone-scope fail-fast, supervisor/schedule/cones.ts) takes `REQUEUED`
+// with that same reason when its root is redriven. The state keeps the CANCEL's `cancel_reason` so
+// both the plan and the replay can check it; every other cancelled task still refuses the move.
+//
 // The machine owns no clock and no file: it appends through the log it is given and is rebuilt from
 // that log's TASK_TRANSITION events.
 

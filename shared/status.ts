@@ -170,6 +170,11 @@ const TASK_TRANSITIONS: TransitionTable<'task'> = {
   QUARANTINED: ['QUEUED'],
   NEEDS_USER: ['QUEUED'],
   MERGED: [],
+  /**
+   * Final for every status question (isTerminal, isResumable, canTransition). The one way out is not
+   * a status move but a reason-gated one, outside this table: a task cancelled `CONE_OF <root>` is
+   * requeued (REQUEUED, same reason) when its root is redriven (#181, `planTaskTransition`).
+   */
   CANCELLED: [],
 }
 
@@ -392,6 +397,23 @@ const TASK_OUTCOME_SOURCES: { readonly [O in TaskOutcomeType]?: readonly TaskSta
 export type TaskFailure = { class: ErrorClass; code: string; digest: string }
 type TaskFailureOutcomeType = 'RETRY_SAME_WORKTREE' | 'RETRY_FRESH' | 'REDECOMPOSE' | 'QUARANTINE' | 'ASK_USER'
 
+/**
+ * The CANCEL reason of a cone member a failed root stopped (#49, supervisor/schedule/cones.ts):
+ * `CONE_OF <root>`. Only a task cancelled with it may leave CANCELLED, by `REQUEUED` with the same
+ * reason (#181).
+ */
+export const CONE_CANCEL_PREFIX = 'CONE_OF '
+export const coneCancelReason = (root: string): string => `${CONE_CANCEL_PREFIX}${root}`
+
+/**
+ * A CANCELLED task its root's redrive requeues: cancelled `CONE_OF <root>` (by `reason`'s root when
+ * given). Any other cancelled task (an operator's CANCEL, a SPLIT parent) is final.
+ */
+export function isConeRequeueable(state: Pick<TaskState, 'status' | 'cancel_reason'>, reason?: string): boolean {
+  const cancelled = state.cancel_reason
+  return state.status === 'CANCELLED' && cancelled !== undefined && cancelled.startsWith(CONE_CANCEL_PREFIX) && cancelled.length > CONE_CANCEL_PREFIX.length && (reason === undefined || reason === cancelled)
+}
+
 /** Why a task moved. Every move carries one; the fields each type needs are checked on plan and on replay. */
 export type TaskOutcome =
   | { type: 'PLANNED' | 'DEPS_MERGED' | 'RETRY_READY' | 'WORKER_FINISHED' | 'GATES_PASSED' }
@@ -425,6 +447,8 @@ export type TaskState = {
   outcome: TaskOutcomeType
   /** The last failure a rung or a question answered; kept until the task is requeued. */
   failure?: TaskFailure
+  /** The reason of the CANCEL that ended the task (CANCELLED by CANCEL only; not a SPLIT). */
+  cancel_reason?: string
   /** Moves so far (PLANNED is the first). */
   transitions: number
 }
@@ -519,6 +543,10 @@ export function planTaskTransition(current: TaskState | undefined, taskId: strin
     return { task_id: taskId, from, to, outcome, attempt: 0, ladder_step: 0 }
   }
   const sources = TASK_OUTCOME_SOURCES[outcome.type]
+  // #181: the one move out of CANCELLED. A cone member cancelled `CONE_OF <root>` is requeued by its
+  // root's redrive, with the reason it was cancelled with; any other CANCELLED stays final.
+  const coneRequeue = from === 'CANCELLED' && outcome.type === 'REQUEUED' && isConeRequeueable(current!, outcome.reason)
+  if (coneRequeue) return { task_id: taskId, from, to, outcome, attempt: current!.attempt, ladder_step: 0 }
   if (outcome.type === 'PLANNED' || !nextStatuses('task', from).includes(to) || (sources !== undefined && !sources.includes(from))) {
     throw new StatusTransitionError('task', from, to)
   }
@@ -553,6 +581,7 @@ export function applyTaskTransition(current: TaskState | undefined, record: unkn
   }
   const outcome = planned.outcome
   const failure = 'failure' in outcome ? { ...outcome.failure } : outcome.type === 'REQUEUED' ? undefined : current?.failure
+  const cancelReason = outcome.type === 'CANCEL' ? outcome.reason : undefined
   return {
     task_id: taskId,
     status: planned.to,
@@ -561,6 +590,7 @@ export function applyTaskTransition(current: TaskState | undefined, record: unkn
     ladder: TASK_LADDER_STEPS[planned.ladder_step] as TaskLadderStep,
     outcome: outcome.type,
     ...(failure === undefined ? {} : { failure: { ...failure } }),
+    ...(cancelReason === undefined ? {} : { cancel_reason: cancelReason }),
     transitions: (current?.transitions ?? 0) + 1,
   }
 }
