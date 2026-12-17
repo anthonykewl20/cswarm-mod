@@ -16,7 +16,7 @@ import { measureTask } from '../supervisor/measure-task'
 import { writeBoundPackets } from '../supervisor/packet-store'
 import { planCheck, planCheckAdvisories, planCheckTask, planCheckWarnings, THRESHOLD_LOGIC } from '../supervisor/plan-check'
 import { runDeterministicCommand } from '../supervisor/deterministic-runner'
-import type { PlanCheckTask } from '../supervisor/plan-check'
+import type { PlanCheckInput, PlanCheckTask } from '../supervisor/plan-check'
 import { oneWaySignalsOf, preparePlanScaffold, repoImportsOf } from '../supervisor/plan-prep'
 import { planWaves, replanRemainingWaves, repoOneWaySignals } from '../supervisor/plan-waves'
 import type { PlanIssue } from '../supervisor/plan-waves'
@@ -145,9 +145,9 @@ const seamIssues = (issues: readonly PlanIssue[]) => issues.filter(issue => issu
 // #130 (design §3.13): plan-check refusals are asserted by the fields they carry. Each reader is
 // anchored and strict: text of another shape reads as nothing, so the test fails.
 
-/** Each import seam gap `[CODE: ]<task>: <file> imports <imported>, which <owner> edits in an earlier wave,` in a text. */
+/** Each import seam gap `[CODE: ]<task>: <file> imports <imported>, which its dependency <owner> edits,` in a text. */
 const importSeamsOf = (text: string | undefined): { code: string | null; task: string; file: string; imported: string; owner: string }[] =>
-  [...(text ?? '').matchAll(/(?:\b(PLAN_CHECK_[A-Z_]+): )?\b(T\d+): (\S+) imports (\S+), which (T\d+) edits in an earlier wave,/g)].map(m => ({ code: m[1] ?? null, task: m[2] as string, file: m[3] as string, imported: m[4] as string, owner: m[5] as string }))
+  [...(text ?? '').matchAll(/(?:\b(PLAN_CHECK_[A-Z_]+): )?\b(T\d+): (\S+) imports (\S+), which its dependency (T\d+) edits,/g)].map(m => ({ code: m[1] ?? null, task: m[2] as string, file: m[3] as string, imported: m[4] as string, owner: m[5] as string }))
 /** The `<SPEC_CARD>` boundary rows `- <case>[ [<kind>]]: <input> => <expected>`. */
 const boundaryRowsOf = (block: string): { case: string; kind: string | null; input: string; expected: string }[] =>
   block.split('\n').flatMap(line => {
@@ -256,21 +256,19 @@ describe('MISSING_SEAM follows the import graph, never shared test files', () =>
     expect(planCheck({ tasks: [up, tests], missionLiterals: [], importsOf: () => ['packages/core/store.js'] })).toEqual([])
   })
 
-  // P0-1a.
-  it('earlier waves come from the actual wave assignment when given, else the transitive depends_on closure', () => {
+  // P0-1a; #69: wave placement is never read, so a packing cannot add or remove a seam.
+  it('the import seam reads the transitive depends_on closure, never the wave placement', () => {
     const importsOf = (path: string) => (path === 'apps/api/handler.js' ? ['packages/core/store.js'] : [])
     const up = checkTask('T1', { edit_targets: ['packages/core/store.js'] })
     const mid = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/mid.js'] })
     const down = checkTask('T3', { depends_on: ['T2'], edit_targets: ['apps/api/handler.js'] })
     // Transitive: T3 waits for T2, which waits for T1.
     expect(seamIssues(planCheck({ tasks: [up, mid, down], missionLiterals: [], importsOf })).map(issue => issue.task_id)).toEqual(['T3'])
-    // No depends_on at all, but packed into wave 2 after T1's wave 1.
+    // No depends_on at all: packed into wave 2 after T1's wave 1 (an untyped caller's waveOf) is still no seam.
     const free = checkTask('T3', { edit_targets: ['apps/api/handler.js'] })
     const waves = new Map([['T1', 1], ['T3', 2]])
-    expect(seamIssues(planCheck({ tasks: [up, free], missionLiterals: [], importsOf, waveOf: id => waves.get(id) })).map(issue => issue.task_id)).toEqual(['T3'])
+    expect(planCheck({ tasks: [up, free], missionLiterals: [], importsOf, waveOf: (id: string) => waves.get(id) } as PlanCheckInput)).toEqual([])
     expect(planCheck({ tasks: [up, free], missionLiterals: [], importsOf })).toEqual([])
-    // The same wave is never "earlier".
-    expect(planCheck({ tasks: [up, free], missionLiterals: [], importsOf, waveOf: () => 1 })).toEqual([])
   })
 
   // P0-1a.
@@ -322,7 +320,7 @@ describe('MISSING_SEAM follows the import graph, never shared test files', () =>
   })
 
   // P0-1a.
-  it('SpawnGate re-runs the import seam check with the board waves (a packet that lost its seam_contract is refused)', { timeout: 60_000 }, async () => {
+  it('SpawnGate re-runs the import seam check on the depends_on graph (a packet that lost its seam_contract is refused)', { timeout: 60_000 }, async () => {
     const repo = harnessRepo()
     const t1 = harnessTask('T1', ['packages/ledger/escrow.js'])
     const sealed = harnessTask('T2', ['apps/api/payout-handler.js'], { depends_on: ['T1'], spec_card: { ...HARNESS_CARD, seam_contract: { upstream_files: ['packages/ledger/escrow.js'], invariant: 'settle(a) returns the escrow' } } })
@@ -586,11 +584,13 @@ describe('seams only for source code: a shared doc or manifest never needs a sea
 
   // F1.
   it('README.md, CHANGELOG.md, package.json, lockfiles, json and yml are never a seam, by wave or by depends_on', () => {
+    // #69: an old-style wave placement, which the check now ignores.
     const waves = new Map([['T1', 1], ['T2', 2]])
+    const byWave = { waveOf: (id: string) => waves.get(id) }
     for (const shared of ['CHANGELOG.md', 'README.md', 'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'config/app.json', 'docker-compose.yml', 'docs/guide.mdx']) {
       const t1 = checkTask('T1', { edit_targets: ['apps/api/status.js', shared] })
       const free = checkTask('T2', { edit_targets: ['apps/api/other.js', shared] })
-      expect(planCheck({ tasks: [t1, free], missionLiterals: [], waveOf: id => waves.get(id) }), `${shared} by wave`).toEqual([])
+      expect(planCheck({ tasks: [t1, free], missionLiterals: [], ...byWave }), `${shared} by wave`).toEqual([])
       const dependent = checkTask('T2', { depends_on: ['T1'], edit_targets: ['apps/api/other.js', shared] })
       expect(planCheck({ tasks: [t1, dependent], missionLiterals: [] }), `${shared} by depends_on`).toEqual([])
     }
@@ -600,10 +600,12 @@ describe('seams only for source code: a shared doc or manifest never needs a sea
   it('a shared source file is a seam through depends_on only; a later wave alone is not (eca6705 behaviour)', () => {
     const t1 = checkTask('T1', { edit_targets: ['src/store.ts'] })
     const free = checkTask('T2', { edit_targets: ['src/store.ts'] })
+    // #69: an old-style wave placement, which the check now ignores.
     const waves = new Map([['T1', 1], ['T2', 2]])
-    expect(planCheck({ tasks: [t1, free], missionLiterals: [], waveOf: id => waves.get(id) })).toEqual([])
+    const byWave = { waveOf: (id: string) => waves.get(id) }
+    expect(planCheck({ tasks: [t1, free], missionLiterals: [], ...byWave })).toEqual([])
     const dependent = checkTask('T2', { depends_on: ['T1'], edit_targets: ['src/other.ts'], read_only_refs: ['src/store.ts'] })
-    expect(codesOf(planCheck({ tasks: [t1, dependent], missionLiterals: [], waveOf: id => waves.get(id) }))).toEqual(['PLAN_CHECK_MISSING_SEAM'])
+    expect(codesOf(planCheck({ tasks: [t1, dependent], missionLiterals: [] }))).toEqual(['PLAN_CHECK_MISSING_SEAM'])
   })
 
   // F1/M10.
@@ -856,22 +858,20 @@ describe('a multi-issue refusal: a code summary headline, each message once', ()
   })
 })
 
-// F12.
-describe('the wave packing reaches the plan check in plan_waves (M12) and in a replan (M13)', () => {
+// F12, reversed by #69 (audit F26): the wave packing never reaches the plan check, so a re-pack cannot add a seam.
+describe('the wave packing never reaches the plan check in plan_waves (M12) or in a replan (M13)', () => {
   const oneWay = HARNESS_CARD
 
   // M12.
-  it('two independent tasks sharing CHANGELOG.md land in waves 1 and 2; the wave-2 import of escrow.js needs a seam', { timeout: 60_000 }, async () => {
+  it('two independent tasks sharing CHANGELOG.md land in waves 1 and 2; the wave-2 import of escrow.js is no seam', { timeout: 60_000 }, async () => {
     // docs/settlement.txt makes T1 the heavier task, so the risk-first packer puts it in wave 1.
     const t1 = harnessTask('T1', ['packages/ledger/escrow.js', 'CHANGELOG.md'], { spec_card: oneWay, read_only_refs: ['docs/settlement.txt'] })
     const t2 = harnessTask('T2', ['apps/api/payout-handler.js', 'CHANGELOG.md'], { spec_card: oneWay })
-    const issues = issuesOf(await planReplay(changelogRepo(), [t1, t2], harnessBoard()))
-    expect(codesOf(issues)).toEqual(['PLAN_CHECK_MISSING_SEAM'])
-    expect(importSeamsOf(issues[0]?.message)).toMatchObject([{ task: 'T2', file: 'apps/api/payout-handler.js', imported: 'packages/ledger/escrow.js', owner: 'T1' }])
+    expect(await planReplay(changelogRepo(), [t1, t2], harnessBoard())).toBe('PLANNED')
   })
 
   // M13.
-  it('a replan packs before it checks: the same shape is refused there too', { timeout: 60_000 }, async () => {
+  it('a replan of the same shape plans too', { timeout: 60_000 }, async () => {
     const repo = changelogRepo()
     expect(await planReplay(repo, [harnessTask('T1', ['apps/api/status.js'], { spec_card: { ...HARNESS_CARD, door_type: 'two_way' } })], harnessBoard())).toBe('PLANNED')
     await updateBoard(repo.root, draft => {
@@ -891,8 +891,7 @@ describe('the wave packing reaches the plan check in plan_waves (M12) and in a r
     } catch (error) {
       refused = error as CswarmError
     }
-    expect(refused?.code, refused?.message).toBe('PLAN_CHECK_MISSING_SEAM')
-    expect(importSeamsOf(refused?.message)).toMatchObject([{ task: 'T3', file: 'apps/api/payout-handler.js', imported: 'packages/ledger/escrow.js', owner: 'T2' }])
+    expect(refused?.code, refused?.message).toBeUndefined()
   })
 })
 
@@ -1194,16 +1193,18 @@ describe('plant survivors of round 2 are now caught', () => {
     expect(codesOf(raw([{ case: 'a', input: 'len  8', expected: 'ok' }, { case: 'b', input: 'len 8', expected: 'rejected' }]))).toEqual(['PLAN_CHECK_MISSING_BOUNDARIES'])
   })
 
-  // P9.
-  it('a task with no known wave is never "earlier"', () => {
+  // P9; #69: only the depends_on closure is upstream.
+  it('a task outside the depends_on closure is never upstream', () => {
     const up = checkTask('T1', { edit_targets: ['packages/core/store.js'] })
     const down = checkTask('T3', { edit_targets: ['apps/api/handler.js'] })
-    const waves = new Map([['T3', 2]])
-    expect(planCheck({ tasks: [up, down], missionLiterals: [], importsOf: () => ['packages/core/store.js'], waveOf: id => waves.get(id) })).toEqual([])
+    // An old-style wave placement that puts T1 before T3 is ignored.
+    const waves = new Map([['T1', 1], ['T3', 2]])
+    const byWave = { waveOf: (id: string) => waves.get(id) }
+    expect(planCheck({ tasks: [up, down], missionLiterals: [], importsOf: () => ['packages/core/store.js'], ...byWave })).toEqual([])
   })
 
-  // P33.
-  it('SpawnGate checks the wave-only import seam (no depends_on)', { timeout: 60_000 }, async () => {
+  // P33; #69: the board's waves are not a dependency, so a wave-only import is no seam at spawn either.
+  it('SpawnGate admits a wave-only import (no depends_on) without a seam_contract', { timeout: 60_000 }, async () => {
     const repo = changelogRepo()
     const t1 = harnessTask('T1', ['packages/ledger/escrow.js', 'CHANGELOG.md'], { read_only_refs: ['docs/settlement.txt'] })
     const t2 = harnessTask('T2', ['apps/api/payout-handler.js', 'CHANGELOG.md'], { spec_card: { ...HARNESS_CARD, seam_contract: { upstream_files: ['packages/ledger/escrow.js'], invariant: 'settle(a) returns the escrow' } } })
@@ -1216,12 +1217,14 @@ describe('plant survivors of round 2 are now caught', () => {
     const packetsPath = join(repo.root, '.swarm', 'task-packets.json')
     const file = JSON.parse(readFileSync(packetsPath, 'utf8')) as { packets: TaskPacket[] }
     delete (file.packets.find(packet => packet.task_id === 'T2') as TaskPacket).spec_card?.seam_contract
+    // The plan check passes, so admission reaches the next step, which this fixture leaves unset (no staging worktree).
     const refused = await admitEdited(repo.root, file, 'T2', 2)
-    expect(importSeamsOf(refused?.message)).toEqual([{ code: 'PLAN_CHECK_MISSING_SEAM', task: 'T2', file: 'apps/api/payout-handler.js', imported: 'packages/ledger/escrow.js', owner: 'T1' }])
+    expect(refused?.code, refused?.message).toBe('STAGING_BRANCH_MISSING')
+    expect(refused?.message).not.toContain('MISSING_SEAM')
   })
 
-  // P32.
-  it('a replan counts merged tasks as an earlier wave (no depends_on)', { timeout: 60_000 }, async () => {
+  // P32; #69: a merged task outside the depends_on closure is no seam for a replanned task.
+  it('a replan does not count merged tasks as upstream without depends_on', { timeout: 60_000 }, async () => {
     const repo = changelogRepo()
     expect(await planReplay(repo, [harnessTask('T1', ['packages/ledger/escrow.js'])], harnessBoard())).toBe('PLANNED')
     await updateBoard(repo.root, draft => {
@@ -1237,7 +1240,7 @@ describe('plant survivors of round 2 are now caught', () => {
     } catch (error) {
       refused = error as CswarmError
     }
-    expect(refused?.code, refused?.message).toBe('PLAN_CHECK_MISSING_SEAM')
+    expect(refused?.code, refused?.message).toBeUndefined()
   })
 })
 

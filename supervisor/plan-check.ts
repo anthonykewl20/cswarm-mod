@@ -4,6 +4,8 @@
 // which needs the whole plan).
 // v0.2 E10.1 (#24): the rules themselves (ids, checks, messages, prompt text) live in gates/rules.ts;
 // this module runs them over a plan. An advisory rule's finding never refuses (planCheckAdvisories).
+// v0.2 E7.9 (#69, audit F26): the seam rule reads the depends_on graph, never wave placement, so
+// callers pass no packing (a seam_contract's bytes re-pack a plan; the verdict must not move).
 import { literalCandidatesOf, nearMissOf } from './agent-lint'
 import { extractLiterals } from './plan-prep'
 import { DROPPED_HEURISTIC_LITERAL_RULE, DROPPED_LITERAL_RULE, PLAN_CHECK_DOWNGRADED_ONE_WAY_DOOR, PLAN_CHECK_DROPPED_HEURISTIC_LITERAL, PLAN_CHECK_DROPPED_LITERAL, PLAN_CHECK_INCOMPLETE_ERROR_PARTITION, PLAN_CHECK_MISSING_BOUNDARIES, PLAN_CHECK_MISSING_SEAM, PLAN_CHECK_ONE_WAY_NEEDS_CHECK, PLAN_CHECK_SPRAYED_LITERALS, SPRAYED_LITERALS_RULE, cardFindings, evaluateRule, isBlocking } from './gates/rules'

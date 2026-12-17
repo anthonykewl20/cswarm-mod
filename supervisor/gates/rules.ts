@@ -100,8 +100,6 @@ export type PlanCheckContext = {
   modelPinned?: (path: string) => boolean
   /** v0.1.16 audit: a file's 1-hop local imports (repoImportsOf); absent means no import-edge seam check. */
   importsOf?: (path: string) => readonly string[]
-  /** v0.1.16 audit: a task's wave from the actual packing; absent (or unknown) means the transitive depends_on closure. */
-  waveOf?: (taskId: string) => number | undefined
 }
 /** The facts a spec-card rule is checked on: one task and what is known of its plan and repo. */
 export type CardFacts = { task: PlanCheckTask; ctx: PlanCheckContext }
@@ -177,37 +175,27 @@ function dependsOnClosure(task: PlanCheckTask, tasks: readonly PlanCheckTask[]):
   return out
 }
 
-/**
- * Tasks in an earlier wave of the actual packing, else the depends_on closure. A task whose wave is
- * unknown (waveOf undefined) is never earlier (W1-A F19).
- */
-function earlierWaves(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly PlanCheckTask[]): PlanCheckTask[] {
-  const mine = ctx.waveOf?.(task.task_id)
-  if (mine === undefined) return dependsOnClosure(task, tasks)
-  return tasks.filter(item => {
-    const wave = ctx.waveOf?.(item.task_id)
-    return item.task_id !== task.task_id && wave !== undefined && wave < mine
-  })
-}
-
-/** Production source files a task's depends_on closure or an earlier wave edits (W1-A F19). */
-function upstreamSources(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly PlanCheckTask[]): Set<string> {
+/** Production source files a task's depends_on closure edits (W1-A F19). */
+function upstreamSources(closure: readonly PlanCheckTask[]): Set<string> {
   const out = new Set<string>()
-  for (const item of [...dependsOnClosure(task, tasks), ...earlierWaves(task, ctx, tasks)]) for (const path of list(item.edit_targets).map(filePathOf)) if (isSource(path)) out.add(path)
+  for (const item of closure) for (const path of list(item.edit_targets).map(filePathOf)) if (isSource(path)) out.add(path)
   return out
 }
 
 /**
- * The first seam a task crosses (source files only): (b) a depends_on upstream edits a source file
- * it edits or reads, then (a) a source file it edits imports, 1 hop only, a source file an earlier
- * wave edits. Docs, manifests, lockfiles, json/yml and .d.ts never are. A seam_contract silences it
- * only when its upstream_files name a real upstream production file (W1-A F19).
+ * The first seam a task crosses (source files only): (b) a task in its depends_on closure edits a
+ * source file it edits or reads, then (a) a source file it edits imports, 1 hop only, a source file
+ * such a task edits. Docs, manifests, lockfiles, json/yml and .d.ts never are. A seam_contract
+ * silences it only when its upstream_files name a real upstream production file (W1-A F19).
+ * v0.2 E7.9 (#69, audit F26): computed on the dependency graph only, never on wave placement, so
+ * re-packing a plan (a seam_contract's bytes change its measured size) cannot add or remove a seam.
  */
 function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly PlanCheckTask[]): string | undefined {
   const id = task.task_id
   const named = task.spec_card?.seam_contract
+  const closure = dependsOnClosure(task, tasks)
   if (named !== undefined) {
-    const upstream = upstreamSources(task, ctx, tasks)
+    const upstream = upstreamSources(closure)
     if (list(named.upstream_files).some(path => upstream.has(filePathOf(path)))) return undefined
   }
   // FIX-LIVE-2b: a seam_contract that names the wrong file is told which file its seam is, not that it has none.
@@ -216,13 +204,13 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
       ? `${id}: ${lead} but its spec_card has no seam_contract naming an upstream file: add seam_contract ${SPEC_CARD_SEAM_SHAPE}`
       : `${id}: seam_contract.upstream_files names ${list(named.upstream_files).join(', ') || 'nothing'}, but this task's seam with ${owner} is ${files.join(', ')}: put it in upstream_files, shape ${SPEC_CARD_SEAM_SHAPE}`
   const touched = [...new Set([...list(task.edit_targets), ...list(task.read_only_refs)].map(filePathOf))].filter(isSource)
-  for (const item of dependsOnClosure(task, tasks)) {
+  for (const item of closure) {
     const shared = list(item.edit_targets).map(filePathOf).filter(path => isSource(path) && touched.includes(path))
     if (shared.length > 0) return gap(`builds on ${item.task_id}'s ${shared.slice(0, 3).join(', ')}`, item.task_id, shared.slice(0, 3))
   }
   if (ctx.importsOf === undefined) return undefined
   const editsOf = new Map<string, string>()
-  for (const item of earlierWaves(task, ctx, tasks)) for (const path of list(item.edit_targets).map(filePathOf)) if (isSource(path) && !editsOf.has(path)) editsOf.set(path, item.task_id)
+  for (const item of closure) for (const path of list(item.edit_targets).map(filePathOf)) if (isSource(path) && !editsOf.has(path)) editsOf.set(path, item.task_id)
   if (editsOf.size === 0) return undefined
   for (const file of list(task.edit_targets).map(filePathOf).filter(isSource)) {
     for (const imported of ctx.importsOf(file)) {
@@ -231,7 +219,7 @@ function seamGap(task: PlanCheckTask, ctx: PlanCheckContext, tasks: readonly Pla
       // v0.1.17 live: an import alone is no dependency. When the task's own depends_on put it after the
       // owner, dropping that edge is a one-turn fix (receipts do not bind depends_on: no re-measure).
       const drop = list(task.depends_on).includes(owner) ? `; or, if ${id} uses nothing ${owner} changes, drop ${owner} from depends_on (no re-measure: file-disjoint tasks share a wave)` : ''
-      return `${gap(`${file} imports ${imported}, which ${owner} edits in an earlier wave,`, owner, [imported])}${drop}`
+      return `${gap(`${file} imports ${imported}, which its dependency ${owner} edits,`, owner, [imported])}${drop}`
     }
   }
   return undefined
@@ -284,7 +272,7 @@ export const INCOMPLETE_ERROR_PARTITION_RULE = rule<CardFacts, true>({
 })
 
 // v0.1.16 audit (P0-1a, W1-A F1, F19): only source code is a seam: a file a depends_on upstream
-// edits, or a 1-hop import of a file an earlier wave edits, listed or not.
+// edits, or a 1-hop import of a file such an upstream edits, listed or not (#69: never by wave).
 export const MISSING_SEAM_RULE = rule<CardFacts, string>({
   id: PLAN_CHECK_MISSING_SEAM,
   kind: 'invariant',
