@@ -364,9 +364,11 @@ export type GitResult = { status: number; stdout: Buffer; stderr: string }
  * Sync, for read-only queries (v0.2 #150): rev-parse, symbolic-ref, ls-files, ls-tree, cat-file, diff,
  * log, show, --version. With optional locks off they take no lock, so there is nothing to retry. Git
  * that changes a repository belongs in an async git activity (supervisor/runtime/git: timeout,
- * process-group kill, lock retry). The swarm engine's few writes through this helper (the ledger-sync
- * add/commit/reset, the staging reset/clean, a checkout) are not migrated yet: issue #162 (E3.5d).
- * This helper has no timeout either, so until #162 lands those writes can still hang.
+ * process-group kill, lock retry). Since #162 (E3.5d) the swarm engine's writes go there too: the
+ * ledger-sync add/commit/reset, the staging reset/clean and a fenced run's checkout as async
+ * activities, a retried run's worktree reset through its synchronous runner (with a timeout). Every
+ * remaining caller, on the wave path or not, is a read. This helper still has no timeout: never use
+ * it for a write.
  */
 export function git(repo: string, args: readonly string[]): GitResult {
   const run = spawnSync('git', ['--literal-pathspecs', '-C', repo, ...args], {

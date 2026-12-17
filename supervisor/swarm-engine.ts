@@ -111,6 +111,8 @@ import type { LessonInput } from './lessons-store'
 import { dynamicReserveOf, measureTask, pinMeasurementMode } from './measure-task'
 import type { FetchLike } from './measure-task'
 import type { ActivityClock, RetryPolicy } from './runtime/activity'
+import { gitStep, runGitOp, runGitOpSync } from './runtime/git'
+import type { GitOp, GitOptions } from './runtime/git'
 import { validateMission } from './mission-validate'
 import { STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runPropertySensitivityCheck, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
@@ -358,6 +360,12 @@ export type SwarmEngineOptions = {
    * agent activity's MODEL_TRANSIENT_RETRY on the system clock; tests inject a virtual clock.
    */
   modelRetry?: { policy?: RetryPolicy; clock?: ActivityClock; random?: () => number }
+  /**
+   * v0.2 (#162): how the engine's own git writes run: the verify-ledger sync, the staging reset and a
+   * fenced run's checkout as async git activities (timeout, lock retry), a retried run's worktree
+   * reset synchronously with the same timeout. Tests inject a fake binary or clock.
+   */
+  gitOptions?: GitOptions
 }
 
 export type EngineResult = { status: BoardStatus; reason?: string; board: BoardState }
@@ -394,7 +402,7 @@ function retriesExhaustedReason(runId: string, result: AgentTransportResult): st
 }
 
 /** v0.2 (#19): a task worktree as it was before an agent run: its HEAD and the bytes of every path with uncommitted work. */
-type WorktreeSnapshot = { head: string; files: Map<string, Buffer | null> }
+export type WorktreeSnapshot = { head: string; files: Map<string, Buffer | null> }
 
 async function snapshotWorktree(worktree: string): Promise<WorktreeSnapshot> {
   const head = git(worktree, ['rev-parse', '--verify', 'HEAD'])
@@ -406,13 +414,43 @@ async function snapshotWorktree(worktree: string): Promise<WorktreeSnapshot> {
  * v0.2 (#19): puts a task worktree back as it was before the run, so a retried attempt never builds
  * on a failed one's partial edits: HEAD and the index reset, untracked files cleaned (ignored ones,
  * the dependency caches, kept), then the run's starting uncommitted work written back.
+ *
+ * #162: driven by runGitOpSync (a hard timeout, ACTIVITY_TIMEOUT; no lock retry), not runGitOp. It
+ * runs inside the agent attempt, under the attempt's activity deadline on the model-retry clock: an
+ * awaited git there is time a virtual clock may skip past, so the reset stays synchronous.
  */
-function restoreWorktree(worktree: string, snapshot: WorktreeSnapshot): void {
-  for (const args of [['reset', '--hard', '--quiet', snapshot.head], ['clean', '-fdq', '-e', '.swarm']]) {
-    const run = git(worktree, args)
+export function restoreWorktree(worktree: string, snapshot: WorktreeSnapshot, gitOptions: Pick<GitOptions, 'timeoutMs' | 'binary'> = {}): void {
+  runGitOpSync(resetWorktreeOp(worktree, snapshot.head), gitOptions)
+  restoreFiles(worktree, snapshot.files)
+}
+
+// v0.2 (#162): the engine's own git writes, each a GitOp (supervisor/runtime/git): a hung git is
+// killed past its timeout (ACTIVITY_TIMEOUT); driven by runGitOp, a held index.lock is retried.
+
+function* resetWorktreeOp(worktree: string, head: string): GitOp<void> {
+  for (const args of [['reset', '--hard', '--quiet', head], ['clean', '-fdq', '-e', '.swarm']]) {
+    const run = yield* gitStep(worktree, args)
     if (run.status !== 0) throw new CswarmError('GIT_FAILED', `git ${args[0]} in ${worktree} failed: ${run.stderr}`)
   }
-  restoreFiles(worktree, snapshot.files)
+}
+
+/** Commits the staged verify ledger on `_staging`; a refused commit is unstaged. True when it committed. */
+function* commitLedgerSyncOp(staging: string, message: string): GitOp<boolean> {
+  yield* gitStep(staging, ['add', '--', VERIFY_LEDGER_PATH])
+  const commit = yield* gitStep(staging, [...SUPERVISOR_COMMIT_CONFIG, 'commit', '--no-verify', '--quiet', '-m', message, '--', VERIFY_LEDGER_PATH])
+  if (commit.status === 0) return true
+  yield* gitStep(staging, ['reset', '--quiet', '--', VERIFY_LEDGER_PATH])
+  return false
+}
+
+function* cleanStagingOp(staging: string): GitOp<void> {
+  yield* gitStep(staging, ['reset', '--hard', '--quiet', 'HEAD'])
+  yield* gitStep(staging, ['clean', '-fdq'])
+}
+
+/** Puts tracked paths back to the index (`--literal-pathspecs`: a path is never a glob). */
+function* checkoutPathsOp(worktree: string, paths: readonly string[]): GitOp<void> {
+  for (const path of paths) yield* gitStep(worktree, ['--literal-pathspecs', 'checkout', '--', path])
 }
 
 /**
@@ -649,6 +687,7 @@ export class SwarmEngine {
   private readonly now: () => Date
   private readonly mutationBudgetMs: number
   private readonly revertTimeoutMs: number | undefined
+  private readonly gitOptions: GitOptions
   private readonly fixedMutantCap: number | undefined
   private readonly controller = new AbortController()
   private readonly gate: SpawnGate
@@ -704,6 +743,7 @@ export class SwarmEngine {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
     this.transport = options.transport
     this.modelRetry = options.modelRetry ?? {}
+    this.gitOptions = options.gitOptions ?? {}
     this.warmupTimeoutMs = Math.max(0, options.cacheWarmupTimeoutMs ?? options.cacheStaggerMs ?? DEFAULT_CACHE_WARMUP_TIMEOUT_MS)
     this.onEvent = options.onEvent
     // #36: the measurement mode is pinned once, at the start, so exact and fallback never mix in a run.
@@ -1365,7 +1405,7 @@ export class SwarmEngine {
     const transport: AgentTransport = {
       runAgent: async attempt => {
         attempts++
-        if (attempts > 1 && snapshot !== undefined) restoreWorktree(attempt.cwd, snapshot)
+        if (attempts > 1 && snapshot !== undefined) restoreWorktree(attempt.cwd, snapshot, this.gitOptions)
         return this.transport.runAgent(attempt)
       },
     }
@@ -3526,6 +3566,7 @@ export class SwarmEngine {
     this.throwIfAborted()
     const modified = restoreFiles(worktree, bytes)
     const removed: string[] = []
+    const checkout: string[] = []
     for (const line of status()) {
       const path = line.slice(3)
       if (before.has(line) || bytes.has(path)) continue
@@ -3533,10 +3574,11 @@ export class SwarmEngine {
         rmSync(join(worktree, ...path.split('/')), { force: true, recursive: true })
         removed.push(path)
       } else {
-        git(worktree, ['checkout', '--', path])
+        checkout.push(path)
         modified.push(path)
       }
     }
+    await this.engineGit(checkoutPathsOp(worktree, checkout))
     return { exitCode: run.exitCode, timedOut: run.timedOut, modified, removed }
   }
 
@@ -4465,7 +4507,7 @@ export class SwarmEngine {
     }
     for (const row of resolved) recordSeamDeferral(ledger, row)
     this.saveLedger()
-    this.cleanStaging()
+    await this.cleanStaging()
     await this.transact(draft => {
       const entry = draft.waves[wave - 1]
       if (entry !== undefined) entry.verify_passed = allPassed
@@ -4565,7 +4607,7 @@ export class SwarmEngine {
       if (run.exitCode !== 0) failed.push(`${proof.id} exited ${run.exitCode}`)
     }
     this.saveLedger()
-    if (ran) this.cleanStaging()
+    if (ran) await this.cleanStaging()
     const unverified = board.outcome_anchor.proof_contract.filter(proof => proof.type !== 'manual_check' && ledger.entries.find(entry => entry.proof_id === proof.id)?.status !== 'VERIFIED')
     if (failed.length > 0 || unverified.length > 0) {
       throw new Stop('BLOCKED', `PROOF_LEDGER_UNVERIFIED: ${oneLine([...failed, ...unverified.filter(proof => !failed.some(item => item.startsWith(`${proof.id} `))).map(proof => `${proof.id} not VERIFIED`)].join(', '), 300)} against the final staging tree`)
@@ -4638,7 +4680,7 @@ export class SwarmEngine {
    * so a fixer never branches from two union-merged copies of one row; otherwise `mergedText` is
    * put back and _staging holds exactly its commits.
    */
-  private settleStagingVerifyLedger(wave: number, mergedText: string, reconciledText: string, ok: boolean, repin: readonly string[]): void {
+  private async settleStagingVerifyLedger(wave: number, mergedText: string, reconciledText: string, ok: boolean, repin: readonly string[]): Promise<void> {
     const staging = stagingWorktreePath(this.repoRoot)
     const file = join(staging, ...VERIFY_LEDGER_PATH.split('/'))
     const restore = (): void => {
@@ -4661,19 +4703,27 @@ export class SwarmEngine {
     const sansCommit = (list: readonly VerifyRow[]): string => canonicalJson(list.map(row => ({ ...row, updated_commit: '' })).sort((a, b) => (a.property_id < b.property_id ? -1 : 1)))
     if (target === mergedText || (before.errors.length === 0 && after.errors.length === 0 && sansCommit(before.rows) === sansCommit(after.rows))) return restore()
     writeFileAtomic(file, target, 0o644)
-    git(staging, ['add', '--', VERIFY_LEDGER_PATH])
-    const commit = git(staging, [...SUPERVISOR_COMMIT_CONFIG, 'commit', '--no-verify', '--quiet', '-m', `cswarm(${this.missionId}) verify-ledger sync (wave ${wave})`, '--', VERIFY_LEDGER_PATH])
-    if (commit.status !== 0) {
-      git(staging, ['reset', '--quiet', '--', VERIFY_LEDGER_PATH])
-      restore()
-    }
+    const committed = await this.engineGit(commitLedgerSyncOp(staging, `cswarm(${this.missionId}) verify-ledger sync (wave ${wave})`))
+    if (!committed) restore()
   }
 
   /** Proof commands run in `_staging`; whatever they leave behind (not ignored) is dropped so merges stay clean. */
-  private cleanStaging(): void {
-    const staging = stagingWorktreePath(this.repoRoot)
-    git(staging, ['reset', '--hard', '--quiet', 'HEAD'])
-    git(staging, ['clean', '-fdq'])
+  private async cleanStaging(): Promise<void> {
+    await this.engineGit(cleanStagingOp(stagingWorktreePath(this.repoRoot)))
+  }
+
+  /**
+   * v0.2 (#162): runs one of the engine's git writes as an async git activity, cancelled with the run
+   * (an abort kills a hung git at once). A git that fails to finish (ACTIVITY_TIMEOUT past its
+   * timeout, GIT_FAILED when it cannot run) stops the run BLOCKED under that code.
+   */
+  private async engineGit<T>(op: GitOp<T>): Promise<T> {
+    try {
+      return await runGitOp(op, { ...this.gitOptions, signal: this.controller.signal })
+    } catch (error) {
+      if (this.controller.signal.aborted || !(error instanceof CswarmError)) throw error
+      throw new Stop('BLOCKED', `${error.code}: ${oneLine(error.headline, 300)}`)
+    }
   }
 
   /** Ids the wave's review must PASS (see `reviewScopeOf`). */
@@ -4882,7 +4932,7 @@ export class SwarmEngine {
         ...(models.unsettled ?? []).filter(state => state.verdict === 'FAIL' || state.verdict === 'BROKEN' || state.verdict === 'STALE').map(state => ({ id: state.id, code: state.verdict, line: `${state.verdict} ${state.id}. ${state.detail}` })),
       ]
       const held = models.errors.length === 0 && bad.length === 0
-      this.settleStagingVerifyLedger(wave, mergedText, reconciled, held, runnable.length > 0 && failed.length === 0 ? waveChanged : [])
+      await this.settleStagingVerifyLedger(wave, mergedText, reconciled, held, runnable.length > 0 && failed.length === 0 ? waveChanged : [])
       const ran = models.lines.filter(line => !line.line.startsWith('skip '))
       const waitNote = waiting.length === 0 ? '' : `; ${waiting.length} deferred to wave ${seamWave?.wave ?? '?'} (declared seam): ${waiting.map(row => row.property_id).join(', ')}`
       record('PROPERTY_MODELS', held ? 'PASS' : 'FAIL', models.errors.length > 0 ? `${VERIFY_LEDGER_PATH}: ${models.errors.slice(0, 2).join('; ')}` : bad.length === 0 ? `${ran.length} model / static row(s) hold on the merged tree${waitNote}` : `${bad.map(line => line.line).join(' | ')}${waitNote}`)
