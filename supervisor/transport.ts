@@ -660,14 +660,18 @@ function* toolGitOp(cwd: string, args: readonly string[]): GitOp<GitRun> {
   return yield* gitStep(cwd, args, { GIT_OPTIONAL_LOCKS: '0' })
 }
 
-/** The git activity options of a session: cancelled with its run (and a spec's fake git or clock). */
-function sessionGitOptions(session: Session): GitOptions {
-  return { ...session.gitOptions, signal: session.abortController.signal }
+/** The output caps the tools' git calls had as spawnSync maxBuffer: past one the call fails as before. */
+const LS_FILES_MAX_BYTES = 256 * 1024 * 1024
+const DIFF_WORKTREE_GIT_MAX_BYTES = 16 * 1024 * 1024
+
+/** The git activity options of a session: cancelled with its run, capped at `maxBytes` (and a spec's fake git or clock). */
+function sessionGitOptions(session: Session, maxBytes: number): GitOptions {
+  return { maxBytes, ...session.gitOptions, signal: session.abortController.signal }
 }
 
 /** Tracked and new (not ignored) files of the worktree, `.swarm/` and `.git/` excluded. */
 async function repoFiles(session: Session, cwd: string): Promise<string[]> {
-  const out = await runGitOp(toolGitOp(cwd, ['ls-files', '-z', '-co', '--exclude-standard']), sessionGitOptions(session))
+  const out = await runGitOp(toolGitOp(cwd, ['ls-files', '-z', '-co', '--exclude-standard']), sessionGitOptions(session, LS_FILES_MAX_BYTES))
   if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ls-files failed in ${cwd}: ${out.stderr}`)
   return [...new Set(out.stdout.split('\0').filter(path => path !== '' && !reservedPath(path)))].sort()
 }
@@ -1051,8 +1055,15 @@ async function editTargetChanges(session: Session, cwd: string, editTargets: rea
     } catch {
       continue
     }
-    const shown = await runGitOp(toolGitOp(cwd, ['show', `HEAD:${path}`]), sessionGitOptions(session))
-    const before = shown.status === 0 ? shown.stdout : ''
+    let before = ''
+    try {
+      const shown = await runGitOp(toolGitOp(cwd, ['show', `HEAD:${path}`]), sessionGitOptions(session, IN_LOOP_LINT_MAX_FILE_BYTES * 2))
+      if (shown.status === 0) before = shown.stdout
+    } catch (error) {
+      // An aborted run stops here; any other git failure (spawn error, timeout, output over the cap)
+      // reads as no HEAD blob, as the sync call did, so a finished verify run is never thrown away.
+      if (session.abortController.signal.aborted) throw error
+    }
     out.push({ path, before, after })
   }
   return out
@@ -1138,11 +1149,11 @@ async function diffWorktree(session: Session, rawPath: unknown, statOnly: boolea
   const prefix = prefixOf(rawPath)
   const cwd = session.request.cwd
   const run = async (args: string[]): Promise<string> => {
-    const out = await runGitOp(toolGitOp(cwd, [...args, '--', ...(prefix === '' ? [] : [prefix])]), sessionGitOptions(session))
-    if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ${args[0]} failed: ${out.stderr.slice(0, 200)}`)
+    const out = await runGitOp(toolGitOp(cwd, [...args, '--', ...(prefix === '' ? [] : [prefix])]), sessionGitOptions(session, DIFF_WORKTREE_GIT_MAX_BYTES))
+    if (out.status !== 0) throw new CswarmError('GIT_FAILED', `git ${args.find(arg => !arg.startsWith('-') && !arg.includes('=')) ?? ''} failed: ${out.stderr.slice(0, 200)}`)
     return out.stdout
   }
-  const status = (await run(['status', '--short', '--untracked-files=all']))
+  const status = (await run(['-c', 'color.status=false', 'status', '--short', '--untracked-files=all']))
     .split('\n')
     .filter(line => line !== '' && !reservedPath(line.slice(3)))
     .join('\n')

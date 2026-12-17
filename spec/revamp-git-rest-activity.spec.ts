@@ -9,7 +9,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import { ErrorClass } from '../shared/errors'
 import type { ActivityClock, ActivityEvent } from '../supervisor/runtime/activity'
-import { GIT_TIMEOUT_MS } from '../supervisor/runtime/git'
+import { GIT_TIMEOUT_MS, gitStep, runGitOp } from '../supervisor/runtime/git'
 import type { GitOptions } from '../supervisor/runtime/git'
 import { buildSessionTools } from '../supervisor/transport'
 import { readVerifyLedger, serializeVerifyLedger, verifyRun } from '../supervisor/verify-ledger'
@@ -127,7 +127,7 @@ function toolsOn(repo: TempRepo, gitOptions: GitOptions) {
     const out = await tool.handler(args, {})
     return { text: out.content.map(piece => piece.text).join(''), isError: out.isError === true }
   }
-  return { call, abort: () => session.abortController.abort() }
+  return { call, abort: () => session.abortController.abort(), verifyRuns: session.verifyRuns }
 }
 
 /** The error code a failed tool answer leads with (`CODE: message`). */
@@ -210,6 +210,63 @@ describe('worker tool git calls are async git activities (#150)', () => {
     const out = await running
     expect(out.isError).toBe(true)
     expect(out.text.split('\n')).not.toContain(TARGET)
+  }, 60_000)
+})
+
+describe('per-call output caps and failure fallbacks (#150 review)', () => {
+  it('runGitOp kills a git whose output passes maxBytes and throws GIT_FAILED', async () => {
+    const repo = srcRepo()
+    expect((await runGitOp(gitStep(repo.root, ['ls-files']))).stdout).toContain(TARGET)
+    await expect(runGitOp(gitStep(repo.root, ['ls-files']), { maxBytes: 4 })).rejects.toMatchObject({ code: 'GIT_FAILED' })
+  }, 60_000)
+
+  it('diff_worktree fails with GIT_FAILED when its diff passes the old 16 MB cap', async () => {
+    const repo = srcRepo()
+    repo.write(TARGET, `${'export const big = 1 // padding padding padding padding padding padding\n'.repeat(300_000)}`)
+    const out = await toolsOn(repo, {}).call('diff_worktree', {})
+    expect(out.isError).toBe(true)
+    expect(codeOf(out)).toBe('GIT_FAILED')
+    // The stat stays well under the cap, so the same change still answers.
+    expect((await toolsOn(repo, {}).call('diff_worktree', { stat_only: true })).isError).toBe(false)
+  }, 60_000)
+
+  it("run_verify keeps a finished run when git cannot read a HEAD blob (before reads as '')", async () => {
+    const repo = srcRepo()
+    repo.write(TARGET, 'export const a = 2\n')
+    const tools = toolsOn(repo, { binary: join(tempDir(), 'no-such-git') })
+    const out = await tools.call('run_verify', {})
+    expect(out.isError).toBe(false)
+    expect(tools.verifyRuns).toHaveLength(1)
+  }, 60_000)
+
+  it('run_verify still stops when the run is aborted while it reads a HEAD blob', async () => {
+    const repo = srcRepo()
+    repo.write(TARGET, 'export const a = 2\n')
+    const { binary, started } = hungGit()
+    const tools = toolsOn(repo, { binary, clock: new FakeClock() })
+    const running = tools.call('run_verify', {})
+    await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 20_000, interval: 20 })
+    tools.abort()
+    const out = await running
+    expect(out.isError).toBe(true)
+    expect(tools.verifyRuns).toHaveLength(0)
+  }, 60_000)
+
+  it('diff_worktree status stays plain under an injected color.status=always', async () => {
+    const repo = srcRepo()
+    repo.write(TARGET, 'export const a = 2\n')
+    const saved = { count: process.env.GIT_CONFIG_COUNT, key: process.env.GIT_CONFIG_KEY_0, value: process.env.GIT_CONFIG_VALUE_0 }
+    Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'color.status', GIT_CONFIG_VALUE_0: 'always' })
+    let out: ToolAnswer
+    try {
+      out = await toolsOn(repo, {}).call('diff_worktree', {})
+    } finally {
+      for (const [name, value] of [['GIT_CONFIG_COUNT', saved.count], ['GIT_CONFIG_KEY_0', saved.key], ['GIT_CONFIG_VALUE_0', saved.value]] as const) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+    expect(out.text.split('\n')).toContain(` M ${TARGET}`)
   }, 60_000)
 })
 

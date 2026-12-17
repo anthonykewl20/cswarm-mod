@@ -41,7 +41,7 @@ import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
 import { formatAgentLintFindings, loadAgentLintRules, runAgentLint } from './agent-lint'
 import type { ChangedFile } from './agent-lint'
-import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support' // resolveRepoRoot stays sync: see support.ts
+import { CswarmError, errorJson, isEntryPoint, messageOf, resolveRepoRoot } from './support'
 import { thrownText } from '../shared/safe-json'
 import { approvedMission, checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'

@@ -365,7 +365,8 @@ export type GitResult = { status: number; stdout: Buffer; stderr: string }
  * log, show, --version. With optional locks off they take no lock, so there is nothing to retry. Git
  * that changes a repository belongs in an async git activity (supervisor/runtime/git: timeout,
  * process-group kill, lock retry). The swarm engine's few writes through this helper (the ledger-sync
- * add/commit/reset, the staging reset/clean, a checkout) are not migrated yet: a follow-up of #150.
+ * add/commit/reset, the staging reset/clean, a checkout) are not migrated yet: issue #162 (E3.5d).
+ * This helper has no timeout either, so until #162 lands those writes can still hang.
  */
 export function git(repo: string, args: readonly string[]): GitResult {
   const run = spawnSync('git', ['--literal-pathspecs', '-C', repo, ...args], {
