@@ -23,6 +23,7 @@ import { measureTask } from '../supervisor/measure-task'
 import { loadVerifiedPackets, writeBoundPackets } from '../supervisor/packet-store'
 import { ROOT_GREP_EXCLUDE_GLOB, buildSanitizedWorkerEnv, checkScoutToolUse, runScout } from '../supervisor/scout-runner'
 import type { SdkQueryFn } from '../supervisor/scout-runner'
+import { SlotWindow } from '../supervisor/schedule/slots'
 import { SpawnGate } from '../supervisor/spawn-gate'
 import type { SpawnLease } from '../supervisor/spawn-gate'
 import { CswarmError, sha256Hex } from '../supervisor/support'
@@ -924,6 +925,17 @@ describe('spawn-gate', () => {
     expect(leases.map(lease => lease.signal.aborted)).toEqual([false, false, false, false])
     for (const lease of leases) lease.release()
     expect(gate.slots.activeCount).toBe(0)
+
+    // A shared window carries its own max_slots: passing a second max as well is refused.
+    const shared = new SlotWindow({ maxSlots: 5 })
+    expect(new SpawnGate({ repoRoot: fx.root, slots: shared }).maxConcurrentWorkers).toBe(5)
+    let both: unknown
+    try {
+      new SpawnGate({ repoRoot: fx.root, slots: shared, maxConcurrentWorkers: 4 })
+    } catch (error) {
+      both = error
+    }
+    expect(codeOf(both)).toBe('USAGE')
   })
 })
 

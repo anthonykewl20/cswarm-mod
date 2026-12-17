@@ -94,15 +94,25 @@ describe('slots honour the #46 ready-set contract: one task at a time', () => {
   ])
   const queued = (): Record<string, { status: TaskStatus }> => ({ A: { status: 'QUEUED' }, B: { status: 'QUEUED' }, C: { status: 'QUEUED' }, D: { status: 'QUEUED' } })
 
-  it('never starts two ready tasks that share a footprint key, though both are in one ready-set', () => {
-    const states = queued()
-    expect(readySet(dag, { task_states: states })).toEqual(['A', 'B', 'C'])
-    const slots = new SlotWindow()
-    const started = fillSlots(dag, { task_states: states }, slots, id => {
+  /**
+   * A start callback that takes the slot and returns a NEW projection with the task RUNNING; the
+   * projection fillSlots was given is never changed, so only a recompute against the returned one
+   * can see the started task's footprint.
+   */
+  function starter(initial: ReadyProjection, slots: SlotWindow): (id: string) => ReadyProjection {
+    let latest = initial
+    return id => {
       slots.acquire(id)
-      states[id] = { status: 'RUNNING' }
-      return { task_states: { ...states } }
-    })
+      latest = { task_states: Object.freeze({ ...latest.task_states, [id]: { status: 'RUNNING' as TaskStatus } }) }
+      return latest
+    }
+  }
+
+  it('never starts two ready tasks that share a footprint key, though both are in one ready-set', () => {
+    const initial: ReadyProjection = { task_states: Object.freeze(queued()) }
+    expect(readySet(dag, initial)).toEqual(['A', 'B', 'C'])
+    const slots = new SlotWindow()
+    const started = fillSlots(dag, initial, slots, starter(initial, slots))
     expect(started).toEqual(['A', 'C'])
     expect(slots.activeTaskIds()).toEqual(['A', 'C'])
     expect(slots.free).toBe(1)
@@ -125,7 +135,11 @@ describe('slots honour the #46 ready-set contract: one task at a time', () => {
 
   it('refuses a start callback that takes no slot or leaves the task waiting', () => {
     const states = queued()
-    expect(codeThrown(() => fillSlots(dag, { task_states: states }, new SlotWindow(), () => ({ task_states: states })))).toBe('USAGE')
+    // Marks the task RUNNING but takes no slot: only the slot check can refuse it.
+    let latest: Record<string, { status: TaskStatus }> = states
+    const noSlot = (id: string): ReadyProjection => ({ task_states: (latest = { ...latest, [id]: { status: 'RUNNING' } }) })
+    expect(codeThrown(() => fillSlots(dag, { task_states: states }, new SlotWindow(), noSlot))).toBe('USAGE')
+    // Takes a slot but leaves the task QUEUED: only the waiting check can refuse it.
     const slots = new SlotWindow()
     expect(
       codeThrown(() =>

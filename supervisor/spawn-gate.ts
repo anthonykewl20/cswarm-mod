@@ -68,9 +68,13 @@ export type SpawnLease = {
 
 export type SpawnGateOptions = {
   repoRoot: string
-  /** max_slots: the most the adaptive window may grow to (default 3). Ignored when `slots` is given. */
+  /** max_slots: the most the adaptive window may grow to (default 3). Not with `slots` (USAGE). */
   maxConcurrentWorkers?: number
-  /** A slot window to share (e.g. with the scheduler that records merges and failures on it). */
+  /**
+   * A slot window to share with the scheduler, which only records merges, failures and rate limits
+   * (and may abort) on it. The gate is the only party that acquires or releases its slots. Not with
+   * `maxConcurrentWorkers` (USAGE): the window's own max_slots applies.
+   */
   slots?: SlotWindow
   policyPath?: string
 }
@@ -89,6 +93,9 @@ export class SpawnGate {
 
   constructor(options: SpawnGateOptions) {
     this.repoRoot = resolveRepoRoot(options.repoRoot)
+    if (options.slots !== undefined && options.maxConcurrentWorkers !== undefined) {
+      throw new CswarmError('USAGE', 'pass either slots or maxConcurrentWorkers, not both: a shared window carries its own max_slots')
+    }
     this.slots = options.slots ?? new SlotWindow(options.maxConcurrentWorkers === undefined ? {} : { maxSlots: options.maxConcurrentWorkers })
     this.policyPath = options.policyPath
   }
