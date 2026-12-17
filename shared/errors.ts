@@ -307,6 +307,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PREFLIGHT_HEDGED_PLAN',
     'PREFLIGHT_OUT_OF_SANDBOX',
     'PREFLIGHT_UNRESOLVED_REQUIREMENTS',
+    // #191: the mission id is an imported milestone's; the user picks another id.
+    'PREFLIGHT_MILESTONE_ID_TAKEN',
     // #84: `run --approved-hash` refuses a proposal swapped after check-approval, or one never snapshotted.
     'APPROVAL_SNAPSHOT_MISSING',
     'APPROVED_PLAN_CHANGED',

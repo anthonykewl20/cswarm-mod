@@ -18,6 +18,8 @@ import { CswarmError, git, resolveRepoRoot } from './support'
 import { ORCHESTRATOR_MISSION_CONTEXT_MIN_CHARS, cutExplicit } from './prompts'
 import { readVerifyLedger, verifyCover, verifyStatus } from './verify-ledger'
 import { recordAdvisories } from './advisory-stats'
+import { readEventLog } from './kernel/log'
+import { MILESTONE_CREATED_KIND } from './kernel/project'
 
 export type PreflightSummary = {
   /** Listed files that exist on disk. */
@@ -484,11 +486,31 @@ async function hydrate(repo: string, input: unknown, extras: PreflightExtras, de
   return { result: await hydrateAt(repoRoot, input, extras, deps), repoRoot }
 }
 
+/**
+ * v0.2 E8.10 (#191): `supervisor-cli milestone import` keeps a milestone's bodies in the same
+ * `.swarm/milestones/<id>/tickets` a mission's hydration replaces. The id names an imported
+ * milestone when its kernel log holds a MILESTONE_CREATED event. A missing, empty or wholly
+ * malformed log (the reader skips unreadable lines) is no milestone; a log that cannot be read at
+ * all counts as one, since the store it guards cannot be restored once deleted.
+ */
+function isImportedMilestone(repoRoot: string, missionId: string): boolean {
+  try {
+    for (const event of readEventLog(join(repoRoot, '.swarm', 'milestones', missionId))) if (event.kind === MILESTONE_CREATED_KIND) return true
+    return false
+  } catch {
+    return true
+  }
+}
+
 async function hydrateAt(repoRoot: string, input: unknown, extras: PreflightExtras, deps: PreflightDeps): Promise<PreflightResult> {
   const result = preflightMission(repoRoot, input, extras, deps.pathEnv ?? process.env.PATH ?? '')
   const missionId = missionIdOf(input)
   const tickets = [...new Set([...preflightPlanOf(input).tickets, ...(extras.tickets ?? [])])].filter(n => Number.isSafeInteger(n) && n > 0).sort((a, b) => a - b)
   if (!result.ok) return result
+  // #191: checked before anything is fetched, written or deleted.
+  if (missionId !== undefined && isImportedMilestone(repoRoot, missionId)) {
+    return { ok: false, failures: [{ code: 'PREFLIGHT_MILESTONE_ID_TAKEN', detail: `mission id ${JSON.stringify(missionId)} is an imported milestone's id (.swarm/milestones/${missionId}/): hydrating it would replace that milestone's ticket store` }], summary: result.summary }
+  }
   let spec: string | undefined
   if (extras.spec_file !== undefined && extras.spec_file.trim() !== '') {
     const read = readSpecFile(repoRoot, extras.spec_file.trim())
