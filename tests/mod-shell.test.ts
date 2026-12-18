@@ -1,4 +1,4 @@
-import type { Child, On } from 'claude-code'
+import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 
@@ -120,12 +120,20 @@ const doneEvent: SwarmEvent = {
 
 /** `throws`: the CLI run itself fails (a timeout) with that reason instead of answering. */
 type CliAnswer = { exitCode?: number; json: unknown; throws?: string }
-type Piece = { stream: 'stdout' | 'stderr'; text: string } | { exit: { code: number | null; signal: string | null } }
+/**
+ * #82: what the detached supervisor does, as its run stream shows it: `raw` is a record that is not a
+ * valid event, `logTail` a line in its own log, `unreadable` records the log reader skipped (a torn
+ * write), `exit` its end (the code and signal are not seen).
+ */
+type Piece = { raw: unknown } | { logTail: string } | { unreadable: number } | { exit: { code: number | null; signal: string | null } }
+/** #82: how often the Mod reads the run stream (hooks/register.ts FOLLOW_POLL_MS). */
+const FOLLOW_POLL_MS = 1_000
 
 /**
- * The engine beneath cswarm-mod, recorded: every CLI run (answered per subcommand), the one
- * supervisor child and its output, status lines, toasts, logs, opened panes and every prompt
- * that reached the session (the plugin's own wake-ups included).
+ * The engine beneath cswarm-mod, recorded: every CLI run (answered per subcommand), the detached
+ * supervisor's launches (`opened`) and run stream (answered to `events --since`), status lines,
+ * toasts, logs, opened panes and every prompt that reached the session (the plugin's own wake-ups
+ * included).
  */
 function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, options: { isPlaced?: boolean } = {}) {
   const clock: MockClock = mock.clock(on, { now: 1_000 })
@@ -152,8 +160,10 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   const titles: Record<string, string | undefined> = {}
   const commands: string[] = []
   const opened: string[][] = []
-  const pieces: Piece[] = []
-  let wake: (() => void) | null = null
+  /** #82: the run stream: the records the supervisor wrote, whether it lives, its log's last lines. */
+  const stream = { records: [] as { seq: number; event: unknown }[], alive: true, logTail: '', unreadable: 0 }
+  /** #82: every `--since` the Mod asked the run stream for, in order. */
+  const sinces: number[] = []
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.register', (_, e) => (tools.push(e.name), (schemas[e.name] = e.inputSchema ?? {}), (titles[e.name] = e.title), { value: { tool: TOOL(e.name) } }))
@@ -162,15 +172,25 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
     runs.push([...e.argv])
     stdins.push(e.init?.stdin)
     const sub = e.argv[2] ?? ''
+    if (sub === 'run' && e.argv.includes('--detach') && answers.run === undefined) {
+      opened.push([...e.argv])
+      return { value: { exitCode: 0, stdout: `${canonicalJson({ ok: true, detached: true, pid: 4242, since: stream.records.at(-1)?.seq ?? 0 })}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (sub === 'events' && answers.events === undefined) {
+      // As `supervisor-cli events`: liveness judged before the read, then every record after --since.
+      const since = Number(e.argv[e.argv.indexOf('--since') + 1])
+      sinces.push(since)
+      const alive = stream.alive
+      const events = stream.records.filter(record => record.seq > since)
+      const skipped = stream.unreadable
+      stream.unreadable = 0
+      const page = { ok: true, events, last_seq: events.at(-1)?.seq ?? since, more: false, skipped, alive, pid: alive ? 4242 : null, ...(alive || stream.logTail === '' ? {} : { log_tail: stream.logTail.trim() }) }
+      return { value: { exitCode: 0, stdout: `${canonicalJson(page)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     const answer: CliAnswer = answers[sub] ?? (sub === 'status' ? { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false } } : { json: { ok: true } })
     if (answer.throws !== undefined) return { deny: answer.throws }
     const stdout = `${canonicalJson(answer.json)}\n`
     return { value: { exitCode: answer.exitCode ?? 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
-  on('process.open', (_, e) => (opened.push([...e.argv]), { value: { token: 'child-1' as unknown as Child, pid: 4242 } }))
-  on('process.read', async () => {
-    while (pieces.length === 0) await new Promise<void>(resolve => (wake = resolve))
-    return { value: pieces.shift() as Piece }
   })
   on('process.signal', (_, e) => (signals.push(`${e.signal}:${e.to ?? 'child'}`), { value: undefined }))
   on('ui.status', (_, e) => (statuses.push(e.text), { value: undefined }))
@@ -195,15 +215,21 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
     return (origins.push(e.origin), prompts.push({ text: e.text, context: e.context ?? [] }), { text: e.text })
   })
 
+  /** #82: the supervisor writes `items` to its run stream (or ends); then the Mod's next read takes them in. */
   const feed = async (...items: (SwarmEvent | Piece)[]) => {
-    for (const item of items) pieces.push('type' in item ? { stream: 'stdout', text: `${canonicalJson(item)}\n` } : item)
-    const resolve = wake
-    wake = null
-    resolve?.()
+    for (const item of items) {
+      if ('type' in item) stream.records.push({ seq: stream.records.length + 1, event: item })
+      else if ('raw' in item) stream.records.push({ seq: stream.records.length + 1, event: item.raw })
+      else if ('logTail' in item) stream.logTail += item.logTail
+      else if ('unreadable' in item) stream.unreadable += item.unreadable
+      else stream.alive = false
+    }
+    await clock.settle()
+    await clock.advance(FOLLOW_POLL_MS)
     await clock.settle()
     await clock.settle()
   }
-  return { schemas, titles, origins, clock, runs, stdins, prompts, statuses, toasts, logs, debugLogs, faults, opens, openArgs, signals, tools, commands, opened, feed }
+  return { schemas, titles, origins, clock, runs, stdins, prompts, statuses, toasts, logs, debugLogs, faults, opens, openArgs, signals, tools, commands, opened, stream, sinces, feed }
 }
 
 const cliOf = (runs: string[][]) => runs.map(argv => argv[2])
@@ -371,7 +397,8 @@ describe('approval state machine', () => {
     await h.clock.settle()
     expect(cliOf(h.runs)).toContain('check-approval')
     // #84: the run is bound to the approved hash; the supervisor refuses a proposal swapped since.
-    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--mission', `${CWD}/.swarm/proposed-mission.json`, '--approved-hash', MISSION_HASH])
+    // #82: started detached, followed through its run stream.
+    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--mission', `${CWD}/.swarm/proposed-mission.json`, '--approved-hash', MISSION_HASH, '--detach'])
     expect(h.opens).toContain('cswarm-dashboard')
     await h.feed(planEvent)
     const launched = await dispatched
@@ -673,7 +700,7 @@ describe('event pump and wake-ups', () => {
 
   test('a supervisor that dies silently goes BLOCKED (SUPERVISOR_UNEXPECTED_EXIT) and wakes once', async ($, on) => {
     const h = await launched($, on)
-    await h.feed(progressEvent, { stream: 'stderr', text: 'Segmentation fault\n' }, { exit: { code: null, signal: 'SIGSEGV' } })
+    await h.feed(progressEvent, { logTail: 'Segmentation fault\n' }, { exit: { code: null, signal: 'SIGSEGV' } })
     expect(h.prompts).toHaveLength(2)
     expect(h.prompts[1]?.text).toContain('SUPERVISOR_UNEXPECTED_EXIT')
     // Blocked is the person's move: the status line is cleared, the pane and the wake-up say why.
@@ -695,7 +722,7 @@ describe('event intake (#81)', () => {
     await h.feed(planEvent)
     return h
   }
-  const dropNumbers = (lines: string[]) => lines.map(line => /dropped line (\d+)/.exec(line)?.[1])
+  const dropNumbers = (lines: string[]) => lines.map(line => /dropped event (\d+)/.exec(line)?.[1])
 
   test('a dispatch that throws once does not stop intake: a later DONE still wakes Main Chat', async ($, on) => {
     const h = await launched($, on)
@@ -718,15 +745,15 @@ describe('event intake (#81)', () => {
     expect(h.debugLogs).toEqual([])
   })
 
-  test('every dropped line is counted and logged to the debug log, never the transcript', async ($, on) => {
+  test('every dropped event is counted and logged to the debug log, never the transcript', async ($, on) => {
     const h = await launched($, on)
     const logsBefore = [...h.logs]
-    await h.feed({ stream: 'stdout', text: 'not json at all\n' }, { stream: 'stdout', text: `${JSON.stringify({ type: 'PROGRESS', at: AT })}\n` })
+    await h.feed({ raw: 'not json at all' }, { raw: { type: 'PROGRESS', at: AT } })
     await h.feed(progressEvent)
     expect(dropNumbers(h.debugLogs)).toEqual(['1', '2'])
     expect(h.debugLogs.every(line => line.includes(MISSION_ID))).toBe(true)
-    // A final line cut short by the exit is a drop too.
-    await h.feed({ stream: 'stdout', text: '{"type":"DO' }, { exit: { code: 0, signal: null } })
+    // #82: a record the run stream's reader could not read (a torn write) is a drop too.
+    await h.feed({ unreadable: 1 }, { exit: { code: 0, signal: null } })
     expect(dropNumbers(h.debugLogs)).toEqual(['1', '2', '3'])
     expect(h.logs).toEqual(logsBefore)
   })
@@ -770,12 +797,12 @@ describe('mod debug log and counters (#103)', () => {
 
   test('a burst of dropped events is counted in full while each batch keeps at most 20 lines', async ($, on) => {
     const h = await launched($, on)
-    const junk = Array.from({ length: 25 }, (_, i) => ({ stream: 'stdout' as const, text: `junk ${i}\n` }))
+    const junk = Array.from({ length: 25 }, (_, i) => ({ raw: `junk ${i}` }))
     await h.feed(...junk)
     await h.clock.settle()
     const batches = modLogs(h.runs)
     expect(total(batches, 'dropped_event')).toBe(25)
-    expect(h.debugLogs.filter(line => /dropped line \d+/.test(line))).toHaveLength(25)
+    expect(h.debugLogs.filter(line => /dropped event \d+/.test(line))).toHaveLength(25)
     expect(batches.every(batch => batch.lines.length <= 20)).toBe(true)
     expect(batches.flatMap(batch => batch.lines).every(line => line.kind === 'dropped_event')).toBe(true)
   })
@@ -834,7 +861,7 @@ describe('zero-token commands and pane controls', () => {
     expect((await slash($, 'swarm-abort')).text).toBe('Nothing to abort: no swarm is running')
   })
 
-  test('/swarm-abort signals the process group, runs the CLI abort and ends ABORTED without a wake-up', async ($, on) => {
+  test('/swarm-abort stops the detached supervisor through the CLI abort and ends ABORTED without a wake-up', async ($, on) => {
     const placement = { isPlaced: true }
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTED', partial_diffs: ['.swarm/logs/T1.partial.diff'] } } }, placement)
     await start($)
@@ -846,7 +873,8 @@ describe('zero-token commands and pane controls', () => {
     const aborted = await slash($, 'swarm-abort')
     // The reply names the board's status and every partial diff the abort kept.
     expectNames(aborted.text, 'aborted;', '.swarm/logs/T1.partial.diff')
-    expect(h.signals).toEqual(['SIGTERM:group'])
+    // #82: the supervisor is not this session's child; the abort CLI signals it by its pid.
+    expect(h.signals).toEqual([])
     expect(cliOf(h.runs)).toContain('abort')
     await h.feed({ ...blockedEvent, reason: 'ABORTED: by request', code: 'ABORTED', board_status: 'ABORTED' }, { exit: { code: null, signal: 'SIGTERM' } })
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
@@ -921,15 +949,14 @@ describe('zero-token commands and pane controls', () => {
     expect((await ui.find({ type: 'Button', key: 'abort' }))?.text).toBe('Confirm abort?')
     await h.clock.advance(4_001)
     expect((await ui.find({ type: 'Button', key: 'abort' }))?.text).toBe('Abort')
-    expect(h.signals).toEqual([])
+    expect(cliOf(h.runs)).not.toContain('abort')
     await ui.press({ key: 'abort' })
     await h.clock.advance(1_000)
     await ui.press({ key: 'abort' })
-    expect(h.signals).toEqual(['SIGTERM:group'])
     expect(cliOf(h.runs)).toContain('abort')
   })
 
-  test('leaving the session stops the supervisor; /clear keeps it running', async ($, on) => {
+  test('#82: neither /clear nor leaving the session stops the detached supervisor', async ($, on) => {
     const h = harness(on, { 'validate-mission': proposeOk, 'check-approval': approvalOk })
     on('session.end', (_, e) => ({ sessionId: e.sessionId }))
     await start($)
@@ -937,9 +964,9 @@ describe('zero-token commands and pane controls', () => {
     okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
     await slash($, 'approve')
     await $.session.end({ reason: 'clear', sessionId: 's1', resume: false } as never)
-    expect(h.signals).toEqual([])
     await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: false } as never)
-    expect(h.signals).toEqual(['SIGTERM:group'])
+    expect(h.signals).toEqual([])
+    expect(cliOf(h.runs)).not.toContain('abort')
   })
 
   test('the idle status line is clear', () => {
@@ -1108,7 +1135,7 @@ describe('/swarm-reset and idle disk hydration', () => {
     await start($)
     const text = (await slash($, 'approve')).text
     expectNames(text, 'Re-running', 'failed', 'cancelled', MISSION_ID, 'once')
-    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--rerun-failed'])
+    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--rerun-failed', '--detach'])
   })
 
   // v0.1.17 re-run.
@@ -2366,6 +2393,51 @@ describe('v0.1.18 a session restarted under a live supervisor reattaches to its 
   })
 })
 
+describe('#82 a restarted session follows its detached supervisor through `events --since`', () => {
+  // The supervisor no longer dies with the session that launched it: a session that starts while it
+  // runs follows its run stream from the seq status read (before the board), as the launching one did.
+  const reached = (on: On) => on('tool.call', () => ({ result: ENGINE }))
+  const RUNNING = 'Swarm is running in the background. Wait for completion or run /swarm-abort first.'
+  const running = { ...ORPHAN_BOARD, run_id: 'run-7' }
+  const alive = { json: { hasBoard: true, isOrphaned: false, supervisorAlive: true, board: running, run_stream: { last_seq: 3, alive: true } } }
+
+  test('closing and reopening mid-run: the run and the pane go on from the run stream, and its end wakes Main Chat once', async ($, on) => {
+    // Unplaced: /swarm-tokens answers with the ledger as text.
+    const h = harness(on, { status: alive }, { isPlaced: false })
+    reached(on)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    // What the previous session already took in.
+    h.stream.records.push(...[planEvent, progressEvent, usageEvent].map((event, i) => ({ seq: i + 1, event })))
+    await start($)
+    await h.clock.settle()
+    expect(h.sinces[0]).toBe(3)
+    for (const tool of ['Edit', 'Bash']) expect((await $.tool.call({ tool, command: 'ls', file_path: '/repo/a.ts' } as never)).deny, tool).toBe(RUNNING)
+    // A later event reaches the pane: a new agent's row.
+    await h.feed({ ...usageEvent, agent_run_id: 'w1-fix-T1' })
+    expectNames((await slash($, 'swarm-tokens')).text, 'w1-fix-T1')
+    expect(h.prompts).toHaveLength(0)
+    await h.feed(doneEvent, { exit: { code: 0, signal: null } })
+    expect(h.prompts).toHaveLength(1)
+    expect(h.prompts[0]?.text ?? '').toMatch(/^\[cswarm wake-up [a-z0-9]+\]/)
+    expect((await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts' } as never)).result).toBe(ENGINE)
+    // The follow stopped with the run: no further reads, no second wake-up.
+    const reads = h.sinces.length
+    await h.clock.advance(20_000)
+    await h.clock.settle()
+    expect([h.sinces.length, h.prompts.length]).toEqual([reads, 1])
+  })
+
+  test('a followed supervisor that ends with no terminal event wakes Main Chat once, with its own log\'s last line', async ($, on) => {
+    const h = harness(on, { status: alive })
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    await h.clock.settle()
+    await h.feed({ logTail: 'OUT_OF_MEMORY\n' }, { exit: { code: null, signal: null } })
+    expect(h.prompts).toHaveLength(1)
+    expectNames(h.prompts[0]?.text, 'SUPERVISOR_UNEXPECTED_EXIT', 'OUT_OF_MEMORY')
+  })
+})
+
 describe('approval safety (#84)', () => {
   const reached = (on: On) => on('tool.call', () => ({ result: ENGINE }))
   const staged = async ($: Engine) => {
@@ -2379,7 +2451,7 @@ describe('approval safety (#84)', () => {
     await staged($)
     const [first, second] = await Promise.all([slash($, 'approve'), slash($, 'approve')])
     expect(h.opened).toHaveLength(1)
-    expect(h.opened[0]?.slice(-2)).toEqual(['--approved-hash', MISSION_HASH])
+    expect(h.opened[0]?.slice(-3)).toEqual(['--approved-hash', MISSION_HASH, '--detach'])
     // One answer launched; the other names the refusal and starts nothing.
     expect([first.text, second.text].filter(text => (text ?? '').startsWith('Approved'))).toHaveLength(1)
     expectNames([first.text, second.text].join(' '), 'ALREADY_RUNNING')
@@ -2416,7 +2488,7 @@ describe('approval safety (#84)', () => {
     await start($)
     okText(await $.tool.call({ tool: TOOL('scout_repo'), question: 'What is the package name?' } as never))
     expectNames((await slash($, 'approve')).text, 'Re-running', MISSION_ID)
-    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--rerun-failed'])
+    expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--rerun-failed', '--detach'])
     // The scout's row is kept beside the loaded run's rows.
     expectNames((await slash($, 'swarm-tokens')).text, 'scout-1')
   })

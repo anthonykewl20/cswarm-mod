@@ -4,8 +4,10 @@
 //   propose --repo <path> (--stdin | --plan-json <json>)
 //   check-approval --repo <path> --mission-hash <sha256>
 //   scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]
-//   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]
-//   resume --repo <path> [--offline-fallback]   (run --from-board and run --rerun-failed are its aliases)
+//   run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback] [--detach]
+//   resume --repo <path> [--offline-fallback] [--detach]   (run --from-board and run --rerun-failed are its aliases)
+//     (--detach: start the run as a detached supervisor and answer its pid; follow it with `events`)
+//   events --repo <path> [--since <seq>]   (the run stream after seq: events, last_seq, more, alive)
 //   status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]
 //   abort --repo <path> [--json]
 //   reset --repo <path> [--force [--remove-worktrees]] [--json]   (--remove-worktrees: a clean worktree's git-ignored files go with it)
@@ -66,6 +68,8 @@ import { thrownText } from '../shared/safe-json'
 import { approvedMission, checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
 import { SdkAgentTransport } from './transport'
+import { launchDetached, openRunStream, prepareRunStream, readRunStream, runStreamState } from './run-stream'
+import type { DetachedSpawn } from './run-stream'
 import type { AgentTransport } from './transport'
 
 type Check = { ok: boolean; detail: string }
@@ -80,8 +84,9 @@ export const USAGE = [
   '       supervisor-cli propose --repo <path> (--stdin | --plan-json <json>)',
   '       supervisor-cli check-approval --repo <path> --mission-hash <sha256>',
   '       supervisor-cli scout --repo <path> --question <text> [--hints <csv> | --hints-json <json>]',
-  '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback]',
-  '       supervisor-cli resume --repo <path> [--offline-fallback]',
+  '       supervisor-cli run --repo <path> (--mission <json-path | -> | --from-board | --rerun-failed) [--approved-hash <sha256>] [--offline-fallback] [--detach]',
+  '       supervisor-cli resume --repo <path> [--offline-fallback] [--detach]',
+  '       supervisor-cli events --repo <path> [--since <seq>]',
   '       supervisor-cli status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]',
   '       supervisor-cli abort --repo <path> [--json]',
   '       supervisor-cli reset --repo <path> [--force [--remove-worktrees]] [--json]   (--remove-worktrees: a clean worktree\'s git-ignored files go with it)',
@@ -336,7 +341,12 @@ function takeSwitches(argv: readonly string[], switches: readonly string[]): { r
   return { rest, on }
 }
 
-export type CliDeps = { transport?: AgentTransport; cacheStaggerMs?: number; handleSignals?: boolean; ghExec?: GhExec }
+export type CliDeps = { transport?: AgentTransport; cacheStaggerMs?: number; handleSignals?: boolean; ghExec?: GhExec; spawnDetached?: DetachedSpawn }
+
+/** This CLI's own entry (dist/supervisor-cli.mjs once built): what a detached run starts. */
+const CLI_ENTRY = fileURLToPath(import.meta.url)
+/** Internal: the switch `run --detach` starts its child with (the run stream is already prepared for it). */
+const DETACHED_CHILD = '--detached'
 
 export async function main(argv: readonly string[], deps: CliDeps = {}): Promise<number> {
   const [command, ...rest] = argv
@@ -418,30 +428,63 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       return result.ok ? 0 : 1
     }
     if (command === 'run' || command === 'resume') {
-      const { rest: valued, on } = takeSwitches(rest, command === 'resume' ? ['--offline-fallback'] : ['--from-board', '--rerun-failed', '--offline-fallback'])
+      const modes = ['--offline-fallback', '--detach', DETACHED_CHILD]
+      const { rest: valued, on } = takeSwitches(rest, command === 'resume' ? modes : ['--from-board', '--rerun-failed', ...modes])
       const flags = parseFlags(valued, command === 'resume' ? ['--repo'] : ['--repo', '--mission', '--approved-hash'], ['--repo'])
       // #13: --from-board and --rerun-failed are aliases of resume, the one replay path (removed in E14).
       const resume = command === 'resume' || on.has('--from-board') || on.has('--rerun-failed')
       if (command === 'run' && [on.has('--from-board'), on.has('--rerun-failed'), flags['--mission'] !== undefined].filter(Boolean).length !== 1) throw new CswarmError('USAGE', 'run needs exactly one of --mission, --from-board or --rerun-failed')
       if (flags['--approved-hash'] !== undefined && flags['--mission'] === undefined) throw new CswarmError('USAGE', '--approved-hash goes with --mission')
+      if (on.has('--detach') && on.has(DETACHED_CHILD)) throw new CswarmError('USAGE', `--detach and ${DETACHED_CHILD} cannot go together`)
+      if (on.has('--detach') && flags['--mission'] === '-') throw new CswarmError('USAGE', '--detach needs the mission in a file, not on stdin')
       // #84 (audit F5): the approved plan is checked before the engine exists, so a swapped proposal starts nothing.
       const approved = flags['--approved-hash'] === undefined ? undefined : approvedMission(flags['--repo'] as string, readMissionInput(flags['--mission'] as string), flags['--approved-hash'])
-      const apiKey = process.env.ANTHROPIC_API_KEY
-      const engine = new SwarmEngine({
-        repoRoot: flags['--repo'] as string,
-        transport: deps.transport ?? new SdkAgentTransport(),
-        ...(deps.cacheStaggerMs === undefined ? {} : { cacheStaggerMs: deps.cacheStaggerMs }),
-        handleSignals: deps.handleSignals ?? true,
-        measure: { offlineFallback: on.has('--offline-fallback'), ...(apiKey === undefined || apiKey === '' ? {} : { apiKey }) },
-        onEvent: event => {
-          write(event)
-          // v0.1.18: a session that restarted while this run went on reads its end from disk.
-          saveTerminalEvent(resolveRepoRoot(flags['--repo'] as string), event)
-        },
-      })
-      const result = resume ? await engine.resume() : await engine.runMission(approved ?? unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
-      write({ result: { status: result.status, ...(result.reason === undefined ? {} : { reason: result.reason }) } })
-      return result.status === 'DONE' || result.status === 'NEEDS_USER' ? 0 : 1
+      const repoRoot = resolveRepoRoot(flags['--repo'] as string)
+      if (on.has('--detach')) {
+        // #82 (design §3.10): the run goes on in its own session, its output in a log file; the Mod
+        // follows its events with `events --since`. The child re-checks the approval itself.
+        const childArgv = [process.execPath, ...process.execArgv, CLI_ENTRY, command, ...argv.slice(1).filter(arg => arg !== '--detach'), DETACHED_CHILD]
+        const launched = launchDetached(repoRoot, childArgv, deps.spawnDetached)
+        write({ ok: true, detached: true, pid: launched.pid, since: launched.since })
+        return 0
+      }
+      if (on.has(DETACHED_CHILD)) {
+        // L4: a hangup is not an abort; only SIGTERM / SIGINT (and /swarm-abort) stop a detached run.
+        process.on('SIGHUP', () => undefined)
+      } else {
+        prepareRunStream(repoRoot)
+      }
+      const stream = openRunStream(repoRoot)
+      try {
+        const apiKey = process.env.ANTHROPIC_API_KEY
+        const engine = new SwarmEngine({
+          repoRoot: flags['--repo'] as string,
+          transport: deps.transport ?? new SdkAgentTransport(),
+          ...(deps.cacheStaggerMs === undefined ? {} : { cacheStaggerMs: deps.cacheStaggerMs }),
+          handleSignals: deps.handleSignals ?? true,
+          measure: { offlineFallback: on.has('--offline-fallback'), ...(apiKey === undefined || apiKey === '' ? {} : { apiKey }) },
+          onEvent: event => {
+            write(event)
+            // #82: the run stream the Mod follows (`events --since`), whatever became of stdout.
+            stream.append(event)
+            // v0.1.18: a session that restarted while this run went on reads its end from disk.
+            saveTerminalEvent(repoRoot, event)
+          },
+        })
+        const result = resume ? await engine.resume() : await engine.runMission(approved ?? unwrapProposal(flags['--repo'] as string, readMissionInput(flags['--mission'] as string)))
+        write({ result: { status: result.status, ...(result.reason === undefined ? {} : { reason: result.reason }) } })
+        return result.status === 'DONE' || result.status === 'NEEDS_USER' ? 0 : 1
+      } finally {
+        stream.close()
+      }
+    }
+    if (command === 'events') {
+      // #82: the run stream after --since (default 0, the whole run), one page at a time. Read-only.
+      const flags = parseFlags(rest, ['--repo', '--since'], ['--repo'])
+      const since = flags['--since'] === undefined ? 0 : Number(flags['--since'])
+      if (!(Number.isSafeInteger(since) && since >= 0)) throw new CswarmError('USAGE', `--since must be a seq (an integer >= 0), got ${JSON.stringify(flags['--since'])}`)
+      write({ ok: true, ...readRunStream(resolveRepoRoot(flags['--repo'] as string), since) })
+      return 0
     }
     if (command === 'status') {
       const { rest: valued, on } = takeSwitches(rest, ['--json'])
@@ -454,8 +497,14 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
         write({ milestone_id: flags['--milestone'], ...milestoneRank(dir, scope === undefined ? {} : { failureScope: scope }) })
         return 0
       }
-      // --json: the Mod's form, which also answers when there is no board (hasBoard: false).
-      write(on.has('--json') ? modStatus(flags['--repo'] as string) : statusReport(flags['--repo'] as string))
+      // --json: the Mod's form, which also answers when there is no board (hasBoard: false). #82: the
+      // run stream's last seq is read before the board, so a reattach that follows from it misses no event.
+      if (on.has('--json')) {
+        const runStream = runStreamState(resolveRepoRoot(flags['--repo'] as string))
+        write({ ...modStatus(flags['--repo'] as string), run_stream: runStream })
+      } else {
+        write(statusReport(flags['--repo'] as string))
+      }
       return 0
     }
     if (command === 'abort') {

@@ -394,6 +394,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
   ],
   SYSTEMIC: [
     'BUILD_MISSING',
+    // #82: `run --detach` could not start the detached supervisor (node or the host refused the spawn).
+    'SUPERVISOR_START_FAILED',
     // Event log (supervisor/kernel/log.ts): an append after close or a failed write, bad writer
     // options, an event the supervisor built that fails its v2 schema or size cap (no task's fault).
     'EVENT_LOG_CLOSED',
