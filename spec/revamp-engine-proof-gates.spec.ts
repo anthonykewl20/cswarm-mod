@@ -7,28 +7,31 @@ import { join } from 'node:path'
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { TaskPacket } from '../shared/schemas'
+import type { SwarmEvent, TaskPacket } from '../shared/schemas'
 import type { Gate, GateTask } from '../supervisor/gates/gate'
 import { readLessons } from '../supervisor/lessons-store'
 import { proofLedgerPath } from '../supervisor/proof-ledger'
 import type { ProofLedger } from '../supervisor/proof-ledger'
 import type { AgentTransportRequest } from '../supervisor/transport'
-import { SLOW, ScriptedTransport, anchorOf, cand, missionOf, planVia, repoWith, runMission, writeText } from './engine-fixtures'
+import { SLOW, ScriptedTransport, anchorOf, cand, engineFor, missionOf, ofType, planVia, repoWith, runMission, writeText } from './engine-fixtures'
 import type { Partial_ } from './engine-fixtures'
 import { cleanupTemp, expectNames, forbidNetwork } from './helpers'
 
 /** `<gate id>@<task id>:<outcome>` for every gate run, in order. */
-const { runs, watched } = vi.hoisted(() => {
+const { runs, watched, stopAt } = vi.hoisted(() => {
   const runs: string[] = []
+  /** When `gate` is set, that gate's run first calls `stop` (the engine's abort) and then runs. */
+  const stopAt: { gate?: string; stop?: () => void } = {}
   const watched = <F,>(gate: Gate<GateTask, F>): Gate<GateTask, F> => ({
     ...gate,
     run: async ctx => {
+      if (stopAt.gate === gate.id) stopAt.stop?.()
       const result = await gate.run(ctx)
       runs.push(`${gate.id}@${ctx.task.task_id}:${result.outcome}`)
       return result
     },
   })
-  return { runs, watched }
+  return { runs, watched, stopAt }
 })
 
 vi.mock('../supervisor/gates/red-on-base', async original => {
@@ -48,6 +51,8 @@ beforeAll(() => forbidNetwork())
 afterAll(() => cleanupTemp())
 beforeEach(() => {
   runs.length = 0
+  delete stopAt.gate
+  delete stopAt.stop
 })
 
 const codeOf = (reason: string | undefined): string | undefined => reason?.split(':')[0]
@@ -174,5 +179,28 @@ describe('the engine runs its proof gates through the gate modules', () => {
     expect(runsOf('base-replay')[0]).toBe('base-replay@T1:fail')
     expect(runsOf('red-on-base')).toEqual([])
     expect(runsOf('mutants')).toEqual([])
+  })
+})
+
+describe('a run stopped during a proof gate is the engine ABORTED stop', () => {
+  // The gate module sees the stopped run and throws ABORTED; the engine maps it to its ABORTED Stop.
+  const cases: { gate: string; mode: 'feature' | 'bugfix'; files: Record<string, string>; targets: string[]; text: string }[] = [
+    { gate: 'base-replay', mode: 'feature', files: { 'src/vote.mjs': FIXED, 'test/vote.test.mjs': STRONG_TEST }, targets: ['src/vote.mjs', 'test/vote.test.mjs'], text: 'T1: aborted during base replay' },
+    { gate: 'red-on-base', mode: 'bugfix', files: { 'src/vote.mjs': FIXED, 'test/new.test.mjs': STRONG_TEST }, targets: ['src/vote.mjs', 'test/new.test.mjs'], text: 'T1: aborted during a proof gate' },
+    { gate: 'mutants', mode: 'feature', files: { 'src/vote.mjs': FIXED }, targets: ['src/vote.mjs'], text: 'T1: aborted during a proof gate' },
+  ]
+  it.each(cases)('$gate: the task is ABORTED with its status text and the run stops ABORTED, never FAILED', { timeout: SLOW }, async ({ gate, mode, files, targets, text }) => {
+    const repo = voteRepo()
+    const events: SwarmEvent[] = []
+    const transport = new ScriptedTransport({ orchestrator: votePlan(mode, targets), worker: writes(files) })
+    const engine = engineFor(repo, transport, events)
+    stopAt.gate = gate
+    stopAt.stop = () => engine.abort()
+    const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [])))
+    expect(runsOf(gate)).toEqual([])
+    expect(codeOf(result.reason)).toBe('ABORTED')
+    expect(result.status).toBe('ABORTED')
+    const aborted = ofType(events, 'PROGRESS').filter(event => event.task?.task_id === 'T1' && event.task.status === 'ABORTED')
+    expect(aborted.map(event => event.message)).toContain(text)
   })
 })
