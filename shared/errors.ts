@@ -51,6 +51,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'ACTIVITY_IDLE',
     // #12: start-up recovery found that a journaled activity's effect never happened; the key may run again.
     'ACTIVITY_NOT_APPLIED',
+    // #54: a merge queue activity (build, branch removal) an earlier run left open; it is safe to run again, and is.
+    'MERGEQ_ACTIVITY_INTERRUPTED',
     'ACTIVITY_TIMEOUT',
     'ALREADY_RUNNING',
     'BOARD_LOCK_TIMEOUT',
@@ -73,6 +75,9 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'RATE_LIMITED',
   ],
   TASK_FAULT: [
+    // #54: a queued task branch does not merge onto the integration stack below it, or is gone.
+    'MERGEQ_BUILD_CONFLICT',
+    'MERGEQ_ENTRY_MISSING',
     // Agent runs, budgets and worker reports.
     'BLOCKED',
     'ERROR',
@@ -414,6 +419,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'WORKER_ATTEMPT_REUSED',
     // #52: a reconciler tick that keeps writing or starting past its round guard (a reconciler bug).
     'RECONCILE_NO_FIXPOINT',
+    // #54: an integration branch asked for with no active merge queue group (a caller bug).
+    'MERGEQ_NO_GROUP',
     'SUPERVISOR_UNEXPECTED_EXIT',
     // Gate pipeline (supervisor/gates/pipeline.ts): a gate that threw an error whose code this table
     // does not list, or returned a malformed result, is broken for every task; a bad or repeated gate id.

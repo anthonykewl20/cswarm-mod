@@ -49,6 +49,13 @@
 // the last one whole, with its dispositions, so the triage and the dispositions are never out of
 // step. PROOF_FAILURE is the failed PR-* proofs of the latest proof run (`failures` replaces the
 // set). They fold into `review_facts` through `reduceReviewFacts`.
+//
+// Merge queue (#54, design §3.9): the MERGEQ_* events fold into `mergeq_state` through
+// `reduceMergeQueue`, the same reducer the queue's writer (supervisor/mergeq/queue.ts) plans each
+// event with. Entries wait in enqueue order; the head group is the first k waiting entries
+// (1 <= k <= the adaptive group size G), one group at a time, built as an integration branch. A
+// settled group's entries leave the queue (pass) or go back to its head (fail), G grows by one on a
+// pass and halves on a fail, and the group's branch waits in `cleanup` until its removal is logged.
 
 import type { CswarmEvent } from '../../shared/events'
 import { MATRIX_STATUSES } from '../../shared/schemas'
@@ -80,6 +87,21 @@ export const TRIAGE_KIND = 'TRIAGE'
 export const FIX_DISPOSITION_KIND = 'FIX_DISPOSITION'
 /** The failed PR-* proofs of the latest proof run (#220): `{ wave, failures: [{ id, exit, digest }] }`. */
 export const PROOF_FAILURE_KIND = 'PROOF_FAILURE'
+/** A gated task branch joined the merge queue (#54): the executor's QueueEntry fields. */
+export const MERGEQ_ENQUEUED_KIND = 'MERGEQ_ENQUEUED'
+/** A waiting entry left the queue without being merged: `{ task_id, reason }`. */
+export const MERGEQ_DEQUEUED_KIND = 'MERGEQ_DEQUEUED'
+/** The head group was taken: `{ n, milestone, base, task_ids }` (base: the milestone head commit). */
+export const MERGEQ_GROUP_FORMED_KIND = 'MERGEQ_GROUP_FORMED'
+/** The group's integration branch was built: `{ n, head, tips }` (tips: each entry's merged commit). */
+export const MERGEQ_GROUP_BUILT_KIND = 'MERGEQ_GROUP_BUILT'
+/** The group passed or failed: `{ n, outcome: 'pass' | 'fail', reason? }`. */
+export const MERGEQ_GROUP_SETTLED_KIND = 'MERGEQ_GROUP_SETTLED'
+/** A settled group's integration branch was removed: `{ n }`. */
+export const MERGEQ_GROUP_CLEANED_KIND = 'MERGEQ_GROUP_CLEANED'
+/** The adaptive head group's bounds: it starts at START, grows by one per pass up to MAX, halves per fail (at least 1). */
+export const MERGEQ_GROUP_MAX = 8
+export const MERGEQ_GROUP_START = 4
 export const PROJECTION_CACHE_SCHEMA = 'cswarm-projection/1'
 /** The most UTF-8 bytes of ops one BOARD_WRITE event carries (the event cap is 256 KiB with its envelope). */
 export const BOARD_WRITE_OPS_BUDGET = 192 * 1024
@@ -190,6 +212,46 @@ export type ReviewFacts = {
   proof_failures: Record<string, ProofFailure>
 }
 
+/** A gated task branch in the merge queue: the executor's QueueEntry (supervisor/exec/executor.ts). */
+export type MergeQueueEntry = { task_id: string; attempt: number; worker_id: string; branch: string; worktree_path: string; base_commit: string }
+
+export type MergeGroupOutcome = 'pass' | 'fail'
+
+/** The head group being integrated: built (head set) or not yet. */
+export type MergeGroup = {
+  n: number
+  milestone: string
+  /** The integration branch, `integrationBranchName(milestone, n)`. */
+  branch: string
+  /** The milestone head commit the group is stacked on. */
+  base: string
+  entries: MergeQueueEntry[]
+  /** When it was formed: the integration branch's commit dates, so a rebuild makes the same commits. */
+  formed_at: string
+  /** The integration branch's commit once built; null before. */
+  head: string | null
+  /** Each entry's merged commit, by task id, once built. */
+  tips: Record<string, string>
+}
+
+/** A settled group whose integration branch is not yet removed. */
+export type MergeCleanup = { n: number; branch: string; outcome: MergeGroupOutcome }
+
+/** The merge queue: rebuilt only from MERGEQ_* events. */
+export type MergeQueueState = {
+  /** Entries not in the group, in queue order. */
+  waiting: MergeQueueEntry[]
+  group: MergeGroup | null
+  /** Settled groups whose branch still has to be removed, by n. */
+  cleanup: Record<string, MergeCleanup>
+  /** The adaptive G: the most entries the next group takes. */
+  group_size: number
+  /** The n the next group gets. */
+  next_group: number
+  /** MERGEQ_* events folded so far: the writer keys its next event by it. */
+  revision: number
+}
+
 type PendingWrite = { write: number; parts: number; ops: BoardOp[][] }
 
 export type ProjectionState = {
@@ -207,6 +269,8 @@ export type ProjectionState = {
   executor_facts: ExecutorFacts
   /** Review triage, fix dispositions and proof failures from TRIAGE / FIX_DISPOSITION / PROOF_FAILURE events (#220). */
   review_facts: ReviewFacts
+  /** The merge queue from MERGEQ_* events (#54). */
+  mergeq_state: MergeQueueState
 } & Views
 
 /** The refusal a malformed projection input raises; board-store maps it to a CswarmError. */
@@ -219,7 +283,11 @@ export class ProjectionError extends Error {
 }
 
 export function emptyProjection(): ProjectionState {
-  return { seq: 0, board: null, pending: null, task_states: {}, milestone_state: null, executor_facts: emptyExecutorFacts(), review_facts: emptyReviewFacts(), milestone: null, batch: null, tasks: {} }
+  return { seq: 0, board: null, pending: null, task_states: {}, milestone_state: null, executor_facts: emptyExecutorFacts(), review_facts: emptyReviewFacts(), mergeq_state: emptyMergeQueue(), milestone: null, batch: null, tasks: {} }
+}
+
+export function emptyMergeQueue(): MergeQueueState {
+  return { waiting: [], group: null, cleanup: {}, group_size: MERGEQ_GROUP_START, next_group: 1, revision: 0 }
 }
 
 export function emptyExecutorFacts(): ExecutorFacts {
@@ -504,6 +572,7 @@ function reduceBoardWrite(state: ProjectionState, event: CswarmEvent): Projectio
     milestone_state: state.milestone_state ?? null,
     executor_facts: state.executor_facts ?? emptyExecutorFacts(),
     review_facts: state.review_facts ?? emptyReviewFacts(),
+    mergeq_state: state.mergeq_state ?? emptyMergeQueue(),
     ...viewsOfBoard(board),
   }
 }
@@ -852,12 +921,142 @@ export function reduceReviewFacts(facts: ReviewFacts, event: ExecutorFactEvent):
   return refuseFact(event, 'not a review-fact event')
 }
 
+// ---------------------------------------------------------------------------------------------
+// Merge queue (#54)
+
+const MERGEQ_KINDS: ReadonlySet<string> = new Set([
+  MERGEQ_ENQUEUED_KIND,
+  MERGEQ_DEQUEUED_KIND,
+  MERGEQ_GROUP_FORMED_KIND,
+  MERGEQ_GROUP_BUILT_KIND,
+  MERGEQ_GROUP_SETTLED_KIND,
+  MERGEQ_GROUP_CLEANED_KIND,
+])
+
+/** Is this one of the merge queue's event kinds? */
+export function isMergeQueueKind(kind: string): boolean {
+  return MERGEQ_KINDS.has(kind)
+}
+
+/**
+ * A group's integration branch. Not `swarm/<milestone>/q/<n>`: git cannot hold that ref beside the
+ * `swarm/<milestone>` deliverable branch (a ref is a file, not also a directory), so the queue has its
+ * own namespace, as workers have `swarm-wt/`.
+ */
+export function integrationBranchName(milestone: string, n: number): string {
+  return `swarm-q/${milestone}/${n}`
+}
+
+const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+
+function commitField(event: CswarmEvent, value: unknown, field: string): string {
+  if (typeof value !== 'string' || !COMMIT_SHA.test(value)) refuse(event, `${field}: expected a full commit id`)
+  return value
+}
+
+function groupNumber(event: CswarmEvent, data: Record<string, unknown>): number {
+  const n = data.n
+  if (!(Number.isSafeInteger(n) && (n as number) >= 1)) refuse(event, 'n: expected a group number (integer >= 1)')
+  return n as number
+}
+
+function activeGroup(event: CswarmEvent, state: MergeQueueState, n: number): MergeGroup {
+  if (state.group === null || state.group.n !== n) refuse(event, `group ${n} is not the queue's active group`)
+  return state.group
+}
+
+function queued(state: MergeQueueState, taskId: string): boolean {
+  return state.waiting.some(entry => entry.task_id === taskId) || (state.group?.entries.some(entry => entry.task_id === taskId) ?? false)
+}
+
+function readQueueEntry(event: CswarmEvent, data: Record<string, unknown>): MergeQueueEntry {
+  const attempt = data.attempt
+  if (!(Number.isSafeInteger(attempt) && (attempt as number) >= 1)) refuse(event, 'attempt: expected an integer >= 1')
+  return {
+    task_id: textField(event, data, 'task_id', 200),
+    attempt: attempt as number,
+    worker_id: textField(event, data, 'worker_id', 200),
+    branch: textField(event, data, 'branch', 400),
+    worktree_path: textField(event, data, 'worktree_path'),
+    base_commit: commitField(event, data.base_commit, 'base_commit'),
+  }
+}
+
+/**
+ * One MERGEQ_* event folded into the queue. Pure: neither argument changes. Throws ProjectionError
+ * (INVALID_EVENT) for a malformed record or one the queue's state refuses (an entry queued twice, a
+ * group that is not the head of the queue or is larger than G, a second active group).
+ */
+export function reduceMergeQueue(state: MergeQueueState, event: CswarmEvent): MergeQueueState {
+  const data = event.data as Record<string, unknown>
+  const next = (changes: Partial<MergeQueueState>): MergeQueueState => ({ ...state, ...changes, revision: state.revision + 1 })
+  switch (event.kind) {
+    case MERGEQ_ENQUEUED_KIND: {
+      const entry = readQueueEntry(event, data)
+      if (queued(state, entry.task_id)) refuse(event, `task ${entry.task_id} is already in the queue`)
+      return next({ waiting: [...state.waiting, entry] })
+    }
+    case MERGEQ_DEQUEUED_KIND: {
+      const taskId = textField(event, data, 'task_id', 200)
+      textField(event, data, 'reason')
+      if (!state.waiting.some(entry => entry.task_id === taskId)) refuse(event, `task ${taskId} is not waiting in the queue`)
+      return next({ waiting: state.waiting.filter(entry => entry.task_id !== taskId) })
+    }
+    case MERGEQ_GROUP_FORMED_KIND: {
+      const n = groupNumber(event, data)
+      if (state.group !== null) refuse(event, `group ${state.group.n} is still active`)
+      if (n !== state.next_group) refuse(event, `n ${n}: the next group is ${state.next_group}`)
+      const milestone = data.milestone
+      if (typeof milestone !== 'string' || !MILESTONE_ID.test(milestone)) refuse(event, 'milestone: expected a milestone id')
+      const ids = data.task_ids
+      if (!Array.isArray(ids) || ids.length === 0 || ids.length > state.group_size) refuse(event, `task_ids: expected 1 to ${state.group_size} task ids`)
+      const head = state.waiting.slice(0, ids.length)
+      if (head.length !== ids.length || head.some((entry, i) => entry.task_id !== ids[i])) refuse(event, 'task_ids: expected the head of the queue, in queue order')
+      const group: MergeGroup = { n, milestone, branch: integrationBranchName(milestone, n), base: commitField(event, data.base, 'base'), entries: head, formed_at: event.at, head: null, tips: {} }
+      return next({ waiting: state.waiting.slice(ids.length), group, next_group: n + 1 })
+    }
+    case MERGEQ_GROUP_BUILT_KIND: {
+      const group = activeGroup(event, state, groupNumber(event, data))
+      if (group.head !== null) refuse(event, `group ${group.n} is already built`)
+      const raw = data.tips
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) refuse(event, 'tips: expected an object')
+      const tips: Record<string, string> = {}
+      for (const entry of group.entries) {
+        const tip = hasOwn(raw, entry.task_id) ? (raw as Record<string, unknown>)[entry.task_id] : undefined
+        Object.defineProperty(tips, entry.task_id, { value: commitField(event, tip, `tips.${entry.task_id}`), writable: true, enumerable: true, configurable: true })
+      }
+      return next({ group: { ...group, head: commitField(event, data.head, 'head'), tips } })
+    }
+    case MERGEQ_GROUP_SETTLED_KIND: {
+      const group = activeGroup(event, state, groupNumber(event, data))
+      const outcome = data.outcome
+      if (outcome !== 'pass' && outcome !== 'fail') refuse(event, 'outcome: expected pass or fail')
+      if (data.reason !== undefined) textField(event, data, 'reason')
+      const cleanup: Record<string, MergeCleanup> = { ...state.cleanup, [String(group.n)]: { n: group.n, branch: group.branch, outcome } }
+      if (outcome === 'pass') return next({ group: null, cleanup, group_size: Math.min(MERGEQ_GROUP_MAX, state.group_size + 1) })
+      return next({ group: null, cleanup, waiting: [...group.entries, ...state.waiting], group_size: Math.max(1, Math.floor(state.group_size / 2)) })
+    }
+    case MERGEQ_GROUP_CLEANED_KIND: {
+      const n = groupNumber(event, data)
+      if (!hasOwn(state.cleanup, String(n))) refuse(event, `group ${n} has no integration branch left to remove`)
+      const cleanup = { ...state.cleanup }
+      delete cleanup[String(n)]
+      return next({ cleanup })
+    }
+    default:
+      return refuse(event, 'not a merge queue event')
+  }
+}
+
 /** One event applied to a state: pure, never mutates either argument. */
 export function reduce(state: ProjectionState, event: CswarmEvent): ProjectionState {
   if (event.seq <= state.seq) return state
   if (event.kind === BOARD_WRITE_KIND) return reduceBoardWrite(state, event)
   if (event.kind === TASK_TRANSITION_KIND) return reduceTaskTransition(state, event)
   if (isMilestoneKind(event.kind)) return reduceMilestoneEvent(state, event)
+  if (isMergeQueueKind(event.kind)) {
+    return { ...state, seq: event.seq, task_states: state.task_states ?? {}, mergeq_state: reduceMergeQueue(state.mergeq_state ?? emptyMergeQueue(), event) }
+  }
   if (isReviewFactKind(event.kind)) {
     return { ...state, seq: event.seq, task_states: state.task_states ?? {}, review_facts: reduceReviewFacts(state.review_facts ?? emptyReviewFacts(), event) }
   }
