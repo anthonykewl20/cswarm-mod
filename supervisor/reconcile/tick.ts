@@ -61,7 +61,8 @@
 // BATCH_APPROVED event names the batch (or its epic); the question is asked once under `ask-approve`,
 // and the other batches go on meanwhile. A batch whose tasks already started is never held back. A
 // `token_budget` the milestone has spent, or a `deadline` that has passed, holds it: NEEDS_USER, one
-// question under `ask-policy` (one per hold), nothing new starts (what runs finishes). Raising the
+// question under `ask-policy` (one per hold), nothing new starts (what runs finishes, and finished
+// work in the merge queue still merges). Raising the
 // budget or moving the deadline (a MILESTONE_POLICY event) releases the hold at the next tick. Tokens
 // spent are the `tokens` the run and planning-attempt results record (a failed attempt records none).
 // `failure_scope` and `max_slots` are the policy's unless the caller passes its own (`failureScope`,
@@ -731,9 +732,13 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     }
   }
 
-  function control(): { launch: boolean; parked: Map<string, string> } {
+  /**
+   * `launch`: plans, runs and merges may start. `merge`: the merge queue may move; under a policy hold
+   * (NEEDS_USER from holdOrRelease) finished work still merges, while PAUSED, FAILED or any other hold stops it.
+   */
+  function control(): { launch: boolean; merge: boolean; parked: Map<string, string> } {
     const milestone = model.state()
-    if (milestone === null) return { launch: false, parked: new Map() }
+    if (milestone === null) return { launch: false, merge: false, parked: new Map() }
     if (milestone.status === 'APPROVED') setMilestone('RUNNING', 'reconciler started')
     if (isPaused()) setMilestone('PAUSED', pause?.reason)
     else if (model.state()?.status === 'PAUSED') setMilestone('RUNNING', 'pause ended')
@@ -807,7 +812,9 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
         moveTicket(ticket.number, 'DONE', 'every task merged')
       } else if (statuses.every(status => status === 'MERGED' || status === 'IN_QUEUE')) moveTicket(ticket.number, 'IN_QUEUE')
     }
-    return { launch: model.state()?.status === 'RUNNING' && !isPaused(), parked }
+    const launch = model.state()?.status === 'RUNNING' && !isPaused()
+    const policyHeld = model.state()?.status === 'NEEDS_USER' && held !== null && !isPaused()
+    return { launch, merge: launch || policyHeld, parked }
   }
 
   /**
@@ -1053,13 +1060,13 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     catchUp()
     if (options.adopt !== false) adopt()
     results()
-    const { launch: mayStart, parked } = control()
+    const { launch: mayStart, merge: mayMerge, parked } = control()
     if (model.state() === null) return
     if (mayStart) {
       launchPlans()
       launchRuns(parked)
-      launchMerge()
     }
+    if (mayMerge) launchMerge()
     launchAsks()
   }
 

@@ -23,7 +23,8 @@
 //   milestone tick --repo <path> --id <milestone-id> --dry-run [--max-slots <n>] [--failure-scope cone|milestone]
 //   milestone policy --repo <path> --id <milestone-id> [--approval auto|per-batch|per-epic] [--failure-scope cone|milestone]
 //     [--tolerated-failure-pct <0-100>] [--max-slots <n>] [--token-budget <n|none>] [--deadline <iso|none>] [--reason <text>]
-//     (no policy flag: prints the policy; any: records the change as a MILESTONE_POLICY event)
+//     (no policy flag: prints the policy; any: records the change as a MILESTONE_POLICY event;
+//     --tolerated-failure-pct is stored but not enforced yet)
 //   milestone approve --repo <path> --id <milestone-id> --subject <batch:<id> | epic:<n>>
 import { execFileSync } from 'node:child_process'
 import { lstatSync, readFileSync, statSync } from 'node:fs'
@@ -96,7 +97,7 @@ export const USAGE = [
   '       supervisor-cli trace <task-id | #ticket | n> --repo <path> [--json]   (bare n: task n if it exists, else ticket #n)',
   '       supervisor-cli milestone import --repo <path> (--milestone <title|n> | --label <l> | --issues <n,...>) [--gh-repo <owner/name>] [--id <milestone-id>] [--gh-user <login>]',
   '       supervisor-cli milestone tick --repo <path> --id <milestone-id> --dry-run [--max-slots <n>] [--failure-scope cone|milestone]',
-  '       supervisor-cli milestone policy --repo <path> --id <milestone-id> [--approval auto|per-batch|per-epic] [--failure-scope cone|milestone] [--tolerated-failure-pct <0-100>] [--max-slots <n>] [--token-budget <n|none>] [--deadline <iso|none>] [--reason <text>]',
+  '       supervisor-cli milestone policy --repo <path> --id <milestone-id> [--approval auto|per-batch|per-epic] [--failure-scope cone|milestone] [--tolerated-failure-pct <0-100>] [--max-slots <n>] [--token-budget <n|none>] [--deadline <iso|none>] [--reason <text>]   (--tolerated-failure-pct is stored, not enforced yet)',
   '       supervisor-cli milestone approve --repo <path> --id <milestone-id> --subject <batch:<id> | epic:<n>>',
 ].join('\n')
 

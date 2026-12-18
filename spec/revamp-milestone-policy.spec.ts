@@ -244,6 +244,9 @@ describe('#76 policy matrix: token budget and deadline', () => {
     // t1 and t2 spent 100 of 100: nothing new starts (t1 and t2 settle), one question.
     expect(loadMilestone(dir)?.status).toBe('NEEDS_USER')
     expect(s.calls.run).toEqual(['t1', 't2'])
+    // t2 finished as the hold went on: it still merges and its ticket is DONE while the milestone is held.
+    expect(taskStatuses(dir).t2).toBe('MERGED')
+    expect(loadMilestone(dir)?.tickets['2']?.status).toBe('DONE')
     expect(s.calls.ask).toEqual([{ subject: 'm1', kind: 'milestone', code: 'MILESTONE_TOKEN_BUDGET_SPENT' }])
     const seq = lastEventSeq(dir)
     await tickN(r, 3)
@@ -356,7 +359,7 @@ describe('#76 policy matrix: slots and failure scope', () => {
 
 describe('#76 policy: the record and the command', () => {
   it('defaults are the behaviour before #76; a patch is checked field by field', async () => {
-    expect(DEFAULT_POLICY).toEqual({ approval: 'auto', failure_scope: 'cone', tolerated_failure_pct: DEFAULT_POLICY.tolerated_failure_pct, max_slots: 3, token_budget: null, deadline: null })
+    expect(DEFAULT_POLICY).toEqual({ approval: 'auto', failure_scope: 'cone', tolerated_failure_pct: 5, max_slots: 3, token_budget: null, deadline: null })
     for (const bad of [{}, { approval: 'sometimes' }, { failure_scope: 'all' }, { tolerated_failure_pct: 101 }, { max_slots: 0 }, { max_slots: 1.5 }, { token_budget: -1 }, { deadline: 'soon' }, { colour: 'red' }, null, []]) {
       await expectFailure(() => checkPolicyPatch(bad), 'INVALID_POLICY', ErrorClass.PREREQUISITE)
     }
