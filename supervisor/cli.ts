@@ -9,7 +9,7 @@
 //     (--detach: start the run as a detached supervisor and answer its pid; follow it with `events`)
 //   events --repo <path> [--since <seq>]   (the run stream after seq: events, last_seq, more, alive)
 //   status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]
-//   abort --repo <path> [--json]
+//   abort --repo <path> [--kill] [--json]   (--kill: SIGKILL a supervisor that outlived its SIGTERM, then end the run)
 //   reset --repo <path> [--force [--remove-worktrees]] [--json]   (--remove-worktrees: a clean worktree's git-ignored files go with it)
 //   doctor [--repo <path>] [--json]
 //   gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]
@@ -39,6 +39,7 @@ import { validateBudgetPolicy } from '../shared/schemas'
 import { CSWARM_MOD_NAME, CSWARM_MOD_VERSION } from '../shared/version'
 import { FORCE_RESET_HINT } from '../shared/errors'
 import { archiveIfTerminal, archiveTerminalBoard, isSupervisorAlive, quarantineStore, readBoard, saveTerminalEvent, UNREADABLE_STORE_CODES } from './board-store'
+import type { BoardState } from '../shared/schemas'
 import { formatDoctorLine, formatDoctorText, runDoctor } from './doctor'
 import { writeRunReport } from './html-report'
 import { normalizeMissionInput, validateMission } from './mission-validate'
@@ -68,6 +69,7 @@ import { thrownText } from '../shared/safe-json'
 import { approvedMission, checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
 import { SdkAgentTransport } from './transport'
+import { reapLeftoverVerifyGroups, verifyGroupDir } from './runtime/verify-activity'
 import { launchDetached, openRunStream, prepareRunStream, readRunStream, runStreamState, runStreamSupervisor } from './run-stream'
 import type { DetachedSpawn } from './run-stream'
 import type { AgentTransport } from './transport'
@@ -88,7 +90,7 @@ export const USAGE = [
   '       supervisor-cli resume --repo <path> [--offline-fallback] [--detach]',
   '       supervisor-cli events --repo <path> [--since <seq>]',
   '       supervisor-cli status --repo <path> [--json] [--milestone <milestone-id> [--failure-scope cone|milestone]]',
-  '       supervisor-cli abort --repo <path> [--json]',
+  '       supervisor-cli abort --repo <path> [--kill] [--json]',
   '       supervisor-cli reset --repo <path> [--force [--remove-worktrees]] [--json]   (--remove-worktrees: a clean worktree\'s git-ignored files go with it)',
   '       supervisor-cli doctor [--repo <path>] [--json]',
   '       supervisor-cli gh-read --repo <path> --args-json <json> [--gh-user <login>] [--gh-repo <owner/repo>]',
@@ -347,8 +349,93 @@ export type CliDeps = {
   handleSignals?: boolean
   ghExec?: GhExec
   spawnDetached?: DetachedSpawn
-  /** #82: how `abort` signals a detached run's process group (`-pid`); default process.kill. */
-  killGroup?: (pid: number) => void
+  /** #82: how `abort` signals a detached run's process group (`-pid`); default process.kill. #83: `abort --kill` sends SIGKILL. */
+  killGroup?: (pid: number, signal?: NodeJS.Signals) => void
+  /** #83: the wait between two liveness checks after `abort --kill`; default a timer. */
+  sleep?: (ms: number) => Promise<void>
+}
+
+/** #83: how long `abort --kill` waits for a SIGKILLed supervisor to be gone, and how often it looks. */
+const KILL_WAIT_MS = 5_000
+const KILL_POLL_MS = 100
+
+/** A process group's signal (`-pid`); a supervisor that leads no group (a run without --detach) gets it alone. */
+function signalGroup(pid: number, signal: NodeJS.Signals = 'SIGTERM'): void {
+  try {
+    process.kill(-pid, signal)
+  } catch {
+    process.kill(pid, signal)
+  }
+}
+
+/** #83: every live supervisor of this repo: the board's (pid and start ticks) and the run stream's. Never this process. */
+function liveSupervisors(repoRoot: string): number[] {
+  let board: BoardState | undefined
+  try {
+    board = readBoard(repoRoot)
+  } catch {
+    // No board, or none readable: the run stream may still name one.
+  }
+  const pids = [board !== undefined && isSupervisorAlive(board) ? board.supervisor_pid : undefined, runStreamSupervisor(repoRoot) ?? undefined]
+  return [...new Set(pids.filter((pid): pid is number => pid !== undefined && pid !== process.pid))]
+}
+
+/** Whether any process is left in group `pgid` (a signal 0 to the group; EPERM: someone's, so alive). */
+function isGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: string }).code === 'EPERM'
+  }
+}
+
+/** Polls `left` until it answers none, at most KILL_WAIT_MS; answers what is still left. */
+async function waitUntilNone<T>(left: () => T[], sleep: (ms: number) => Promise<void>): Promise<T[]> {
+  let still = left()
+  for (let waited = 0; still.length > 0 && waited < KILL_WAIT_MS; waited += KILL_POLL_MS) {
+    await sleep(KILL_POLL_MS)
+    still = left()
+  }
+  return still
+}
+
+/**
+ * #83 (audit F6): `abort --kill`, the Mod's escalation once an aborted supervisor outlived its SIGTERM.
+ * SIGKILL to each live supervisor's process group and a bounded wait for them to be gone. Then the
+ * verify groups the run recorded (#22's journal, `.swarm/verify-groups/`) are reaped by
+ * reapLeftoverVerifyGroups, which kills only a group positively identified as the recorded one, with
+ * a bounded wait for them too. Only then is the run ended as an orphaned one (requestAbort: partial
+ * diffs saved, worktrees removed, board ABORTED). Whatever is still alive after a wait (`pid N`, or
+ * `group N` for a verify group, also one whose recorded owner still runs) is named in `survived`,
+ * and nothing is cleaned under it.
+ */
+async function killAndRecover(repoRoot: string, deps: CliDeps): Promise<Record<string, unknown>> {
+  const signal = deps.killGroup ?? signalGroup
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  const killed = liveSupervisors(repoRoot)
+  for (const pid of killed) {
+    try {
+      signal(pid, 'SIGKILL')
+    } catch {
+      // It may have exited between the check and the signal.
+    }
+  }
+  const supervisors = await waitUntilNone(() => liveSupervisors(repoRoot), sleep)
+  if (supervisors.length > 0) return { status: 'ABORTING', signalled: true, killed, survived: supervisors.map(pid => `pid ${pid}`) }
+  // The supervisor is gone, so every record it left names a dead owner: the reaper kills those groups.
+  const reap = reapLeftoverVerifyGroups(verifyGroupDir(repoRoot), pgid => signal(pgid, 'SIGKILL'))
+  const groups = await waitUntilNone(() => reap.killed.filter(isGroupAlive), sleep)
+  const survived = [...groups, ...reap.live].map(pgid => `group ${pgid}`)
+  const base = { killed, verify_groups_killed: reap.killed, survived }
+  if (survived.length > 0) return { status: 'ABORTING', signalled: true, ...base }
+  try {
+    return { ...(await requestAbort(repoRoot)), ...base }
+  } catch (error) {
+    // No board (a launch killed before initBoard) or a held one: nothing more to end.
+    if (error instanceof CswarmError) return { status: error.code, signalled: killed.length > 0, ...base }
+    throw error
+  }
 }
 
 /**
@@ -534,15 +621,19 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       return 0
     }
     if (command === 'abort') {
-      const { rest: valued } = takeSwitches(rest, ['--json'])
+      const { rest: valued, on } = takeSwitches(rest, ['--json', '--kill'])
       const flags = parseFlags(valued, ['--repo'], ['--repo'])
       const repoRoot = resolveRepoRoot(flags['--repo'] as string)
+      if (on.has('--kill')) {
+        write(await killAndRecover(repoRoot, deps))
+        return 0
+      }
       // #82: a run the board does not name yet is live, not orphaned: stop its process group (the
       // detached child leads it) and touch nothing else; its end shows in the run stream.
       const unboarded = unboardedSupervisor(repoRoot)
       if (unboarded !== null) {
         try {
-          ;(deps.killGroup ?? ((pid: number) => process.kill(-pid, 'SIGTERM')))(unboarded)
+          ;(deps.killGroup ?? signalGroup)(unboarded)
         } catch {
           // It may have exited between the check and the signal.
         }

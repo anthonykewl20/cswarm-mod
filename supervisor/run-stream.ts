@@ -12,6 +12,10 @@
 //   supervisor.json             the detached child's pid and start ticks, written by the launcher,
 //                               so the run reads as alive before the child has opened the log
 //   supervisor.log              the child's stdout and stderr (a file: a write never blocks)
+//
+// #83 (audit F6 / F8): the run also writes a HEARTBEAT record every SUPERVISOR_HEARTBEAT_MS. It is
+// no run-stream event (the Mod reduces none); an `events` page counts the heartbeats it read, and
+// the Mod reads a run whose heartbeats stopped as gone unless its pid and start ticks still live.
 
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
@@ -19,6 +23,7 @@ import { join } from 'node:path'
 
 import { SWARM_EVENT_TYPES } from '../shared/schemas'
 import type { SwarmEvent } from '../shared/schemas'
+import { SUPERVISOR_HEARTBEAT_MS } from '../shared/ui-state'
 import { isProcessAlive, processStartTicks } from './board-store'
 import { lastEventSeq, openEventLog, readEventLog, WRITER_LOCK_FILE } from './kernel/log'
 import type { EventLog, ReadStats } from './kernel/log'
@@ -32,6 +37,8 @@ export const SUPERVISOR_LOG_FILE = 'supervisor.log'
 export const EVENTS_PAGE_MAX = 200
 /** The most bytes of event JSON one answer carries (the Mod reads at most 4 MiB of a CLI's stdout). */
 export const EVENTS_PAGE_MAX_BYTES = 2 * 1024 * 1024
+/** #83: the kernel-log kind of a supervisor's heartbeat (no v1 run-stream event: `events` counts it). */
+export const HEARTBEAT_KIND = 'HEARTBEAT'
 const LOG_TAIL_BYTES = 4096
 const LOG_TAIL_LINES = 3
 
@@ -80,9 +87,21 @@ export type RunStreamSink = { append(event: SwarmEvent): void; close(): void }
  * Opens the run stream for this process's run. Each event is one kernel-log record: its kind is the
  * event type, its run id the mission id (as a v1 event upgraded without a run id), its data the
  * remaining fields. A failed append is said on stderr and never breaks the run.
+ *
+ * #83: until `close`, a HEARTBEAT record (this pid and its start ticks) every `heartbeatMs`, on an
+ * unref'd timer: it never keeps the process alive, and a beat that cannot be written is skipped.
  */
-export function openRunStream(repoRoot: string): RunStreamSink {
+export function openRunStream(repoRoot: string, options: { heartbeatMs?: number } = {}): RunStreamSink {
   const log: EventLog = openEventLog(runStreamDir(repoRoot), { runId: 'supervisor' })
+  const ticks = processStartTicks(process.pid)
+  const beat = setInterval(() => {
+    try {
+      log.append({ kind: HEARTBEAT_KIND, key: `supervisor:${HEARTBEAT_KIND}:${log.nextSeq}`, data: { pid: process.pid, ...(ticks === undefined ? {} : { start_ticks: ticks }) } })
+    } catch {
+      // A missed beat reads as a late one: the Mod then checks the pid and start ticks.
+    }
+  }, options.heartbeatMs ?? SUPERVISOR_HEARTBEAT_MS)
+  beat.unref()
   return {
     append(event) {
       const { type, at, mission_id, ...data } = event as SwarmEvent & Record<string, unknown>
@@ -96,7 +115,10 @@ export function openRunStream(repoRoot: string): RunStreamSink {
         }
       }
     },
-    close: () => log.close(),
+    close: () => {
+      clearInterval(beat)
+      log.close()
+    },
   }
 }
 
@@ -109,6 +131,8 @@ export type RunStreamPage = {
   more: boolean
   /** Records in the range the reader could not read (skipped, counted). */
   skipped: number
+  /** #83: HEARTBEAT records in the range read: more than 0 says the supervisor's event loop still runs. */
+  heartbeats: number
   /** Whether a supervisor still owns the run stream, judged before the read: false means every event it wrote is in. */
   alive: boolean
   pid: number | null
@@ -126,8 +150,10 @@ export function readRunStream(repoRoot: string, since: number): RunStreamPage {
   let lastSeq = since
   let bytes = 0
   let more = false
+  let heartbeats = 0
   for (const record of readEventLog(dir, { since, stats })) {
     if (!(SWARM_EVENT_TYPES as readonly string[]).includes(record.kind)) {
+      if (record.kind === HEARTBEAT_KIND) heartbeats += 1
       lastSeq = record.seq
       continue
     }
@@ -142,7 +168,7 @@ export function readRunStream(repoRoot: string, since: number): RunStreamPage {
     lastSeq = record.seq
   }
   const tail = pid === null ? logTail(join(dir, SUPERVISOR_LOG_FILE)) : undefined
-  return { events, last_seq: lastSeq, more, skipped: stats.skipped, alive: pid !== null, pid, ...(tail === undefined ? {} : { log_tail: tail }) }
+  return { events, last_seq: lastSeq, more, skipped: stats.skipped, heartbeats, alive: pid !== null, pid, ...(tail === undefined ? {} : { log_tail: tail }) }
 }
 
 /** The run stream's last seq and whether a supervisor owns it (`status --json` reports it for a reattach). */
