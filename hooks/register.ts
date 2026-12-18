@@ -65,6 +65,8 @@ const GH_READ_TIMEOUT_MS = 90_000
 const PLAN_WAIT_MS = 15 * 60_000
 /** #82: how often a followed run's events are read (`events --since`, 0 model tokens). */
 const FOLLOW_POLL_MS = 1_000
+/** #82: after this many failed reads in a row, the supervisor's liveness is checked through `status --json`. */
+const FOLLOW_FAILED_READS_MAX = 30
 
 /**
  * The tools a strict Main Chat keeps (besides every cswarm-mod tool and every third-party MCP
@@ -632,8 +634,27 @@ async function follow($: Dollar, run: LiveRun): Promise<void> {
   } catch (error) {
     run.failedReads += 1
     if (run.failedReads === 1) recordSwallowed($, 'mod_error', `cswarm · follow: the run stream read failed: ${messageOf(error)}`)
+    if (run.failedReads >= FOLLOW_FAILED_READS_MAX) {
+      // A stream that cannot be read never ends the run by itself: unless the supervisor is
+      // confirmed alive, the run ends once, naming the read error.
+      if (await supervisorConfirmedAlive($)) run.failedReads = 0
+      else await onExit($, run, { code: null, signal: null }, `the run stream could not be read ${run.failedReads} times in a row: ${messageOf(error)}`)
+    }
   } finally {
     if (live === run) scheduleFollow($, run, next)
+  }
+}
+
+/** #82: whether `status --json` confirms a live supervisor (its run stream's, or the board's); false when it cannot say. */
+async function supervisorConfirmedAlive($: Dollar): Promise<boolean> {
+  try {
+    const cwd = await cwdOf($)
+    const json = (await cli($, cwd, ['status', '--repo', cwd, '--json'])).json
+    const runStream = isRecord(json?.run_stream) ? json.run_stream : null
+    return runStream?.alive === true || json?.supervisorAlive === true
+  } catch (error) {
+    recordSwallowed($, 'mod_error', `cswarm · follow: the liveness check failed: ${messageOf(error)}`)
+    return false
   }
 }
 

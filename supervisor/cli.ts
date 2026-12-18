@@ -38,7 +38,7 @@ import { canonicalJson, normalizeRepoPath } from '../shared/canonical'
 import { validateBudgetPolicy } from '../shared/schemas'
 import { CSWARM_MOD_NAME, CSWARM_MOD_VERSION } from '../shared/version'
 import { FORCE_RESET_HINT } from '../shared/errors'
-import { archiveIfTerminal, archiveTerminalBoard, quarantineStore, saveTerminalEvent, UNREADABLE_STORE_CODES } from './board-store'
+import { archiveIfTerminal, archiveTerminalBoard, isSupervisorAlive, quarantineStore, readBoard, saveTerminalEvent, UNREADABLE_STORE_CODES } from './board-store'
 import { formatDoctorLine, formatDoctorText, runDoctor } from './doctor'
 import { writeRunReport } from './html-report'
 import { normalizeMissionInput, validateMission } from './mission-validate'
@@ -68,7 +68,7 @@ import { thrownText } from '../shared/safe-json'
 import { approvedMission, checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
 import { SdkAgentTransport } from './transport'
-import { launchDetached, openRunStream, prepareRunStream, readRunStream, runStreamState } from './run-stream'
+import { launchDetached, openRunStream, prepareRunStream, readRunStream, runStreamState, runStreamSupervisor } from './run-stream'
 import type { DetachedSpawn } from './run-stream'
 import type { AgentTransport } from './transport'
 
@@ -341,7 +341,31 @@ function takeSwitches(argv: readonly string[], switches: readonly string[]): { r
   return { rest, on }
 }
 
-export type CliDeps = { transport?: AgentTransport; cacheStaggerMs?: number; handleSignals?: boolean; ghExec?: GhExec; spawnDetached?: DetachedSpawn }
+export type CliDeps = {
+  transport?: AgentTransport
+  cacheStaggerMs?: number
+  handleSignals?: boolean
+  ghExec?: GhExec
+  spawnDetached?: DetachedSpawn
+  /** #82: how `abort` signals a detached run's process group (`-pid`); default process.kill. */
+  killGroup?: (pid: number) => void
+}
+
+/**
+ * #82: the detached supervisor a board does not (yet) name: a fresh launch before initBoard (no
+ * board), or a re-run whose board still names the previous, dead supervisor. Null when the board's
+ * own supervisor is alive (the board's abort handles it) or no run-stream supervisor lives.
+ */
+function unboardedSupervisor(repoRoot: string): number | null {
+  try {
+    const board = readBoard(repoRoot)
+    if (board.supervisor_pid !== undefined && board.supervisor_pid !== process.pid && isSupervisorAlive(board)) return null
+  } catch {
+    // No board, or none readable: only the run stream can name the supervisor.
+  }
+  const pid = runStreamSupervisor(repoRoot)
+  return pid === null || pid === process.pid ? null : pid
+}
 
 /** This CLI's own entry (dist/supervisor-cli.mjs once built): what a detached run starts. */
 const CLI_ENTRY = fileURLToPath(import.meta.url)
@@ -464,7 +488,9 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
           handleSignals: deps.handleSignals ?? true,
           measure: { offlineFallback: on.has('--offline-fallback'), ...(apiKey === undefined || apiKey === '' ? {} : { apiKey }) },
           onEvent: event => {
-            write(event)
+            // #82: a detached run's stdout is its log file: events go to the run stream only, so the
+            // log's tail stays diagnostics (stderr, the final result line), never event JSON.
+            if (!on.has(DETACHED_CHILD)) write(event)
             // #82: the run stream the Mod follows (`events --since`), whatever became of stdout.
             stream.append(event)
             // v0.1.18: a session that restarted while this run went on reads its end from disk.
@@ -510,6 +536,19 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
     if (command === 'abort') {
       const { rest: valued } = takeSwitches(rest, ['--json'])
       const flags = parseFlags(valued, ['--repo'], ['--repo'])
+      const repoRoot = resolveRepoRoot(flags['--repo'] as string)
+      // #82: a run the board does not name yet is live, not orphaned: stop its process group (the
+      // detached child leads it) and touch nothing else; its end shows in the run stream.
+      const unboarded = unboardedSupervisor(repoRoot)
+      if (unboarded !== null) {
+        try {
+          ;(deps.killGroup ?? ((pid: number) => process.kill(-pid, 'SIGTERM')))(unboarded)
+        } catch {
+          // It may have exited between the check and the signal.
+        }
+        write({ status: 'ABORTING', signalled: true, supervisor_pid: unboarded, cleaned_workers: [], partial_diffs: [], finalized_ledger_entries: [] })
+        return 0
+      }
       write(await requestAbort(flags['--repo'] as string))
       return 0
     }

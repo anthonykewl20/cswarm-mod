@@ -873,9 +873,13 @@ describe('zero-token commands and pane controls', () => {
     const aborted = await slash($, 'swarm-abort')
     // The reply names the board's status and every partial diff the abort kept.
     expectNames(aborted.text, 'aborted;', '.swarm/logs/T1.partial.diff')
-    // #82: the supervisor is not this session's child; the abort CLI signals it by its pid.
+    // #82: the supervisor is not this session's child; the abort CLI signals it by its pid or group.
     expect(h.signals).toEqual([])
-    expect(cliOf(h.runs)).toContain('abort')
+    expect(h.runs.filter(argv => argv[2] === 'abort').map(argv => argv.slice(3))).toEqual([['--repo', CWD, '--json']])
+    // Still following: the run is ABORTING until its stream ends.
+    await h.clock.advance(5_000)
+    await h.clock.settle()
+    expect(h.statuses[h.statuses.length - 1]).toMatch(/Aborting/)
     await h.feed({ ...blockedEvent, reason: 'ABORTED: by request', code: 'ABORTED', board_status: 'ABORTED' }, { exit: { code: null, signal: 'SIGTERM' } })
     expect(h.statuses[h.statuses.length - 1]).toBeUndefined()
     expect(h.prompts).toHaveLength(1)
@@ -954,6 +958,34 @@ describe('zero-token commands and pane controls', () => {
     await h.clock.advance(1_000)
     await ui.press({ key: 'abort' })
     expect(cliOf(h.runs)).toContain('abort')
+  })
+
+  test('#82: an events read that keeps failing ends the run once, naming the error, unless status confirms the supervisor alive', async ($, on) => {
+    const answers: Partial<Record<string, CliAnswer>> = { 'validate-mission': proposeOk, 'check-approval': approvalOk, events: { throws: 'EVENTS_FAULT', json: null }, status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, run_stream: { last_seq: 0, alive: true } } } }
+    const h = harness(on, answers)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    const statusChecks = () => cliOf(h.runs).filter(sub => sub === 'status').length
+    const atLaunch = statusChecks()
+    // 30 failed reads: status says the run stream is alive, so the run goes on.
+    for (let i = 0; i < 31; i++) await h.clock.advance(1_000)
+    await h.clock.settle()
+    expect([statusChecks() - atLaunch, h.prompts.length]).toEqual([1, 1])
+    // 30 more, and now nothing confirms it: one SUPERVISOR_UNEXPECTED_EXIT naming the read error.
+    answers.status = { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, run_stream: { last_seq: 0, alive: false } } }
+    for (let i = 0; i < 31; i++) await h.clock.advance(1_000)
+    await h.clock.settle()
+    await h.clock.settle()
+    expect(h.prompts).toHaveLength(2)
+    expectNames(h.prompts[1]?.text, 'SUPERVISOR_UNEXPECTED_EXIT', 'EVENTS_FAULT')
+    // The follow stopped: no more reads, no second wake-up.
+    const reads = cliOf(h.runs).filter(sub => sub === 'events').length
+    await h.clock.advance(60_000)
+    await h.clock.settle()
+    expect([cliOf(h.runs).filter(sub => sub === 'events').length, h.prompts.length]).toEqual([reads, 2])
   })
 
   test('#82: neither /clear nor leaving the session stops the detached supervisor', async ($, on) => {

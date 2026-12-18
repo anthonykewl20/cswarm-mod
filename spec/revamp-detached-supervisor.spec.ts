@@ -1,17 +1,20 @@
 // #82 (design §3.10, audit F8 / M7 / L4): the supervisor runs detached, in its own session, with its
 // output in a log file, and the Mod follows it through `supervisor-cli events --since <seq>`. The
 // Mod's side (launch, follow, a restarted session reattaching) is driven in tests/mod-shell.test.ts.
+import { spawn } from 'node:child_process'
 import { existsSync, fstatSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import type { SwarmEvent } from '../shared/schemas'
+import { initBoard, readBoard } from '../supervisor/board-store'
 import { main } from '../supervisor/cli'
 import { EVENTS_PAGE_MAX, launchDetached, openRunStream, prepareRunStream, readRunStream, runStreamDir, runStreamSupervisor, SUPERVISOR_LOG_FILE, SUPERVISOR_RECORD_FILE } from '../supervisor/run-stream'
 import type { DetachedSpawn } from '../supervisor/run-stream'
 import { CswarmError } from '../supervisor/support'
-import { cleanupTemp, forbidNetwork, tempRepo } from './helpers'
+import { ScriptedTransport, SLOW, anchorOf, cand, missionOf, planVia, repoWith } from './engine-fixtures'
+import { cleanupTemp, forbidNetwork, tempDir, tempRepo } from './helpers'
 
 beforeAll(forbidNetwork)
 afterAll(cleanupTemp)
@@ -195,5 +198,56 @@ describe('run --detach', () => {
     expect([tag, pid, pgrp, session]).toEqual(['END', String(launched.pid), String(launched.pid), String(launched.pid)])
     expect(session).not.toBe(ours)
     expect(existsSync(join(runStreamDir(root), SUPERVISOR_RECORD_FILE))).toBe(true)
+  })
+})
+
+describe('review fixes (#82)', () => {
+  /** A live detached supervisor of the run stream that does nothing: a sleeping node child. */
+  const sleeper = (root: string) => launchDetached(root, [process.execPath, '-e', 'setTimeout(() => undefined, 60_000)']).pid
+  const deadPid = async () => {
+    const proc = spawn('true', [], { stdio: 'ignore' })
+    await new Promise(resolve => proc.on('exit', resolve))
+    return proc.pid as number
+  }
+
+  it('abort right after a fresh launch (no board yet) stops the detached run\'s process group', async () => {
+    const root = repo()
+    const pid = sleeper(root)
+    const run = await cli(['abort', '--repo', root, '--json'])
+    expect([run.code, run.out[0]?.status, run.out[0]?.signalled, run.out[0]?.supervisor_pid]).toEqual([0, 'ABORTING', true, pid])
+    // The default signal went to the group the detached child leads: it is gone.
+    await untilGone(root)
+    expect(runStreamSupervisor(root)).toBeNull()
+  })
+
+  it('abort of a re-run whose board names the previous, dead supervisor signals the live one and cleans nothing', async () => {
+    const root = repoWith({ 'src/a.ts': 'export const a = 0\n' }).root
+    await initBoard({ repoRoot: root, mission: missionOf(anchorOf(['OC-1'], [])), supervisor_pid: await deadPid() })
+    const before = readBoard(root).status
+    const pid = sleeper(root)
+    const killed: number[] = []
+    try {
+      const run = await cli(['abort', '--repo', root, '--json'], { killGroup: target => killed.push(target) })
+      expect([run.code, run.out[0]?.status, killed]).toEqual([0, 'ABORTING', [pid]])
+      // Not taken for an orphan: the board is as the new supervisor will find it.
+      expect(readBoard(root).status).toBe(before)
+    } finally {
+      process.kill(-pid, 'SIGKILL')
+    }
+  })
+
+  it('a detached run writes no event to stdout (its log file): only the final result line', { timeout: SLOW }, async () => {
+    const root = repoWith({ 'src/a.ts': 'export const a = 0\n' }).root
+    const mission = missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'grep -q done src/a.ts' }]))
+    const transport = new ScriptedTransport({ orchestrator: req => planVia(req, [cand('T1', { edit_targets: ['src/a.ts'], produces_proofs: ['PR-1'] })]) })
+    const file = join(tempDir(), 'mission.json')
+    writeFileSync(file, JSON.stringify(mission))
+    const hups = process.listenerCount('SIGHUP')
+    const run = await cli(['run', '--repo', root, '--mission', file, '--offline-fallback', '--detached'], { transport, cacheStaggerMs: 0, handleSignals: false })
+    for (const listener of process.listeners('SIGHUP').slice(hups)) process.removeListener('SIGHUP', listener)
+    expect(run.out.filter(line => 'type' in line)).toEqual([])
+    expect(run.out.map(line => Object.keys(line))).toEqual([['result']])
+    // The events went to the run stream instead.
+    expect(readRunStream(root, 0).events.map(item => item.event.type)).toContain('DONE')
   })
 })
