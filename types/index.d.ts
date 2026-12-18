@@ -321,6 +321,7 @@ export type CswarmEventKind =
   | 'ACTIVITY_DONE'
   | 'ACTIVITY_FAILED'
   | 'PAUSED_UNTIL'
+  | 'GATE_RESULT'
   | 'DECISION'
 
 /**

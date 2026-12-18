@@ -30,6 +30,8 @@ const KIND = /^[A-Z][A-Z0-9_]{1,63}$/
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 const KEY = /^\S{1,256}$/
 const FAILURE_CODE = /^[A-Z][A-Z0-9_]{1,63}$/
+/** A gate result's outcomes (supervisor/gates/gate.ts GateResult). */
+const GATE_OUTCOMES = ['pass', 'fail', 'waive'] as const
 const ENVELOPE_FIELDS = ['seq', 'at', 'run_id', 'kind', 'key', 'data', 'v'] as const
 
 type Errors = string[]
@@ -150,6 +152,30 @@ export const EVENT_KINDS: Readonly<Record<CswarmEventKind, EventKindSchema>> = {
       if (data.probe_ms !== undefined && !(typeof data.probe_ms === 'number' && Number.isSafeInteger(data.probe_ms) && data.probe_ms >= 1)) {
         errors.push(`$.data.probe_ms: expected integer >= 1, got ${JSON.stringify(data.probe_ms) ?? describe(data.probe_ms)}`)
       }
+    },
+  },
+  GATE_RESULT: {
+    doc: 'One gate result of a task attempt (supervisor/gates/pipeline.ts): the `gate` id, `task_id`, its 0-based `position` in the pipeline and its `outcome` (pass | fail | waive); a fail carries its bounded `failure` digest (class, code, files, detail), a waive its `reason`.',
+    required: ['gate', 'task_id', 'position', 'outcome'],
+    optional: ['failure', 'reason'],
+    check: (data, _event, errors) => {
+      checkText(data.gate, '$.data.gate', errors, true, 48)
+      checkText(data.task_id, '$.data.task_id', errors, true, 200)
+      if (data.position === undefined) errors.push('$.data.position: required field missing')
+      else if (!(typeof data.position === 'number' && Number.isSafeInteger(data.position) && data.position >= 0)) errors.push(`$.data.position: expected integer >= 0, got ${JSON.stringify(data.position) ?? describe(data.position)}`)
+      if (data.outcome === undefined) errors.push('$.data.outcome: required field missing')
+      else if (!(GATE_OUTCOMES as readonly unknown[]).includes(data.outcome)) errors.push(`$.data.outcome: expected one of ${GATE_OUTCOMES.join(' | ')}, got ${JSON.stringify(data.outcome) ?? describe(data.outcome)}`)
+      if (data.outcome === 'fail' || data.failure !== undefined) {
+        const failure = data.failure
+        if (failure === undefined) errors.push('$.data.failure: required field missing')
+        else if (!isRecord(failure)) errors.push(`$.data.failure: expected object, got ${describe(failure)}`)
+        else {
+          if (!(ERROR_CLASSES as readonly unknown[]).includes(failure.class)) errors.push(`$.data.failure.class: expected one of ${ERROR_CLASSES.join(' | ')}, got ${JSON.stringify(failure.class) ?? describe(failure.class)}`)
+          if (!(typeof failure.code === 'string' && FAILURE_CODE.test(failure.code))) errors.push(`$.data.failure.code: expected a failure code (A-Z, digits, _), got ${JSON.stringify(failure.code) ?? describe(failure.code)}`)
+          if (failure.files !== undefined && !(Array.isArray(failure.files) && failure.files.every(file => typeof file === 'string'))) errors.push(`$.data.failure.files: expected an array of strings, got ${describe(failure.files)}`)
+        }
+      }
+      checkText(data.reason, '$.data.reason', errors, data.outcome === 'waive')
     },
   },
   DECISION: {

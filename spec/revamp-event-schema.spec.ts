@@ -51,6 +51,7 @@ const SAMPLES: Record<CswarmEventKind, Record<string, unknown>> = {
   ACTIVITY_DONE: { activity: 'merge', result: { commit: 'c'.repeat(40) } },
   ACTIVITY_FAILED: { activity: 'merge', class: 'TRANSIENT', code: 'GIT_FAILED', message: 'index.lock exists' },
   PAUSED_UNTIL: { until: '2026-12-16T15:00:00Z', reason: 'usage limit reached' },
+  GATE_RESULT: { gate: 'tamper', task_id: 'T1', position: 1, outcome: 'fail', failure: { gate: 'tamper', class: 'TASK_FAULT', code: 'TEST_TAMPER_FOCUS_OR_SKIP', files: ['spec/a.spec.ts'], files_omitted: 0, detail: 'edited a test' } },
   DECISION: { topic: 'failure scope', choice: 'dependency cone only', by: 'user' },
 }
 
@@ -170,6 +171,17 @@ describe('every event kind has a documented schema', () => {
     expect(pathsOf(readEvent(v2('ACTIVITY_FAILED', { ...SAMPLES.ACTIVITY_FAILED, cause_class: 'FLAKY' })))).toEqual(['$.data.cause_class'])
     expect(readEvent(v2('ACTIVITY_FAILED', { ...SAMPLES.ACTIVITY_FAILED, class: 'PREREQUISITE', cause_class: 'TASK_FAULT' })).ok).toBe(true)
     expect(EVENT_KINDS.ACTIVITY_FAILED.optional).toEqual(['cause_class'])
+  })
+
+  it('#41 GATE_RESULT: a fail needs a classed, coded failure, a waive its reason, a position >= 0', () => {
+    const gate = { gate: 'stub', task_id: 'T1', position: 0 }
+    expect(readEvent(v2('GATE_RESULT', { ...gate, outcome: 'pass' })).ok).toBe(true)
+    expect(readEvent(v2('GATE_RESULT', { ...gate, outcome: 'waive', reason: 'no test edited' })).ok).toBe(true)
+    expect(pathsOf(readEvent(v2('GATE_RESULT', { ...gate, outcome: 'fail' })))).toEqual(['$.data.failure'])
+    expect(pathsOf(readEvent(v2('GATE_RESULT', { ...gate, outcome: 'fail', failure: { class: 'FLAKY', code: 'stub' } })))).toEqual(['$.data.failure.class', '$.data.failure.code'])
+    expect(pathsOf(readEvent(v2('GATE_RESULT', { ...gate, outcome: 'fail', failure: { class: 'TASK_FAULT', code: 'UNFINISHED_STUB_MARKER', files: [3] } })))).toEqual(['$.data.failure.files'])
+    expect(pathsOf(readEvent(v2('GATE_RESULT', { ...gate, outcome: 'waive' })))).toEqual(['$.data.reason'])
+    expect(pathsOf(readEvent(v2('GATE_RESULT', { ...gate, position: -1, outcome: 'skip' })))).toEqual(['$.data.position', '$.data.outcome'])
   })
 
   it('PAUSED_UNTIL takes an optional probe_ms, an integer >= 1', () => {
