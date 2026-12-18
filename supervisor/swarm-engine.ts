@@ -96,11 +96,14 @@ import { ANTI_SLACK_CODES, addedLinesOfTargets, constraintsWaiveGate, isTestFile
 import type { StubHit } from './anti-slack'
 import { VerifyBaselineStore, calibrateVerifyBaseline, describeBaseline, gateBaselineMs, gateTimeoutBaselineMs } from './gates/calibrate'
 import type { CalibrationDeps, CalibrationSource } from './gates/calibrate'
+import { baseReplayGate as baseReplayGateModule } from './gates/base-replay'
 import { finalEditGate } from './gates/final-edit'
-import type { Fail, Gate, GateTask } from './gates/gate'
+import type { Fail, Gate, GateResult, GateTask } from './gates/gate'
 import { lintGate } from './gates/lint'
+import { mutantsGate } from './gates/mutants'
 import { runGates } from './gates/pipeline'
 import type { GateJournal } from './gates/pipeline'
+import { redOnBaseGate } from './gates/red-on-base'
 import { stubGate } from './gates/stub'
 import { tamperGate } from './gates/tamper'
 import { vacuousGate } from './gates/vacuous'
@@ -118,8 +121,8 @@ import type { GitOp, GitOptions } from './runtime/git'
 import { startVerifyGroupJournal } from './runtime/verify-activity'
 import { HANDOFF_MAX_PASSES, HANDOFF_REMAINING_MAX_CHARS, handoffReceipt, handoffRunId, renderHandoffNote, shouldHandOff } from './exec/handoff'
 import { validateMission } from './mission-validate'
-import type { RedCheckResult } from './mutation-gate'
-import { MUTANT_TIMEOUT_MAX_MS, STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
+import type { MutantRecord, MutationReport, MutationSite, RedCheckResult } from './mutation-gate'
+import { MUTANT_TIMEOUT_MAX_MS, STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles } from './mutation-gate'
 import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, wiringLogicMarkers } from './verification-hardening'
 import type { LineHit } from './verification-hardening'
 import {
@@ -4557,54 +4560,57 @@ export class SwarmEngine {
   /**
    * v0.1.16: production code and pre-existing tests changed together. The base versions of those
    * tests must still pass against the new code (a disposable `_redcheck-<id>-br` checkout), unless
-   * the mission allows breaking test edits or names an explicit deprecation.
+   * the mission allows breaking test edits or names an explicit deprecation. #261: the base-replay
+   * gate module (supervisor/gates/base-replay.ts) decides.
    */
   private async baseReplayGate(input: { lease: SpawnLease; runId: string; worktree: string; board: BoardState; logRel: string | undefined }): Promise<WorkerOutcome | undefined> {
     const { lease, worktree } = input
     const taskId = lease.taskId
     const packet = lease.packet
-    const changed = changedEditTargets(worktree, lease.stagingHead, packet.edit_targets)
-    const { sources, legacyTests } = replaySplit(changed)
-    if (sources.length === 0 || legacyTests.length === 0) return undefined
-    if (breakingTestEditsAllowed(anchorTexts(input.board))) {
-      await this.transact(draft => {
-        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`BASE_REGRESSION_REPLAY ${taskId}: skipped, the mission allows breaking test edits (${legacyTests.join(', ')})`, 600) })
-      })
-      return undefined
-    }
-    await this.setTask(taskId, { status: 'VERIFYING', current_action: `base replay: ${legacyTests.length} pre-existing test file(s)` }, `${taskId}: base regression replay`)
     const logPath = join(this.repoRoot, '.swarm', 'logs', `${input.runId}-base-replay.log`)
-    const replay = await runBaseRegressionReplay({
+    const logRel = relative(this.repoRoot, logPath)
+    let legacy: readonly string[] = []
+    let selectsNone = false
+    const replay = await runProofGate(taskId, baseReplayGateModule(), {
       repoRoot: this.repoRoot,
-      id: `${lease.workerId.slice(0, 60)}-br`,
-      commit: lease.stagingHead,
-      testBase: lease.stagingHead,
+      checkoutId: `${lease.workerId.slice(0, 60)}-br`,
+      base: lease.stagingHead,
       worktree,
-      overlay: changed.map(item => item.path),
-      legacyTests,
+      editTargets: packet.edit_targets,
       verifyCmd: packet.verify_cmd,
       logPath,
       timeoutMs: DEFAULT_TIMEOUT_MS,
+      breakingTestEditsAllowed: breakingTestEditsAllowed(anchorTexts(input.board)),
       signal: this.controller.signal,
       onZeroTokenStep: () => recordZeroTokenStep(this.repoRoot, { now: this.now() }).then(() => undefined),
+      onRun: async legacyTests => {
+        legacy = legacyTests
+        await this.setTask(taskId, { status: 'VERIFYING', current_action: `base replay: ${legacyTests.length} pre-existing test file(s)` }, `${taskId}: base regression replay`)
+      },
+      onResult: result => {
+        selectsNone = result.selectsNone === true
+      },
     })
-    if (replay.aborted || this.controller.signal.aborted) {
+    if (replay === undefined) return undefined
+    if (replay === 'aborted') {
       await this.setTask(taskId, { status: 'ABORTED', current_action: '' }, `${taskId}: aborted during base replay`)
       return { kind: 'STOP', stop: new Stop('ABORTED', 'ABORTED: the run was stopped', taskId) }
     }
-    const logRel = relative(this.repoRoot, logPath)
-    if (replay.verdict === 'PASS') {
+    if (replay.outcome === 'waive') {
       await this.transact(draft => {
-        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(replay.selectsNone === true ? `BASE_REGRESSION_REPLAY ${taskId}: \`${packet.verify_cmd}\` selects none of the base tests of ${legacyTests.join(', ')}: nothing to replay (log ${logRel})` : `BASE_REGRESSION_REPLAY ${taskId}: the base versions of ${legacyTests.join(', ')} still pass on the new code (log ${logRel})`, 600) })
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`BASE_REGRESSION_REPLAY ${taskId}: skipped, ${replay.reason}`, 600) })
       })
       return undefined
     }
-    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: BASE_REGRESSION_BROKEN`)
-    const broken = replay.failing.length > 0 ? `failing: ${replay.failing.join('; ')}` : replay.verdict === 'INCONCLUSIVE' ? 'the replay could not complete' : `exit ${replay.exitCode}`
-    return {
-      kind: 'STOP',
-      stop: new Stop('FAILED', `BASE_REGRESSION_BROKEN: ${taskId}: the base version of ${legacyTests.join(', ')} fails against the new ${sources.join(', ')} (${oneLine(broken, 240)}, log ${logRel}); keep the old assertions, or re-propose with allow_breaking_test_edits: true when the user asked for this change`, taskId, logRel),
+    if (replay.outcome === 'pass') {
+      const tests = legacy.join(', ')
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(selectsNone ? `BASE_REGRESSION_REPLAY ${taskId}: \`${packet.verify_cmd}\` selects none of the base tests of ${tests}: nothing to replay (log ${logRel})` : `BASE_REGRESSION_REPLAY ${taskId}: the base versions of ${tests} still pass on the new code (log ${logRel})`, 600) })
+      })
+      return undefined
     }
+    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${replay.code}`)
+    return { kind: 'STOP', stop: new Stop('FAILED', cheapGateReason(taskId, replay), taskId, logRel) }
   }
 
   /**
@@ -4650,146 +4656,149 @@ export class SwarmEngine {
     // task's fix proves that fix: its red check and its mutants use the fix's source files.
     const fixed = this.dependencyFixOf(board, packet)
     const slowTimeoutMs = redCheckTimeoutMs(input.timeoutBaselineMs ?? 0)
-    // 1. Red-on-base: the bugfix's own test must fail without the production fix.
-    if (mode === 'bugfix') {
-      if (constraintsWaiveGate(constraints, 'regression_test')) {
-        this.waive(taskId, 'red_on_base', 'constraint_waiver')
-      } else {
-        const tests = testFilesOf(changedEditTargets(worktree, lease.stagingHead, packet.edit_targets))
-        if (tests.length === 0) {
-          return fail('BUGFIX_MISSING_REGRESSION_TEST', `the bugfix changed or added no test file (*.test.*, *.spec.*, *_test.go, *Test.php, test/, tests/, spec/, __tests__/) among its edit targets`, input.logRel)
-        }
+    // 1. Red-on-base: the bugfix's own test must fail without the production fix (#261: the red-on-base gate module).
+    const onBase = fixed === undefined ? 'the staging base' : `the staging base with ${fixed.targets.join(', ')} at the mission base (before ${fixed.taskIds.join(', ')})`
+    const { testFiles: _noTests, ...redRun } = engineRedCheckOptions({
+      repoRoot: this.repoRoot,
+      workerId: lease.workerId,
+      base: lease.stagingHead,
+      worktree,
+      testFiles: [],
+      verifyCmd: packet.verify_cmd,
+      logPath: join(this.repoRoot, '.swarm', 'logs', `${runId}-redcheck.log`),
+      timeoutMs: slowTimeoutMs,
+      // The module adds the task's tests to the files put back at the mission base.
+      ...(fixed === undefined ? {} : { restoreFromBase: { commit: board.base_commit, files: fixed.targets } }),
+      signal: this.controller.signal,
+      onZeroTokenStep: zeroTokenStep,
+      quarantine: this.verifyProbeQuarantine,
+    })
+    let red: { result: RedCheckResult; tests: readonly string[]; logRel: string } | undefined
+    const redOnBase = await runProofGate(taskId, redOnBaseGate(), {
+      ...redRun,
+      mode,
+      waived: constraintsWaiveGate(constraints, 'regression_test'),
+      editTargets: packet.edit_targets,
+      onBase,
+      ...(fixed === undefined ? {} : { fixedTaskIds: fixed.taskIds }),
+      onRun: async tests => {
         await this.setTask(taskId, { status: 'VERIFYING', current_action: `red-on-base: ${tests.length} test file(s) on the staging base` }, `${taskId}: red-on-base check`)
-        const logPath = join(this.repoRoot, '.swarm', 'logs', `${runId}-redcheck.log`)
-        const red = await runRedOnBaseCheck(
-          engineRedCheckOptions({
-            repoRoot: this.repoRoot,
-            workerId: lease.workerId,
-            base: lease.stagingHead,
-            worktree,
-            testFiles: tests,
-            verifyCmd: packet.verify_cmd,
-            logPath,
-            timeoutMs: slowTimeoutMs,
-            ...(fixed === undefined ? {} : { restoreFromBase: { commit: board.base_commit, files: [...new Set([...fixed.targets, ...tests])].sort() } }),
-            signal: this.controller.signal,
-            onZeroTokenStep: zeroTokenStep,
-            quarantine: this.verifyProbeQuarantine,
-          }),
-        )
-        if (red.aborted || this.controller.signal.aborted) return aborted()
-        // E10.6 (#29): a retried check keeps both attempts' logs.
-        const logRel = (red.attemptLogs ?? [red.logPath]).map(path => relative(this.repoRoot, path)).join(', ')
-        const onBase = fixed === undefined ? 'the staging base' : `the staging base with ${fixed.targets.join(', ')} at the mission base (before ${fixed.taskIds.join(', ')})`
-        const refused = engineRedCheckFailure(red, { verifyCmd: packet.verify_cmd, onBase, tests, logRel, ...(fixed === undefined ? {} : { fixedTaskIds: fixed.taskIds }) })
-        if (refused !== undefined) return fail(refused.code, refused.detail, logRel)
-        input.facts.red = true
-        this.recordTaskMutants(taskId, runId, input.facts)
-        await this.transact(draft => {
-          draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`RED_ON_BASE ${runId}: ${tests.join(', ')} exited ${red.exitCode} on ${onBase} without the fix (log ${logRel})`, 600) })
-        })
-      }
+      },
+      onResult: (result, tests, logRel) => {
+        red = { result, tests, logRel }
+      },
+    })
+    if (redOnBase === 'aborted') return aborted()
+    if (redOnBase?.outcome === 'waive') this.waive(taskId, 'red_on_base', redOnBase.reason)
+    // A Fail before the check ran (no test file) points at the gate's own log.
+    if (redOnBase?.outcome === 'fail') return fail(redOnBase.code, redOnBase.digest, red === undefined ? input.logRel : red.logRel)
+    if (redOnBase?.outcome === 'pass' && red !== undefined) {
+      const { result, tests, logRel } = red
+      input.facts.red = true
+      this.recordTaskMutants(taskId, runId, input.facts)
+      await this.transact(draft => {
+        draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`RED_ON_BASE ${runId}: ${tests.join(', ')} exited ${result.exitCode} on ${onBase} without the fix (log ${logRel})`, 600) })
+      })
     }
 
-    // 2. The bounded single-site micro-mutator. P0-3: a one-way door with a JS target runs it in every mode.
+    // 2. The bounded single-site micro-mutator (#261: the mutants gate module). P0-3: a one-way door with a JS target runs it in every mode.
     const oneWayLogic = isOneWayDoor(packet) && packet.edit_targets.some(path => classifyOneWayPath(path) === 'js')
-    if (mode === 'wiring' && !oneWayLogic) {
-      this.waive(taskId, 'micro_mutation', 'wiring_task')
-    } else if (mode === 'feature' || mode === 'bugfix' || oneWayLogic) {
-      // v0.1.16 (100x): the cap adapts to the baseline verify time (12 / 6 / 3 mutants); a one-way door
-      // gets ONE_WAY_DOOR_MUTANT_FLOOR, inside the same time budget. E10.6 (#29): a loaded gate's sized
-      // timing may lower it to the mutants that fit MUTATION_SIZED_WALL_MS (0: the slow_verify_suite waiver).
-      const capped = this.fixedMutantCap ?? mutantCapFor(packet, input.baselineMs ?? 0, fixed !== undefined)
-      const { maxMutants: fitting, ...timing } = mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined, input.timeoutBaselineMs, capped)
-      const cap = fitting ?? capped
-      const waiver = constraintsWaiveGate(constraints, 'mutation')
-        ? 'constraint_waiver'
-        : !isTestRunnerCommand(packet.verify_cmd)
-          ? 'non_test_verify_cmd'
-          : input.baselineMs === undefined
-            ? 'no_baseline_duration'
-            : cap === 0
-              ? 'slow_verify_suite'
-              : undefined
-      if (waiver !== undefined) {
-        this.waive(taskId, 'micro_mutation', waiver)
-      } else {
-        const own = packet.edit_targets.filter(target => !isTestFilePath(target))
-        // A test-only task after a fix mutates that fix's lines (its changes since the mission base).
-        const sources = own.length === 0 && fixed !== undefined ? fixed.sources : own
+    // v0.1.16 (100x): the cap adapts to the baseline verify time (12 / 6 / 3 mutants); a one-way door
+    // gets ONE_WAY_DOOR_MUTANT_FLOOR, inside the same time budget. E10.6 (#29): a loaded gate's sized
+    // timing may lower it to the mutants that fit MUTATION_SIZED_WALL_MS (0: the slow_verify_suite waiver).
+    const capped = this.fixedMutantCap ?? mutantCapFor(packet, input.baselineMs ?? 0, fixed !== undefined)
+    const { maxMutants: fitting, ...timing } = mutationTimingFor(packet, input.baselineMs ?? 0, fixed !== undefined, input.timeoutBaselineMs, capped)
+    const cap = fitting ?? capped
+    const waiver = constraintsWaiveGate(constraints, 'mutation')
+      ? 'constraint_waiver'
+      : !isTestRunnerCommand(packet.verify_cmd)
+        ? 'non_test_verify_cmd'
+        : input.baselineMs === undefined
+          ? 'no_baseline_duration'
+          : cap === 0
+            ? 'slow_verify_suite'
+            : undefined
+    const own = packet.edit_targets.filter(target => !isTestFilePath(target))
+    // A test-only task after a fix mutates that fix's lines (its changes since the mission base).
+    const sources = own.length === 0 && fixed !== undefined ? fixed.sources : own
+    let candidates: readonly MutationSite[] = []
+    let selected: readonly MutationSite[] = []
+    let report: MutationReport | undefined
+    let survivor: MutantRecord | undefined
+    const mutated = await runProofGate(taskId, mutantsGate(), {
+      mode,
+      oneWayLogic,
+      ...(waiver === undefined ? {} : { waiver }),
+      repoRoot: this.repoRoot,
+      // #27 (M5): the mutants run in a throwaway copy, never in the worker's worktree.
+      checkoutId: `${lease.workerId}-mt`,
+      worktree,
+      sites: () => {
         const added = addedLinesOfTargets(worktree, own.length === 0 && fixed !== undefined ? board.base_commit : lease.stagingHead, sources)
         // v0.1.16: stratified over files, hunks and lines (boundary flips first), every mutant run.
-        const candidates = findMutationSites(added, opaqueLinesOf(worktree, sources), { extended: true })
-        const sites = selectStratifiedMutants(candidates, added, cap)
-        if (sites.length < 2) this.waive(taskId, 'micro_mutation', 'insufficient_mutable_operators')
-        if (sites.length > 0) {
-          await this.setTask(taskId, { status: 'VERIFYING', current_action: `micro-mutation: ${sites.length} of ${candidates.length} site(s)` }, `${taskId}: micro-mutation`)
-          const report = await runMicroMutation({
-            repoRoot: this.repoRoot,
-            worktree,
-            sites,
-            verifyCmd: packet.verify_cmd,
-            baselineMs: input.timeoutBaselineMs ?? 0,
-            logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${runId}-mutant-${n}.log`),
-            // A verify_cmd that regenerates an edit target under a mutant must not leave that copy behind.
-            restoreTargets: [...new Set([...packet.edit_targets, ...sources])],
-            signal: this.controller.signal,
-            onZeroTokenStep: zeroTokenStep,
-            stratified: true,
-            maxMutants: cap,
-            budgetMs: this.mutationBudgetMs,
-            // #27 (M5): the mutants run in a throwaway copy, never in the worker's worktree.
-            checkout: { id: `${lease.workerId}-mt` },
-            ...timing,
-          })
-          if (this.controller.signal.aborted) return aborted()
-          // E10.6 (#29) backstop: every tested mutant timed out, so none ran to a verdict and the gate
-          // proved nothing; it takes the slow_verify_suite waiver a cap of 0 takes. A one-way door does not
-          // count that waiver (micro_mutation is a gate its per-file proof replaces); it fails on that proof
-          // instead, which needs at least one real kill (ONE_WAY_DOOR_UNPROVEN).
-          const inconclusive = report.tested > 0 && report.timedOut === report.tested
-          if (inconclusive) this.waive(taskId, 'micro_mutation', 'slow_verify_suite')
-          // This attempt's result REPLACES any earlier attempt's (a gatefix re-runs every gate).
-          input.facts.killed += report.killed
-          input.facts.tested += report.tested
-          input.facts.timedOut += report.timedOut
-          input.facts.sites += Math.max(candidates.length, report.tested)
-          // P0-3: each file's own tally (a one-way door proves file by file).
-          const fileOf = new Map(sites.map(site => [siteLabel(site), site.file]))
-          for (const mutant of report.mutants) {
-            const file = fileOf.get(mutant.site)
-            if (file === undefined) continue
-            const tally = (input.facts.perFile[file] ??= { killed: 0, tested: 0, timedOut: 0 })
-            tally.tested += 1
-            // F4: revertOutcome is verify's classifier: a kill whose check crashed is counted, never real;
-            // F10: one that exited 124 (a wrapping `timeout`) is a timeout.
-            const outcome = mutant.killed ? revertOutcome(mutant) : mutant.timedOut ? 'timed_out' : 'survived'
-            if (outcome === 'killed' || outcome === 'crashed') tally.killed += 1
-            else if (outcome === 'timed_out') tally.timedOut += 1
-            if (outcome === 'crashed') tally.crashed = (tally.crashed ?? 0) + 1
-          }
-          this.recordTaskMutants(taskId, runId, input.facts)
-          await this.transact(draft => {
-            draft.decisions.push({
-              at: this.now().toISOString(),
-              by: 'supervisor',
-              decision: oneLine(`MICRO_MUTATION ${runId}: ${report.killed} killed of ${report.tested} tested (${sites.length} of ${report.candidates === sites.length ? candidates.length : report.candidates} site(s), stratified${report.timedOut > 0 ? `, ${report.timedOut} timed out` : ''}${report.budgetExhausted ? ', budget exhausted' : ''})${inconclusive ? '; every mutant timed out: waived slow_verify_suite' : ''}${report.restored.length > 0 ? `; ${report.restored.join(', ')} regenerated under a mutant and put back in the throwaway checkout (the worktree was never written)` : ''}`, 600),
-            })
-          })
-          // P0-3: a one-way door's repair leads with the kill ratio it needs.
-          const ratio = isOneWayDoor(packet) ? `${oneWayMutantGuidance(input.facts, sources.filter(path => classifyOneWayPath(path) === 'js'))}; ` : ''
-          if (report.weak) {
-            const operator = report.mutants[0]?.operator
-            return fail('WEAK_TESTS_SURVIVED_ALL_MUTANTS', `${ratio}\`${packet.verify_cmd}\` still passed with each of ${report.tested} single-token mutants: ${report.survivors.join(', ')}`, input.logRel, operator === undefined ? {} : { operator })
-          }
-          // FIX-LIVE-4b: a one-way door's survivors in files only a seam-deferred model row can prove wait with that row.
-          const waiting = isOneWayDoor(packet) ? this.doorDeferrals(input.wave, taskId, packet, worktree).files : new Map<string, unknown>()
-          const survivor = report.mutants.find(item => !item.killed && !item.timedOut && !waiting.has(fileOf.get(item.site) ?? ''))
-          if (survivor !== undefined) {
-            return fail('SURVIVING_MUTANT', `${ratio}\`${packet.verify_cmd}\` still passed with ${report.survivors.length} of ${report.tested} mutant(s) applied: ${report.survivors.slice(0, 3).map(label => `${label}`).join(', ')} (operator ${survivor.operator}); add a test that fails on ${survivor.site}`, input.logRel, { operator: survivor.operator })
-          }
+        candidates = findMutationSites(added, opaqueLinesOf(worktree, sources), { extended: true })
+        return selectStratifiedMutants(candidates, added, cap)
+      },
+      verifyCmd: packet.verify_cmd,
+      baselineMs: input.timeoutBaselineMs ?? 0,
+      logPathOf: n => join(this.repoRoot, '.swarm', 'logs', `${runId}-mutant-${n}.log`),
+      maxMutants: cap,
+      budgetMs: timing.budgetMs ?? this.mutationBudgetMs,
+      ...(timing.mutantTimeoutMs === undefined ? {} : { mutantTimeoutMs: timing.mutantTimeoutMs }),
+      // A verify_cmd that regenerates an edit target under a mutant must not leave that copy behind.
+      restoreTargets: [...new Set([...packet.edit_targets, ...sources])],
+      // FIX-LIVE-4b: a one-way door's survivors in files only a seam-deferred model row can prove wait with that row.
+      deferredFiles: () => new Set(isOneWayDoor(packet) ? this.doorDeferrals(input.wave, taskId, packet, worktree).files.keys() : []),
+      signal: this.controller.signal,
+      onZeroTokenStep: zeroTokenStep,
+      onWaiver: reason => this.waive(taskId, 'micro_mutation', reason),
+      onRun: async sites => {
+        selected = sites
+        await this.setTask(taskId, { status: 'VERIFYING', current_action: `micro-mutation: ${sites.length} of ${candidates.length} site(s)` }, `${taskId}: micro-mutation`)
+      },
+      onReport: async result => {
+        report = result
+        // E10.6 (#29): every tested mutant timing out took the slow_verify_suite waiver (the gate told onWaiver).
+        // A one-way door does not count that waiver; it fails on its per-file proof instead (ONE_WAY_DOOR_UNPROVEN).
+        const inconclusive = result.tested > 0 && result.timedOut === result.tested
+        // This attempt's result REPLACES any earlier attempt's (a gatefix re-runs every gate).
+        input.facts.killed += result.killed
+        input.facts.tested += result.tested
+        input.facts.timedOut += result.timedOut
+        input.facts.sites += Math.max(candidates.length, result.tested)
+        // P0-3: each file's own tally (a one-way door proves file by file).
+        const fileOf = new Map(selected.map(site => [siteLabel(site), site.file]))
+        for (const mutant of result.mutants) {
+          const file = fileOf.get(mutant.site)
+          if (file === undefined) continue
+          const tally = (input.facts.perFile[file] ??= { killed: 0, tested: 0, timedOut: 0 })
+          tally.tested += 1
+          // F4: revertOutcome is verify's classifier: a kill whose check crashed is counted, never real;
+          // F10: one that exited 124 (a wrapping `timeout`) is a timeout.
+          const outcome = mutant.killed ? revertOutcome(mutant) : mutant.timedOut ? 'timed_out' : 'survived'
+          if (outcome === 'killed' || outcome === 'crashed') tally.killed += 1
+          else if (outcome === 'timed_out') tally.timedOut += 1
+          if (outcome === 'crashed') tally.crashed = (tally.crashed ?? 0) + 1
         }
-      }
+        this.recordTaskMutants(taskId, runId, input.facts)
+        await this.transact(draft => {
+          draft.decisions.push({
+            at: this.now().toISOString(),
+            by: 'supervisor',
+            decision: oneLine(`MICRO_MUTATION ${runId}: ${result.killed} killed of ${result.tested} tested (${selected.length} of ${result.candidates === selected.length ? candidates.length : result.candidates} site(s), stratified${result.timedOut > 0 ? `, ${result.timedOut} timed out` : ''}${result.budgetExhausted ? ', budget exhausted' : ''})${inconclusive ? '; every mutant timed out: waived slow_verify_suite' : ''}${result.restored.length > 0 ? `; ${result.restored.join(', ')} regenerated under a mutant and put back in the throwaway checkout (the worktree was never written)` : ''}`, 600),
+          })
+        })
+      },
+      onSurvivor: mutant => {
+        survivor = mutant
+      },
+    })
+    if (mutated === 'aborted') return aborted()
+    if (mutated?.outcome === 'fail') {
+      // P0-3: a one-way door's repair leads with the kill ratio it needs.
+      const ratio = isOneWayDoor(packet) ? `${oneWayMutantGuidance(input.facts, sources.filter(path => classifyOneWayPath(path) === 'js'))}; ` : ''
+      const operator = mutated.code === 'SURVIVING_MUTANT' ? survivor?.operator : report?.mutants[0]?.operator
+      return fail(mutated.code, `${ratio}${mutated.digest}`, input.logRel, operator === undefined ? {} : { operator })
     }
     this.saveLedger()
     return undefined
@@ -6341,27 +6350,6 @@ export function engineRedCheckOptions(input: Omit<Parameters<typeof runRedOnBase
   return { ...run, verifyTimeoutMs: DEFAULT_TIMEOUT_MS, quarantined: quarantine }
 }
 
-/** The engine's stop for a red-on-base result that proves nothing (passed on base, inconclusive); undefined for a RED. */
-export function engineRedCheckFailure(
-  red: RedCheckResult,
-  ctx: { verifyCmd: string; onBase: string; tests: readonly string[]; logRel: string; fixedTaskIds?: readonly string[] },
-): { code: 'BUGFIX_TEST_PASSED_ON_BASE' | 'BUGFIX_RED_CHECK_INCONCLUSIVE'; detail: string } | undefined {
-  const { verifyCmd, onBase, tests, logRel, fixedTaskIds } = ctx
-  if (red.verdict === 'PASSED_ON_BASE') {
-    const hint = fixedTaskIds === undefined ? '' : `; a task that only updates existing tests for ${fixedTaskIds.join(', ')}'s new behaviour is task_mode refactor`
-    return { code: 'BUGFIX_TEST_PASSED_ON_BASE', detail: `\`${verifyCmd}\` exited 0 on ${onBase} with only ${tests.join(', ')} overlaid, so the test does not catch the bug: add the new tests your contract asks for, which must fail without the fix (re-seeding existing tests does not)${hint} (log ${logRel})` }
-  }
-  if (red.verdict !== 'INCONCLUSIVE') return undefined
-  if (fixedTaskIds !== undefined && red.controlExitCode !== undefined && red.controlExitCode !== 0) {
-    return { code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', detail: `\`${verifyCmd}\` exited ${red.controlExitCode} on ${onBase} before ${tests.join(', ')} were overlaid, so a red would not be this task's tests': a test-only task's verify_cmd runs only test files that exist before ${fixedTaskIds.join(', ')} (log ${logRel})` }
-  }
-  if (red.quarantinedRed !== undefined) {
-    return { code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', detail: `\`${verifyCmd}\` failed on ${onBase} only on ${red.quarantinedRed.join(', ')}, which the verify probe found flaky on the clean base (quarantined), so the red is not ${tests.join(', ')}'s; narrow verify_cmd to the task's own tests (log ${logRel})` }
-  }
-  const why = red.timedOut ? `timed out after ${Math.round(red.durationMs)} ms` : `exited ${red.exitCode} (the command could not run)`
-  return { code: 'BUGFIX_RED_CHECK_INCONCLUSIVE', detail: `\`${verifyCmd}\` ${why} on ${onBase} with only ${tests.join(', ')} overlaid, so it proves nothing about the fix; make the test fail fast on the bug (log ${logRel})` }
-}
-
 /** The stop code of a worker's report_blocker that halts the wave. */
 /**
  * v0.1.16: a verify_cmd is the planner's own invention when the mission names verify commands and
@@ -6542,13 +6530,13 @@ function anchorTexts(board: BoardState): string[] {
 const UNJOURNALED: GateJournal = { record: () => undefined }
 
 /**
- * #260: runs cheap gate modules (supervisor/gates/) through the pipeline, in order, to the first
- * Fail: that Fail (undefined: every gate passed, waived or did not apply). Two engine paths are kept
- * as they were: the Fail is the gate's own, unbounded (a Stop reason names the whole command, never
- * the retry ladder's cut digest), and an error a gate throws is rethrown, never read as a verdict.
+ * #260: runs gate modules (supervisor/gates/) through the pipeline, in order, to the first Fail, and
+ * returns each gate's own result (a gate that did not apply has none) and that Fail. Two engine paths
+ * are kept as they were: the Fail is the gate's own, unbounded (a Stop reason names the whole command,
+ * never the retry ladder's cut digest), and an error a gate throws is rethrown, never read as a verdict.
  */
-async function runCheapGates<F>(taskId: string, gates: readonly Gate<GateTask, F>[], facts: F): Promise<Fail | undefined> {
-  const fails = new Map<string, Fail>()
+async function runGateModules<F>(taskId: string, gates: readonly Gate<GateTask, F>[], facts: F): Promise<{ fail: Fail | undefined; results: ReadonlyMap<string, GateResult> }> {
+  const results = new Map<string, GateResult>()
   let thrown: { error: unknown } | undefined
   const kept = gates.map(
     (gate): Gate<GateTask, F> => ({
@@ -6564,7 +6552,7 @@ async function runCheapGates<F>(taskId: string, gates: readonly Gate<GateTask, F
       run: async ctx => {
         try {
           const result = await gate.run(ctx)
-          if (result.outcome === 'fail') fails.set(gate.id, result)
+          results.set(gate.id, result)
           return result
         } catch (error) {
           thrown ??= { error }
@@ -6575,14 +6563,32 @@ async function runCheapGates<F>(taskId: string, gates: readonly Gate<GateTask, F
   )
   const result = await runGates(kept, { task: { task_id: taskId }, facts, journal: UNJOURNALED, keyPrefix: `task:${taskId}` })
   if (thrown !== undefined) throw thrown.error
-  if (result.ok) return undefined
-  const fail = fails.get(result.failed)
+  if (result.ok) return { fail: undefined, results }
+  const fail = results.get(result.failed)
   // A malformed gate result fails the pipeline (GATE_INVALID_RESULT): an engine error, never a pass.
-  if (fail === undefined || fail.code !== result.digest.code) throw new CswarmError(result.digest.code, result.digest.detail)
-  return fail
+  if (fail?.outcome !== 'fail' || fail.code !== result.digest.code) throw new CswarmError(result.digest.code, result.digest.detail)
+  return { fail, results }
 }
 
-/** A cheap gate's Stop reason: `CODE: <task>: <the gate's digest>`. */
+/** #260: the cheap gates' first Fail (undefined: every gate passed, waived or did not apply). */
+async function runCheapGates<F>(taskId: string, gates: readonly Gate<GateTask, F>[], facts: F): Promise<Fail | undefined> {
+  return (await runGateModules(taskId, gates, facts)).fail
+}
+
+/**
+ * #261: one proof gate module's own result (undefined: it did not apply). A gate stopped by the run's
+ * abort (its CswarmError ABORTED) is 'aborted', so the engine's ABORTED Stop stays as it was.
+ */
+async function runProofGate<F>(taskId: string, gate: Gate<GateTask, F>, facts: F): Promise<GateResult | 'aborted' | undefined> {
+  try {
+    return (await runGateModules(taskId, [gate], facts)).results.get(gate.id)
+  } catch (error) {
+    if (error instanceof CswarmError && error.code === 'ABORTED') return 'aborted'
+    throw error
+  }
+}
+
+/** A gate module's Stop reason (cheap gates, #261 base replay): `CODE: <task>: <the gate's digest>`. */
 function cheapGateReason(taskId: string, fail: Fail): string {
   return `${fail.code}: ${taskId}: ${fail.digest}`
 }
