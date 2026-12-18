@@ -188,11 +188,11 @@ import { recordAdvisories, taskAdvisories } from './advisory-stats'
 import { planWaves, receiptPath, recordPlanReceipt, replanRemainingWaves, workerIdOf } from './plan-waves'
 import { PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, PLANNER_TRANSIENT_RETRY, readPlanCheckpoint, revokePlanReceipts, runPlannerActivity } from './planner/activity'
 import type { PlannerAttemptContext, PlannerAttemptEnd } from './planner/activity'
-import { candidateOfPacket } from './planner/normalize'
-import type { NormalizeMeasure } from './planner/normalize'
+import { REANCHOR_FAILED_KIND, candidateOfPacket, reanchorSlicesAcross, reanchorTask } from './planner/normalize'
+import type { NormalizeMeasure, ReanchorFailure } from './planner/normalize'
 import { PLAN_VERIFY_CMD_PREEXISTING_RED, failingTestCasesOf, failingTestsOf, probeVerifyCommands, probedDurationMs } from './verify-probe'
 import type { VerifyProbeAdvisory, VerifyProbeCache, VerifyProbeOptions } from './verify-probe'
-import { hunksByPath, reanchorRefs } from './slice-drift'
+import { hunksByPath } from './slice-drift'
 import {
   FIX_DISPOSITIONS_MAX_BYTES,
   GATE_REPAIR_MAX_TURNS,
@@ -216,8 +216,8 @@ import type { BuiltPrompt, MissionContext, OrchestratorCheckpoint, OrchestratorM
 import { SpawnGate } from './spawn-gate'
 import { emptyExecutorFacts, emptyReviewFacts, FIX_DISPOSITION_KIND, OUTCOME_MATRIX_KIND, PROOF_FAILURE_KIND, reduceExecutorFacts, reduceReviewFacts, TASK_SIGNALS_KIND, TRIAGE_KIND } from './kernel/project'
 import type { ExecutorFacts, ProofFailure, ReviewFacts, ReviewTriage, TaskSignals } from './kernel/project'
-import { SEAM_SOURCE_MAX_BYTES, checkSeams, reanchorEditSlices, seamDriftLines } from './seam-check'
-import type { SeamDrift, SliceDrift } from './seam-check'
+import { SEAM_SOURCE_MAX_BYTES, checkSeams, seamDriftLines } from './seam-check'
+import type { SeamDrift } from './seam-check'
 import { formatPlanScaffoldDigest, missionCorpusOf, preparePlanScaffold } from './plan-prep'
 import { ONE_WAY_DOOR_CALLOUT, isOneWayDoor } from './spec-card'
 import { classifyOneWayFile, classifyOneWayPath, judgeOneWayDoor, modelProves, oneWayModelRows, oneWayMutantGuidance, revertOutcome } from './one-way-proof'
@@ -2457,13 +2457,14 @@ export class SwarmEngine {
       now: this.now(),
       probe: this.verifyProbeOptions(),
       normalize: this.normalizeMeasure(),
+      onReanchorFailed: failure => this.recordReanchorFailure(failure, 'plan', 0),
       ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }),
     })
     return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), ...(result.warnings === undefined ? {} : { warnings: result.warnings }), ...(result.normalized === undefined ? {} : { normalized: result.normalized }) }
   }
 
   private async replan(fromWave: number, tasks: Record<string, unknown>[], stagingHead: string): Promise<unknown> {
-    const result = await replanRemainingWaves({ repoRoot: this.repoRoot, tasks, fromWave, stagingHead, probe: this.verifyProbeOptions(), normalize: this.normalizeMeasure(), ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }) })
+    const result = await replanRemainingWaves({ repoRoot: this.repoRoot, tasks, fromWave, stagingHead, probe: this.verifyProbeOptions(), normalize: this.normalizeMeasure(), onReanchorFailed: failure => this.recordReanchorFailure(failure, 'replan', fromWave - 1), ...(this.policyPath === undefined ? {} : { policyPath: this.policyPath }) })
     return { total_waves: result.total_waves, waves: result.waves.map(wave => ({ wave_number: wave.wave_number, task_ids: wave.task_ids })), removed_task_ids: result.removed_task_ids, ...(result.warnings === undefined ? {} : { warnings: result.warnings }), ...(result.normalized === undefined ? {} : { normalized: result.normalized }) }
   }
 
@@ -2474,6 +2475,17 @@ export class SwarmEngine {
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })
       return measured
     }
+  }
+
+  /**
+   * v0.2 E7.8 (#68): a task's refs or slices could not be carried to a new head. It is never bound
+   * there as it is: the failure is a REANCHOR_FAILED board-log event and a progress line, and the
+   * caller sends the task to be measured again (the plan refuses it; a wave boundary re-plans it).
+   * Initial planning has no board log yet (the board is a draft), so there it is the progress line and the refusal.
+   */
+  private async recordReanchorFailure(failure: ReanchorFailure, where: 'plan' | 'replan' | 'wave_boundary', wave: number): Promise<void> {
+    if (where !== 'plan') await this.appendFact(REANCHOR_FAILED_KIND, { ...failure, where })
+    this.emit({ type: 'PROGRESS', wave_number: wave, message: oneLine(`${REANCHOR_FAILED_KIND} ${failure.task_id}: its line ranges could not be carried from ${failure.from.slice(0, 12)} to ${failure.to.slice(0, 12)} (${failure.reason}); it is measured again at the head`) })
   }
 
   // -------------------------------------------------------------------------------------------
@@ -2504,26 +2516,26 @@ export class SwarmEngine {
     const refreshed = new Map<string, { packet: TaskPacket; receipt_hash: string; measured: number }>()
     const oversized: { task_id: string; measured_initial: number; max_initial_allowed: number; over_by: number; largest: { spec: string; tokens: number }[] }[] = []
     const drifted: string[] = []
+    // #68: tasks whose lines could not be carried to this head; they are re-planned, never bound as they are.
+    const unanchored: string[] = []
     for (const id of entry.task_ids) {
       this.throwIfAborted()
       const packet = packets.find(item => item.task_id === id)
       if (packet === undefined) throw new CswarmError('UNKNOWN_TASK', `task ${id} has no packet`)
-      // Earlier waves may have moved the lines a `:start-end` ref names: carry each range from the
-      // receipt's commit to this head before measuring, so the worker never gets shifted lines. A
-      // slice whose lines were all deleted is dropped (reported `-> dropped (deleted)`).
+      // Earlier waves may have moved the lines a `:start-end` ref or an edit_slices window names: carry
+      // each from the receipt's commit to this head before measuring, so the worker never gets shifted
+      // lines (#68: through the normalizer's reanchorTask). A ref whose lines were all deleted is dropped.
       const measuredAt = receiptHeadOf(this.repoRoot, packet.receipt_hash)
-      const anchored = measuredAt === undefined ? { refs: packet.read_only_refs, drift: [] } : reanchorRefs(this.repoRoot, measuredAt, head, packet.read_only_refs)
-      if (anchored.drift.length > 0) {
-        packet.read_only_refs = anchored.refs
-        drifted.push(...anchored.drift.map(item => `${id} ${item.from} -> ${item.to === null ? 'dropped' : item.to.slice(item.to.lastIndexOf(':') + 1)} (${item.kind})`))
-      }
-      // v0.1.17: an earlier wave that edited the same monolith moved this task's edit_slices: follow them by label or line delta.
-      if (packet.edit_slices !== undefined && measuredAt !== undefined && measuredAt !== head) {
-        const moved = reanchorSlicesAcross(this.repoRoot, measuredAt, head, packet.edit_slices)
-        if (moved.drift.length > 0) {
-          packet.edit_slices = moved.slices
-          drifted.push(...moved.drift.map(item => `${id} ${item.path}:${item.from} -> ${item.to} (${item.how})`))
+      if (measuredAt !== undefined && measuredAt !== head) {
+        const anchored = reanchorTask(this.repoRoot, packet as unknown as Record<string, unknown>, measuredAt, head)
+        if (!anchored.ok) {
+          await this.recordReanchorFailure({ task_id: id, from: measuredAt, to: head, reason: anchored.reason }, 'wave_boundary', wave - 1)
+          unanchored.push(id)
+          continue
         }
+        packet.read_only_refs = anchored.read_only_refs
+        if (anchored.edit_slices !== undefined) packet.edit_slices = anchored.edit_slices
+        drifted.push(...anchored.drift.map(fix => `${id} ${fix.from} -> ${fix.to === 'dropped' ? 'dropped' : fix.to.slice(fix.to.lastIndexOf(':') + 1)} (${fix.how ?? 'moved'})`))
       }
       const result = await this.measure(manifestOf(packet), head, undefined, this.isFixTask(id))
       await recordZeroTokenStep(this.repoRoot, { now: this.now() })
@@ -2543,7 +2555,7 @@ export class SwarmEngine {
     if (drifted.length > 0) {
       this.emit({ type: 'PROGRESS', wave_number: wave - 1, message: oneLine(`slice drift before wave ${wave}: re-anchored ${drifted.join('; ')}`) })
     }
-    if (oversized.length === 0) {
+    if (oversized.length === 0 && unanchored.length === 0) {
       await this.transact(
         (draft, list) => {
           // The verified packet is written back whole: an edit on disk since the check is overwritten, never bound.
@@ -2558,8 +2570,10 @@ export class SwarmEngine {
       )
       return
     }
-    // A task no longer fits at the new staging head: a fresh orchestrator splits and re-packs.
-    this.emit({ type: 'PROGRESS', wave_number: wave - 1, message: oneLine(`receipt refresh before wave ${wave}: ${oversized.map(item => `${item.task_id} over by ${item.over_by}`).join(', ')}; re-planning`) })
+    // A task no longer fits at the new staging head, or (#68) its lines could not be carried to it: a
+    // fresh orchestrator splits and re-packs, and the re-plan's normalizer re-anchors or refuses it.
+    const why = [...oversized.map(item => `${item.task_id} over by ${item.over_by}`), ...unanchored.map(id => `${id} not re-anchored`)]
+    this.emit({ type: 'PROGRESS', wave_number: wave - 1, message: oneLine(`receipt refresh before wave ${wave}: ${why.join(', ')}; re-planning`) })
     // #65: a task the refresh re-anchored and ADMITted is handed over under that receipt (it signs the moved
     // ranges), so the planner can submit it by reference as it is; the old receipt signs the old ranges.
     const remaining = board.waves
@@ -6322,20 +6336,6 @@ export function isOffMissionVerify(verifyCmd: string, missionCmds: readonly stri
 
 export function workerBlockerCode(kind: Exclude<WorkerBlockerKind, 'missing_slice'>): string {
   return `WORKER_BLOCKER_${kind.toUpperCase()}`
-}
-
-/** v0.1.17: one `git diff -U0` between the receipt's commit and the head, then reanchorEditSlices over it. */
-function reanchorSlicesAcross(repoRoot: string, from: string, to: string, slices: EditSlices): { slices: EditSlices; drift: SliceDrift[] } {
-  const files = Object.keys(slices)
-  const out = git(repoRoot, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', from, to, '--', ...files])
-  if (out.status !== 0) return { slices, drift: [] }
-  const hunks = hunksByPath(out.stdout.toString('utf8'))
-  const show = (commit: string, path: string): string | undefined => {
-    const shown = git(repoRoot, ['show', `${commit}:${path}`])
-    return shown.status === 0 ? shown.stdout.toString('utf8') : undefined
-  }
-  const lines = (text: string | undefined) => (text === undefined || text === '' ? undefined : text.split('\n').length - (text.endsWith('\n') ? 1 : 0))
-  return reanchorEditSlices(slices, path => hunks.get(path), path => show(to, path), path => lines(show(from, path)))
 }
 
 /**

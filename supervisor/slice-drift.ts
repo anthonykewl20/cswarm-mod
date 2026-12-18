@@ -145,8 +145,10 @@ function rangedRef(ref: string): { path: string; start: number; end: number } | 
 /**
  * Re-anchors every ranged ref from `fromCommit` to `toCommit`. Unranged refs and files the two
  * commits agree on come back unchanged; `drift` lists each ref that moved and how.
+ * v0.2 E7.8 (#68): when the diff cannot be read, `failed` says why and the refs come back as given:
+ * they still name lines at `fromCommit`, so a caller must not bind them at `toCommit`.
  */
-export function reanchorRefs(repoRoot: string, fromCommit: string, toCommit: string, refs: readonly string[]): { refs: string[]; drift: RefDrift[] } {
+export function reanchorRefs(repoRoot: string, fromCommit: string, toCommit: string, refs: readonly string[]): { refs: string[]; drift: RefDrift[]; failed?: string } {
   if (fromCommit === toCommit) return { refs: [...refs], drift: [] }
   const ranged = refs.map(rangedRef)
   const files = [...new Set(ranged.filter((item): item is NonNullable<typeof item> => item !== undefined).map(item => item.path))]
@@ -155,7 +157,7 @@ export function reanchorRefs(repoRoot: string, fromCommit: string, toCommit: str
   // ambiguous `diff --git a/<x> b/<y>` header, which cannot be split when a path holds " b/".
   // Explicit a/ and b/ prefixes override diff.noprefix and diff.srcPrefix/dstPrefix in user config.
   const out = git(repoRoot, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', fromCommit, toCommit, '--', ...files])
-  if (out.status !== 0) return { refs: [...refs], drift: [] }
+  if (out.status !== 0) return { refs: [...refs], drift: [], failed: `git diff ${fromCommit.slice(0, 12)}..${toCommit.slice(0, 12)} exited ${out.status}${out.stderr === '' ? '' : `: ${out.stderr.split('\n')[0]}`}` }
   const hunksByFile = hunksByPath(out.stdout.toString('utf8'))
   const drift: RefDrift[] = []
   const next: string[] = []
