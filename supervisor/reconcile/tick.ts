@@ -108,6 +108,8 @@ import { loadMilestone, openMilestoneModel } from '../milestone/model'
 import type { TicketRecord } from '../milestone/model'
 import { planBatches as planEachBatch, PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, PLANNER_REASONS_MAX, runPlannerActivity } from '../planner/activity'
 import type { PlannerResult } from '../planner/activity'
+import { acceptanceRefIssues, batchCoverageIssues, tasksForTicket } from '../planner/coverage'
+import type { CoverageIssue } from '../planner/coverage'
 import type { NormalizeMeasure } from '../planner/normalize'
 import { recordRedecomposition, redecompose } from '../planner/redecompose'
 import type { RedecomposeResult, SplitContext } from '../planner/redecompose'
@@ -188,8 +190,10 @@ export type PlannedTask = {
   read_only_refs?: string[]
   exclusive_resources?: string[]
   generated_files?: string[]
-  /** The ticket it implements; a batch whose tasks name none counts every task for every ticket. */
+  /** The ticket it implements; only in a one-ticket batch may a task name none (#66: planner/coverage.ts). */
   ticket?: number
+  /** #66: the 1-based acceptance items of its ticket that its check proves; every item needs one task. */
+  acceptance?: number[]
   /** Today's architectural risk score (priority tie-break). */
   risk?: number
 }
@@ -317,6 +321,8 @@ function plannedOfSplit(task: Record<string, unknown>): PlannedTask {
     if (list !== undefined) out[field] = list
   }
   if (typeof task.risk === 'number' && Number.isFinite(task.risk)) out.risk = task.risk
+  // #66: a child keeps the acceptance items its check proves (its ticket is the parent's, set by the fold).
+  if (Array.isArray(task.acceptance) && task.acceptance.every(item => Number.isSafeInteger(item) && (item as number) > 0)) out.acceptance = [...(task.acceptance as number[])]
   return out
 }
 
@@ -381,7 +387,7 @@ function routeOf(failure: TaskFailure): Route {
 }
 
 /** A plan result checked against the tasks already planned: ids new and safe, paths strings, the joint graph acyclic. */
-function checkPlan(batch: string, value: unknown, planned: ReadonlyMap<string, Planned>): BatchPlanResult {
+function checkPlan(batch: string, value: unknown, planned: ReadonlyMap<string, Planned>, tickets: readonly TicketRecord[]): BatchPlanResult {
   const fail = (why: string): never => {
     throw new CswarmError('INVALID_BATCH_PLAN', `batch ${batch}: ${why}`)
   }
@@ -396,6 +402,7 @@ function checkPlan(batch: string, value: unknown, planned: ReadonlyMap<string, P
     }
     if (raw.ticket !== undefined && !Number.isSafeInteger(raw.ticket)) return fail(`task ${raw.task_id}: ticket must be a ticket number`)
     if (raw.risk !== undefined && !(typeof raw.risk === 'number' && Number.isFinite(raw.risk))) return fail(`task ${raw.task_id}: risk must be a finite number`)
+    if (raw.acceptance !== undefined && !(Array.isArray(raw.acceptance) && raw.acceptance.every(item => Number.isSafeInteger(item) && (item as number) > 0))) return fail(`task ${raw.task_id}: acceptance must be 1-based acceptance item numbers`)
     tasks.push(raw as unknown as PlannedTask)
   }
   if (value.tokens !== undefined && !isTokens(value.tokens)) return fail('tokens must be a non-negative integer')
@@ -403,6 +410,14 @@ function checkPlan(batch: string, value: unknown, planned: ReadonlyMap<string, P
     buildDag([...planned.values(), ...tasks].map(task => ({ task_id: task.task_id, deps: task.deps ?? [], footprint: [] })))
   } catch (error) {
     return fail(messageOf(error))
+  }
+  // #66: acceptance numbers must name items of a ticket of this batch.
+  const dangling = acceptanceRefIssues(tickets, tasks)
+  if (dangling.length > 0) return fail(dangling.join('; '))
+  // #66: every ticket of the batch has a task and every acceptance item a check, or the plan is refused.
+  const uncovered = batchCoverageIssues(tickets, tasks)
+  if (uncovered.length > 0) {
+    throw new CswarmError((uncovered[0] as CoverageIssue).code, `batch ${batch}: ${uncovered.map(issue => issue.message).join('; ')}`, { issues: uncovered })
   }
   return { tasks, ...(value.tokens === undefined ? {} : { tokens: value.tokens as number }) }
 }
@@ -870,8 +885,9 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
 
   function tasksOfTicket(ticket: TicketRecord): Planned[] {
     const batchTasks = [...planned.values()].filter(task => task.batch === ticket.batch && !superseded.has(task.task_id))
-    const tagged = batchTasks.some(task => task.ticket !== undefined)
-    return tagged ? batchTasks.filter(task => task.ticket === ticket.number) : batchTasks
+    // #66: the rule batch coverage checked the plan with.
+    const members = Object.values(ledgerOf().tickets).filter(item => item.batch === ticket.batch).map(item => item.number)
+    return tasksForTicket(ticket.number, members, batchTasks)
   }
 
   /** A batch's tasks are in the task table: it started (approved, or planned before approval was asked for). */
@@ -978,6 +994,8 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     for (const ticket of Object.values(ledgerOf().tickets)) {
       if ((ticket.status !== 'RUNNING' && ticket.status !== 'IN_QUEUE') || ticket.batch === null || !plannedBatches.has(ticket.batch)) continue
       const statuses = tasksOfTicket(ticket).map(task => current[task.task_id]?.status)
+      // #66: a ticket no task counts for (a batch planned before coverage, its tasks all untagged) is never complete: it stays as it is.
+      if (statuses.length === 0) continue
       if (statuses.includes('QUARANTINED')) moveTicket(ticket.number, 'QUARANTINED', 'a task was quarantined')
       else if (statuses.includes('NEEDS_USER')) moveTicket(ticket.number, 'NEEDS_USER', 'a task needs the user')
       else if (statuses.every(status => status === 'MERGED')) {
@@ -1051,7 +1069,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
               liveTries.set(key, (liveTries.get(key) ?? 0) + 1)
               try {
                 plan = await journal.withIntent(key, async () =>
-                  checkPlan(batch, await activities.planBatch({ batch, tickets, attempt: n, reasons }, { signal: ctx.signal }), planned),
+                  checkPlan(batch, await activities.planBatch({ batch, tickets, attempt: n, reasons }, { signal: ctx.signal }), planned, tickets),
                 )
               } finally {
                 const left = (liveTries.get(key) ?? 1) - 1
