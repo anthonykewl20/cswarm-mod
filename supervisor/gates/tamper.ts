@@ -5,6 +5,7 @@
 
 import { addedLinesOfTargets, isTestFilePath, readUnder } from '../anti-slack'
 import { formatHits, scanTestTamper } from '../verification-hardening'
+import type { LineHit } from '../verification-hardening'
 import { fail, gateLine, pass } from './gate'
 import type { Gate, GateTask } from './gate'
 
@@ -18,6 +19,8 @@ export type TamperFacts = {
   /** The staging HEAD the worker forked from. */
   base: string
   editTargets: readonly string[]
+  /** Told the hits (the engine's wave check names every one) before the verdict is returned. */
+  onHits?: (hits: readonly LineHit[]) => void
 }
 
 const testTargetsOf = (facts: TamperFacts): string[] => facts.editTargets.filter(target => isTestFilePath(target))
@@ -29,6 +32,7 @@ export function tamperGate<T extends GateTask = GateTask>(): Gate<T, TamperFacts
     run({ facts }) {
       const hits = scanTestTamper(addedLinesOfTargets(facts.worktree, facts.base, testTargetsOf(facts)), readUnder(facts.worktree))
       if (hits.length === 0) return pass()
+      facts.onHits?.(hits)
       const files = [...new Set(hits.map(hit => hit.file))]
       return fail('TEST_TAMPER_FOCUS_OR_SKIP', `added ${hits.length} focus/skip marker(s) that hide tests: ${gateLine(formatHits(hits), 300)}`, files)
     },
