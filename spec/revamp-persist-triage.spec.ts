@@ -145,6 +145,8 @@ async function killSupervisor(repo: Repo): Promise<BoardState> {
 
 const T1 = () => cand('T1', { edit_targets: ['src/a.js'], produces_proofs: ['PR-1'] })
 const plan: Handler = req => planVia(req, [T1()])
+/** T1 also reads src/b.js: a wave file that is no finding's fix file. */
+const planReadingB: Handler = req => planVia(req, [cand('T1', { edit_targets: ['src/a.js'], read_only_refs: ['src/b.js'], produces_proofs: ['PR-1'] })])
 const mission = (): MissionPacket => missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: 'sh pr1.sh' }]))
 
 /** Fails the first review with one OC-1 fix on src/a.js; passes every later one. */
@@ -158,13 +160,13 @@ function reviewer(): Handler {
 }
 
 /** The fix worker: arms PR-1 (when asked), edits src/a.js or leaves it, and reports its disposition. */
-function fixer(options: { arm?: string; edit: boolean }): Handler {
+function fixer(options: { arm?: string; edit: boolean; ref?: string }): Handler {
   return (req): Partial_ => {
     if (!req.agentRunId.includes('fix-w')) return doneWorker(req)
     if (options.arm !== undefined) writeFileSync(options.arm, 'armed\n')
     const task = req.task as TaskPacket
     if (options.edit) writeFileSync(join(req.cwd, 'src/a.js'), `${readFileSync(join(req.cwd, 'src/a.js'), 'utf8')}export const header = 'id'\n`)
-    const disposition = options.edit ? { finding_id: 'OC-1', action: 'FIXED', ref: 'src/a.js:1', summary: 'header exported' } : DISPUTE
+    const disposition = options.edit ? { finding_id: 'OC-1', action: 'FIXED', ref: 'src/a.js:1', summary: 'header exported' } : { ...DISPUTE, ref: options.ref ?? DISPUTE.ref }
     return {
       packet: {
         status: 'DONE',
@@ -184,27 +186,32 @@ function ledgerDispositions(repo: Repo): unknown[] {
 
 type Outcome = { result: EngineResult; reviews: AgentTransportRequest[]; dispositions: unknown[] }
 
+/** A no-diff fixer's DISPUTED citation of src/b.js, a wave file read by T1 (not the fix file). */
+type CiteB = { citeB?: boolean }
+const files = { 'src/a.js': 'export const a = 1\n', 'src/b.js': 'export const b = 2\n' }
+
 /** The mission run straight through. */
-async function uninterrupted(proofExit: number, edit: boolean): Promise<Outcome> {
-  const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+async function uninterrupted(proofExit: number, edit: boolean, { citeB = false }: CiteB = {}): Promise<Outcome> {
+  const repo = repoWith(files)
   armedProof(repo, proofExit)
-  const transport = new ScriptedTransport({ orchestrator: plan, worker: fixer({ edit }), reviewer: reviewer() })
+  const transport = new ScriptedTransport({ orchestrator: citeB ? planReadingB : plan, worker: fixer({ edit, ref: citeB ? 'src/b.js:1' : undefined }), reviewer: reviewer() })
   const result = await engineFor(repo, transport, []).runMission(mission())
   return { result, reviews: transport.calls.filter(call => call.role === 'opus_reviewer'), dispositions: ledgerDispositions(repo) }
 }
 
 /** The same mission, killed in the cycle-2 proofs (after the fix cycle ended) and resumed by a second engine. */
-async function restarted(proofExit: number, edit: boolean): Promise<Outcome> {
-  const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+async function restarted(proofExit: number, edit: boolean, { citeB = false }: CiteB = {}): Promise<Outcome> {
+  const repo = repoWith(files)
   const { arm, pid } = armedProof(repo, proofExit)
-  const firstTransport = new ScriptedTransport({ orchestrator: plan, worker: fixer({ arm, edit }), reviewer: reviewer() })
+  const ref = citeB ? 'src/b.js:1' : undefined
+  const firstTransport = new ScriptedTransport({ orchestrator: citeB ? planReadingB : plan, worker: fixer({ arm, edit, ref }), reviewer: reviewer() })
   const first = engineFor(repo, firstTransport, [])
   const done = first.runMission(mission()).catch(() => undefined)
   await waitForPid(pid)
   const killed = await killSupervisor(repo)
   expect(killed.waves[0]?.phase).not.toBe('FIXING')
   // The resumed reviewer would pass anything: only the recorded facts can change the outcome.
-  const second = new ScriptedTransport({ orchestrator: plan, worker: fixer({ edit }), reviewer: req => ({ packet: reviewPacket(req, 'PASS') }) })
+  const second = new ScriptedTransport({ orchestrator: citeB ? planReadingB : plan, worker: fixer({ edit, ref }), reviewer: req => ({ packet: reviewPacket(req, 'PASS') }) })
   const result = await engineFor(repo, second, []).runFromBoard()
   // Read before the frozen first engine is aborted: only the resumed run's own writes count.
   const dispositions = ledgerDispositions(repo)
@@ -229,6 +236,17 @@ describe('#220 a restart between a review FAIL and the next review keeps the tri
     expect(resumed.reviews).toHaveLength(2)
     expect(dispositionsBlock(resumed.reviews[1])).toBe(block)
     // The proof ledger keeps one disposition row, as uninterrupted.
+    expect(resumed.dispositions).toEqual(straight.dispositions)
+  })
+
+  it('a DISPUTED citation of a wave file that is not the fix file is verified, straight through and resumed', async () => {
+    const straight = await uninterrupted(0, false, { citeB: true })
+    expect(straight.result.status, straight.result.reason).toBe('DONE')
+    expect(straight.dispositions).toMatchObject([{ wave: 1, cycle: 1, finding_id: 'OC-1', action: 'DISPUTED', ref: 'src/b.js:1', verified: true }])
+
+    const resumed = await restarted(0, false, { citeB: true })
+    expect(resumed.result.status, resumed.result.reason).toBe('DONE')
+    expect(resumed.reviews).toHaveLength(2)
     expect(resumed.dispositions).toEqual(straight.dispositions)
   })
 
