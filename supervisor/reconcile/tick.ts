@@ -108,7 +108,7 @@ import { loadMilestone, openMilestoneModel } from '../milestone/model'
 import type { TicketRecord } from '../milestone/model'
 import { planBatches as planEachBatch, PLANNER_MAX_ATTEMPTS, PLANNER_REASON_MAX_CHARS, PLANNER_REASONS_MAX, runPlannerActivity } from '../planner/activity'
 import type { PlannerResult } from '../planner/activity'
-import { batchCoverageIssues } from '../planner/coverage'
+import { acceptanceRefIssues, batchCoverageIssues, tasksForTicket } from '../planner/coverage'
 import type { CoverageIssue } from '../planner/coverage'
 import type { NormalizeMeasure } from '../planner/normalize'
 import { recordRedecomposition, redecompose } from '../planner/redecompose'
@@ -321,6 +321,8 @@ function plannedOfSplit(task: Record<string, unknown>): PlannedTask {
     if (list !== undefined) out[field] = list
   }
   if (typeof task.risk === 'number' && Number.isFinite(task.risk)) out.risk = task.risk
+  // #66: a child keeps the acceptance items its check proves (its ticket is the parent's, set by the fold).
+  if (Array.isArray(task.acceptance) && task.acceptance.every(item => Number.isSafeInteger(item) && (item as number) > 0)) out.acceptance = [...(task.acceptance as number[])]
   return out
 }
 
@@ -409,6 +411,9 @@ function checkPlan(batch: string, value: unknown, planned: ReadonlyMap<string, P
   } catch (error) {
     return fail(messageOf(error))
   }
+  // #66: acceptance numbers must name items of a ticket of this batch.
+  const dangling = acceptanceRefIssues(tickets, tasks)
+  if (dangling.length > 0) return fail(dangling.join('; '))
   // #66: every ticket of the batch has a task and every acceptance item a check, or the plan is refused.
   const uncovered = batchCoverageIssues(tickets, tasks)
   if (uncovered.length > 0) {
@@ -880,8 +885,9 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
 
   function tasksOfTicket(ticket: TicketRecord): Planned[] {
     const batchTasks = [...planned.values()].filter(task => task.batch === ticket.batch && !superseded.has(task.task_id))
-    const tagged = batchTasks.some(task => task.ticket !== undefined)
-    return tagged ? batchTasks.filter(task => task.ticket === ticket.number) : batchTasks
+    // #66: the rule batch coverage checked the plan with.
+    const members = Object.values(ledgerOf().tickets).filter(item => item.batch === ticket.batch).map(item => item.number)
+    return tasksForTicket(ticket.number, members, batchTasks)
   }
 
   /** A batch's tasks are in the task table: it started (approved, or planned before approval was asked for). */

@@ -148,6 +148,11 @@ export function splitTask(tasks: readonly Record<string, unknown>[], parentId: s
     const dropped = strings(parent[field]).filter(item => !covered.has(item))
     if (dropped.length > 0) refusals.push({ code: 'SPLIT_DROPS_COVERAGE', message: `no child of ${parentId} keeps its ${field} ${dropped.join(', ')}` })
   }
+  // #66: the acceptance items the parent's check proved (numbers) must each stay with a child.
+  const numbersOf = (value: unknown): number[] => (Array.isArray(value) ? value.filter((item): item is number => Number.isSafeInteger(item)) : [])
+  const keptItems = new Set(drafts.flatMap(draft => numbersOf(draft.acceptance)))
+  const droppedItems = numbersOf(parent.acceptance).filter(item => !keptItems.has(item))
+  if (droppedItems.length > 0) refusals.push({ code: 'SPLIT_DROPS_COVERAGE', message: `no child of ${parentId} keeps its acceptance ${droppedItems.join(', ')}` })
 
   const cycle = findDagCycle(siblingDeps)
   if (cycle !== undefined) refusals.push({ code: 'SPLIT_DEPENDENCY_CYCLE', message: `the children of ${parentId} depend in a cycle: ${cycle.join(' -> ')}` })

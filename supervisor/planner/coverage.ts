@@ -19,11 +19,21 @@ export type CoverageIssue =
   | { code: 'UNCOVERED_TICKET'; ticket: number; message: string }
   | { code: 'UNCOVERED_ACCEPTANCE'; ticket: number; items: number[]; message: string }
 
+/** The ticket a task counts for in a batch of `tickets`: the one it names, else the batch's only ticket; undefined when neither. */
+export function ticketOfTask(task: { ticket?: number }, tickets: readonly number[]): number | undefined {
+  return task.ticket ?? (tickets.length === 1 ? tickets[0] : undefined)
+}
+
+/** The tasks that count for ticket `number` in a batch of `tickets` (one rule for coverage and for ticket completion). */
+export function tasksForTicket<T extends { ticket?: number }>(number: number, tickets: readonly number[], tasks: readonly T[]): T[] {
+  return tasks.filter(task => ticketOfTask(task, tickets) === number)
+}
+
 /** Every ticket with no task, then every acceptance item with no check, in ticket order; `[]` when the plan covers the batch. */
 export function batchCoverageIssues(tickets: readonly CoverageTicket[], tasks: readonly CoverageTask[]): CoverageIssue[] {
   const sorted = [...tickets].sort((a, b) => a.number - b.number)
-  const only = sorted.length === 1 ? sorted[0]?.number : undefined
-  const tasksOf = (number: number): CoverageTask[] => tasks.filter(task => task.ticket === number || (task.ticket === undefined && number === only))
+  const numbers = sorted.map(ticket => ticket.number)
+  const tasksOf = (number: number): CoverageTask[] => tasksForTicket(number, numbers, tasks)
   const issues: CoverageIssue[] = []
   for (const ticket of sorted) {
     if (tasksOf(ticket.number).length === 0) {
@@ -38,4 +48,25 @@ export function batchCoverageIssues(tickets: readonly CoverageTicket[], tasks: r
     }
   }
   return issues
+}
+
+/**
+ * Acceptance numbers that point nowhere, one reason each: a task whose ticket is not in the batch (or
+ * that names none in a batch of several), or an item beyond its ticket's acceptance items.
+ */
+export function acceptanceRefIssues(tickets: readonly CoverageTicket[], tasks: readonly CoverageTask[]): string[] {
+  const numbers = tickets.map(ticket => ticket.number)
+  const reasons: string[] = []
+  for (const task of tasks) {
+    if (task.acceptance === undefined || task.acceptance.length === 0) continue
+    const number = ticketOfTask(task, numbers)
+    const ticket = tickets.find(item => item.number === number)
+    if (ticket === undefined) {
+      reasons.push(`task ${task.task_id}: acceptance needs a ticket of this batch, and ${number === undefined ? 'it names none' : `#${number} is not one`}`)
+      continue
+    }
+    const beyond = task.acceptance.filter(item => item > ticket.acceptance.length)
+    if (beyond.length > 0) reasons.push(`task ${task.task_id}: acceptance item(s) ${beyond.join(', ')} beyond ticket #${ticket.number}'s ${ticket.acceptance.length}`)
+  }
+  return reasons
 }
