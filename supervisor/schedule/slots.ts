@@ -63,7 +63,7 @@ export type Slot = {
 export type SlotWindowOptions = { maxSlots?: number }
 
 export class SlotWindow {
-  readonly maxSlots: number
+  private max: number
   private current: number
   /** task_id -> its slot's controller, for every held slot. */
   private readonly held = new Map<string, AbortController>()
@@ -71,8 +71,22 @@ export class SlotWindow {
   constructor(options: SlotWindowOptions = {}) {
     const max = options.maxSlots ?? DEFAULT_MAX_SLOTS
     if (!Number.isSafeInteger(max) || max < 1) throw new CswarmError('USAGE', `max_slots must be a positive integer, got ${max}`)
-    this.maxSlots = max
+    this.max = max
     this.current = Math.min(INITIAL_WINDOW, max)
+  }
+
+  get maxSlots(): number {
+    return this.max
+  }
+
+  /**
+   * A new cap (#76, the milestone policy's max_slots): a lower one shrinks the window to it at once
+   * (held slots are never revoked), a higher one lets the window grow on merges up to it.
+   */
+  setMaxSlots(max: number): void {
+    if (!Number.isSafeInteger(max) || max < 1) throw new CswarmError('USAGE', `max_slots must be a positive integer, got ${max}`)
+    this.max = max
+    this.current = Math.min(this.current, max)
   }
 
   /** How many tasks may hold a slot right now. */

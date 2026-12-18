@@ -374,6 +374,12 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     // #51: quarantines rose above the milestone's tolerated_failure_pct; it ended with a report, and
     // only the user's redrive or a new approval moves it on.
     'TOLERATED_FAILURES_EXCEEDED',
+    // #76: the milestone policy holds work for the person: a planned batch (per-batch / per-epic
+    // approval) waits for its approval; a spent token budget or a passed deadline holds the milestone
+    // until the policy is changed.
+    'BATCH_AWAITING_APPROVAL',
+    'MILESTONE_DEADLINE_PASSED',
+    'MILESTONE_TOKEN_BUDGET_SPENT',
   ],
   SYSTEMIC: [
     'BUILD_MISSING',
