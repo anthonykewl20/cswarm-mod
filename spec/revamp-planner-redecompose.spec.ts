@@ -277,14 +277,17 @@ describe('a MUST_SPLIT loop is detected and parked', () => {
 })
 
 describe('the task machine records the decision', () => {
-  function redecomposing() {
-    const log = openEventLog(join(tempDir(), 'kernel'), { runId: 'run-1' })
+  function redecomposing(parents: readonly string[] = ['T2']) {
+    const dir = join(tempDir(), 'kernel')
+    const log = openEventLog(dir, { runId: 'run-1' })
     const machine = openTaskMachine(log)
-    machine.apply('T2', { type: 'PLANNED' })
-    machine.apply('T2', { type: 'DEPS_MERGED' })
-    machine.apply('T2', { type: 'STARTED', worker_id: 'w-T2.a1' })
-    machine.apply('T2', { type: 'REDECOMPOSE', failure: { class: ErrorClass.TASK_FAULT, code: 'VERIFY_FAILED', digest: 'red' } })
-    return { log, machine }
+    for (const id of parents) {
+      machine.apply(id, { type: 'PLANNED' })
+      machine.apply(id, { type: 'DEPS_MERGED' })
+      machine.apply(id, { type: 'STARTED', worker_id: `w-${id}.a1` })
+      machine.apply(id, { type: 'REDECOMPOSE', failure: { class: ErrorClass.TASK_FAULT, code: 'VERIFY_FAILED', digest: 'red' } })
+    }
+    return { dir, log, machine }
   }
 
   it('a split plans the children and ends the parent SPLIT (CANCELLED)', async () => {
@@ -332,15 +335,31 @@ describe('the task machine records the decision', () => {
   })
 
   it('recording the same split again writes nothing; one cut short after a child completes the rest', async () => {
-    const { log, machine } = redecomposing()
+    const { dir, log, machine } = redecomposing()
     const result = await redecompose(input(() => halves()).input)
     if (result.status !== 'SPLIT') throw new Error('not split')
+    // Cut short: the parent's SPLIT and the first child landed, the second did not.
+    machine.apply('T2', { type: 'SPLIT', children: ['T2a', 'T2b'] })
     machine.apply('T2a', { type: 'PLANNED' })
-    const done = recordRedecomposition(machine, 'T2', result)
+    const done = recordRedecomposition(machine, 'T2', result, readEventLog(dir))
     expect(done).toMatchObject({ status: 'CANCELLED', outcome: 'SPLIT' })
     expect(machine.state('T2a')?.transitions).toBe(1)
+    expect(machine.state('T2b')?.status).toBe('QUEUED')
     const next = log.nextSeq
-    expect(recordRedecomposition(machine, 'T2', result)).toEqual(done)
+    expect(recordRedecomposition(machine, 'T2', result, readEventLog(dir))).toEqual(done)
+    expect(log.nextSeq).toBe(next)
+    log.close()
+  })
+
+  it('two parents split into the same child ids: the second is refused, never recorded as split into the first one\'s children', async () => {
+    const { dir, log, machine } = redecomposing(['T2', 'T5'])
+    const result = await redecompose(input(() => halves('part-1', 'part-2')).input)
+    if (result.status !== 'SPLIT') throw new Error('not split')
+    recordRedecomposition(machine, 'T2', result, readEventLog(dir))
+    const other = { ...result, plan: { ...result.plan, parent: 'T5' } }
+    const next = log.nextSeq
+    expect(codeOf(() => recordRedecomposition(machine, 'T5', other, readEventLog(dir)))).toBe('REDECOMPOSE_CHILD_ID_TAKEN')
+    expect(machine.state('T5')?.status).toBe('REDECOMPOSING')
     expect(log.nextSeq).toBe(next)
     log.close()
   })

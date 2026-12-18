@@ -371,31 +371,54 @@ export async function redecompose(input: RedecomposeInput): Promise<RedecomposeR
   }
 }
 
+/** Each task's recorded SPLIT children (its last SPLIT TASK_TRANSITION's `outcome.children`), by task id. */
+function recordedSplits(history: Iterable<CswarmEvent>): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  for (const event of history) {
+    if (event.kind !== TASK_TRANSITION_KIND) continue
+    const outcome = event.data.outcome
+    if (isRecord(outcome) && outcome.type === 'SPLIT') out.set(String(event.data.task_id), strings(outcome.children))
+  }
+  return out
+}
+
+const sameList = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((item, at) => item === b[at])
+
 /**
- * Records a decided re-decomposition on the task machine. A split plans each child, then ends the
- * parent `SPLIT` (REDECOMPOSING -> CANCELLED); a parked task is asked (`ASK_USER`, REDECOMPOSING ->
- * NEEDS_USER). A parent the machine has no state for (a plan not yet admitted) has no move: a split
- * only plans its children, a parked task writes nothing (both return undefined).
+ * Records a decided re-decomposition on the task machine. A split ends the parent `SPLIT`
+ * (REDECOMPOSING -> CANCELLED; the transition records the child ids), then plans each child; a parked
+ * task is asked (`ASK_USER`, REDECOMPOSING -> NEEDS_USER). A parent the machine has no state for (a
+ * plan not yet admitted) has no move: a split only plans its children, a parked task writes nothing
+ * (both return undefined).
  *
- * Nothing is written unless every move is valid: the parent's move and each child's PLANNED are
- * planned first. A child id the machine has ever held is refused (REDECOMPOSE_CHILD_ID_TAKEN, before
- * any append), except a child still exactly as this call plans it (QUEUED by its one PLANNED move:
- * splitTask already refuses an id of the plan, so such a child is an earlier call's). So a repeat of
- * the same split is idempotent: one whose parent already ended SPLIT with every child held writes
- * nothing and returns the parent's state, and one cut short after some children completes the rest.
+ * `history` is the machine's log so far (e.g. `readEventLog(dir)`): the SPLIT transitions already
+ * recorded there say which parent owns which child ids. Nothing is written unless every move is
+ * valid. A child id the machine has held, or another task's SPLIT names, is refused
+ * (REDECOMPOSE_CHILD_ID_TAKEN), before any append. The one exception is this parent's own split: a
+ * parent that already ended SPLIT with exactly these children (in `history`) only plans the children
+ * still missing (a call cut short after the parent's move) and returns its state, so a repeat of the
+ * same split writes nothing. A parent that ended SPLIT with other children is refused as an illegal move.
  */
-export function recordRedecomposition(machine: TaskMachine, taskId: string, result: Extract<RedecomposeResult, { status: 'SPLIT' | 'NEEDS_USER' }>): TaskState | undefined {
+export function recordRedecomposition(
+  machine: TaskMachine,
+  taskId: string,
+  result: Extract<RedecomposeResult, { status: 'SPLIT' | 'NEEDS_USER' }>,
+  history: Iterable<CswarmEvent> = [],
+): TaskState | undefined {
   const current = machine.state(taskId)
   if (result.status === 'NEEDS_USER') return current === undefined ? undefined : machine.apply(taskId, { type: 'ASK_USER', failure: result.failure })
   const children = result.plan.children.map(idOf)
-  const held = children.map(child => machine.state(child))
-  if (current?.status === 'CANCELLED' && current.outcome === 'SPLIT' && held.every(state => state !== undefined)) return current
-  if (current !== undefined) planTaskTransition(current, taskId, { type: 'SPLIT', children })
-  const fresh = (state: TaskState): boolean => state.status === 'QUEUED' && state.outcome === 'PLANNED' && state.transitions === 1
-  const taken = children.filter((_, at) => held[at] !== undefined && !fresh(held[at] as TaskState))
-  if (taken.length > 0) throw new CswarmError('REDECOMPOSE_CHILD_ID_TAKEN', `task ${taskId}: child id(s) ${taken.join(', ')} already held by the task machine`)
-  const todo = children.filter((_, at) => held[at] === undefined)
+  const splits = recordedSplits(history)
+  const own = current?.status === 'CANCELLED' && current.outcome === 'SPLIT' && sameList(splits.get(taskId) ?? [], children)
+  if (!own && current !== undefined) planTaskTransition(current, taskId, { type: 'SPLIT', children })
+  if (!own) {
+    const claimed = new Set([...splits].flatMap(([parent, ids]) => (parent === taskId ? [] : ids)))
+    const taken = children.filter(child => machine.state(child) !== undefined || claimed.has(child))
+    if (taken.length > 0) throw new CswarmError('REDECOMPOSE_CHILD_ID_TAKEN', `task ${taskId}: child id(s) ${taken.join(', ')} already held by the task machine`)
+  }
+  const todo = children.filter(child => machine.state(child) === undefined)
   for (const child of todo) planTaskTransition(undefined, child, { type: 'PLANNED' })
+  const parent = own || current === undefined ? current : machine.apply(taskId, { type: 'SPLIT', children })
   for (const child of todo) machine.apply(child, { type: 'PLANNED' })
-  return current === undefined ? undefined : machine.apply(taskId, { type: 'SPLIT', children })
+  return parent
 }
