@@ -174,7 +174,7 @@ export function redCheckVerdict(run: Pick<DeterministicRunResult, 'exitCode' | '
  * red only quarantined flaky tests explain, a run or a control run that timed out or was killed
  * (load). Final, as a second run would repeat them: a stop (abort), a command that could not run at
  * all (126, 127, a spawn error), and a control that completed and failed (a test-only task's
- * verify_cmd runs tests absent before the fix: see engineRedCheckFailure). This is the red-on-base
+ * verify_cmd runs tests absent before the fix: see redCheckFailure in gates/red-on-base.ts). This is the red-on-base
  * gate's own retry; the plan-time verify probe (#32) keeps its separate red re-runs.
  */
 export function redCheckRetryable(result: Pick<RedCheckResult, 'verdict' | 'aborted' | 'timedOut' | 'killed' | 'quarantinedRed' | 'controlExitCode' | 'controlInterrupted'>): boolean {
