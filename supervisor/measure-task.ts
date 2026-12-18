@@ -712,6 +712,7 @@ export async function measureTask(options: MeasureOptions): Promise<MeasureResul
     git_head: gitHead,
     source: reader.source,
     policy_hash: policyHash,
+    policy_version: policy.skill_version,
     manifest,
     measurement_mode: mode,
     ...(fallbackReason === undefined ? {} : { fallback_reason: fallbackReason }),

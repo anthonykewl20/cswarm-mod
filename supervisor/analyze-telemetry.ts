@@ -8,7 +8,7 @@
 //
 // Exit 0: a report (also when there is no telemetry yet). Exit 1: --strict and a malformed line, or
 // an unreadable input. Exit 2: bad flags.
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
@@ -643,6 +643,190 @@ export function renderMarkdown(report: AnalyzeReport): string {
     if (p.unified_diff !== '') lines.push('```diff', p.unified_diff.trimEnd(), '```', '')
   }
   return `${lines.join('\n')}\n`
+}
+
+// ---------------------------------------------------------------------------------------------
+// Budget calibration (v0.2 E11.4, #37)
+//
+// `supervisor-cli calibrate` derives each worker tier's run budgets (maxTokens, maxWallSec, #34) from
+// the attempts that finished (status DONE) in one or more repos' outcomes.jsonl: the p95 with a
+// margin, rounded up to a step. It only proposes: the result is a unified diff of budget-policy.json
+// (with the policy version bumped, so receipts and telemetry tell the two policies apart) for a
+// person to apply. The reserve (dynamicReserve, maxInitial) and the turn backstop are never touched.
+
+export const CALIBRATE_PERCENTILE = 95
+/** p95 x 1.25: a finished attempt at the p95 still has a quarter of its budget left. */
+export const DEFAULT_CALIBRATE_MARGIN = 1.25
+export const TOKEN_BUDGET_STEP = 10_000
+export const WALL_BUDGET_STEP_SEC = 30
+
+export const CALIBRATE_USAGE = 'usage: supervisor-cli calibrate --repo <path>... [--telemetry <jsonl-path>]... [--policy <policy-path>] [--margin 1.25] [--min-samples 5] [--out <diff-path>]'
+
+export type BudgetKnob = 'maxTokens' | 'maxWallSec'
+
+/** One tier budget derived from finished attempts: p95 x margin, rounded up to its step. */
+export type BudgetDerivation = {
+  tier: WorkerTier
+  knob: BudgetKnob
+  /** Finished (DONE) attempts of the tier. */
+  n: number
+  sample_confidence: 'OK' | 'INSUFFICIENT_SAMPLES'
+  /** total_billed_tokens (maxTokens) or seconds of duration_ms - verify_duration_ms (maxWallSec), nearest-rank p95. */
+  p95: number
+  current: number
+  /** Null with too few samples: nothing is proposed for this knob. */
+  derived: number | null
+  /**
+   * maxWallSec only: a per-session deadline, but a row's duration spans the whole attempt (handoff
+   * sessions, continuations, gate repair and mutation runs). Telemetry records no session count, so
+   * only the verify time is taken out and the derived value is an upper bound.
+   */
+  upper_bound?: true
+}
+
+export type BudgetCalibration = {
+  percentile: number
+  margin: number
+  min_samples: number
+  /** Worker rows read / of them finished (DONE). */
+  outcomes: number
+  finished: number
+  /** The analyzed policy's own version and hash; receipts carry the same version (#37). */
+  policy_version: string
+  policy_hash: string
+  /** The version the candidate carries, or null when nothing changes. */
+  proposed_policy_version: string | null
+  derivations: BudgetDerivation[]
+  patch: PolicyPatchOp[]
+  candidate_policy_valid: boolean | null
+  unified_diff: string
+}
+
+/** The next patch version: 0.2.0 -> 0.2.1 (a pre-release tag is dropped). */
+export function nextPolicyVersion(version: string): string {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
+  if (match === null) throw new CswarmError('INVALID_POLICY', `policy version ${JSON.stringify(version)} is not semver`)
+  return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`
+}
+
+/** Rounded to 3 decimals first, so float noise (1,900,000 x 1.25) never adds a step. */
+const roundUpTo = (value: number, step: number): number => Math.max(step, Math.ceil(round(value, 3) / step) * step)
+
+/** Pure: the proposed tier budgets for already-read rows. Never reads or writes a file. */
+export function calibrateBudgets(rows: readonly TelemetryOutcome[], policy: BudgetPolicy, hash: string, options: { margin?: number; minSamples?: number } = {}): BudgetCalibration {
+  const margin = options.margin ?? DEFAULT_CALIBRATE_MARGIN
+  const minSamples = options.minSamples ?? DEFAULT_MIN_SAMPLES
+  const workers = rows.filter(row => row.tier === 'haiku' || row.tier === 'sonnet')
+  const finished = workers.filter(row => row.actual.status === 'DONE')
+  const derivations: BudgetDerivation[] = []
+  const candidate = structuredClone(policy) as BudgetPolicy
+  const patch: PolicyPatchOp[] = []
+  for (const tier of ['haiku', 'sonnet'] as const) {
+    const done = finished.filter(row => row.tier === tier)
+    const confidence = done.length >= minSamples ? 'OK' : 'INSUFFICIENT_SAMPLES'
+    const t = policy[tier]
+    const tokens = nearestRank(done.map(row => row.actual.total_billed_tokens), CALIBRATE_PERCENTILE)
+    const seconds = nearestRank(done.map(row => Math.max(0, row.actual.duration_ms - (row.verify_duration_ms ?? 0))), CALIBRATE_PERCENTILE) / 1000
+    // maxTokens must still hold one request at the hard cap (validateBudgetPolicy).
+    const wanted: [BudgetKnob, number, number][] = [
+      ['maxTokens', tokens, Math.max(t.hardCap, roundUpTo(tokens * margin, TOKEN_BUDGET_STEP))],
+      ['maxWallSec', seconds, roundUpTo(seconds * margin, WALL_BUDGET_STEP_SEC)],
+    ]
+    for (const [knob, p95, value] of wanted) {
+      const derived = confidence === 'OK' ? value : null
+      derivations.push({ tier, knob, n: done.length, sample_confidence: confidence, p95: round(p95, 3), current: t[knob], derived, ...(knob === 'maxWallSec' ? { upper_bound: true as const } : {}) })
+      if (derived === null || derived === t[knob]) continue
+      candidate[tier] = { ...candidate[tier], [knob]: derived }
+      patch.push({ op: 'replace', path: `/${tier}/${knob}`, from: t[knob], value: derived })
+    }
+  }
+  const base = { percentile: CALIBRATE_PERCENTILE, margin, min_samples: minSamples, outcomes: workers.length, finished: finished.length, policy_version: policy.skill_version, policy_hash: hash, derivations, patch }
+  if (patch.length === 0) return { ...base, proposed_policy_version: null, candidate_policy_valid: null, unified_diff: '' }
+  candidate.skill_version = nextPolicyVersion(policy.skill_version)
+  const check = validateBudgetPolicy(candidate)
+  return {
+    ...base,
+    proposed_policy_version: candidate.skill_version,
+    candidate_policy_valid: check.ok,
+    unified_diff: check.ok ? unifiedLineDiff(`${JSON.stringify(policy, null, 2)}\n`, `${JSON.stringify(candidate, null, 2)}\n`, POLICY_LABEL) : '',
+  }
+}
+
+export type CalibrateOptions = { repos: string[]; telemetryPaths: string[]; policyPath?: string; margin?: number; minSamples?: number; out?: string }
+
+/** The real path of `path`, or of its nearest existing ancestor joined with the rest (a file not yet written). */
+function realOf(path: string): string {
+  const abs = resolve(path)
+  if (existsSync(abs)) return realpathSync(abs)
+  const parent = dirname(abs)
+  return parent === abs ? abs : join(realOf(parent), basename(abs))
+}
+
+/**
+ * Every --repo's outcomes.jsonl and every --telemetry file (once per real path), read and calibrated.
+ * A missing source is a warning naming it; every source missing is USAGE. `--out` gets the diff only,
+ * only when there is one, and never over an input.
+ */
+export function runCalibrate(options: CalibrateOptions): BudgetCalibration & { sources: number; missing_sources: string[]; malformed_lines: number; warnings: string[]; written?: string } {
+  const paths = [...new Set([...options.repos.map(repo => outcomesPath(resolve(repo))), ...options.telemetryPaths].map(realOf))]
+  const rows: TelemetryOutcome[] = []
+  const warnings: string[] = []
+  const missing: string[] = []
+  let malformed = 0
+  for (const path of paths) {
+    const read = readTelemetryOutcomes(path)
+    if (read.missing) {
+      missing.push(path)
+      warnings.push(`${path}: no telemetry file`)
+      continue
+    }
+    rows.push(...read.rows)
+    malformed += read.malformed_lines
+    warnings.push(...read.warnings.map(warning => `${path}: ${warning}`))
+  }
+  if (missing.length === paths.length) throw new CswarmError('USAGE', `no telemetry file at any source: ${missing.join(', ')}`)
+  const policyPath = options.policyPath ?? POLICY_PATH
+  const { policy, hash } = loadPolicyFile(policyPath)
+  const calibration = calibrateBudgets(rows, policy, hash, { ...(options.margin === undefined ? {} : { margin: options.margin }), ...(options.minSamples === undefined ? {} : { minSamples: options.minSamples }) })
+  const report = { ...calibration, sources: paths.length, missing_sources: missing, malformed_lines: malformed, warnings }
+  if (options.out === undefined) return report
+  assertSafeOut(options.out)
+  const target = realOf(options.out)
+  if ([realOf(policyPath), ...paths].includes(target)) throw new CswarmError('USAGE', `--out may not be an input (the policy or a telemetry file): ${target}`)
+  if (calibration.unified_diff === '') return report
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileAtomic(target, calibration.unified_diff, 0o644)
+  return { ...report, written: target }
+}
+
+export function parseCalibrateArgs(argv: readonly string[]): CalibrateOptions {
+  const repos: string[] = []
+  const telemetryPaths: string[] = []
+  const single: Record<string, string> = {}
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i] as string
+    if (!['--repo', '--telemetry', '--policy', '--margin', '--min-samples', '--out'].includes(flag)) throw new CswarmError('USAGE', `unknown argument ${JSON.stringify(flag)}`)
+    const value = argv[i + 1]
+    if (value === undefined || value.startsWith('--')) throw new CswarmError('USAGE', `${flag} needs a value`)
+    i++
+    if (flag === '--repo') repos.push(value)
+    else if (flag === '--telemetry') telemetryPaths.push(value)
+    else if (single[flag] !== undefined) throw new CswarmError('USAGE', `${flag} given twice`)
+    else single[flag] = value
+  }
+  if (repos.length === 0 && telemetryPaths.length === 0) throw new CswarmError('USAGE', 'calibrate needs at least one --repo or --telemetry')
+  const margin = single['--margin'] === undefined ? undefined : Number(single['--margin'])
+  if (margin !== undefined && !(Number.isFinite(margin) && margin >= 1 && margin <= 4)) throw new CswarmError('USAGE', '--margin must be a number from 1 to 4')
+  const minSamples = single['--min-samples'] === undefined ? undefined : Number(single['--min-samples'])
+  if (minSamples !== undefined && !(Number.isSafeInteger(minSamples) && minSamples >= 1)) throw new CswarmError('USAGE', '--min-samples must be an integer >= 1')
+  return {
+    repos,
+    telemetryPaths,
+    ...(single['--policy'] === undefined ? {} : { policyPath: single['--policy'] }),
+    ...(margin === undefined ? {} : { margin }),
+    ...(minSamples === undefined ? {} : { minSamples }),
+    ...(single['--out'] === undefined ? {} : { out: single['--out'] }),
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

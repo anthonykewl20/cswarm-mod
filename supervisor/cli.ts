@@ -18,6 +18,7 @@
 //   verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]
 //   mine-lints --repo <path> [--json]
 //   stats --repo <path> [--milestone <id>] [--json]
+//   calibrate --repo <path>... [--telemetry <jsonl-path>]... [--policy <path>] [--margin 1.25] [--min-samples 5] [--out <diff-path>]
 //   plan-prep --repo <path> [--mission <json-path | ->] [--json]
 //   lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]
 //   trace <task-id | #ticket | n> --repo <path> [--json]   (a bare n: task n if one exists, else ticket n)
@@ -52,6 +53,7 @@ import { auditDevopsFiles, formatAuditDigest } from './workflow-audit'
 import { verifyMain } from './verify-ledger'
 import { mineLintProposals } from './mine-lints'
 import { formatAdvisoryStats } from './advisory-stats'
+import { parseCalibrateArgs, runCalibrate } from './analyze-telemetry'
 import { appendModDebugLog, parseModDebugBatch } from './mod-debug-log'
 import { formatRepoStats, repoStats } from './obs/stats'
 import { formatTrace, parseTraceTarget, traceRepo } from './obs/trace'
@@ -99,6 +101,7 @@ export const USAGE = [
   '       supervisor-cli verify <status | cover [files...] | run [ids...] | mutate [ids...]> [--repo <path>] [--json]',
   '       supervisor-cli mine-lints --repo <path> [--json]',
   '       supervisor-cli stats --repo <path> [--milestone <id>] [--json]',
+  '       supervisor-cli calibrate --repo <path>... [--telemetry <jsonl-path>]... [--policy <path>] [--margin 1.25] [--min-samples 5] [--out <diff-path>]   (proposes a budget-policy diff; never writes the policy)',
   '       supervisor-cli plan-prep --repo <path> [--mission <json-path | ->] [--json]',
   '       supervisor-cli lint --repo <path> [--base <ref>] [--literals-json <json-path>] [--allow-large-file] [--json]',
   '       supervisor-cli trace <task-id | #ticket | n> --repo <path> [--json]   (bare n: task n if it exists, else ticket #n)',
@@ -735,6 +738,12 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
       const { advisories, ...report } = stats
       if (on.has('--json')) write({ ok: true, advisories: advisories.advisories, malformed_lines: advisories.malformed_lines, rules: advisories.rules, ...report })
       else process.stdout.write(`${formatRepoStats(stats, formatAdvisoryStats(advisories)).join('\n')}\n`)
+      return 0
+    }
+    if (command === 'calibrate') {
+      // $0, offline (v0.2 E11.4 #37): tier budgets from outcomes.jsonl across repos (p95 x margin),
+      // answered as a proposed budget-policy.json diff. Never writes the policy; --out gets the diff only.
+      write({ ok: true, ...runCalibrate(parseCalibrateArgs(rest)) })
       return 0
     }
     if (command === 'plan-prep') {
