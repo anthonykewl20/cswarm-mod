@@ -9,16 +9,20 @@
 // supervisor and a second engine resumes it. The same mission without the kill is the baseline.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
+import { serializeEvent } from '../shared/events'
 import type { CswarmEvent } from '../shared/events'
-import type { BoardState, MissionPacket, TaskPacket } from '../shared/schemas'
-import { updateBoard } from '../supervisor/board-store'
+import type { BoardState, MissionPacket, ReviewFix, TaskPacket } from '../shared/schemas'
+import { projectBoardLog, updateBoard } from '../supervisor/board-store'
 import { FIX_DISPOSITION_KIND, PROOF_FAILURE_KIND, ProjectionError, TRIAGE_KIND, emptyReviewFacts, project, reduceReviewFacts } from '../supervisor/kernel/project'
+import type { FetchLike } from '../supervisor/measure-task'
 import { loadProofLedger } from '../supervisor/proof-ledger'
+import type { ActivityClock } from '../supervisor/runtime/activity'
+import { SwarmEngine, triageOpenData } from '../supervisor/swarm-engine'
 import type { EngineResult } from '../supervisor/swarm-engine'
 import type { AgentTransportRequest } from '../supervisor/transport'
 import { ScriptedTransport, anchorOf, cand, doneWorker, engineFor, missionOf, planVia, repoWith, reviewPacket } from './engine-fixtures'
@@ -56,7 +60,7 @@ function refusal(run: () => unknown): unknown {
   return undefined
 }
 
-const OPEN = { action: 'OPEN', wave: 1, cycle: 1, pre_fix_tree: 'a'.repeat(40), findings: ['OC-1'], failed_proofs: { 'PR-1': { exit: 3, digest: 'd1' } }, citable: { 'OC-1': ['src/a.js'] } }
+const OPEN = { action: 'OPEN', wave: 1, cycle: 1, pre_fix_tree: 'a'.repeat(40), findings: ['OC-1'], failed_proofs: { 'PR-1': { exit: 3, digest: 'd1' } }, wave_files: ['src/a.js', 'src/b.js'], citable: { 'OC-1': ['src/c.js'] } }
 const DISPUTE = { finding_id: 'OC-1', action: 'DISPUTED', ref: 'src/a.js:1', summary: 'already exported' }
 
 describe('#220 review facts: the reducer and the projection', () => {
@@ -78,7 +82,8 @@ describe('#220 review facts: the reducer and the projection', () => {
       pre_fix_tree: 'a'.repeat(40),
       findings: ['OC-1'],
       failed_proofs: { 'PR-1': { exit: 3, digest: 'd1' } },
-      citable: { 'OC-1': ['src/a.js'] },
+      wave_files: ['src/a.js', 'src/b.js'],
+      citable: { 'OC-1': ['src/c.js'] },
       fixes: { 'fix-w1-c1-1': { findings: ['OC-1'], dispositions: [DISPUTE] } },
       fixed: false,
     })
@@ -97,6 +102,7 @@ describe('#220 review facts: the reducer and the projection', () => {
       { kind: TRIAGE_KIND, data: { ...OPEN, wave: 0 } },
       { kind: TRIAGE_KIND, data: { ...OPEN, failed_proofs: { 'PR-1': { exit: 'x', digest: 'd' } } } },
       { kind: TRIAGE_KIND, data: { action: 'FIXED', wave: 1 } },
+      { kind: TRIAGE_KIND, data: { ...OPEN, wave_files: undefined } },
       { kind: FIX_DISPOSITION_KIND, data: { wave: 1, cycle: 1, task_id: 'fix-w1-c1-1', dispositions: [{ ...DISPUTE, action: 'IGNORED' }] } },
       { kind: FIX_DISPOSITION_KIND, data: { wave: 1, cycle: 1 } },
       { kind: PROOF_FAILURE_KIND, data: { wave: 1, failures: [{ exit: 1, digest: 'd' }] } },
@@ -200,13 +206,11 @@ async function restarted(proofExit: number, edit: boolean): Promise<Outcome> {
   // The resumed reviewer would pass anything: only the recorded facts can change the outcome.
   const second = new ScriptedTransport({ orchestrator: plan, worker: fixer({ edit }), reviewer: req => ({ packet: reviewPacket(req, 'PASS') }) })
   const result = await engineFor(repo, second, []).runFromBoard()
+  // Read before the frozen first engine is aborted: only the resumed run's own writes count.
+  const dispositions = ledgerDispositions(repo)
   first.abort()
   await done
-  return {
-    result,
-    reviews: [...firstTransport.calls, ...second.calls].filter(call => call.role === 'opus_reviewer'),
-    dispositions: ledgerDispositions(repo),
-  }
+  return { result, reviews: [...firstTransport.calls, ...second.calls].filter(call => call.role === 'opus_reviewer'), dispositions }
 }
 
 const dispositionsBlock = (req: AgentTransportRequest | undefined): string | undefined => /<FIX_DISPOSITIONS>[\s\S]*?<\/FIX_DISPOSITIONS>/.exec(req?.prompt.userMessage ?? '')?.[0]
@@ -237,5 +241,120 @@ describe('#220 a restart between a review FAIL and the next review keeps the tri
     expect(resumed.result.status).toBe(straight.result.status)
     expect(resumed.result.reason).toBe(straight.result.reason)
     expect(resumed.reviews).toHaveLength(1)
+  })
+})
+
+describe('#220 a large review stays one loggable TRIAGE event', () => {
+  it('the wave files are held once, not copied into every finding (100 findings x 50 wave files)', () => {
+    const waveFiles = Array.from({ length: 50 }, (_, i) => `src/reports/exporters/csv/columns/module-${String(i).padStart(3, '0')}/index.generated.ts`)
+    const fixes: ReviewFix[] = Array.from({ length: 100 }, (_, i) => ({ outcome_id: `OC-${i + 1}`, file: waveFiles[i % 50] as string, issue: 'a column is missing', required_fix: 'emit the column' }))
+    const event = fact(1, TRIAGE_KIND, triageOpenData({ wave: 1, cycle: 1, preFixTree: 'a'.repeat(40), fixes, failedProofs: {}, waveFiles }))
+    // Each finding carrying the wave's files would be ~100 x 50 x 75 bytes, over EVENT_MAX_BYTES.
+    expect(serializeEvent(event).ok).toBe(true)
+    const triage = project([event]).review_facts.triage
+    expect(triage?.findings).toHaveLength(100)
+    expect(triage?.wave_files).toEqual(waveFiles)
+    expect(triage?.citable['OC-7']).toEqual([waveFiles[6]])
+  })
+})
+
+/** A point the first supervisor freezes at: `freeze()` never answers until `release()`. */
+function killPoint(): { reached: Promise<void>; freeze: () => Promise<never>; release: () => void } {
+  let reach = (): void => undefined
+  const reached = new Promise<void>(resolve => (reach = resolve))
+  let fail = (_error: Error): void => undefined
+  const frozen = new Promise<never>((_resolve, reject) => (fail = reject))
+  frozen.catch(() => undefined)
+  return {
+    reached,
+    freeze: () => {
+      reach()
+      return frozen
+    },
+    release: () => fail(new Error('released after the test')),
+  }
+}
+
+describe('#220 a resumed review applies only the triage of the fix cycle just before it, run to its end', () => {
+  it('killed in its cycle-2 review, the run resumes at cycle 3 without the stale cycle-1 triage', async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    armedProof(repo, 0)
+    const kill = killPoint()
+    const failOnce = reviewer()
+    let reviews = 0
+    const firstTransport = new ScriptedTransport({ orchestrator: plan, worker: fixer({ edit: false }), reviewer: (req, nth) => (++reviews === 1 ? failOnce(req, nth) : kill.freeze()) })
+    const first = engineFor(repo, firstTransport, [])
+    const done = first.runMission(mission()).catch(() => undefined)
+    await kill.reached
+    await killSupervisor(repo)
+    // The killed cycle-2 reviewer was handed the cycle-1 dispositions.
+    expect(dispositionsBlock(firstTransport.calls.filter(call => call.role === 'opus_reviewer')[1])).toContain('OC-1 DISPUTED')
+
+    const second = new ScriptedTransport({ orchestrator: plan, worker: fixer({ edit: false }), reviewer: req => ({ packet: reviewPacket(req, 'PASS') }) })
+    const result = await engineFor(repo, second, []).runFromBoard()
+    first.abort()
+    kill.release()
+    await done
+    expect(result.status, result.reason).toBe('DONE')
+    const resumedReviews = second.calls.filter(call => call.role === 'opus_reviewer')
+    expect(resumedReviews.map(call => call.agentRunId)).toEqual(['reviewer-w1-c3'])
+    // Cycle 3 follows the spent cycle-2 review, not the cycle-1 fix cycle.
+    expect(dispositionsBlock(resumedReviews[0])).toBeUndefined()
+  })
+
+  /** count_tokens answers ceil(chars / 4) while `up`; down, it answers 529 forever. */
+  function switchable(): { fetch: FetchLike; set: (up: boolean) => void } {
+    let up = true
+    const fetch: FetchLike = (_url, init) =>
+      Promise.resolve(up ? { status: 200, json: async () => ({ input_tokens: Math.ceil(init.body.length / 4) }) } : { status: 529, json: async () => ({}) })
+    return { fetch, set: value => { up = value } }
+  }
+  function fakeClock(): ActivityClock {
+    let now = 0
+    return {
+      now: () => now,
+      sleep: (ms, signal) =>
+        new Promise<void>((resolve, reject) => {
+          if (signal?.aborted === true) return reject(signal.reason)
+          const timer = setImmediate(() => {
+            now += ms
+            resolve()
+          })
+          signal?.addEventListener('abort', () => {
+            clearImmediate(timer)
+            reject(signal.reason)
+          }, { once: true })
+        }),
+    }
+  }
+
+  it('a fix cycle that never ran to its end (UNKNOWN_RETRY at its measure) is re-reviewed, never stalled on no diff', async () => {
+    const repo = repoWith({ 'src/a.js': 'export const a = 1\n' })
+    armedProof(repo, 0)
+    const counts = switchable()
+    const failOnce = reviewer()
+    const transport = new ScriptedTransport({
+      orchestrator: plan,
+      worker: fixer({ edit: false }),
+      reviewer: (req, nth) => {
+        if (nth === 1) {
+          // count_tokens goes down: the fix task cannot be measured, the run fails UNKNOWN_RETRY.
+          counts.set(false)
+          rmSync(join(repo.root, '.swarm', 'cache'), { recursive: true, force: true })
+        }
+        return failOnce(req, nth)
+      },
+    })
+    const engine = () => new SwarmEngine({ repoRoot: repo.root, transport, cacheWarmupTimeoutMs: 0, measure: { apiKey: 'sk-test-not-real', fetchImpl: counts.fetch, clock: fakeClock(), random: () => 0.5 } })
+    const first = await engine().runMission(mission())
+    expect(first.status, first.reason).toBe('FAILED')
+    expect(first.reason?.split(':')[0]).toBe('UNKNOWN_RETRY')
+    expect(projectBoardLog(repo.root).review_facts.triage).toMatchObject({ wave: 1, cycle: 1, fixed: false })
+
+    counts.set(true)
+    const second = await engine().rerunFailed()
+    expect(second.status, second.reason).toBe('DONE')
+    expect(transport.calls.filter(call => call.role === 'opus_reviewer').map(call => call.agentRunId)).toEqual(['reviewer-w1', 'reviewer-w1-c2'])
+    expect(transport.calls.some(call => call.agentRunId.includes('fix-w'))).toBe(false)
   })
 })

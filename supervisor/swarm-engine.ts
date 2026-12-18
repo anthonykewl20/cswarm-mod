@@ -5071,6 +5071,8 @@ export class SwarmEngine {
       if (entry !== undefined) entry.verify_passed = allPassed
     })
     // #220: this run's failed PR-* proofs replace the last run's (logged only when they differ).
+    // Written once, at the end of the run, which is enough: every reader (the review FAIL snapshot,
+    // the identical-proof triage) follows a completed runProofs, and a run killed midway runs again.
     const before = this.reviewFacts.proof_failures
     const same = failures.length === Object.keys(before).length && failures.every(item => Object.prototype.hasOwnProperty.call(before, item.id) && before[item.id]?.exit === item.exit && before[item.id]?.digest === item.digest)
     if (!same) await this.recordReviewFact(PROOF_FAILURE_KIND, { wave, failures })
@@ -5306,9 +5308,12 @@ export class SwarmEngine {
 
   /**
    * #220: the recorded triage review cycle `cycle` of wave N runs (undefined: none). It is this
-   * wave's, of an earlier cycle, and its fix cycle ran to its end (TRIAGE FIXED). An uninterrupted
-   * run always meets it at the very next cycle: a review FAIL records the next one (OPEN), a
-   * post-merge gate fix cycle or a new wave clears it.
+   * wave's, of the cycle just before, and its fix cycle ran to its end (TRIAGE FIXED). An
+   * uninterrupted run always meets it at the very next cycle: a review FAIL records the next one
+   * (OPEN), a post-merge gate fix cycle or a new wave clears it. A triage of an older cycle is
+   * stale: a run stopped after a later review was spent (killed in that review, or after it
+   * recorded its FAIL but before its OPEN) resumes two cycles on, and that later review's verdict,
+   * not the older fix cycle, is what the resumed review follows.
    *
    * What a resumed fix cycle means: the #131 resume path never re-runs a fix cycle; it resumes the
    * wave's review at the cycle after its last review and its last fix tasks (reviewResumeCycle). So:
@@ -5322,7 +5327,7 @@ export class SwarmEngine {
    */
   private pendingTriage(wave: number, cycle: number): ReviewTriage | undefined {
     const triage = this.reviewFacts.triage
-    return triage !== null && triage.wave === wave && triage.cycle < cycle && triage.fixed ? triage : undefined
+    return triage !== null && triage.wave === wave && triage.cycle === cycle - 1 && triage.fixed ? triage : undefined
   }
 
   /** #220: drops the recorded triage (one TRIAGE CLEARED event, only when one is recorded). */
@@ -5346,15 +5351,18 @@ export class SwarmEngine {
     const verdicts: DispositionVerdict[] = triage.findings.map(id => {
       const disposition = given.find(item => item.finding_id === id)
       if (disposition === undefined) return { finding_id: id, verified: false }
-      const citable = Object.prototype.hasOwnProperty.call(triage.citable, id) ? new Set(triage.citable[id]) : undefined
+      const citable = Object.prototype.hasOwnProperty.call(triage.citable, id) ? new Set([...triage.wave_files, ...(triage.citable[id] as string[])]) : undefined
       return { finding_id: id, disposition, verified: verifyCitation(disposition.ref, staging, proofIds, citable) }
     })
     const ledger = this.ledger()
     for (const verdict of verdicts) {
-      if (verdict.disposition === undefined || ledger.dispositions.length >= 100) continue
-      // #220: a resumed review triages the same fix cycle again; its rows are kept once.
-      if (ledger.dispositions.some(row => row.wave === triage.wave && row.cycle === triage.cycle && row.finding_id === verdict.finding_id)) continue
-      ledger.dispositions.push({ wave: triage.wave, cycle: triage.cycle, finding_id: verdict.finding_id, action: verdict.disposition.action, ref: verdict.disposition.ref, summary: verdict.disposition.summary, verified: verdict.verified })
+      if (verdict.disposition === undefined) continue
+      const row = { wave: triage.wave, cycle: triage.cycle, finding_id: verdict.finding_id, action: verdict.disposition.action, ref: verdict.disposition.ref, summary: verdict.disposition.summary, verified: verdict.verified }
+      // #220: one row per (wave, cycle, finding). A resumed review triages the same fix cycle again,
+      // and a rewound wave reruns its cycles: the latest verdict replaces the row it repeats.
+      const at = ledger.dispositions.findIndex(item => item.wave === row.wave && item.cycle === row.cycle && item.finding_id === row.finding_id)
+      if (at >= 0) ledger.dispositions[at] = row
+      else if (ledger.dispositions.length < 100) ledger.dispositions.push(row)
     }
     this.saveLedger()
     const unchanged = stagingTreeId(staging) === triage.pre_fix_tree
@@ -5702,22 +5710,8 @@ export class SwarmEngine {
       const packet = packets.find(item => item.task_id === id)
       return packet === undefined ? [] : [...packet.edit_targets, ...packet.read_only_refs.map(stripLineRange)]
     })
-    const citable = new Map<string, Set<string>>()
-    for (const fix of effective.fixes) {
-      const files = citable.get(fix.outcome_id) ?? new Set<string>(waveFiles)
-      files.add(fix.file.trim().replace(/^\.\//, ''))
-      citable.set(fix.outcome_id, files)
-    }
     // #220: logged, so a restart after the fix cycle triages it as an uninterrupted run would.
-    await this.recordReviewFact(TRIAGE_KIND, {
-      action: 'OPEN',
-      wave,
-      cycle,
-      pre_fix_tree: stagingTreeId(stagingWorktreePath(this.repoRoot)),
-      findings: [...new Set(effective.fixes.map(fix => fix.outcome_id))].sort(compareIds),
-      failed_proofs: failedProofs,
-      citable: Object.fromEntries([...citable].map(([id, files]) => [id, [...files]])),
-    })
+    await this.recordReviewFact(TRIAGE_KIND, triageOpenData({ wave, cycle, preFixTree: stagingTreeId(stagingWorktreePath(this.repoRoot)), fixes: effective.fixes, failedProofs, waveFiles }))
     await this.runFixCycle(wave, cycle, effective.fixes)
     await this.recordReviewFact(TRIAGE_KIND, { action: 'FIXED', wave, cycle })
     return false
@@ -6539,6 +6533,30 @@ export function failureDigestOf(raw: string): string {
     .replace(/[ \t]+/g, ' ')
     .trim()
   return sha256Hex(normalized)
+}
+
+/**
+ * #220: the TRIAGE OPEN record of a failed review. The wave's files (citable for every finding) are
+ * held once in `wave_files`, and each finding keeps only its own fix files, so the record grows with
+ * findings + files, never findings x files, and a large review stays far under EVENT_MAX_BYTES.
+ */
+export function triageOpenData(input: { wave: number; cycle: number; preFixTree: string; fixes: readonly ReviewFix[]; failedProofs: Record<string, ProofFailure>; waveFiles: readonly string[] }): Record<string, unknown> {
+  const citable = new Map<string, Set<string>>()
+  for (const fix of input.fixes) {
+    const files = citable.get(fix.outcome_id) ?? new Set<string>()
+    files.add(fix.file.trim().replace(/^\.\//, ''))
+    citable.set(fix.outcome_id, files)
+  }
+  return {
+    action: 'OPEN',
+    wave: input.wave,
+    cycle: input.cycle,
+    pre_fix_tree: input.preFixTree,
+    findings: [...citable.keys()].sort(compareIds),
+    failed_proofs: input.failedProofs,
+    wave_files: [...new Set(input.waveFiles)],
+    citable: Object.fromEntries([...citable].map(([id, files]) => [id, [...files]])),
+  }
 }
 
 /**

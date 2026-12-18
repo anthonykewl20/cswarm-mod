@@ -74,7 +74,7 @@ export const TICKET_BATCHED_KIND = 'TICKET_BATCHED'
 export const TASK_SIGNALS_KIND = 'TASK_SIGNALS'
 /** Outcome-matrix rows the engine recorded (#15): `{ entries: [{ id, status, evidence }] }`. */
 export const OUTCOME_MATRIX_KIND = 'OUTCOME_MATRIX'
-/** A review fix cycle's triage (#220): `{ action: 'OPEN', wave, cycle, pre_fix_tree, findings, failed_proofs, citable }`, `{ action: 'FIXED', wave, cycle }` or `{ action: 'CLEARED' }`. */
+/** A review fix cycle's triage (#220): `{ action: 'OPEN', wave, cycle, pre_fix_tree, findings, failed_proofs, wave_files, citable }`, `{ action: 'FIXED', wave, cycle }` or `{ action: 'CLEARED' }`. */
 export const TRIAGE_KIND = 'TRIAGE'
 /** One fix task of the open triage (#220): `{ wave, cycle, task_id, findings? , dispositions? }`. */
 export const FIX_DISPOSITION_KIND = 'FIX_DISPOSITION'
@@ -172,7 +172,9 @@ export type ReviewTriage = {
   findings: string[]
   /** PR-* proofs that failed before the fix cycle. */
   failed_proofs: Record<string, ProofFailure>
-  /** The files a DISPUTED citation for each finding may name. */
+  /** The wave's own files (edit targets and read-only refs), citable for every finding; held once. */
+  wave_files: string[]
+  /** Each finding's own fix files: with `wave_files`, what a DISPUTED citation for it may name. */
   citable: Record<string, string[]>
   /** The fix cycle's tasks by id: a disposition counts only from the fixer it was handed to. */
   fixes: Record<string, TriageFix>
@@ -819,6 +821,7 @@ export function reduceReviewFacts(facts: ReviewFacts, event: ExecutorFactEvent):
         pre_fix_tree: factText(event, data, 'pre_fix_tree'),
         findings: textList(event, data, 'findings', true) as string[],
         failed_proofs: failedProofs,
+        wave_files: textList(event, data, 'wave_files', true) as string[],
         citable: files,
         fixes: {},
         fixed: false,
