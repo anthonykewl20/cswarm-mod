@@ -44,7 +44,7 @@ import type { MergeGroup, MergeGroupOutcome, MergeQueueState } from '../kernel/p
 import { gitStep, runGitOp } from '../runtime/git'
 import type { GitOp, GitOptions } from '../runtime/git'
 import { CswarmError } from '../support'
-import { stagingBranchName, SUPERVISOR_COMMIT_CONFIG } from '../worktree-manager'
+import { stagingBranchName, SUPERVISOR_COMMIT_CONFIG, SUPERVISOR_GIT_EMAIL, SUPERVISOR_GIT_NAME } from '../worktree-manager'
 
 export { integrationBranchName, MERGEQ_GROUP_MAX, MERGEQ_GROUP_START } from '../kernel/project'
 export type { MergeCleanup, MergeGroup, MergeGroupOutcome, MergeQueueEntry, MergeQueueState } from '../kernel/project'
@@ -66,8 +66,11 @@ export type MergeQueue = {
   /** Forms the head group on `base` (the milestone head commit): up to G entries; null when none waits. */
   formGroup(base: string): MergeGroup | null
   recordBuilt(n: number, head: string, tips: Record<string, string>): MergeQueueState
-  /** The group passed or failed: its entries leave the queue (pass) or go back to its head (fail). */
-  settle(n: number, outcome: MergeGroupOutcome, reason?: string): MergeQueueState
+  /**
+   * The group passed (only once built) or failed: its entries leave the queue (pass) or go back to its
+   * head (fail). `culprit`, on a fail only, names the entry known to have failed it.
+   */
+  settle(n: number, outcome: MergeGroupOutcome, reason?: string, culprit?: string): MergeQueueState
   recordCleaned(n: number): MergeQueueState
 }
 
@@ -114,7 +117,7 @@ export function openMergeQueue(sink: MergeQueueSink, history: Iterable<CswarmEve
       return write(MERGEQ_GROUP_FORMED_KIND, { n: current.next_group, milestone, base, task_ids: taken.map(entry => entry.task_id) }).group
     },
     recordBuilt: (n, head, tips) => write(MERGEQ_GROUP_BUILT_KIND, { n, head, tips }),
-    settle: (n, outcome, reason) => write(MERGEQ_GROUP_SETTLED_KIND, { n, outcome, ...(reason === undefined ? {} : { reason }) }),
+    settle: (n, outcome, reason, culprit) => write(MERGEQ_GROUP_SETTLED_KIND, { n, outcome, ...(reason === undefined ? {} : { reason }), ...(culprit === undefined ? {} : { culprit }) }),
     recordCleaned: n => write(MERGEQ_GROUP_CLEANED_KIND, { n }),
   }
 }
@@ -124,8 +127,8 @@ export function openMergeQueue(sink: MergeQueueSink, history: Iterable<CswarmEve
 
 export type BuildResult =
   | { ok: true; n: number; branch: string; head: string; tips: Record<string, string> }
-  /** An entry does not merge onto the stack below it: the group is settled failed. */
-  | { ok: false; n: number; code: 'MERGEQ_BUILD_CONFLICT'; task_id: string; detail: string }
+  /** An entry does not merge onto the stack below it, or its branch is gone: the group is settled failed, naming it the culprit. */
+  | { ok: false; n: number; code: 'MERGEQ_BUILD_CONFLICT' | 'MERGEQ_ENTRY_MISSING'; task_id: string; detail: string }
 
 export type IntegrationInput = {
   repoRoot: string
@@ -169,12 +172,21 @@ function* commitOf(cwd: string, ref: string): GitOp<string | undefined> {
 function* buildOp(repoRoot: string, group: MergeGroup): GitOp<BuildResult> {
   const base = yield* commitOf(repoRoot, group.base)
   if (base === undefined) throw new CswarmError('GIT_FAILED', `group ${group.n}: its base ${group.base} is not a commit of ${repoRoot}`)
-  const env = { GIT_AUTHOR_DATE: group.formed_at, GIT_COMMITTER_DATE: group.formed_at }
+  // Identity and dates pinned in the environment, which outranks config: an inherited GIT_AUTHOR_* or
+  // GIT_COMMITTER_* cannot change the commits a rebuild must reproduce.
+  const env = {
+    GIT_AUTHOR_NAME: SUPERVISOR_GIT_NAME,
+    GIT_AUTHOR_EMAIL: SUPERVISOR_GIT_EMAIL,
+    GIT_AUTHOR_DATE: group.formed_at,
+    GIT_COMMITTER_NAME: SUPERVISOR_GIT_NAME,
+    GIT_COMMITTER_EMAIL: SUPERVISOR_GIT_EMAIL,
+    GIT_COMMITTER_DATE: group.formed_at,
+  }
   const tips: Record<string, string> = {}
   let stack = base
   for (const entry of group.entries) {
     const tip = yield* commitOf(repoRoot, `refs/heads/${entry.branch}`)
-    if (tip === undefined) throw new CswarmError('MERGEQ_ENTRY_MISSING', `group ${group.n}: task ${entry.task_id}'s branch ${entry.branch} is gone`)
+    if (tip === undefined) return { ok: false, n: group.n, code: 'MERGEQ_ENTRY_MISSING', task_id: entry.task_id, detail: `branch ${entry.branch} is gone` }
     const merged = yield* gitStep(repoRoot, ['merge-tree', '--write-tree', '--end-of-options', stack, tip])
     if (merged.status === 1) {
       return { ok: false, n: group.n, code: 'MERGEQ_BUILD_CONFLICT', task_id: entry.task_id, detail: merged.stdout.split('\n').slice(1).join('\n').trim().slice(0, 2_000) }
@@ -185,7 +197,11 @@ function* buildOp(repoRoot: string, group: MergeGroup): GitOp<BuildResult> {
     stack = yield* mustGit(repoRoot, [...SUPERVISOR_COMMIT_CONFIG, 'commit-tree', tree, '-p', stack, '-p', tip, '-m', message], `group ${group.n}`, env)
     tips[entry.task_id] = tip
   }
-  yield* mustGit(repoRoot, ['update-ref', '-m', `cswarm: queue ${group.n}`, `refs/heads/${group.branch}`, stack], `group ${group.n}`)
+  // Written only where nothing is, or where this very build already put it (a rerun): never over another commit.
+  const ref = `refs/heads/${group.branch}`
+  const existing = yield* commitOf(repoRoot, ref)
+  if (existing !== undefined && existing !== stack) throw new CswarmError('MERGEQ_BRANCH_DIVERGED', `group ${group.n}: ${group.branch} already names ${existing}, not the build ${stack}; it is left as it is`)
+  if (existing === undefined) yield* mustGit(repoRoot, ['update-ref', '-m', `cswarm: queue ${group.n}`, ref, stack, ''], `group ${group.n}`)
   return { ok: true, n: group.n, branch: group.branch, head: stack, tips }
 }
 
@@ -200,7 +216,9 @@ export async function milestoneHead(repoRoot: string, milestone: string, git: Gi
 /**
  * Builds the active group's integration branch: the milestone head it was formed on plus one merge
  * commit per entry, in queue order, then records MERGEQ_GROUP_BUILT. An entry that conflicts with
- * the stack below it fails the group (MERGEQ_GROUP_SETTLED fail): no branch is written. A built
+ * the stack below it, or whose branch is gone, fails the group (MERGEQ_GROUP_SETTLED fail, with that
+ * entry as `culprit`): no branch is written. A branch already naming another commit is refused
+ * (MERGEQ_BRANCH_DIVERGED) and left alone. A built
  * group returns what was recorded. Throws MERGEQ_NO_GROUP without an active group.
  */
 export async function buildIntegrationBranch(input: IntegrationInput): Promise<BuildResult> {
@@ -209,7 +227,7 @@ export async function buildIntegrationBranch(input: IntegrationInput): Promise<B
   if (group.head !== null) return { ok: true, n: group.n, branch: group.branch, head: group.head, tips: group.tips }
   const result = await journaled(input.journal, mergeQueueActivityKey(group.n, MERGEQ_BUILD_STEP), () => runGitOp(buildOp(input.repoRoot, group), input.git))
   if (result.ok) input.queue.recordBuilt(group.n, result.head, result.tips)
-  else input.queue.settle(group.n, 'fail', `${result.code}: task ${result.task_id}`)
+  else input.queue.settle(group.n, 'fail', `${result.code}: task ${result.task_id}`, result.task_id)
   return result
 }
 

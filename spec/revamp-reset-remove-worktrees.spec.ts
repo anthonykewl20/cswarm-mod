@@ -224,6 +224,16 @@ describe('reset --force --remove-worktrees: what it must never remove (#237 revi
     expect(repo.git('symbolic-ref', 'refs/heads/swarm/alias')).toBe('refs/heads/main')
   })
 
+  it('a merge queue integration branch (swarm-q/<milestone>/<n>, #54) is listed and removed', async () => {
+    const { repo } = leftovers()
+    repo.git('branch', 'swarm-q/m1/3')
+    const tip = repo.git('rev-parse', 'refs/heads/swarm-q/m1/3')
+    const cleanup = cleanupOf(await quarantineStore(repo.root, 'INVALID_BOARD: torn', { removeWorktrees: true }))
+    expect(cleanup.planned?.branches).toContainEqual({ branch: 'swarm-q/m1/3', sha: tip })
+    expect(cleanup.removed.branches.map(item => item.branch)).toContain('swarm-q/m1/3')
+    expect(gitState(repo).branches).not.toContain('swarm-q/m1/3')
+  })
+
   it('a .swarm/wt/ worktree stopped mid-rebase (clean, detached) is kept with the branch it is rebasing', async () => {
     const { repo } = leftovers()
     const path = join(repo.root, '.swarm', 'wt', 'rb')

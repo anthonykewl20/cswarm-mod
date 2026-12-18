@@ -1564,12 +1564,12 @@ function* saveWorkerBranchDiffOp(repoRoot: string, missionId: string, workerId: 
 
 /** A worktree git lists under `.swarm/wt/` (repo-relative POSIX path), with the branch it has checked out. */
 export type LeftoverWorktree = { path: string; branch: string | null; locked: boolean }
-/** The branch namespaces a run owns: its staging branch `swarm/<id>` and its workers' `swarm-wt/<id>/<worker>`. */
-const RUN_BRANCH_PREFIXES = ['refs/heads/swarm/', 'refs/heads/swarm-wt/'] as const
+/** The branch namespaces a run owns: its staging branch `swarm/<id>`, its workers' `swarm-wt/<id>/<worker>` and its merge queue's integration branches `swarm-q/<milestone>/<n>` (#54). */
+const RUN_BRANCH_PREFIXES = ['refs/heads/swarm/', 'refs/heads/swarm-wt/', 'refs/heads/swarm-q/'] as const
 const isRunBranchRef = (ref: string): boolean => RUN_BRANCH_PREFIXES.some(prefix => ref.startsWith(prefix))
 
 /**
- * A `refs/heads/swarm/*` or `refs/heads/swarm-wt/*` branch, named without `refs/heads/`, with the commit it
+ * A `refs/heads/swarm/*`, `refs/heads/swarm-wt/*` or `refs/heads/swarm-q/*` branch, named without `refs/heads/`, with the commit it
  * pointed at (to restore it by hand). `symref`: the ref a symbolic branch points to; such a branch is never deleted.
  */
 export type LeftoverBranch = { branch: string; sha: string; symref?: string }
@@ -1635,8 +1635,8 @@ async function inProgressOf(path: string, gitOptions: GitOptions): Promise<{ mar
 
 /**
  * What `reset --force --remove-worktrees` would remove: every worktree git lists strictly under
- * `<repo>/.swarm/wt/` (never the main checkout) and every `refs/heads/swarm/*` and `refs/heads/swarm-wt/*`
- * branch. Read-only. Directories under `.swarm/wt/` that git does not list, and every other branch
+ * `<repo>/.swarm/wt/` (never the main checkout) and every `refs/heads/swarm/*`, `refs/heads/swarm-wt/*` and
+ * `refs/heads/swarm-q/*` branch. Read-only. Directories under `.swarm/wt/` that git does not list, and every other branch
  * (`swarmy/*` included), are not listed. The caller must hold the board lock and have ruled out a live supervisor.
  */
 export async function listSwarmLeftovers(repoRootInput: string, gitOptions: GitOptions = {}): Promise<SwarmLeftovers> {
@@ -1755,7 +1755,7 @@ async function removeLeftoversInto(repoRoot: string, leftovers: SwarmLeftovers, 
   for (const branch of leftovers.branches) {
     const listed = still.branches.find(item => item.branch === branch.branch)
     if (!isRunBranchRef(`refs/heads/${branch.branch}`) || listed === undefined) {
-      result.kept.push({ item: branch.branch, why: 'it is no longer a swarm/* or swarm-wt/* branch' })
+      result.kept.push({ item: branch.branch, why: 'it is no longer a swarm/*, swarm-wt/* or swarm-q/* branch' })
       continue
     }
     if (branch.symref !== undefined || listed.symref !== undefined) {

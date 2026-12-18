@@ -95,7 +95,7 @@ export const MERGEQ_DEQUEUED_KIND = 'MERGEQ_DEQUEUED'
 export const MERGEQ_GROUP_FORMED_KIND = 'MERGEQ_GROUP_FORMED'
 /** The group's integration branch was built: `{ n, head, tips }` (tips: each entry's merged commit). */
 export const MERGEQ_GROUP_BUILT_KIND = 'MERGEQ_GROUP_BUILT'
-/** The group passed or failed: `{ n, outcome: 'pass' | 'fail', reason? }`. */
+/** The group passed or failed: `{ n, outcome: 'pass' | 'fail', reason?, culprit? }`. Only a built group passes; `culprit` (fail only) is the entry that failed it. */
 export const MERGEQ_GROUP_SETTLED_KIND = 'MERGEQ_GROUP_SETTLED'
 /** A settled group's integration branch was removed: `{ n }`. */
 export const MERGEQ_GROUP_CLEANED_KIND = 'MERGEQ_GROUP_CLEANED'
@@ -235,7 +235,13 @@ export type MergeGroup = {
 }
 
 /** A settled group whose integration branch is not yet removed. */
-export type MergeCleanup = { n: number; branch: string; outcome: MergeGroupOutcome }
+export type MergeCleanup = {
+  n: number
+  branch: string
+  outcome: MergeGroupOutcome
+  /** The entry known to have failed the group (a build conflict, a branch gone): the ejection's input (#58). */
+  culprit?: string
+}
 
 /** The merge queue: rebuilt only from MERGEQ_* events. */
 export type MergeQueueState = {
@@ -1031,8 +1037,15 @@ export function reduceMergeQueue(state: MergeQueueState, event: CswarmEvent): Me
       const group = activeGroup(event, state, groupNumber(event, data))
       const outcome = data.outcome
       if (outcome !== 'pass' && outcome !== 'fail') refuse(event, 'outcome: expected pass or fail')
+      if (outcome === 'pass' && group.head === null) refuse(event, `group ${group.n} was never built: it cannot pass`)
       if (data.reason !== undefined) textField(event, data, 'reason')
-      const cleanup: Record<string, MergeCleanup> = { ...state.cleanup, [String(group.n)]: { n: group.n, branch: group.branch, outcome } }
+      let culprit: string | undefined
+      if (data.culprit !== undefined) {
+        culprit = textField(event, data, 'culprit', 200)
+        if (outcome !== 'fail') refuse(event, 'culprit: only a failed group names one')
+        if (!group.entries.some(entry => entry.task_id === culprit)) refuse(event, `culprit: task ${culprit} is not in group ${group.n}`)
+      }
+      const cleanup: Record<string, MergeCleanup> = { ...state.cleanup, [String(group.n)]: { n: group.n, branch: group.branch, outcome, ...(culprit === undefined ? {} : { culprit }) } }
       if (outcome === 'pass') return next({ group: null, cleanup, group_size: Math.min(MERGEQ_GROUP_MAX, state.group_size + 1) })
       return next({ group: null, cleanup, waiting: [...group.entries, ...state.waiting], group_size: Math.max(1, Math.floor(state.group_size / 2)) })
     }

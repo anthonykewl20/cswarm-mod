@@ -419,7 +419,9 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'WORKER_ATTEMPT_REUSED',
     // #52: a reconciler tick that keeps writing or starting past its round guard (a reconciler bug).
     'RECONCILE_NO_FIXPOINT',
-    // #54: an integration branch asked for with no active merge queue group (a caller bug).
+    // #54: an integration branch asked for with no active merge queue group (a caller bug), or one
+    // whose branch already names another commit (something else wrote the queue's ref; it is left alone).
+    'MERGEQ_BRANCH_DIVERGED',
     'MERGEQ_NO_GROUP',
     'SUPERVISOR_UNEXPECTED_EXIT',
     // Gate pipeline (supervisor/gates/pipeline.ts): a gate that threw an error whose code this table
