@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
+import { journalKey, openJournal } from '../supervisor/kernel/journal'
 import { openEventLog, readEventLog } from '../supervisor/kernel/log'
 import type { EventLog } from '../supervisor/kernel/log'
 import { project } from '../supervisor/kernel/project'
@@ -217,5 +218,28 @@ describe('#66 review fixes', () => {
     const shape = await refused([{ number: 7, acceptance: ['first item'] }], { tasks: [{ ...task(7), acceptance: [0, 1] as number[] }] })
     expect(shape.codes).toEqual(['INVALID_BATCH_PLAN', 'INVALID_BATCH_PLAN'])
     expectNames(shape.reasons, 't7', 'acceptance')
+  })
+})
+
+describe('#66 a ticket with no tasks is never complete', () => {
+  it('a log from before #66 with a two-ticket batch of untagged tasks marks no ticket DONE while its work runs', async () => {
+    const clock = fakeClock()
+    const { dir, log } = seeded([{ number: 1 }, { number: 2 }], clock)
+    // The plan as a pre-#66 reconciler recorded it: no task names a ticket (checkPlan refuses this today).
+    openMilestoneModel(log, readEventLog(dir)).assignBatch([1, 2], 'B1')
+    const legacy: BatchPlanResult = { tasks: [{ task_id: 'u1', edit_targets: ['src/f1.ts'] }, { task_id: 'u2', edit_targets: ['src/f2.ts'] }] }
+    await openJournal(log).withIntent(journalKey('B1', 1, 'plan'), () => legacy)
+    const acts = activities(() => legacy, [])
+    const run = acts.runTask
+    acts.runTask = async (input, ctx) => (input.task_id === 'u2' ? new Promise(() => undefined) : run(input, ctx))
+    const r = openReconciler({ log, activities: acts, clock })
+    for (let i = 0; i < 20; i++) {
+      r.tick()
+      await flush()
+    }
+    log.close()
+    const tasks = project(readEventLog(dir)).task_states
+    expect([tasks.u1?.status, tasks.u2?.status]).toEqual(['MERGED', 'RUNNING'])
+    expect([ticketStatus(dir, 1), ticketStatus(dir, 2)]).toEqual(['RUNNING', 'RUNNING'])
   })
 })

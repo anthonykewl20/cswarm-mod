@@ -994,6 +994,8 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     for (const ticket of Object.values(ledgerOf().tickets)) {
       if ((ticket.status !== 'RUNNING' && ticket.status !== 'IN_QUEUE') || ticket.batch === null || !plannedBatches.has(ticket.batch)) continue
       const statuses = tasksOfTicket(ticket).map(task => current[task.task_id]?.status)
+      // #66: a ticket no task counts for (a batch planned before coverage, its tasks all untagged) is never complete: it stays as it is.
+      if (statuses.length === 0) continue
       if (statuses.includes('QUARANTINED')) moveTicket(ticket.number, 'QUARANTINED', 'a task was quarantined')
       else if (statuses.includes('NEEDS_USER')) moveTicket(ticket.number, 'NEEDS_USER', 'a task needs the user')
       else if (statuses.every(status => status === 'MERGED')) {
