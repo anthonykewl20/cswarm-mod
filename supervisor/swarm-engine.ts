@@ -386,6 +386,8 @@ export type SwarmEngineOptions = {
   gitOptions?: GitOptions
   /** E10.6 (#29): the batch's verify calibration (runner, checkout helpers); tests inject fakes. */
   verifyCalibration?: Partial<CalibrationDeps>
+  /** #201: a calibration's bounded wait for running verify and mutation runs (default CALIBRATION_EXCLUSIVE_WAIT_MS). */
+  verifyCalibrationWaitMs?: number
   /**
    * E10.6 (#29): the clock that times the gate's own verify run (a spec seam for a loaded machine).
    * That timing sizes the gate's timeouts (with the calibration, the longer wins) and stands in for
@@ -772,6 +774,7 @@ export class SwarmEngine {
   /** E10.6 (#29): each verify_cmd's calibrated baseline (median of 3 on a throwaway checkout) and the calibration lock. */
   private readonly verifyBaselines = new VerifyBaselineStore()
   private readonly verifyCalibration: Partial<CalibrationDeps> | undefined
+  private readonly verifyCalibrationWaitMs: number | undefined
   private readonly verifyClock: () => number
   /** '' for a first run; '-rerun1' for the one re-run of a stopped wave (rerunFailed). */
   private runSuffix = ''
@@ -813,6 +816,7 @@ export class SwarmEngine {
     this.planningAttemptTimeoutMs = options.planningAttemptTimeoutMs ?? PLANNING_ATTEMPT_TIMEOUT_MS
     this.fixedMutantCap = options.mutantCap
     this.verifyCalibration = options.verifyCalibration
+    this.verifyCalibrationWaitMs = options.verifyCalibrationWaitMs
     this.verifyClock = options.verifyClock ?? Date.now
     this.gate = new SpawnGate({ repoRoot: this.repoRoot, ...(options.policyPath === undefined ? {} : { policyPath: options.policyPath }) })
     if (options.signal?.aborted === true) this.controller.abort('ABORTED')
@@ -2417,10 +2421,12 @@ export class SwarmEngine {
         logDir: join(this.repoRoot, '.swarm', 'logs'),
         signal: this.controller.signal,
         ...(this.verifyCalibration === undefined ? {} : { deps: this.verifyCalibration }),
+        ...(this.verifyCalibrationWaitMs === undefined ? {} : { exclusiveWaitMs: this.verifyCalibrationWaitMs }),
         onRecord: record =>
           this.transact(draft => {
-            // A gate-time calibration runs beside sibling workers: its median may include their load.
-            const when = 'worktree' in source ? ' (at gate time, may include sibling load)' : ''
+            // #201: whether a sibling's verify or mutation run overlapped it is the record's own part
+            // (`exclusive` or `loaded (N …)`); this only says where it ran.
+            const when = 'worktree' in source ? ' (at gate time)' : ''
             draft.decisions.push({ at: this.now().toISOString(), by: 'supervisor', decision: oneLine(`${describeBaseline(record)}${when}`, 600) })
           }),
       })
@@ -4006,9 +4012,9 @@ export class SwarmEngine {
       // A gatefix pass starts its task's mutant row afresh: the first attempt's counts never linger.
       if (isGatefixRun(runId) && (this.ledger().mutant_results ?? []).some(item => item.scope_id === taskId)) this.recordTaskMutants(taskId, runId, facts)
       // E10.6 (#29): the mutant cap comes from the calibrated baseline, never this run's timing; a command
-      // with none yet (its test file is new) is calibrated now in a copy of the worker's tree. That
-      // gate-time calibration is serialised only against other calibrations: sibling workers may still
-      // load the machine while it runs, so its median can include their load (its decision says so).
+      // with none yet (its test file is new) is calibrated now in a copy of the worker's tree. #201: it
+      // holds the run gate exclusively, so no sibling verify or mutation run starts while it runs; one
+      // still going after the bounded wait makes it loaded (its decision says exclusive or loaded).
       // The timeouts take the longer of the calibration and this run.
       const gated = devopsOnly === undefined && role !== 'fix_worker'
       if (gated && gateUsesVerifyBaseline({ packet, mode, constraints: board.mission.constraints, fixedMutantCap: this.fixedMutantCap })) {

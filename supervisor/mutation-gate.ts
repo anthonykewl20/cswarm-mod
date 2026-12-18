@@ -692,10 +692,12 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
   const chosen = input.stratified === true ? input.sites.slice(0, input.maxMutants ?? STRATIFIED_MAX_MUTANTS) : selectMutants(input.sites, input.maxMutants ?? MUTATION_MAX_MUTANTS)
   const budget = input.budgetMs ?? MUTATION_TOTAL_BUDGET_MS
   const started = now()
+  // #201: time a run spent waiting on the run gate (behind a sibling's calibration) is no mutant's time.
+  let gateWaitMs = 0
   const perMutant = input.mutantTimeoutMs ?? mutantTimeoutMs(input.baselineMs)
   for (const [n, site] of chosen.entries()) {
     if (input.signal?.aborted === true) break
-    const remaining = budget - (now() - started)
+    const remaining = budget - (now() - started - gateWaitMs)
     if (remaining < MUTANT_TIMEOUT_MIN_MS) {
       report.budgetExhausted = true
       break
@@ -713,6 +715,7 @@ async function mutate(input: MutateInput, report: MutationReport): Promise<void>
       }),
     )
     if (run === undefined) continue
+    gateWaitMs += run.gateWaitMs ?? 0
     // #140: a mutant run that wrote into a linked dependency dir is refused, never counted as a kill.
     refuseDependencyWrite(run)
     if (run.aborted) break
