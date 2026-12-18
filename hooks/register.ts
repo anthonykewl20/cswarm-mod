@@ -70,6 +70,19 @@ const PLAN_WAIT_MS = 15 * 60_000
 const FOLLOW_POLL_MS = 1_000
 /** #83: how often the watchdog looks at the run on screen (the UI atom; the CLI only once a heartbeat is late). */
 const WATCHDOG_MS = 1_000
+/**
+ * #83: how old the last heartbeat read may be before the watchdog asks the CLI. A beat is read up
+ * to one poll after it is written and judged up to one tick late, so the threshold is two heartbeats
+ * less both: a supervisor killed at any moment is checked within SUPERVISOR_STALE_MS of its death
+ * (plus the status call). A live one beats every 5 s and is read within 6 s, under the 8 s threshold.
+ */
+const HEARTBEAT_LATE_MS = SUPERVISOR_STALE_MS - FOLLOW_POLL_MS - WATCHDOG_MS
+/**
+ * #83: checks in a row that could not confirm either way (a failed or error-shaped `status`) before
+ * the run is ended anyway, one check per heartbeat period: about a minute. A live supervisor can
+ * miss heartbeats for long inside a synchronous git or spawn call, so one bad answer never ends it.
+ */
+const UNCONFIRMED_CHECKS_MAX = 12
 
 /**
  * The tools a strict Main Chat keeps (besides every cswarm-mod tool and every third-party MCP
@@ -663,28 +676,36 @@ async function follow($: Dollar, run: LiveRun): Promise<void> {
 // ---------------------------------------------------------------------------------------------
 // #83 (design §3.10, audit F6 / F8): liveness, the watchdog and the abort's SIGKILL escalation
 
-/** `status --json` as the watchdog reads it: whether a supervisor's pid and start ticks live (run stream or board). */
-type Liveness = { alive: boolean; json: Record<string, unknown> }
+/**
+ * `status --json` as the watchdog reads it. `alive`: the run stream's or the board's supervisor
+ * lives (pid and start ticks). `dead`: a good answer in which both say not alive, the only proof of
+ * a death. `unconfirmed`: anything else (the CLI failed, answered an error, or left a field out).
+ */
+type Liveness = { verdict: 'alive'; json: Record<string, unknown> } | { verdict: 'dead'; json: Record<string, unknown> } | { verdict: 'unconfirmed'; why: string }
 
-/** The supervisor's liveness by its pid and start ticks; null when the CLI cannot say (unconfirmed: read as gone, as #82 did). */
-async function supervisorLiveness($: Dollar): Promise<Liveness | null> {
+async function supervisorLiveness($: Dollar): Promise<Liveness> {
+  let why: string
   try {
     const cwd = await cwdOf($)
     const out = await cli($, cwd, ['status', '--repo', cwd, '--json'])
     const json = out.json
-    if (json === null) throw new Error(`status answered no JSON (exit ${out.exitCode})`)
-    const runStream = isRecord(json.run_stream) ? json.run_stream : null
-    return { alive: runStream?.alive === true || json.supervisorAlive === true, json }
+    const runStream = isRecord(json?.run_stream) ? json.run_stream : null
+    if (json !== null && (runStream?.alive === true || json.supervisorAlive === true)) return { verdict: 'alive', json }
+    if (json !== null && out.exitCode === 0 && json.ok !== false && runStream?.alive === false && json.supervisorAlive === false) return { verdict: 'dead', json }
+    why = json === null ? `status answered no JSON (exit ${out.exitCode})` : json.ok === false ? `status refused: ${errorOf(json).code}` : 'status left out the run stream or the board'
   } catch (error) {
-    recordSwallowed($, 'mod_error', `cswarm · watchdog: the liveness check failed: ${messageOf(error)}`)
-    return null
+    why = messageOf(error)
   }
+  recordSwallowed($, 'mod_error', `cswarm · watchdog: the liveness check could not confirm: ${why}`)
+  return { verdict: 'unconfirmed', why }
 }
 
 let watchdog: { cancel: () => void } | null = null
 let watchdogBusy = false
-/** When the watchdog last asked the CLI about a run nobody follows (one check per heartbeat period). */
+/** When the watchdog last asked the CLI (one check per heartbeat period at most). */
 let watchdogCheckedAtMs: number | null = null
+/** Checks in a row that answered `unconfirmed` (reset by any heartbeat or confirmed answer). */
+let unconfirmedChecks = 0
 let escalation: { cancel: () => void } | null = null
 /** Set while finishAbort runs: the escalation timer and the watchdog never run `abort --kill` twice. */
 let finishingAbort = false
@@ -731,22 +752,29 @@ async function watchdogTick($: Dollar): Promise<void> {
     if (launching || attached !== null) return
     const now = await $.clock.now()
     const run = live
-    if (run !== null ? now - run.aliveAtMs < SUPERVISOR_STALE_MS : watchdogCheckedAtMs !== null && now - watchdogCheckedAtMs < SUPERVISOR_HEARTBEAT_MS) return
+    if (run !== null && now - run.aliveAtMs < HEARTBEAT_LATE_MS) {
+      unconfirmedChecks = 0
+      return
+    }
+    if (watchdogCheckedAtMs !== null && now - watchdogCheckedAtMs < SUPERVISOR_HEARTBEAT_MS) return
     watchdogCheckedAtMs = now
     const liveness = await supervisorLiveness($)
     if (live !== run) return
-    if (liveness?.alive === true) {
+    if (liveness.verdict === 'alive') {
       // A live pid with late heartbeats is a busy event loop, not a death.
+      unconfirmedChecks = 0
       if (run !== null) run.aliveAtMs = now
       else await adoptRun($, liveness.json)
       return
     }
-    // Gone, or no check answered: two heartbeats late and unconfirmed, the run is not running.
-    const why = liveness === null ? 'no liveness check answered' : 'its process is gone'
+    // Only a confirmed death ends the run at once; checks that cannot say end it after about a minute.
+    if (liveness.verdict === 'unconfirmed' && ++unconfirmedChecks < UNCONFIRMED_CHECKS_MAX) return
+    unconfirmedChecks = 0
+    const why = liveness.verdict === 'dead' ? 'its process is gone' : `${UNCONFIRMED_CHECKS_MAX} checks could not confirm it (${liveness.why})`
     if ((await read($, ui)).phase === 'ABORTING') await finishAbort($)
     else if (run !== null) await onExit($, run, { code: null, signal: null }, `no heartbeat for ${Math.round((now - run.aliveAtMs) / 1000)} s and ${why}${run.readError === null ? '' : `; the run stream read failed: ${run.readError}`}`)
     else {
-      const board = liveness === null ? null : boardOf(liveness.json)
+      const board = liveness.verdict === 'dead' ? boardOf(liveness.json) : null
       await update($, control, current => ({ ...current, runningMissionId: null }))
       await endUnfollowedRun($, await cwdOf($), board, board?.run_id ?? null)
     }
@@ -813,7 +841,7 @@ async function finishAbortLatched($: Dollar): Promise<void> {
     const json = out.json
     killed = Array.isArray(json?.killed) ? json.killed.length : 0
     const survived = Array.isArray(json?.survived) ? json.survived.map(String) : []
-    if (survived.length > 0) note = `cswarm · pid ${survived.join(', ')} outlived SIGKILL; check it with ps`
+    if (survived.length > 0) note = `cswarm · ${survived.slice(0, 4).join(', ')} outlived SIGKILL; check with ps`
     else if (killed > 0) note = `cswarm · the supervisor ignored SIGTERM ${ABORT_KILL_AFTER_MS / 1000} s: SIGKILL sent, run aborted`
     else if (json === null || out.exitCode !== 0) note = `cswarm · abort recovery: ${errorOf(json).code}`
   } catch (error) {
@@ -829,6 +857,7 @@ async function finishAbortLatched($: Dollar): Promise<void> {
     attached = null
     await update($, control, current => ({ ...current, runningMissionId: null }))
   }
+  // ABORTING ends even when `survived` is not empty: the note logged below names what outlived SIGKILL.
   if ((await read($, ui)).phase === 'ABORTING') await dispatch($, { type: 'ABORT_COMPLETED', at })
   if (note !== null) $.ui.log(note)
 }

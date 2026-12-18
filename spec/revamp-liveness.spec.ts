@@ -3,7 +3,12 @@
 // watchdog, the escalation timer, /swarm-reset while ABORTING) is driven in tests/mod-shell.test.ts.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { initBoard, isProcessAlive, readBoard } from '../supervisor/board-store'
+import { spawn } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { initBoard, isProcessAlive, processStartTicks, readBoard } from '../supervisor/board-store'
+import { VERIFY_GROUP_SCHEMA, verifyGroupDir } from '../supervisor/runtime/verify-activity'
 import { main } from '../supervisor/cli'
 import { HEARTBEAT_KIND, launchDetached, openRunStream, prepareRunStream, readRunStream, runStreamSupervisor } from '../supervisor/run-stream'
 import { readEventLog } from '../supervisor/kernel/log'
@@ -99,13 +104,72 @@ describe('abort --kill (#83, audit F6)', () => {
       const signals: string[] = []
       let waits = 0
       const run = await cli(['abort', '--repo', root, '--kill', '--json'], { killGroup: (target, signal) => void signals.push(`${signal}:${target}`), sleep: async () => void (waits += 1) })
-      expect([run.code, run.out[0]?.survived, run.out[0]?.status, signals]).toEqual([0, [pid], 'ABORTING', [`SIGKILL:${pid}`]])
+      expect([run.code, run.out[0]?.survived, run.out[0]?.status, signals]).toEqual([0, [`pid ${pid}`], 'ABORTING', [`SIGKILL:${pid}`]])
       // 5 s at 100 ms a look: the wait ends.
       expect(waits).toBe(50)
       expect(readBoard(root).status).toBe(before)
     } finally {
       process.kill(-pid, 'SIGKILL')
       await untilDead(pid)
+    }
+  })
+})
+
+describe('abort --kill reaps the run\'s recorded verify groups before the recovery (#83, #22)', () => {
+  const deadPid = async () => {
+    const proc = spawn('true', [], { stdio: 'ignore' })
+    await new Promise(resolve => proc.on('exit', resolve))
+    return proc.pid as number
+  }
+  /** A verify command's process group the killed supervisor left running, recorded in #22's journal. */
+  const recordedGroup = async (root: string): Promise<number> => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => undefined, 60_000)'], { detached: true, stdio: 'ignore' })
+    child.unref()
+    const pgid = child.pid as number
+    const dir = verifyGroupDir(root)
+    mkdirSync(dir, { recursive: true })
+    const record = { schema: VERIFY_GROUP_SCHEMA, pgid, marker: 'a'.repeat(32), leader_start_ticks: processStartTicks(pgid), owner_pid: await deadPid(), cmd: 'npm test', cwd: root, log_path: join(root, 'verify.log'), started_at: AT }
+    writeFileSync(join(dir, `${pgid}.json`), `${JSON.stringify(record)}\n`)
+    return pgid
+  }
+  const groupAlive = (pgid: number) => {
+    try {
+      process.kill(-pgid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const shortSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, Math.min(ms, 5)))
+
+  it('a recorded live verify group is killed with the supervisor, then the run is recovered', async () => {
+    const root = repo()
+    const pid = stubborn(root)
+    const pgid = await recordedGroup(root)
+    try {
+      await initBoard({ repoRoot: root, mission: missionOf(anchorOf(['OC-1'], [])), supervisor_pid: pid })
+      const run = await cli(['abort', '--repo', root, '--kill', '--json'], { sleep: shortSleep })
+      expect([run.code, run.out[0]?.verify_groups_killed, run.out[0]?.survived, run.out[0]?.status]).toEqual([0, [pgid], [], 'ABORTED'])
+      expect(groupAlive(pgid)).toBe(false)
+    } finally {
+      for (const group of [pid, pgid]) if (groupAlive(group)) process.kill(-group, 'SIGKILL')
+    }
+  })
+
+  it('a recorded verify group that survives is named in `survived`, and nothing is cleaned under it', async () => {
+    const root = repo()
+    const pid = stubborn(root)
+    const pgid = await recordedGroup(root)
+    try {
+      await initBoard({ repoRoot: root, mission: missionOf(anchorOf(['OC-1'], [])), supervisor_pid: pid })
+      const before = readBoard(root).status
+      // The supervisor's group takes the SIGKILL; the verify group's never arrives.
+      const killGroup = (target: number, signal?: NodeJS.Signals) => void (target === pid ? process.kill(-target, signal) : undefined)
+      const run = await cli(['abort', '--repo', root, '--kill', '--json'], { killGroup, sleep: shortSleep })
+      expect([run.code, run.out[0]?.verify_groups_killed, run.out[0]?.survived, run.out[0]?.status]).toEqual([0, [pgid], [`group ${pgid}`], 'ABORTING'])
+      expect(readBoard(root).status).toBe(before)
+    } finally {
+      for (const group of [pid, pgid]) if (groupAlive(group)) process.kill(-group, 'SIGKILL')
     }
   })
 })

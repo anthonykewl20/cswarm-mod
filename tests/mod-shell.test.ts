@@ -128,6 +128,10 @@ type CliAnswer = { exitCode?: number; json: unknown; throws?: string }
 type Piece = { raw: unknown } | { logTail: string } | { unreadable: number } | { exit: { code: number | null; signal: string | null } }
 /** #82: how often the Mod reads the run stream (hooks/register.ts FOLLOW_POLL_MS). */
 const FOLLOW_POLL_MS = 1_000
+/** #83: a live supervisor beats every SUPERVISOR_HEARTBEAT_MS: one read in five takes a heartbeat in. */
+const READS_PER_HEARTBEAT = SUPERVISOR_HEARTBEAT_MS / FOLLOW_POLL_MS
+/** #83: hooks/register.ts HEARTBEAT_LATE_MS: two heartbeats less one poll and one watchdog tick (both 1 s). */
+const HEARTBEAT_LATE_MS = SUPERVISOR_STALE_MS - 2_000
 
 /**
  * The engine beneath cswarm-mod, recorded: every CLI run (answered per subcommand), the detached
@@ -190,7 +194,7 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
       const events = stream.records.filter(record => record.seq > since)
       const skipped = stream.unreadable
       stream.unreadable = 0
-      const page = { ok: true, events, last_seq: events.at(-1)?.seq ?? since, more: false, skipped, heartbeats: alive && stream.beating ? 1 : 0, alive, pid: alive ? 4242 : null, ...(alive || stream.logTail === '' ? {} : { log_tail: stream.logTail.trim() }) }
+      const page = { ok: true, events, last_seq: events.at(-1)?.seq ?? since, more: false, skipped, heartbeats: alive && stream.beating && sinces.length % READS_PER_HEARTBEAT === 0 ? 1 : 0, alive, pid: alive ? 4242 : null, ...(alive || stream.logTail === '' ? {} : { log_tail: stream.logTail.trim() }) }
       return { value: { exitCode: 0, stdout: `${canonicalJson(page)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     const answer: CliAnswer = answers[sub] ?? (sub === 'status' ? { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false } } : { json: { ok: true } })
@@ -981,10 +985,10 @@ describe('zero-token commands and pane controls', () => {
     await slash($, 'approve')
     const statusChecks = () => cliOf(h.runs).filter(sub => sub === 'status').length
     const atLaunch = statusChecks()
-    // 31 s of failed reads and so no heartbeat: the watchdog asks status once per two heartbeats; it says alive, so the run goes on.
+    // 31 s of failed reads and so no heartbeat: the watchdog asks status each time the last sign of life is late; it says alive, so the run goes on.
     for (let i = 0; i < 31; i++) await h.clock.advance(1_000)
     await h.clock.settle()
-    expect([statusChecks() - atLaunch, h.prompts.length]).toEqual([Math.floor(31_000 / SUPERVISOR_STALE_MS), 1])
+    expect([statusChecks() - atLaunch, h.prompts.length]).toEqual([Math.floor(31_000 / HEARTBEAT_LATE_MS), 1])
     // Now nothing confirms it: one SUPERVISOR_UNEXPECTED_EXIT naming the read error, two heartbeats after the last sign of life.
     answers.status = { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, run_stream: { last_seq: 0, alive: false } } }
     for (let i = 0; i < SUPERVISOR_STALE_MS / 1_000; i++) await h.clock.advance(1_000)
@@ -2569,21 +2573,50 @@ describe('#83 liveness from the heartbeat, a watchdog, and SIGTERM -> SIGKILL es
   }
   const abortArgs = (h: ReturnType<typeof harness>) => h.runs.filter(argv => argv[2] === 'abort').map(argv => argv.slice(3))
 
-  test('kill the supervisor while its stream cannot be read: the UI leaves RUNNING two heartbeats after the last one, and Main Chat unlocks', async ($, on) => {
+  test('kill the supervisor while its stream cannot be read: the UI leaves RUNNING within two heartbeats of the death (plus one status call), and Main Chat unlocks', async ($, on) => {
     const answers: Partial<Record<string, CliAnswer>> = { 'validate-mission': proposeOk, 'check-approval': approvalOk, status: gone }
     const h = harness(on, answers)
     reached(on)
     on('fs.read', () => ({ deny: 'ENOENT' }))
     await launched($, h)
-    // The last heartbeat was read; then the supervisor is killed and every read fails.
+    // Killed just after a heartbeat was read (the longest wait); from then on every read fails.
+    for (let i = 0; i < READS_PER_HEARTBEAT && h.sinces.length % READS_PER_HEARTBEAT !== 0; i++) await h.clock.advance(FOLLOW_POLL_MS)
+    await h.clock.settle()
     answers.events = { throws: 'EVENTS_FAULT', json: null }
-    await h.feed({ exit: { code: null, signal: 'SIGKILL' } })
-    await elapse(h, SUPERVISOR_STALE_MS - 2_000)
+    h.stream.alive = false
+    // Reads and ticks run in phase here, so the poll's and the tick's slack go unused: the check comes at HEARTBEAT_LATE_MS.
+    await elapse(h, HEARTBEAT_LATE_MS - 1_000)
     expect(await editOutcome($)).toBe(RUNNING)
-    await elapse(h, 2_000)
+    await elapse(h, 1_000)
     expect(await editOutcome($)).toBe(ENGINE)
     expect(h.prompts).toHaveLength(2)
     expectNames(h.prompts[1]?.text, 'SUPERVISOR_UNEXPECTED_EXIT', 'EVENTS_FAULT')
+  })
+
+  test('a failed or error-shaped status is unconfirmed, never a death: the run is held through 11 such checks and ends at the 12th', async ($, on) => {
+    const answers: Partial<Record<string, CliAnswer>> = { 'validate-mission': proposeOk, 'check-approval': approvalOk, status: pidAlive }
+    const h = harness(on, answers)
+    reached(on)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await launched($, h)
+    const statusChecks = () => cliOf(h.runs).filter(sub => sub === 'status').length
+    const atStop = statusChecks()
+    // A long synchronous step: no heartbeat, and every status answer is one that cannot confirm either way.
+    h.stream.beating = false
+    const shapes: CliAnswer[] = [{ exitCode: 1, json: { ok: false, error: { code: 'IO_ERROR', message: 'status failed' } } }, { throws: 'STATUS_TIMEOUT', json: null }, { json: { hasBoard: false, isOrphaned: false } }]
+    const until = async (checks: number) => {
+      for (let i = 0; i < 200 && statusChecks() - atStop < checks; i++) {
+        answers.status = shapes[(statusChecks() - atStop) % shapes.length]
+        await h.clock.advance(1_000)
+      }
+      await h.clock.settle()
+      await h.clock.settle()
+    }
+    await until(11)
+    expect([statusChecks() - atStop, await editOutcome($), h.prompts.length]).toEqual([11, RUNNING, 1])
+    await until(12)
+    expect(await editOutcome($)).toBe(ENGINE)
+    expectNames(h.prompts[1]?.text, 'SUPERVISOR_UNEXPECTED_EXIT')
   })
 
   test('heartbeats spare the CLI; once they stop, the pid and start ticks decide, and a live pid keeps the run', async ($, on) => {

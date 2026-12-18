@@ -69,6 +69,7 @@ import { thrownText } from '../shared/safe-json'
 import { approvedMission, checkApproval, modStatus, proposeMission, unwrapProposal } from './mod-bridge'
 import { SwarmEngine, requestAbort, statusReport } from './swarm-engine'
 import { SdkAgentTransport } from './transport'
+import { reapLeftoverVerifyGroups, verifyGroupDir } from './runtime/verify-activity'
 import { launchDetached, openRunStream, prepareRunStream, readRunStream, runStreamState, runStreamSupervisor } from './run-stream'
 import type { DetachedSpawn } from './run-stream'
 import type { AgentTransport } from './transport'
@@ -379,28 +380,54 @@ function liveSupervisors(repoRoot: string): number[] {
   return [...new Set(pids.filter((pid): pid is number => pid !== undefined && pid !== process.pid))]
 }
 
+/** Whether any process is left in group `pgid` (a signal 0 to the group; EPERM: someone's, so alive). */
+function isGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: string }).code === 'EPERM'
+  }
+}
+
+/** Polls `left` until it answers none, at most KILL_WAIT_MS; answers what is still left. */
+async function waitUntilNone<T>(left: () => T[], sleep: (ms: number) => Promise<void>): Promise<T[]> {
+  let still = left()
+  for (let waited = 0; still.length > 0 && waited < KILL_WAIT_MS; waited += KILL_POLL_MS) {
+    await sleep(KILL_POLL_MS)
+    still = left()
+  }
+  return still
+}
+
 /**
  * #83 (audit F6): `abort --kill`, the Mod's escalation once an aborted supervisor outlived its SIGTERM.
- * SIGKILL to each live supervisor's process group, a bounded wait for them to be gone, then the run
- * is ended as an orphaned one (requestAbort: partial diffs saved, worktrees removed, board ABORTED).
- * A supervisor still alive after the wait is named in `survived`, and nothing is cleaned under it.
+ * SIGKILL to each live supervisor's process group and a bounded wait for them to be gone. Then the
+ * verify groups the run recorded (#22's journal, `.swarm/verify-groups/`) are reaped by
+ * reapLeftoverVerifyGroups, which kills only a group positively identified as the recorded one, with
+ * a bounded wait for them too. Only then is the run ended as an orphaned one (requestAbort: partial
+ * diffs saved, worktrees removed, board ABORTED). Whatever is still alive after a wait (`pid N`, or
+ * `group N` for a verify group, also one whose recorded owner still runs) is named in `survived`,
+ * and nothing is cleaned under it.
  */
 async function killAndRecover(repoRoot: string, deps: CliDeps): Promise<Record<string, unknown>> {
+  const signal = deps.killGroup ?? signalGroup
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
   const killed = liveSupervisors(repoRoot)
   for (const pid of killed) {
     try {
-      ;(deps.killGroup ?? signalGroup)(pid, 'SIGKILL')
+      signal(pid, 'SIGKILL')
     } catch {
       // It may have exited between the check and the signal.
     }
   }
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
-  let survived = liveSupervisors(repoRoot)
-  for (let waited = 0; survived.length > 0 && waited < KILL_WAIT_MS; waited += KILL_POLL_MS) {
-    await sleep(KILL_POLL_MS)
-    survived = liveSupervisors(repoRoot)
-  }
-  const base = { killed, survived }
+  const supervisors = await waitUntilNone(() => liveSupervisors(repoRoot), sleep)
+  if (supervisors.length > 0) return { status: 'ABORTING', signalled: true, killed, survived: supervisors.map(pid => `pid ${pid}`) }
+  // The supervisor is gone, so every record it left names a dead owner: the reaper kills those groups.
+  const reap = reapLeftoverVerifyGroups(verifyGroupDir(repoRoot), pgid => signal(pgid, 'SIGKILL'))
+  const groups = await waitUntilNone(() => reap.killed.filter(isGroupAlive), sleep)
+  const survived = [...groups, ...reap.live].map(pgid => `group ${pgid}`)
+  const base = { killed, verify_groups_killed: reap.killed, survived }
   if (survived.length > 0) return { status: 'ABORTING', signalled: true, ...base }
   try {
     return { ...(await requestAbort(repoRoot)), ...base }

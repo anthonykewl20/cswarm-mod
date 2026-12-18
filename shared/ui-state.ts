@@ -291,7 +291,7 @@ export const ABORT_LATCH_MS = 4_000
  * its pid and start ticks still name a live process; never from this atom alone.
  */
 export const SUPERVISOR_HEARTBEAT_MS = 5_000
-/** #83: two heartbeats with none: the watchdog asks for the supervisor's pid and start ticks. */
+/** #83: the bound on noticing a dead supervisor, from its death: two heartbeats, plus one `status` call. */
 export const SUPERVISOR_STALE_MS = 2 * SUPERVISOR_HEARTBEAT_MS
 /** #83 (audit F6): how long an aborted supervisor has after SIGTERM before its group gets SIGKILL. */
 export const ABORT_KILL_AFTER_MS = 30_000
