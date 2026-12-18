@@ -92,22 +92,18 @@ import {
   withBoardLock,
   writeBoardAtomic,
 } from './board-store'
-import {
-  ANTI_SLACK_CODES,
-  addedLinesOfDiff,
-  addedLinesOfNewFile,
-  anchorPermitsPlaceholders,
-  constraintsWaiveGate,
-  detectVacuousVerify,
-  isTestFilePath,
-  isTestRunnerCommand,
-  isUnverifiedFinalEdit,
-  readLogForScan,
-  scanStubMarkers,
-} from './anti-slack'
-import type { AddedLine } from './anti-slack'
+import { ANTI_SLACK_CODES, addedLinesOfTargets, constraintsWaiveGate, isTestFilePath, isTestRunnerCommand, isUnverifiedFinalEdit, readLogForScan, readUnder } from './anti-slack'
+import type { StubHit } from './anti-slack'
 import { VerifyBaselineStore, calibrateVerifyBaseline, describeBaseline, gateBaselineMs, gateTimeoutBaselineMs } from './gates/calibrate'
 import type { CalibrationDeps, CalibrationSource } from './gates/calibrate'
+import { finalEditGate } from './gates/final-edit'
+import type { Fail, Gate, GateTask } from './gates/gate'
+import { lintGate } from './gates/lint'
+import { runGates } from './gates/pipeline'
+import type { GateJournal } from './gates/pipeline'
+import { stubGate } from './gates/stub'
+import { tamperGate } from './gates/tamper'
+import { vacuousGate } from './gates/vacuous'
 import { blockerReceipt, capResultPacket, truncateDeterministic } from './circuit-breaker'
 import type { CappedResult } from './circuit-breaker'
 import { DEFAULT_TIMEOUT_MS, runDeterministicCommand, stripVerifyNoise, toolchainEnv } from './deterministic-runner'
@@ -124,7 +120,8 @@ import { HANDOFF_MAX_PASSES, HANDOFF_REMAINING_MAX_CHARS, handoffReceipt, handof
 import { validateMission } from './mission-validate'
 import type { RedCheckResult } from './mutation-gate'
 import { MUTANT_TIMEOUT_MAX_MS, STRATIFIED_BUDGET_MS, adaptiveMutantCap, redCheckTimeoutMs, changedEditTargets, findMutationSites, opaqueLinesOf, restoreFiles, runMicroMutation, runRedOnBaseCheck, selectStratifiedMutants, siteLabel, snapshotFiles, testFilesOf } from './mutation-gate'
-import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, scanTestTamper, wiringLogicMarkers } from './verification-hardening'
+import { NO_TESTS_SELECTED, breakingTestEditsAllowed, changedBetween, formatHits, replaySplit, runBaseRegressionReplay, wiringLogicMarkers } from './verification-hardening'
+import type { LineHit } from './verification-hardening'
 import {
   BOUNDED_ADVICE,
   VERIFY_LEDGER_HEADER,
@@ -151,7 +148,7 @@ import {
 import type { RowStatus, RunLine, VerifyRow } from './verify-ledger'
 import { isVerifyOutputPath, VERIFY_LEDGER_PATH } from '../shared/verify-paths'
 import { missionAnchorTexts } from '../shared/breaking-edits'
-import { MONOLITH_SLICE_TOKENS, estimateTokensOfBytes, fixEditSlices, formatSliceRanges, hunksOutsideSlices } from '../shared/edit-slices'
+import { MONOLITH_SLICE_TOKENS, estimateTokensOfBytes, fixEditSlices } from '../shared/edit-slices'
 import { buildSymbolMap } from '../shared/symbol-index'
 import type { EditSlice, EditSlices, Hunk } from '../shared/edit-slices'
 import { DIRECT_PLANNER_DECISION, directPlanTask } from './direct-planner'
@@ -3945,31 +3942,36 @@ export class SwarmEngine {
     if (logPath !== undefined) probe.verifyLog = relative(this.repoRoot, logPath)
     const logRel = logPath === undefined ? undefined : relative(this.repoRoot, logPath)
     if (exitCode !== 0) {
+      // #260: the final-edit gate module charges the failure to an unverified last edit.
+      const finalEdit = await runCheapGates(taskId, [finalEditGate()], { editVerify: result.editVerify, verifyCmd: packet.verify_cmd, exitCode, ...(logRel === undefined ? {} : { logRel }) })
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify exited ${exitCode}`)
-      const reason = unverified
-        ? `UNVERIFIED_FINAL_EDIT: ${taskId}: the worker edited after its last passing run_verify and \`${packet.verify_cmd}\` now exits ${exitCode} (log ${logRel ?? ''})`
-        : `VERIFY_FAILED: ${taskId}: \`${packet.verify_cmd}\` exited ${exitCode} (log ${logRel ?? ''})`
+      const reason = finalEdit !== undefined ? cheapGateReason(taskId, finalEdit) : `VERIFY_FAILED: ${taskId}: \`${packet.verify_cmd}\` exited ${exitCode} (log ${logRel ?? ''})`
       const logText = logPath === undefined ? '' : stripVerifyNoise(readLogForScan(logPath, 256 * 1024))
-      await this.learn(gateStopLesson(unverified ? 'UNVERIFIED_FINAL_EDIT' : 'VERIFY_FAILED', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, log_text: logText, exit_code: exitCode }), packet.task_id)
+      await this.learn(gateStopLesson(finalEdit !== undefined ? 'UNVERIFIED_FINAL_EDIT' : 'VERIFY_FAILED', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, log_text: logText, exit_code: exitCode }), packet.task_id)
       return { kind: 'STOP', stop: new Stop('FAILED', reason, taskId, logRel) }
     }
     const disabled = this.verificationDisabled()
     // v0.1.16: a `wiring` label keeps its waivers only when the added lines hold no logic.
     const mode = await this.effectiveTaskMode(taskId, packet, worktree, lease.stagingHead)
-    const vacuous = !disabled && reused === undefined && logPath !== undefined ? detectVacuousVerify({ cmd: packet.verify_cmd, output: readLogForScan(logPath), taskMode: mode }) : { vacuous: false as const }
-    if (vacuous.vacuous) {
+    // #260: the vacuous-verify gate module reads the gate's own verify log (a reused worker run was screened in the loop).
+    const vacuous = await runCheapGates(taskId, [vacuousGate()], {
+      verificationDisabled: disabled,
+      mode,
+      verifyCmd: packet.verify_cmd,
+      reusedWorkerRun: reused !== undefined,
+      ...(logPath === undefined ? {} : { logPath }),
+      ...(logRel === undefined ? {} : { logRel }),
+    })
+    if (vacuous !== undefined) {
       await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: verify ran no test`)
       await this.learn(gateStopLesson('VACUOUS_VERIFY_NO_TESTS', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId }), packet.task_id)
-      return {
-        kind: 'STOP',
-        stop: new Stop('FAILED', `VACUOUS_VERIFY_NO_TESTS: ${taskId}: \`${packet.verify_cmd}\` exited 0 but ran no test ("${oneLine(vacuous.marker, 80)}", log ${logRel ?? ''})`, taskId, logRel),
-      }
+      return { kind: 'STOP', stop: new Stop('FAILED', cheapGateReason(taskId, vacuous), taskId, logRel) }
     }
-    // v0.1.17: a sliced monolith's final bytes stay inside the admitted windows (base coordinates), verification on or off.
-    const outside = this.sliceOutsideFindings(packet, worktree, lease.stagingHead)
-    if (outside.length > 0) {
-      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: LINT_EDIT_OUTSIDE_SLICE`)
-      return { kind: 'STOP', stop: new Stop('FAILED', `LINT_EDIT_OUTSIDE_SLICE: ${taskId}: ${oneLine(outside.join('; '), 400)}`, taskId, logRel) }
+    // v0.1.17: a sliced monolith's final bytes stay inside the admitted windows (base coordinates), verification on or off (#260: the lint gate module).
+    const outside = await runCheapGates(taskId, [lintGate()], { worktree, base: lease.stagingHead, ...(packet.edit_slices === undefined ? {} : { editSlices: packet.edit_slices }) })
+    if (outside !== undefined) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${outside.code}`)
+      return { kind: 'STOP', stop: new Stop('FAILED', cheapGateReason(taskId, outside), taskId, logRel) }
     }
     // v0.1.16: the $0 workflow audit on the task's touched .github/ files and CODEOWNERS.
     const audited = packet.edit_targets.filter(path => devopsAuditKind(path) !== undefined)
@@ -3984,14 +3986,21 @@ export class SwarmEngine {
       }
     }
     const board = readBoard(this.repoRoot)
-    if (!anchorPermitsPlaceholders(anchorTexts(board))) {
-      const stubs = scanStubMarkers(addedLinesOfTargets(worktree, lease.stagingHead, packet.edit_targets))
-      if (stubs.length > 0) {
-        await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: unfinished stub marker`)
-        const where = stubs.slice(0, 3).map(hit => `${hit.file}:${hit.line} ${hit.marker}`).join(', ')
-        await this.learn(gateStopLesson('UNFINISHED_STUB_MARKER', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...(stubs[0] === undefined ? {} : { marker: stubs[0].marker }) }), packet.task_id)
-        return { kind: 'STOP', stop: new Stop('FAILED', `UNFINISHED_STUB_MARKER: ${taskId}: added lines still hold ${stubs.length} unfinished marker(s): ${oneLine(where, 300)}`, taskId, logRef) }
-      }
+    // #260: the stub gate module (it waives when the mission anchor permits placeholders).
+    let stubs: readonly StubHit[] = []
+    const stub = await runCheapGates(taskId, [stubGate()], {
+      anchorTexts: anchorTexts(board),
+      worktree,
+      base: lease.stagingHead,
+      editTargets: packet.edit_targets,
+      onHits: hits => {
+        stubs = hits
+      },
+    })
+    if (stub !== undefined) {
+      await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: unfinished stub marker`)
+      await this.learn(gateStopLesson('UNFINISHED_STUB_MARKER', { verify_cmd: packet.verify_cmd, edit_targets: packet.edit_targets, mission_id: this.missionId, ...(stubs[0] === undefined ? {} : { marker: stubs[0].marker }) }), packet.task_id)
+      return { kind: 'STOP', stop: new Stop('FAILED', cheapGateReason(taskId, stub), taskId, logRef) }
     }
     // "no verification" in the brief skips every proof gate (red-on-base, the micro-mutator, coverage).
     if (!disabled) {
@@ -4537,30 +4546,12 @@ export class SwarmEngine {
     return { kind: 'STOP', stop: new Stop('FAILED', `${code}: ${taskId}: ${oneLine(formatRowProblems(problems), 500)}`, taskId, logRel) }
   }
 
-  /** v0.1.17: `file:a..b` base spans of the task's sliced monoliths that fall outside their admitted windows. */
-  private sliceOutsideFindings(packet: TaskPacket, worktree: string, base: string): string[] {
-    const out: string[] = []
-    for (const [path, slices] of Object.entries(packet.edit_slices ?? {})) {
-      const before = baseText(worktree, base, path)
-      if (before === null) continue
-      let after: string
-      try {
-        after = readFileSync(join(worktree, ...path.split('/')), 'utf8')
-      } catch {
-        after = ''
-      }
-      for (const { span } of hunksOutsideSlices(before, after, slices).slice(0, 3)) out.push(`${path}:${span[0]}..${span[1]} outside ${formatSliceRanges(slices)}`)
-    }
-    return out
-  }
-
+  /** #260: the tamper gate module over the task's own test-file edit targets (run only with verification on). */
   private async testTamperGate(taskId: string, packet: TaskPacket, worktree: string, base: string, logRel: string | undefined): Promise<WorkerOutcome | undefined> {
-    const tests = packet.edit_targets.filter(target => isTestFilePath(target))
-    if (tests.length === 0) return undefined
-    const hits = scanTestTamper(addedLinesOfTargets(worktree, base, tests), readUnder(worktree))
-    if (hits.length === 0) return undefined
-    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: TEST_TAMPER_FOCUS_OR_SKIP`)
-    return { kind: 'STOP', stop: new Stop('FAILED', `TEST_TAMPER_FOCUS_OR_SKIP: ${taskId}: added ${hits.length} focus/skip marker(s) that hide tests: ${oneLine(formatHits(hits), 300)}`, taskId, logRel) }
+    const tamper = await runCheapGates(taskId, [tamperGate()], { worktree, base, editTargets: packet.edit_targets })
+    if (tamper === undefined) return undefined
+    await this.setTask(taskId, { status: 'FAILED', current_action: '' }, `${taskId}: ${tamper.code}`)
+    return { kind: 'STOP', stop: new Stop('FAILED', cheapGateReason(taskId, tamper), taskId, logRel) }
   }
 
   /**
@@ -5508,9 +5499,11 @@ export class SwarmEngine {
 
     // 2. Focus / skip markers the wave added to test files.
     const waveTests = waveChanged.filter(path => isTestFilePath(path))
-    const tamper = waveTests.length === 0 ? [] : scanTestTamper(addedLinesOfTargets(staging, waveBase, waveTests), readUnder(staging))
-    if (waveTests.length > 0) record('TEST_TAMPER_FOCUS_OR_SKIP', tamper.length === 0 ? 'PASS' : 'FAIL', tamper.length === 0 ? `${waveTests.length} test file(s) clean` : formatHits(tamper))
-    if (tamper.length > 0) {
+    // #260: the tamper gate module decides; its hits name every marker in the ledger row and the fix.
+    const tamper: LineHit[] = []
+    const tampered = await runCheapGates(`wave-${wave}`, [tamperGate()], { worktree: staging, base: waveBase, editTargets: waveTests, onHits: hits => tamper.push(...hits) })
+    if (waveTests.length > 0) record('TEST_TAMPER_FOCUS_OR_SKIP', tampered === undefined ? 'PASS' : 'FAIL', tampered === undefined ? `${waveTests.length} test file(s) clean` : formatHits(tamper))
+    if (tampered !== undefined) {
       failures.push({ gate: 'TEST_TAMPER_FOCUS_OR_SKIP', summary: `focus/skip marker(s) ${formatHits(tamper, 2)}`, fixes: fixesFor('TEST_TAMPER_FOCUS_OR_SKIP', tamper.map(hit => hit.file), `added focus/skip marker(s) hide tests: ${formatHits(tamper)}`, 'remove every .only/.skip/.todo/xit/fdescribe marker; run the whole suite') })
     }
 
@@ -6545,32 +6538,53 @@ function anchorTexts(board: BoardState): string[] {
   return missionAnchorTexts(board.outcome_anchor, board.mission.constraints)
 }
 
-/** A reader of repo paths under `root` (undefined: unreadable). */
-function readUnder(root: string): (path: string) => string | undefined {
-  return path => {
-    try {
-      return readFileSync(join(root, ...path.split('/')), 'utf8')
-    } catch {
-      return undefined
-    }
-  }
+/** #260: the engine journals no GATE_RESULT: its record stays the board, lessons and proof ledger (the executor's journal is the kernel log). */
+const UNJOURNALED: GateJournal = { record: () => undefined }
+
+/**
+ * #260: runs cheap gate modules (supervisor/gates/) through the pipeline, in order, to the first
+ * Fail: that Fail (undefined: every gate passed, waived or did not apply). Two engine paths are kept
+ * as they were: the Fail is the gate's own, unbounded (a Stop reason names the whole command, never
+ * the retry ladder's cut digest), and an error a gate throws is rethrown, never read as a verdict.
+ */
+async function runCheapGates<F>(taskId: string, gates: readonly Gate<GateTask, F>[], facts: F): Promise<Fail | undefined> {
+  const fails = new Map<string, Fail>()
+  let thrown: { error: unknown } | undefined
+  const kept = gates.map(
+    (gate): Gate<GateTask, F> => ({
+      id: gate.id,
+      applies: (task, given) => {
+        try {
+          return gate.applies(task, given)
+        } catch (error) {
+          thrown ??= { error }
+          throw error
+        }
+      },
+      run: async ctx => {
+        try {
+          const result = await gate.run(ctx)
+          if (result.outcome === 'fail') fails.set(gate.id, result)
+          return result
+        } catch (error) {
+          thrown ??= { error }
+          throw error
+        }
+      },
+    }),
+  )
+  const result = await runGates(kept, { task: { task_id: taskId }, facts, journal: UNJOURNALED, keyPrefix: `task:${taskId}` })
+  if (thrown !== undefined) throw thrown.error
+  if (result.ok) return undefined
+  const fail = fails.get(result.failed)
+  // A malformed gate result fails the pipeline (GATE_INVALID_RESULT): an engine error, never a pass.
+  if (fail === undefined || fail.code !== result.digest.code) throw new CswarmError(result.digest.code, result.digest.detail)
+  return fail
 }
 
-/** The lines a worker added to its edit targets, against the staging commit it forked from (a new file: every line). */
-export function addedLinesOfTargets(worktree: string, base: string, targets: readonly string[]): AddedLine[] {
-  const out: AddedLine[] = []
-  for (const path of targets) {
-    const abs = join(worktree, ...path.split('/'))
-    if (!existsSync(abs)) continue
-    if (git(worktree, ['cat-file', '-e', `${base}:${path}`]).status !== 0) {
-      out.push(...addedLinesOfNewFile(path, readFileSync(abs, 'utf8')))
-      continue
-    }
-    const diff = git(worktree, ['diff', '--no-color', '--no-ext-diff', '-U0', base, '--', path])
-    if (diff.status !== 0) throw new CswarmError('GIT_FAILED', `git diff ${base} -- ${path} failed: ${diff.stderr}`)
-    out.push(...addedLinesOfDiff(diff.stdout.toString('utf8')))
-  }
-  return out
+/** A cheap gate's Stop reason: `CODE: <task>: <the gate's digest>`. */
+function cheapGateReason(taskId: string, fail: Fail): string {
+  return `${fail.code}: ${taskId}: ${fail.digest}`
 }
 
 const compareIds = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)

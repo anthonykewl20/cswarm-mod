@@ -23,7 +23,6 @@ import { tamperGate } from '../supervisor/gates/tamper'
 import type { TamperFacts } from '../supervisor/gates/tamper'
 import { vacuousGate } from '../supervisor/gates/vacuous'
 import type { VacuousFacts } from '../supervisor/gates/vacuous'
-import { SwarmEngine, addedLinesOfTargets as engineAddedLinesOfTargets } from '../supervisor/swarm-engine'
 import { cleanupTemp, expectNames, forbidNetwork, tempDir, tempRepo } from './helpers'
 import type { TempRepo } from './helpers'
 
@@ -94,9 +93,14 @@ describe('the lint gate: LINT_EDIT_OUTSIDE_SLICE', () => {
     // prose-pin-ok: #26 review: the digest is the engine's stop reason minus its `CODE: taskId: ` prefix
     expect(detailOf(result)).toBe('src/mono.mjs:200..200 outside 500..510; src/mono.mjs:300..300 outside 500..510; src/mono.mjs:700..700 outside 500..510')
     expect(detailOf(result)).not.toContain('900..900')
-    // The engine's own check (a private method that reads no engine state) finds the same spans.
-    const engine = (SwarmEngine.prototype as unknown as { sliceOutsideFindings: (packet: { edit_slices: EditSlices }, worktree: string, base: string) => string[] }).sliceOutsideFindings
-    expect(sliceOutsideFindings(facts).findings).toEqual(engine.call(undefined, { edit_slices: both }, repo.root, base))
+    // #260: the engine runs this module; its spans (span, then the slice ranges) are pinned, not compared with a copy.
+    const found = sliceOutsideFindings(facts)
+    expect(found.findings.map(finding => finding.split(' outside '))).toEqual([
+      ['src/mono.mjs:200..200', '500..510'],
+      ['src/mono.mjs:300..300', '500..510'],
+      ['src/mono.mjs:700..700', '500..510'],
+    ])
+    expect(found.files).toEqual(['src/mono.mjs'])
   })
 
   it('a deleted sliced file is a hunk outside the slice, never a pass', async () => {
@@ -313,7 +317,13 @@ describe('the gates read added lines as the engine does', () => {
     const targets = ['src/a.mjs', 'src/new.mjs', 'src/gone.mjs']
     const ours = addedLinesOfTargets(repo.root, base, targets)
     expect(ours.map(line => `${line.file}:${line.line}:${line.text}`)).toEqual(['src/a.mjs:2:B', 'src/a.mjs:4:d', 'src/new.mjs:1:n1', 'src/new.mjs:2:n2'])
-    expect(ours).toEqual(engineAddedLinesOfTargets(repo.root, base, targets))
+    // #260: the engine reads added lines through this function; every field is pinned, not compared with a copy.
+    expect(ours).toEqual([
+      { file: 'src/a.mjs', line: 2, text: 'B' },
+      { file: 'src/a.mjs', line: 4, text: 'd' },
+      { file: 'src/new.mjs', line: 1, text: 'n1' },
+      { file: 'src/new.mjs', line: 2, text: 'n2' },
+    ])
   })
 })
 
