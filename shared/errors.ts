@@ -284,12 +284,12 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'TASK_VERIFY_NPX_NETWORK_INSTALL',
     'TASK_VERIFY_TSC_FILE_WITH_TSCONFIG',
     // E7.7 (#67): a refused re-decomposition of one task (supervisor/planner/redecompose.ts); the planner retries with them.
-    'REDECOMPOSE_UNKNOWN_TASK',
     'SPLIT_CHILD_MUST_SPLIT',
     'SPLIT_DEPENDENCY_CYCLE',
     'SPLIT_DROPS_COVERAGE',
     'SPLIT_FOREIGN_DEPENDENCY',
     'SPLIT_INVALID_CHILD_ID',
+    'SPLIT_MALFORMED_CHILD',
     'SPLIT_OUTSIDE_FOOTPRINT',
     'SPLIT_TOO_FEW_CHILDREN',
   ],
@@ -472,6 +472,9 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'RECEIPT_SPEC_CARD_TAMPERED',
     // An illegal status transition refused by shared/status.ts (#4).
     'INVARIANT',
+    // E7.7 (#67): re-decomposing a task the plan does not hold, or recording a child id the task machine already held (supervisor/planner/redecompose.ts).
+    'REDECOMPOSE_CHILD_ID_TAKEN',
+    'REDECOMPOSE_UNKNOWN_TASK',
   ],
 }
 

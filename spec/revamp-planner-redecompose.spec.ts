@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 
 import { ErrorClass } from '../shared/errors'
+import type { CswarmEvent } from '../shared/events'
 import { openTaskMachine } from '../supervisor/exec/task-machine'
 import { openEventLog, readEventLog } from '../supervisor/kernel/log'
 import type { NormalizeMeasure } from '../supervisor/planner/normalize'
@@ -23,6 +24,15 @@ import type { ActivityClock } from '../supervisor/runtime/activity'
 import { cleanupTemp, forbidNetwork, tempDir } from './helpers'
 
 forbidNetwork()
+
+const codeOf = (run: () => unknown): unknown => {
+  try {
+    run()
+  } catch (error) {
+    return (error as { code?: unknown }).code
+  }
+  return 'NO_THROW'
+}
 afterAll(cleanupTemp)
 
 /** Timeouts never fire; a backoff returns at once. No wall clock is read. */
@@ -143,6 +153,26 @@ describe('re-decomposition touches only the failing task and its edges', () => {
     expect(codes(halves())).toEqual([])
   })
 
+  it('every proof, exclusive resource and generated file stays inside the parent; a child id must be safe and unique; list fields must be lists', () => {
+    const tasks = plan().map(item => (item.task_id === 'T2' ? { ...item, exclusive_resources: ['port:3000'], generated_files: ['dist/a.js'] } : item))
+    const codes = (drafts: Record<string, unknown>[]): string[] => {
+      const split = splitTask(tasks, 'T2', drafts)
+      return split.ok ? [] : split.refusals.map(item => item.code)
+    }
+    const [a, b] = halves() as [Record<string, unknown>, Record<string, unknown>]
+    const held = { ...a, exclusive_resources: ['port:3000'], generated_files: ['dist/a.js'] }
+    expect(codes([held, b])).toEqual([])
+    expect(codes([a, { ...b, produces_proofs: [] }])).toEqual(['SPLIT_DROPS_COVERAGE'])
+    expect(codes([{ ...held, exclusive_resources: ['port:4000'] }, b])).toEqual(['SPLIT_OUTSIDE_FOOTPRINT'])
+    expect(codes([{ ...held, generated_files: ['dist/z.js'] }, b])).toEqual(['SPLIT_OUTSIDE_FOOTPRINT'])
+    // The parent only reads src/base.ts: a child may read it, never edit it.
+    expect(codes([{ ...a, edit_targets: ['src/a.ts', 'src/base.ts'] }, b])).toEqual(['SPLIT_OUTSIDE_FOOTPRINT'])
+    expect(codes([a, { ...b, task_id: 'T2a', depends_on: [] }])).toEqual(['SPLIT_INVALID_CHILD_ID'])
+    expect(codes([{ ...a, task_id: '../a' }, { ...b, depends_on: ['../a'] }])).toEqual(['SPLIT_INVALID_CHILD_ID'])
+    expect(codes([{ ...a, edit_targets: 'src/a.ts' }, b])).toEqual(['SPLIT_MALFORMED_CHILD'])
+    expect(codes([a, null as unknown as Record<string, unknown>])).toEqual(['SPLIT_MALFORMED_CHILD'])
+  })
+
   it('a refused split is retried with its reasons, and the second, different split is admitted', async () => {
     const { seen, input: request } = input(ctx => (ctx.attempt === 1 ? [halves()[0] as Record<string, unknown>, { ...(halves()[1] as object), edit_targets: ['src/b.ts', 'src/x.ts'] }] : halves()))
     const result = await redecompose(request)
@@ -204,6 +234,45 @@ describe('a MUST_SPLIT loop is detected and parked', () => {
     expect(splitFingerprint({ children: [a, { ...b, contract: 'other' }], verdicts: ['ADMIT', 'MUST_SPLIT'] })).not.toBe(base)
     expect(splitFingerprint({ children: [a, { ...b, read_only_refs: [] }], verdicts: ['ADMIT', 'MUST_SPLIT'] })).not.toBe(base)
     expect(splitFingerprint({ children: halves(), verdicts: ['ADMIT', 'ADMIT'] })).not.toBe(base)
+    // Dependencies (a sibling by position), outcomes, proofs and generated files count too.
+    for (const change of [{ depends_on: [] }, { satisfies_outcomes: ['O-9'] }, { produces_proofs: [] }, { generated_files: ['dist/b.js'] }]) {
+      expect(splitFingerprint({ children: [a, { ...b, ...change }], verdicts: ['ADMIT', 'MUST_SPLIT'] })).not.toBe(base)
+    }
+  })
+
+  it('a refusal is fingerprinted by its details, child ids normalized away', () => {
+    const refused = (first: string, second: string, file: string): string => {
+      const drafts = [halves(first, second)[0] as Record<string, unknown>, { ...(halves(first, second)[1] as object), edit_targets: ['src/b.ts', file] }]
+      const split = splitTask(plan(), 'T2', drafts)
+      if (split.ok) throw new Error('admitted')
+      return splitFingerprint({ children: drafts, refusals: split.refusals.map(item => `${item.code}: ${item.message}`) })
+    }
+    const base = refused('T2a', 'T2b', 'src/d.ts')
+    expect(refused('Z1', 'Z22', 'src/d.ts')).toBe(base)
+    // Same children, same code, other details: not the same result.
+    const [a, b] = halves() as [Record<string, unknown>, Record<string, unknown>]
+    const detail = (file: string): string => splitFingerprint({ children: [a, b], refusals: [`SPLIT_OUTSIDE_FOOTPRINT: child T2b edits ${file}`] })
+    expect(detail('src/d.ts')).not.toBe(detail('src/e.ts'))
+  })
+
+  it('a requeue starts a new round: the attempts before it do not count toward a loop', async () => {
+    const dir = join(tempDir(), 'log')
+    const log = openEventLog(dir, { runId: 'run-1' })
+    let beforeRequeue: CswarmEvent[]
+    try {
+      const machine = openTaskMachine(log)
+      for (const outcome of [{ type: 'PLANNED' }, { type: 'DEPS_MERGED' }, { type: 'STARTED', worker_id: 'w-T2.a1' }, { type: 'REDECOMPOSE', failure: { class: ErrorClass.TASK_FAULT, code: 'VERIFY_FAILED', digest: 'red' } }] as const) machine.apply('T2', outcome)
+      const first = await redecompose(input(() => halves(), { measure: measureBy(['src/b.ts']), maxAttempts: 1, sink: log }).input)
+      if (first.status !== 'NEEDS_USER') throw new Error('not parked')
+      recordRedecomposition(machine, 'T2', first)
+      beforeRequeue = [...readEventLog(dir)]
+      machine.apply('T2', { type: 'REQUEUED', reason: 'answered' })
+    } finally {
+      log.close()
+    }
+    const again = (history: CswarmEvent[]) => redecompose(input(() => halves(), { measure: measureBy(['src/b.ts']), maxAttempts: 1, history }).input)
+    expect(await again(beforeRequeue)).toMatchObject({ status: 'NEEDS_USER', code: 'MUST_SPLIT_LOOP' })
+    expect(await again([...readEventLog(dir)])).toMatchObject({ status: 'NEEDS_USER', code: 'PLAN_NEEDS_USER' })
   })
 })
 
@@ -247,6 +316,44 @@ describe('the task machine records the decision', () => {
     expect(() => recordRedecomposition(machine, 'T2', result)).toThrow()
     expect(machine.state('T2a')).toBeUndefined()
     expect(machine.state('T2')?.status).toBe('QUEUED')
+    log.close()
+  })
+
+  it('a child id the machine already held is refused before anything is written', async () => {
+    const { log, machine } = redecomposing()
+    machine.apply('T2b', { type: 'PLANNED' })
+    machine.apply('T2b', { type: 'DEPS_MERGED' })
+    const result = await redecompose(input(() => halves()).input)
+    if (result.status !== 'SPLIT') throw new Error('not split')
+    expect(codeOf(() => recordRedecomposition(machine, 'T2', result))).toBe('REDECOMPOSE_CHILD_ID_TAKEN')
+    expect(machine.state('T2a')).toBeUndefined()
+    expect(machine.state('T2')?.status).toBe('REDECOMPOSING')
+    log.close()
+  })
+
+  it('recording the same split again writes nothing; one cut short after a child completes the rest', async () => {
+    const { log, machine } = redecomposing()
+    const result = await redecompose(input(() => halves()).input)
+    if (result.status !== 'SPLIT') throw new Error('not split')
+    machine.apply('T2a', { type: 'PLANNED' })
+    const done = recordRedecomposition(machine, 'T2', result)
+    expect(done).toMatchObject({ status: 'CANCELLED', outcome: 'SPLIT' })
+    expect(machine.state('T2a')?.transitions).toBe(1)
+    const next = log.nextSeq
+    expect(recordRedecomposition(machine, 'T2', result)).toEqual(done)
+    expect(log.nextSeq).toBe(next)
+    log.close()
+  })
+
+  it('a parked parent the machine has no state for writes nothing, as a split of one does not move it', async () => {
+    const log = openEventLog(join(tempDir(), 'kernel'), { runId: 'run-1' })
+    const machine = openTaskMachine(log)
+    const result = await redecompose(input(() => halves(), { measure: measureBy(['src/a.ts']) }).input)
+    if (result.status !== 'NEEDS_USER') throw new Error('not parked')
+    const next = log.nextSeq
+    expect(recordRedecomposition(machine, 'T2', result)).toBeUndefined()
+    expect(log.nextSeq).toBe(next)
+    expect(machine.state('T2')).toBeUndefined()
     log.close()
   })
 })

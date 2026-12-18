@@ -13,10 +13,11 @@
 // every child is ADMIT.
 //
 // Loop detection: every attempt's result (the children's manifests with their verdicts, or the split's
-// refusal codes; child ids are left out, so a renamed copy is the same result) is fingerprinted. The
+// refusals; child ids are left out, so a renamed copy is the same result) is fingerprinted. The
 // second identical result for a task is a MUST_SPLIT loop: re-asking would only repeat it, so the task
 // is parked NEEDS_USER (MUST_SPLIT_LOOP) instead of running its turns out. Fingerprints are written as
-// REDECOMPOSE_ATTEMPT events and folded back from a log's history, so a loop is seen across restarts.
+// REDECOMPOSE_ATTEMPT events and folded back from a log's history, so a loop is seen across restarts;
+// a requeue of the task starts a new round, and the attempts before it no longer count.
 //
 // The attempts run as one planner activity (#64, ./activity.ts): a refused split is retried with its
 // reasons, and K attempts that do not split park the task NEEDS_USER (PLAN_NEEDS_USER).
@@ -29,6 +30,7 @@ import { planTaskTransition } from '../../shared/status'
 import type { TaskFailure, TaskState } from '../../shared/status'
 import type { TaskMachine } from '../exec/task-machine'
 import type { AppendInput } from '../kernel/log'
+import { TASK_TRANSITION_KIND } from '../kernel/project'
 import { fileFootprint } from '../plan-waves'
 import type { RunOptions } from '../runtime/activity'
 import { findDagCycle } from '../schedule/dag'
@@ -49,6 +51,7 @@ export type RedecomposeReason =
 
 export type SplitRefusalCode =
   | 'SPLIT_TOO_FEW_CHILDREN'
+  | 'SPLIT_MALFORMED_CHILD'
   | 'SPLIT_INVALID_CHILD_ID'
   | 'SPLIT_OUTSIDE_FOOTPRINT'
   | 'SPLIT_DROPS_COVERAGE'
@@ -74,6 +77,9 @@ export type SplitPlan = {
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
 const idOf = (task: Record<string, unknown>): string => (typeof task.task_id === 'string' ? task.task_id : String(task.task_id))
 const unique = (items: readonly string[]): string[] => [...new Set(items)]
+/** The list fields of a task: each, when given, must be an array of strings. */
+const LIST_FIELDS = ['depends_on', 'edit_targets', 'read_only_refs', 'exclusive_resources', 'generated_files', 'satisfies_outcomes', 'produces_proofs'] as const
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
 function footprintOf(task: Record<string, unknown>) {
   const base = fileFootprint({ edit_targets: strings(task.edit_targets), read_only_refs: strings(task.read_only_refs), exclusive_resources: strings(task.exclusive_resources) })
@@ -84,7 +90,10 @@ function footprintOf(task: Record<string, unknown>) {
  * Splits `parentId` in `tasks` into `drafts` (pure). Refuses (with every reason found) a split of fewer
  * than 2 children, a bad, duplicate or taken child id, a child outside the parent's footprint, children
  * that drop an edit target, outcome or proof of the parent, a dependency on anything but the parent's
- * deps or a sibling, and a cycle among the siblings. Throws REDECOMPOSE_UNKNOWN_TASK when the plan has
+ * deps or a sibling, and a cycle among the siblings. A child that is not an object, or whose list
+ * field is not a list of strings, is refused (SPLIT_MALFORMED_CHILD) before anything else is checked.
+ * A child's verify outputs (the ledger rows its writes re-sync) need no check of their own: they are
+ * reached from its writes, which stay inside the parent's. Throws REDECOMPOSE_UNKNOWN_TASK when the plan has
  * no such task.
  */
 export function splitTask(tasks: readonly Record<string, unknown>[], parentId: string, drafts: readonly Record<string, unknown>[]): { ok: true; plan: SplitPlan } | { ok: false; refusals: SplitRefusal[] } {
@@ -93,6 +102,16 @@ export function splitTask(tasks: readonly Record<string, unknown>[], parentId: s
   const parent = tasks[index] as Record<string, unknown>
   const refusals: SplitRefusal[] = []
   if (drafts.length < 2) refusals.push({ code: 'SPLIT_TOO_FEW_CHILDREN', message: `${parentId} split into ${drafts.length} task(s); a split needs 2 or more` })
+
+  for (const [at, draft] of drafts.entries()) {
+    if (!isRecord(draft)) {
+      refusals.push({ code: 'SPLIT_MALFORMED_CHILD', message: `child ${at + 1} is not an object` })
+      continue
+    }
+    const bad = LIST_FIELDS.filter(field => draft[field] !== undefined && !(Array.isArray(draft[field]) && (draft[field] as unknown[]).every(item => typeof item === 'string')))
+    if (bad.length > 0) refusals.push({ code: 'SPLIT_MALFORMED_CHILD', message: `child ${idOf(draft)} ${bad.join(', ')}: expected a list of strings` })
+  }
+  if (refusals.some(item => item.code === 'SPLIT_MALFORMED_CHILD')) return { ok: false, refusals }
 
   const taken = new Set(tasks.map(idOf))
   const childIds = drafts.map(idOf)
@@ -156,35 +175,74 @@ export function splitTask(tasks: readonly Record<string, unknown>[], parentId: s
 // ---------------------------------------------------------------------------------------------
 // Fingerprints
 
-/** One attempt's result, for its fingerprint: each child's verdict, or the split's refusal codes. */
+/**
+ * One attempt's result, for its fingerprint: each child's verdict, or the split's refusals
+ * (`CODE: details`; child ids in the details are normalized away).
+ */
 export type SplitAttemptResult = { children: readonly Record<string, unknown>[]; verdicts?: readonly string[]; refusals?: readonly string[] }
 
+const sorted = (value: unknown): string[] => [...strings(value)].sort()
+
+/** A child's manifest without its dependencies (they name siblings, which need positions first). */
 function manifestOf(task: Record<string, unknown>): Record<string, unknown> {
   return {
     tier: task.tier ?? null,
-    edit_targets: [...strings(task.edit_targets)].sort(),
-    read_only_refs: [...strings(task.read_only_refs)].sort(),
-    exclusive_resources: [...strings(task.exclusive_resources)].sort(),
+    edit_targets: sorted(task.edit_targets),
+    read_only_refs: sorted(task.read_only_refs),
+    exclusive_resources: sorted(task.exclusive_resources),
+    generated_files: sorted(task.generated_files),
+    satisfies_outcomes: sorted(task.satisfies_outcomes),
+    produces_proofs: sorted(task.produces_proofs),
     contract: typeof task.contract === 'string' ? task.contract : null,
     verify_cmd: typeof task.verify_cmd === 'string' ? task.verify_cmd : null,
   }
 }
 
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
 /**
  * The fingerprint of one split attempt's result: sha256 of the children's manifests (tier, edit
- * targets, reads, exclusive resources, contract, verify command), each with its verdict, in a fixed
- * order, plus the refusal codes. Child ids and the order the children were given in are left out.
+ * targets, reads, exclusive resources, generated files, outcomes, proofs, contract, verify command,
+ * and dependencies), each with its verdict, plus the refusals. Child ids and the order the children
+ * were given in are left out: each child gets a position by its manifest, and a sibling named in a
+ * dependency or a refusal is written as that position (`child#n`).
  */
 export function splitFingerprint(result: SplitAttemptResult): string {
-  const rows = result.children.map((child, at) => canonicalJson({ manifest: manifestOf(child), verdict: result.verdicts?.[at] ?? null })).sort()
-  return sha256Hex(canonicalJson({ children: rows, refusals: [...(result.refusals ?? [])].sort() }))
+  const base = result.children.map((child, at) => canonicalJson({ manifest: manifestOf(isRecord(child) ? child : {}), verdict: result.verdicts?.[at] ?? null }))
+  const order = base.map((_, at) => at).sort((x, y) => ((base[x] as string) < (base[y] as string) ? -1 : (base[x] as string) > (base[y] as string) ? 1 : x - y))
+  const position = new Map<string, string>()
+  for (const [rank, at] of order.entries()) {
+    const child = result.children[at]
+    const id = isRecord(child) && child.task_id !== undefined ? idOf(child) : undefined
+    if (id !== undefined && id !== '' && !position.has(id)) position.set(id, `child#${rank}`)
+  }
+  const named = (id: string): string => position.get(id) ?? id
+  const rows = order.map(at => {
+    const child = result.children[at]
+    return canonicalJson({ row: base[at], depends_on: strings(isRecord(child) ? child.depends_on : undefined).map(named).sort() })
+  })
+  // Longest ids first, so an id that is a prefix of another never eats part of it.
+  const ids = [...position.keys()].sort((x, y) => y.length - x.length)
+  const pattern = ids.length === 0 ? undefined : new RegExp(`(?<![A-Za-z0-9._-])(?:${ids.map(escapeRegExp).join('|')})(?![A-Za-z0-9._-])`, 'g')
+  const refusals = (result.refusals ?? []).map(text => (pattern === undefined ? text : text.replace(pattern, id => named(id)))).sort()
+  return sha256Hex(canonicalJson({ children: rows, refusals }))
 }
 
-/** The fingerprints of `taskId`'s earlier split attempts, in log order (REDECOMPOSE_ATTEMPT events). */
+/**
+ * The fingerprints of `taskId`'s split attempts since its last requeue, in log order
+ * (REDECOMPOSE_ATTEMPT events). A requeue (its TASK_TRANSITION with outcome REQUEUED) starts a new
+ * round: the attempts before it never count toward a loop.
+ */
 export function foldSplitFingerprints(events: Iterable<CswarmEvent>, taskId: string): string[] {
   const out: string[] = []
   for (const event of events) {
-    if (event.kind !== REDECOMPOSE_ATTEMPT_KIND || event.data.task_id !== taskId || typeof event.data.fingerprint !== 'string') continue
+    if (event.data.task_id !== taskId) continue
+    if (event.kind === TASK_TRANSITION_KIND) {
+      const outcome = event.data.outcome
+      if (isRecord(outcome) && outcome.type === 'REQUEUED') out.length = 0
+      continue
+    }
+    if (event.kind !== REDECOMPOSE_ATTEMPT_KIND || typeof event.data.fingerprint !== 'string') continue
     out.push(event.data.fingerprint)
   }
   return out
@@ -274,7 +332,7 @@ export async function redecompose(input: RedecomposeInput): Promise<RedecomposeR
       let fingerprint: string
       if (!split.ok) {
         reasons = split.refusals.map(item => `${item.code}: ${item.message}`)
-        fingerprint = splitFingerprint({ children: drafts, refusals: split.refusals.map(item => item.code) })
+        fingerprint = splitFingerprint({ children: drafts, refusals: reasons })
         if (record(fingerprint, 'REFUSED', split.refusals.map(item => item.code)) >= MUST_SPLIT_LOOP_REPEATS) return { kind: 'STOPPED', stop: { kind: 'MUST_SPLIT_LOOP', fingerprint, reasons } }
         return { kind: 'REFUSED', reasons }
       }
@@ -316,14 +374,28 @@ export async function redecompose(input: RedecomposeInput): Promise<RedecomposeR
 /**
  * Records a decided re-decomposition on the task machine. A split plans each child, then ends the
  * parent `SPLIT` (REDECOMPOSING -> CANCELLED); a parked task is asked (`ASK_USER`, REDECOMPOSING ->
- * NEEDS_USER). A parent the machine has no state for (a plan not yet admitted) only has its children
- * planned. The parent's move is checked before anything is written, so a refused move writes nothing.
+ * NEEDS_USER). A parent the machine has no state for (a plan not yet admitted) has no move: a split
+ * only plans its children, a parked task writes nothing (both return undefined).
+ *
+ * Nothing is written unless every move is valid: the parent's move and each child's PLANNED are
+ * planned first. A child id the machine has ever held is refused (REDECOMPOSE_CHILD_ID_TAKEN, before
+ * any append), except a child still exactly as this call plans it (QUEUED by its one PLANNED move:
+ * splitTask already refuses an id of the plan, so such a child is an earlier call's). So a repeat of
+ * the same split is idempotent: one whose parent already ended SPLIT with every child held writes
+ * nothing and returns the parent's state, and one cut short after some children completes the rest.
  */
 export function recordRedecomposition(machine: TaskMachine, taskId: string, result: Extract<RedecomposeResult, { status: 'SPLIT' | 'NEEDS_USER' }>): TaskState | undefined {
   const current = machine.state(taskId)
-  if (result.status === 'NEEDS_USER') return machine.apply(taskId, { type: 'ASK_USER', failure: result.failure })
+  if (result.status === 'NEEDS_USER') return current === undefined ? undefined : machine.apply(taskId, { type: 'ASK_USER', failure: result.failure })
   const children = result.plan.children.map(idOf)
+  const held = children.map(child => machine.state(child))
+  if (current?.status === 'CANCELLED' && current.outcome === 'SPLIT' && held.every(state => state !== undefined)) return current
   if (current !== undefined) planTaskTransition(current, taskId, { type: 'SPLIT', children })
-  for (const child of children) machine.apply(child, { type: 'PLANNED' })
+  const fresh = (state: TaskState): boolean => state.status === 'QUEUED' && state.outcome === 'PLANNED' && state.transitions === 1
+  const taken = children.filter((_, at) => held[at] !== undefined && !fresh(held[at] as TaskState))
+  if (taken.length > 0) throw new CswarmError('REDECOMPOSE_CHILD_ID_TAKEN', `task ${taskId}: child id(s) ${taken.join(', ')} already held by the task machine`)
+  const todo = children.filter((_, at) => held[at] === undefined)
+  for (const child of todo) planTaskTransition(undefined, child, { type: 'PLANNED' })
+  for (const child of todo) machine.apply(child, { type: 'PLANNED' })
   return current === undefined ? undefined : machine.apply(taskId, { type: 'SPLIT', children })
 }
