@@ -309,14 +309,13 @@ function splitRecordOf(task: Planned): Record<string, unknown> {
   return { ...rest, depends_on: deps ?? [] }
 }
 
-/** A child (or rewired dependent) of an admitted split, back as a planned task. */
+/** A child of an admitted split, back as a planned task. Its ticket is never the draft's: the fold gives it the parent's. */
 function plannedOfSplit(task: Record<string, unknown>): PlannedTask {
   const out: PlannedTask = { task_id: String(task.task_id), deps: listOf(task.depends_on) ?? [], edit_targets: listOf(task.edit_targets) ?? [] }
   for (const field of ['read_only_refs', 'exclusive_resources', 'generated_files'] as const) {
     const list = listOf(task[field])
     if (list !== undefined) out[field] = list
   }
-  if (Number.isSafeInteger(task.ticket)) out.ticket = task.ticket as number
   if (typeof task.risk === 'number' && Number.isFinite(task.risk)) out.risk = task.risk
   return out
 }
@@ -490,6 +489,8 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   const plannedBatches = new Set<string>()
   /** Tasks a recorded split replaced (#253): their tickets are their children's. */
   const superseded = new Set<string>()
+  /** Splits whose child ids another plan took first (#253), by parent: never folded, the parent is quarantined. */
+  const splitCollisions = new Map<string, string[]>()
   /** The DAG over `planned`, rebuilt when a plan or a split changes it. */
   let dagCache: { size: number; dag: TaskDag } | undefined
   let pause: PauseState | undefined
@@ -519,8 +520,9 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       if (to === 'MERGED') {
         mergedAt.set(id, starts)
         slots.record('merged')
-      } else if (isRecord(data.outcome) && 'failure' in data.outcome && from !== 'RETRYING') {
-        // A spent ladder moves RETRYING -> QUARANTINED with the failure that already counted.
+      } else if (isRecord(data.outcome) && 'failure' in data.outcome && from !== 'RETRYING' && from !== 'REDECOMPOSING') {
+        // A spent ladder moves RETRYING -> QUARANTINED with the failure that already counted; a split's
+        // end (REDECOMPOSING -> QUARANTINED | NEEDS_USER) is the failure that took rung 3, counted once too.
         slots.record('failed')
       }
       if (to === 'IN_QUEUE') queuedAt.set(id, event.seq)
@@ -553,12 +555,22 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       for (const subject of approvalsOf([event])) approvals.add(subject)
     }
   }
-  /** A recorded split (#253): its children join the parent's batch (and ticket), and its dependents wait on them. */
+  /**
+   * A recorded split (#253): its children join the parent's batch and ticket (a draft's own ticket is
+   * overwritten), and its dependents wait on them. A child id another plan took after the split's
+   * snapshot folds nothing: the split is a collision, and the parent is quarantined (settleSplit).
+   */
   function foldSplit(split: Extract<RecordedSplit, { status: 'SPLIT' }>): void {
     const parent = planned.get(split.parent)
     if (parent === undefined) return
+    const taken = split.children.filter(child => planned.has(child.task_id) && planned.get(child.task_id)?.split_of !== split.parent)
+    if (taken.length > 0) {
+      splitCollisions.set(split.parent, taken.map(child => child.task_id))
+      return
+    }
     for (const child of split.children) {
-      planned.set(child.task_id, { ...child, ...(child.ticket === undefined && parent.ticket !== undefined ? { ticket: parent.ticket } : {}), batch: parent.batch, split_of: split.parent })
+      const { ticket: _draft, ...rest } = child
+      planned.set(child.task_id, { ...rest, ...(parent.ticket === undefined ? {} : { ticket: parent.ticket }), batch: parent.batch, split_of: split.parent })
     }
     for (const { task_id, deps } of split.rewired) {
       const task = planned.get(task_id)
@@ -675,6 +687,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
    */
   function climb(id: string, state: TaskState, failure: TaskFailure): void {
     const splittable = activities.redecompose !== undefined && state.ladder_step < 3 && nextStatuses('task', state.status).includes('REDECOMPOSING')
+    // MUST_SPLIT skips RETRY_FRESH: a fresh worker gets the same task, which is just as big.
     if (state.ladder_step < 2 && !(splittable && failure.code === 'MUST_SPLIT')) machine.apply(id, { type: 'RETRY_FRESH', failure })
     else if (splittable) machine.apply(id, { type: 'REDECOMPOSE', failure })
     else quarantine(id, state, failure)
@@ -689,7 +702,21 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       quarantine(id, machine.state(id) as TaskState, { class: ErrorClass.TASK_FAULT, code: 'INVALID_ACTIVITY_RESULT', digest: `${entry.key} is done but records no split` })
       return
     }
-    recordRedecomposition(machine, id, resultOfRecord(entry.result), readEventLog(log.dir))
+    const state = machine.state(id) as TaskState
+    const taken = splitCollisions.get(id)
+    const collide = (digest: string): void => {
+      // Only a parent still waiting on its split can be stopped; never a throw out of the tick.
+      if (state.status === 'REDECOMPOSING') quarantine(id, state, { class: ErrorClass.INVARIANT, code: 'REDECOMPOSE_CHILD_ID_TAKEN', digest: digest.slice(0, DIGEST_MAX) })
+    }
+    if (taken !== undefined) {
+      collide(`${entry.key}: child id(s) ${taken.join(', ')} were taken by another plan first`)
+      return
+    }
+    try {
+      recordRedecomposition(machine, id, resultOfRecord(entry.result), readEventLog(log.dir))
+    } catch (error) {
+      collide(`${entry.key}: ${messageOf(error)}`)
+    }
   }
 
   /** A task in REDECOMPOSING: its split's end applied, or its failure routed by class (a TASK_FAULT takes rung 4). */
