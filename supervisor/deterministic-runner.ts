@@ -12,6 +12,8 @@ import { constants as osConstants } from 'node:os'
 
 import { DEPENDENCY_LINK_DIRS, MATERIALIZED_VENDOR_MARKER, dependencyRelPath, discoverDependencyRoots, editableSourceDirs } from './dependency-roots'
 import { CswarmError, shellQuote } from './support'
+import { VERIFY_RUN_GATE } from './verify-run-gate'
+import type { VerifyRunGate } from './verify-run-gate'
 import { thrownText } from '../shared/safe-json'
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60_000
@@ -42,6 +44,11 @@ export type DeterministicRunOptions = {
   pythonPath?: readonly string[]
   /** Called once the command has finished: one deterministic step that spent no model tokens. */
   onZeroTokenStep?: () => Promise<void> | void
+  /**
+   * #201: the gate this run holds shared while it runs (default VERIFY_RUN_GATE), so it never starts
+   * during a verify calibration. `false` only for a calibration's own runs (it holds the gate exclusively).
+   */
+  runGate?: VerifyRunGate | false
 }
 
 export type DeterministicRunResult = {
@@ -816,8 +823,17 @@ function groupAlive(pid: number): boolean {
   }
 }
 
-/** Runs one command to completion (or to its bound). Rejects only on bad input (EMPTY_COMMAND / MISSING_CWD). */
+/**
+ * Runs one command to completion (or to its bound). Rejects only on bad input (EMPTY_COMMAND / MISSING_CWD).
+ * #201: it starts once no verify calibration holds or awaits the run gate; its timeout and duration count
+ * from the start, never the wait.
+ */
 export async function runDeterministicCommand(options: DeterministicRunOptions): Promise<DeterministicRunResult> {
+  if (options.runGate === false) return runCommand(options)
+  return (options.runGate ?? VERIFY_RUN_GATE).shared(() => runCommand(options), options.signal)
+}
+
+async function runCommand(options: DeterministicRunOptions): Promise<DeterministicRunResult> {
   if (typeof options.cmd !== 'string' || options.cmd.trim() === '') {
     throw new CswarmError('EMPTY_COMMAND', 'refusing to run an empty command')
   }

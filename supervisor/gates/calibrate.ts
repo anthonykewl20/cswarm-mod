@@ -7,8 +7,11 @@
 // Where: first before its wave's workers start, in a checkout of the staging head. A command that has
 // no usable baseline there (a task adding the test file it runs) is calibrated lazily at gate time, in
 // a throwaway copy of the worker's tree. Every calibration of the mission holds the store's lock, so
-// two calibrations never overlap; that lock does NOT keep sibling workers or their mutants off the
-// machine, so a gate-time calibration may include their load (its decision says so). The record is
+// two calibrations never overlap. #201: its runs also hold the supervisor's verify run gate
+// exclusively (supervisor/verify-run-gate.ts): from the moment it asks, no new verify, red-check,
+// proof or mutant run starts, and the runs already going get CALIBRATION_EXCLUSIVE_WAIT_MS to finish.
+// When that wait runs out the calibration goes ahead beside them and its record says it was loaded
+// (`exclusive: false`, `overlapping` runs); the VERIFY_BASELINE decision says which. The record is
 // kept in a mission-scoped store next to the verify-probe cache and reported once (the engine writes
 // a VERIFY_BASELINE board decision).
 //
@@ -33,6 +36,8 @@ import { join } from 'node:path'
 import { runDeterministicCommand, toolchainEnv } from '../deterministic-runner'
 import { REDCHECK_TIMEOUT_MS, withProofCheckout } from '../mutation-gate'
 import { NO_TESTS_SELECTED } from '../verification-hardening'
+import { VERIFY_RUN_GATE } from '../verify-run-gate'
+import type { ExclusiveHold, VerifyRunGate } from '../verify-run-gate'
 import { createRedCheckWorktreeAsync, removeRedCheckWorktreeAsync } from '../worktree-manager'
 
 /** Runs per calibration; the median is the baseline. */
@@ -42,6 +47,11 @@ export const CALIBRATION_RUNS = 3
  * (cap 0 above MUTATION_SLOW_VERIFY_MS, twice over), so two more runs of it would only stall the wave.
  */
 export const CALIBRATION_SINGLE_RUN_MS = 10_000
+/**
+ * #201: how long a calibration waits for the verify and mutation runs already going to finish (no new
+ * one starts meanwhile) before it runs beside them and records itself as loaded.
+ */
+export const CALIBRATION_EXCLUSIVE_WAIT_MS = 30_000
 
 /** Where a calibration runs: a detached checkout of a commit, or a throwaway copy of a worker's tree. */
 export type CalibrationSource = { base: string } | { worktree: string; label: string }
@@ -58,6 +68,10 @@ export type VerifyBaseline = {
   timed_out: number
   /** Why the record is no baseline: a run timed out, or one failed / selected no test (its exit). */
   unusable?: { reason: 'timed_out' } | { reason: 'failed'; exit: number; no_tests: boolean }
+  /** #201: whether its runs had the run gate to themselves (no other verify or mutation run going). */
+  exclusive: boolean
+  /** #201: when not exclusive, the runs still going when the bounded wait ran out. */
+  overlapping?: number
   at: string
 }
 
@@ -68,6 +82,9 @@ export type VerifyBaseline = {
 export class VerifyBaselineStore {
   readonly records = new Map<string, VerifyBaseline>()
   private tail: Promise<void> = Promise.resolve()
+
+  /** #201: the run gate each calibration holds exclusively while it runs (the process-wide one by default). */
+  constructor(readonly runGate: VerifyRunGate = VERIFY_RUN_GATE) {}
 
   get(cmd: string): VerifyBaseline | undefined {
     return this.records.get(cmd)
@@ -112,6 +129,8 @@ export const DEFAULT_CALIBRATION_DEPS: CalibrationDeps = {
       timeoutMs: input.timeoutMs,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
       ...toolchainEnv(input.cwd, input.repoRoot),
+      // It runs under the calibration's exclusive hold on the run gate: a shared hold would wait on itself.
+      runGate: false,
     })
     let output = run.excerpt
     try {
@@ -136,6 +155,8 @@ export function calibrationId(cmd: string): string {
   return `calib-${createHash('sha256').update(cmd).digest('hex').slice(0, 12)}`
 }
 
+const isAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true
+
 /** A record the store answers with, no new run: a baseline, or a timeout (which would only cost the floor again). */
 const settled = (record: VerifyBaseline | undefined): record is VerifyBaseline => record !== undefined && record.unusable?.reason !== 'failed'
 
@@ -153,6 +174,8 @@ export async function calibrateVerifyBaseline(input: {
   store: VerifyBaselineStore
   logDir: string
   timeoutMs?: number
+  /** #201: the bounded wait for running verify and mutation runs (default CALIBRATION_EXCLUSIVE_WAIT_MS). */
+  exclusiveWaitMs?: number
   signal?: AbortSignal
   deps?: Partial<CalibrationDeps>
   onRecord?: (record: VerifyBaseline) => unknown
@@ -170,7 +193,15 @@ export async function calibrateVerifyBaseline(input: {
     const samples: number[] = []
     let timedOut = 0
     let unusable: VerifyBaseline['unusable']
-    const sample = async (cwd: string): Promise<boolean> => {
+    let hold: ExclusiveHold = { exclusive: false, overlapping: 0 }
+    const sample = (cwd: string): Promise<boolean> =>
+      input.store.runGate.exclusive({ maxWaitMs: input.exclusiveWaitMs ?? CALIBRATION_EXCLUSIVE_WAIT_MS, ...(input.signal === undefined ? {} : { signal: input.signal }) }, async got => {
+        hold = got
+        return sampleRuns(cwd)
+      })
+    const sampleRuns = async (cwd: string): Promise<boolean> => {
+      // An abort that ended the gate wait runs nothing (read afresh: the wait may have seen one).
+      if (isAborted(input.signal)) return false
       while (samples.length < CALIBRATION_RUNS) {
         const run = await deps.runVerify({ cmd: input.cmd, cwd, repoRoot: input.repoRoot, logPath: join(input.logDir, `${id}-${samples.length + 1}.log`), timeoutMs, ...(input.signal === undefined ? {} : { signal: input.signal }) })
         if (run.aborted || input.signal?.aborted === true) return false
@@ -207,6 +238,8 @@ export async function calibrateVerifyBaseline(input: {
       samples_ms: samples.map(ms => Math.round(ms)),
       timed_out: timedOut,
       ...(unusable === undefined ? {} : { unusable }),
+      exclusive: hold.exclusive,
+      ...(hold.exclusive ? {} : { overlapping: hold.overlapping }),
       at: deps.now().toISOString(),
     }
     input.store.records.set(input.cmd, record)
@@ -245,8 +278,9 @@ export function gateTimeoutBaselineMs(store: VerifyBaselineStore, cmd: string, m
   return measuredMs === undefined ? calibrated : Math.max(calibrated, measuredMs)
 }
 
-/** One line for the VERIFY_BASELINE decision. */
+/** One line for the VERIFY_BASELINE decision: it says whether the calibration ran exclusive or loaded. */
 export function describeBaseline(record: VerifyBaseline): string {
   const why = record.unusable === undefined ? '' : record.unusable.reason === 'timed_out' ? ' (timed out: not a baseline)' : ` (exited ${record.unusable.exit}${record.unusable.no_tests ? ', no test selected' : ''}: not a baseline)`
-  return `VERIFY_BASELINE \`${record.cmd}\`: median ${record.median_ms} ms of [${record.samples_ms.join(', ')}] ms on ${record.on.slice(0, 40)}${why}`
+  const load = record.exclusive ? ', exclusive' : `, loaded (${record.overlapping ?? 0} verify/mutation run(s) still going when the wait ran out)`
+  return `VERIFY_BASELINE \`${record.cmd}\`: median ${record.median_ms} ms of [${record.samples_ms.join(', ')}] ms on ${record.on.slice(0, 40)}${why}${load}`
 }
