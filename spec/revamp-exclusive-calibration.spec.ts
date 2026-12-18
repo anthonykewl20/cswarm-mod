@@ -4,9 +4,10 @@
 //      ahead, reported as loaded with the runs still going;
 //   2. runDeterministicCommand (every verify, red-check, proof and mutant run, the workers' run_verify
 //      included) holds the process-wide gate; a calibration's own runs do not (they would wait on it);
-//   3. the calibration record and its VERIFY_BASELINE line say whether it ran exclusive.
+//   3. the calibration record and its VERIFY_BASELINE line say whether it ran exclusive;
+//   4. time a mutant run spends waiting behind a calibration is left out of the mutation budget.
 // Ordering is asserted by events and deferred promises; the bounded wait runs on fake timers.
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -14,6 +15,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { CALIBRATION_EXCLUSIVE_WAIT_MS, VerifyBaselineStore, calibrateVerifyBaseline, describeBaseline } from '../supervisor/gates/calibrate'
 import type { CalibrationDeps } from '../supervisor/gates/calibrate'
 import { runDeterministicCommand } from '../supervisor/deterministic-runner'
+import { MUTANT_TIMEOUT_MIN_MS, runMicroMutation, wholeFileSites } from '../supervisor/mutation-gate'
 import { VERIFY_RUN_GATE, VerifyRunGate } from '../supervisor/verify-run-gate'
 import type { ExclusiveHold } from '../supervisor/verify-run-gate'
 import { cleanupTemp, forbidNetwork, tempDir } from './helpers'
@@ -116,6 +118,25 @@ describe('the run gate: a calibration has it to itself, or waits a bounded time 
     await Promise.all([stuck.done, late.done])
   })
 
+  it('a wait the timer ends drops its abort listener at once', async () => {
+    vi.useFakeTimers()
+    const gate = new VerifyRunGate()
+    const stuck = sibling(gate, 'A', [])
+    const controller = new AbortController()
+    const removed: string[] = []
+    const remove = controller.signal.removeEventListener.bind(controller.signal)
+    controller.signal.removeEventListener = ((type: string, listener: EventListener) => {
+      removed.push(type)
+      remove(type, listener)
+    }) as typeof controller.signal.removeEventListener
+    const calibration = gate.exclusive({ maxWaitMs: 100, signal: controller.signal }, async hold => hold)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(await calibration).toEqual({ exclusive: false, overlapping: 1 })
+    expect(removed).toEqual(['abort'])
+    stuck.finish()
+    await stuck.done
+  })
+
   it('an abort ends a queued run\'s wait (the runner then kills it at once)', async () => {
     const gate = new VerifyRunGate()
     const log: string[] = []
@@ -209,5 +230,28 @@ describe('the calibration record and its VERIFY_BASELINE line say whether it was
     expect(record === undefined ? '' : describeBaseline(record)).toMatch(/, loaded \(1 /)
     stuck.finish()
     await stuck.done
+  })
+})
+
+describe('the mutation budget leaves out time spent waiting behind a calibration', () => {
+  it('a mutant run that waits on the gate past the whole budget still leaves the next mutant its run', { timeout: 60_000 }, async () => {
+    const dir = tempDir()
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    writeFileSync(join(dir, 'src', 'a.js'), 'export const f = (a, b) => a === b && a >= 1 && b <= 9\n')
+    const sites = wholeFileSites(dir, ['src/a.js'])
+    expect(sites.length).toBeGreaterThanOrEqual(2)
+    // Only Date is faked: the budget clock and the runner's gate wait read it; processes run for real.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const release = deferred()
+    const calibration = VERIFY_RUN_GATE.exclusive({ maxWaitMs: 0 }, () => release.promise)
+    const budgetMs = 4 * MUTANT_TIMEOUT_MIN_MS
+    const mutation = runMicroMutation({ repoRoot: dir, worktree: dir, sites, verifyCmd: 'exit 0', baselineMs: 10, logPathOf: n => join(dir, `m${n}.log`), maxMutants: 2, budgetMs, mutantTimeoutMs: 20_000 })
+    await settle()
+    // The first mutant waits behind the calibration while the clock passes the whole budget.
+    vi.setSystemTime(Date.now() + 2 * budgetMs)
+    release.resolve()
+    await calibration
+    const report = await mutation
+    expect([report.tested, report.budgetExhausted]).toEqual([2, false])
   })
 })

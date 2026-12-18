@@ -69,6 +69,8 @@ export type DeterministicRunResult = {
   dependencyWrite?: DependencyWrite
   /** v0.2 (#140): linked dependency dirs the guard could not snapshot, so this run did not protect them. */
   dependencyGuardUnavailable?: string[]
+  /** #201: how long the run waited on the run gate (a calibration) before it started; set only when it did. */
+  gateWaitMs?: number
 }
 
 const STRIPPED_PREFIXES = ['CLAUDE_CODE_']
@@ -830,7 +832,12 @@ function groupAlive(pid: number): boolean {
  */
 export async function runDeterministicCommand(options: DeterministicRunOptions): Promise<DeterministicRunResult> {
   if (options.runGate === false) return runCommand(options)
-  return (options.runGate ?? VERIFY_RUN_GATE).shared(() => runCommand(options), options.signal)
+  const asked = Date.now()
+  return (options.runGate ?? VERIFY_RUN_GATE).shared(async () => {
+    const gateWaitMs = Math.max(0, Date.now() - asked)
+    const result = await runCommand(options)
+    return gateWaitMs > 0 ? { ...result, gateWaitMs } : result
+  }, options.signal)
 }
 
 async function runCommand(options: DeterministicRunOptions): Promise<DeterministicRunResult> {

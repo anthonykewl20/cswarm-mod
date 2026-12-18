@@ -56,15 +56,7 @@ export class VerifyRunGate {
     try {
       await before
       if (this.running > 0 && options.signal?.aborted !== true) {
-        let timer: ReturnType<typeof setTimeout> | undefined
-        const expired = new Promise<void>(resolve => {
-          timer = setTimeout(resolve, Math.max(0, options.maxWaitMs))
-        })
-        try {
-          await Promise.race([this.until(this.drained, options.signal), expired])
-        } finally {
-          clearTimeout(timer)
-        }
+        await this.until(this.drained, options.signal, options.maxWaitMs)
       }
       const overlapping = this.running
       return await fn({ exclusive: overlapping === 0, overlapping })
@@ -75,10 +67,15 @@ export class VerifyRunGate {
     }
   }
 
-  /** Resolves at the next wake of `list`, or when `signal` aborts. */
-  private until(list: (() => void)[], signal?: AbortSignal): Promise<void> {
+  /**
+   * Resolves at the next wake of `list`, when `signal` aborts, or after `maxWaitMs` when given; whichever
+   * comes first also drops the waiter from `list`, its abort listener and its timer.
+   */
+  private until(list: (() => void)[], signal?: AbortSignal, maxWaitMs?: number): Promise<void> {
     return new Promise<void>(resolve => {
+      let timer: ReturnType<typeof setTimeout> | undefined
       const done = (): void => {
+        clearTimeout(timer)
         signal?.removeEventListener('abort', done)
         const at = list.indexOf(done)
         if (at >= 0) list.splice(at, 1)
@@ -86,6 +83,7 @@ export class VerifyRunGate {
       }
       list.push(done)
       signal?.addEventListener('abort', done, { once: true })
+      if (maxWaitMs !== undefined) timer = setTimeout(done, Math.max(0, maxWaitMs))
     })
   }
 }

@@ -6,7 +6,7 @@
 //      and sizes its timeouts from the longer of the two (a loaded run past the 8 s mutant cap sizes
 //      each mutant's timeout and the budget); a gate whose every mutant timed out proved nothing and
 //      takes the slow_verify_suite waiver; a command whose test file is new is calibrated at gate time
-//      in a copy of the worker's tree (beside sibling workers: its median may include their load);
+//      in a copy of the worker's tree, and its decision says exclusive or loaded (#201);
 //   3. only tasks whose gate reads a baseline are calibrated;
 //   4. an INCONCLUSIVE red-on-base check that a second try may settle is retried once, then it fails;
 //      each attempt keeps its own log.
@@ -18,12 +18,13 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import type { TaskMode, TaskPacket } from '../shared/schemas'
-import { CALIBRATION_RUNS, CALIBRATION_SINGLE_RUN_MS, VerifyBaselineStore, calibrateVerifyBaseline, calibrationId, gateBaselineMs, gateTimeoutBaselineMs, medianOf } from '../supervisor/gates/calibrate'
+import { CALIBRATION_RUNS, CALIBRATION_SINGLE_RUN_MS, DEFAULT_CALIBRATION_DEPS, VerifyBaselineStore, calibrateVerifyBaseline, calibrationId, gateBaselineMs, gateTimeoutBaselineMs, medianOf } from '../supervisor/gates/calibrate'
 import type { CalibrationDeps, CalibrationRun, CalibrationSource, VerifyBaseline } from '../supervisor/gates/calibrate'
 import { REDCHECK_MAX_ATTEMPTS, runRedOnBaseCheck } from '../supervisor/mutation-gate'
 import type { RedCheckInput } from '../supervisor/mutation-gate'
 import { proofLedgerPath } from '../supervisor/proof-ledger'
 import type { ProofLedger } from '../supervisor/proof-ledger'
+import { VERIFY_RUN_GATE } from '../supervisor/verify-run-gate'
 import { ONE_WAY_DOOR_SLOW_MUTANTS, SwarmEngine, gateUsesVerifyBaseline, mutationTimingFor } from '../supervisor/swarm-engine'
 import type { SwarmEngineOptions } from '../supervisor/swarm-engine'
 import type { AgentTransportRequest } from '../supervisor/transport'
@@ -293,6 +294,9 @@ async function mission(input: {
   constraints?: string[]
   engine?: Partial<SwarmEngineOptions>
   calibrationMs?: number
+  /** #201: more calibration deps (beside the scripted runner), and a sink for the VERIFY_BASELINE lines. */
+  calibrationDeps?: Partial<CalibrationDeps>
+  decisions?: string[]
 }): Promise<Outcome> {
   const repo = repoWith(input.files)
   let t = 0
@@ -308,6 +312,7 @@ async function mission(input: {
         calibrationRuns += 1
         return { durationMs: input.calibrationMs ?? 300, exitCode: 0, timedOut: false, aborted: false, ...input.calibration(run.cwd, calibrationRuns) }
       },
+      ...input.calibrationDeps,
     },
     verifyClock: () => (t += input.stepMs),
     onEvent: event => {
@@ -319,6 +324,7 @@ async function mission(input: {
   const result = await engine.runMission(missionOf(anchorOf(['OC-1'], [{ id: 'PR-1', cmd: input.task.verify_cmd }]), input.constraints === undefined ? {} : { constraints: input.constraints }))
   const ledger = JSON.parse(readFileSync(proofLedgerPath(repo.root), 'utf8')) as ProofLedger
   const decisions = result.board.decisions.map(item => item.decision).filter(text => text.startsWith('VERIFY_BASELINE '))
+  input.decisions?.push(...decisions)
   const row = ledger.mutant_results?.find(item => item.scope_id === 'T1')
   return {
     status: result.status,
@@ -327,7 +333,7 @@ async function mission(input: {
     killed: row?.killed,
     waivers: ledger.waivers.filter(item => item.scope_id === 'T1' && item.gate === 'micro_mutation').map(item => item.reason),
     calibrationRuns,
-    // `!`: reported, not a baseline; `@`: calibrated at gate time (beside sibling workers).
+    // `!`: reported, not a baseline; `@`: calibrated at gate time (in a copy of the worker's tree).
     baselines: decisions.map(text => `${/median (\d+) ms/.exec(text)?.[1] ?? '?'}${/not a baseline/.test(text) ? '!' : ''}${/at gate time/.test(text) ? '@' : ''}`),
     leftover: redcheckDirs(repo.root),
   }
@@ -362,6 +368,42 @@ describe("end to end: the cap follows the calibration, not the gate's own timing
     })
     // 0.4 s as the baseline would test 7 (cap 12); the loaded gate timing would test 0 (cap 0).
     expect(outcome).toEqual({ status: 'DONE', reason: undefined, tested: 3, killed: 3, waivers: [], calibrationRuns: 1 + CALIBRATION_RUNS, baselines: ['400!', '3000@'], leftover: [] })
+  })
+
+  it('#201: a gate-time VERIFY_BASELINE says exclusive when it drained, loaded when a sibling run outlived the wait', { timeout: 3 * SLOW }, async () => {
+    const gateTime = async (sibling: boolean): Promise<string[]> => {
+      const decisions: string[] = []
+      await mission({
+        files: LIMITER,
+        task: featureTask('node --test test/take.test.js'),
+        worker: TAKE_WORK,
+        stepMs: 9_000,
+        calibration: cwd => (existsSync(join(cwd, 'test', 'take.test.js')) ? { durationMs: 3_000 } : { durationMs: 400, exitCode: 1 }),
+        engine: { verifyCalibrationWaitMs: 0 },
+        decisions,
+        // A sibling's verify run is going on the run gate while the gate-time calibration asks for it.
+        ...(sibling
+          ? {
+              calibrationDeps: {
+                copyWorktree: async (root, id, tree, fn) => {
+                  let finish = (): void => undefined
+                  const going = VERIFY_RUN_GATE.shared(() => new Promise<void>(resolve => (finish = resolve)))
+                  try {
+                    return await DEFAULT_CALIBRATION_DEPS.copyWorktree(root, id, tree, fn)
+                  } finally {
+                    finish()
+                    await going
+                  }
+                },
+              } satisfies Partial<CalibrationDeps>,
+            }
+          : {}),
+      })
+      // Per line: at gate time, exclusive, loaded beside 1 run, the old blanket load note.
+      return decisions.map(text => [/\(at gate time\)$/.test(text), /, exclusive\b/.test(text), /, loaded \(1 /.test(text), /sibling load/.test(text)].map(Number).join(''))
+    }
+    expect(await gateTime(false)).toEqual(['0100', '1100'])
+    expect(await gateTime(true)).toEqual(['0100', '1010'])
   })
 
   it('a mission whose gate never reads a baseline runs no calibration and records none', { timeout: 3 * SLOW }, async () => {
