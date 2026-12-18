@@ -159,6 +159,9 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     // #52: the reconciler refused an activity's result: a batch plan (ids, paths, a cyclic graph) or a
     // run/merge result whose task outcomes the task table refuses or that leave the task where it was.
     'INVALID_BATCH_PLAN',
+    // #66: a batch plan left a ticket with no task, or an acceptance item with no check (planner/coverage.ts).
+    'UNCOVERED_TICKET',
+    'UNCOVERED_ACCEPTANCE',
     'INVALID_ACTIVITY_RESULT',
     'INVALID_RECEIPT',
     'INVALID_RUN_ID',
