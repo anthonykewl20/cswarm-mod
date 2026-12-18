@@ -2596,6 +2596,12 @@ export type BudgetMeasurement = {
   /** Files came from this commit's tree (`--commit`) or from the working tree at it. */
   source: 'git_commit' | 'working_tree'
   policy_hash: string
+  /**
+   * v0.2 E11.4 (#37): the budget policy's own version (its `skill_version`) the task was measured
+   * under. Receipts written before #37 have none and stay valid; when present it must name the
+   * policy the receipt is checked against. Not signed: policy_hash (signed) already pins the policy.
+   */
+  policy_version?: string
   manifest: BudgetManifestPayload
   measurement_mode: MeasurementMode
   fallback_reason?: string
@@ -2699,7 +2705,7 @@ const MEASUREMENT_FIELDS = [
 ] as const
 
 function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy | undefined, signed: boolean): void {
-  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason', 'edit_slices_sha256', 'max_turns'] : ['fallback_reason', 'over_by', 'edit_slices_sha256', 'max_turns', 'refusals'])
+  const m = readObject(value, '$', errors, signed ? [...MEASUREMENT_FIELDS, 'receipt_hash'] : MEASUREMENT_FIELDS, signed ? ['fallback_reason', 'edit_slices_sha256', 'max_turns', 'policy_version'] : ['fallback_reason', 'over_by', 'edit_slices_sha256', 'max_turns', 'refusals', 'policy_version'])
   if (m === undefined) return
   if (m.receipt_version !== undefined && m.receipt_version !== 1) {
     errors.push(`$.receipt_version: expected 1, got ${JSON.stringify(m.receipt_version) ?? describe(m.receipt_version)}`)
@@ -2713,6 +2719,10 @@ function checkMeasurement(value: unknown, errors: Errors, policy: BudgetPolicy |
   readString(m.git_head, '$.git_head', errors, { pattern: GIT_OBJECT_ID, patternName: 'full git commit id' })
   readEnum(m.source, '$.source', errors, ['git_commit', 'working_tree'] as const)
   readString(m.policy_hash, '$.policy_hash', errors, { pattern: HEX64, patternName: '64-char lowercase hex hash' })
+  const policyVersion = readString(m.policy_version, '$.policy_version', errors, { pattern: SEMVER, patternName: 'semver version' })
+  if (policy !== undefined && policyVersion !== undefined && policyVersion !== policy.skill_version) {
+    errors.push(`$.policy_version: ${JSON.stringify(policyVersion)} differs from the policy's skill_version ${JSON.stringify(policy.skill_version)}`)
+  }
   if (m.manifest !== undefined) {
     const payload = extractBudgetManifestPayload(m.manifest)
     if (!payload.ok) {
