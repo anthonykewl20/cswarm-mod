@@ -285,6 +285,17 @@ export function classifyApprovalReply(text: string): ApprovalReplyVerdict {
 /** How long the pane's armed Abort waits for its confirming press. */
 export const ABORT_LATCH_MS = 4_000
 
+/**
+ * #83 (design §3.10, audit F6 / F8): how often a supervisor writes a HEARTBEAT to its run stream.
+ * The Mod reads a run as running while a heartbeat is under SUPERVISOR_STALE_MS old, or else while
+ * its pid and start ticks still name a live process; never from this atom alone.
+ */
+export const SUPERVISOR_HEARTBEAT_MS = 5_000
+/** #83: two heartbeats with none: the watchdog asks for the supervisor's pid and start ticks. */
+export const SUPERVISOR_STALE_MS = 2 * SUPERVISOR_HEARTBEAT_MS
+/** #83 (audit F6): how long an aborted supervisor has after SIGTERM before its group gets SIGKILL. */
+export const ABORT_KILL_AFTER_MS = 30_000
+
 // ---------------------------------------------------------------------------------------------
 // The whole-run token ledger
 

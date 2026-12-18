@@ -7,7 +7,7 @@ import { FORCE_RESET_HINT } from '../shared/errors'
 import type { MissionPacket, SwarmEvent, TaskProgressRecord } from '../shared/schemas'
 import { heldAbortHint } from '../shared/status'
 import { classifyBaselineProbe, verifyCmdPitfalls } from '../shared/task-audit'
-import { PANE_TEXT_WIDTH, SCOUTING_STATUS, WAKE_NEXT_STEP, WAKE_NEXT_STEP_FOLLOW_UP, WAKE_NEXT_STEP_TOOLCHAIN, classifyApprovalReply, formatStatusLine, formatSwarmModeText, initialUiState, panePlanLines, wakeNextStepFor } from '../shared/ui-state'
+import { ABORT_KILL_AFTER_MS, PANE_TEXT_WIDTH, SCOUTING_STATUS, SUPERVISOR_HEARTBEAT_MS, SUPERVISOR_STALE_MS, WAKE_NEXT_STEP, WAKE_NEXT_STEP_FOLLOW_UP, WAKE_NEXT_STEP_TOOLCHAIN, classifyApprovalReply, formatStatusLine, formatSwarmModeText, initialUiState, panePlanLines, wakeNextStepFor } from '../shared/ui-state'
 import { ORPHAN_BOARD } from './fixtures/orphan-board'
 
 const CWD = '/repo'
@@ -149,8 +149,14 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   /**
    * #81: faults to inject; `uiWriteDenials` makes that many next writes of the UI atom reject (a throwing dispatch).
    * #103: `promptDenials` makes that many next prompt submissions reject (a failed wake-up).
+   * #83: `uiPhase` makes the next write of the UI atom store that phase (what a hot reload leaves:
+   * the atom kept, the module's follow loop gone).
    */
-  const faults = { uiWriteDenials: 0, promptDenials: 0 }
+  const faults = { uiWriteDenials: 0, promptDenials: 0, uiPhase: null as string | null }
+  const withPhase = (value: unknown, phase: string): unknown => {
+    const record = value as Record<string, unknown>
+    return typeof record.phase === 'string' ? { ...record, phase, missionId: MISSION_ID } : { ...record, value: withPhase(record.value, phase) }
+  }
   const opens: string[] = []
   /** Every ui.open's arguments: the geometry each dashboard open asks for. */
   const openArgs: { id: string; rows?: number; columns?: number }[] = []
@@ -160,8 +166,8 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
   const titles: Record<string, string | undefined> = {}
   const commands: string[] = []
   const opened: string[][] = []
-  /** #82: the run stream: the records the supervisor wrote, whether it lives, its log's last lines. */
-  const stream = { records: [] as { seq: number; event: unknown }[], alive: true, logTail: '', unreadable: 0 }
+  /** #82: the run stream: the records the supervisor wrote, whether it lives, its log's last lines. #83: `beating`, whether it still writes heartbeats. */
+  const stream = { records: [] as { seq: number; event: unknown }[], alive: true, beating: true, logTail: '', unreadable: 0 }
   /** #82: every `--since` the Mod asked the run stream for, in order. */
   const sinces: number[] = []
 
@@ -184,7 +190,7 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
       const events = stream.records.filter(record => record.seq > since)
       const skipped = stream.unreadable
       stream.unreadable = 0
-      const page = { ok: true, events, last_seq: events.at(-1)?.seq ?? since, more: false, skipped, alive, pid: alive ? 4242 : null, ...(alive || stream.logTail === '' ? {} : { log_tail: stream.logTail.trim() }) }
+      const page = { ok: true, events, last_seq: events.at(-1)?.seq ?? since, more: false, skipped, heartbeats: alive && stream.beating ? 1 : 0, alive, pid: alive ? 4242 : null, ...(alive || stream.logTail === '' ? {} : { log_tail: stream.logTail.trim() }) }
       return { value: { exitCode: 0, stdout: `${canonicalJson(page)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     const answer: CliAnswer = answers[sub] ?? (sub === 'status' ? { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false } } : { json: { ok: true } })
@@ -199,6 +205,11 @@ function harness(on: On, answers: Partial<Record<string, CliAnswer>> = {}, optio
       faults.uiWriteDenials -= 1
       // A reason with a line break proves the debug log flattens it.
       return { deny: 'UI_WRITE_FAULT\nrefused' }
+    }
+    if (faults.uiPhase !== null && e.key === 'ui') {
+      const phase = faults.uiPhase
+      faults.uiPhase = null
+      return next({ ...e, value: withPhase(e.value, phase) as typeof e.value })
     }
     return next(e)
   })
@@ -960,7 +971,7 @@ describe('zero-token commands and pane controls', () => {
     expect(cliOf(h.runs)).toContain('abort')
   })
 
-  test('#82: an events read that keeps failing ends the run once, naming the error, unless status confirms the supervisor alive', async ($, on) => {
+  test('#82/#83: an events read that keeps failing ends the run once, within two heartbeats, naming the error, unless status confirms the supervisor alive', async ($, on) => {
     const answers: Partial<Record<string, CliAnswer>> = { 'validate-mission': proposeOk, 'check-approval': approvalOk, events: { throws: 'EVENTS_FAULT', json: null }, status: { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, run_stream: { last_seq: 0, alive: true } } } }
     const h = harness(on, answers)
     on('fs.read', () => ({ deny: 'ENOENT' }))
@@ -970,13 +981,13 @@ describe('zero-token commands and pane controls', () => {
     await slash($, 'approve')
     const statusChecks = () => cliOf(h.runs).filter(sub => sub === 'status').length
     const atLaunch = statusChecks()
-    // 30 failed reads: status says the run stream is alive, so the run goes on.
+    // 31 s of failed reads and so no heartbeat: the watchdog asks status once per two heartbeats; it says alive, so the run goes on.
     for (let i = 0; i < 31; i++) await h.clock.advance(1_000)
     await h.clock.settle()
-    expect([statusChecks() - atLaunch, h.prompts.length]).toEqual([1, 1])
-    // 30 more, and now nothing confirms it: one SUPERVISOR_UNEXPECTED_EXIT naming the read error.
+    expect([statusChecks() - atLaunch, h.prompts.length]).toEqual([Math.floor(31_000 / SUPERVISOR_STALE_MS), 1])
+    // Now nothing confirms it: one SUPERVISOR_UNEXPECTED_EXIT naming the read error, two heartbeats after the last sign of life.
     answers.status = { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, run_stream: { last_seq: 0, alive: false } } }
-    for (let i = 0; i < 31; i++) await h.clock.advance(1_000)
+    for (let i = 0; i < SUPERVISOR_STALE_MS / 1_000; i++) await h.clock.advance(1_000)
     await h.clock.settle()
     await h.clock.settle()
     expect(h.prompts).toHaveLength(2)
@@ -2523,5 +2534,138 @@ describe('approval safety (#84)', () => {
     expect(h.opened[0]?.slice(2)).toEqual(['run', '--repo', CWD, '--rerun-failed', '--detach'])
     // The scout's row is kept beside the loaded run's rows.
     expectNames((await slash($, 'swarm-tokens')).text, 'scout-1')
+  })
+})
+
+describe('#83 liveness from the heartbeat, a watchdog, and SIGTERM -> SIGKILL escalation', () => {
+  // Lockdown trusted the UI atom alone (audit F8): a reload that kept it RUNNING with no process left
+  // Main Chat locked for good. ABORTING never escalated (audit F6), and /swarm-reset refused through it.
+  const reached = (on: On) => on('tool.call', () => ({ result: ENGINE }))
+  const RUNNING = 'Swarm is running in the background. Wait for completion or run /swarm-abort first.'
+  /** A hot reload's state: the Mod's next UI write (a tab switch) stores `phase`, with nobody following the run. */
+  const reloadedInto = async ($: Engine, h: ReturnType<typeof harness>, phase: string) => {
+    h.faults.uiPhase = phase
+    await slash($, 'swarm-tokens')
+    expect(h.faults.uiPhase).toBeNull()
+  }
+  const gone = { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, run_stream: { last_seq: 0, alive: false } } }
+  const pidAlive = { json: { hasBoard: false, isOrphaned: false, supervisorAlive: false, run_stream: { last_seq: 0, alive: true } } }
+  const launched = async ($: Engine, h: ReturnType<typeof harness>) => {
+    await start($)
+    await say($, 'add csv export')
+    okText(await $.tool.call({ tool: TOOL('propose_mission'), mission: mission() } as never))
+    await slash($, 'approve')
+    await h.feed(planEvent, progressEvent)
+  }
+  /** `ms` of the Mod's clock, one second at a time (the watchdog's tick). */
+  const elapse = async (h: ReturnType<typeof harness>, ms: number) => {
+    for (let i = 0; i < ms / 1_000; i++) await h.clock.advance(1_000)
+    await h.clock.settle()
+    await h.clock.settle()
+  }
+  const editOutcome = async ($: Engine) => {
+    const answer = await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts' } as never)
+    return answer.deny ?? answer.result
+  }
+  const abortArgs = (h: ReturnType<typeof harness>) => h.runs.filter(argv => argv[2] === 'abort').map(argv => argv.slice(3))
+
+  test('kill the supervisor while its stream cannot be read: the UI leaves RUNNING two heartbeats after the last one, and Main Chat unlocks', async ($, on) => {
+    const answers: Partial<Record<string, CliAnswer>> = { 'validate-mission': proposeOk, 'check-approval': approvalOk, status: gone }
+    const h = harness(on, answers)
+    reached(on)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await launched($, h)
+    // The last heartbeat was read; then the supervisor is killed and every read fails.
+    answers.events = { throws: 'EVENTS_FAULT', json: null }
+    await h.feed({ exit: { code: null, signal: 'SIGKILL' } })
+    await elapse(h, SUPERVISOR_STALE_MS - 2_000)
+    expect(await editOutcome($)).toBe(RUNNING)
+    await elapse(h, 2_000)
+    expect(await editOutcome($)).toBe(ENGINE)
+    expect(h.prompts).toHaveLength(2)
+    expectNames(h.prompts[1]?.text, 'SUPERVISOR_UNEXPECTED_EXIT', 'EVENTS_FAULT')
+  })
+
+  test('heartbeats spare the CLI; once they stop, the pid and start ticks decide, and a live pid keeps the run', async ($, on) => {
+    const answers: Partial<Record<string, CliAnswer>> = { 'validate-mission': proposeOk, 'check-approval': approvalOk, status: pidAlive }
+    const h = harness(on, answers)
+    reached(on)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await launched($, h)
+    const statusChecks = () => cliOf(h.runs).filter(sub => sub === 'status').length
+    const atLaunch = statusChecks()
+    await elapse(h, 3 * SUPERVISOR_STALE_MS)
+    const whileBeating = statusChecks() - atLaunch
+    // The event loop stops beating (a long synchronous step); its process lives.
+    h.stream.beating = false
+    await elapse(h, SUPERVISOR_STALE_MS + 1_000)
+    expect([whileBeating, statusChecks() - atLaunch]).toEqual([0, 1])
+    expect(await editOutcome($)).toBe(RUNNING)
+    // Its pid is gone too: the next check ends the run.
+    answers.status = gone
+    await elapse(h, SUPERVISOR_STALE_MS)
+    expect(await editOutcome($)).toBe(ENGINE)
+  })
+
+  test('a reload leaves the UI atom RUNNING with nobody following: the hold arms the watchdog, which clears it once the pid is gone', async ($, on) => {
+    const h = harness(on, { status: gone })
+    reached(on)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    await reloadedInto($, h, 'RUNNING')
+    // The UI atom's word holds this one call, and no longer than a heartbeat.
+    expect(await editOutcome($)).toBe(RUNNING)
+    await elapse(h, SUPERVISOR_HEARTBEAT_MS)
+    expect(await editOutcome($)).toBe(ENGINE)
+    expect(h.statuses.at(-1)).toBeUndefined()
+  })
+
+  test('ABORTING always ends: a supervisor that ignores SIGTERM gets SIGKILL after the timeout, the run is recovered, and Main Chat unlocks', async ($, on) => {
+    const answers: Partial<Record<string, CliAnswer>> = { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTING', signalled: true } } }
+    const h = harness(on, answers)
+    reached(on)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await launched($, h)
+    await slash($, 'swarm-abort')
+    // It ignores SIGTERM: alive and beating, so nothing else ends the abort.
+    answers.abort = { json: { status: 'ABORTED', signalled: false, killed: [4242], survived: [] } }
+    await elapse(h, ABORT_KILL_AFTER_MS - 1_000)
+    expect([abortArgs(h).length, await editOutcome($)]).toEqual([1, RUNNING])
+    await elapse(h, 2_000)
+    expect(abortArgs(h)).toEqual([
+      ['--repo', CWD, '--json'],
+      ['--repo', CWD, '--kill', '--json'],
+    ])
+    expect(await editOutcome($)).toBe(ENGINE)
+    expect(h.statuses.at(-1)).toBeUndefined()
+    // No wake-up: the abort was asked for. The follow stopped with it.
+    const reads = h.sinces.length
+    await elapse(h, 5_000)
+    expect([h.prompts.length, h.sinces.length]).toEqual([1, reads])
+  })
+
+  test('/swarm-reset while ABORTING is never refused for good: once the abort ends, it resets', async ($, on) => {
+    const answers: Partial<Record<string, CliAnswer>> = { 'validate-mission': proposeOk, 'check-approval': approvalOk, abort: { json: { status: 'ABORTING', signalled: true } }, reset: { json: { ok: true, archived: true, mission_id: MISSION_ID, status: 'ABORTED', archive_dir: '.swarm/archive/x', staging_branch: 'swarm/csv-export', staging_branch_deleted: true } } }
+    const h = harness(on, answers)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await launched($, h)
+    await slash($, 'swarm-abort')
+    expectNames((await slash($, 'swarm-reset')).text ?? '', 'SIGKILL', `${ABORT_KILL_AFTER_MS / 1000}`)
+    expect(cliOf(h.runs)).not.toContain('reset')
+    await elapse(h, ABORT_KILL_AFTER_MS + 1_000)
+    await slash($, 'swarm-reset')
+    expect(cliOf(h.runs)).toContain('reset')
+  })
+
+  test('a reload while ABORTING with the supervisor gone: the watchdog runs the recovery and the abort ends', async ($, on) => {
+    const h = harness(on, { status: gone, abort: { json: { status: 'ABORTED', signalled: false, killed: [], survived: [] } } })
+    reached(on)
+    on('fs.read', () => ({ deny: 'ENOENT' }))
+    await start($)
+    await reloadedInto($, h, 'ABORTING')
+    expect(await editOutcome($)).toBe(RUNNING)
+    await elapse(h, SUPERVISOR_HEARTBEAT_MS)
+    expect(abortArgs(h)).toEqual([['--repo', CWD, '--kill', '--json']])
+    expect(await editOutcome($)).toBe(ENGINE)
   })
 })

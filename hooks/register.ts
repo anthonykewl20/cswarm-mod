@@ -17,9 +17,12 @@ import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForPr
 import type { AgentTokenLedgerEntry, BoardState, SwarmEvent } from '../shared/schemas'
 import { heldAbortHint, heldBoardOfPhase, isResumable, isStatus, isStoppedBoard, isStoppedPhase, isTerminal } from '../shared/status'
 import {
+  ABORT_KILL_AFTER_MS,
   ABORT_LATCH_MS,
   PANE_OPEN_SIZE,
   SCOUTING_STATUS,
+  SUPERVISOR_HEARTBEAT_MS,
+  SUPERVISOR_STALE_MS,
   ROUTING_POLICY,
   ROUTING_POLICY_BLOCK,
   classifyApprovalReply,
@@ -65,8 +68,8 @@ const GH_READ_TIMEOUT_MS = 90_000
 const PLAN_WAIT_MS = 15 * 60_000
 /** #82: how often a followed run's events are read (`events --since`, 0 model tokens). */
 const FOLLOW_POLL_MS = 1_000
-/** #82: after this many failed reads in a row, the supervisor's liveness is checked through `status --json`. */
-const FOLLOW_FAILED_READS_MAX = 30
+/** #83: how often the watchdog looks at the run on screen (the UI atom; the CLI only once a heartbeat is late). */
+const WATCHDOG_MS = 1_000
 
 /**
  * The tools a strict Main Chat keeps (besides every cswarm-mod tool and every third-party MCP
@@ -215,6 +218,10 @@ type LiveRun = {
   dropped: number
   /** Consecutive failed reads of the run stream: only the first of a streak is recorded. */
   failedReads: number
+  /** #83: the Mod's clock when the run last showed life: its launch, a heartbeat read, or a pid check. */
+  aliveAtMs: number
+  /** #83: the last run-stream read error (null after a good read), named if the run ends unheard. */
+  readError: string | null
 }
 let live: LiveRun | null = null
 /**
@@ -245,6 +252,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const messageOf = thrownText
 /** /swarm-reset's reply lines fit 88 columns (as /swarm-doctor's), under the 90-column deny-reason limit. */
 export const RESET_TEXT_WIDTH = 88
+/** #83: /swarm-reset while an abort is still stopping its supervisor (it ends within ABORT_KILL_AFTER_MS). */
+export const RESET_ABORTING_TEXT = `Aborting: the supervisor gets SIGKILL within ${ABORT_KILL_AFTER_MS / 1000} s. Nothing was reset; retry then`
 /** #207: the way out of an unreadable store, as its own line that fits the pane (PANE_TEXT_WIDTH). */
 export const RESET_FORCE_HINT = '/swarm-reset --force moves it to .swarm/quarantine/'
 
@@ -291,7 +300,10 @@ async function dispatch($: Dollar, action: SwarmUiAction): Promise<SwarmUiState>
 /** A swarm is launching or running: Main Chat's edits, shell and subagents wait for it. */
 async function isSwarmBusy($: Dollar): Promise<boolean> {
   const state = await read($, ui)
-  return launching || live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED'
+  const busy = launching || live !== null || isRunActive(state) || state.pendingApproval?.status === 'APPROVED'
+  // #83 (audit F8): the hold is never the UI atom's word alone: the watchdog checks the supervisor.
+  if (busy) armWatchdog($)
+  return busy
 }
 
 /** v0.1.16: a FAILED / BLOCKED / ABORTED / NEEDS_USER run is on screen or its board is still unarchived. */
@@ -470,6 +482,8 @@ async function launchLatched($: Dollar, cwd: string, missionHash: string | null,
     planWaiters: [],
     dropped: 0,
     failedReads: 0,
+    aliveAtMs: await $.clock.now(),
+    readError: null,
   }
   live = run
   await update($, control, current => ({
@@ -490,6 +504,7 @@ async function launchLatched($: Dollar, cwd: string, missionHash: string | null,
     .catch(error => (swallow($, 'mod_error', 'the dashboard did not open')(error), { isPlaced: false as const }))
   await dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
   scheduleFollow($, run, 0)
+  armWatchdog($)
   return { ok: true, run }
 }
 
@@ -608,7 +623,8 @@ function recordDrop($: Dollar, run: LiveRun, why: string): void {
 /**
  * #82: one read of the run stream (`events --since <cursor>`), then the next on a fresh timer,
  * whatever the events did. A supervisor judged gone before the read has written its last event,
- * so its run ends once that page is taken in.
+ * so its run ends once that page is taken in. #83: a page holding a heartbeat is the run's sign
+ * of life; a read that fails is left to the watchdog, which checks the pid once heartbeats stop.
  */
 async function follow($: Dollar, run: LiveRun): Promise<void> {
   if (live !== run) return
@@ -622,6 +638,8 @@ async function follow($: Dollar, run: LiveRun): Promise<void> {
       throw new Error(`events refused: ${code}: ${message}`)
     }
     run.failedReads = 0
+    run.readError = null
+    if (typeof page.heartbeats === 'number' && page.heartbeats > 0) run.aliveAtMs = await $.clock.now()
     for (const item of page.events) await intake($, run, item)
     const skipped = typeof page.skipped === 'number' && Number.isSafeInteger(page.skipped) ? page.skipped : 0
     for (let i = 0; i < skipped; i++) recordDrop($, run, 'a record the run stream could not read')
@@ -632,30 +650,187 @@ async function follow($: Dollar, run: LiveRun): Promise<void> {
       return
     }
   } catch (error) {
+    // A stream that cannot be read never ends the run by itself: the watchdog ends it only once no
+    // heartbeat came for two periods and the supervisor's pid and start ticks name no live process.
     run.failedReads += 1
+    run.readError = messageOf(error)
     if (run.failedReads === 1) recordSwallowed($, 'mod_error', `cswarm · follow: the run stream read failed: ${messageOf(error)}`)
-    if (run.failedReads >= FOLLOW_FAILED_READS_MAX) {
-      // A stream that cannot be read never ends the run by itself: unless the supervisor is
-      // confirmed alive, the run ends once, naming the read error.
-      if (await supervisorConfirmedAlive($)) run.failedReads = 0
-      else await onExit($, run, { code: null, signal: null }, `the run stream could not be read ${run.failedReads} times in a row: ${messageOf(error)}`)
-    }
   } finally {
     if (live === run) scheduleFollow($, run, next)
   }
 }
 
-/** #82: whether `status --json` confirms a live supervisor (its run stream's, or the board's); false when it cannot say. */
-async function supervisorConfirmedAlive($: Dollar): Promise<boolean> {
+// ---------------------------------------------------------------------------------------------
+// #83 (design §3.10, audit F6 / F8): liveness, the watchdog and the abort's SIGKILL escalation
+
+/** `status --json` as the watchdog reads it: whether a supervisor's pid and start ticks live (run stream or board). */
+type Liveness = { alive: boolean; json: Record<string, unknown> }
+
+/** The supervisor's liveness by its pid and start ticks; null when the CLI cannot say (unconfirmed: read as gone, as #82 did). */
+async function supervisorLiveness($: Dollar): Promise<Liveness | null> {
   try {
     const cwd = await cwdOf($)
-    const json = (await cli($, cwd, ['status', '--repo', cwd, '--json'])).json
-    const runStream = isRecord(json?.run_stream) ? json.run_stream : null
-    return runStream?.alive === true || json?.supervisorAlive === true
+    const out = await cli($, cwd, ['status', '--repo', cwd, '--json'])
+    const json = out.json
+    if (json === null) throw new Error(`status answered no JSON (exit ${out.exitCode})`)
+    const runStream = isRecord(json.run_stream) ? json.run_stream : null
+    return { alive: runStream?.alive === true || json.supervisorAlive === true, json }
   } catch (error) {
-    recordSwallowed($, 'mod_error', `cswarm · follow: the liveness check failed: ${messageOf(error)}`)
-    return false
+    recordSwallowed($, 'mod_error', `cswarm · watchdog: the liveness check failed: ${messageOf(error)}`)
+    return null
   }
+}
+
+let watchdog: { cancel: () => void } | null = null
+let watchdogBusy = false
+/** When the watchdog last asked the CLI about a run nobody follows (one check per heartbeat period). */
+let watchdogCheckedAtMs: number | null = null
+let escalation: { cancel: () => void } | null = null
+/** Set while finishAbort runs: the escalation timer and the watchdog never run `abort --kill` twice. */
+let finishingAbort = false
+
+/**
+ * The watchdog runs while a run is on screen. A hot reload stops it with the follow loop and keeps the
+ * UI atom, so every hold (isSwarmBusy), launch, reattach and session start arms it again.
+ */
+function armWatchdog($: Dollar): void {
+  if (watchdog !== null) return
+  try {
+    watchdog = $.clock.every(WATCHDOG_MS, () => void watchdogTick($).catch(swallow($, 'mod_error', 'watchdog: the tick failed')))
+  } catch (error) {
+    recordSwallowed($, 'mod_error', `cswarm · watchdog could not be armed: ${messageOf(error)}`)
+  }
+}
+
+function cancelEscalation(): void {
+  escalation?.cancel()
+  escalation = null
+}
+
+/**
+ * One look at the run on screen. A followed run whose last heartbeat is under two periods old is
+ * running; otherwise (or with nobody following it) the CLI judges the supervisor's pid and start
+ * ticks: alive, the run goes on (and is followed again); gone, the stale screen is cleared.
+ */
+async function watchdogTick($: Dollar): Promise<void> {
+  if (watchdogBusy) return
+  watchdogBusy = true
+  try {
+    const state = await read($, ui)
+    if (state.phase !== 'ABORTING') cancelEscalation()
+    if (!isRunActive(state)) {
+      if (live === null && attached === null && !launching) {
+        watchdog?.cancel()
+        watchdog = null
+      }
+      return
+    }
+    // ABORTING always ends: an abort this copy of the Mod did not start (a reload) is escalated too.
+    if (state.phase === 'ABORTING') armEscalation($)
+    // A launch under way, or a pre-#82 run whose own reattach poll judges its supervisor.
+    if (launching || attached !== null) return
+    const now = await $.clock.now()
+    const run = live
+    if (run !== null ? now - run.aliveAtMs < SUPERVISOR_STALE_MS : watchdogCheckedAtMs !== null && now - watchdogCheckedAtMs < SUPERVISOR_HEARTBEAT_MS) return
+    watchdogCheckedAtMs = now
+    const liveness = await supervisorLiveness($)
+    if (live !== run) return
+    if (liveness?.alive === true) {
+      // A live pid with late heartbeats is a busy event loop, not a death.
+      if (run !== null) run.aliveAtMs = now
+      else await adoptRun($, liveness.json)
+      return
+    }
+    // Gone, or no check answered: two heartbeats late and unconfirmed, the run is not running.
+    const why = liveness === null ? 'no liveness check answered' : 'its process is gone'
+    if ((await read($, ui)).phase === 'ABORTING') await finishAbort($)
+    else if (run !== null) await onExit($, run, { code: null, signal: null }, `no heartbeat for ${Math.round((now - run.aliveAtMs) / 1000)} s and ${why}${run.readError === null ? '' : `; the run stream read failed: ${run.readError}`}`)
+    else {
+      const board = liveness === null ? null : boardOf(liveness.json)
+      await update($, control, current => ({ ...current, runningMissionId: null }))
+      await endUnfollowedRun($, await cwdOf($), board, board?.run_id ?? null)
+    }
+  } finally {
+    watchdogBusy = false
+  }
+}
+
+/** The board `status --json` answered, when it validates. */
+function boardOf(json: Record<string, unknown>): BoardState | null {
+  const checked = json.hasBoard === true ? validateBoardState(json.board) : null
+  return checked !== null && checked.ok ? checked.value : null
+}
+
+/** #83: a live supervisor nobody follows (this Mod reloaded): follow it again, as a restarted session does. */
+async function adoptRun($: Dollar, json: Record<string, unknown>): Promise<void> {
+  const board = boardOf(json)
+  // No board yet: the run cannot be shown from it; it is still held, and checked again.
+  if (board === null || isTerminal('board', board.status)) return
+  const runStream = isRecord(json.run_stream) ? json.run_stream : null
+  const cursor = runStream?.alive === true && typeof runStream.last_seq === 'number' && Number.isSafeInteger(runStream.last_seq) ? runStream.last_seq : null
+  if (cursor !== null) await followReattached($, board, cursor)
+  else await reattach($, board)
+}
+
+/** ABORTING always ends: SIGKILL once the supervisor had ABORT_KILL_AFTER_MS after its SIGTERM. */
+function armEscalation($: Dollar): void {
+  if (escalation !== null) return
+  try {
+    escalation = $.clock.after(ABORT_KILL_AFTER_MS, () => {
+      escalation = null
+      void read($, ui)
+        .then(state => (state.phase === 'ABORTING' ? finishAbort($) : undefined))
+        .catch(swallow($, 'mod_error', 'abort: the SIGKILL escalation failed'))
+    })
+  } catch (error) {
+    recordSwallowed($, 'mod_error', `cswarm · abort: the escalation could not be armed: ${messageOf(error)}`)
+  }
+}
+
+/**
+ * #83 (audit F6): ends an abort whose supervisor outlived its SIGTERM, or died without ending it.
+ * `abort --kill` SIGKILLs any live supervisor's group, then ends the run as an orphaned one
+ * (partial diffs saved, worktrees removed, board ABORTED). The screen leaves ABORTING whatever the
+ * CLI answered.
+ */
+async function finishAbort($: Dollar): Promise<void> {
+  cancelEscalation()
+  if (finishingAbort) return
+  finishingAbort = true
+  try {
+    await finishAbortLatched($)
+  } finally {
+    finishingAbort = false
+  }
+}
+
+async function finishAbortLatched($: Dollar): Promise<void> {
+  let note: string | null = null
+  let killed = 0
+  try {
+    const cwd = await cwdOf($)
+    const out = await cli($, cwd, ['abort', '--repo', cwd, '--kill', '--json'])
+    const json = out.json
+    killed = Array.isArray(json?.killed) ? json.killed.length : 0
+    const survived = Array.isArray(json?.survived) ? json.survived.map(String) : []
+    if (survived.length > 0) note = `cswarm · pid ${survived.join(', ')} outlived SIGKILL; check it with ps`
+    else if (killed > 0) note = `cswarm · the supervisor ignored SIGTERM ${ABORT_KILL_AFTER_MS / 1000} s: SIGKILL sent, run aborted`
+    else if (json === null || out.exitCode !== 0) note = `cswarm · abort recovery: ${errorOf(json).code}`
+  } catch (error) {
+    note = 'cswarm · abort recovery failed; /swarm-doctor checks the store'
+    recordSwallowed($, 'mod_error', `cswarm · abort: the SIGKILL escalation failed: ${messageOf(error)}`)
+  }
+  const at = new Date(await $.clock.now()).toISOString()
+  const run = live
+  if (run !== null) await onExit($, run, { code: null, signal: killed > 0 ? 'SIGKILL' : null })
+  const polled = attached
+  if (polled !== null) {
+    polled.cancel()
+    attached = null
+    await update($, control, current => ({ ...current, runningMissionId: null }))
+  }
+  if ((await read($, ui)).phase === 'ABORTING') await dispatch($, { type: 'ABORT_COMPLETED', at })
+  if (note !== null) $.ui.log(note)
 }
 
 /** Handles one run-stream event; answers why it was dropped, or null when it was used. */
@@ -782,6 +957,11 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane', before?: SwarmUiSt
       type: 'ABORT_COMPLETED',
       at: new Date(await $.clock.now()).toISOString(),
     })
+  else {
+    // #83 (audit F6): a supervisor that outlives its SIGTERM gets SIGKILL; ABORTING always ends.
+    armEscalation($)
+    armWatchdog($)
+  }
   return `Swarm aborted (${summary}). /swarm-tokens shows the final usage`
 }
 
@@ -813,11 +993,12 @@ async function reattach($: Dollar, board: BoardState): Promise<SwarmUiState> {
  * from the board, and later events, the end and its wake-up arrive as they would have.
  */
 async function followReattached($: Dollar, board: BoardState, cursor: number): Promise<SwarmUiState> {
-  const run: LiveRun = { missionId: board.mission.mission_id, cursor, terminalSeen: false, launchedVia: 'reattach', plan: null, planWaiters: [], dropped: 0, failedReads: 0 }
+  const run: LiveRun = { missionId: board.mission.mission_id, cursor, terminalSeen: false, launchedVia: 'reattach', plan: null, planWaiters: [], dropped: 0, failedReads: 0, aliveAtMs: await $.clock.now(), readError: null }
   live = run
   await update($, control, current => ({ ...current, terminalSeen: false, runningMissionId: run.missionId }))
   const state = await dispatch($, { type: 'RUN_REATTACHED', board, phase: runningPhaseOf(board.status) })
   scheduleFollow($, run, 0)
+  armWatchdog($)
   return state
 }
 
@@ -853,6 +1034,14 @@ async function pollAttached($: Dollar, run: AttachedRun): Promise<void> {
   run.cancel()
   attached = null
   await update($, control, current => ({ ...current, runningMissionId: null }))
+  await endUnfollowedRun($, cwd, board, run.runId)
+}
+
+/**
+ * A run whose supervisor is gone and that no follow loop ended: a reattached run's poll (v0.1.18), or
+ * #83 the watchdog after a reload. The board says how it ended, as a fresh session would read it.
+ */
+async function endUnfollowedRun($: Dollar, cwd: string, board: BoardState | null, runId: string | null): Promise<void> {
   const before = await read($, ui)
   if (board === null || !isTerminal('board', board.status)) {
     // It died mid-run: the orphan path (/swarm-abort cleans up), as a fresh session would see it.
@@ -866,7 +1055,7 @@ async function pollAttached($: Dollar, run: AttachedRun): Promise<void> {
     await update($, control, current => ({ ...current, terminalSeen: true }))
     return
   }
-  const event = await savedTerminalEvent($, cwd, run.runId)
+  const event = await savedTerminalEvent($, cwd, runId)
   if (event !== null) {
     const state = await dispatch($, { type: 'SWARM_EVENT', event })
     await wakeMainChat($, event, state)
@@ -1265,6 +1454,8 @@ export const register: Register = on => {
       }
     }
     if (!isRunActive(state) && state.phase !== 'ORPHAN_RECOVERY' && state.pendingApproval === null) $.ui.status(undefined)
+    // #83 (audit F8): a run the UI atom still shows (a reload) is checked by its supervisor's liveness.
+    if (isRunActive(state)) armWatchdog($)
     return result
   }).catch(($, e, next) => (recordHookFailure($, 'session.start', next.error), next(e)))
 
@@ -1580,6 +1771,12 @@ export const register: Register = on => {
     if (arg !== '' && arg !== '--force') return { text: 'Usage: /swarm-reset [--force]', isTextDisplayOnly: true as const }
     const force = arg === '--force'
     const state = await read($, ui)
+    if (state.phase === 'ABORTING') {
+      // #83 (audit F6): never refused for good: the abort ends by SIGKILL and recovery at the latest.
+      armWatchdog($)
+      armEscalation($)
+      return { text: RESET_ABORTING_TEXT, isTextDisplayOnly: true as const }
+    }
     if (live !== null || isRunActive(state))
       return {
         text: `A swarm is running (${phaseLabel(state)}); /swarm-abort it first. Nothing was reset`,
