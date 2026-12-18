@@ -197,7 +197,8 @@ export async function normalizePlan(input: NormalizeInput): Promise<NormalizeRes
       const anchored = input.reanchor === undefined ? (hasLineRanges(fixed) ? { ok: false as const, reason: 'no re-anchor was given' } : { ok: true as const, read_only_refs: strings(fixed.read_only_refs), drift: [] }) : input.reanchor(fixed, at, input.head)
       if (!anchored.ok) {
         reanchorFailed.push({ task_id: id, from: at, to: input.head, reason: anchored.reason })
-        out.push(task)
+        // The plan refuses it either way; it carries its literal and seam fixes into the refusal.
+        out.push(fixed)
         continue
       }
       if (anchored.drift.length > 0) {

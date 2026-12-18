@@ -208,4 +208,12 @@ describe('a re-anchor that fails', () => {
     expect(told.map(item => [item.task_id, item.from, item.to])).toEqual([['T9', measuredAt, head]])
     expect(measured).toEqual([])
   })
+
+  it('keeps the literal fix on the refused task', async () => {
+    const paraphrase = 'X-Escrow-Fee-Cent'
+    const task = taskOf('T9', 'src/far.js', { read_only_refs: [`${MONO}:200-210`], spec_card: { ...card, verbatim_literals: [paraphrase] }, receipt_hash: 'r0' })
+    const result = await normalizePlan({ tasks: [task], head: 'new', missionLiterals: [LITERAL], receiptHeadOf: () => 'old', measure: async () => ({ verdict: 'ADMIT', receipt_hash: 'r1' }), reanchor: () => ({ ok: false, reason: 'diff failed' }) })
+    expect(result.reanchor_failed.map(item => item.task_id)).toEqual(['T9'])
+    expect((result.tasks[0]?.spec_card as { verbatim_literals?: unknown }).verbatim_literals).toEqual([LITERAL])
+  })
 })
