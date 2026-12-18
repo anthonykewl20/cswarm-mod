@@ -8,7 +8,7 @@
 //
 // Exit 0: a report (also when there is no telemetry yet). Exit 1: --strict and a malformed line, or
 // an unreadable input. Exit 2: bad flags.
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 
 import { canonicalJson } from '../shared/canonical'
@@ -671,11 +671,17 @@ export type BudgetDerivation = {
   /** Finished (DONE) attempts of the tier. */
   n: number
   sample_confidence: 'OK' | 'INSUFFICIENT_SAMPLES'
-  /** total_billed_tokens (maxTokens) or seconds of duration_ms (maxWallSec), nearest-rank p95. */
+  /** total_billed_tokens (maxTokens) or seconds of duration_ms - verify_duration_ms (maxWallSec), nearest-rank p95. */
   p95: number
   current: number
   /** Null with too few samples: nothing is proposed for this knob. */
   derived: number | null
+  /**
+   * maxWallSec only: a per-session deadline, but a row's duration spans the whole attempt (handoff
+   * sessions, continuations, gate repair and mutation runs). Telemetry records no session count, so
+   * only the verify time is taken out and the derived value is an upper bound.
+   */
+  upper_bound?: true
 }
 
 export type BudgetCalibration = {
@@ -720,7 +726,7 @@ export function calibrateBudgets(rows: readonly TelemetryOutcome[], policy: Budg
     const confidence = done.length >= minSamples ? 'OK' : 'INSUFFICIENT_SAMPLES'
     const t = policy[tier]
     const tokens = nearestRank(done.map(row => row.actual.total_billed_tokens), CALIBRATE_PERCENTILE)
-    const seconds = nearestRank(done.map(row => row.actual.duration_ms), CALIBRATE_PERCENTILE) / 1000
+    const seconds = nearestRank(done.map(row => Math.max(0, row.actual.duration_ms - (row.verify_duration_ms ?? 0))), CALIBRATE_PERCENTILE) / 1000
     // maxTokens must still hold one request at the hard cap (validateBudgetPolicy).
     const wanted: [BudgetKnob, number, number][] = [
       ['maxTokens', tokens, Math.max(t.hardCap, roundUpTo(tokens * margin, TOKEN_BUDGET_STEP))],
@@ -728,7 +734,7 @@ export function calibrateBudgets(rows: readonly TelemetryOutcome[], policy: Budg
     ]
     for (const [knob, p95, value] of wanted) {
       const derived = confidence === 'OK' ? value : null
-      derivations.push({ tier, knob, n: done.length, sample_confidence: confidence, p95: round(p95, 3), current: t[knob], derived })
+      derivations.push({ tier, knob, n: done.length, sample_confidence: confidence, p95: round(p95, 3), current: t[knob], derived, ...(knob === 'maxWallSec' ? { upper_bound: true as const } : {}) })
       if (derived === null || derived === t[knob]) continue
       candidate[tier] = { ...candidate[tier], [knob]: derived }
       patch.push({ op: 'replace', path: `/${tier}/${knob}`, from: t[knob], value: derived })
@@ -748,25 +754,46 @@ export function calibrateBudgets(rows: readonly TelemetryOutcome[], policy: Budg
 
 export type CalibrateOptions = { repos: string[]; telemetryPaths: string[]; policyPath?: string; margin?: number; minSamples?: number; out?: string }
 
-/** Every --repo's outcomes.jsonl and every --telemetry file, read and calibrated; `--out` gets the diff only. */
-export function runCalibrate(options: CalibrateOptions): BudgetCalibration & { sources: number; malformed_lines: number; warnings: string[]; written?: string } {
-  const paths = [...options.repos.map(repo => outcomesPath(resolve(repo))), ...options.telemetryPaths.map(path => resolve(path))]
+/** The real path of `path`, or of its nearest existing ancestor joined with the rest (a file not yet written). */
+function realOf(path: string): string {
+  const abs = resolve(path)
+  if (existsSync(abs)) return realpathSync(abs)
+  const parent = dirname(abs)
+  return parent === abs ? abs : join(realOf(parent), basename(abs))
+}
+
+/**
+ * Every --repo's outcomes.jsonl and every --telemetry file (once per real path), read and calibrated.
+ * A missing source is a warning naming it; every source missing is USAGE. `--out` gets the diff only,
+ * only when there is one, and never over an input.
+ */
+export function runCalibrate(options: CalibrateOptions): BudgetCalibration & { sources: number; missing_sources: string[]; malformed_lines: number; warnings: string[]; written?: string } {
+  const paths = [...new Set([...options.repos.map(repo => outcomesPath(resolve(repo))), ...options.telemetryPaths].map(realOf))]
   const rows: TelemetryOutcome[] = []
   const warnings: string[] = []
+  const missing: string[] = []
   let malformed = 0
   for (const path of paths) {
     const read = readTelemetryOutcomes(path)
+    if (read.missing) {
+      missing.push(path)
+      warnings.push(`${path}: no telemetry file`)
+      continue
+    }
     rows.push(...read.rows)
     malformed += read.malformed_lines
-    warnings.push(...read.warnings)
+    warnings.push(...read.warnings.map(warning => `${path}: ${warning}`))
   }
-  const { policy, hash } = loadPolicyFile(options.policyPath ?? POLICY_PATH)
+  if (missing.length === paths.length) throw new CswarmError('USAGE', `no telemetry file at any source: ${missing.join(', ')}`)
+  const policyPath = options.policyPath ?? POLICY_PATH
+  const { policy, hash } = loadPolicyFile(policyPath)
   const calibration = calibrateBudgets(rows, policy, hash, { ...(options.margin === undefined ? {} : { margin: options.margin }), ...(options.minSamples === undefined ? {} : { minSamples: options.minSamples }) })
-  const report = { ...calibration, sources: paths.length, malformed_lines: malformed, warnings }
+  const report = { ...calibration, sources: paths.length, missing_sources: missing, malformed_lines: malformed, warnings }
   if (options.out === undefined) return report
   assertSafeOut(options.out)
-  const target = resolve(options.out)
-  if (options.policyPath !== undefined && target === resolve(options.policyPath)) throw new CswarmError('USAGE', `--out may not be the policy analyzed: ${target}`)
+  const target = realOf(options.out)
+  if ([realOf(policyPath), ...paths].includes(target)) throw new CswarmError('USAGE', `--out may not be an input (the policy or a telemetry file): ${target}`)
+  if (calibration.unified_diff === '') return report
   mkdirSync(dirname(target), { recursive: true })
   writeFileAtomic(target, calibration.unified_diff, 0o644)
   return { ...report, written: target }

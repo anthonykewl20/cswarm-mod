@@ -5,7 +5,7 @@
 // proposed budget-policy.json diff: it never writes the policy. Receipts record the policy version.
 // Offline: temp repos and fixture rows, no model, no count_tokens, no network.
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -193,6 +193,63 @@ describe('supervisor-cli calibrate never writes the policy; it proposes a diff',
     }
     expect(readFileSync(policyCopy).equals(before)).toBe(true)
     expect(existsSync(named)).toBe(false)
+  })
+})
+
+describe('calibrate review fixes (#37)', () => {
+  function policyIn(dir: string): string {
+    const path = join(dir, 'policy.json')
+    copyFileSync(POLICY_PATH, path)
+    return path
+  }
+
+  it('takes verify time out of the wall clock and labels maxWallSec an upper bound', () => {
+    // Same model time as sonnetDone (k x 40 s), plus k x 10 s of verify inside duration_ms.
+    const withVerify = sonnetDone.map((row, i) => ({ ...row, verify_duration_ms: (i + 1) * 10_000, actual: { ...row.actual, duration_ms: (i + 1) * 50_000 } }))
+    const result = calibrateBudgets(withVerify, policy, policyHash)
+    const wall = result.derivations.find(d => d.tier === 'sonnet' && d.knob === 'maxWallSec')
+    expect([wall?.p95, wall?.derived, wall?.upper_bound]).toEqual([760, 960, true])
+    expect(result.derivations.find(d => d.tier === 'sonnet' && d.knob === 'maxTokens')?.upper_bound).toBeUndefined()
+  })
+
+  it('warns per missing source by path, and refuses when every source is missing', async () => {
+    const a = tempRepo()
+    const ghost = tempRepo()
+    writeJsonl(outcomesPath(a.root), sonnetDone)
+    const policyCopy = policyIn(tempDir())
+    const some = await cli(['calibrate', '--repo', a.root, '--repo', ghost.root, '--policy', policyCopy])
+    expect(some.code).toBe(0)
+    expect(some.out.missing_sources).toEqual([outcomesPath(realpathSync(ghost.root))])
+    expect((some.out.warnings as string[]).filter(w => w.startsWith(outcomesPath(realpathSync(ghost.root))))).toHaveLength(1)
+    const none = await cli(['calibrate', '--repo', ghost.root, '--policy', policyCopy])
+    expect(none.code).toBe(2)
+    expect((none.out.error as { code: string }).code).toBe('USAGE')
+  })
+
+  it('prefixes a source warning with its path and reads one file once', async () => {
+    const a = tempRepo()
+    const file = outcomesPath(a.root)
+    writeJsonl(file, sonnetDone)
+    writeFileSync(file, `${readFileSync(file, 'utf8')}not json\n`)
+    const run = await cli(['calibrate', '--repo', a.root, '--telemetry', file, '--policy', policyIn(tempDir())])
+    expect([run.out.sources, run.out.finished, run.out.malformed_lines]).toEqual([1, 20, 1])
+    expect((run.out.warnings as string[]).map(w => w.startsWith(`${realpathSync(file)}: `))).toEqual([true])
+  })
+
+  it('refuses an --out that is a telemetry input, and writes no --out file without a patch', async () => {
+    const a = tempRepo()
+    const file = outcomesPath(a.root)
+    writeJsonl(file, sonnetDone)
+    const before = readFileSync(file)
+    const dir = tempDir()
+    const policyCopy = policyIn(dir)
+    const over = await cli(['calibrate', '--telemetry', file, '--policy', policyCopy, '--out', file])
+    expect([over.code, (over.out.error as { code: string }).code]).toEqual([2, 'USAGE'])
+    expect(readFileSync(file).equals(before)).toBe(true)
+    const out = join(dir, 'none.diff')
+    const quiet = await cli(['calibrate', '--telemetry', file, '--policy', policyCopy, '--min-samples', '100', '--out', out])
+    expect([quiet.code, quiet.out.patch, quiet.out.written]).toEqual([0, [], undefined])
+    expect(existsSync(out)).toBe(false)
   })
 })
 
