@@ -6,15 +6,21 @@
 //   3. the hand-off: a run whose gates all pass or waive keeps its worktree and branch and ends IN_QUEUE
 //      with a queue entry naming them. The executor never merges: the merge queue (E6) does.
 //
-// Every path ends in a typed `ExecutorOutcome`:
+// Every path after the attempt opens ends in a typed `ExecutorOutcome`. Before anything runs,
+// `runExecutor` throws instead: a gate list `checkGates` refuses (INVALID_GATE_PIPELINE), and what
+// runWorkerAttempt refuses (WORKER_ATTEMPT_REUSED, ACTIVITY_INTENT_UNRESOLVED, INVALID_WORKER_ID,
+// INVALID_JOURNAL_KEY). The typed outcomes:
 //   - IN_QUEUE: outcomes WORKER_FINISHED, GATES_PASSED; the gated branch is handed to the queue.
 //   - GATE_FAILED: a gate failed with a class the ladder answers here. Outcomes WORKER_FINISHED and the
 //     rung `ladderOutcome` picks; the rung's `failure.digest` is the pipeline's bounded GateDigest as
-//     JSON (`GATE_DIGEST_FORMAT`), which `gateDigestOf` reads back for the next rung's prompt.
+//     JSON (`GATE_DIGEST_FORMAT`), which `gateDigestOf` reads back for the next rung's prompt. Every
+//     rung runs as a new attempt in a fresh `<task>.a<n+1>` worktree (#40 refuses a reused one):
+//     RETRY_SAME_WORKTREE carries the digest and this attempt's partial diff (`cleanup.partialDiff`).
 //   - GATE_ESCALATED: a gate failed with a class the reconciler routes itself (INVARIANT fails the
 //     milestone, USAGE_WINDOW pauses it): no outcomes; `taskResultOf` throws it, classed.
 //   - ATTEMPT_FAILED: the attempt itself did not finish (opening refused, the worker threw, a timeout,
-//     an abort, a gate result that could not be recorded): no outcomes; `taskResultOf` rethrows the
+//     an abort, a gate result that could not be recorded): no outcomes. Once the attempt's signal is
+//     aborted (deadline, idle stop, cancel) no further gate runs and no GATE_RESULT is recorded; `taskResultOf` rethrows the
 //     attempt's error, so the reconciler routes it by its class as before.
 // A run that does not reach IN_QUEUE removes its worktree (its partial diff is kept per attempt).
 //
@@ -24,7 +30,7 @@
 import { ErrorClass } from '../../shared/errors'
 import type { TaskFailure, TaskOutcome } from '../../shared/status'
 import type { GateDigest, Gate, GateTask } from '../gates/gate'
-import { runGates } from '../gates/pipeline'
+import { checkGates, runGates } from '../gates/pipeline'
 import type { GateJournal, PipelineResult } from '../gates/pipeline'
 import type { Journal } from '../kernel/journal'
 import type { ActivityClock, ActivityContext } from '../runtime/activity'
@@ -90,9 +96,10 @@ const ASK_CLASSES: ReadonlySet<ErrorClass> = new Set([ErrorClass.PREREQUISITE, E
 
 /**
  * The outcome a gate Fail takes from GATED, or undefined when the reconciler must route it (INVARIANT,
- * USAGE_WINDOW). A ladder class climbs one rung from `ladderStep`: the first failure retries with its
- * digest (RETRY_SAME_WORKTREE, the executor's rung), the next retries fresh (RETRY_FRESH), and a spent
- * ladder quarantines. Rung 3 (REDECOMPOSE) is the planner's, never taken here.
+ * USAGE_WINDOW). A ladder class climbs one rung from `ladderStep`: the first failure takes
+ * RETRY_SAME_WORKTREE (the executor's rung: a new attempt in a fresh worktree, given the digest and the
+ * failed attempt's partial diff path), the next RETRY_FRESH (the digest and widened context, no
+ * partial diff), and a spent ladder quarantines. Rung 3 (REDECOMPOSE) is the planner's, never taken here.
  */
 export function ladderOutcome(failure: TaskFailure, ladderStep: number): TaskOutcome | undefined {
   if (ASK_CLASSES.has(failure.class)) return { type: 'ASK_USER', failure }
@@ -139,12 +146,14 @@ export class GateEscalation extends Error {
 type Gated<W> = { work: W; gates: PipelineResult }
 
 /**
- * Runs one attempt of a task: worker, gates, hand-off (see the header). Throws only what
- * runWorkerAttempt throws before anything runs (a reused or unsettled attempt, a malformed id).
+ * Runs one attempt of a task: worker, gates, hand-off (see the header). Throws only before anything
+ * runs: a gate list checkGates refuses (before the worker spends a token), and what runWorkerAttempt
+ * refuses (a reused or unsettled attempt, a malformed id).
  */
 export async function runExecutor<W, T extends GateTask, F>(input: ExecutorInput<W, T, F>): Promise<ExecutorOutcome<W>> {
   const { task, attempt } = input
   const taskId = task.task_id
+  checkGates(input.gates as readonly Gate<never, never>[])
   const run = await runWorkerAttempt<Gated<W>>({
     repoRoot: input.repoRoot,
     missionId: input.missionId,
@@ -162,7 +171,17 @@ export async function runExecutor<W, T extends GateTask, F>(input: ExecutorInput
       ctx.signal.throwIfAborted()
       const facts = await input.facts(worktree, work, ctx)
       ctx.signal.throwIfAborted()
-      const gates = await runGates(input.gates, { task, facts, journal: input.gateJournal, keyPrefix: gateKeyPrefix(taskId, attempt) })
+      // runActivity returns at once on a deadline, idle stop or cancel, while a gate may still be
+      // running: once the signal is aborted, recording refuses, so the pipeline stops there and no
+      // GATE_RESULT lands after the attempt ended.
+      const journal: GateJournal = {
+        record: event => {
+          ctx.signal.throwIfAborted()
+          return input.gateJournal.record(event)
+        },
+      }
+      const gates = await runGates(input.gates, { task, facts, journal, keyPrefix: gateKeyPrefix(taskId, attempt) })
+      ctx.signal.throwIfAborted()
       return { work, gates }
     },
     // Only a gated branch outlives its attempt: it is the merge queue's now.

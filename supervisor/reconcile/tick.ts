@@ -572,8 +572,9 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
 
   /**
    * A failed run or merge climbs the ladder: RETRY_FRESH while it may, then QUARANTINE. The reconciler
-   * takes only rungs 2 and 4: rung 1 (RETRY_SAME_WORKTREE) belongs to the executor inside one run
-   * (#41), and rung 3 (REDECOMPOSE) to the planner (#64).
+   * takes only rungs 2 and 4: rung 1 (RETRY_SAME_WORKTREE) is the executor's answer to a gate Fail
+   * (#41): a new attempt in a fresh worktree (#40 refuses reuse) given the digest and the failed
+   * attempt's partial diff path. Rung 3 (REDECOMPOSE) is the planner's (#64).
    */
   function climb(id: string, state: TaskState, failure: TaskFailure): void {
     if (state.ladder_step < 2) machine.apply(id, { type: 'RETRY_FRESH', failure })

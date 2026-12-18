@@ -17,6 +17,8 @@ import type { TaskMachine } from '../supervisor/exec/task-machine'
 import { fail, pass, waive } from '../supervisor/gates/gate'
 import type { Gate, GateResult } from '../supervisor/gates/gate'
 import type { GateEvent } from '../supervisor/gates/pipeline'
+import type { WorkerAttemptWorktree } from '../supervisor/exec/worker'
+import type { ActivityClock, ActivityContext } from '../supervisor/runtime/activity'
 import { initStagingWorktree, listWorkerBranchIds, listWorkerWorktreeIds, stagingBranchName, workerBranchName } from '../supervisor/worktree-manager'
 import { repoWith, writeText } from './engine-fixtures'
 import { cleanupTemp, expectFailure } from './helpers'
@@ -52,7 +54,9 @@ function gate(id: string, judge: (facts: Facts) => GateResult, runs?: string[]):
 /** A stub gate: fails when the worker left a TODO in src/a.js. */
 const stubGate = (runs?: string[]): Gate<Task, Facts> => gate('stub', facts => (facts.text.includes('TODO') ? fail('UNFINISHED_STUB_MARKER', 'TODO left in src/a.js', ['src/a.js']) : pass()), runs)
 
-function executor(repo: Repo, opts: { text: string; gates: Gate<Task, Facts>[]; ladderStep?: number; attempt?: number; events?: GateEvent[]; work?: () => Promise<string> }): Promise<ExecutorOutcome<string>> {
+type ExecutorOpts = { text: string; gates: Gate<Task, Facts>[]; ladderStep?: number; attempt?: number; events?: GateEvent[]; work?: (worktree: WorkerAttemptWorktree, ctx: ActivityContext) => Promise<string>; clock?: ActivityClock; timeoutMs?: number; signal?: AbortSignal }
+
+function executor(repo: Repo, opts: ExecutorOpts): Promise<ExecutorOutcome<string>> {
   const attempt = opts.attempt ?? 1
   return runExecutor<string, Task, Facts>({
     repoRoot: repo.root,
@@ -70,8 +74,30 @@ function executor(repo: Repo, opts: { text: string; gates: Gate<Task, Facts>[]; 
     facts: (worktree, report) => ({ text: readFileSync(join(worktree.worktreePath, 'src/a.js'), 'utf8'), report }),
     gates: opts.gates,
     gateJournal: { record: event => void opts.events?.push(event) },
+    ...(opts.clock === undefined ? {} : { clock: opts.clock }),
+    ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+    ...(opts.signal === undefined ? {} : { signal: opts.signal }),
   })
 }
+
+/** A clock whose sleeps (the attempt's deadline) end only when `fire` is called. */
+function manualClock(): ActivityClock & { fire(): void } {
+  const sleeping: (() => void)[] = []
+  return {
+    now: () => 0,
+    sleep: (_ms, signal) =>
+      new Promise<void>((resolve, reject) => {
+        sleeping.push(resolve)
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      }),
+    fire: () => {
+      for (const wake of sleeping.splice(0)) wake()
+    },
+  }
+}
+
+/** Lets every pending promise chain settle (a macrotask boundary), with no wall-clock wait. */
+const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
 /** A task machine at RUNNING (attempt 1, the given ladder step), over an in-memory sink. */
 function runningMachine(ladderStep = 0): TaskMachine {
@@ -160,6 +186,18 @@ describe('#41 a gate Fail is a structured digest the retry ladder consumes', () 
     }
   })
 
+  it('a TRANSIENT gate Fail climbs the ladder like a TASK_FAULT', () => {
+    const failure: TaskFailure = { class: ErrorClass.TRANSIENT, code: 'GIT_FAILED', digest: '{}' }
+    expect([0, 1, 2].map(step => ladderOutcome(failure, step)?.type)).toEqual(['RETRY_SAME_WORKTREE', 'RETRY_FRESH', 'QUARANTINE'])
+  })
+
+  it('a USAGE_WINDOW gate Fail is escalated and thrown with its class', async () => {
+    const repo = await stagedRepo()
+    const ended = await executor(repo, { text: 'export const a = 5\n', gates: [gate('models', () => fail('RATE_LIMITED', 'usage window', [], ErrorClass.USAGE_WINDOW))] })
+    expect(ended.kind).toBe('GATE_ESCALATED')
+    await expectFailure(() => taskResultOf(ended), 'RATE_LIMITED', ErrorClass.USAGE_WINDOW)
+  })
+
   it('a PREREQUISITE or SYSTEMIC gate Fail asks the person', () => {
     for (const klass of [ErrorClass.PREREQUISITE, ErrorClass.SYSTEMIC]) {
       expect(ladderOutcome({ class: klass, code: 'PROOF_CHECKOUT_DIVERGED', digest: '{}' }, 0)?.type).toBe('ASK_USER')
@@ -210,6 +248,80 @@ describe('#41 an attempt that does not finish has a typed outcome too', () => {
       },
     })
     expect(ended).toMatchObject({ kind: 'ATTEMPT_FAILED', failure: { code: 'EVENT_LOG_CLOSED' } })
+    expect(leftovers(repo)).toEqual([])
+  })
+})
+
+describe('#41 review: a stopped attempt runs and records no more gates', () => {
+  it('the deadline fires while a gate runs: ATTEMPT_FAILED, and no GATE_RESULT or gate after it', async () => {
+    const repo = await stagedRepo()
+    const clock = manualClock()
+    const events: GateEvent[] = []
+    const runs: string[] = []
+    let release!: () => void
+    const held = new Promise<void>(resolve => (release = resolve))
+    let entered!: () => void
+    const inside = new Promise<void>(resolve => (entered = resolve))
+    const slow: Gate<Task, Facts> = {
+      id: 'slow',
+      applies: () => true,
+      run: async () => {
+        runs.push('slow')
+        entered()
+        await held
+        return pass()
+      },
+    }
+    const ending = executor(repo, { text: 'export const a = 6\n', gates: [gate('first', () => pass(), runs), slow, gate('after', () => pass(), runs)], events, clock, timeoutMs: 1_000 })
+    await inside
+    clock.fire()
+    const ended = await ending
+    expect(ended).toMatchObject({ kind: 'ATTEMPT_FAILED', failure: { code: 'ACTIVITY_TIMEOUT' } })
+    // The slow gate finishes after the attempt ended: its result is not recorded, and no gate follows.
+    release()
+    await settle()
+    expect(events.map(event => event.data.gate)).toEqual(['first'])
+    expect(runs).toEqual(['first', 'slow'])
+    expect(leftovers(repo)).toEqual([])
+  })
+
+  it('a cancelled attempt ends ATTEMPT_FAILED ABORTED, before any gate runs', async () => {
+    const repo = await stagedRepo()
+    const controller = new AbortController()
+    const runs: string[] = []
+    const events: GateEvent[] = []
+    const ended = await executor(repo, {
+      text: '',
+      gates: [stubGate(runs)],
+      events,
+      signal: controller.signal,
+      work: (_worktree, ctx) => {
+        controller.abort()
+        return new Promise((_, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason), { once: true }))
+      },
+    })
+    expect(ended).toMatchObject({ kind: 'ATTEMPT_FAILED', failure: { code: 'ABORTED' } })
+    expect([runs, events]).toEqual([[], []])
+    await expectFailure(() => taskResultOf(ended), 'ABORTED', ErrorClass.TRANSIENT)
+  })
+
+  it('a malformed gate list is refused before the worker starts', async () => {
+    const repo = await stagedRepo()
+    let worked = 0
+    const twice = [stubGate(), stubGate()]
+    await expectFailure(
+      executor(repo, {
+        text: '',
+        gates: twice,
+        work: async () => {
+          worked += 1
+          return 'done'
+        },
+      }),
+      'INVALID_GATE_PIPELINE',
+      ErrorClass.SYSTEMIC,
+    )
+    expect(worked).toBe(0)
     expect(leftovers(repo)).toEqual([])
   })
 })
