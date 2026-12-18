@@ -13,6 +13,7 @@ import { truncateDeterministic, wholeCodePoints } from './circuit-breaker'
 import type { BreakerTier } from './circuit-breaker'
 import { decodeText, sliceLines } from './measure-task'
 import { calledSignatureWindows, injectedSliceWindows, isTestFile, renderEditSlicesBlock, slicedReadRanges } from '../shared/edit-slices'
+import type { EditSlices } from '../shared/edit-slices'
 import { GitObjectReader } from './repo-reader'
 import { PINNED_TIERS } from './spawn-gate'
 import type { Effort } from './spawn-gate'
@@ -402,7 +403,12 @@ export type WaveReplanContext = {
   seam_drift?: readonly string[]
   /** v0.1.16 Michelin: merged workers' friction signals that triggered the seam re-plan (unverified claims). */
   seam_reports?: readonly string[]
+  /** v0.2 E7.8 (#68): each remaining task's ranges carried to STAGING_HEAD (shown instead of its receipt's), or why they could not be. */
+  anchored?: Readonly<Record<string, AnchoredRanges>>
 }
+
+/** #68: a remaining task's read_only_refs and edit_slices at STAGING_HEAD, or the reason they could not be carried there. */
+export type AnchoredRanges = { read_only_refs: string[]; edit_slices?: EditSlices } | { reanchor_failed: string }
 
 /** The context of a WAVE_REPLAN mode, without its kind: what its continuation's checkpoint keeps (#64). */
 export function waveReplanContextOf(mode: { kind: 'WAVE_REPLAN' } & WaveReplanContext): WaveReplanContext {
@@ -413,6 +419,7 @@ export function waveReplanContextOf(mode: { kind: 'WAVE_REPLAN' } & WaveReplanCo
     oversized: mode.oversized,
     ...(mode.seam_drift === undefined ? {} : { seam_drift: mode.seam_drift }),
     ...(mode.seam_reports === undefined ? {} : { seam_reports: mode.seam_reports }),
+    ...(mode.anchored === undefined ? {} : { anchored: mode.anchored }),
   }
 }
 
@@ -527,27 +534,51 @@ export function planScaffoldBlock(digest: string | undefined): string {
   return text === '' ? '' : `<PLAN_SCAFFOLD>\n${truncateDeterministic(text, 2_000)}\n</PLAN_SCAFFOLD>`
 }
 
-/** A wave re-plan's remaining tasks as the planner sees them (WAVE_REPLAN and its continuation). */
-function remainingTasksJson(remaining: readonly TaskPacket[]): string {
+const RANGED_REF = /:\d+-\d+$/
+
+/**
+ * A wave re-plan's remaining tasks as the planner sees them (WAVE_REPLAN and its continuation).
+ * #68: ranges are shown as carried to STAGING_HEAD (`anchored`), never as at an older receipt; a task
+ * whose ranges could not be carried loses its ranged refs, edit_slices and receipt_hash and is marked
+ * `needs_remeasure`, so the planner reads its lines again and measures it.
+ */
+function remainingTasksJson(remaining: readonly TaskPacket[], anchored: Readonly<Record<string, AnchoredRanges>> = {}): string {
   return canonicalJson(
-    remaining.map(task => ({
-      task_id: task.task_id,
-      title: task.title,
-      tier: task.tier,
-      read_only_refs: task.read_only_refs,
-      edit_targets: task.edit_targets,
-      depends_on: task.depends_on,
-      satisfies_outcomes: task.satisfies_outcomes,
-      produces_proofs: task.produces_proofs,
-      contract: task.contract,
-      verify_cmd: task.verify_cmd,
-      ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode }),
-      ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
-      ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card }),
-      ...(task.edit_slices === undefined ? {} : { edit_slices: task.edit_slices }),
-      receipt_hash: task.receipt_hash,
-    })),
+    remaining.map(packet => {
+      const at = Object.hasOwn(anchored, packet.task_id) ? anchored[packet.task_id] : undefined
+      if (at !== undefined && 'reanchor_failed' in at) {
+        const { edit_slices: _slices, ...rest } = packet
+        return { ...remainingTaskView({ ...rest, read_only_refs: packet.read_only_refs.filter(ref => !RANGED_REF.test(ref)) }, false), needs_remeasure: at.reanchor_failed }
+      }
+      return remainingTaskView(at === undefined ? packet : { ...packet, read_only_refs: at.read_only_refs, ...(at.edit_slices === undefined ? {} : { edit_slices: at.edit_slices }) }, true)
+    }),
   )
+}
+
+function remainingTaskView(task: TaskPacket, withReceipt: boolean): Record<string, unknown> {
+  return {
+    task_id: task.task_id,
+    title: task.title,
+    tier: task.tier,
+    read_only_refs: task.read_only_refs,
+    edit_targets: task.edit_targets,
+    depends_on: task.depends_on,
+    satisfies_outcomes: task.satisfies_outcomes,
+    produces_proofs: task.produces_proofs,
+    contract: task.contract,
+    verify_cmd: task.verify_cmd,
+    ...(task.task_mode === undefined ? {} : { task_mode: task.task_mode }),
+    ...(task.test_seam === undefined ? {} : { test_seam: task.test_seam }),
+    ...(task.spec_card === undefined ? {} : { spec_card: task.spec_card }),
+    ...(task.edit_slices === undefined ? {} : { edit_slices: task.edit_slices }),
+    ...(withReceipt ? { receipt_hash: task.receipt_hash } : {}),
+  }
+}
+
+/** #68: the instruction for remaining tasks whose ranges could not be carried to STAGING_HEAD (none without one). */
+function remeasureLines(anchored: Readonly<Record<string, AnchoredRanges>> = {}): string[] {
+  const ids = Object.entries(anchored).flatMap(([id, at]) => ('reanchor_failed' in at ? [id] : []))
+  return ids.length === 0 ? [] : [`Tasks marked needs_remeasure (${ids.join(', ')}) have no receipt: their line ranges could not be carried to STAGING_HEAD. Read those lines again at STAGING_HEAD, measure_task each and submit it with its new receipt_hash.`]
 }
 
 /** The SEAM_DRIFT and SEAM_REPORTS lines of a wave re-plan (none without either). */
@@ -619,7 +650,7 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
       // v0.2 E7.4 (#64, audit F24): the continuation of a wave re-plan sees what that re-plan saw.
       if (input.mode.checkpoint.replan !== undefined) {
         const replan = input.mode.checkpoint.replan
-        dynamic.push(`REPLAN_FROM_WAVE: ${replan.from_wave}`, `COMPLETED_TASK_IDS: ${canonicalJson(replan.completed_task_ids)}`, `REMAINING_TASKS: ${remainingTasksJson(replan.remaining)}`, ...seamContextLines(replan))
+        dynamic.push(`REPLAN_FROM_WAVE: ${replan.from_wave}`, `COMPLETED_TASK_IDS: ${canonicalJson(replan.completed_task_ids)}`, `REMAINING_TASKS: ${remainingTasksJson(replan.remaining, replan.anchored)}`, ...remeasureLines(replan.anchored), ...seamContextLines(replan))
       }
       {
         const scaffold = planScaffoldBlock(input.mode.checkpoint.plan_scaffold)
@@ -631,7 +662,8 @@ export function buildOrchestratorPrompt(input: OrchestratorPromptInput): BuiltPr
       dynamic.push(
         `MODE: WAVE_REPLAN from wave ${input.mode.from_wave}. Waves before it are merged; their tasks are DONE: ${input.mode.completed_task_ids.join(', ') || 'none'}.`,
         `OVERSIZED: ${canonicalJson(input.mode.oversized)}`,
-        `REMAINING_TASKS: ${remainingTasksJson(input.mode.remaining)}`,
+        `REMAINING_TASKS: ${remainingTasksJson(input.mode.remaining, input.mode.anchored)}`,
+        ...remeasureLines(input.mode.anchored),
         // v0.2 E7.5 (#65, audit F22): the engine re-measures every unchanged remaining task at STAGING_HEAD itself, $0.
         'Split the oversized tasks and measure_task each part (and any task you edit). Submit every unchanged remaining task by its task_id and receipt_hash as listed: the engine re-measures it at STAGING_HEAD, no turn spent. Then call submit_plan with the full remaining set (dependencies on DONE tasks are allowed).',
       )

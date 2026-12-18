@@ -8,12 +8,22 @@
 //     planned under its fresh receipt;
 //   - v0.2 E7.13 (#225): a seam_contract whose upstream_files miss the one upstream task a file it
 //     edits imports from gets that task's imported files added (then re-measured like a literal fix).
+//   - v0.2 E7.8 (#68): re-anchoring at a new head: before a task is re-measured at the head, its
+//     ranged read_only_refs and its edit_slices are carried from its receipt's commit to the head
+//     (slice-drift / seam-check line maps), so a re-plan never signs the old line numbers at a new
+//     head. A re-anchor that fails is reported (`reanchor_failed`), never passed through: the task
+//     keeps its old receipt and the plan check refuses it, so it is measured again from the head.
 // Judgement calls stay with the model: an ambiguous paraphrase is left for DROPPED_LITERAL to refuse,
 // a seam with no invariant, more than one possible upstream owner or no import edge is left for
 // MISSING_SEAM to refuse, and a task that no longer fits at the head is reported as unfit (it must be split).
+import type { EditSlices } from '../../shared/edit-slices'
 import { seamGap } from '../gates/rules'
 import type { PlanCheckTask } from '../gates/rules'
 import { droppedLiteralParaphrases } from '../plan-check'
+import { reanchorEditSlices } from '../seam-check'
+import type { SliceDrift } from '../seam-check'
+import { hunksByPath, reanchorRefs } from '../slice-drift'
+import { git, messageOf } from '../support'
 
 /** The deterministic measure_task at `head` (offline or exact count: never a model turn). */
 export type NormalizeMeasure = (candidate: Record<string, unknown>, head: string) => Promise<{ verdict: string; receipt_hash?: string; measured_initial?: number; max_initial_allowed?: number }>
@@ -32,15 +42,29 @@ export type NormalizeInput = {
   measure: NormalizeMeasure
   /** A file's 1-hop local imports (repoImportsOf); absent means no seam_contract is filled in. */
   importsOf?: (path: string) => readonly string[]
+  /**
+   * #68: carries a task's ranged refs and edit_slices from the commit its receipt was measured at to
+   * `head` (reanchorTask). Absent, a task that has any is reported as a failed re-anchor, never rebound as it is.
+   */
+  reanchor?: (task: Record<string, unknown>, from: string, head: string) => ReanchorOutcome
 }
 
-/** One mechanical fix: `literal` re-spelled `from` -> `to`; `seam` upstream_files `from` -> `to` (comma-joined); `receipt` re-measured at `to` (the head), `from` the commit it was measured at. */
-export type NormalizeFix = { task_id: string; kind: 'literal' | 'seam' | 'receipt'; field?: string; from: string; to: string }
+/** #68: a task's refs and slices carried to a new head, or why they could not be. */
+export type ReanchorOutcome = { ok: true; read_only_refs: string[]; edit_slices?: EditSlices; drift: NormalizeFix[] } | { ok: false; reason: string }
+
+/** #68: a task whose refs or slices could not be carried to the head: it is not rebound, so it must be measured again there. */
+export type ReanchorFailure = { task_id: string; from: string; to: string; reason: string }
+
+/** #68: the board-log event kind (kernel/log.ts, like TASK_SIGNALS) recording one failed re-anchor: data is a ReanchorFailure plus `where`. */
+export const REANCHOR_FAILED_KIND = 'REANCHOR_FAILED'
+
+/** One mechanical fix: `literal` re-spelled `from` -> `to`; `seam` upstream_files `from` -> `to` (comma-joined); `receipt` re-measured at `to` (the head), `from` the commit it was measured at; `reanchor` (#68) a ref or slice moved `from` -> `to` (`to` is `dropped` for a deleted ref), `how` it moved. */
+export type NormalizeFix = { task_id: string; kind: 'literal' | 'seam' | 'receipt' | 'reanchor'; field?: string; from: string; to: string; how?: string }
 
 /** A task whose genuine receipt was measured at another commit and that no longer fits at the head. */
 export type UnfitAtHead = { task_id: string; measured_at: string; verdict: string; measured_initial?: number; max_initial_allowed?: number }
 
-export type NormalizeResult = { tasks: Record<string, unknown>[]; fixes: NormalizeFix[]; unfit: UnfitAtHead[] }
+export type NormalizeResult = { tasks: Record<string, unknown>[]; fixes: NormalizeFix[]; unfit: UnfitAtHead[]; reanchor_failed: ReanchorFailure[] }
 
 const EDGE = /[A-Za-z0-9_-]/
 
@@ -157,15 +181,30 @@ export async function normalizePlan(input: NormalizeInput): Promise<NormalizeRes
   const fixedById = new Map(seamed.tasks.map(task => [idOf(task), task]))
   const fixes: NormalizeFix[] = []
   const unfit: UnfitAtHead[] = []
+  const reanchorFailed: ReanchorFailure[] = []
   const out: Record<string, unknown>[] = []
   for (const [index, task] of input.tasks.entries()) {
     const at = heads[index]
     const id = idOf(task)
-    const fixed = fixedById.get(id) ?? task
+    let fixed = fixedById.get(id) ?? task
     const taskFixes = cardFixes.filter(fix => fix.task_id === id)
     if (at === undefined || (at === input.head && taskFixes.length === 0)) {
       out.push(task)
       continue
+    }
+    if (at !== input.head) {
+      // #68: the lines the task names moved with every landing since its receipt; carry them first.
+      const anchored = input.reanchor === undefined ? (hasLineRanges(fixed) ? { ok: false as const, reason: 'no re-anchor was given' } : { ok: true as const, read_only_refs: strings(fixed.read_only_refs), drift: [] }) : input.reanchor(fixed, at, input.head)
+      if (!anchored.ok) {
+        reanchorFailed.push({ task_id: id, from: at, to: input.head, reason: anchored.reason })
+        // The plan refuses it either way; it carries its literal and seam fixes into the refusal.
+        out.push(fixed)
+        continue
+      }
+      if (anchored.drift.length > 0) {
+        fixed = { ...fixed, read_only_refs: anchored.read_only_refs, ...(anchored.edit_slices === undefined ? {} : { edit_slices: anchored.edit_slices }) }
+        taskFixes.push(...anchored.drift.map(fix => ({ ...fix, task_id: id })))
+      }
     }
     const { receipt_hash: _old, ...candidate } = fixed
     const measured = await input.measure(candidate, input.head)
@@ -183,7 +222,52 @@ export async function normalizePlan(input: NormalizeInput): Promise<NormalizeRes
     unfit.push({ task_id: id, measured_at: at, verdict: measured.verdict, ...(measured.measured_initial === undefined ? {} : { measured_initial: measured.measured_initial }), ...(measured.max_initial_allowed === undefined ? {} : { max_initial_allowed: measured.max_initial_allowed }) })
     out.push(task)
   }
-  return { tasks: out, fixes, unfit }
+  return { tasks: out, fixes, unfit, reanchor_failed: reanchorFailed }
+}
+
+const RANGED_REF = /:\d+-\d+$/
+
+/** Does the task name any line numbers (a ranged read_only_ref or an edit_slices window)? */
+function hasLineRanges(task: Record<string, unknown>): boolean {
+  return strings(task.read_only_refs).some(ref => RANGED_REF.test(ref)) || (isRecord(task.edit_slices) && Object.keys(task.edit_slices).length > 0)
+}
+
+/** v0.1.17: one `git diff -U0` between the receipt's commit and the head, then reanchorEditSlices over it; `failed` (#68) when the diff cannot be read. */
+export function reanchorSlicesAcross(repoRoot: string, from: string, to: string, slices: EditSlices): { slices: EditSlices; drift: SliceDrift[]; failed?: string } {
+  const files = Object.keys(slices)
+  const out = git(repoRoot, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', from, to, '--', ...files])
+  if (out.status !== 0) return { slices, drift: [], failed: `git diff ${from.slice(0, 12)}..${to.slice(0, 12)} exited ${out.status}${out.stderr === '' ? '' : `: ${out.stderr.split('\n')[0]}`}` }
+  const hunks = hunksByPath(out.stdout.toString('utf8'))
+  const show = (commit: string, path: string): string | undefined => {
+    const shown = git(repoRoot, ['show', `${commit}:${path}`])
+    return shown.status === 0 ? shown.stdout.toString('utf8') : undefined
+  }
+  const lines = (text: string | undefined) => (text === undefined || text === '' ? undefined : text.split('\n').length - (text.endsWith('\n') ? 1 : 0))
+  return reanchorEditSlices(slices, path => hunks.get(path), path => show(to, path), path => lines(show(from, path)))
+}
+
+/**
+ * v0.2 E7.8 (#68, design §3.6): `task`'s ranged read_only_refs and edit_slices carried from `from` (its
+ * receipt's commit) to `to`. A ref whose every line was deleted is dropped (`to` is `dropped`). Any
+ * diff that cannot be read, or a git error, fails the whole re-anchor: no ref is passed through unmapped.
+ */
+export function reanchorTask(repoRoot: string, task: Record<string, unknown>, from: string, to: string): ReanchorOutcome {
+  const id = idOf(task)
+  const refs = strings(task.read_only_refs)
+  const slices = isRecord(task.edit_slices) ? (task.edit_slices as EditSlices) : undefined
+  if (from === to) return { ok: true, read_only_refs: refs, ...(slices === undefined ? {} : { edit_slices: slices }), drift: [] }
+  try {
+    const anchored = reanchorRefs(repoRoot, from, to, refs)
+    if (anchored.failed !== undefined) return { ok: false, reason: `read_only_refs: ${anchored.failed}` }
+    const drift: NormalizeFix[] = anchored.drift.map(item => ({ task_id: id, kind: 'reanchor', field: 'read_only_refs', from: item.from, to: item.to ?? 'dropped', how: item.kind }))
+    if (slices === undefined || Object.keys(slices).length === 0) return { ok: true, read_only_refs: anchored.refs, ...(slices === undefined ? {} : { edit_slices: slices }), drift }
+    const moved = reanchorSlicesAcross(repoRoot, from, to, slices)
+    if (moved.failed !== undefined) return { ok: false, reason: `edit_slices: ${moved.failed}` }
+    drift.push(...moved.drift.map(item => ({ task_id: id, kind: 'reanchor' as const, field: 'edit_slices', from: `${item.path}:${item.from}`, to: `${item.path}:${item.to}`, how: item.how })))
+    return { ok: true, read_only_refs: anchored.refs, edit_slices: moved.slices, drift }
+  } catch (error) {
+    return { ok: false, reason: messageOf(error) }
+  }
 }
 
 /** A board packet as the candidate it was measured as (receipt_hash kept; the worker id and worktree are plan-waves' own). */

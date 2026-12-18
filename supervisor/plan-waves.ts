@@ -54,8 +54,8 @@ import { PLAN_CHECK_ONE_WAY_NEEDS_CHECK, PLAN_DRAFT_FIELDS_DROPPED, planCheck, p
 import type { PlanCheckTask, PlanWarning } from './plan-check'
 import { missionCommandsOf, missionCorpusOf, missionLiteralSetsOf, repoImportsOf, repoOneWaySignals, repoRefactorDoorSignals } from './plan-prep'
 import { openEventLog, readEventLog } from './kernel/log'
-import { normalizePlan } from './planner/normalize'
-import type { NormalizeFix, NormalizeMeasure, NormalizeResult } from './planner/normalize'
+import { normalizePlan, reanchorTask } from './planner/normalize'
+import type { NormalizeFix, NormalizeMeasure, NormalizeResult, ReanchorFailure } from './planner/normalize'
 import type { CswarmEvent } from '../shared/events'
 import { assertBoardTransition, boardPath as boardFilePath, readBoard, resolveBaseBranch, withBoardLock, writeBoardAtomic } from './board-store'
 import {
@@ -97,6 +97,8 @@ export type PlanOptions = {
   probe?: VerifyProbeOptions
   /** v0.2 E7.5 (#65): the deterministic measure_task the $0 normalizer re-measures with; absent, the plan is checked as sent. */
   normalize?: NormalizeMeasure
+  /** v0.2 E7.8 (#68): told of each task whose refs or slices the normalizer could not re-anchor (the plan refuses it as REANCHOR_FAILED). */
+  onReanchorFailed?: (failure: ReanchorFailure) => void | Promise<void>
 }
 
 export type PlanResult = {
@@ -191,10 +193,10 @@ function genuineReceiptHead(root: string, raw: Record<string, unknown>, keyHex: 
 /**
  * Runs the normalizer over `list` at `head` (design §3.6): literal spelling, seam_contract upstream_files
  * derived from imports (#225), then every genuine receipt measured elsewhere (or voided by a card fix)
- * re-measured at `head`. Undefined, and the plan checked
+ * re-anchored (#68) and re-measured at `head`. Undefined, and the plan checked
  * as sent, when there is nothing to normalize or the receipt key cannot be read (the check reports it).
  */
-async function normalizeList(root: string, list: readonly unknown[], head: string, mission: BoardState['mission'] | undefined, carriers: readonly PlanCheckTask[], measure: NormalizeMeasure, policyPath: string | undefined): Promise<NormalizeResult | undefined> {
+async function normalizeList(root: string, list: readonly unknown[], head: string, mission: BoardState['mission'] | undefined, carriers: readonly PlanCheckTask[], measure: NormalizeMeasure, policyPath: string | undefined, onReanchorFailed?: PlanOptions['onReanchorFailed']): Promise<NormalizeResult | undefined> {
   const tasks = list.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item))
   if (tasks.length === 0 || tasks.length !== list.length) return undefined
   let keyHex: string
@@ -206,7 +208,18 @@ async function normalizeList(root: string, list: readonly unknown[], head: strin
   const { policy, policyHash } = loadPolicy(policyPath)
   const env = verifyCmdEnvOf(root)
   const missionLiterals = mission === undefined ? [] : missionLiteralSetsOf(root, mission).required
-  return normalizePlan({ tasks, head, missionLiterals, carriers, receiptHeadOf: task => genuineReceiptHead(root, task, keyHex, policy, policyHash, env), measure, importsOf: repoImportsOf(root) })
+  const normalized = await normalizePlan({ tasks, head, missionLiterals, carriers, receiptHeadOf: task => genuineReceiptHead(root, task, keyHex, policy, policyHash, env), measure, importsOf: repoImportsOf(root), reanchor: (task, from, to) => reanchorTask(root, task, from, to) })
+  for (const failure of normalized.reanchor_failed) await onReanchorFailed?.(failure)
+  return normalized
+}
+
+/** #68: a task whose refs or slices could not be carried to the plan's head keeps its old receipt, which signs lines at another commit: it is measured again from the head. */
+function reanchorIssues(normalized: NormalizeResult | undefined): PlanIssue[] {
+  return (normalized?.reanchor_failed ?? []).map(item => ({
+    code: 'REANCHOR_FAILED',
+    task_id: item.task_id,
+    message: `task ${item.task_id}: its line ranges were measured at ${item.from.slice(0, 12)} and could not be re-anchored to the plan's head ${item.to.slice(0, 12)} (${item.reason}); read the ranges again at the head, measure it again and submit the plan again`,
+  }))
 }
 
 /** A task whose genuine receipt the normalizer re-measured at the plan's head and that no longer fits: a split, the model's call. */
@@ -1010,7 +1023,7 @@ async function normalizeInitial(options: PlanOptions, root: string, measure: Nor
     return undefined
   }
   const mission = typeof draft.mission === 'object' && draft.mission !== null ? (draft.mission as BoardState['mission']) : undefined
-  return normalizeList(root, list, head, mission, [], measure, options.policyPath)
+  return normalizeList(root, list, head, mission, [], measure, options.policyPath, options.onReanchorFailed)
 }
 
 /** The current `.swarm/board.json` when it is a full valid board; undefined when absent or only a draft. */
@@ -1109,8 +1122,8 @@ function planWavesLocked(options: PlanOptions, root: string, maxPerWave: number,
   } catch (error) {
     issues.push({ code: error instanceof CswarmError ? error.code : 'INVALID_RECEIPT_KEY', message: messageOf(error) })
   }
-  issues.push(...unfitIssues(normalized))
-  const unfit = new Set(normalized?.unfit.map(item => item.task_id))
+  issues.push(...unfitIssues(normalized), ...reanchorIssues(normalized))
+  const unfit = new Set([...(normalized?.unfit ?? []), ...(normalized?.reanchor_failed ?? [])].map(item => item.task_id))
   if (keyHex !== undefined) {
     for (const task of tasks) {
       if (unfit.has(task.task_id)) continue
@@ -1283,6 +1296,8 @@ export type ReplanOptions = {
   probe?: VerifyProbeOptions
   /** v0.2 E7.5 (#65): re-measure every task whose genuine receipt is from another head at `stagingHead`, $0; absent, receipts must already be at it. */
   normalize?: NormalizeMeasure
+  /** v0.2 E7.8 (#68): told of each task whose refs or slices the normalizer could not re-anchor (the plan refuses it as REANCHOR_FAILED). */
+  onReanchorFailed?: (failure: ReanchorFailure) => void | Promise<void>
 }
 
 export type ReplanResult = {
@@ -1312,7 +1327,7 @@ async function normalizeReplan(options: ReplanOptions, root: string, measure: No
   } catch {
     carriers = []
   }
-  return normalizeList(root, options.tasks, head, board.mission, carriers, measure, options.policyPath)
+  return normalizeList(root, options.tasks, head, board.mission, carriers, measure, options.policyPath, options.onReanchorFailed)
 }
 
 /**
@@ -1385,8 +1400,8 @@ export async function replanRemainingWaves(options: ReplanOptions): Promise<Repl
     } catch (error) {
       issues.push({ code: error instanceof CswarmError ? error.code : 'INVALID_RECEIPT_KEY', message: messageOf(error) })
     }
-    issues.push(...unfitIssues(normalized))
-    const unfit = new Set(normalized?.unfit.map(item => item.task_id))
+    issues.push(...unfitIssues(normalized), ...reanchorIssues(normalized))
+    const unfit = new Set([...(normalized?.unfit ?? []), ...(normalized?.reanchor_failed ?? [])].map(item => item.task_id))
     if (keyHex !== undefined) {
       for (const task of tasks) {
         if (unfit.has(task.task_id)) continue

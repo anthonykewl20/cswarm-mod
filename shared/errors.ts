@@ -184,6 +184,8 @@ export const ERROR_CLASS_CODES: Readonly<Record<ErrorClass, readonly string[]>> 
     'PLAN_TEST_ONLY_FEATURE_AFTER_FIX',
     'RECEIPT_NOT_ADMITTED',
     'RECEIPT_OVER_BUDGET',
+    // E7.8 (#68): a task's line ranges could not be carried to the plan's head: it is measured again there.
+    'REANCHOR_FAILED',
     // E7.3 (#63): submit_plan references ADMIT receipts; a reference it cannot resolve as measured is refused.
     'PLAN_REFS_REFUSED',
     'PLAN_REF_NOT_MEASURED',
