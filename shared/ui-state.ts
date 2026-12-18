@@ -850,7 +850,7 @@ function reduceUiStateOnce(state: SwarmUiState, action: SwarmUiAction): SwarmUiS
     case 'SUPERVISOR_EXITED': {
       if (state.phase === 'ABORTING') return reduceUiState(state, { type: 'ABORT_COMPLETED', at: action.at })
       if (action.terminalSeen || isSettled(state.phase) || state.phase === 'BLOCKED' || state.phase === 'NEEDS_USER') return state
-      const how = action.signal !== null ? `signal ${action.signal}` : `exit code ${action.code ?? '?'}`
+      const how = action.signal !== null ? `signal ${action.signal}` : action.code !== null ? `exit code ${action.code}` : 'gone, no exit status'
       const reason = `SUPERVISOR_UNEXPECTED_EXIT: the supervisor ended (${how}) before reporting DONE, BLOCKED or NEEDS_USER${action.detail === undefined ? '' : `: ${action.detail}`}`
       return {
         ...state,

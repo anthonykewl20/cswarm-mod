@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Child, EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import { FLAT_CHECK_MAX, FLAT_GOAL_MAX, flatMissionToPacket, isFlatMissionInput } from '../shared/flat-mission'
 import { formatGhReadAnswer, ghArgsOf } from '../shared/gh-format'
@@ -10,8 +10,7 @@ import { WORKER_CAPABILITIES } from '../shared/task-audit'
 import { TOOL_TITLES, cswarmToolOf, toolRowSummary } from '../shared/tool-row'
 import { MOD_DEBUG_BATCH_LINES_MAX, MOD_DEBUG_KINDS, flatDebugText } from '../shared/mod-debug'
 import type { ModDebugBatch, ModDebugKind } from '../shared/mod-debug'
-import { NdjsonLineBuffer, parseNdjsonLine } from '../shared/ndjson'
-import type { NdjsonItem } from '../shared/ndjson'
+import { parseNdjsonLine } from '../shared/ndjson'
 import { thrownText } from '../shared/safe-json'
 import { FORCE_RESET_HINT, UNREADABLE_STORE_CODES } from '../shared/errors'
 import { validateAgentTokenLedgerEntry, validateBoardState, validateMissionForProposal, validateScoutReport, validateSwarmEvent } from '../shared/schemas'
@@ -64,7 +63,10 @@ const SCOUT_TIMEOUT_MS = 600_000
 const GH_READ_TIMEOUT_MS = 90_000
 /** How long dispatch_swarm waits for the plan before answering without it. */
 const PLAN_WAIT_MS = 15 * 60_000
-const STDERR_TAIL_CHARS = 2_000
+/** #82: how often a followed run's events are read (`events --since`, 0 model tokens). */
+const FOLLOW_POLL_MS = 1_000
+/** #82: after this many failed reads in a row, the supervisor's liveness is checked through `status --json`. */
+const FOLLOW_FAILED_READS_MAX = 30
 
 /**
  * The tools a strict Main Chat keeps (besides every cswarm-mod tool and every third-party MCP
@@ -196,18 +198,23 @@ function lockdownReason(tool: string, input: Record<string, unknown>): string {
 
 type Dollar = EngineInterface
 
-/** The supervisor this load started: module state, since a reload ends the child anyway. */
+/**
+ * #82 (design §3.10): the detached supervisor this session follows, launched here or found running
+ * at session start. Not a child: it outlives the session, and its events are read from the run
+ * stream (`supervisor-cli events --since <cursor>`), never from a pipe.
+ */
 type LiveRun = {
-  token: Child
   missionId: string
-  buffer: NdjsonLineBuffer
+  /** The last run-stream seq taken in. */
+  cursor: number
   terminalSeen: boolean
-  launchedVia: 'command' | 'tool'
+  launchedVia: 'command' | 'tool' | 'reattach'
   plan: string | null
   planWaiters: ((plan: string | null) => void)[]
-  stderrTail: string
-  /** #81: stdout lines the intake dropped (not JSON, not a valid event, or their handling threw). */
+  /** #81: events the intake dropped (not a valid event, unreadable in the log, or their handling threw). */
   dropped: number
+  /** Consecutive failed reads of the run stream: only the first of a streak is recorded. */
+  failedReads: number
 }
 let live: LiveRun | null = null
 /**
@@ -387,7 +394,7 @@ async function cli($: Dollar, cwd: string, args: readonly string[], options: { s
 }
 
 // ---------------------------------------------------------------------------------------------
-// The supervisor: launch, event pump, exit, abort
+// The supervisor: launch, follow (#82), exit, abort
 
 type LaunchOutcome = { ok: true; run: LiveRun } | { ok: false; code: string; message: string }
 
@@ -432,13 +439,13 @@ async function launchLatched($: Dollar, cwd: string, missionHash: string | null,
       code: 'NOT_APPROVED',
       message: 'the proposal is not approved',
     }
-  let opened: { token: Child; pid?: number }
-  try {
-    opened = await $.process.open({
-      argv: ['node', `${$.plugin.root}/${CLI_PATH}`, 'run', '--repo', cwd, ...(missionHash === null ? ['--rerun-failed'] : ['--mission', `${cwd}/.swarm/proposed-mission.json`, '--approved-hash', missionHash])],
-      cwd,
-    })
-  } catch (error) {
+  // #82: `run --detach` starts the supervisor in its own session and answers at once; its events are
+  // followed through the run stream, so neither a session exit nor an unread pipe can stop it.
+  const argv = ['run', '--repo', cwd, ...(missionHash === null ? ['--rerun-failed'] : ['--mission', `${cwd}/.swarm/proposed-mission.json`, '--approved-hash', missionHash]), '--detach']
+  const started = await cli($, cwd, argv).catch((error: unknown): CliOutcome => ({ exitCode: 1, json: { ok: false, error: { code: 'SUPERVISOR_START_FAILED', message: messageOf(error) } }, stderr: '' }))
+  const since = started.json?.since
+  if (started.exitCode !== 0 || started.json?.ok !== true || typeof since !== 'number' || !Number.isSafeInteger(since)) {
+    const { code, message } = errorOf(started.json)
     const at = new Date(await $.clock.now()).toISOString()
     await dispatch($, {
       type: 'SUPERVISOR_EXITED',
@@ -446,24 +453,23 @@ async function launchLatched($: Dollar, cwd: string, missionHash: string | null,
       signal: null,
       at,
       terminalSeen: false,
-      detail: `could not start: ${messageOf(error)}`,
+      detail: `could not start: ${code}: ${message}`,
     })
     return {
       ok: false,
-      code: 'SUPERVISOR_START_FAILED',
-      message: messageOf(error),
+      code: code === 'CLI_ERROR' ? 'SUPERVISOR_START_FAILED' : code,
+      message,
     }
   }
   const run: LiveRun = {
-    token: opened.token,
     missionId: state.missionId ?? 'mission',
-    buffer: new NdjsonLineBuffer(),
+    cursor: since,
     terminalSeen: false,
     launchedVia: via,
     plan: null,
     planWaiters: [],
-    stderrTail: '',
     dropped: 0,
+    failedReads: 0,
   }
   live = run
   await update($, control, current => ({
@@ -483,7 +489,7 @@ async function launchLatched($: Dollar, cwd: string, missionHash: string | null,
     })
     .catch(error => (swallow($, 'mod_error', 'the dashboard did not open')(error), { isPlaced: false as const }))
   await dispatch($, { type: 'PANE_OPEN_RESULT', isPlaced: placed.isPlaced })
-  schedulePump($, run)
+  scheduleFollow($, run, 0)
   return { ok: true, run }
 }
 
@@ -493,9 +499,9 @@ function settlePlan(run: LiveRun, plan: string | null): void {
   for (const resolve of waiters) resolve(run.plan)
 }
 
-/** The next read of the supervisor's output, on a fresh timer (work that outlives a hook). */
-function schedulePump($: Dollar, run: LiveRun): void {
-  $.clock.after(0, () => void pump($, run).catch(swallow($, 'mod_error', 'intake: the pump failed')))
+/** The next read of the run stream, on a fresh timer (work that outlives a hook). */
+function scheduleFollow($: Dollar, run: LiveRun, ms: number): void {
+  $.clock.after(ms, () => void follow($, run).catch(swallow($, 'mod_error', 'intake: the follow failed')))
 }
 
 /** One line to the Mod debug log, never to the transcript; a failure to log is never fatal. */
@@ -575,59 +581,86 @@ async function drainModDebug($: Dollar): Promise<void> {
 }
 
 /**
- * #81 (design §3.10): one stdout item through the intake. A line that is not an event, one cut
- * short or over the size limit, or one whose handling throws, is counted and logged as a drop;
- * it never stops the pump.
+ * #81 (design §3.10): one run-stream item through the intake. An item that is not a valid event,
+ * or whose handling throws, is counted and logged as a drop; it never stops the follow.
  */
-async function intake($: Dollar, run: LiveRun, item: NdjsonItem): Promise<void> {
+async function intake($: Dollar, run: LiveRun, item: unknown): Promise<void> {
+  const seq = isRecord(item) && typeof item.seq === 'number' && Number.isSafeInteger(item.seq) ? item.seq : null
   let why: string | null
-  if (item.kind === 'overflow') why = `line ${item.lineNumber} over ${item.maxLineLength} chars (${item.length})`
-  else if (item.kind === 'truncated') why = `line ${item.lineNumber} cut short at exit (${item.partial.length} chars)`
+  if (seq === null || !isRecord(item)) why = 'an item with no seq'
+  else if (seq <= run.cursor) why = null
   else {
     try {
-      why = await onLine($, run, item.line)
+      why = await onEvent($, run, item.event)
     } catch (error) {
-      why = `line ${item.lineNumber} handling threw: ${messageOf(error)}`
+      why = `event ${seq} handling threw: ${messageOf(error)}`
     }
   }
-  if (why === null) return
-  run.dropped += 1
-  recordSwallowed($, 'dropped_event', `cswarm · intake dropped line ${run.dropped} (${run.missionId}): ${why}`)
+  if (seq !== null && seq > run.cursor) run.cursor = seq
+  if (why !== null) recordDrop($, run, why)
 }
 
-/** One read of the supervisor's output, then the next on a fresh timer, whatever the lines did. */
-async function pump($: Dollar, run: LiveRun): Promise<void> {
+function recordDrop($: Dollar, run: LiveRun, why: string): void {
+  run.dropped += 1
+  recordSwallowed($, 'dropped_event', `cswarm · intake dropped event ${run.dropped} (${run.missionId}): ${why}`)
+}
+
+/**
+ * #82: one read of the run stream (`events --since <cursor>`), then the next on a fresh timer,
+ * whatever the events did. A supervisor judged gone before the read has written its last event,
+ * so its run ends once that page is taken in.
+ */
+async function follow($: Dollar, run: LiveRun): Promise<void> {
   if (live !== run) return
-  let piece: Awaited<ReturnType<Dollar['process']['read']>>
+  let next = FOLLOW_POLL_MS
   try {
-    piece = await $.process.read({ token: run.token })
+    const cwd = await cwdOf($)
+    const out = await cli($, cwd, ['events', '--repo', cwd, '--since', String(run.cursor)])
+    const page = out.json
+    if (out.exitCode !== 0 || page?.ok !== true || !Array.isArray(page.events)) {
+      const { code, message } = errorOf(page)
+      throw new Error(`events refused: ${code}: ${message}`)
+    }
+    run.failedReads = 0
+    for (const item of page.events) await intake($, run, item)
+    const skipped = typeof page.skipped === 'number' && Number.isSafeInteger(page.skipped) ? page.skipped : 0
+    for (let i = 0; i < skipped; i++) recordDrop($, run, 'a record the run stream could not read')
+    if (typeof page.last_seq === 'number' && Number.isSafeInteger(page.last_seq) && page.last_seq > run.cursor) run.cursor = page.last_seq
+    if (page.more === true) next = 0
+    else if (page.alive === false) {
+      await onExit($, run, { code: null, signal: null }, typeof page.log_tail === 'string' && page.log_tail !== '' ? page.log_tail : undefined)
+      return
+    }
   } catch (error) {
-    await onExit($, run, { code: null, signal: null }, `lost the supervisor's output: ${messageOf(error)}`)
-    return
-  }
-  if ('exit' in piece) {
-    for (const item of run.buffer.flush()) await intake($, run, item)
-    await onExit($, run, piece.exit)
-    return
-  }
-  try {
-    if ('text' in piece) {
-      if (piece.stream === 'stdout') {
-        for (const item of run.buffer.push(piece.text)) await intake($, run, item)
-      } else {
-        run.stderrTail = `${run.stderrTail}${piece.text}`.slice(-STDERR_TAIL_CHARS)
-      }
+    run.failedReads += 1
+    if (run.failedReads === 1) recordSwallowed($, 'mod_error', `cswarm · follow: the run stream read failed: ${messageOf(error)}`)
+    if (run.failedReads >= FOLLOW_FAILED_READS_MAX) {
+      // A stream that cannot be read never ends the run by itself: unless the supervisor is
+      // confirmed alive, the run ends once, naming the read error.
+      if (await supervisorConfirmedAlive($)) run.failedReads = 0
+      else await onExit($, run, { code: null, signal: null }, `the run stream could not be read ${run.failedReads} times in a row: ${messageOf(error)}`)
     }
   } finally {
-    schedulePump($, run)
+    if (live === run) scheduleFollow($, run, next)
   }
 }
 
-/** Handles one stdout line; answers why it was dropped, or null when it was used. */
-async function onLine($: Dollar, run: LiveRun, line: string): Promise<string | null> {
-  const parsed = parseNdjsonLine(line)
-  if (!parsed.ok) return `not JSON: ${parsed.error}`
-  const checked = validateSwarmEvent(parsed.value)
+/** #82: whether `status --json` confirms a live supervisor (its run stream's, or the board's); false when it cannot say. */
+async function supervisorConfirmedAlive($: Dollar): Promise<boolean> {
+  try {
+    const cwd = await cwdOf($)
+    const json = (await cli($, cwd, ['status', '--repo', cwd, '--json'])).json
+    const runStream = isRecord(json?.run_stream) ? json.run_stream : null
+    return runStream?.alive === true || json?.supervisorAlive === true
+  } catch (error) {
+    recordSwallowed($, 'mod_error', `cswarm · follow: the liveness check failed: ${messageOf(error)}`)
+    return false
+  }
+}
+
+/** Handles one run-stream event; answers why it was dropped, or null when it was used. */
+async function onEvent($: Dollar, run: LiveRun, value: unknown): Promise<string | null> {
+  const checked = validateSwarmEvent(value)
   if (!checked.ok) return `not a valid event: ${checked.errors.slice(0, 3).join('; ')}`
   const event = checked.value
   const state = await dispatch($, { type: 'SWARM_EVENT', event })
@@ -687,14 +720,13 @@ async function onExit($: Dollar, run: LiveRun, exit: { code: number | null; sign
   settlePlan(run, null)
   const at = new Date(await $.clock.now()).toISOString()
   const before = await read($, ui)
-  const tail = run.stderrTail.trim().split('\n').slice(-3).join(' | ')
   const state = await dispatch($, {
     type: 'SUPERVISOR_EXITED',
     code: exit.code,
     signal: exit.signal,
     at,
     terminalSeen: run.terminalSeen,
-    ...(detail !== undefined ? { detail } : tail !== '' ? { detail: tail } : {}),
+    ...(detail !== undefined ? { detail } : {}),
   })
   await update($, control, current => ({
     ...current,
@@ -723,10 +755,8 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane', before?: SwarmUiSt
     if (!isAbortable(state) && live === null) return 'Nothing to abort: no swarm is running'
     await dispatch($, { type: 'ABORT_COMMAND' })
   }
+  // #82: the supervisor is detached, not this session's child: the abort CLI signals it by its pid.
   const run = live
-  if (run !== null) {
-    await $.process.signal({ token: run.token, signal: 'SIGTERM', to: 'group' }).catch(swallow($, 'mod_error', 'abort: SIGTERM failed'))
-  }
   let summary = ''
   try {
     const cwd = await cwdOf($)
@@ -746,7 +776,7 @@ async function abortSwarm($: Dollar, via: 'command' | 'pane', before?: SwarmUiSt
   } catch (error) {
     summary = `abort CLI failed: ${messageOf(error)}`
   }
-  // With a live child, ABORTED follows its exit; a reattached run's poll sees it end; with neither, nothing else will finish it.
+  // A followed run's ABORTED follows its end in the run stream; a reattached run's poll sees it end; with neither, nothing else will finish it.
   if (run === null && attached === null)
     await dispatch($, {
       type: 'ABORT_COMPLETED',
@@ -775,6 +805,20 @@ async function reattach($: Dollar, board: BoardState): Promise<SwarmUiState> {
   run.cancel = () => timer.cancel()
   await update($, control, current => ({ ...current, terminalSeen: false, runningMissionId: run.missionId }))
   return dispatch($, { type: 'RUN_REATTACHED', board, phase: runningPhaseOf(board.status) })
+}
+
+/**
+ * #82: a session that (re)started while its detached supervisor runs follows the run stream from
+ * `cursor` (read before the board), exactly as the session that launched it did: the pane goes on
+ * from the board, and later events, the end and its wake-up arrive as they would have.
+ */
+async function followReattached($: Dollar, board: BoardState, cursor: number): Promise<SwarmUiState> {
+  const run: LiveRun = { missionId: board.mission.mission_id, cursor, terminalSeen: false, launchedVia: 'reattach', plan: null, planWaiters: [], dropped: 0, failedReads: 0 }
+  live = run
+  await update($, control, current => ({ ...current, terminalSeen: false, runningMissionId: run.missionId }))
+  const state = await dispatch($, { type: 'RUN_REATTACHED', board, phase: runningPhaseOf(board.status) })
+  scheduleFollow($, run, 0)
+  return state
 }
 
 /** The terminal event the supervisor of `runId` saved, if it saved one. */
@@ -1199,8 +1243,13 @@ export const register: Register = on => {
     const out = live === null && attached === null ? await cli($, e.cwd, ['status', '--repo', e.cwd, '--json']).catch(error => (swallow($, 'reattach_error', 'session start: status failed')(error), null)) : null
     const status = out?.json ?? null
     const running = status !== null && status.supervisorAlive === true && status.hasBoard === true ? validateBoardState(status.board) : null
-    if (running !== null && running.ok && !isTerminal('board', running.value.status)) {
-      // v0.1.18: this session restarted while its run went on: show it running and hold the tools.
+    const runStream = isRecord(status?.run_stream) ? status.run_stream : null
+    const cursor = runStream?.alive === true && typeof runStream.last_seq === 'number' && Number.isSafeInteger(runStream.last_seq) ? runStream.last_seq : null
+    if (running !== null && running.ok && !isTerminal('board', running.value.status) && cursor !== null) {
+      // #82: this session restarted while its detached run went on: follow its run stream from here on.
+      state = await followReattached($, running.value, cursor)
+    } else if (running !== null && running.ok && !isTerminal('board', running.value.status)) {
+      // v0.1.18: a supervisor with no run stream (started before #82): show it running and poll its board.
       state = await reattach($, running.value)
     } else if (live === null && attached === null && !isRunActive(state)) {
       const board = status !== null && status.isOrphaned === true ? validateBoardState(status.board) : null
@@ -1219,12 +1268,11 @@ export const register: Register = on => {
     return result
   }).catch(($, e, next) => (recordHookFailure($, 'session.start', next.error), next(e)))
 
-  // A /clear keeps the swarm running; leaving the session stops it at once.
+  // A /clear keeps the swarm running, and so does leaving the session (#82): the supervisor is
+  // detached, and the next session follows it again. Only /swarm-abort stops it.
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
       await update($, ui, current => reduceUiState(current, { type: 'PROPOSAL_INVALIDATED' }))
-    } else if ((e.reason === 'prompt_input_exit' || e.reason === 'logout' || e.reason === 'unload') && live !== null) {
-      await $.process.signal({ token: live.token, signal: 'SIGTERM', to: 'group' }).catch(swallow($, 'mod_error', 'session end: SIGTERM failed'))
     }
     return next(e)
   }).catch(($, e, next) => (recordHookFailure($, 'session.end', next.error), next(e)))
