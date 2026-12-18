@@ -21,6 +21,11 @@
 //   trace <task-id | #ticket | n> --repo <path> [--json]   (a bare n: task n if one exists, else ticket n)
 //   milestone import --repo <path> (--milestone <title|n> | --label <l> | --issues <n,...>) [--gh-repo <owner/name>] [--id <milestone-id>] [--gh-user <login>]
 //   milestone tick --repo <path> --id <milestone-id> --dry-run [--max-slots <n>] [--failure-scope cone|milestone]
+//   milestone policy --repo <path> --id <milestone-id> [--approval auto|per-batch|per-epic] [--failure-scope cone|milestone]
+//     [--tolerated-failure-pct <0-100>] [--max-slots <n>] [--token-budget <n|none>] [--deadline <iso|none>] [--reason <text>]
+//     (no policy flag: prints the policy; any: records the change as a MILESTONE_POLICY event;
+//     --tolerated-failure-pct is stored but not enforced yet)
+//   milestone approve --repo <path> --id <milestone-id> --subject <batch:<id> | epic:<n>>
 import { execFileSync } from 'node:child_process'
 import { lstatSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -49,6 +54,8 @@ import { formatRepoStats, repoStats } from './obs/stats'
 import { formatTrace, parseTraceTarget, traceRepo } from './obs/trace'
 import { importMilestone, importSourceOf } from './milestone/import'
 import { milestoneAt } from './milestone/model'
+import { approve, policyOf, setPolicy } from './milestone/policy'
+import { openEventLog, readEventLog } from './kernel/log'
 import { dryRunTick, milestoneRank } from './reconcile/tick'
 import { formatPlanScaffoldDigest, preparePlanScaffold } from './plan-prep'
 import type { PlanScaffoldMission } from './plan-prep'
@@ -90,6 +97,8 @@ export const USAGE = [
   '       supervisor-cli trace <task-id | #ticket | n> --repo <path> [--json]   (bare n: task n if it exists, else ticket #n)',
   '       supervisor-cli milestone import --repo <path> (--milestone <title|n> | --label <l> | --issues <n,...>) [--gh-repo <owner/name>] [--id <milestone-id>] [--gh-user <login>]',
   '       supervisor-cli milestone tick --repo <path> --id <milestone-id> --dry-run [--max-slots <n>] [--failure-scope cone|milestone]',
+  '       supervisor-cli milestone policy --repo <path> --id <milestone-id> [--approval auto|per-batch|per-epic] [--failure-scope cone|milestone] [--tolerated-failure-pct <0-100>] [--max-slots <n>] [--token-budget <n|none>] [--deadline <iso|none>] [--reason <text>]   (--tolerated-failure-pct is stored, not enforced yet)',
+  '       supervisor-cli milestone approve --repo <path> --id <milestone-id> --subject <batch:<id> | epic:<n>>',
 ].join('\n')
 
 function checkNode(): Check {
@@ -167,6 +176,26 @@ function milestoneDirOf(repo: string, id: string, flag = '--milestone'): string 
   const dir = join(resolveRepoRoot(repo), '.swarm', 'milestones', id)
   if (milestoneAt(dir) !== 'imported') throw new CswarmError('MILESTONE_NOT_IMPORTED', `no imported milestone log at ${dir}`)
   return dir
+}
+
+/** `milestone policy` flags -> a policy patch (checked by milestone/policy.ts); `none` clears a budget or deadline. */
+const POLICY_FLAGS: Readonly<Record<string, (value: string) => [string, unknown]>> = {
+  '--approval': value => ['approval', value],
+  '--failure-scope': value => ['failure_scope', value],
+  '--tolerated-failure-pct': value => ['tolerated_failure_pct', value.trim() === '' ? Number.NaN : Number(value)],
+  '--max-slots': value => ['max_slots', value.trim() === '' ? Number.NaN : Number(value)],
+  '--token-budget': value => ['token_budget', value === 'none' ? null : value.trim() === '' ? Number.NaN : Number(value)],
+  '--deadline': value => ['deadline', value === 'none' ? null : value],
+}
+
+/** Runs `use` with the milestone's log open for writing (ALREADY_RUNNING while another writer holds it). */
+function withMilestoneLog<T>(dir: string, use: (log: ReturnType<typeof openEventLog>) => T): T {
+  const log = openEventLog(dir, { runId: 'supervisor-cli' })
+  try {
+    return use(log)
+  } finally {
+    log.close()
+  }
 }
 
 function readMissionInput(source: string): unknown {
@@ -589,7 +618,31 @@ export async function main(argv: readonly string[], deps: CliDeps = {}): Promise
         write({ ok: true, dry_run: true, ...report })
         return 0
       }
-      if (rest[0] !== 'import') throw new CswarmError('USAGE', `unknown milestone subcommand ${JSON.stringify(rest[0] ?? '')} (milestone import | milestone tick)`)
+      if (rest[0] === 'policy') {
+        // v0.2 E8.5 (#76): the milestone's policy, read or changed; a change is one MILESTONE_POLICY event the reconciler folds.
+        const flags = parseFlags(rest.slice(1), ['--repo', '--id', '--reason', ...Object.keys(POLICY_FLAGS)], ['--repo', '--id'])
+        const id = flags['--id'] as string
+        const dir = milestoneDirOf(flags['--repo'] as string, id, '--id')
+        const patch = Object.fromEntries(Object.keys(POLICY_FLAGS).filter(flag => flags[flag] !== undefined).map(flag => (POLICY_FLAGS[flag] as (value: string) => [string, unknown])(flags[flag] as string)))
+        if (Object.keys(patch).length === 0) {
+          if (flags['--reason'] !== undefined) throw new CswarmError('USAGE', 'milestone policy --reason needs a policy flag to change')
+          write({ ok: true, milestone_id: id, policy: policyOf(readEventLog(dir)) })
+          return 0
+        }
+        const policy = withMilestoneLog(dir, log => setPolicy(log, patch, flags['--reason']))
+        write({ ok: true, milestone_id: id, changed: Object.keys(patch).sort(), policy })
+        return 0
+      }
+      if (rest[0] === 'approve') {
+        // v0.2 E8.5 (#76): a person's approval of a planned batch (per-batch) or an epic (per-epic), as a BATCH_APPROVED event.
+        const flags = parseFlags(rest.slice(1), ['--repo', '--id', '--subject'], ['--repo', '--id', '--subject'])
+        const id = flags['--id'] as string
+        const dir = milestoneDirOf(flags['--repo'] as string, id, '--id')
+        withMilestoneLog(dir, log => approve(log, flags['--subject'] as string))
+        write({ ok: true, milestone_id: id, approved: flags['--subject'] })
+        return 0
+      }
+      if (rest[0] !== 'import') throw new CswarmError('USAGE', `unknown milestone subcommand ${JSON.stringify(rest[0] ?? '')} (milestone import | tick | policy | approve)`)
       const flags = parseFlags(rest.slice(1), ['--repo', '--milestone', '--label', '--issues', '--gh-repo', '--id', '--gh-user'], ['--repo'])
       const source = importSourceOf(flags['--milestone'], flags['--label'], flags['--issues'])
       const opt = (flag: string, key: string) => (flags[flag] === undefined ? {} : { [key]: flags[flag] })

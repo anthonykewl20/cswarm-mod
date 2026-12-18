@@ -56,6 +56,18 @@
 // effect ended with nothing recorded (the journal could not write its outcome) is stuck: it is
 // reported and never adopted or launched again by this process.
 //
+// Policy (#76, milestone/policy.ts): the milestone's policy is folded from the log like the rest.
+// `approval` per-batch (or per-epic) leaves a planned batch's tasks unplanned in the task table until a
+// BATCH_APPROVED event names the batch (or its epic); the question is asked once under `ask-approve`,
+// and the other batches go on meanwhile. A batch whose tasks already started is never held back. A
+// `token_budget` the milestone has spent, or a `deadline` that has passed, holds it: NEEDS_USER, one
+// question under `ask-policy` (one per hold), nothing new starts (what runs finishes, and finished
+// work in the merge queue still merges). Raising the
+// budget or moving the deadline (a MILESTONE_POLICY event) releases the hold at the next tick. Tokens
+// spent are the `tokens` the run and planning-attempt results record (a failed attempt records none).
+// `failure_scope` and `max_slots` are the policy's unless the caller passes its own (`failureScope`,
+// `maxSlots`). `tolerated_failure_pct` is not enforced here yet.
+//
 // Derived from the log on every tick, never stored: the slot window (+1 per MERGED, halved per
 // failure outcome or PAUSED_UNTIL), the priority clock (the number of start decisions so far) and
 // each task's `ready_since` on it (when it last became eligible: entered QUEUED/READY or its last
@@ -90,7 +102,9 @@ import { systemClock } from '../runtime/activity'
 import type { ActivityClock, RetryPolicy } from '../runtime/activity'
 import { openPauseGate, PAUSE_EVENT_KIND, pauseStateOf } from '../runtime/pause'
 import type { PauseState } from '../runtime/pause'
-import { DEFAULT_FAILURE_SCOPE, parkedTasks, planFailureCone } from '../schedule/cones'
+import { approvalsOf, applyPolicyEvent, approvalSubject, AWAITING_APPROVAL_CODE, DEFAULT_POLICY, HOLD_EVENT_KIND, policyHold, recordHold } from '../milestone/policy'
+import type { MilestonePolicy } from '../milestone/policy'
+import { parkedTasks, planFailureCone } from '../schedule/cones'
 import type { FailureScope } from '../schedule/cones'
 import { buildDag, eligibleSet, readySet } from '../schedule/dag'
 import type { ReadyProjection, TaskDag } from '../schedule/dag'
@@ -103,9 +117,25 @@ import { CswarmError, messageOf } from '../support'
 import { attemptWorkerId } from '../worktree-manager'
 
 /** Journal steps the reconciler owns; any other open intent (a worker's worktree, a git step) is left to its owner. */
-export const RECONCILE_STEPS = { plan: 'plan', planTry: 'plan-try', run: 'run', merge: 'merge', ask: 'ask', askPlan: 'ask-plan', askMerge: 'ask-merge' } as const
+export const RECONCILE_STEPS = {
+  plan: 'plan',
+  planTry: 'plan-try',
+  run: 'run',
+  merge: 'merge',
+  ask: 'ask',
+  askPlan: 'ask-plan',
+  askMerge: 'ask-merge',
+  askApprove: 'ask-approve',
+  askPolicy: 'ask-policy',
+} as const
 
-const ASK_STEPS: ReadonlySet<string> = new Set([RECONCILE_STEPS.ask, RECONCILE_STEPS.askPlan, RECONCILE_STEPS.askMerge])
+const ASK_STEPS: ReadonlySet<string> = new Set([RECONCILE_STEPS.ask, RECONCILE_STEPS.askPlan, RECONCILE_STEPS.askMerge, RECONCILE_STEPS.askApprove, RECONCILE_STEPS.askPolicy])
+
+/** The journal subject a milestone-wide question (a policy hold) is asked under. */
+const MILESTONE_SUBJECT = 'milestone'
+
+/** A recorded token count: a non-negative safe integer. */
+const isTokens = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 
 /** Fixpoint guard: a tick that keeps changing past this many rounds is a reconciler bug. */
 const MAX_ROUNDS = 1_000
@@ -150,10 +180,11 @@ export type PlannedTask = {
   risk?: number
 }
 
-export type BatchPlanResult = { tasks: PlannedTask[] }
+/** A batch plan; `tokens` is what the attempt spent (the milestone's token budget counts it). */
+export type BatchPlanResult = { tasks: PlannedTask[]; tokens?: number }
 
-/** A run result: the task outcomes, in order, that take the task out of RUNNING and GATED. */
-export type TaskResult = { outcomes: TaskOutcome[] }
+/** A run result: the task outcomes, in order, that take the task out of RUNNING and GATED; `tokens` as above. */
+export type TaskResult = { outcomes: TaskOutcome[]; tokens?: number }
 
 export type ReconcileContext = { signal: AbortSignal }
 
@@ -168,8 +199,11 @@ export type ReconcileActivities = {
   runTask(input: { task_id: string; batch: string; attempt: number; worker_id: string }, ctx: ReconcileContext): Promise<TaskResult>
   /** Merges the merge queue's head (E6); a merge it cannot land throws, classed (shared/errors.ts). */
   mergeHead(input: { task_id: string; attempt: number }, ctx: ReconcileContext): Promise<MergeRecord>
-  /** Asks the person a pending question (a task, a held merge or a batch plan that needs them). */
-  ask(input: { subject: string; kind: 'task' | 'merge' | 'batch'; attempt: number; failure?: TaskFailure }, ctx: ReconcileContext): Promise<unknown>
+  /**
+   * Asks the person a pending question: a task, a held merge, a batch plan that needs them, a planned
+   * batch waiting for approval (`subject` batch:<id> or epic:<n>), or a policy hold on the milestone.
+   */
+  ask(input: { subject: string; kind: 'task' | 'merge' | 'batch' | 'approval' | 'milestone'; attempt: number; failure?: TaskFailure }, ctx: ReconcileContext): Promise<unknown>
 }
 
 /** The git refs a tick reads: the merge commits the staging branch holds for a task, any attempt. */
@@ -183,8 +217,9 @@ export type ReconcilerOptions = {
   git?: ReconcileGit
   /** verify/ledger.tsv rows for the footprints (default none). */
   ledgerRows?: readonly FootprintLedgerRow[]
-  /** The slot window's cap (schedule/slots.ts default 3). */
+  /** The slot window's cap; overrides the milestone policy's max_slots (default 3). */
   maxSlots?: number
+  /** Overrides the milestone policy's failure_scope (default cone). */
   failureScope?: FailureScope
   /** Priority's aging threshold (schedule/priority.ts default). */
   maxWait?: number
@@ -286,12 +321,13 @@ function checkPlan(batch: string, value: unknown, planned: ReadonlyMap<string, P
     if (raw.risk !== undefined && !(typeof raw.risk === 'number' && Number.isFinite(raw.risk))) return fail(`task ${raw.task_id}: risk must be a finite number`)
     tasks.push(raw as unknown as PlannedTask)
   }
+  if (value.tokens !== undefined && !isTokens(value.tokens)) return fail('tokens must be a non-negative integer')
   try {
     buildDag([...planned.values(), ...tasks].map(task => ({ task_id: task.task_id, deps: task.deps ?? [], footprint: [] })))
   } catch (error) {
     return fail(messageOf(error))
   }
-  return { tasks }
+  return { tasks, ...(value.tokens === undefined ? {} : { tokens: value.tokens as number }) }
 }
 
 /** A result's outcomes, checked by moving a copy of `from` through them: legal, and leaving `active`. */
@@ -311,7 +347,8 @@ function checkResult(taskId: string, from: TaskState, active: readonly TaskStatu
     }
   }
   if (active.includes(state.status)) return fail(`the outcomes leave the task ${state.status}`)
-  return { outcomes: value.outcomes as TaskOutcome[] }
+  if (value.tokens !== undefined && !isTokens(value.tokens)) return fail('tokens must be a non-negative integer')
+  return { outcomes: value.outcomes as TaskOutcome[], ...(value.tokens === undefined ? {} : { tokens: value.tokens as number }) }
 }
 
 const isErrorClass = (value: unknown): value is ErrorClass => typeof value === 'string' && (ERROR_CLASSES as readonly string[]).includes(value)
@@ -345,7 +382,6 @@ function checkMerge(taskId: string, value: unknown): MergeRecord {
 export function openReconciler(options: ReconcilerOptions): Reconciler {
   const { log, activities } = options
   const clock = options.clock ?? systemClock
-  const scope = options.failureScope ?? DEFAULT_FAILURE_SCOPE
   const rows = options.ledgerRows ?? []
   const history = [...readEventLog(log.dir)]
   const machine = openTaskMachine(log, history)
@@ -376,6 +412,13 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   const plannedBatches = new Set<string>()
   let pause: PauseState | undefined
   let pauseSeq = 0
+  let policy: MilestonePolicy = { ...DEFAULT_POLICY }
+  const approvals = new Set<string>()
+  /** Tokens the recorded run and planning-attempt results spent. */
+  let tokensSpent = 0
+  /** The policy hold in force (MILESTONE_HOLD), and how many holds were put on so far (one question each). */
+  let held: { code: string; message: string } | null = null
+  let holds = 0
 
   function fold(event: CswarmEvent): void {
     seen = event.seq
@@ -414,6 +457,17 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
         plannedBatches.add(parts.taskId)
         for (const task of data.result.tasks as PlannedTask[]) planned.set(task.task_id, { ...task, batch: parts.taskId })
       }
+      // A plan's tokens are its planning attempts' (plan-try): the batch's plan record repeats the last one.
+      if ((parts?.step === RECONCILE_STEPS.run || parts?.step === RECONCILE_STEPS.planTry) && isRecord(data.result) && isTokens(data.result.tokens)) tokensSpent += data.result.tokens
+    } else if (event.kind === HOLD_EVENT_KIND) {
+      if (typeof data.code === 'string') {
+        held = { code: data.code, message: typeof data.message === 'string' ? data.message : data.code }
+        holds += 1
+      } else held = null
+    } else {
+      policy = applyPolicyEvent(policy, event)
+      if (options.maxSlots === undefined && slots.maxSlots !== policy.max_slots) slots.setMaxSlots(policy.max_slots)
+      for (const subject of approvalsOf([event])) approvals.add(subject)
     }
   }
   for (const event of history) fold(event)
@@ -422,6 +476,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   }
 
   // ---- views ----
+  const scope = (): FailureScope => options.failureScope ?? policy.failure_scope
   const states = (): Record<string, TaskState> => machine.states()
   const isPaused = (): boolean => pause !== undefined && pause.until > clock.now()
   const ledgerOf = (): NonNullable<ReturnType<typeof model.state>> => model.state() as NonNullable<ReturnType<typeof model.state>>
@@ -647,12 +702,47 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     return tagged ? batchTasks.filter(task => task.ticket === ticket.number) : batchTasks
   }
 
-  function control(): { launch: boolean; parked: Map<string, string> } {
+  /** A batch's tasks are in the task table: it started (approved, or planned before approval was asked for). */
+  const batchStarted = (batch: string): boolean => [...planned.values()].some(task => task.batch === batch && machine.state(task.task_id) !== undefined)
+
+  /** The approval subject a planned batch still waits for, or undefined when it may start. */
+  function awaitingApproval(batch: string, members: readonly TicketRecord[]): string | undefined {
+    const subject = approvalSubject(policy, batch, members.map(ticket => ticket.epic))
+    return subject === undefined || approvals.has(subject) || batchStarted(batch) ? undefined : subject
+  }
+
+  /**
+   * The policy's hold: a spent token budget or a passed deadline holds a running milestone NEEDS_USER
+   * (recorded as MILESTONE_HOLD, so its question is asked once); a hold the policy no longer asks for
+   * is taken off and the milestone runs again.
+   */
+  function holdOrRelease(): void {
+    const hold = policyHold(policy, tokensSpent, clock.now())
+    const status = model.state()?.status
+    if (hold !== undefined && (status === 'RUNNING' || (status === 'NEEDS_USER' && held !== null))) {
+      if (held?.code !== hold.code) {
+        recordHold(log, log.nextSeq, hold)
+        catchUp()
+      }
+      setMilestone('NEEDS_USER', `${hold.code}: ${hold.message}`)
+    } else if (hold === undefined && held !== null) {
+      recordHold(log, log.nextSeq, undefined)
+      catchUp()
+      if (status === 'NEEDS_USER') setMilestone('RUNNING', 'policy hold released')
+    }
+  }
+
+  /**
+   * `launch`: plans, runs and merges may start. `merge`: the merge queue may move; under a policy hold
+   * (NEEDS_USER from holdOrRelease) finished work still merges, while PAUSED, FAILED or any other hold stops it.
+   */
+  function control(): { launch: boolean; merge: boolean; parked: Map<string, string> } {
     const milestone = model.state()
-    if (milestone === null) return { launch: false, parked: new Map() }
+    if (milestone === null) return { launch: false, merge: false, parked: new Map() }
     if (milestone.status === 'APPROVED') setMilestone('RUNNING', 'reconciler started')
     if (isPaused()) setMilestone('PAUSED', pause?.reason)
     else if (model.state()?.status === 'PAUSED') setMilestone('RUNNING', 'pause ended')
+    holdOrRelease()
     const running = model.state()?.status === 'RUNNING'
 
     // Batches for unbatched READY tickets (only while running: approval gates the work).
@@ -664,6 +754,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     // Planned batches become tasks; their tickets start running.
     for (const [batch, members] of batchesOf(Object.values(ledgerOf().tickets))) {
       if (plannedBatches.has(batch)) {
+        if (awaitingApproval(batch, members) !== undefined) continue
         for (const task of planned.values()) if (task.batch === batch && machine.state(task.task_id) === undefined) machine.apply(task.task_id, { type: 'PLANNED' })
         for (const ticket of members) {
           if (ticket.status !== 'READY' && ticket.status !== 'PLANNING') continue
@@ -692,7 +783,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     for (const id of graph.order) {
       const status = current[id]?.status
       if (status !== 'QUARANTINED' && status !== 'NEEDS_USER') continue
-      const cone = planFailureCone(graph, { task_states: current }, id, scope)
+      const cone = planFailureCone(graph, { task_states: current }, id, scope())
       for (const member of cone.cancel) {
         // A merge in flight is not stopped half-way: the member is cancelled, if still due, once it settles.
         const merging = [...flights.keys()].some(key => parseJournalKey(key)?.taskId === member && parseJournalKey(key)?.step === RECONCILE_STEPS.merge)
@@ -705,7 +796,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       current = states()
     }
     if (ends) setMilestone('FAILED', 'a task failed under failure_scope milestone')
-    const parked = parkedTasks(graph, { task_states: current }, scope)
+    const parked = parkedTasks(graph, { task_states: current }, scope())
     for (const id of eligibleSet(graph, { task_states: current })) if (current[id]?.status === 'QUEUED' && !parked.has(id)) machine.apply(id, { type: 'DEPS_MERGED' })
     for (const [id, state] of Object.entries(current)) if (state.status === 'RETRYING' && !parked.has(id)) machine.apply(id, { type: 'RETRY_READY' })
 
@@ -721,7 +812,9 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
         moveTicket(ticket.number, 'DONE', 'every task merged')
       } else if (statuses.every(status => status === 'MERGED' || status === 'IN_QUEUE')) moveTicket(ticket.number, 'IN_QUEUE')
     }
-    return { launch: model.state()?.status === 'RUNNING' && !isPaused(), parked }
+    const launch = model.state()?.status === 'RUNNING' && !isPaused()
+    const policyHeld = model.state()?.status === 'NEEDS_USER' && held !== null && !isPaused()
+    return { launch, merge: launch || policyHeld, parked }
   }
 
   /**
@@ -884,7 +977,7 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
   function ranked(): ReadyRank[] {
     catchUp()
     const graph = dag()
-    const projection = viewOutside(parkedTasks(graph, { task_states: states() }, scope))
+    const projection = viewOutside(parkedTasks(graph, { task_states: states() }, scope()))
     const ready = new Set(readySet(graph, projection))
     return rankReady(graph, eligibleSet(graph, projection), priorityOf(graph, projection)).map(entry => ({ ...entry, ready: ready.has(entry.task_id) }))
   }
@@ -943,10 +1036,23 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
       }
     }
     for (const [batch, members] of batchesOf(Object.values(ledgerOf().tickets))) {
+      const subject = plannedBatches.has(batch) ? awaitingApproval(batch, members) : undefined
+      if (subject !== undefined) {
+        // One question per subject: the batch, or (per-epic) its epic.
+        const [kind, id] = subject.split(':') as [string, string]
+        const failure: TaskFailure = { class: ErrorClass.PREREQUISITE, code: AWAITING_APPROVAL_CODE, digest: `batch ${batch} is planned and waits for approval of ${subject}` }
+        ask(journalKey(kind === 'epic' ? `epic-${id}` : id, 1, RECONCILE_STEPS.askApprove), { subject, kind: 'approval', attempt: 1, failure })
+        continue
+      }
       if (plannedBatches.has(batch) || !members.some(ticket => ticket.status === 'NEEDS_USER')) continue
       const plan = journal.entry(journalKey(batch, 1, RECONCILE_STEPS.plan))
       if (plan?.state !== 'FAILED') continue
       ask(journalKey(batch, 1, RECONCILE_STEPS.askPlan), { subject: batch, kind: 'batch', attempt: 1, failure: failureOfEntry(plan) })
+    }
+    const milestone = model.state()
+    if (held !== null && milestone?.status === 'NEEDS_USER') {
+      const failure: TaskFailure = { class: ErrorClass.PREREQUISITE, code: held.code, digest: held.message.slice(0, DIGEST_MAX) }
+      ask(journalKey(MILESTONE_SUBJECT, holds, RECONCILE_STEPS.askPolicy), { subject: milestone.id, kind: 'milestone', attempt: holds, failure })
     }
   }
 
@@ -954,13 +1060,13 @@ export function openReconciler(options: ReconcilerOptions): Reconciler {
     catchUp()
     if (options.adopt !== false) adopt()
     results()
-    const { launch: mayStart, parked } = control()
+    const { launch: mayStart, merge: mayMerge, parked } = control()
     if (model.state() === null) return
     if (mayStart) {
       launchPlans()
       launchRuns(parked)
-      launchMerge()
     }
+    if (mayMerge) launchMerge()
     launchAsks()
   }
 
